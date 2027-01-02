@@ -1,0 +1,806 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unit and real-file regression tests for `stack/mutants` Phase 1.
+
+use crate::{apply_patch, scan, scan_file, should_skip_path, to_json, Family, ScanOptions};
+
+#[test]
+fn discovers_three_tier1_families_and_enclosing_fn() {
+    let src = "\
+fn check(a: usize, b: usize) -> bool {
+    let ok = a < b && b >= 1;
+    ok || a == b
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert!(!report.truncated_depth);
+    assert_eq!(report.empty_fn_bodies, 0);
+    assert_eq!(report.suppressed, 0);
+    assert_eq!(report.sites.len(), 5);
+
+    let pairs: Vec<(Family, &str, &str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.family, s.original.as_str(), s.replacement.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (Family::Boundary, "<", "<=", Some("check")),
+            (Family::CondNeg, "&&", "||", Some("check")),
+            (Family::Boundary, ">=", ">", Some("check")),
+            (Family::CondNeg, "||", "&&", Some("check")),
+            (Family::EqNeg, "==", "!=", Some("check")),
+        ]
+    );
+}
+
+#[test]
+fn skips_comments_strings_chars_and_raw_strings() {
+    let src = r##"
+fn safe_literals(x: usize) -> bool {
+    // a < b && c == d
+    /* outer /* x <= 1 */ y != 2 */
+    let _s = "x < 10 && y == 2";
+    let _b = b"a >= b";
+    let _r = r#"a" < "b" || c != d"#;
+    let _c = '<';
+    let _bc = b'>';
+    let _e = '\'';
+    let _m = include_str!("foo.txt");
+    let _n = include_bytes!("bar.bin");
+    x != 0
+}
+"##;
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.empty_fn_bodies, 0);
+    assert_eq!(report.sites.len(), 1);
+    assert_eq!(report.sites[0].family, Family::EqNeg);
+    assert_eq!(report.sites[0].original, "!=");
+    assert_eq!(report.sites[0].replacement, "==");
+}
+
+#[test]
+fn skips_generics_lifetimes_shifts_closures_and_double_borrows() {
+    let src = "\
+fn tricky<'a>(x: &'a usize, items: Vec<usize>) -> bool {
+    let _v: Vec<usize> = Vec::new();
+    let _s = items.len() << 1;
+    let _r = items.len() >> 1;
+    let _f = || 1 == 2;
+    let _a = async || true;
+    let _d = &&x;
+    let _t = x.to_string().parse::<usize>();
+    let _g = identity::< u32 > (1);
+    let _n = foo::<Vec < u8 >>();
+    *x > 0
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.sites.len(), 2);
+    assert_eq!(report.sites[0].original, "==");
+    assert_eq!(report.sites[1].original, ">");
+}
+
+#[test]
+fn skips_declarations_and_cfg_test_items() {
+    let src = "\
+use core::cmp::Ordering;
+const LIMIT: bool = 1 < 2;
+static FLAG: bool = 3 == 4;
+struct Pair { a: usize, b: usize }
+struct Constrained<T> where T: Clone { val: T }
+extern \"C\" {
+    fn ext_check(x: usize) -> bool;
+}
+
+const fn helper(x: usize) -> bool {
+    x <= 5
+}
+
+#[cfg(test)]
+fn skipped_test() {
+    let _ = 1 < 2 && 3 == 4; // mutants: ignore boundary:
+}
+
+#[cfg( test )]
+mod tests {
+    fn inside_mod() -> bool {
+        9 > 0
+    }
+}
+
+fn live(x: usize) -> bool {
+    const INNER_LIMIT: bool = 1 < 2;
+    static INNER_FLAG: bool = 3 == 4;
+    match x {
+        v if v < 3 => v == 2,
+        _ => {
+            if x >= 10 {
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.empty_fn_bodies, 0);
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("<=", Some("helper")),
+            ("==", Some("live")),
+            (">=", Some("live")),
+        ]
+    );
+}
+
+#[test]
+fn handles_contracts_ghost_escaped_quotes_and_raw_unicode_idents() {
+    let src = "\
+fn pad(len: usize, block_len: usize) -> bool
+    requires { 0 < block_len }
+    ensures ok { result == true }
+{
+    ghost { from std.List use [] };
+    len != block_len
+}
+
+fn r#match(λ: u32, c: char) -> bool {
+    let r#type = 1u32;
+    let _ = c == '\\'' || c == 'x';
+    λ == r#type
+}
+
+fn after_raw(s: &S, p: *const u8, a: bool, opt: Option<u8>) -> bool {
+    let _ = s.union(s).count() == 0;
+    let _ = unsafe { *(p as *const u8) };
+    let S { x: y } = s;
+    let _ = y;
+    if a && let Some(v) = opt {
+        return v > 0;
+    }
+    match { a == true } {
+        true => true,
+        false => false,
+    }
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.empty_fn_bodies, 0);
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("!=", Some("pad")),
+            ("==", Some("r#match")),
+            ("||", Some("r#match")),
+            ("==", Some("r#match")),
+            ("==", Some("r#match")),
+            ("==", Some("after_raw")),
+            (">", Some("after_raw")),
+            ("==", Some("after_raw")),
+        ]
+    );
+}
+
+#[test]
+fn handles_attr_edge_cases_scoped_inner_cfg_test_and_first_line_directive() {
+    let src = r##"
+mod inner_tests {
+    #![cfg(test)]
+    fn t() -> bool { 1 < 2 }
+}
+
+#[doc = "cfg(test)"]
+fn doc_mentions_cfg(x: usize) -> bool {
+    x == 1
+}
+
+#[cfg_attr(any(), cfg(test))]
+fn inactive_cfg_attr(x: usize) -> bool {
+    x == 2
+}
+
+struct WithPubField {
+    #[cfg(test)]
+    pub(crate) count: usize,
+}
+
+fn after_struct(x: usize) -> bool {
+    #[cfg(test)] let _dbg = 1 < 2;
+    #[cfg(test)] record();
+    #[doc = r#"a " ] x == 9"#]
+    fn inner() {}
+    x < 5
+}
+
+fn first_line_bad_directive(x: usize) -> bool {
+    // mutants: ignore boundary:
+    x == 1
+}
+"##;
+    let report = scan(src, &ScanOptions::default());
+    // `fn inner() {}` inside `after_struct` is intentionally empty.
+    assert_eq!(report.empty_fn_bodies, 1);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].reason, "empty suppression reason");
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("==", Some("doc_mentions_cfg")),
+            ("==", Some("inactive_cfg_attr")),
+            ("<", Some("after_struct")),
+            ("==", Some("first_line_bad_directive")),
+        ]
+    );
+}
+
+#[test]
+fn scans_real_repo_files_without_losing_named_sites() {
+    // Excerpt from stack/crypto/src/sha256.rt:33-53 (includes `total_if` clause)
+    let sha = r#"
+fn pad(msg: &[u8], block_len: usize, bitlen: u128, len_bytes: usize) -> Vec<u8>
+    requires { (0 < block_len) × (len_bytes ≤ block_len) × (len_bytes ≤ 16) }
+    total_if { 0 < len_bytes }
+    ensures {
+        let zeros = length result - length msg.now - 1 - len_bytes in
+        (result ≡ msg.now ++ [ 128 ] ++ replicate zeros 0 ++ drop (16 - len_bytes) (big_endian 16 bitlen))
+        × ((j : ℕ) → j < zeros → ¬ ((length msg.now + 1 + j) % block_len ≡ block_len - len_bytes))
+    }
+{
+    let mut out = msg.to_vec();
+    out.push(0x80);
+    while out.len() % block_len != block_len - len_bytes {
+        out.push(0);
+    }
+    out.extend_from_slice(&bitlen.to_be_bytes()[16 - len_bytes..]);
+    out
+}
+"#;
+    let sha_report = scan(sha, &ScanOptions::default());
+    assert_eq!(sha_report.empty_fn_bodies, 0);
+    assert!(sha_report
+        .sites
+        .iter()
+        .any(|s| s.enclosing_fn.as_deref() == Some("pad") && s.original == "!="));
+    assert!(!sha_report
+        .sites
+        .iter()
+        .any(|s| s.enclosing_fn.as_deref() == Some("pad") && s.original == "<"));
+
+    // Excerpt from stack/crypto/aead/src/ct.rt:13-26
+    let ct = r#"
+pub fn eq(a: &[u8], b: &[u8]) -> bool
+    ensures same { a.now ≡ b.now → result ≡ true }
+    ensures different { result ≡ true → a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+"#;
+    let ct_report = scan(ct, &ScanOptions::default());
+    assert_eq!(ct_report.empty_fn_bodies, 0);
+    assert!(ct_report
+        .sites
+        .iter()
+        .any(|s| s.enclosing_fn.as_deref() == Some("eq") && s.original == "!="));
+    assert!(ct_report
+        .sites
+        .iter()
+        .any(|s| s.enclosing_fn.as_deref() == Some("eq") && s.original == "=="));
+
+    // Excerpt from stack/compress/src/inflate.rs:230-255 plus live impl method
+    let inflate = r#"
+struct Inflate {
+    fixed: bool,
+    #[cfg(test)]
+    pub(crate) made_fixed: usize,
+    history: usize,
+}
+impl Inflate {
+    fn check(&self, head: usize) -> bool {
+        head & 1 == 1
+    }
+}
+"#;
+    let inflate_report = scan(inflate, &ScanOptions::default());
+    assert_eq!(inflate_report.empty_fn_bodies, 0);
+    assert!(inflate_report
+        .sites
+        .iter()
+        .any(|s| s.enclosing_fn.as_deref() == Some("check") && s.original == "=="));
+
+    // Excerpt from stack/lsp/src/lexer.rt:55-68
+    let lexer = r#"
+fn lex_one(c: char, byte_next: u8) -> bool {
+    if c == '\'' || (c == 'b' && byte_next == b'\'') {
+        true
+    } else {
+        false
+    }
+}
+"#;
+    let lexer_report = scan(lexer, &ScanOptions::default());
+    assert_eq!(lexer_report.empty_fn_bodies, 0);
+    assert!(lexer_report.sites.iter().any(|s| s.original == "||"));
+    assert!(lexer_report.sites.iter().any(|s| s.original == "&&"));
+
+    // Excerpt from stack/foreign/src/webview2.rt:1000-1007
+    let webview = r#"
+fn on_scale(second: usize, w: i32, h: i32) -> bool {
+    let Rect { left, top, right, bottom } = unsafe { *(second as *const Rect) };
+    right - left == w && bottom - top == h
+}
+"#;
+    let webview_report = scan(webview, &ScanOptions::default());
+    assert_eq!(webview_report.empty_fn_bodies, 0);
+    assert_eq!(webview_report.sites.len(), 3);
+}
+
+#[test]
+fn file_level_cfg_test_skips_everything() {
+    let src = "\
+#![cfg(test)]
+fn f(x: usize) -> bool {
+    x < 10
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.sites.is_empty());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.suppressed, 0);
+}
+
+#[test]
+fn inline_suppression_honors_family_and_rejects_empty_reason() {
+    let src = "\
+fn f(a: usize, b: usize) -> bool {
+    let x = a < b && a == b; // mutants: ignore boundary: invariant enforced by caller
+    let y = a > b; // mutants: ignore boundary:
+    let z = a <= b; // mutants: ignore bogus: not a family
+    let w = a != b; // mutants: ignore all: equivalent guard
+    x || y || z || w
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert_eq!(report.suppressed, 2);
+    assert_eq!(report.errors.len(), 2);
+    assert_eq!(report.errors[0].line, 3);
+    assert_eq!(report.errors[0].reason, "empty suppression reason");
+    assert_eq!(report.errors[1].line, 4);
+    assert!(report.errors[1].reason.contains("unknown mutator family"));
+    let kept: Vec<(usize, &str)> = report.sites.iter().map(|s| (s.line, s.original.as_str())).collect();
+    assert_eq!(
+        kept,
+        vec![(2, "&&"), (2, "=="), (3, ">"), (4, "<="), (6, "||"), (6, "||"), (6, "||")]
+    );
+}
+
+#[test]
+fn skip_path_filters_contract_folders_only() {
+    assert!(should_skip_path("stack/crypto/specs/aes.antt", false));
+    assert!(should_skip_path("lemmas/list.antt", false));
+    assert!(should_skip_path("rattle\\library\\proofs\\a.antt", false));
+    assert!(!should_skip_path("stack/crypto/specs/aes.antt", true));
+    assert!(!should_skip_path("stack/inspects/src/lib.rt", false));
+
+    let src = "fn f(x: usize) -> bool { x < 1 }";
+    assert!(scan_file("stack/foo/proofs/a.rt", src, &ScanOptions::default()).sites.is_empty());
+    let mut opts = ScanOptions::default();
+    opts.include_contracts = true;
+    assert_eq!(scan_file("stack/foo/proofs/a.rt", src, &opts).sites.len(), 1);
+}
+
+#[test]
+fn max_depth_stops_safely() {
+    let mut src = String::from("fn deep(x: usize) -> bool { ");
+    for _ in 0..20 {
+        src.push('(');
+    }
+    src.push_str("x < 1");
+    for _ in 0..20 {
+        src.push(')');
+    }
+    src.push_str(" }");
+
+    let mut opts = ScanOptions::default();
+    opts.max_depth = 8;
+    let report = scan(&src, &opts);
+    assert!(report.truncated_depth);
+    assert!(report.sites.is_empty());
+}
+
+#[test]
+fn apply_patch_and_json_roundtrip() {
+    let src = "fn f(x: usize) -> bool {\n    let _s = \"a\\tb\";\n    x < 10\n}\n";
+    let report = scan(src, &ScanOptions::default());
+    assert_eq!(report.sites.len(), 1);
+    let patched = apply_patch(src, &report.sites[0]).unwrap();
+    assert_eq!(patched, "fn f(x: usize) -> bool {\n    let _s = \"a\\tb\";\n    x <= 10\n}\n");
+    assert!(apply_patch("fn f() {}", &report.sites[0]).is_err());
+    // Same byte length as `src`, but original operator differs at `site.start..site.end`.
+    assert!(apply_patch("fn f(x: usize) -> bool {\n    let _s = \"a\\tb\";\n    x > 10\n}\n", &report.sites[0]).is_err());
+
+    let json = to_json(&report);
+    assert!(json.starts_with(
+        "{\"schema_version\":1,\"suppressed\":0,\"empty_fn_bodies\":0,\"truncated_depth\":false,\"sites\":["
+    ));
+    assert!(json.contains("\"family\":\"boundary\""));
+    assert!(json.contains("\"original\":\"<\""));
+    assert!(json.contains("\"replacement\":\"<=\""));
+    assert!(json.contains("\"enclosing_fn\":\"f\""));
+    assert!(json.ends_with("],\"errors\":[]}"));
+}
+
+#[test]
+fn json_escapes_control_chars_and_quotes() {
+    let src = "fn f(x: usize) -> bool { x < 1 // mutants: ignore \"bad\tword\":\n}\n";
+    let report = scan(src, &ScanOptions::default());
+    assert_eq!(report.errors.len(), 1);
+    let json = to_json(&report);
+    assert!(json.contains("\\\"bad\\tword\\\""));
+}
+
+#[test]
+fn handles_let_chains_const_generics_cfg_test_multi_block_and_empty_bodies() {
+    let src = "\
+fn empty() {}
+
+fn let_chain_and_const_generics(opt: Option<usize>, a: bool, b: bool) -> bool {
+    let _g = g::<{ 1 == 1 }>();
+    let _v: Vec<bool>=vec![a == b];
+    let _n: Vec<Vec<bool>>=vec![vec![a != b]];
+    let _: S<{ 2 == 2 }> = S;
+    if let Some(v) = opt && v > 0 {
+        return v == 1;
+    }
+    false
+}
+
+fn with_nested_cfg_test(q: bool, n: usize, x: usize) -> bool {
+    #[cfg(test)]
+    fn inner() -> bool
+        ensures { result == true }
+    {
+        n == n
+    }
+    #[cfg(test)]
+    let _z = if q { 1 } else { n < 2 };
+    x == 7
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.empty_fn_bodies, 1);
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("==", Some("let_chain_and_const_generics")),
+            ("!=", Some("let_chain_and_const_generics")),
+            (">", Some("let_chain_and_const_generics")),
+            ("==", Some("let_chain_and_const_generics")),
+            ("==", Some("with_nested_cfg_test")),
+        ]
+    );
+}
+
+#[test]
+fn handles_turbofish_const_lt_and_cfg_test_contract_named_fn() {
+    let src = "\
+fn g<const B: bool>() -> bool { B }
+fn f() -> bool { g::<{ 1 < 2 }>() == true }
+#[cfg(test)]
+fn writes() {}
+fn live(x: u8) -> bool { x == 1 }
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(found, vec![("==", Some("f")), ("==", Some("live"))]);
+}
+
+#[test]
+fn handles_const_extern_fn_and_nested_match_guards() {
+    let src = "\
+const extern \"C\" fn f(x: u8) -> bool { x == 0 }
+#[cfg(test)]
+const extern \"C\" fn writes() -> bool { true }
+fn guards(x: u8) -> bool {
+    match x {
+        v if (v < 3) => v == 2,
+        v if { v > 5 } => v == 6,
+        _ => false,
+    }
+}
+fn live(x: u8) -> bool { x == 1 }
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("==", Some("f")),
+            ("==", Some("guards")),
+            ("==", Some("guards")),
+            ("==", Some("live")),
+        ]
+    );
+}
+
+#[test]
+fn handles_closure_contracts_cfg_test_arms_fields_and_let_chains() {
+    let src = "\
+fn closure_with_contract(n: u8, x: u8) -> bool {
+    let _f = || requires { n.old < 255 } ensures { n.new == 1 } { x == 2 };
+    x > 0
+}
+
+fn cfg_test_block_arm_and_struct_literal(e: E, a: u8, b: u8) -> bool {
+    let _s = S {
+        #[cfg(test)]
+        n: if a < b { 0 } else { 1 },
+        ok: a == b,
+    };
+    match e {
+        #[cfg(test)]
+        E::T => { a != b }
+        E::U => a >= b,
+    }
+}
+
+fn let_chains_and_match_let_guard(s: S, o: Option<u8>, a: bool, b: bool, c: bool, d: bool) -> bool {
+    if let S { x } = s && x == 1 {
+        return true;
+    }
+    if a && b && let Some(v) = o {
+        return v > 0;
+    }
+    match o {
+        Some(v) if let Some(w) = g(v) => a && b,
+        _ => c && d,
+    }
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("==", Some("closure_with_contract")),
+            (">", Some("closure_with_contract")),
+            ("==", Some("cfg_test_block_arm_and_struct_literal")),
+            (">=", Some("cfg_test_block_arm_and_struct_literal")),
+            ("==", Some("let_chains_and_match_let_guard")),
+            (">", Some("let_chains_and_match_let_guard")),
+            ("&&", Some("let_chains_and_match_let_guard")),
+            ("&&", Some("let_chains_and_match_let_guard")),
+        ]
+    );
+}
+
+#[test]
+fn keeps_clause_named_conditions_and_earlier_if_live() {
+    let src = "\
+fn clause_words_as_values(a: bool, b: bool, c: bool, n: u8, canceled: bool, spec: bool, always: u8, e: Option<u8>, x: u8, y: u8) -> bool {
+    if !canceled {
+        let _ = x == y;
+    }
+    if a && spec {
+        let _ = x == y;
+    }
+    if a || spec {
+        let _ = x == y;
+    }
+    if n == always {
+        let _ = x == y;
+    }
+    for v in &spec {
+        let _ = v == y;
+    }
+    if a && b {
+        f();
+    }
+    if c && let Some(d) = e {
+        return d == y;
+    }
+    let _g = |m: u8| -> bool requires { m < 10 } { m == 1 };
+    false
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    let found: Vec<&str> = report.sites.iter().map(|s| s.original.as_str()).collect();
+    assert_eq!(
+        found,
+        vec!["==", "&&", "==", "||", "==", "==", "==", "==", "&&", "==", "=="]
+    );
+}
+
+#[test]
+fn skips_cfg_test_pub_vis_and_keeps_ghost_values_and_contract_named_types_live() {
+    let src = "\
+fn outer_with_pub_vis_cfg_test(x: usize) -> bool {
+    #[cfg(test)]
+    pub(crate) fn writes(x: usize) -> bool
+        requires { x < 10 }
+    {
+        x == 0
+    }
+    #[cfg(test)]
+    pub(crate) fn unit_writes(x: usize) -> ()
+        requires { x < 10 }
+    {
+        x == 0
+    }
+    #[cfg(test)]
+    pub(crate) const X: bool = S { a: 1 }.a == 1;
+    #[cfg(test)]
+    ghost Hidden: { Type } = { 1 == 1 };
+    let _ = writes(x) || X;
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn top_level_writes(x: usize) -> bool
+    requires { x < 10 }
+{
+    x == 0
+}
+
+fn ghost_value(ghost: bool, x: usize) -> bool {
+    ghost { from std.List use [] };
+    ghost Value = { List ℕ };
+    ghost Sized: { Type } = { 1 == 1 };
+    if ghost {
+        return x == 1;
+    }
+    ghost && x == 2
+}
+
+fn unit_tuple_array_slice_and_where_contracts(x: u8) -> ()
+    requires { x < 1 }
+{
+    x == 0
+}
+
+fn tuple_ret_contract(x: u8) -> (u8, u8)
+    requires { x < 2 }
+{
+    (x == 1, x)
+}
+
+fn array_ret_contract(x: u8) -> [u8; 4]
+    requires { x < 4 }
+{
+    [x == 2; 4]
+}
+
+fn slice_ret_contract(x: u8) -> &[u8]
+    requires { x < 5 }
+{
+    x == 3
+}
+
+fn where_fn_lifetime_and_comma_contracts<'a, 'b, T>(x: u8) -> bool
+where
+    T: Fn(u8) -> () + 'static,
+    'a: 'b,
+    requires { x < 6 }
+{
+    x == 4
+}
+
+fn inner_cfg_test_fn(x: u8) -> bool {
+    #![cfg(test)]
+    x == 1
+}
+
+fn directive_inside_closure_contract(x: u8) -> bool {
+    let _g = || requires { // mutants: ignore bogus: why
+        x == 1
+    } { x == 2 };
+    _g()
+}
+
+fn return_type_named_spec(x: u8) -> spec {
+    x == 1
+}
+
+fn return_type_named_spec_with_contract(x: u8) -> spec
+    requires { x < 9 }
+{
+    x == 2
+}
+
+fn bound_named_always<T>(x: T) -> bool
+where
+    T: Eq + always Foo,
+{
+    x == x
+}
+
+fn ref_lifetime_named_spec<'a>(x: u8) -> &'a spec {
+    x == 5
+}
+
+fn ref_lifetime_mut_named_always<'a>(x: u8) -> &'a mut always {
+    x == 6
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.empty_fn_bodies, 0);
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("||", Some("outer_with_pub_vis_cfg_test")),
+            ("==", Some("ghost_value")),
+            ("&&", Some("ghost_value")),
+            ("==", Some("ghost_value")),
+            ("==", Some("unit_tuple_array_slice_and_where_contracts")),
+            ("==", Some("tuple_ret_contract")),
+            ("==", Some("array_ret_contract")),
+            ("==", Some("slice_ret_contract")),
+            ("==", Some("where_fn_lifetime_and_comma_contracts")),
+            ("==", Some("directive_inside_closure_contract")),
+            ("==", Some("return_type_named_spec")),
+            ("==", Some("return_type_named_spec_with_contract")),
+            ("==", Some("bound_named_always")),
+            ("==", Some("ref_lifetime_named_spec")),
+            ("==", Some("ref_lifetime_mut_named_always")),
+        ]
+    );
+}

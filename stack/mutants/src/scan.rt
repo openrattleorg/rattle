@@ -1,0 +1,2334 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Syntax-aware tokenizer, skip-zone tracker, and Tier 1 mutant emitter for `stack/mutants`.
+
+use crate::{Family, MutantSite, ScanOptions, ScanReport, SuppressionError};
+
+/// Token class preserved by the byte-aligned lexer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TokKind {
+    Ident(String),
+    Literal,
+    Lifetime,
+    Attr { inner: bool, cfg_test: bool },
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Shr,
+    ShrEq,
+    EqEq,
+    Ne,
+    AndAnd,
+    OrOr,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Semi,
+    Comma,
+    Colon,
+    ColonColon,
+    FatArrow,
+    Arrow,
+    Pipe,
+    Bang,
+    Eq,
+    Question,
+    Dot,
+    Other,
+}
+
+/// One lexed token with exact byte span and 1-based location.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Token {
+    kind: TokKind,
+    start: usize,
+    end: usize,
+    line: usize,
+    col: usize,
+}
+
+/// Parsed `// mutants: ignore ...` comment captured beside token order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Directive {
+    line: usize,
+    token_pos: usize,
+    raw: String,
+    result: Result<Option<Family>, String>,
+}
+
+/// Kind of open brace frame on the parser stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BraceKind {
+    FnBody,
+    Block,
+    Match,
+    MatchArmBlock,
+    TypeDef,
+    ExternBlock,
+    ContractSkip,
+    ClosureContractSkip,
+    GhostSkip,
+    DeclSkip,
+    Module,
+}
+
+/// Active brace frame tracked during discovery.
+#[derive(Clone, Debug)]
+struct BraceFrame {
+    kind: BraceKind,
+    enclosing_fn: Option<String>,
+    in_pattern: bool,
+    has_active_token: bool,
+    skipped_inner: bool,
+    paren_base: usize,
+    bracket_base: usize,
+}
+
+/// Terminator mode for an active `#[cfg(test)]` skip span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipMode {
+    ItemOrStmt,
+    LetOrSemi,
+    FnItem,
+    FieldOrArm,
+}
+
+/// Active `#[cfg(test)]` skip span measured relative to its starting delimiter depths.
+#[derive(Clone, Copy, Debug)]
+struct SkipItem {
+    brace_base: usize,
+    paren_base: usize,
+    bracket_base: usize,
+    mode: SkipMode,
+    saw_brace: bool,
+    saw_fat_arrow: bool,
+    body_brace: bool,
+    fn_sig: FnSigTracker,
+    target_pending: bool,
+    after_pub: bool,
+    in_pub_vis: bool,
+}
+
+/// Result of feeding one token into [`FnSigTracker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FnSigEvent {
+    Continue,
+    OpenContract,
+    OpenBody,
+    Ended,
+}
+
+/// Tracks a function signature from `fn` through its name, generics, and contract clauses.
+#[derive(Clone, Copy, Debug)]
+struct FnSigTracker {
+    paren_base: usize,
+    bracket_base: usize,
+    angle_depth: usize,
+    expect_name: bool,
+    saw_params: bool,
+    expect_type_head: bool,
+    pending_contract_brace: bool,
+}
+
+impl FnSigTracker {
+    /// Starts tracking a function signature right after the `fn` keyword.
+    fn new(paren_base: usize, bracket_base: usize) -> Self {
+        Self {
+            paren_base,
+            bracket_base,
+            angle_depth: 0,
+            expect_name: true,
+            saw_params: false,
+            expect_type_head: false,
+            pending_contract_brace: false,
+        }
+    }
+
+    /// Advances signature tracking by one token and reports contract, body, or semicolon boundaries.
+    fn step(
+        &mut self,
+        tokens: &[Token],
+        bytes: &[u8],
+        idx: usize,
+        paren_depth: usize,
+        bracket_depth: usize,
+    ) -> FnSigEvent {
+        let Some(tok) = tokens.get(idx) else {
+            return FnSigEvent::Continue;
+        };
+        let at_base = paren_depth == self.paren_base && bracket_depth == self.bracket_base;
+        if self.expect_name {
+            self.expect_name = false;
+            return FnSigEvent::Continue;
+        }
+        if let TokKind::Ident(word) = &tok.kind {
+            if at_base && self.angle_depth == 0 {
+                if self.expect_type_head {
+                    if !matches!(word.as_str(), "dyn" | "impl" | "mut" | "const" | "raw") {
+                        self.expect_type_head = false;
+                    }
+                    return FnSigEvent::Continue;
+                }
+                if word == "where" {
+                    self.expect_type_head = true;
+                    return FnSigEvent::Continue;
+                }
+            }
+            if self.saw_params {
+                if at_base && self.angle_depth == 0 && starts_contract_clause(tokens, idx) {
+                    self.pending_contract_brace = true;
+                }
+            }
+            return FnSigEvent::Continue;
+        }
+        if tok.kind == TokKind::RParen
+            && self.angle_depth == 0
+            && paren_depth == self.paren_base + 1
+            && bracket_depth == self.bracket_base
+        {
+            self.saw_params = true;
+            self.expect_type_head = false;
+            return FnSigEvent::Continue;
+        }
+        if tok.kind == TokKind::RBracket
+            && self.angle_depth == 0
+            && paren_depth == self.paren_base
+            && bracket_depth == self.bracket_base + 1
+        {
+            self.expect_type_head = false;
+            return FnSigEvent::Continue;
+        }
+        match tok.kind {
+            TokKind::Lt if at_base => {
+                self.angle_depth += 1;
+                FnSigEvent::Continue
+            }
+            TokKind::Gt if at_base => {
+                self.angle_depth = self.angle_depth.saturating_sub(1);
+                if self.angle_depth == 0 {
+                    self.expect_type_head = false;
+                }
+                FnSigEvent::Continue
+            }
+            TokKind::Shr if at_base => {
+                self.angle_depth = self.angle_depth.saturating_sub(2);
+                if self.angle_depth == 0 {
+                    self.expect_type_head = false;
+                }
+                FnSigEvent::Continue
+            }
+            TokKind::Arrow | TokKind::Colon | TokKind::ColonColon
+                if at_base && self.angle_depth == 0 =>
+            {
+                self.expect_type_head = true;
+                FnSigEvent::Continue
+            }
+            TokKind::Comma if at_base && self.angle_depth == 0 => {
+                let next_is_contract = starts_contract_clause(tokens, idx + 1)
+                    && !matches!(tokens.get(idx + 2).map(|t| &t.kind), Some(TokKind::Colon | TokKind::Lt));
+                self.expect_type_head = !next_is_contract;
+                FnSigEvent::Continue
+            }
+            TokKind::Other if at_base && self.angle_depth == 0 && bytes.get(tok.start) == Some(&b'+') => {
+                self.expect_type_head = true;
+                FnSigEvent::Continue
+            }
+            TokKind::Lifetime if at_base && self.angle_depth == 0 => {
+                // Keep `expect_type_head` for `&'a spec` / `&'a mut spec`, while clearing after `+ 'static` or `'a: 'b`.
+                let after_ref = idx > 0
+                    && tokens.get(idx - 1).map_or(false, |t| {
+                        t.kind == TokKind::Other && bytes.get(t.start) == Some(&b'&')
+                    });
+                if !after_ref {
+                    self.expect_type_head = false;
+                }
+                FnSigEvent::Continue
+            }
+            TokKind::Bang | TokKind::Literal if at_base && self.angle_depth == 0 => {
+                self.expect_type_head = false;
+                FnSigEvent::Continue
+            }
+            TokKind::LBrace => {
+                if self.pending_contract_brace || self.angle_depth > 0 || !at_base {
+                    self.pending_contract_brace = false;
+                    FnSigEvent::OpenContract
+                } else {
+                    FnSigEvent::OpenBody
+                }
+            }
+            TokKind::Semi if at_base && self.angle_depth == 0 => FnSigEvent::Ended,
+            _ => FnSigEvent::Continue,
+        }
+    }
+}
+
+/// Returns true when `ch` can start a Rust/Rattle identifier (including Unicode letters).
+fn is_ident_start_char(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_'
+}
+
+/// Returns true when `ch` can continue a Rust/Rattle identifier (including Unicode alphanumeric).
+fn is_ident_cont_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Advances `(line, col)` over one byte slice while counting UTF-8 scalar columns.
+fn advance_pos(bytes: &[u8], from: usize, to: usize, line: &mut usize, col: &mut usize) {
+    let mut i = from;
+    while i < to {
+        if bytes[i] == b'\n' {
+            *line += 1;
+            *col = 1;
+        } else if (bytes[i] & 0xC0) != 0x80 {
+            *col += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Returns true only when `attr_text` is a top-level `#[cfg(test)]` or `#![cfg(test)]` attribute.
+fn is_cfg_test_attr(attr_text: &str) -> bool {
+    let inner = if let Some(rest) = attr_text.strip_prefix("#![") {
+        rest
+    } else if let Some(rest) = attr_text.strip_prefix("#[") {
+        rest
+    } else {
+        return false;
+    };
+    let Some(body) = inner.strip_suffix(']') else {
+        return false;
+    };
+    let trimmed = body.trim();
+    let Some(after_cfg) = trimmed.strip_prefix("cfg") else {
+        return false;
+    };
+    let after_ws = after_cfg.trim_start();
+    let Some(after_open) = after_ws.strip_prefix('(') else {
+        return false;
+    };
+    let Some(args) = after_open.strip_suffix(')') else {
+        return false;
+    };
+    let arg = args.trim();
+    arg == "test" || arg.strip_suffix(',').is_some_and(|head| head.trim() == "test")
+}
+
+/// Parses a `//` comment line if it starts with `mutants:`.
+fn parse_directive(comment: &str, line: usize, token_pos: usize) -> Option<Directive> {
+    let trimmed = comment.trim_start();
+    let rest = trimmed.strip_prefix("mutants:")?;
+    let raw = trimmed.trim_end().to_string();
+    let after_kw = rest.trim_start();
+    let Some(after_ignore) = after_kw.strip_prefix("ignore") else {
+        return Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Err("expected 'ignore FAMILY: REASON' after 'mutants:'".to_string()),
+        });
+    };
+    if let Some(first) = after_ignore.chars().next() {
+        if !first.is_ascii_whitespace() && first != ':' {
+            return Some(Directive {
+                line,
+                token_pos,
+                raw,
+                result: Err("expected whitespace or ':' after 'ignore'".to_string()),
+            });
+        }
+    }
+    let body = after_ignore.trim_start();
+    let Some(colon) = body.find(':') else {
+        return Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Err("missing ': REASON' in mutants ignore directive".to_string()),
+        });
+    };
+    let family_text = body[..colon].trim();
+    let reason = body[colon + 1..].trim();
+    if family_text.is_empty() {
+        return Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Err("missing mutator family in mutants ignore directive".to_string()),
+        });
+    }
+    if reason.is_empty() {
+        return Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Err("empty suppression reason".to_string()),
+        });
+    }
+    if family_text == "all" {
+        return Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Ok(None),
+        });
+    }
+    match Family::from_name(family_text) {
+        Some(family) => Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Ok(Some(family)),
+        }),
+        None => Some(Directive {
+            line,
+            token_pos,
+            raw,
+            result: Err(format!("unknown mutator family '{family_text}'")),
+        }),
+    }
+}
+
+/// Scans past a normal quoted string starting at the opening `"`.
+fn scan_quoted(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Scans past a raw string whose opening `"` sits at `quote` with `hashes` leading `#`.
+fn scan_raw_string(bytes: &[u8], quote: usize, hashes: usize) -> usize {
+    let mut i = quote + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched = 0;
+            while matched < hashes && i + 1 + matched < bytes.len() && bytes[i + 1 + matched] == b'#' {
+                matched += 1;
+            }
+            if matched == hashes {
+                return i + 1 + hashes;
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// If `start` begins a raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`), returns its end offset.
+fn try_scan_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let b = *bytes.get(start)?;
+    let mut j = if b == b'r' {
+        start + 1
+    } else if (b == b'b' || b == b'c') && bytes.get(start + 1) == Some(&b'r') {
+        start + 2
+    } else {
+        return None;
+    };
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'"' {
+        Some(scan_raw_string(bytes, j, hashes))
+    } else {
+        None
+    }
+}
+
+/// Scans past a nested block comment starting at `/*`.
+fn scan_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i + 1 < bytes.len() && depth > 0 {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if depth > 0 {
+        bytes.len()
+    } else {
+        i
+    }
+}
+
+/// Returns the end offset if `start` begins a char literal (`'a'`, `'\''`, `'\n'`, `'\u{..}'`).
+fn try_scan_char(bytes: &[u8], start: usize) -> Option<usize> {
+    if start + 2 >= bytes.len() {
+        return None;
+    }
+    if bytes[start + 1] == b'\\' {
+        let esc = bytes[start + 2];
+        // Consume the escaped byte before searching for the closing quote so '\'' does not stop early.
+        let mut j = if esc == b'x' || esc == b'u' {
+            start + 3
+        } else if start + 3 < bytes.len() && bytes[start + 3] == b'\'' {
+            return Some(start + 4);
+        } else {
+            return None;
+        };
+        while j < bytes.len() && j <= start + 12 {
+            if bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            if bytes[j] == b'\n' {
+                return None;
+            }
+            j += 1;
+        }
+        return None;
+    }
+    let first = bytes[start + 1];
+    if first == b'\'' || first == b'\n' {
+        return None;
+    }
+    let char_len = if (first & 0x80) == 0 {
+        1
+    } else if (first & 0xE0) == 0xC0 {
+        2
+    } else if (first & 0xF0) == 0xE0 {
+        3
+    } else {
+        4
+    };
+    let close = start + 1 + char_len;
+    if close < bytes.len() && bytes[close] == b'\'' {
+        Some(close + 1)
+    } else {
+        None
+    }
+}
+
+/// Scans past a `#[...]` or `#![...]` attribute starting at `#`, including raw strings and char literals.
+fn scan_attr(bytes: &[u8], start: usize, inner: bool) -> usize {
+    let mut i = start + if inner { 3 } else { 2 };
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i = scan_block_comment(bytes, i);
+        } else if let Some(end) = try_scan_raw_string(bytes, i) {
+            i = end;
+        } else if (bytes[i] == b'b' || bytes[i] == b'c') && bytes.get(i + 1) == Some(&b'"') {
+            i = scan_quoted(bytes, i + 1);
+        } else if bytes[i] == b'"' {
+            i = scan_quoted(bytes, i);
+        } else if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+            if let Some(end) = try_scan_char(bytes, i + 1) {
+                i = end;
+            } else {
+                i += 1;
+            }
+        } else if bytes[i] == b'\'' {
+            if let Some(end) = try_scan_char(bytes, i) {
+                i = end;
+            } else {
+                i += 1;
+            }
+        } else if bytes[i] == b'[' {
+            depth += 1;
+            i += 1;
+        } else if bytes[i] == b']' {
+            depth -= 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Lexes an identifier starting at `start` (Unicode-aware), returning its byte end offset.
+fn scan_ident_end(source: &str, start: usize) -> usize {
+    let mut end = start;
+    for (rel, ch) in source[start..].char_indices() {
+        let ok = if rel == 0 {
+            is_ident_start_char(ch)
+        } else {
+            is_ident_cont_char(ch)
+        };
+        if !ok {
+            break;
+        }
+        end = start + rel + ch.len_utf8();
+    }
+    end
+}
+
+/// Lexes `source` into byte-aligned tokens and inline suppression directives.
+fn lex(source: &str) -> (Vec<Token>, Vec<Directive>) {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut directives = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            advance_pos(bytes, start, i, &mut line, &mut col);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            let comment_line = line;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            let comment = &source[start + 2..i];
+            if let Some(dir) = parse_directive(comment, comment_line, tokens.len()) {
+                directives.push(dir);
+            }
+            advance_pos(bytes, start, i, &mut line, &mut col);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let end = scan_block_comment(bytes, i);
+            advance_pos(bytes, i, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let start = i;
+            let tok_line = line;
+            let tok_col = col;
+            let end = scan_attr(bytes, i, false);
+            let cfg_test = is_cfg_test_attr(&source[start..end]);
+            tokens.push(Token {
+                kind: TokKind::Attr { inner: false, cfg_test },
+                start,
+                end,
+                line: tok_line,
+                col: tok_col,
+            });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        if b == b'#' && i + 2 < bytes.len() && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+            let start = i;
+            let tok_line = line;
+            let tok_col = col;
+            let end = scan_attr(bytes, i, true);
+            let cfg_test = is_cfg_test_attr(&source[start..end]);
+            tokens.push(Token {
+                kind: TokKind::Attr { inner: true, cfg_test },
+                start,
+                end,
+                line: tok_line,
+                col: tok_col,
+            });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        // Raw identifiers: `r#type`, `r#match` (must come before raw strings).
+        if b == b'r' && bytes.get(i + 1) == Some(&b'#') {
+            if let Some(ch) = source.get(i + 2..).and_then(|s| s.chars().next()) {
+                if is_ident_start_char(ch) {
+                    let start = i;
+                    let end = scan_ident_end(source, i + 2);
+                    let text = source[start..end].to_string();
+                    tokens.push(Token { kind: TokKind::Ident(text), start, end, line, col });
+                    advance_pos(bytes, start, end, &mut line, &mut col);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#.
+        if let Some(end) = try_scan_raw_string(bytes, i) {
+            let start = i;
+            tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        // Byte/C string or byte char literal.
+        if (b == b'b' || b == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            let start = i;
+            let end = scan_quoted(bytes, i + 1);
+            tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        if b == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            if let Some(end) = try_scan_char(bytes, i + 1) {
+                let start = i;
+                tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+                advance_pos(bytes, start, end, &mut line, &mut col);
+                i = end;
+                continue;
+            }
+        }
+        if b == b'"' {
+            let start = i;
+            let end = scan_quoted(bytes, i);
+            tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+        if b == b'\'' {
+            if let Some(end) = try_scan_char(bytes, i) {
+                let start = i;
+                tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+                advance_pos(bytes, start, end, &mut line, &mut col);
+                i = end;
+                continue;
+            }
+            if let Some(ch) = source.get(i + 1..).and_then(|s| s.chars().next()) {
+                if is_ident_start_char(ch) {
+                    let start = i;
+                    let end = scan_ident_end(source, i + 1);
+                    tokens.push(Token { kind: TokKind::Lifetime, start, end, line, col });
+                    advance_pos(bytes, start, end, &mut line, &mut col);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = source[i..].chars().next() {
+            if is_ident_start_char(ch) {
+                let start = i;
+                let end = scan_ident_end(source, i);
+                let text = source[start..end].to_string();
+                tokens.push(Token { kind: TokKind::Ident(text), start, end, line, col });
+                advance_pos(bytes, start, end, &mut line, &mut col);
+                i = end;
+                continue;
+            }
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            let mut end = i + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'.') {
+                if bytes[end] == b'.' && end + 1 < bytes.len() && bytes[end + 1] == b'.' {
+                    break;
+                }
+                end += 1;
+            }
+            tokens.push(Token { kind: TokKind::Literal, start, end, line, col });
+            advance_pos(bytes, start, end, &mut line, &mut col);
+            i = end;
+            continue;
+        }
+
+        // Greedy multi-character punctuation.
+        let rest = &bytes[i..];
+        let (kind, len) = if rest.starts_with(b">>=") {
+            (TokKind::ShrEq, 3)
+        } else if rest.starts_with(b"<<=") || rest.starts_with(b"..=") {
+            (TokKind::Other, 3)
+        } else if rest.starts_with(b"==") {
+            if rest.len() >= 3 && rest[2] == b'=' {
+                (TokKind::Other, 3)
+            } else {
+                (TokKind::EqEq, 2)
+            }
+        } else if rest.starts_with(b"!=") {
+            if rest.len() >= 3 && rest[2] == b'=' {
+                (TokKind::Other, 3)
+            } else {
+                (TokKind::Ne, 2)
+            }
+        } else if rest.starts_with(b"<=") {
+            (TokKind::Le, 2)
+        } else if rest.starts_with(b">=") {
+            (TokKind::Ge, 2)
+        } else if rest.starts_with(b"&&") {
+            (TokKind::AndAnd, 2)
+        } else if rest.starts_with(b"||") {
+            (TokKind::OrOr, 2)
+        } else if rest.starts_with(b">>") {
+            (TokKind::Shr, 2)
+        } else if rest.starts_with(b"<<") || rest.starts_with(b"..") {
+            (TokKind::Other, 2)
+        } else if rest.starts_with(b"->") {
+            (TokKind::Arrow, 2)
+        } else if rest.starts_with(b"=>") {
+            (TokKind::FatArrow, 2)
+        } else if rest.starts_with(b"::") {
+            (TokKind::ColonColon, 2)
+        } else if rest.starts_with(b"+=")
+            || rest.starts_with(b"-=")
+            || rest.starts_with(b"*=")
+            || rest.starts_with(b"/=")
+            || rest.starts_with(b"%=")
+            || rest.starts_with(b"&=")
+            || rest.starts_with(b"|=")
+            || rest.starts_with(b"^=")
+        {
+            (TokKind::Other, 2)
+        } else {
+            let single = match b {
+                b'<' => TokKind::Lt,
+                b'>' => TokKind::Gt,
+                b'{' => TokKind::LBrace,
+                b'}' => TokKind::RBrace,
+                b'(' => TokKind::LParen,
+                b')' => TokKind::RParen,
+                b'[' => TokKind::LBracket,
+                b']' => TokKind::RBracket,
+                b';' => TokKind::Semi,
+                b',' => TokKind::Comma,
+                b':' => TokKind::Colon,
+                b'!' => TokKind::Bang,
+                b'=' => TokKind::Eq,
+                b'|' => TokKind::Pipe,
+                b'?' => TokKind::Question,
+                b'.' => TokKind::Dot,
+                _ => TokKind::Other,
+            };
+            let step = if (b & 0x80) == 0 {
+                1
+            } else if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else {
+                4
+            };
+            (single, step.min(bytes.len() - i))
+        };
+        tokens.push(Token { kind, start: i, end: i + len, line, col });
+        advance_pos(bytes, i, i + len, &mut line, &mut col);
+        i += len;
+    }
+
+    (tokens, directives)
+}
+
+/// Returns true when a token can end an expression, distinguishing binary operators from prefix forms.
+fn can_end_expr(kind: &TokKind) -> bool {
+    match kind {
+        TokKind::Literal | TokKind::RParen | TokKind::RBracket | TokKind::RBrace | TokKind::Question => true,
+        TokKind::Ident(word) => !matches!(
+            word.as_str(),
+            "let"
+                | "return"
+                | "if"
+                | "else"
+                | "while"
+                | "for"
+                | "in"
+                | "match"
+                | "loop"
+                | "as"
+                | "ref"
+                | "mut"
+                | "move"
+                | "async"
+                | "const"
+                | "static"
+                | "unsafe"
+                | "break"
+                | "continue"
+                | "where"
+                | "pub"
+                | "fn"
+        ),
+        _ => false,
+    }
+}
+
+/// Returns true when tokens after `const` introduce a function (`const [unsafe] [extern ["ABI"]] fn`).
+fn const_starts_fn(tokens: &[Token], mut i: usize) -> bool {
+    if matches!(tokens.get(i).map(|t| &t.kind), Some(TokKind::Ident(w)) if w == "unsafe") {
+        i += 1;
+    }
+    if matches!(tokens.get(i).map(|t| &t.kind), Some(TokKind::Ident(w)) if w == "extern") {
+        i += 1;
+        if matches!(tokens.get(i).map(|t| &t.kind), Some(TokKind::Literal)) {
+            i += 1;
+        }
+    }
+    matches!(tokens.get(i).map(|t| &t.kind), Some(TokKind::Ident(w)) if w == "fn")
+}
+
+/// Returns true when `tokens[idx]` starts a Rattle `ghost` declaration (`ghost {`, `ghost Name: {`, or `ghost Name = {`).
+fn starts_ghost_decl(tokens: &[Token], idx: usize) -> bool {
+    match tokens.get(idx + 1).map(|t| &t.kind) {
+        Some(TokKind::LBrace) => true,
+        Some(TokKind::Ident(_)) => matches!(
+            tokens.get(idx + 2).map(|t| &t.kind),
+            Some(TokKind::Colon | TokKind::Eq)
+        ),
+        _ => false,
+    }
+}
+
+/// Returns true when the innermost `Match` frame inside the current function is still in its pattern/guard.
+fn in_active_match_pattern(frames: &[BraceFrame]) -> bool {
+    frames
+        .iter()
+        .rev()
+        .take_while(|f| f.kind != BraceKind::FnBody)
+        .any(|f| f.kind == BraceKind::Match && f.in_pattern)
+}
+
+/// Returns true when the scanner is inside any skipped zone where `// mutants:` directives are ignored.
+fn is_skipped_zone(
+    frames: &[BraceFrame],
+    skip_item_active: bool,
+    in_decl_semi: bool,
+    fn_sig_active: bool,
+    in_decl_header: bool,
+    in_where: bool,
+    in_let_type: bool,
+    skip_macro_active: bool,
+    in_pub_vis: bool,
+    pending_cfg_test: bool,
+    turbofish_active: bool,
+    in_match_pattern: bool,
+    in_closure_params: bool,
+    in_closure_ret: bool,
+    pending_type_def: bool,
+) -> bool {
+    let top_kind = frames.last().map(|f| f.kind);
+    skip_item_active
+        || frames.iter().any(|f| f.skipped_inner)
+        || in_decl_semi
+        || fn_sig_active
+        || in_decl_header
+        || in_where
+        || in_let_type
+        || skip_macro_active
+        || in_pub_vis
+        || pending_cfg_test
+        || turbofish_active
+        || in_match_pattern
+        || in_closure_params
+        || in_closure_ret
+        || pending_type_def
+        || matches!(
+            top_kind,
+            Some(
+                BraceKind::ExternBlock
+                    | BraceKind::TypeDef
+                    | BraceKind::DeclSkip
+                    | BraceKind::ContractSkip
+                    | BraceKind::ClosureContractSkip
+                    | BraceKind::GhostSkip
+            )
+        )
+}
+
+/// Returns true when `tokens[idx]` starts a Rattle contract clause matching `at_clause` in `parser/types.rt`.
+fn starts_contract_clause(tokens: &[Token], idx: usize) -> bool {
+    let Some(TokKind::Ident(word)) = tokens.get(idx).map(|t| &t.kind) else {
+        return false;
+    };
+    if matches!(word.as_str(), "requires" | "ensures" | "ghost") {
+        return true;
+    }
+    let next_kind = tokens.get(idx + 1).map(|t| &t.kind);
+    if word == "for" {
+        return matches!(next_kind, Some(TokKind::Literal));
+    }
+    matches!(word.as_str(), "always" | "canceled" | "panics_only_if" | "spec" | "total_if")
+        && matches!(next_kind, Some(TokKind::LBrace | TokKind::Ident(_)))
+}
+
+/// Returns true when `tokens[idx]` starts a contract clause (`at_clause`) followed by `[name] {`.
+fn starts_closure_contract(tokens: &[Token], idx: usize) -> bool {
+    if !starts_contract_clause(tokens, idx) {
+        return false;
+    }
+    match tokens.get(idx + 1).map(|t| &t.kind) {
+        Some(TokKind::LBrace) => true,
+        Some(TokKind::Ident(_) | TokKind::Literal) => {
+            matches!(tokens.get(idx + 2).map(|t| &t.kind), Some(TokKind::LBrace))
+        }
+        _ => false,
+    }
+}
+
+/// Returns true when a base-depth `&& let` follows `tokens[i]` before the condition ends.
+fn has_let_ahead_in_cond(tokens: &[Token], mut i: usize) -> bool {
+    let mut p = 0usize;
+    let mut b = 0usize;
+    let mut br = 0usize;
+    while let Some(tok) = tokens.get(i) {
+        match tok.kind {
+            TokKind::LParen => p += 1,
+            TokKind::RParen => {
+                if p == 0 {
+                    return false;
+                }
+                p -= 1;
+            }
+            TokKind::LBracket => b += 1,
+            TokKind::RBracket => {
+                if b == 0 {
+                    return false;
+                }
+                b -= 1;
+            }
+            TokKind::LBrace => {
+                if p == 0 && b == 0 && br == 0 {
+                    return false;
+                }
+                br += 1;
+            }
+            TokKind::RBrace => {
+                if br == 0 {
+                    return false;
+                }
+                br -= 1;
+            }
+            TokKind::Semi | TokKind::FatArrow | TokKind::Comma | TokKind::OrOr
+                if p == 0 && b == 0 && br == 0 =>
+            {
+                return false;
+            }
+            TokKind::AndAnd if p == 0 && b == 0 && br == 0 => {
+                if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokKind::Ident(w)) if w == "let") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns true when `options` enables `family`.
+fn family_enabled(options: &ScanOptions, family: Family) -> bool {
+    match family {
+        Family::Boundary => options.enable_boundary,
+        Family::CondNeg => options.enable_cond_neg,
+        Family::EqNeg => options.enable_eq_neg,
+    }
+}
+
+/// Returns `(family, original, replacement)` for a candidate Tier 1 operator token.
+fn mutation_for(
+    tok: &Token,
+    bytes: &[u8],
+    prev: Option<&Token>,
+    next: Option<&Token>,
+    in_turbofish: bool,
+    in_let_chain: bool,
+) -> Option<(Family, &'static str, &'static str)> {
+    // RFC 5954: exclude every operator inside generic argument lists (including const generics).
+    if in_turbofish {
+        return None;
+    }
+    let prev_tok = prev?;
+    if !can_end_expr(&prev_tok.kind) {
+        return None;
+    }
+    match tok.kind {
+        TokKind::Le => Some((Family::Boundary, "<=", "<")),
+        TokKind::Ge => Some((Family::Boundary, ">=", ">")),
+        TokKind::EqEq => Some((Family::EqNeg, "==", "!=")),
+        TokKind::Ne => Some((Family::EqNeg, "!=", "==")),
+        TokKind::AndAnd => {
+            // Avoid mutating let-chain conditions (`if let ... && ...` or `if cond && let ...`).
+            if in_let_chain || matches!(next.map(|t| &t.kind), Some(TokKind::Ident(w)) if w == "let") {
+                return None;
+            }
+            Some((Family::CondNeg, "&&", "||"))
+        }
+        TokKind::OrOr => Some((Family::CondNeg, "||", "&&")),
+        TokKind::Lt | TokKind::Gt => {
+            if matches!(prev_tok.kind, TokKind::ColonColon) {
+                return None;
+            }
+            if matches!(next.map(|t| &t.kind), Some(TokKind::Lifetime)) {
+                return None;
+            }
+            let space_before = tok.start > 0 && bytes[tok.start - 1].is_ascii_whitespace();
+            let space_after = tok.end < bytes.len() && bytes[tok.end].is_ascii_whitespace();
+            if !space_before || !space_after {
+                return None;
+            }
+            if tok.kind == TokKind::Lt {
+                Some((Family::Boundary, "<", "<="))
+            } else {
+                Some((Family::Boundary, ">", ">="))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Marks the innermost enclosing `FnBody` frame as having seen at least one active token.
+fn mark_fn_active(frames: &mut [BraceFrame]) {
+    for frame in frames.iter_mut().rev() {
+        if frame.kind == BraceKind::FnBody {
+            frame.has_active_token = true;
+            return;
+        }
+    }
+}
+
+/// Pops a brace frame and records `empty_fn_bodies` if a live `FnBody` had no active tokens.
+fn pop_frame(frames: &mut Vec<BraceFrame>, report: &mut ScanReport) -> Option<BraceFrame> {
+    let popped = frames.pop()?;
+    if popped.kind == BraceKind::FnBody && !popped.has_active_token && !popped.skipped_inner {
+        report.empty_fn_bodies += 1;
+    }
+    Some(popped)
+}
+
+/// Scans `source` for Tier 1 mutations while respecting skip zones and inline suppressions.
+pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
+    let mut report = ScanReport {
+        sites: Vec::new(),
+        errors: Vec::new(),
+        suppressed: 0,
+        empty_fn_bodies: 0,
+        truncated_depth: false,
+    };
+    let bytes = source.as_bytes();
+    let (tokens, directives) = lex(source);
+
+    let mut frames: Vec<BraceFrame> = Vec::new();
+    let mut skip_item: Option<SkipItem> = None;
+    let mut pending_cfg_test = false;
+    let mut fn_sig: Option<FnSigTracker> = None;
+    let mut pending_fn_name: Option<String> = None;
+    let mut in_decl_header = false;
+    let mut in_decl_semi = false;
+    let mut decl_brace_base = 0usize;
+    let mut decl_paren_base = 0usize;
+    let mut decl_bracket_base = 0usize;
+    let mut pending_extern = false;
+    let mut pending_type_def = false;
+    let mut pending_module = false;
+    let mut pending_ghost = false;
+    let mut in_closure_params = false;
+    let mut after_closure_head = false;
+    let mut in_closure_ret = false;
+    let mut closure_ret_base: Option<(usize, usize, usize)> = None;
+    let mut pending_closure_contract = false;
+    let mut pending_match = false;
+    let mut pending_match_just_seen = false;
+    let mut pending_match_arm_block = false;
+    let mut in_let_stmt = false;
+    let mut in_let_type = false;
+    let mut let_type_angle = 0usize;
+    let mut let_brace_base = 0usize;
+    let mut let_paren_base = 0usize;
+    let mut let_bracket_base = 0usize;
+    let mut let_chain_cond: Option<(usize, usize, usize)> = None;
+    let mut in_cond_let_pat = false;
+    let mut in_where = false;
+    let mut at_stmt_or_item_start = true;
+    let mut in_pub_vis = false;
+    let mut pub_vis_paren_base = 0usize;
+    let mut turbofish_depth = 0usize;
+    let mut skip_macro_depth: Option<(usize, usize, usize)> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut idx = 0usize;
+    let mut dir_idx = 0usize;
+    let mut suppressed_lines: Vec<(usize, Option<Family>)> = Vec::new();
+
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let depth = frames.len() + paren_depth + bracket_depth;
+        if depth > options.max_depth {
+            report.truncated_depth = true;
+            break;
+        }
+
+        let top_skipped_mod = frames.iter().any(|f| f.skipped_inner);
+        let currently_skipped = is_skipped_zone(
+            &frames,
+            skip_item.is_some(),
+            in_decl_semi,
+            fn_sig.is_some(),
+            in_decl_header,
+            in_where,
+            in_let_type,
+            skip_macro_depth.is_some(),
+            in_pub_vis,
+            pending_cfg_test,
+            turbofish_depth > 0,
+            in_active_match_pattern(&frames),
+            in_closure_params,
+            in_closure_ret,
+            pending_type_def,
+        );
+
+        // Evaluate directives positioned right before `tok` using the live skip state.
+        while dir_idx < directives.len() && directives[dir_idx].token_pos <= idx {
+            let dir = &directives[dir_idx];
+            if !currently_skipped {
+                match &dir.result {
+                    Ok(target) => suppressed_lines.push((dir.line, *target)),
+                    Err(reason) => report.errors.push(SuppressionError {
+                        line: dir.line,
+                        raw: dir.raw.clone(),
+                        reason: reason.clone(),
+                    }),
+                }
+            }
+            dir_idx += 1;
+        }
+
+        // Skip `include_str!(...)` and `include_bytes!(...)` payloads.
+        if let Some((b_base, p_base, k_base)) = skip_macro_depth {
+            match tok.kind {
+                TokKind::LBrace => frames.push(BraceFrame {
+                    kind: BraceKind::DeclSkip,
+                    enclosing_fn: None,
+                    in_pattern: false,
+                    has_active_token: false,
+                    skipped_inner: false,
+                    paren_base: paren_depth,
+                    bracket_base: bracket_depth,
+                }),
+                TokKind::RBrace => {
+                    pop_frame(&mut frames, &mut report);
+                }
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
+            if frames.len() == b_base && paren_depth == p_base && bracket_depth == k_base {
+                skip_macro_depth = None;
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Skip `#[cfg(test)]` items, `fn` (with contracts), `let` statements, fields, variants, or match arms.
+        if let Some(sk) = skip_item {
+            let at_base = frames.len() == sk.brace_base
+                && paren_depth == sk.paren_base
+                && bracket_depth == sk.bracket_base;
+            if sk.target_pending && !sk.in_pub_vis && at_base {
+                if let TokKind::Ident(word) = &tok.kind {
+                    if word == "pub" {
+                        if let Some(item) = skip_item.as_mut() {
+                            item.after_pub = true;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(word.as_str(), "unsafe" | "async" | "extern") {
+                        if let Some(item) = skip_item.as_mut() {
+                            item.after_pub = false;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    if let Some(item) = skip_item.as_mut() {
+                        item.after_pub = false;
+                        item.target_pending = false;
+                        if word == "fn" {
+                            item.mode = SkipMode::FnItem;
+                            item.fn_sig = FnSigTracker::new(sk.paren_base, sk.bracket_base);
+                        } else if word == "let" || word == "use" || word == "type" || word == "static" || word == "ghost" {
+                            item.mode = SkipMode::LetOrSemi;
+                        } else if word == "const" {
+                            if const_starts_fn(&tokens, idx + 1) {
+                                // Keep `target_pending` so `unsafe` / `extern "ABI"` are skipped until `fn`.
+                                item.target_pending = true;
+                            } else {
+                                item.mode = SkipMode::LetOrSemi;
+                            }
+                        } else if matches!(
+                            tokens.get(idx + 1).map(|t| &t.kind),
+                            Some(TokKind::Colon | TokKind::Comma)
+                        ) && !matches!(
+                            word.as_str(),
+                            "struct"
+                                | "enum"
+                                | "union"
+                                | "trait"
+                                | "impl"
+                                | "mod"
+                                | "match"
+                                | "if"
+                                | "while"
+                                | "for"
+                                | "loop"
+                                | "return"
+                                | "break"
+                                | "continue"
+                        ) {
+                            // Struct-literal field (`S { #[cfg(test)] n: 0, ok: ... }` or shorthand `n,`).
+                            item.mode = SkipMode::FieldOrArm;
+                        }
+                    }
+                } else if tok.kind == TokKind::LParen && sk.after_pub {
+                    // Keep `target_pending` across `pub(crate)` / `pub(super)` / `pub(in path)`.
+                    if let Some(item) = skip_item.as_mut() {
+                        item.after_pub = false;
+                        item.in_pub_vis = true;
+                    }
+                } else if !matches!(tok.kind, TokKind::Attr { .. } | TokKind::Literal) {
+                    if let Some(item) = skip_item.as_mut() {
+                        item.after_pub = false;
+                        item.target_pending = false;
+                    }
+                }
+            } else if sk.mode == SkipMode::FnItem && frames.len() == sk.brace_base && !sk.body_brace {
+                let event = if let Some(item) = skip_item.as_mut() {
+                    item.fn_sig.step(&tokens, bytes, idx, paren_depth, bracket_depth)
+                } else {
+                    FnSigEvent::Continue
+                };
+                if tok.kind == TokKind::LBrace {
+                    if let Some(item) = skip_item.as_mut() {
+                        if event == FnSigEvent::OpenBody {
+                            item.body_brace = true;
+                            item.saw_brace = true;
+                        }
+                    }
+                    frames.push(BraceFrame {
+                        kind: BraceKind::DeclSkip,
+                        enclosing_fn: None,
+                        in_pattern: false,
+                        has_active_token: false,
+                        skipped_inner: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
+                    idx += 1;
+                    continue;
+                }
+            } else if sk.mode == SkipMode::FieldOrArm && at_base && tok.kind == TokKind::FatArrow {
+                if let Some(item) = skip_item.as_mut() {
+                    item.saw_fat_arrow = true;
+                }
+            }
+            match tok.kind {
+                TokKind::LBrace => {
+                    if let Some(item) = skip_item.as_mut() {
+                        if at_base {
+                            if item.mode == SkipMode::FieldOrArm {
+                                if item.saw_fat_arrow {
+                                    item.saw_brace = true;
+                                }
+                            } else if item.mode != SkipMode::FnItem && item.mode != SkipMode::LetOrSemi {
+                                item.saw_brace = true;
+                            }
+                        }
+                    }
+                    frames.push(BraceFrame {
+                        kind: BraceKind::DeclSkip,
+                        enclosing_fn: None,
+                        in_pattern: false,
+                        has_active_token: false,
+                        skipped_inner: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
+                    idx += 1;
+                    continue;
+                }
+                TokKind::RBrace => {
+                    if at_base {
+                        // Containing delimiter closed; fall through so the parent closes cleanly.
+                        skip_item = None;
+                    } else {
+                        pop_frame(&mut frames, &mut report);
+                        let done = frames.len() == sk.brace_base
+                            && paren_depth == sk.paren_base
+                            && bracket_depth == sk.bracket_base
+                            && match sk.mode {
+                                SkipMode::FnItem => sk.body_brace,
+                                SkipMode::ItemOrStmt => sk.saw_brace,
+                                SkipMode::FieldOrArm => sk.saw_brace && sk.saw_fat_arrow,
+                                SkipMode::LetOrSemi => false,
+                            };
+                        if done {
+                            skip_item = None;
+                            at_stmt_or_item_start = true;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
+                TokKind::LParen => {
+                    paren_depth += 1;
+                    idx += 1;
+                    continue;
+                }
+                TokKind::RParen => {
+                    if at_base {
+                        skip_item = None;
+                    } else {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        if let Some(item) = skip_item.as_mut() {
+                            if item.in_pub_vis && paren_depth == sk.paren_base {
+                                item.in_pub_vis = false;
+                            }
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
+                TokKind::LBracket => {
+                    bracket_depth += 1;
+                    idx += 1;
+                    continue;
+                }
+                TokKind::RBracket => {
+                    if at_base {
+                        skip_item = None;
+                    } else {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        idx += 1;
+                        continue;
+                    }
+                }
+                TokKind::Semi
+                    if at_base && matches!(sk.mode, SkipMode::ItemOrStmt | SkipMode::LetOrSemi | SkipMode::FnItem) =>
+                {
+                    skip_item = None;
+                    at_stmt_or_item_start = true;
+                    idx += 1;
+                    continue;
+                }
+                TokKind::Comma if at_base && sk.mode == SkipMode::FieldOrArm => {
+                    skip_item = None;
+                    at_stmt_or_item_start = true;
+                    idx += 1;
+                    continue;
+                }
+                _ => {
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Skip entire contents of a module carrying `#![cfg(test)]`.
+        if top_skipped_mod {
+            match tok.kind {
+                TokKind::LBrace => frames.push(BraceFrame {
+                    kind: BraceKind::DeclSkip,
+                    enclosing_fn: None,
+                    in_pattern: false,
+                    has_active_token: false,
+                    skipped_inner: false,
+                    paren_base: paren_depth,
+                    bracket_base: bracket_depth,
+                }),
+                TokKind::RBrace => {
+                    pop_frame(&mut frames, &mut report);
+                    at_stmt_or_item_start = true;
+                }
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Inside skipped brace frames (`extern { ... }`, `struct { ... }`, `ContractSkip`, `GhostSkip`, `DeclSkip`).
+        let top_kind = frames.last().map(|f| f.kind);
+        if matches!(
+            top_kind,
+            Some(
+                BraceKind::ExternBlock
+                    | BraceKind::TypeDef
+                    | BraceKind::DeclSkip
+                    | BraceKind::ContractSkip
+                    | BraceKind::ClosureContractSkip
+                    | BraceKind::GhostSkip
+            )
+        ) {
+            // Allow `#[cfg(test)]` inside a `TypeDef` to be tracked as a field skip so it terminates cleanly.
+            if top_kind == Some(BraceKind::TypeDef) {
+                if let TokKind::Attr { inner: false, cfg_test: true } = tok.kind {
+                    skip_item = Some(SkipItem {
+                        brace_base: frames.len(),
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                        mode: SkipMode::FieldOrArm,
+                        saw_brace: false,
+                        saw_fat_arrow: false,
+                        body_brace: false,
+                        fn_sig: FnSigTracker::new(paren_depth, bracket_depth),
+                        target_pending: false,
+                        after_pub: false,
+                        in_pub_vis: false,
+                    });
+                    idx += 1;
+                    continue;
+                }
+            }
+            match tok.kind {
+                TokKind::LBrace => frames.push(BraceFrame {
+                    kind: BraceKind::DeclSkip,
+                    enclosing_fn: None,
+                    in_pattern: false,
+                    has_active_token: false,
+                    skipped_inner: false,
+                    paren_base: paren_depth,
+                    bracket_base: bracket_depth,
+                }),
+                TokKind::RBrace => {
+                    let popped = pop_frame(&mut frames, &mut report).map(|f| f.kind);
+                    if popped == Some(BraceKind::ClosureContractSkip) {
+                        after_closure_head = true;
+                    } else if popped == Some(BraceKind::GhostSkip)
+                        && matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(TokKind::Eq))
+                    {
+                        in_decl_semi = true;
+                        pending_ghost = true;
+                        decl_brace_base = frames.len();
+                        decl_paren_base = paren_depth;
+                        decl_bracket_base = bracket_depth;
+                    } else if popped != Some(BraceKind::ContractSkip) {
+                        at_stmt_or_item_start = true;
+                    }
+                }
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Handle attributes (`#![cfg(test)]` applies to its containing scope; `#[cfg(test)]` to next target).
+        if let TokKind::Attr { inner, cfg_test } = tok.kind {
+            if inner && cfg_test {
+                if frames.is_empty() {
+                    return report;
+                }
+                if let Some(frame) = frames.last_mut() {
+                    frame.skipped_inner = true;
+                }
+            } else if !inner && cfg_test {
+                pending_cfg_test = true;
+            }
+            idx += 1;
+            continue;
+        }
+
+        if pending_cfg_test {
+            pending_cfg_test = false;
+            let is_field_or_arm = matches!(frames.last().map(|f| f.kind), Some(BraceKind::TypeDef | BraceKind::Match));
+            skip_item = Some(SkipItem {
+                brace_base: frames.len(),
+                paren_base: paren_depth,
+                bracket_base: bracket_depth,
+                mode: if is_field_or_arm { SkipMode::FieldOrArm } else { SkipMode::ItemOrStmt },
+                saw_brace: false,
+                saw_fat_arrow: false,
+                body_brace: false,
+                fn_sig: FnSigTracker::new(paren_depth, bracket_depth),
+                target_pending: !is_field_or_arm,
+                after_pub: false,
+                in_pub_vis: false,
+            });
+            continue;
+        }
+
+        // Check `include_str!(...)` and `include_bytes!(...)`.
+        if let TokKind::Ident(word) = &tok.kind {
+            if (word == "include_str" || word == "include_bytes")
+                && matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(TokKind::Bang))
+                && matches!(
+                    tokens.get(idx + 2).map(|t| &t.kind),
+                    Some(TokKind::LParen | TokKind::LBracket | TokKind::LBrace)
+                )
+            {
+                skip_macro_depth = Some((frames.len(), paren_depth, bracket_depth));
+                idx += 2;
+                continue;
+            }
+        }
+
+        // Handle declaration statements skipped up to `;` (or closing parent delimiter).
+        if in_decl_semi {
+            let at_base = frames.len() == decl_brace_base
+                && paren_depth == decl_paren_base
+                && bracket_depth == decl_bracket_base;
+            match tok.kind {
+                TokKind::LBrace => {
+                    if pending_ghost && at_base {
+                        pending_ghost = false;
+                        in_decl_semi = false;
+                        frames.push(BraceFrame {
+                            kind: BraceKind::GhostSkip,
+                            enclosing_fn: None,
+                            in_pattern: false,
+                            has_active_token: false,
+                            skipped_inner: false,
+                            paren_base: paren_depth,
+                            bracket_base: bracket_depth,
+                        });
+                    } else {
+                        frames.push(BraceFrame {
+                            kind: BraceKind::DeclSkip,
+                            enclosing_fn: None,
+                            in_pattern: false,
+                            has_active_token: false,
+                            skipped_inner: false,
+                            paren_base: paren_depth,
+                            bracket_base: bracket_depth,
+                        });
+                    }
+                    idx += 1;
+                    continue;
+                }
+                TokKind::RBrace => {
+                    if at_base {
+                        // Never leak past an enclosing block.
+                        in_decl_semi = false;
+                        pending_ghost = false;
+                    } else {
+                        pop_frame(&mut frames, &mut report);
+                        idx += 1;
+                        continue;
+                    }
+                }
+                TokKind::LParen => {
+                    paren_depth += 1;
+                    idx += 1;
+                    continue;
+                }
+                TokKind::RParen => {
+                    if at_base {
+                        in_decl_semi = false;
+                        pending_ghost = false;
+                    } else {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        idx += 1;
+                        continue;
+                    }
+                }
+                TokKind::LBracket => {
+                    bracket_depth += 1;
+                    idx += 1;
+                    continue;
+                }
+                TokKind::RBracket => {
+                    if at_base {
+                        in_decl_semi = false;
+                        pending_ghost = false;
+                    } else {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        idx += 1;
+                        continue;
+                    }
+                }
+                TokKind::Semi if at_base => {
+                    in_decl_semi = false;
+                    pending_ghost = false;
+                    at_stmt_or_item_start = true;
+                    idx += 1;
+                    continue;
+                }
+                _ => {
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Track `fn` signatures (including generics, const-generic braces, `where`, and contract clauses).
+        if let Some(sig) = fn_sig.as_mut() {
+            if sig.expect_name {
+                if let TokKind::Ident(name) = &tok.kind {
+                    pending_fn_name = Some(name.clone());
+                }
+            }
+            let event = sig.step(&tokens, bytes, idx, paren_depth, bracket_depth);
+            match tok.kind {
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
+            match event {
+                FnSigEvent::OpenContract => {
+                    frames.push(BraceFrame {
+                        kind: BraceKind::ContractSkip,
+                        enclosing_fn: None,
+                        in_pattern: false,
+                        has_active_token: false,
+                        skipped_inner: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
+                }
+                FnSigEvent::OpenBody => {
+                    fn_sig = None;
+                    at_stmt_or_item_start = true;
+                    let name = pending_fn_name.take();
+                    frames.push(BraceFrame {
+                        kind: BraceKind::FnBody,
+                        enclosing_fn: name,
+                        in_pattern: false,
+                        has_active_token: false,
+                        skipped_inner: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
+                }
+                FnSigEvent::Ended => {
+                    fn_sig = None;
+                    pending_fn_name = None;
+                    at_stmt_or_item_start = true;
+                }
+                FnSigEvent::Continue => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Track `trait`/`impl` headers and `where` clauses up to `{` or `;`.
+        if in_decl_header || in_where {
+            match tok.kind {
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                TokKind::LBrace if paren_depth == decl_paren_base && bracket_depth == decl_bracket_base => {
+                    in_decl_header = false;
+                    in_where = false;
+                    at_stmt_or_item_start = true;
+                    let kind = if pending_type_def {
+                        pending_type_def = false;
+                        BraceKind::TypeDef
+                    } else {
+                        BraceKind::Module
+                    };
+                    let inherited = frames.last().and_then(|f| f.enclosing_fn.clone());
+                    frames.push(BraceFrame {
+                        kind,
+                        enclosing_fn: inherited,
+                        in_pattern: false,
+                        has_active_token: false,
+                        skipped_inner: false,
+                        paren_base: paren_depth,
+                        bracket_base: bracket_depth,
+                    });
+                }
+                TokKind::Semi if paren_depth == decl_paren_base && bracket_depth == decl_bracket_base => {
+                    in_decl_header = false;
+                    in_where = false;
+                    pending_type_def = false;
+                    at_stmt_or_item_start = true;
+                }
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Track `let` type annotations between `:` and `=` (including `>=`/`>>=`) or `;`.
+        if in_let_type {
+            let at_base = paren_depth == let_paren_base && bracket_depth == let_bracket_base;
+            match tok.kind {
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                TokKind::Lt if at_base => let_type_angle += 1,
+                TokKind::Gt if at_base => let_type_angle = let_type_angle.saturating_sub(1),
+                TokKind::Shr if at_base => let_type_angle = let_type_angle.saturating_sub(2),
+                TokKind::Ge if at_base && let_type_angle == 1 => {
+                    // `Vec<bool>=...`: lexer saw `>=`, treat as closing `>` plus `=`.
+                    let_type_angle = 0;
+                    in_let_type = false;
+                    in_let_stmt = false;
+                }
+                TokKind::ShrEq if at_base && let_type_angle == 2 => {
+                    // `Vec<Vec<bool>>=...`: lexer saw `>>=`, treat as closing `>>` plus `=`.
+                    let_type_angle = 0;
+                    in_let_type = false;
+                    in_let_stmt = false;
+                }
+                TokKind::Eq if at_base && let_type_angle == 0 => {
+                    in_let_type = false;
+                    in_let_stmt = false;
+                }
+                TokKind::Semi if at_base => {
+                    let_type_angle = 0;
+                    in_let_type = false;
+                    in_let_stmt = false;
+                    at_stmt_or_item_start = true;
+                }
+                TokKind::LBrace => {
+                    if !at_base || let_type_angle > 0 {
+                        // Keep const-generic braces (`S<{1 == 1}>`) inside the type skip zone.
+                        frames.push(BraceFrame {
+                            kind: BraceKind::ContractSkip,
+                            enclosing_fn: None,
+                            in_pattern: false,
+                            has_active_token: false,
+                            skipped_inner: false,
+                            paren_base: paren_depth,
+                            bracket_base: bracket_depth,
+                        });
+                    } else {
+                        in_let_type = false;
+                        in_let_stmt = false;
+                        at_stmt_or_item_start = true;
+                        let inherited = frames.last().and_then(|f| f.enclosing_fn.clone());
+                        frames.push(BraceFrame {
+                            kind: BraceKind::Block,
+                            enclosing_fn: inherited,
+                            in_pattern: false,
+                            has_active_token: false,
+                            skipped_inner: false,
+                            paren_base: paren_depth,
+                            bracket_base: bracket_depth,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Skip `pub(crate)` / `pub(super)` / `pub(in path)` visibility modifier arguments while preserving start state.
+        if in_pub_vis {
+            match tok.kind {
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    if paren_depth == pub_vis_paren_base {
+                        in_pub_vis = false;
+                        at_stmt_or_item_start = true;
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Mark enclosing `FnBody` as having live tokens (never its own closing `}`).
+        if tok.kind != TokKind::RBrace {
+            mark_fn_active(&mut frames);
+        }
+
+        let prev = if idx > 0 { Some(&tokens[idx - 1]) } else { None };
+        let next = tokens.get(idx + 1);
+        let match_just_seen = pending_match_just_seen;
+        pending_match_just_seen = false;
+
+        // Maintain turbofish generic depth (`:: < ... >`), keeping the closing `>` excluded.
+        let in_turbofish = turbofish_depth > 0;
+        if matches!(prev.map(|t| &t.kind), Some(TokKind::ColonColon)) && tok.kind == TokKind::Lt {
+            turbofish_depth = 1;
+            at_stmt_or_item_start = false;
+            idx += 1;
+            continue;
+        }
+        if turbofish_depth > 0 {
+            if tok.kind == TokKind::LBrace {
+                // Keep const-generic braces out of angle-bracket tracking and all mutation families.
+                frames.push(BraceFrame {
+                    kind: BraceKind::ContractSkip,
+                    enclosing_fn: None,
+                    in_pattern: false,
+                    has_active_token: false,
+                    skipped_inner: false,
+                    paren_base: paren_depth,
+                    bracket_base: bracket_depth,
+                });
+                idx += 1;
+                continue;
+            }
+            match tok.kind {
+                TokKind::Lt => turbofish_depth += 1,
+                TokKind::Gt => turbofish_depth = turbofish_depth.saturating_sub(1),
+                TokKind::Shr => turbofish_depth = turbofish_depth.saturating_sub(2),
+                TokKind::Semi => turbofish_depth = 0,
+                _ => {}
+            }
+        }
+
+        // Track closure parameter lists, optional return types, and contracts immediately after them.
+        if in_closure_params {
+            match tok.kind {
+                TokKind::Pipe => {
+                    in_closure_params = false;
+                    after_closure_head = true;
+                }
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                TokKind::Semi => in_closure_params = false,
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+        if after_closure_head {
+            if tok.kind == TokKind::Arrow {
+                after_closure_head = false;
+                in_closure_ret = true;
+                closure_ret_base = Some((frames.len(), paren_depth, bracket_depth));
+                idx += 1;
+                continue;
+            }
+            if starts_closure_contract(&tokens, idx) {
+                after_closure_head = false;
+                pending_closure_contract = true;
+                idx += 1;
+                continue;
+            }
+            after_closure_head = false;
+        }
+        if in_closure_ret {
+            let at_ret_base = closure_ret_base == Some((frames.len(), paren_depth, bracket_depth));
+            if at_ret_base && starts_closure_contract(&tokens, idx) {
+                in_closure_ret = false;
+                closure_ret_base = None;
+                pending_closure_contract = true;
+                idx += 1;
+                continue;
+            }
+            if at_ret_base
+                && matches!(
+                    tok.kind,
+                    TokKind::LBrace | TokKind::Semi | TokKind::Comma | TokKind::RParen | TokKind::RBracket
+                )
+            {
+                in_closure_ret = false;
+                closure_ret_base = None;
+            } else {
+                match tok.kind {
+                    TokKind::LParen => paren_depth += 1,
+                    TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                    TokKind::LBracket => bracket_depth += 1,
+                    TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                    _ => {}
+                }
+                idx += 1;
+                continue;
+            }
+        }
+        let in_match_pat_now = frames
+            .iter()
+            .rev()
+            .take_while(|f| f.kind != BraceKind::FnBody)
+            .any(|f| f.kind == BraceKind::Match && f.in_pattern);
+        let starts_closure =
+            !in_match_pat_now && !pending_closure_contract && !prev.map_or(false, |p| can_end_expr(&p.kind));
+        if starts_closure && tok.kind == TokKind::OrOr {
+            after_closure_head = true;
+            at_stmt_or_item_start = false;
+            idx += 1;
+            continue;
+        }
+        if starts_closure && tok.kind == TokKind::Pipe {
+            in_closure_params = true;
+            at_stmt_or_item_start = false;
+            idx += 1;
+            continue;
+        }
+
+        // Recognize `pub` / `unsafe` / `async` visibility/qualifier prefixes at stmt/item start.
+        if at_stmt_or_item_start {
+            if let TokKind::Ident(word) = &tok.kind {
+                if word == "pub" {
+                    if matches!(next.map(|t| &t.kind), Some(TokKind::LParen)) {
+                        in_pub_vis = true;
+                        pub_vis_paren_base = paren_depth;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if word == "unsafe" || word == "async" {
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Recognize declaration keywords only in item/statement position (except `fn`, `ghost`, `match`, `let`).
+        if let TokKind::Ident(word) = &tok.kind {
+            if pending_extern && word == "fn" {
+                pending_extern = false;
+            }
+            if word == "ghost" && at_stmt_or_item_start && starts_ghost_decl(&tokens, idx) {
+                pending_ghost = true;
+                in_decl_semi = true;
+                decl_brace_base = frames.len();
+                decl_paren_base = paren_depth;
+                decl_bracket_base = bracket_depth;
+                at_stmt_or_item_start = false;
+                idx += 1;
+                continue;
+            } else if word == "fn" && matches!(next.map(|t| &t.kind), Some(TokKind::Ident(_))) {
+                fn_sig = Some(FnSigTracker::new(paren_depth, bracket_depth));
+                at_stmt_or_item_start = false;
+                idx += 1;
+                continue;
+            } else if at_stmt_or_item_start && (word == "use" || word == "type" || word == "static") {
+                in_decl_semi = true;
+                decl_brace_base = frames.len();
+                decl_paren_base = paren_depth;
+                decl_bracket_base = bracket_depth;
+                at_stmt_or_item_start = false;
+                idx += 1;
+                continue;
+            } else if at_stmt_or_item_start && word == "const" {
+                let next_is_fn = const_starts_fn(&tokens, idx + 1);
+                if !next_is_fn {
+                    in_decl_semi = true;
+                    decl_brace_base = frames.len();
+                    decl_paren_base = paren_depth;
+                    decl_bracket_base = bracket_depth;
+                    at_stmt_or_item_start = false;
+                    idx += 1;
+                    continue;
+                }
+            } else if at_stmt_or_item_start && (word == "struct" || word == "enum" || word == "union") {
+                pending_type_def = true;
+                at_stmt_or_item_start = false;
+                idx += 1;
+                continue;
+            } else if at_stmt_or_item_start && (word == "trait" || word == "impl") {
+                in_decl_header = true;
+                decl_paren_base = paren_depth;
+                decl_bracket_base = bracket_depth;
+                at_stmt_or_item_start = false;
+                idx += 1;
+                continue;
+            } else if at_stmt_or_item_start && word == "extern" {
+                pending_extern = true;
+                at_stmt_or_item_start = false;
+                idx += 1;
+                continue;
+            } else if at_stmt_or_item_start && word == "mod" {
+                pending_module = true;
+                at_stmt_or_item_start = false;
+                idx += 1;
+                continue;
+            } else if word == "where" && (pending_type_def || in_decl_header) {
+                in_where = true;
+                decl_paren_base = paren_depth;
+                decl_bracket_base = bracket_depth;
+                at_stmt_or_item_start = false;
+                idx += 1;
+                continue;
+            } else if word == "match" && !matches!(prev.map(|t| &t.kind), Some(TokKind::Dot)) {
+                pending_match = true;
+                pending_match_just_seen = true;
+                at_stmt_or_item_start = false;
+            } else if word == "let" {
+                let is_if_while_let = matches!(
+                    prev.map(|t| &t.kind),
+                    Some(TokKind::Ident(w)) if w == "if" || w == "while"
+                );
+                let is_cond_let = is_if_while_let || matches!(prev.map(|t| &t.kind), Some(TokKind::AndAnd));
+                if is_cond_let {
+                    if let_chain_cond.is_none() {
+                        let_chain_cond = Some((frames.len(), paren_depth, bracket_depth));
+                    }
+                    in_cond_let_pat = true;
+                } else {
+                    in_let_stmt = true;
+                    let_brace_base = frames.len();
+                    let_paren_base = paren_depth;
+                    let_bracket_base = bracket_depth;
+                }
+                at_stmt_or_item_start = false;
+            } else {
+                at_stmt_or_item_start = false;
+            }
+        } else {
+            at_stmt_or_item_start = false;
+        }
+
+        // Update delimiters and pending frame kinds.
+        match tok.kind {
+            TokKind::Colon
+                if in_let_stmt
+                    && frames.len() == let_brace_base
+                    && paren_depth == let_paren_base
+                    && bracket_depth == let_bracket_base =>
+            {
+                in_let_type = true;
+                idx += 1;
+                continue;
+            }
+            TokKind::Eq
+                if in_cond_let_pat
+                    && let_chain_cond == Some((frames.len(), paren_depth, bracket_depth)) =>
+            {
+                in_cond_let_pat = false;
+            }
+            TokKind::Eq
+                if in_let_stmt
+                    && frames.len() == let_brace_base
+                    && paren_depth == let_paren_base
+                    && bracket_depth == let_bracket_base =>
+            {
+                in_let_stmt = false;
+            }
+            TokKind::Semi => {
+                pending_type_def = false;
+                pending_module = false;
+                pending_extern = false;
+                pending_closure_contract = false;
+                in_let_stmt = false;
+                pending_match = false;
+                pending_match_arm_block = false;
+                if let_chain_cond == Some((frames.len(), paren_depth, bracket_depth)) {
+                    let_chain_cond = None;
+                    in_cond_let_pat = false;
+                }
+                at_stmt_or_item_start = true;
+            }
+            TokKind::FatArrow => {
+                if let_chain_cond == Some((frames.len(), paren_depth, bracket_depth)) {
+                    let_chain_cond = None;
+                    in_cond_let_pat = false;
+                }
+                if let Some(frame) = frames.last_mut() {
+                    if frame.kind == BraceKind::Match
+                        && paren_depth == frame.paren_base
+                        && bracket_depth == frame.bracket_base
+                    {
+                        frame.in_pattern = false;
+                        pending_match_arm_block = true;
+                    }
+                }
+            }
+            TokKind::Comma => {
+                pending_match_arm_block = false;
+                pending_closure_contract = false;
+                if let_chain_cond == Some((frames.len(), paren_depth, bracket_depth)) {
+                    let_chain_cond = None;
+                    in_cond_let_pat = false;
+                }
+                if let Some(frame) = frames.last_mut() {
+                    if frame.kind == BraceKind::Match
+                        && paren_depth == frame.paren_base
+                        && bracket_depth == frame.bracket_base
+                    {
+                        frame.in_pattern = true;
+                    }
+                }
+            }
+            TokKind::LParen => {
+                paren_depth += 1;
+                pending_match_arm_block = false;
+            }
+            TokKind::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+                pending_closure_contract = false;
+            }
+            TokKind::LBracket => {
+                bracket_depth += 1;
+                pending_match_arm_block = false;
+            }
+            TokKind::RBracket => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                pending_closure_contract = false;
+            }
+            TokKind::LBrace => {
+                if !in_cond_let_pat
+                    && let_chain_cond == Some((frames.len(), paren_depth, bracket_depth))
+                {
+                    let_chain_cond = None;
+                }
+                let inherited = frames.last().and_then(|f| f.enclosing_fn.clone());
+                let kind = if pending_closure_contract {
+                    pending_closure_contract = false;
+                    BraceKind::ClosureContractSkip
+                } else if pending_extern {
+                    pending_extern = false;
+                    BraceKind::ExternBlock
+                } else if pending_type_def {
+                    pending_type_def = false;
+                    BraceKind::TypeDef
+                } else if pending_module {
+                    pending_module = false;
+                    BraceKind::Module
+                } else if pending_match && match_just_seen {
+                    // `match { expr } { arms }`: first brace is the scrutinee block, keep `pending_match`.
+                    BraceKind::Block
+                } else if pending_match {
+                    pending_match = false;
+                    BraceKind::Match
+                } else if pending_match_arm_block {
+                    pending_match_arm_block = false;
+                    BraceKind::MatchArmBlock
+                } else {
+                    BraceKind::Block
+                };
+                if kind != BraceKind::Match {
+                    at_stmt_or_item_start = true;
+                }
+                frames.push(BraceFrame {
+                    kind,
+                    enclosing_fn: inherited,
+                    in_pattern: kind == BraceKind::Match,
+                    has_active_token: false,
+                    skipped_inner: false,
+                    paren_base: paren_depth,
+                    bracket_base: bracket_depth,
+                });
+                idx += 1;
+                continue;
+            }
+            TokKind::RBrace => {
+                pending_closure_contract = false;
+                if let Some((b_base, _, _)) = let_chain_cond {
+                    if frames.len() <= b_base {
+                        let_chain_cond = None;
+                        in_cond_let_pat = false;
+                    }
+                }
+                if let Some(popped) = pop_frame(&mut frames, &mut report) {
+                    if popped.kind == BraceKind::MatchArmBlock {
+                        if let Some(parent) = frames.last_mut() {
+                            if parent.kind == BraceKind::Match {
+                                parent.in_pattern = true;
+                            }
+                        }
+                    }
+                }
+                at_stmt_or_item_start = true;
+                idx += 1;
+                continue;
+            }
+            _ => {
+                if pending_match_arm_block {
+                    pending_match_arm_block = false;
+                }
+                if pending_extern && !matches!(tok.kind, TokKind::Literal) {
+                    pending_extern = false;
+                }
+            }
+        }
+
+        // Only emit mutations inside an `fn` body and outside `match`-arm patterns.
+        let enclosing_fn = frames.last().and_then(|f| f.enclosing_fn.clone());
+        let in_match_pattern = in_active_match_pattern(&frames);
+        if enclosing_fn.is_some() && !in_match_pattern && !pending_type_def {
+            let in_let_chain = let_chain_cond == Some((frames.len(), paren_depth, bracket_depth))
+                || (tok.kind == TokKind::AndAnd && has_let_ahead_in_cond(&tokens, idx + 1));
+            if let Some((family, original, replacement)) =
+                mutation_for(tok, bytes, prev, next, in_turbofish, in_let_chain)
+            {
+                if family_enabled(options, family) {
+                    let id = format!("{}:{}:{}:{}", family.as_str(), tok.line, tok.col, tok.start);
+                    report.sites.push(MutantSite {
+                        id,
+                        family,
+                        line: tok.line,
+                        col: tok.col,
+                        start: tok.start,
+                        end: tok.end,
+                        original: original.to_string(),
+                        replacement: replacement.to_string(),
+                        enclosing_fn,
+                    });
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    // Handle trailing directives after the last token only when not inside a skipped zone.
+    let trailing_skipped = is_skipped_zone(
+        &frames,
+        skip_item.is_some(),
+        in_decl_semi,
+        fn_sig.is_some(),
+        in_decl_header,
+        in_where,
+        in_let_type,
+        skip_macro_depth.is_some(),
+        in_pub_vis,
+        pending_cfg_test,
+        turbofish_depth > 0,
+        in_active_match_pattern(&frames),
+        in_closure_params,
+        in_closure_ret,
+        pending_type_def,
+    );
+    while dir_idx < directives.len() {
+        let dir = &directives[dir_idx];
+        if !trailing_skipped && !report.truncated_depth {
+            match &dir.result {
+                Ok(target) => suppressed_lines.push((dir.line, *target)),
+                Err(reason) => report.errors.push(SuppressionError {
+                    line: dir.line,
+                    raw: dir.raw.clone(),
+                    reason: reason.clone(),
+                }),
+            }
+        }
+        dir_idx += 1;
+    }
+
+    // Two-pointer O(sites + directives) merge because both vectors are in line order.
+    if !suppressed_lines.is_empty() {
+        let mut kept = Vec::with_capacity(report.sites.len());
+        let mut s_idx = 0usize;
+        for site in report.sites {
+            while s_idx < suppressed_lines.len() && suppressed_lines[s_idx].0 < site.line {
+                s_idx += 1;
+            }
+            let mut j = s_idx;
+            let mut is_suppressed = false;
+            while j < suppressed_lines.len() && suppressed_lines[j].0 == site.line {
+                if suppressed_lines[j].1.map_or(true, |f| f == site.family) {
+                    is_suppressed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if is_suppressed {
+                report.suppressed += 1;
+            } else {
+                kept.push(site);
+            }
+        }
+        report.sites = kept;
+    }
+
+    report
+}

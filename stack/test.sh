@@ -31,6 +31,7 @@ CRATES=(
   "ws:ws:http,compress"
   "json:json:"
   "graphql:graphql:"
+  "mutants:mutants:json"
   "csv:csv:"
   "pdf:pdf:"
   "toml:toml:"
