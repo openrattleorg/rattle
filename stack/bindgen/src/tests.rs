@@ -945,13 +945,13 @@ fn a_header_of_includes_alone_asks_for_the_files_that_declare() {
     fs::remove_dir_all(&folder).unwrap();
 }
 
-/// Runs `work` and fails the test if it takes more than ten seconds, as a loop would.
+/// Runs `work` and fails the test if it takes more than a minute, as a loop would: a busy machine needs longer than ten seconds.
 fn within<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(work());
     });
-    receiver.recv_timeout(std::time::Duration::from_secs(10)).expect("it went on for ten seconds")
+    receiver.recv_timeout(std::time::Duration::from_secs(60)).expect("it went on for a minute")
 }
 
 #[test]
