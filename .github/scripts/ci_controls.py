@@ -842,6 +842,12 @@ CONTROLS = [
     # A function of one crate only, whose proved text is public, counts as changed.
     ("scripts/proved_text.py", "KEYED.fullmatch(text)", "KEYED.match(text)",
      "test_proved_text", "test_what_follows_an_attribute_on_its_line_is_kept"),
+    ("scripts/proved_text.py", "if HINT.fullmatch(text) and depth == deeper == 0 and not rest:", "if False:",
+     "test_proved_text", "test_a_hint_on_its_line_goes_and_what_runs_beside_it_stays"),
+    ("scripts/proved_text.py", "if HINT.fullmatch(text) and depth == deeper == 0 and not rest:", "if HINT.fullmatch(text):",
+     "test_proved_text", "test_a_hint_on_its_line_goes_and_what_runs_beside_it_stays"),
+    ("scripts/proved_text.py", r"(?:(?!/\*|\{-).)*", ".*",
+     "test_proved_text", "test_a_hint_on_its_line_goes_and_what_runs_beside_it_stays"),
     ("scripts/proved_text.py", "if rest and (", "if False and (",
      "test_proved_text", "test_code_after_a_model_on_its_line_is_kept"),
     ("scripts/proved_text.py", 'code = bare(line)', "code = line",

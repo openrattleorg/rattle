@@ -4,6 +4,15 @@
 //! limbs. [`crate::p256`] uses it twice: for the field mod `p` and for the
 //! scalars mod `n`.
 //!
+//! # What is proved
+//!
+//! The text between the marks `BEGIN mont/src/mont.rt` and `END mont/src/mont.rt` is that of
+//! `mont/src/mont.rt` without its contracts (.github/scripts/proved_text.py checks it), and
+//! Rattle proves those contracts (`bazel build //:mont` in `stack/crypto`): `mul(a, b, m, n0)` gives a
+//! number `r < m` with `r * 2^256 = a * b mod m`, `add` and `sub` give `a + b` and `a - b` mod `m`,
+//! for `a, b < m`, and none of them can stop. That `m` and `n0` are the right constants, and
+//! everything outside the marks (`pow`, `inv`, the conversions, timing), is not covered.
+//!
 //! # Why Montgomery form
 //!
 //! The NIST primes have a special shape, and there are well-known reductions
@@ -45,7 +54,7 @@
 //! the high 64 bits (below `2^64`) are the carry into the next limb. The same
 //! holds for `adc` (`a + b + c`, at most `3 * (2^64-1)`) and `sbb`.
 //!
-//! **Value of `mul`.** The loop makes four rounds, one per limb `b_i` of `b`. Let
+//! **Value of `mul`.** It makes four rounds (`round`, written out four times), one per limb `b_i` of `b`. Let
 //! `t` be the running number in five limbs. In each round:
 //!
 //! 1. `t += a * b_i`;
@@ -60,8 +69,10 @@
 //! step 3 at most `(2^64-1) m`, so the sum is at most
 //! `(2m-1) + (2^64-1)(2m-1) = (2m-1) 2^64`, and after the division by `2^64`
 //! `t <= 2m - 1` again. So `t < 2m < 2^257` after every round: limb 4 of `t` is 0
-//! or 1. Inside a round, the sum after step 1 is at most `(2m-1) + (m-1)(2^64-1) <
-//! m * 2^64 < 2^320`: five limbs, no carry out of limb 4. The sum after step 3 is
+//! or 1. Inside a round, the sum after step 1 is at most `(2m-1) + (m-1)(2^64-1) =
+//! m(2^64+1) - 2^64`, which is below `2^320` when `m + 2^192 < 2^256` (the constructor checks that
+//! the top limb of `m` is not all ones, and both moduli of P-256 are far below): five limbs, no carry
+//! out of limb 4. The sum after step 3 is
 //! below `2m * 2^64 < 2^321`, so it can carry out of limb 4 by 1; that carry is
 //! limb 5 of the sum, and after the shift down by one limb it is limb 4 of `t`.
 //! The final result is
@@ -87,47 +98,36 @@
 //! only runs on constants. **Nothing checks this by machine**: the compiler may
 //! turn a mask into a branch (it is allowed to), and a 64-bit multiplication
 //! takes the same time for any value on current x86-64 and 64-bit Arm cores
-//! because of the processor, not because of this code. Plain Rust, tested and
-//! not proved.
+//! because of the processor, not because of this code. Plain Rattle code, tested, and
+//! proved only between the marks below.
 
-/// A number below `2^256` in four limbs, least significant first.
-pub(crate) type Limbs = [u64; 4];
+// BEGIN mont/src/mont.rt, without its clauses. .github/scripts/proved_text.py checks it.
+/// A number below `2^256` in four limbs of 64 bits, least significant first.
+pub type Limbs = [u64; 4];
 
-/// `a + b + carry` as (low limb, carry out). `carry` is 0 or 1.
-const fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
-    let t = a as u128 + b as u128 + carry as u128;
-    (t as u64, (t >> 64) as u64)
-}
-
-/// `a - b - borrow` as (low limb, borrow out). `borrow` is 0 or 1.
-const fn sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
-    let t = (a as u128).wrapping_sub(b as u128 + borrow as u128);
-    (t as u64, (t >> 127) as u64)
-}
-
-/// `a + b*c + d` as (low limb, high limb). Never overflows: see the module doc.
-const fn mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+/// `a + b*c + d` as (low limb, high limb). It never overflows: at most `2^128 - 1`.
+#[inline(always)]
+pub const fn mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
     let t = a as u128 + (b as u128) * (c as u128) + d as u128;
     (t as u64, (t >> 64) as u64)
 }
 
-/// All ones if `bit` is 1, all zeros if it is 0.
-pub(crate) const fn mask(bit: u64) -> u64 {
-    0u64.wrapping_sub(bit)
+/// `a + b + carry` as (low limb, carry out).
+#[inline(always)]
+pub const fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let t = a as u128 + b as u128 + carry as u128;
+    (t as u64, (t >> 64) as u64)
 }
 
-/// `a` where `mask` is all ones, `b` where it is all zeros, limb by limb.
-pub(crate) const fn select(mask: u64, a: &Limbs, b: &Limbs) -> Limbs {
-    [
-        (a[0] & mask) | (b[0] & !mask),
-        (a[1] & mask) | (b[1] & !mask),
-        (a[2] & mask) | (b[2] & !mask),
-        (a[3] & mask) | (b[3] & !mask),
-    ]
+/// `a - b - borrow` as (low limb, borrow out).
+#[inline(always)]
+pub const fn sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let t = (a as u128).wrapping_sub(b as u128 + borrow as u128);
+    (t as u64, (t >> 127) as u64)
 }
 
 /// `a + b` as (four limbs, carry out).
-const fn add_raw(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
+pub const fn add_raw(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
     let (r0, c) = adc(a[0], b[0], 0);
     let (r1, c) = adc(a[1], b[1], c);
     let (r2, c) = adc(a[2], b[2], c);
@@ -136,13 +136,85 @@ const fn add_raw(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
 }
 
 /// `a - b` as (four limbs, borrow out): the borrow is 1 exactly when `a < b`.
-const fn sub_raw(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
+pub const fn sub_raw(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
     let (r0, c) = sbb(a[0], b[0], 0);
     let (r1, c) = sbb(a[1], b[1], c);
     let (r2, c) = sbb(a[2], b[2], c);
     let (r3, c) = sbb(a[3], b[3], c);
     ([r0, r1, r2, r3], c)
 }
+
+/// All ones if `bit` is 1, all zeros if it is 0.
+pub const fn mask(bit: u64) -> u64 {
+    0u64.wrapping_sub(bit)
+}
+
+/// `a` where `mask` is all ones, `b` where it is all zeros, limb by limb.
+pub const fn select(mask: u64, a: &Limbs, b: &Limbs) -> Limbs {
+    [
+        (a[0] & mask) | (b[0] & !mask),
+        (a[1] & mask) | (b[1] & !mask),
+        (a[2] & mask) | (b[2] & !mask),
+        (a[3] & mask) | (b[3] & !mask),
+    ]
+}
+
+/// The number `x` (below `2m`, as four limbs and a top limb of 0 or 1) minus `m` if it is at least `m`, else `x`.
+pub const fn final_subtract(x: &Limbs, top: u64, m: &Limbs) -> Limbs {
+    let (d, borrow) = sub_raw(x, m);
+    // x + top*2^256 >= m  exactly when top is 1 or the subtraction did not borrow.
+    select(mask(top | (borrow ^ 1)), &d, x)
+}
+
+/// `a + b` for `a, b < m`.
+pub const fn add(a: &Limbs, b: &Limbs, m: &Limbs) -> Limbs {
+    let (s, c) = add_raw(a, b);
+    final_subtract(&s, c, m)
+}
+
+/// `a - b` for `a, b < m`.
+pub const fn sub(a: &Limbs, b: &Limbs, m: &Limbs) -> Limbs {
+    let (d, borrow) = sub_raw(a, b);
+    let (e, _) = add_raw(&d, m);
+    select(mask(borrow), &e, &d)
+}
+
+/// Five limbs: the running number of `mul`, below `2m`.
+pub type Wide = [u64; 5];
+
+/// One round of the Montgomery product: `t + a * bi`, plus the multiple `q * m` of `m` that makes its lowest limb
+/// zero, divided by `2^64`. `n0 * m[0] = -1 mod 2^64`.
+#[inline(always)]
+pub const fn round(t: &Wide, a: &Limbs, bi: u64, m: &Limbs, n0: u64) -> Wide {
+    // t += a * bi. The sum is below `m * 2^64 + m < 2^320`: no carry out of limb 4.
+    let (s0, c) = mac(t[0], a[0], bi, 0);
+    let (s1, c) = mac(t[1], a[1], bi, c);
+    let (s2, c) = mac(t[2], a[2], bi, c);
+    let (s3, c) = mac(t[3], a[3], bi, c);
+    let (s4, _) = adc(t[4], c, 0);
+    // t += q * m with q chosen so that limb 0 becomes 0, then t /= 2^64.
+    let q = s0.wrapping_mul(n0);
+    let (_, c) = mac(s0, q, m[0], 0);
+    let (u0, c) = mac(s1, q, m[1], c);
+    let (u1, c) = mac(s2, q, m[2], c);
+    let (u2, c) = mac(s3, q, m[3], c);
+    let (u3, u4) = adc(s4, c, 0);
+    [u0, u1, u2, u3, u4]
+}
+
+/// The Montgomery product `a * b / R mod m` for `R = 2^256`, `a < m` and any `b < 2^256`: four rounds, one for each
+/// limb of `b`, and a last subtraction. `n0 * m[0] = -1 mod 2^64`; `m` is below `2^256 - 2^192`, which is what keeps
+/// the sum of a round inside five limbs.
+#[inline(always)]
+pub const fn mul(a: &Limbs, b: &Limbs, m: &Limbs, n0: u64) -> Limbs {
+    let t = [0u64; 5];
+    let t = round(&t, a, b[0], m, n0);
+    let t = round(&t, a, b[1], m, n0);
+    let t = round(&t, a, b[2], m, n0);
+    let t = round(&t, a, b[3], m, n0);
+    final_subtract(&[t[0], t[1], t[2], t[3]], t[4], m)
+}
+// END mont/src/mont.rt
 
 /// 1 if `a < b`, else 0, without a branch.
 pub(crate) const fn lt(a: &Limbs, b: &Limbs) -> u64 {
@@ -160,14 +232,6 @@ pub(crate) const fn zero_mask(x: u64) -> u64 {
 /// All ones if the number is 0, else all zeros.
 pub(crate) const fn is_zero_mask(a: &Limbs) -> u64 {
     zero_mask(a[0] | a[1] | a[2] | a[3])
-}
-
-/// The number `x` (below `2m`, as four limbs and a top limb of 0 or 1) minus `m`
-/// if it is at least `m`, else `x`.
-const fn final_subtract(x: &Limbs, top: u64, m: &Limbs) -> Limbs {
-    let (d, borrow) = sub_raw(x, m);
-    // x + top*2^256 >= m  exactly when top is 1 or the subtraction did not borrow.
-    select(mask(top | (borrow ^ 1)), &d, x)
 }
 
 /// The 32 bytes, big-endian, as limbs.
@@ -207,6 +271,7 @@ impl Modulus {
     pub(crate) const fn new(m: Limbs, n0: u64) -> Modulus {
         assert!(m[0] & 1 == 1, "the modulus must be odd");
         assert!(m[3] >> 63 == 1, "the modulus must be above 2^255");
+        assert!(m[3] != u64::MAX, "the modulus must be below 2^256 - 2^192");
         assert!(m[0].wrapping_mul(n0) == u64::MAX, "n0 is not -1/m mod 2^64");
         let mut x = [1, 0, 0, 0];
         let mut one = x;
@@ -232,15 +297,12 @@ impl Modulus {
 
     /// `a + b` for `a, b < m`.
     pub(crate) const fn add(&self, a: &Limbs, b: &Limbs) -> Limbs {
-        let (s, c) = add_raw(a, b);
-        final_subtract(&s, c, &self.m)
+        add(a, b, &self.m)
     }
 
     /// `a - b` for `a, b < m`.
     pub(crate) const fn sub(&self, a: &Limbs, b: &Limbs) -> Limbs {
-        let (d, borrow) = sub_raw(a, b);
-        let (e, _) = add_raw(&d, &self.m);
-        select(mask(borrow), &e, &d)
+        sub(a, b, &self.m)
     }
 
     /// `-a` for `a < m`: 0 for 0, else `m - a`. (Only the tests need it.)
@@ -251,41 +313,9 @@ impl Modulus {
 
     /// The Montgomery product `a * b / R mod m`, for `a < m` and any `b < 2^256`.
     /// The module doc argues every step.
+    #[inline(always)]
     pub(crate) const fn mul(&self, a: &Limbs, b: &Limbs) -> Limbs {
-        let m = &self.m;
-        let mut t = [0u64; 5];
-        let mut i = 0;
-        while i < 4 {
-            // t += a * b[i]
-            let mut c = 0;
-            let mut j = 0;
-            while j < 4 {
-                let (lo, hi) = mac(t[j], a[j], b[i], c);
-                t[j] = lo;
-                c = hi;
-                j += 1;
-            }
-            // The sum is below `m * 2^64 < 2^320`, so there is no carry out of limb 4.
-            let (lo, _) = adc(t[4], c, 0);
-            t[4] = lo;
-            // t += q * m, with q chosen so that the lowest limb becomes 0; then t /= 2^64.
-            let q = t[0].wrapping_mul(self.n0);
-            let (_, mut c) = mac(t[0], q, m[0], 0);
-            let mut j = 1;
-            while j < 4 {
-                let (lo, hi) = mac(t[j], q, m[j], c);
-                t[j - 1] = lo;
-                c = hi;
-                j += 1;
-            }
-            // Here the sum is below `2m * 2^64 < 2^321`: the carry out of limb 4 can be 1,
-            // and after the shift it is limb 4.
-            let (lo, hi) = adc(t[4], c, 0);
-            t[3] = lo;
-            t[4] = hi;
-            i += 1;
-        }
-        final_subtract(&[t[0], t[1], t[2], t[3]], t[4], m)
+        mul(a, b, &self.m, self.n0)
     }
 
     /// `x * R mod m` for any `x < 2^256`.
@@ -299,13 +329,23 @@ impl Modulus {
     }
 
     /// `a^e` for `a < m` in Montgomery form and an exponent `e` that is **public**:
-    /// it looks at the bits of `e`. The same squarings run for every `a`.
+    /// it looks at the 4-bit digits of `e` (a zero digit skips its multiplication, and the
+    /// digit chooses a power of `a` from the table `a^0` to `a^15`). The same squarings run for
+    /// every `a`, and the table is read only at the public digit, never at an index made from `a`.
     pub(crate) fn pow(&self, a: &Limbs, e: &Limbs) -> Limbs {
+        // a^0 to a^15, for four bits of the exponent at a time.
+        let mut powers = [self.one; 16];
+        for i in 1..16 {
+            powers[i] = self.mul(&powers[i - 1], a);
+        }
         let mut r = self.one;
-        for i in (0..256).rev() {
-            r = self.mul(&r, &r);
-            if (e[i / 64] >> (i % 64)) & 1 == 1 {
-                r = self.mul(&r, a);
+        for window in (0..64).rev() {
+            for _ in 0..4 {
+                r = self.mul(&r, &r);
+            }
+            let digit = (e[window / 16] >> (4 * (window % 16))) & 15;
+            if digit != 0 {
+                r = self.mul(&r, &powers[digit as usize]);
             }
         }
         r
@@ -423,6 +463,23 @@ mod tests {
             out.push((rng.below(&mm), rng.below(&mm)));
         }
         out
+    }
+
+    /// A wrong step of the product is seen here in microseconds, before the slow checks against big numbers: `a * one`
+    /// is `a` in Montgomery form (`one` is `R mod m`), the product is commutative and below `m`, and `n0` is what it
+    /// should be. A fault in `n0` or in a round breaks one of them for nearly every input.
+    /// (`controls.py` has no row for a wrong `n0` in `round`: it breaks about thirty tests of `p256` and `ecdh_p256`, and
+    /// some of those never end, since the signing loop retries for ever, so the harness cannot describe the outcome.
+    /// This test fails on it in 0.01 s, and the Rattle proof refuses the same change.)
+    fn the_product_is_seen_wrong_at_once() {
+        for (name, m) in moduli() {
+            assert_eq!(m.m[0].wrapping_mul(m.n0).wrapping_add(1), 0, "{name}: n0");
+            for (n, (a, b)) in pairs(m, 20, 5).into_iter().enumerate() {
+                assert_eq!(m.mul(&a, &m.one), a, "{name}: a * one, case {n}");
+                assert_eq!(m.mul(&a, &b), m.mul(&b, &a), "{name}: commutes, case {n}");
+                assert!(lt(&m.mul(&a, &b), &m.m) == 1, "{name}: below m, case {n}");
+            }
+        }
     }
 
     fn the_constants_of_both_moduli_are_what_they_say() {
@@ -577,6 +634,7 @@ mod tests {
     /// (the product is used by the power, the conversions by all of them).
     #[test]
     fn arithmetic_mod_p_and_mod_n_agrees_with_big_numbers() {
+        the_product_is_seen_wrong_at_once();
         the_constants_of_both_moduli_are_what_they_say();
         add_sub_and_neg_agree_with_big_numbers_on_random_and_edge_limbs();
         the_montgomery_product_and_the_conversions_agree_with_big_numbers();

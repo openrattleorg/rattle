@@ -61,10 +61,14 @@ mod _ (paths : Paths) (now : System) where
 
   -- 0x40 is O_CREAT and 0x200 O_TRUNC. A missing file is made in the same way with or without the
   -- latter. The others that may stand here change nothing that the model has: the access mode,
-  -- O_EXCL (0x80), O_NOCTTY (0x100), O_APPEND (0x400), O_NOFOLLOW (0x20000) and O_CLOEXEC (0x80000).
+  -- O_NOCTTY (0x100), O_APPEND (0x400), O_NOFOLLOW (0x20000) and O_CLOEXEC (0x80000). With O_EXCL (0x80) Linux only
+  -- opens what it makes. So nothing is claimed where the model has the file already, and nothing without O_CREAT, which
+  -- the manual page leaves undefined.
   abbrev pub open_in : (flags result folder : ℕ) → Name → Effect
   open_in flags result folder name = elim (file_at now.disk folder name) [
-    | some n ↦ opens_file n 0 result flags (cond (has_flag flags 0x200) [ create folder name ] [])
+    | some n ↦
+        cond (has_flag flags 0x80) none
+          (opens_file n 0 result flags (cond (has_flag flags 0x200) [ create folder name ] []))
     | none ↦
         cond (has_flag flags 0x40)
           (opens_file (created now.disk folder name) 0 result flags [ create folder name ]) none

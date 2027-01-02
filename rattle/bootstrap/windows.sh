@@ -13,10 +13,10 @@
 #   1. checks its inputs, and says what is missing
 #   2. builds link_windows (compiler/cli/link_windows) for Linux: the program that links for Windows and has no proof
 #   3. compiles std, and the crates below compiler/cli/rattle, for x86_64-windows (`--target`; a file NAME.windows.rt takes
-#      the place of NAME.rt)
+#      the place of NAME.rt), and writes std's bodies (.bodies -> std/NAME.rtb) for -O3
 #   4. links build/windows/rattle.exe, and checks that every function it imports from rattle_host.dll is one that the DLL
 #      exports
-#   5. writes build/windows/SHA256SUMS: the sha256 of rattle.exe and of the DLL
+#   5. writes build/windows/SHA256SUMS: the sha256 of rattle.exe, the DLL and the seven std/*.rtb files
 #
 # Nothing in here is proved: every step is `--unproved`, and the steps that prove refuse a Windows program.
 # Two runs write the same bytes (rattle/tests/windows/compiler/README.md says how to check).
@@ -71,6 +71,39 @@ if [ -z "${REUSE:-}" ] || [ ! -f "$out/objects/rattle.object" ]; then
   mkdir -p "$out/objects"
   TARGET=$target compile "$compiler" "$out/objects" compiler/cli/rattle
 fi
+
+# The standard library's bodies for -O3 (`build` reads NAME.rtb beside NAME.rti and NAME.rtc).
+# Each crate needs only the interfaces of those below it, which step 3 wrote.
+# Write to a temporary file first and rename only on success so REUSE=1 never keeps a partial file.
+echo "std bodies for $target"
+build_std_bodies() {
+  local crate=$1
+  local final="$out/objects/$crate.bodies"
+  local tmp="$out/objects/.$crate.bodies.tmp.$$"
+  local options=() dependency
+  for dependency in $(dependencies "library/$crate"); do
+    dependency="$out/objects/$(name "$dependency")"
+    options+=(--interface "$dependency.interface" --codegen-interface "$dependency.codegen-interface")
+  done
+  rm -f "$tmp"
+  if ${RUN_UNDER:-} "$compiler" bodies --target "$target" --library-crates "$libraries"       --crate-name "$crate" --output "$tmp" "${options[@]}" "$(root "library/$crate")"; then
+    mv -f "$tmp" "$final"
+  else
+    local rc=$?
+    rm -f "$tmp"
+    return $rc
+  fi
+}
+rm -f "$out"/objects/*.bodies.tmp.*
+jobs=()
+for crate in core os access heap global alloc std; do
+  if [ -z "${REUSE:-}" ] || [ ! -f "$out/objects/$crate.bodies" ]; then
+    [ ${#jobs[@]} -lt "$(nproc)" ] || { wait "${jobs[0]}"; jobs=("${jobs[@]:1}"); }
+    build_std_bodies "$crate" &
+    jobs+=($!)
+  fi
+done
+for job in "${jobs[@]}"; do wait "$job"; done
 
 # 4. rattle.exe. The DLL tells the linker which functions the program may import from it (`--image`).
 echo "rattle.exe"
@@ -154,7 +187,10 @@ PYTHON
 # 5. What the Windows machine takes: rattle.exe, the DLL beside it, the library for Windows, and the hashes.
 rm -rf "$out/std"
 mkdir -p "$out/std"
+rtb_files=()
 for crate in core os access heap global alloc std; do
   cp "$out"/objects/$crate.interface "$out"/objects/$crate.codegen-interface "$out"/objects/$crate.object "$out/std/"
+  cp "$out/objects/$crate.bodies" "$out/std/$crate.rtb"
+  rtb_files+=("std/$crate.rtb")
 done
-(cd "$out" && cp "$dll" rattle_host.dll && sha256sum rattle.exe rattle_host.dll > SHA256SUMS && cat SHA256SUMS)
+(cd "$out" && cp "$dll" rattle_host.dll && sha256sum rattle.exe rattle_host.dll "${rtb_files[@]}" > SHA256SUMS && cat SHA256SUMS)

@@ -18,6 +18,9 @@ LABEL = re.compile(r"'[a-z_]+: (?=(?:for|while|loop)\b)")
 ONLY_PROVED = ("#[total]", "#[never_panics]")
 # With its brace: each of these words may also name a variable, and a line that changes one runs.
 CLAUSE = re.compile(r"(?:requires|ensures|total_if|panics_only_if) (?:\w+ )?(?:\|[^|]*\| )?\{")
+# A hint to the checker, a whole statement on its line. What follows one on its line runs, and stays.
+# One with a comment in it stays: a comment in a comment could hide where the hint ends.
+HINT = re.compile(r"prove! \{ (?:(?!/\*|\{-).)* \};")
 # What a contract sees of a type. Nothing that runs is in it.
 MODEL = re.compile(r"impl(?:<[^{]*>)? Model for ")
 DROPPED = ("#![", "ghost {", "use ")
@@ -54,7 +57,7 @@ def left_after(line, depth):
 
 
 def without_clauses(rt):
-    """The lines of rt without its header, its contracts, its ghost members, its models and the names of its loops."""
+    """The lines of rt without its header, its contracts, its hints, its ghost members, its models and the names of its loops."""
     out, depth, after_clause, after_ghost, header = [], 0, False, False, True
     for line in rt.splitlines():
         header = header and is_header(line)
@@ -62,6 +65,8 @@ def without_clauses(rt):
         if header or text in ONLY_PROVED or KEYED.fullmatch(text):
             continue
         deeper, rest = left_after(line, depth)
+        if HINT.fullmatch(text) and depth == deeper == 0 and not rest:
+            continue
         if after_ghost and depth == 0 and not text:
             after_ghost = False  # the blank line after ghost members goes with them
             continue

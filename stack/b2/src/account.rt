@@ -1,0 +1,241 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Signing in with an application key, and the token that it gives.
+
+use crate::{json, refusal, text, texts, wants_new_token, Error, Fields};
+use ::json::Value;
+use client::request::Request;
+use client::url::Url;
+use client::{Options, Response};
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// A token is good for at most 24 hours. One of this age is replaced.
+const RENEW: Duration = Duration::from_secs(23 * 3600);
+
+/// The longest token or address that is taken.
+const MAX_TEXT: usize = 16 * 1024;
+
+/// The largest answer other than a file: 1000 names of 1024 bytes, each with what else the service says of a file.
+const MAX_ANSWER: usize = 16 * 1024 * 1024;
+
+/// The longest refusal that is read where a file was asked for, however small the largest file is.
+const MAX_REFUSAL: usize = 64 * 1024;
+
+const PATH: &str = "/b2api/v4/";
+
+/// The product that asks. The service wants a name on each request.
+const AGENT: &str = "openrattle-b2/1";
+
+/// An application key: its id and the key itself. `Debug` does not show it.
+#[derive(Clone)]
+pub struct Key {
+    header: String,
+}
+
+impl Key {
+    /// Both parts as the service showed them when the key was made.
+    pub fn new(id: &str, key: &str) -> Result<Key, Error> {
+        let good = |s: &str| (1..=200).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic());
+        if !good(id) || !good(key) || id.contains(':') {
+            return Err(Error::BadName("not an application key and its id"));
+        }
+        Ok(Key { header: format!("Basic {}", crate::base64::encode(format!("{id}:{key}").as_bytes())) })
+    }
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Key(hidden)")
+    }
+}
+
+/// What signing in gave. It has no `Debug`, since it holds the token.
+pub(crate) struct Session {
+    pub token: String,
+    /// Where the calls go.
+    api: String,
+    /// Where files are read.
+    pub download: String,
+    pub bucket_id: String,
+    began: Instant,
+}
+
+/// The key's account, seen for one bucket.
+pub(crate) struct Account {
+    address: String,
+    /// Whether the address is `http`, which only a test server on this machine is.
+    plain: bool,
+    key: Key,
+    bucket: String,
+    /// For every answer that is not a file.
+    pub options: Options,
+    session: Mutex<Option<Arc<Session>>>,
+}
+
+impl Account {
+    pub fn new(address: &str, key: Key, bucket: &str, options: Options) -> Result<Account, Error> {
+        let url = Url::parse(address).map_err(|_| Error::BadName("the address is not a URL"))?;
+        if !url.is_private() {
+            return Err(Error::BadName("a key goes out over https only"));
+        }
+        if url.target != "/" {
+            return Err(Error::BadName("the address has a path"));
+        }
+        // `Url` leaves it out, and the calls' paths would be added behind it.
+        if address.contains('#') {
+            return Err(Error::BadName("the address has a fragment"));
+        }
+        let address = address.trim_end_matches('/').to_string();
+        let options = Options { max_body: MAX_ANSWER, ..options };
+        Ok(Account { address, plain: !url.secure, key, bucket: bucket.to_string(), options, session: Mutex::new(None) })
+    }
+
+    /// One call of the API, with a JSON object of these fields as its body.
+    pub fn call(&self, name: &str, fields: &dyn Fn(&Session) -> Fields) -> Result<Value, Error> {
+        let response = self.send(&self.options, &|session| self.request(&session.api, name, fields(session)))?;
+        json(&response.body).ok_or(Error::Unreadable)
+    }
+
+    /// Sends the request with the token, and once more with a new one if the service says that the first has ended.
+    /// `options.max_body` is the limit of what was asked for. A refusal may be longer, since it says whether the token
+    /// has ended.
+    pub fn send(&self, options: &Options, request: &dyn Fn(&Session) -> Result<Request, client::Error>) -> Result<Response, Error> {
+        let reading = Options { max_body: options.max_body.max(MAX_REFUSAL), ..options.clone() };
+        for _ in 0..2 {
+            let session = match self.session() {
+                // The new token had ended already when it was to find the bucket.
+                Err(Error::TokenRefused) => continue,
+                session => session?,
+            };
+            let request = request(&session).and_then(|r| r.header("Authorization", &session.token)).map_err(Error::Connection)?;
+            let response = client::send(&request, &reading).map_err(Error::Connection)?;
+            if response.status == 200 {
+                if response.body.len() > options.max_body {
+                    return Err(Error::Connection(client::Error::TooLarge("the body")));
+                }
+                return Ok(response);
+            }
+            if !wants_new_token(&response) {
+                return Err(refusal(&response));
+            }
+            self.forget(&session);
+        }
+        Err(Error::TokenRefused)
+    }
+
+    /// A call of the API at this address, with these fields as its JSON body.
+    fn request(&self, api: &str, name: &str, fields: Fields) -> Result<Request, client::Error> {
+        let request = Request::new("POST", &format!("{api}{PATH}{name}"))?;
+        let body = ::json::encode(&Value::Object(fields.into()));
+        Ok(named(request)?.header("Content-Type", "application/json")?.body(body.as_bytes()))
+    }
+
+    /// The session to use now: the one that is kept, or a new one when that is too old or there is none.
+    pub fn session(&self) -> Result<Arc<Session>, Error> {
+        // Held while a new one is fetched, so that many threads sign in once. A panic leaves the old one or none.
+        let mut current = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(session) = &*current {
+            if is_good_for_now(session.began.elapsed()) {
+                return Ok(session.clone());
+            }
+        }
+        let new = Arc::new(self.sign_in()?);
+        *current = Some(new.clone());
+        Ok(new)
+    }
+
+    /// Forgets `ended`, unless another thread has replaced it already.
+    pub fn forget(&self, ended: &Arc<Session>) {
+        let mut current = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.as_ref().is_some_and(|session| Arc::ptr_eq(session, ended)) {
+            *current = None;
+        }
+    }
+
+    /// Signs in with the key, and finds the bucket's id.
+    fn sign_in(&self) -> Result<Session, Error> {
+        let began = Instant::now();
+        let url = format!("{}{PATH}b2_authorize_account", self.address);
+        let request = Request::new("GET", &url).and_then(named).and_then(|r| r.header("Authorization", &self.key.header));
+        let response = client::send(&request.map_err(Error::Connection)?, &self.options).map_err(Error::Connection)?;
+        if response.status != 200 {
+            return Err(match refusal(&response) {
+                Error::Forbidden | Error::TokenRefused => Error::KeyRefused,
+                other => other,
+            });
+        }
+        let answer = json(&response.body).ok_or(Error::Unreadable)?;
+        let storage = answer.get("apiInfo").and_then(|info| info.get("storageApi")).ok_or(Error::Unreadable)?;
+        let token = token(&answer)?;
+        let api = self.address_in(storage, "apiUrl")?;
+        let download = self.address_in(storage, "downloadUrl")?;
+        let bucket_id = match allowed_bucket(storage, &self.bucket)? {
+            Some(id) => id,
+            None => self.ask_for_bucket(&api, &token, &answer)?,
+        };
+        Ok(Session { token, api, download, bucket_id, began })
+    }
+
+    /// The bucket's id from the list of the account, for a key that may use all buckets.
+    fn ask_for_bucket(&self, api: &str, token: &str, answer: &Value) -> Result<String, Error> {
+        let account = text(answer, "accountId").ok_or(Error::Unreadable)?;
+        let fields = texts(&[("accountId", account), ("bucketName", &self.bucket)]);
+        let request = self.request(api, "b2_list_buckets", fields).and_then(|r| r.header("Authorization", token));
+        let response = client::send(&request.map_err(Error::Connection)?, &self.options).map_err(Error::Connection)?;
+        if response.status != 200 {
+            return Err(refusal(&response));
+        }
+        let answer = json(&response.body).ok_or(Error::Unreadable)?;
+        let Some(Value::Array(buckets)) = answer.get("buckets") else { return Err(Error::Unreadable) };
+        let found = buckets.iter().find(|bucket| text(bucket, "bucketName") == Some(&self.bucket)).ok_or(Error::NoBucket)?;
+        Ok(text(found, "bucketId").ok_or(Error::Unreadable)?.to_string())
+    }
+
+    /// An address that the service names, without a path.
+    fn address_in(&self, answer: &Value, name: &str) -> Result<String, Error> {
+        let (address, url) = self.usable(answer, name)?;
+        if url.target == "/" { Ok(address.trim_end_matches('/').to_string()) } else { Err(Error::Unreadable) }
+    }
+
+    /// An address that the service names. A token goes there, so it has to be `https`, or this machine if the service
+    /// itself is on this machine. One with a `#` is refused, since nothing can be added behind that.
+    pub fn usable(&self, answer: &Value, name: &str) -> Result<(String, Url), Error> {
+        let address = text(answer, name).filter(|a| a.len() <= MAX_TEXT && !a.contains('#')).ok_or(Error::Unreadable)?;
+        let url = Url::parse(address).map_err(|_| Error::Unreadable)?;
+        if url.secure || (self.plain && url.is_private()) { Ok((address.to_string(), url)) } else { Err(Error::Unreadable) }
+    }
+}
+
+/// Whether a token of this age is still used.
+pub(crate) fn is_good_for_now(age: Duration) -> bool {
+    age < RENEW
+}
+
+/// The request with the name of this crate on it.
+pub(crate) fn named(request: Request) -> Result<Request, client::Error> {
+    request.header("User-Agent", AGENT)
+}
+
+/// The token in an answer. Refuses what could not stand in a header.
+pub(crate) fn token(answer: &Value) -> Result<String, Error> {
+    let good = |t: &&str| t.len() <= MAX_TEXT && t.bytes().all(|b| b.is_ascii_graphic());
+    Ok(text(answer, "authorizationToken").filter(good).ok_or(Error::Unreadable)?.to_string())
+}
+
+/// The bucket's id if the key is for some buckets only, and `None` if it is for all.
+fn allowed_bucket(storage: &Value, name: &str) -> Result<Option<String>, Error> {
+    let allowed = storage.get("allowed").ok_or(Error::Unreadable)?;
+    match allowed.get("buckets") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(buckets)) => {
+            let found = buckets.iter().find(|bucket| text(bucket, "name") == Some(name)).ok_or(Error::NoBucket)?;
+            Ok(Some(text(found, "id").ok_or(Error::Unreadable)?.to_string()))
+        }
+        Some(_) => Err(Error::Unreadable),
+    }
+}

@@ -1,0 +1,329 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Win64 ABI lemmas and synthetic `WinCall.During.Starts` fixtures using `rattleSampleImage`'s
+-- section layout and `routines.rt::lists()` import slots.
+-- Proves:
+--   1. Universal Win64 ABI stack-alignment and shadow-space/stack-argument separation lemmas
+--      matching the stack arithmetic in `rattle/compiler/backend/windows/src/routines.rt`
+--      (`_start` and `FRAME_BYTES = 40`).
+--   2. Universal Win64 nonvolatile register preservation (`rbx, rbp, rdi, rsi, r12..r15`, `xmm6..15`,
+--      `df`, `mxcsr`, `x87`) and sequential call composition, including negative controls for
+--      SysV-vs-Win64 divergences (`rsi` clobber, 32-byte misalignment).
+--   3. An initial control-register projection (`loaded_initial_control_regs`) and synthetic
+--      `WinCall.During.Starts` + `WinUser.Check.paramsFit` calls in model memory made for them,
+--      taking the layout and `routines.rt::lists()` import slots from `rattleSampleImage` (not
+--      connected to a loaded `WinLoad.Loading.Process`): `SetErrorMode(0x8003)` (slot 9) and a
+--      7-argument Win64 `CreateFileW` call (slot 15, 4 register args + 3 stack args at `[rsp+40]`,
+--      `[rsp+48]`, `[rsp+56]` above 32-byte shadow space), plus a negative control refusing an
+--      invalid `CreateFileW` disposition (`0`) on stack slot `[rsp+40]`.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from WinCall.After use After, isKept
+from WinCall.Before use mxcsrControl, x87Control
+from WinCall.Call use Returns
+from WinCall.During use Rely, Starts, mustRest, written
+from WinCall.Example use opened, withWord
+from WinCall.Machine use Assumed, Moment, Program
+from WinLoad.Bytes use File
+from WinLoad.Image use Image
+from WinLoad.Loading use Documented, Process
+from WinLoad.MappedImage use rattleSampleImage
+from WinUser.Api use Api
+use WinUser.Bytes
+use WinUser.Check
+from WinUser.Check use paramsFit
+use WinUser.Rows
+from WinUser.Rows use row
+from WinUser.Signature use Arg, Reply
+from WinUser.State use Handle
+from X86.Base.Bits use ofNat, toNat, zext
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use ◌#◌
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, MemEvent, Memory
+from X86.State.Mxcsr use initial
+from X86.State.Regs use Gpr, UserRegs, VReg, eqGpr
+from X86.State.X87 use X87Control-ofBits
+from X86.Std.List use contains
+from X86.Std.Nat use eqNat
+from native.Bool use eqb, leb, ltb
+from std.Bool use cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- ## 1. Universal Win64 ABI stack-alignment and shadow-space / stack-argument lemmas
+
+pub start_frame_aligned :
+    (rsp : ℕ) → rsp % 16 ≡ 0 → 40 ≤ rsp → (rsp - 40) % 16 ≡ 8
+start_frame_aligned rsp aligned enough = omega (aligned, enough)
+
+pub callee_frame_aligned :
+    (rsp : ℕ) → rsp % 16 ≡ 8 → 48 ≤ rsp → (rsp - 48) % 16 ≡ 8
+callee_frame_aligned rsp aligned enough = omega (aligned, enough)
+
+pub callee_multi_arg_frame_aligned :
+    (rsp k : ℕ) → rsp % 16 ≡ 8 → 48 + 16 * k ≤ rsp → (rsp - (48 + 16 * k)) % 16 ≡ 8
+callee_multi_arg_frame_aligned rsp k aligned enough = omega (aligned, enough)
+
+pub misaligned_32_refused :
+    (rsp : ℕ) → rsp % 16 ≡ 8 → 40 ≤ rsp → (rsp - 40) % 16 ≢ 8
+misaligned_32_refused rsp aligned enough bad = absurd (omega (aligned, enough, bad))
+
+pub shadow_space_above_rsp :
+    (rsp a : ℕ) → rsp + 8 ≤ a → a < rsp + 40 → rsp ≤ a
+shadow_space_above_rsp rsp a lo hi = omega (lo, hi)
+
+pub stack_arg_above_shadow : (rsp k : ℕ) → rsp + 40 ≤ rsp + 40 + 8 * k
+stack_arg_above_shadow rsp k = omega
+
+-- Exact separation of the 32-byte shadow space `[rsp+8, rsp+40)` from stack arguments starting at `rsp+40`.
+pub shadow_below_stack_args :
+    (rsp a k : ℕ) → rsp + 8 ≤ a → a < rsp + 40 → a < rsp + 40 + 8 * k
+shadow_below_stack_args rsp a k lo hi = omega (lo, hi)
+
+-- ## 2. Universal Win64 nonvolatile register preservation & sequential composition
+
+pub win64_keeps_all_nonvolatile_gprs :
+    (isKept Gpr.rbx ≡ true)
+    × (isKept Gpr.rbp ≡ true)
+    × (isKept Gpr.rdi ≡ true)
+    × (isKept Gpr.rsi ≡ true)
+    × (isKept Gpr.r12 ≡ true)
+    × (isKept Gpr.r13 ≡ true)
+    × (isKept Gpr.r14 ≡ true)
+    × (isKept Gpr.r15 ≡ true)
+unfolding isKept
+win64_keeps_all_nonvolatile_gprs = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub win64_volatile_gprs :
+    (isKept Gpr.rax ≡ false)
+    × (isKept Gpr.rcx ≡ false)
+    × (isKept Gpr.rdx ≡ false)
+    × (isKept Gpr.r8 ≡ false)
+    × (isKept Gpr.r9 ≡ false)
+    × (isKept Gpr.r10 ≡ false)
+    × (isKept Gpr.r11 ≡ false)
+unfolding isKept
+win64_volatile_gprs = (refl, refl, refl, refl, refl, refl, refl)
+
+pub compose_after_nonvolatiles :
+    {r1 r2 : ℕ} {u v w : UserRegs}
+    → After r1 u v
+    → After r2 v w
+    → ((r : Gpr) → isKept r ≡ true → Table.get w.gpr r ≡ Table.get u.gpr r)
+      × ((r : VReg) → 6 ≤ toNat r → toNat r ≤ 15
+          → zext 128 (Table.get w.vec r) ≡ zext 128 (Table.get u.vec r))
+      × (w.flags.df ≡ false)
+      × (mxcsrControl w ≡ mxcsrControl u)
+      × (x87Control w ≡ x87Control u)
+compose_after_nonvolatiles a1 a2 =
+    (λ r kept. a2.kept r kept ∙ a1.kept r kept,
+     λ r lo hi. a2.vectors r lo hi ∙ a1.vectors r lo hi,
+     a2.direction,
+     a2.mxcsr ∙ a1.mxcsr,
+     a2.x87 ∙ a1.x87)
+
+pub refuses_changed_rsi :
+    {P : Program} {A : Assumed} {p : Profile} {rely : Rely} {t : ℕ} {made : Option ℕ} {api : Api}
+    {args : List Arg} {reply : Reply} {x y : Moment}
+    → Table.get y.user.gpr Gpr.rsi ≢ Table.get x.user.gpr Gpr.rsi
+    → Returns P A p rely t made api args reply x y
+    → ⊥
+unfolding isKept
+refuses_changed_rsi changed returns = changed (returns.registers.kept Gpr.rsi refl)
+
+-- ## 3. Initial control-register projection and synthetic `WinCall.During.Starts` calls (taking layout and slots from `rattleSampleImage`)
+
+pub loaded_initial_control_regs :
+    {file : File} {image : Image} {p : Process}
+    → Documented file image p
+    → (p.rip ≡ p.base + image.entry)
+      × (p.mxcsr / 64 % 1024 ≡ 0x7E)
+      × (p.x87Control % 8192 ≡ 0x27F)
+loaded_initial_control_regs d = (d.starts_at_entry, d.mxcsr_control, d.x87_control)
+
+abbrev pub rattleBase : ℕ
+rattleBase = 0x100000
+
+abbrev pub rattleTable : ℕ
+rattleTable = rattleBase + rattleSampleImage.tableAt
+
+abbrev pub rattleProgram : Program
+rattleProgram = record {
+  place = λ a. a;
+  own = λ a. (leb rattleBase a && ltb a (rattleBase + rattleSampleImage.size))
+             || (leb 0x200000 a && ltb a 0x210000);
+  usable = λ a. (leb (rattleBase + 16384) a && ltb a (rattleBase + 24576))
+                || (leb 0x200000 a && ltb a 0x210000);
+  readable = λ a. (leb rattleBase a && ltb a (rattleBase + rattleSampleImage.size))
+                  || (leb 0x200000 a && ltb a 0x210000);
+  separate = λ a b _ _ e. e;
+  stackLow = λ _. 0x200000;
+  table = rattleTable;
+  -- Exact `rattle/compiler/backend/windows/src/routines.rt::lists()` slot numbering:
+  -- 0..2 synch DLL, 3 null separator, 4..14 kernel32 runtime (slot 14 VirtualQuery is not in WinUser.Api),
+  -- 15..16 program-specific imports (`CreateFileW`, `ReadFile`).
+  imports = λ n.
+      cond (eqb n 0) (some Api.WaitOnAddress)
+        (cond (eqb n 1) (some Api.WakeByAddressSingle)
+          (cond (eqb n 2) (some Api.WakeByAddressAll)
+            (cond (eqb n 4) (some Api.TerminateProcess)
+              (cond (eqb n 5) (some Api.GetStdHandle)
+                (cond (eqb n 6) (some Api.WriteFile)
+                  (cond (eqb n 7) (some Api.VirtualAlloc)
+                    (cond (eqb n 8) (some Api.VirtualFree)
+                      (cond (eqb n 9) (some Api.SetErrorMode)
+                        (cond (eqb n 10) (some Api.CreateThread)
+                          (cond (eqb n 11) (some Api.CloseHandle)
+                            (cond (eqb n 12) (some Api.SwitchToThread)
+                              (cond (eqb n 13) (some Api.GetLastError)
+                                (cond (eqb n 15) (some Api.CreateFileW)
+                                  (cond (eqb n 16) (some Api.ReadFile) none))))))))))))));
+}
+
+abbrev pub rattleAssumed : Assumed
+rattleAssumed = record { stackBytes = λ _. 0x1000; orders = λ _. true }
+
+-- ### Synthetic Win64 Call 1: `SetErrorMode(0x8003)` (runtime slot 9, IAT offset +72)
+
+abbrev pub setErrorModeMem : Memory ℕ
+setErrorModeMem = X86.Machine.Memory.initial (
+    Table.ofFn λ a. ofNat 8 (
+      withWord (rattleTable + 72) 0x700500 a
+        (withWord 0x20F008 (rattleBase + 12300) a 0)))
+
+abbrev pub setErrorModeRegs : UserRegs → UserRegs
+setErrorModeRegs u = record u {
+  gpr = Table.set (Table.set u.gpr Gpr.rsp (0x20F008 # 64)) Gpr.rcx (0x8003 # 64);
+  rip = 0x700500 # 64;
+  flags = record u.flags { df = false };
+  mxcsr = initial;
+  x87 = record u.x87 { control = X87Control-ofBits (0x27F # 16) };
+}
+
+abbrev pub setErrorModeMoment : UserRegs → Moment
+setErrorModeMoment u = record { user = setErrorModeRegs u; memory = setErrorModeMem }
+
+pub set_error_mode_starts :
+    (u : UserRegs) (rely : Rely)
+    → ((j : Agent ℕ) (e : MemEvent) (a : ℕ)
+        → rely j e
+        → mustRest rattleProgram 0 (setErrorModeMoment u) [ Arg.num 0x8003 ] a ≡ true
+        → contains (written e) a ≡ false)
+    → Starts rattleProgram rattleAssumed rely 0 Api.SetErrorMode [ Arg.num 0x8003 ]
+        (setErrorModeMoment u)
+unfolding opened rattleSampleImage
+set_error_mode_starts u rely rest = record {
+  slot = 9;
+  named = refl;
+  at = refl;
+  alone = λ a h. (λ j d. refl, λ j e k. rest j e a k h);
+  before = record {
+    aligned = refl;
+    direction = refl;
+    mxcsr = refl;
+    x87 = refl;
+    low = omega;
+    stack = λ a lo hi. (grind, grind);
+    arguments = (refl, tt);
+    lent = tt;
+    apart = refl;
+  };
+}
+
+-- ### Synthetic Win64 Call 2: 7-argument `CreateFileW` (first program slot 15, IAT offset +120)
+
+abbrev pub createFileNameBytes : List ℕ
+createFileNameBytes = [ 97, 0, 0, 0 ]
+
+abbrev pub createFileArgs : List Arg
+createFileArgs = [
+  Arg.bytes createFileNameBytes,
+  Arg.num 0x80000000,
+  Arg.num 7,
+  Arg.null,
+  Arg.num 3,
+  Arg.num 0x80,
+  Arg.num 0,
+]
+
+abbrev pub createFileMem : Memory ℕ
+createFileMem = X86.Machine.Memory.initial (
+    Table.ofFn λ a. ofNat 8 (
+      withWord (rattleTable + 120) 0x700600 a (
+        withWord 0x20EFD8 (rattleBase + 12320) a (
+          withWord (0x20EFD8 + 40) 3 a (
+            withWord (0x20EFD8 + 48) 0x80 a (
+              withWord (0x20EFD8 + 56) 0 a (
+                cond (eqb a (rattleBase + 8192)) 97 0)))))))
+
+abbrev pub createFileRegs : UserRegs → UserRegs
+createFileRegs u = record u {
+  gpr = Table.set
+      (Table.set
+        (Table.set
+          (Table.set
+            (Table.set u.gpr Gpr.rsp (0x20EFD8 # 64))
+            Gpr.rcx ((rattleBase + 8192) # 64))
+          Gpr.rdx (0x80000000 # 64))
+        Gpr.r8 (7 # 64))
+      Gpr.r9 (0 # 64);
+  rip = 0x700600 # 64;
+  flags = record u.flags { df = false };
+  mxcsr = initial;
+  x87 = record u.x87 { control = X87Control-ofBits (0x27F # 16) };
+}
+
+abbrev pub createFileMoment : UserRegs → Moment
+createFileMoment u = record { user = createFileRegs u; memory = createFileMem }
+
+pub create_file_w_7arg_starts :
+    (u : UserRegs) (rely : Rely)
+    → ((j : Agent ℕ) (e : MemEvent) (a : ℕ)
+        → rely j e
+        → mustRest rattleProgram 0 (createFileMoment u) createFileArgs a ≡ true
+        → contains (written e) a ≡ false)
+    → Starts rattleProgram rattleAssumed rely 0 Api.CreateFileW createFileArgs (createFileMoment u)
+unfolding opened rattleSampleImage
+create_file_w_7arg_starts u rely rest = record {
+  slot = 15;
+  named = refl;
+  at = refl;
+  alone = λ a h. (λ j d. refl, λ j e k. rest j e a k h);
+  before = record {
+    aligned = refl;
+    direction = refl;
+    mxcsr = refl;
+    x87 = refl;
+    low = omega;
+    stack = λ a lo hi. (grind, grind);
+    arguments = (refl, (refl, (refl, (refl, (refl, (refl, (refl, tt)))))));
+    lent = (record {
+      notNull = λ _. omega;
+      fits = omega;
+      owned = λ a h. grind;
+      usable = λ w. absurd (false≢true w);
+      readable = λ _ a h. grind;
+      clear = λ a h. grind;
+    }, tt);
+    apart = refl;
+  };
+}
+
+-- `WinUser.Check.paramsFit` accepts our 7-argument `CreateFileW` call for any handle table.
+pub create_file_w_params_fit :
+    (hs : List Handle) → paramsFit hs createFileArgs (row Api.CreateFileW).params createFileArgs ≡ true
+unfolding WinUser.Bytes.isSome WinUser.Bytes.getOr WinUser.Bytes.mapSome WinUser.Bytes.isEmpty WinUser.Bytes.holds WinUser.Bytes.sameBool WinUser.Bytes.sameList WinUser.Bytes.erase WinUser.Bytes.larger WinUser.Bytes.number WinUser.Bytes.areBytes WinUser.Bytes.textLength WinUser.Bytes.isText WinUser.Bytes.isEnvironment WinUser.Bytes.within WinUser.Bytes.at WinUser.Bytes.find WinUser.Bytes.has WinUser.Bytes.roundUp WinUser.Check.numberOf WinUser.Check.pointedOf WinUser.Check.argNumber WinUser.Check.argPointed WinUser.Check.extentBytes WinUser.Check.isFixed WinUser.Check.accepts WinUser.Check.isIo WinUser.Check.isNoHandle WinUser.Check.fitsNeed WinUser.Check.handleFits WinUser.Check.lacksHandle WinUser.Check.allSockets WinUser.Check.paramFits WinUser.Check.paramsFit WinUser.Check.countOf WinUser.Check.reading WinUser.Check.isBad WinUser.Check.isCode WinUser.Check.infoBytes WinUser.Check.fillFits WinUser.Check.countedEntry WinUser.Check.polledFits WinUser.Check.filled WinUser.Check.outputFits WinUser.Check.outputsFit WinUser.Check.outputsNamed WinUser.Check.behindFits WinUser.Check.replyFits WinUser.Rows.row
+create_file_w_params_fit _ = refl
+
+-- Negative control: passing an out-of-range creation disposition (0, not in {1..5}) on stack slot
+-- `[rsp+40]` is provably refused by `WinUser.Check.paramsFit`.
+pub refuses_bad_create_file_disposition :
+    (hs : List Handle)
+    → let bad = [ Arg.bytes createFileNameBytes, Arg.num 0x80000000, Arg.num 7, Arg.null,
+                  Arg.num 0, Arg.num 0x80, Arg.num 0 ] in
+      paramsFit hs bad (row Api.CreateFileW).params bad ≡ false
+unfolding WinUser.Bytes.isSome WinUser.Bytes.getOr WinUser.Bytes.mapSome WinUser.Bytes.isEmpty WinUser.Bytes.holds WinUser.Bytes.sameBool WinUser.Bytes.sameList WinUser.Bytes.erase WinUser.Bytes.larger WinUser.Bytes.number WinUser.Bytes.areBytes WinUser.Bytes.textLength WinUser.Bytes.isText WinUser.Bytes.isEnvironment WinUser.Bytes.within WinUser.Bytes.at WinUser.Bytes.find WinUser.Bytes.has WinUser.Bytes.roundUp WinUser.Check.numberOf WinUser.Check.pointedOf WinUser.Check.argNumber WinUser.Check.argPointed WinUser.Check.extentBytes WinUser.Check.isFixed WinUser.Check.accepts WinUser.Check.isIo WinUser.Check.isNoHandle WinUser.Check.fitsNeed WinUser.Check.handleFits WinUser.Check.lacksHandle WinUser.Check.allSockets WinUser.Check.paramFits WinUser.Check.paramsFit WinUser.Check.countOf WinUser.Check.reading WinUser.Check.isBad WinUser.Check.isCode WinUser.Check.infoBytes WinUser.Check.fillFits WinUser.Check.countedEntry WinUser.Check.polledFits WinUser.Check.filled WinUser.Check.outputFits WinUser.Check.outputsFit WinUser.Check.outputsNamed WinUser.Check.behindFits WinUser.Check.replyFits WinUser.Rows.row
+refuses_bad_create_file_disposition _ = refl

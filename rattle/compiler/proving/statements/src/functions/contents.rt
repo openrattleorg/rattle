@@ -9,6 +9,7 @@ use crate::names::{Library, logic};
 use crate::terms::Selection;
 use crate::{Error, Flaw, Summary};
 use antt::Term;
+use drafts::payload_eq;
 use types::{FunctionRef, HeadRef, Implementation, LangItem, OwnerRef};
 
 /// The logic's names for its `total_if`, its `panics_only_if` and its `spec defaults`.
@@ -27,27 +28,7 @@ fn names_for(function: FunctionRef<'_>) -> Option<(&'static str, &'static str, &
     None
 }
 
-/// Only the derived equality method compares the two payloads.
-pub fn payload_eq(function: FunctionRef<'_>) -> Option<LangItem> {
-    if function.item().name() == "eq"
-        && matches!(function.get().implementation(), Implementation::Derived)
-        && let OwnerRef::Impl(owner) = function.owner()
-        && let Some(of) = owner.trait_of()
-        && of.item().lang() == Some(LangItem::PartialEq)
-        && let HeadRef::Named(ty) = owner.self_ty().head_ref()
-    {
-        return match ty.item().lang()? {
-            LangItem::Option => Some(LangItem::Option),
-            LangItem::Poll => Some(LangItem::Poll),
-            LangItem::Result => Some(LangItem::Result),
-            LangItem::ControlFlow => Some(LangItem::ControlFlow),
-            _ => None,
-        };
-    }
-    None
-}
-
-/// It is as if those three were written.
+/// Derived drops and comparisons keep the default guarantees.
 pub(super) fn summarize(function: FunctionRef<'_>, mut summary: Summary) -> Summary {
     if summary.is_marked_total && (names_for(function).is_some() || payload_eq(function).is_some()) {
         summary.has_guarantees = true;
@@ -57,59 +38,37 @@ pub(super) fn summarize(function: FunctionRef<'_>, mut summary: Summary) -> Summ
 }
 
 impl<'w, 'a> Function<'w, 'a> {
-    /// One of the three, if this is such a drop. Its receiver is the variable after `this_call`.
+    /// The receiver follows `this_call`. For equality the other operand comes next.
     pub(super) fn by_contents(
         &mut self,
         keyword: &str,
         this_call: usize,
     ) -> Result<Option<Term>, Error> {
         let summary = self.summary;
-        if summary.is_marked_total && let Some(kind) = payload_eq(self.header) {
+        if summary.is_marked_total && let Some(rule) = payload_eq(self.header) {
             let location = self.written.location();
-            if keyword == "defaults" {
-                let proof = if matches!(kind, LangItem::Result | LangItem::ControlFlow) {
-                    "record { ends = λ bounds. ((λ x y _ _. (bounds.0).0 (record { now = x }) (record { now = y })), (λ x y _ _. ((bounds.1).0).0 (record { now = x }) (record { now = y }))); panics = λ cause. cause }"
-                } else {
-                    "record { ends = λ bounds x y _ _. (bounds.0).0 (record { now = x }) (record { now = y }); panics = λ cause. cause }"
-                };
-                return Ok(Some(Term::Snippet(antt::Snippet::new(proof, 0, location))));
-            }
-            if keyword == "total_if" {
-                // Check the order used by the projections in the default proof.
+            let body = if keyword == "defaults" {
+                Term::Snippet(antt::Snippet::new(rule.defaults, 0, location))
+            } else if keyword == "total_if" {
+                // Reject missing, extra or reordered witnesses before using the projections.
                 let bounds = self.terms.scope.assumed();
-                let (inner, clause) = match (kind, bounds.as_slice()) {
-                    (LangItem::Option | LangItem::Poll, [value]) => {
-                        let text = if kind == LangItem::Poll {
-                            "(x y : _) → left.now ≡ Poll.Ready x → right.now ≡ Poll.Ready y → inner (record { now = x }) (record { now = y })"
-                        } else {
-                            "(x y : _) → left.now ≡ Some x → right.now ≡ Some y → inner (record { now = x }) (record { now = y })"
-                        };
-                        let clause = Term::Snippet(antt::Snippet::new(text, 0, location));
-                        (self.equality_bound(value, "T-PartialEq", this_call)?, clause)
-                    }
-                    // Bounds follow the generic parameters B, C, not the variant order.
-                    (LangItem::ControlFlow, [brk, cont]) => {
-                        let text = "((x y : _) → left.now ≡ types.Break x → right.now ≡ types.Break y → inner (record { now = x }) (record { now = y })) × ((x y : _) → left.now ≡ types.Continue x → right.now ≡ types.Continue y → continue-eq (record { now = x }) (record { now = y }))";
-                        let clause = Term::Snippet(antt::Snippet::new(text, 0, location));
-                        let next = self.equality_bound(cont, "C-PartialEq", this_call)?;
-                        let clause = Term::let_in("continue-eq", next, clause);
-                        (self.equality_bound(brk, "B-PartialEq", this_call)?, clause)
-                    }
-                    (LangItem::Result, [value, error]) => {
-                        let text = "((x y : _) → left.now ≡ Ok x → right.now ≡ Ok y → inner (record { now = x }) (record { now = y })) × ((x y : _) → left.now ≡ Err x → right.now ≡ Err y → error-eq (record { now = x }) (record { now = y }))";
-                        let clause = Term::Snippet(antt::Snippet::new(text, 0, location));
-                        let error = self.equality_bound(error, "E-PartialEq", this_call)?;
-                        let clause = Term::let_in("error-eq", error, clause);
-                        (self.equality_bound(value, "T-PartialEq", this_call)?, clause)
+                let clause = Term::Snippet(antt::Snippet::new(rule.condition, 0, location));
+                let (first, clause) = match (bounds.as_slice(), rule.second) {
+                    ([first], None) => (first, clause),
+                    ([first, second], Some((bound, name))) => {
+                        let next = self.equality_bound(second, bound, this_call)?;
+                        (first, Term::let_in(name, next, clause))
                     }
                     _ => return Err(Error::IllFormed(Flaw::ImplUnlikeTrait)),
                 };
-                let body = Term::let_in("inner", inner, clause);
-                let body = Term::let_in("right", Term::Local(this_call.saturating_add(2)), body);
-                let left = Term::Local(this_call.saturating_add(1));
-                return Ok(Some(Term::let_in("left", left, body)));
-            }
-            return Ok(None);
+                let inner = self.equality_bound(first, rule.first, this_call)?;
+                Term::let_in("inner", inner, clause)
+            } else {
+                return Ok(None);
+            };
+            let body = Term::let_in("right", Term::Local(this_call.saturating_add(2)), body);
+            let left = Term::Local(this_call.saturating_add(1));
+            return Ok(Some(Term::let_in("left", left, body)));
         }
         let (Some((ends, panics, defaults)), true) = (
             names_for(self.header),

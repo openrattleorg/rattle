@@ -72,11 +72,28 @@ pub fn show(window: u64, panel: &Panel<'_>, answer: Answer) -> Result<(), NotSho
 
 /// The names that have this ending, in any case, as GTK's list and the desktop's portal match them.
 fn pattern(extension: &str) -> String {
-    let any_case = |letter: char| match letter.is_ascii_alphabetic() {
-        true => format!("[{}{}]", letter.to_ascii_lowercase(), letter.to_ascii_uppercase()),
-        false => letter.to_string(),
+    let literal = |letter: char| match letter {
+        'a'..='z' | 'A'..='Z' => format!("[{}{}]", letter.to_ascii_lowercase(), letter.to_ascii_uppercase()),
+        // A bracket begins a set, and a backslash takes the meaning from what follows it.
+        '[' => "[[]".to_owned(),
+        '\\' => r"\\".to_owned(),
+        _ => letter.to_string(),
     };
-    format!("*.{}", extension.chars().map(any_case).collect::<String>())
+    format!("*.{}", extension.chars().map(literal).collect::<String>())
+}
+
+/// Whether the name has one of these endings after a dot, in any case.
+fn has_ending(name: &str, extensions: &[String]) -> bool {
+    let name = name.to_ascii_lowercase();
+    extensions.iter().any(|extension: &String| name.ends_with(&format!(".{}", extension.to_ascii_lowercase())))
+}
+
+/// The name that a save panel starts with: the given one, with the first ending if it has none of them.
+fn suggested(name: &str, extensions: &[String]) -> String {
+    match extensions.first() {
+        Some(extension) if !has_ending(name, extensions) => format!("{name}.{extension}"),
+        _ => name.to_owned(),
+    }
 }
 
 /// Configures a native chooser without showing it while the page is being answered.
@@ -99,14 +116,7 @@ fn make(run: &Running, parent: Ptr, panel: &Panel<'_>) -> Dialog {
             Kind::Open { many, .. } => (api.chooser_multiple)(ptr, many as c_int),
             Kind::Save { name } => {
                 (api.chooser_confirm)(ptr, 1);
-                let has_ending = panel.extensions.iter().any(|extension| {
-                    name.strip_suffix(extension.as_str()).is_some_and(|stem| stem.ends_with('.'))
-                });
-                let suggested = match panel.extensions.first() {
-                    Some(extension) if !has_ending => format!("{name}.{extension}"),
-                    _ => name.to_owned(),
-                };
-                let name = CString::new(suggested).unwrap_or_default();
+                let name = CString::new(suggested(name, panel.extensions)).unwrap_or_default();
                 (api.chooser_name)(ptr, name.as_ptr());
             }
         }
@@ -206,9 +216,7 @@ impl Wanted {
     /// Checks that the path is there, as a folder or a file, and that a file has one of the endings if there are any.
     fn fits(&self, path: &str) -> bool {
         if !std::fs::metadata(path).is_ok_and(|found| found.is_dir() == self.folders) { return false; }
-        let path = path.to_ascii_lowercase();
-        let ending = |extension: &String| path.ends_with(&format!(".{}", extension.to_ascii_lowercase()));
-        self.folders || self.extensions.is_empty() || self.extensions.iter().any(ending)
+        self.folders || self.extensions.is_empty() || has_ending(path, &self.extensions)
     }
 }
 
@@ -291,6 +299,11 @@ pub(super) mod test_support {
         assert_eq!(refusals, [false; 6]);
         assert_eq!(pattern("txt"), "*.[tT][xX][tT]");
         assert_eq!(pattern("tar.B2"), "*.[tT][aA][rR].[bB]2");
+        assert_eq!(pattern(r"[1]\"), r"*.[[]1]\\");
+        let endings = ["txt".to_owned(), "md".to_owned()];
+        for (name, start) in [("NOTE.TXT", "NOTE.TXT"), ("a.md", "a.md"), ("notetxt", "notetxt.txt"), ("a.png", "a.png.txt")] {
+            assert_eq!(suggested(name, &endings), start);
+        }
     }
 
     /// Checks that a retired chooser cannot deliver responses during or after its destruction.

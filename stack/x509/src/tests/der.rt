@@ -20,6 +20,8 @@ fn a_short_and_a_long_length_are_read() {
 
 #[test]
 fn a_length_that_is_not_the_shortest_is_refused() {
+    // Bad length even when the content is missing.
+    assert_eq!(read_one(&[0x04, 0x81, 1]).unwrap_err(), Error::BadLength);
     // 5 in the long form.
     assert_eq!(read_one(&[0x04, 0x81, 0x05, 1, 2, 3, 4, 5]).unwrap_err(), Error::BadLength);
     // 127 in the long form (below 128).
@@ -35,6 +37,7 @@ fn a_length_that_is_not_the_shortest_is_refused() {
 #[test]
 fn the_indefinite_length_and_big_length_fields_are_refused() {
     assert_eq!(read_one(&[0x30, 0x80, 0x00, 0x00]).unwrap_err(), Error::IndefiniteLength);
+    assert_eq!(read_one(&[0x30, 0x85]).unwrap_err(), Error::BadLength);
     assert_eq!(read_one(&[0x30, 0x85, 1, 0, 0, 0, 0]).unwrap_err(), Error::BadLength);
     assert_eq!(read_one(&[0x30, 0xFF, 1]).unwrap_err(), Error::BadLength);
 }
@@ -52,9 +55,22 @@ fn a_length_past_the_end_or_a_cut_header_is_truncated() {
     assert_eq!(read_one(&[]).unwrap_err(), Error::Truncated);
     assert_eq!(read_one(&[0x04]).unwrap_err(), Error::Truncated);
     assert_eq!(read_one(&[0x04, 0x03, 1, 2]).unwrap_err(), Error::Truncated);
+    assert_eq!(read_one(&[0x04, 0x82, 0x00]).unwrap_err(), Error::Truncated);
     assert_eq!(read_one(&[0x04, 0x82, 0x01]).unwrap_err(), Error::Truncated);
     // A length near the top of its field cannot overflow a position.
     assert_eq!(read_one(&[0x04, 0x84, 0xFF, 0xFF, 0xFF, 0xFF, 1]).unwrap_err(), Error::Truncated);
+}
+
+#[test]
+fn a_read_borrows_just_one_element_and_an_error_consumes_nothing() {
+    let data = [5, 0, 4, 1, 42, 0x1f];
+    let mut r = Reader::new(&data);
+    assert_eq!(r.read().unwrap().raw, &data[..2]);
+    let x = r.read().unwrap();
+    assert_eq!(x.raw.as_ptr_range(), data[2..5].as_ptr_range());
+    assert_eq!(x.content.as_ptr_range(), data[4..5].as_ptr_range());
+    assert_eq!(r.read(), Err(Error::HighTagNumber));
+    assert_eq!(r.peek_tag(), Some(0x1f));
 }
 
 #[test]

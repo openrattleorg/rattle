@@ -88,7 +88,7 @@ pub fn run(mut input: impl BufRead + Send + 'static, mut output: impl Write, mut
         }
     });
     loop {
-        let message = if server.check.is_idle() && server.searches.pending.is_empty() {
+        let message = if server.is_idle() {
             receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
             receiver.recv_timeout(TICK)
@@ -263,7 +263,8 @@ impl Server {
         let texts = || -> HashMap<PathBuf, String> {
             open.iter().map(|(path, open)| (path.clone(), open.source.text.clone())).collect()
         };
-        let ended = self.check.start(now, &self.workspace, texts).and_then(|()| self.check.end(&self.workspace.root));
+        self.check.start(now, &self.workspace, texts);
+        let ended = self.check.end(&self.workspace.root);
         match ended {
             Ok(None) => Vec::new(),
             Ok(Some(ended)) => self.publish(&ended),
@@ -274,10 +275,19 @@ impl Server {
         }
     }
 
+    /// Whether nothing is due but the client's next message.
+    pub fn is_idle(&self) -> bool {
+        self.check.is_idle() && self.searches.pending.is_empty()
+    }
+
     /// The problems of each file that has some now, or had some before.
     fn publish(&mut self, ended: &Ended) -> Vec<Value> {
         let problems = report::problems(&ended.report);
         let mut messages = Vec::new();
+        if let Some(why) = &ended.shadow.only_links {
+            let text = format!("The check had links for the package's sources and its target, which cargo rattle refuses: {why}.");
+            messages.push(notification("window/logMessage", object([("type", number(2)), ("message", string(&text))])));
+        }
         if problems.is_empty() && !ended.passed {
             // It can't have checked the crate, so what the editor shows stays.
             let said: String = ended.report.chars().take(MAX_LOGGED).collect();

@@ -6,6 +6,7 @@
     python3 -I wycheproof.py DIR              # the small files in src/testdata/wycheproof/
     python3 -I wycheproof.py DIR --all OUT    # every case, into OUT (not committed; the
                                               # ignored tests read it from WYCHEPROOF_DIR)
+    python3 -I wycheproof.py DIR --only NAME  # only the small file NAME (e.g. ecdsa_p256.txt)
 
 DIR holds `testvectors_v1/*.json` of https://github.com/C2SP/wycheproof, downloaded by the
 caller, for example from `https://raw.githubusercontent.com/C2SP/wycheproof/COMMIT/testvectors_v1/NAME`.
@@ -14,7 +15,9 @@ The JSON is data from outside: it is only parsed here, never run. Use `python3 -
 Wycheproof is Apache-2.0 (https://github.com/C2SP/wycheproof/blob/main/LICENSE). The line
 files are changed copies of its data: converted to lines, with the modulus written without its
 sign byte, and, in the small files, cut to every `acceptable` case and the first `PER_FLAG`
-cases of each result and set of flags.
+cases of each result and set of flags. In the P-256 file every case that carries one of the
+`EDGE_FLAGS` is kept too: they put the point multiplication at its edge values (the tables of the
+generator, the doubling inside an addition, the modular inverse).
 """
 import json
 import os
@@ -22,7 +25,12 @@ import sys
 
 COMMIT = "cb2308fa39a7451e03405ef4796d62dc9924d82d"
 PER_FLAG = 3
+# P-256 cases that stay whatever their number: they reach the edges of `u1 * G + u2 * Q`.
+EDGE_FLAGS = {"EdgeCaseShamirMultiplication", "PointDuplication", "ModularInverse", "SmallRandS", "ArithmeticError",
+              "SpecialCaseHash", "RangeCheck", "EdgeCasePublicKey", "IntegerOverflow"}
 URL = "https://github.com/C2SP/wycheproof/blob/%s/testvectors_v1/%s"
+
+ALL_P256 = ["ecdsa_secp256r1_sha256_test.json", "ecdsa_secp256r1_sha256_p1363_test.json"]
 
 # (output file, kind, [source files]) for the small files
 SMALL = [
@@ -31,6 +39,7 @@ SMALL = [
     ("rsa_pss.txt", "pss", [
         "rsa_pss_2048_sha256_mgf1_32_test.json", "rsa_pss_2048_sha384_mgf1_48_test.json", "rsa_pss_4096_sha512_mgf1_64_test.json"]),
     ("ecdsa_p384.txt", "ecdsa", ["ecdsa_secp384r1_sha256_test.json", "ecdsa_secp384r1_sha384_test.json", "ecdsa_secp384r1_sha512_test.json"]),
+    ("ecdsa_p256.txt", "ecdsa256", ALL_P256),
 ]
 ALL_PKCS1 = ["rsa_signature_%d_sha%d_test.json" % (b, h) for b in (2048, 3072, 4096) for h in (256, 384, 512)]
 # An `ecdsa` group line is `group ecdsa HASH 04||x||y` (the key as SEC 1 writes it).
@@ -48,12 +57,18 @@ def convert(directory, kind, names, keep_all):
     for name in names:
         data = json.load(open(os.path.join(directory, name), encoding="utf8"))
         out.append("# from %s" % (URL % (COMMIT, name)))
+        seen = {}  # for `ecdsa256`: one count for the whole file, not for each key
         for group in data["testGroups"]:
             key = group["publicKey"]
             head = "group %s %s " % (kind, group["sha"])
             if kind == "ecdsa":
                 assert key["curve"] == "secp384r1", name
                 out.append(head + key["uncompressed"])
+                head = None
+            elif kind == "ecdsa256":
+                # `group ecdsa256 HASH 04||x||y FORM`, FORM is `der` or `p1363` (r || s)
+                assert key["curve"] == "secp256r1", name
+                out.append(head + key["uncompressed"] + (" p1363" if "p1363" in name else " der"))
                 head = None
             if head is None:
                 pass
@@ -62,9 +77,12 @@ def convert(directory, kind, names, keep_all):
                 head += "%d " % int(group["sLen"])
             if head is not None:
                 out.append(head + "%s %s" % (strip_sign(key["modulus"]), key["publicExponent"].lstrip("0") or "0"))
-            seen = {}
+            if kind != "ecdsa256":
+                seen = {}
             for t in group["tests"]:
-                if t["result"] != "acceptable" and not keep_all:
+                if kind == "ecdsa256" and EDGE_FLAGS & set(t["flags"]):
+                    pass
+                elif t["result"] != "acceptable" and not keep_all:
                     kinds = t["result"] + " " + ",".join(sorted(t["flags"]))
                     seen[kinds] = seen.get(kinds, 0) + 1
                     if seen[kinds] > PER_FLAG:
@@ -91,14 +109,19 @@ def main():
         dest = args[args.index("--all") + 1]
         os.makedirs(dest, exist_ok=True)
         for fname, kind, names in (("rsa_pkcs1_v15.txt", "pkcs1", ALL_PKCS1), ("rsa_pss.txt", "pss", ALL_PSS),
-                                    ("ecdsa_p384.txt", "ecdsa", ALL_ECDSA)):
+                                    ("ecdsa_p384.txt", "ecdsa", ALL_ECDSA),
+                                    ("ecdsa_p256.txt", "ecdsa256", ALL_P256)):
             with open(os.path.join(dest, fname), "w", newline="\n") as f:
                 f.write("\n".join(header + convert(directory, kind, names, True)) + "\n")
     else:
         dest = os.path.join(here, "src", "testdata", "wycheproof")
+        only = args[args.index("--only") + 1] if "--only" in args else None
         for fname, kind, names in SMALL:
+            if only and fname != only:
+                continue
             with open(os.path.join(dest, fname), "w", newline="\n") as f:
-                f.write("\n".join(header + convert(directory, kind, names, False)) + "\n")
+                extra = ["# and every case with one of the flags %s." % ", ".join(sorted(EDGE_FLAGS))] if kind == "ecdsa256" else []
+                f.write("\n".join(header + extra + convert(directory, kind, names, False)) + "\n")
 
 
 if __name__ == "__main__":

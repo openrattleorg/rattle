@@ -1,0 +1,139 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Backblaze B2 over its native API: put, get, list and delete the files of one bucket.
+//!
+//! `account` signs in with an application key and keeps the token, `upload` keeps the addresses that take uploads,
+//! and `bucket` is what a program calls.
+//!
+//! What it keeps, tested in `tests.rs`:
+//!
+//! - a key and a token are never printed, by `Debug` or in an error, and go out over TLS or to this machine only, also
+//!   when the service names the address;
+//! - a token is replaced before it ends, and once when the service calls it ended; many threads cause one sign-in. A
+//!   token that is good but may not do something is not replaced, since a new one could not do it either;
+//! - a file that arrives cut or changed is an error on both ways, by its SHA-1;
+//! - a file's name cannot reach another bucket or call;
+//! - an upload that failed on its way is tried again at another address, three times at most.
+
+pub mod account;
+mod base64;
+pub mod bucket;
+mod upload;
+
+pub use account::Key;
+pub use bucket::{Bucket, File, Object, Page};
+
+use ::json::Value;
+use client::Response;
+use std::fmt;
+use std::time::Duration;
+
+/// Why something was not done. No text in it is or holds a token or a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// A name, an address or a key is not one that is used here. Says why.
+    BadName(&'static str),
+    /// The file is larger than `Options::max_body`.
+    TooLarge,
+    /// The service does not know the key, or it was deleted.
+    KeyRefused,
+    /// The service refused the token, and a new one too.
+    TokenRefused,
+    /// The key may not do this, or the file is locked.
+    Forbidden,
+    /// The account has reached a limit of its plan or is not in good standing. Trying again does not help: somebody has
+    /// to sign in to the service and look.
+    CapReached,
+    /// There is no such bucket, or the key is for others.
+    NoBucket,
+    /// There is no such file.
+    NotFound,
+    /// The data that arrived is not the data that is stored, or the answer to an upload does not say that the service
+    /// stored what was sent.
+    Damaged,
+    /// The service has too much to do. Wait so long before the next request, or if it does not say, one second and
+    /// then twice as long each time.
+    Busy(Option<Duration>),
+    /// Any other refusal: its status, and the service's word for it if there is one.
+    Service(u16, String),
+    /// No answer, or not one that can be read. Whether an upload or a delete was done is not known.
+    Connection(client::Error),
+    /// The answer is not what the service sends. Whether an upload was done is not known.
+    Unreadable,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::BadName(why) => f.write_str(why),
+            Error::TooLarge => f.write_str("the file is too large"),
+            Error::KeyRefused => f.write_str("the service refused the application key"),
+            Error::TokenRefused => f.write_str("the service refused the token"),
+            Error::Forbidden => f.write_str("the key may not do this"),
+            Error::CapReached => f.write_str("the account has reached a limit"),
+            Error::NoBucket => f.write_str("no such bucket for this key"),
+            Error::NotFound => f.write_str("no such file"),
+            Error::Damaged => f.write_str("the file arrived cut or changed"),
+            Error::Busy(_) => f.write_str("the service is busy"),
+            Error::Service(status, word) => write!(f, "the service answered {status} {word}"),
+            Error::Connection(error) => write!(f, "no answer: {error:?}"),
+            Error::Unreadable => f.write_str("the answer cannot be read"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The JSON of a body, if it is some.
+fn json(body: &[u8]) -> Option<Value> {
+    ::json::decode(std::str::from_utf8(body).ok()?).ok()
+}
+
+/// The text under a name, if there is some.
+fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+    value.get(name)?.as_str().filter(|text| !text.is_empty())
+}
+
+/// The fields of a JSON object.
+type Fields = Vec<(String, Value)>;
+
+/// Fields that are all texts.
+fn texts(fields: &[(&str, &str)]) -> Fields {
+    fields.iter().map(|(name, value)| (name.to_string(), Value::String(value.to_string()))).collect()
+}
+
+/// The service's word for a refusal, such as `expired_auth_token`, if it is one. Its message may repeat what was sent.
+fn word(response: &Response) -> String {
+    let answer = json(&response.body);
+    let word = answer.as_ref().and_then(|a| text(a, "code")).unwrap_or("");
+    if word.len() <= 64 && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        word.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Whether the service says that the token has ended or is none, so that a new one may help.
+fn wants_new_token(response: &Response) -> bool {
+    response.status == 401 && ["bad_auth_token", "expired_auth_token"].contains(&word(response).as_str())
+}
+
+/// What an answer other than a 200 means.
+fn refusal(response: &Response) -> Error {
+    let word = word(response);
+    match (response.status, word.as_str()) {
+        (401 | 403, "unauthorized" | "access_denied") => Error::Forbidden,
+        (403, cap) if cap.ends_with("cap_exceeded") => Error::CapReached,
+        (400, "bad_bucket_id") => Error::NoBucket,
+        (404, _) | (400, "file_not_present") => Error::NotFound,
+        (429 | 503, _) => Error::Busy(response.header("Retry-After").and_then(|s| s.parse().ok()).map(Duration::from_secs)),
+        (401, _) if wants_new_token(response) => Error::TokenRefused,
+        (status, _) => Error::Service(status, word),
+    }
+}
+
+#[cfg(test)]
+mod tests;

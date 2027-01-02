@@ -1,0 +1,597 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Against a server in this file that answers from a script. Nothing here has spoken to the real service.
+
+use crate::account::{is_good_for_now, Account};
+use crate::upload::{Place, Places};
+use crate::{Bucket, Error, File, Key, Page};
+use client::request::Request;
+use client::Options;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const SECRET: &str = "K005aSecretKeyOfTheTests";
+
+/// SHA-1 of `hello`, as `printf hello | openssl sha1` prints it.
+const SUM: &str = "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d";
+
+/// Status, fields and body. `HERE` in the body becomes the server's own address.
+type Answer = (u16, String, String);
+
+/// A server that gives these answers, one to each connection, and then the requests that it got.
+struct Fake {
+    address: String,
+    thread: JoinHandle<Vec<String>>,
+}
+
+impl Fake {
+    fn new(answers: Vec<Answer>) -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let here = address.clone();
+        let thread = std::thread::spawn(move || {
+            answers.into_iter().map(|(status, fields, body)| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let head = String::from_utf8(request).unwrap();
+                let length = field(&head, "content-length").map_or(0, |n| n.parse().unwrap());
+                let mut sent = vec![0; length];
+                stream.read_exact(&mut sent).unwrap();
+                let body = body.replace("HERE", &here);
+                // Status 0 stands for a connection that ends without an answer.
+                if status != 0 {
+                    let head = format!("HTTP/1.1 {status} X\r\n{fields}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    stream.write_all((head + &body).as_bytes()).unwrap();
+                }
+                head + &String::from_utf8(sent).unwrap()
+            }).collect()
+        });
+        Fake { address, thread }
+    }
+
+    fn bucket(&self) -> Bucket {
+        Bucket::at(&self.address, "my-bucket", key(), Options { max_body: 1000, ..Options::default() }).unwrap()
+    }
+
+    fn requests(self) -> Vec<String> {
+        self.thread.join().unwrap()
+    }
+}
+
+fn field(head: &str, name: &str) -> Option<String> {
+    let mut lines = head.split("\r\n").skip(1).take_while(|l| !l.is_empty()).filter_map(|l| l.split_once(':'));
+    lines.find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())
+}
+
+/// The first line without the version, and the token.
+fn seen(requests: &[String]) -> Vec<(&str, String)> {
+    requests.iter().map(|r| (r.split(" HTTP/1.1").next().unwrap(), field(r, "authorization").unwrap())).collect()
+}
+
+fn sent(request: &str) -> &str {
+    request.split_once("\r\n\r\n").unwrap().1
+}
+
+fn key() -> Key {
+    Key::new("005abc", SECRET).unwrap()
+}
+
+fn ok(body: &str) -> Answer {
+    (200, String::new(), body.to_string())
+}
+
+fn no(status: u16, code: &str) -> Answer {
+    (status, String::new(), format!(r#"{{"status":{status},"code":"{code}","message":"No."}}"#))
+}
+
+/// Signed in with a key for these buckets.
+fn signed_in(token: &str, buckets: &str) -> Answer {
+    ok(&format!(
+        r#"{{"accountId":"acc","authorizationToken":"{token}","apiInfo":{{"storageApi":{{"apiUrl":"HERE","downloadUrl":"HERE","allowed":{{"buckets":{buckets}}}}}}}}}"#
+    ))
+}
+
+const MINE: &str = r#"[{"id":"b-0","name":"other"},{"id":"b-1","name":"my-bucket"}]"#;
+
+fn begin() -> Answer {
+    signed_in("token-1", MINE)
+}
+
+fn place(n: u8) -> Answer {
+    ok(&format!(r#"{{"bucketId":"b-1","uploadUrl":"HERE/upload/{n}","authorizationToken":"place-{n}"}}"#))
+}
+
+const HELLO: &str = r#"{"action":"upload","fileName":"a","fileId":"4_z1","contentLength":5,"contentType":"text/plain","contentSha1":"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d","uploadTimestamp":1760000000123}"#;
+
+const NONE: &str = r#"{"files":[],"nextFileName":null}"#;
+
+fn hello() -> File {
+    File { name: "a".into(), id: "4_z1".into(), size: 5, content_type: "text/plain".into(), sha1: Some(SUM.into()), uploaded: 1_760_000_000_123 }
+}
+
+fn data(sum: &str, body: &str) -> Answer {
+    (200, format!("Content-Type: text/plain\r\nX-Bz-File-Id: 4_z1\r\n{sum}"), body.to_string())
+}
+
+#[test]
+fn a_file_is_put_read_listed_and_deleted() {
+    let list = format!(r#"{{"files":[{HELLO}],"nextFileName":null}}"#);
+    let fake = Fake::new(vec![begin(), place(1), ok(HELLO), data(&format!("x-bz-content-sha1: {SUM}\r\n"), "hello"), ok(&list), ok("{}")]);
+    let bucket = fake.bucket();
+    assert_eq!(bucket.put("a", b"hello", "text/plain"), Ok(hello()));
+    let object = bucket.get("a").unwrap();
+    assert_eq!((object.data.as_slice(), &*object.content_type, &*object.id, object.checked), (&b"hello"[..], "text/plain", "4_z1", true));
+    assert_eq!(bucket.list("", None), Ok(Page { files: vec![hello()], next: None }));
+    assert_eq!(bucket.delete("a", "4_z1"), Ok(()));
+
+    let requests = fake.requests();
+    // `printf 005abc:K005aSecretKeyOfTheTests | base64`
+    let basic = "Basic MDA1YWJjOkswMDVhU2VjcmV0S2V5T2ZUaGVUZXN0cw==";
+    assert_eq!(seen(&requests), [
+        ("GET /b2api/v4/b2_authorize_account", basic.to_string()),
+        ("POST /b2api/v4/b2_get_upload_url", "token-1".to_string()),
+        ("POST /upload/1", "place-1".to_string()),
+        ("GET /file/my-bucket/a", "token-1".to_string()),
+        ("POST /b2api/v4/b2_list_file_names", "token-1".to_string()),
+        ("POST /b2api/v4/b2_delete_file_version", "token-1".to_string()),
+    ]);
+    assert_eq!(sent(&requests[1]), r#"{"bucketId":"b-1"}"#);
+    let upload = ["x-bz-file-name", "content-type", "x-bz-content-sha1"].map(|name| field(&requests[2], name).unwrap());
+    assert_eq!(upload, ["a", "text/plain", SUM]);
+    assert_eq!(sent(&requests[2]), "hello");
+    assert_eq!(sent(&requests[4]), r#"{"bucketId":"b-1","prefix":"","maxFileCount":1000}"#);
+    assert_eq!(sent(&requests[5]), r#"{"fileName":"a","fileId":"4_z1"}"#);
+    for request in &requests {
+        assert_eq!(field(request, "user-agent").unwrap(), "openrattle-b2/1");
+    }
+}
+
+#[test]
+fn a_key_for_all_buckets_asks_for_the_one() {
+    let buckets = r#"{"buckets":[{"bucketId":"b-8","bucketName":"other"},{"bucketId":"b-9","bucketName":"my-bucket"}]}"#;
+    let fake = Fake::new(vec![signed_in("token-1", "null"), ok(buckets), ok(NONE)]);
+    fake.bucket().list("", None).unwrap();
+    let requests = fake.requests();
+    assert_eq!(seen(&requests)[1], ("POST /b2api/v4/b2_list_buckets", "token-1".to_string()));
+    assert_eq!(sent(&requests[1]), r#"{"accountId":"acc","bucketName":"my-bucket"}"#);
+    assert!(sent(&requests[2]).starts_with(r#"{"bucketId":"b-9","#));
+}
+
+#[test]
+fn another_bucket_is_never_taken_for_this_one() {
+    let other = r#"{"buckets":[{"bucketId":"b-8","bucketName":"other"}]}"#;
+    let fake = Fake::new(vec![
+        signed_in("token-1", r#"[{"id":"b-0","name":"other"},{"id":"b-2","name":null}]"#),
+        signed_in("token-1", "null"),
+        ok(other),
+        signed_in("token-1", "null"),
+        ok(r#"{"buckets":[]}"#),
+    ]);
+    let bucket = fake.bucket();
+    for _ in 0..3 {
+        assert_eq!(bucket.list("", None), Err(Error::NoBucket));
+    }
+}
+
+#[test]
+fn a_token_that_has_ended_is_replaced_once() {
+    let fake = Fake::new(vec![
+        begin(),
+        no(401, "expired_auth_token"),
+        signed_in("token-2", MINE),
+        ok(NONE),
+        ok(NONE),
+        no(401, "bad_auth_token"),
+        signed_in("token-3", MINE),
+        no(401, "expired_auth_token"),
+    ]);
+    let bucket = fake.bucket();
+    bucket.list("", None).unwrap();
+    bucket.list("", None).unwrap();
+    assert_eq!(bucket.list("", None), Err(Error::TokenRefused));
+    let requests = fake.requests();
+    let used: Vec<String> = seen(&requests).into_iter().map(|(_, token)| token).filter(|token| !token.starts_with("Basic ")).collect();
+    assert_eq!(used, ["token-1", "token-2", "token-2", "token-2", "token-3"]);
+}
+
+#[test]
+fn a_token_that_ends_before_the_bucket_is_found_is_replaced_once() {
+    let buckets = r#"{"buckets":[{"bucketId":"b-9","bucketName":"my-bucket"}]}"#;
+    let all = |token: &str| signed_in(token, "null");
+    let ended = || no(401, "expired_auth_token");
+    let fake = Fake::new(vec![all("token-1"), ended(), all("token-2"), ok(buckets), ok(NONE)]);
+    assert_eq!(fake.bucket().list("", None), Ok(Page { files: vec![], next: None }));
+    assert_eq!(seen(&fake.requests())[4], ("POST /b2api/v4/b2_list_file_names", "token-2".to_string()));
+
+    let fake = Fake::new(vec![all("token-1"), ended(), all("token-2"), ended()]);
+    assert_eq!(fake.bucket().list("", None), Err(Error::TokenRefused));
+}
+
+#[test]
+fn a_late_refusal_does_not_forget_the_new_token() {
+    // Two requests go out with the first token. When the second is refused, the first has brought a new one.
+    let fake = Fake::new(vec![begin(), signed_in("token-2", MINE)]);
+    let account = Account::new(&fake.address, key(), "my-bucket", Options::default()).unwrap();
+    let old = account.session().unwrap();
+    account.forget(&old);
+    let new = account.session().unwrap();
+    account.forget(&old);
+    assert_eq!((&*new.token, &*account.session().unwrap().token), ("token-2", "token-2"));
+}
+
+#[test]
+fn a_token_that_may_not_do_this_is_kept() {
+    // The fake server has no second sign-in to give.
+    let fake = Fake::new(vec![begin(), no(401, "unauthorized"), no(403, "access_denied"), ok(NONE)]);
+    let bucket = fake.bucket();
+    assert_eq!(bucket.delete("a", "4_z1"), Err(Error::Forbidden));
+    assert_eq!(bucket.delete("a", "4_z1"), Err(Error::Forbidden));
+    bucket.list("", None).unwrap();
+}
+
+#[test]
+fn a_token_is_replaced_an_hour_before_its_end() {
+    assert!(is_good_for_now(Duration::ZERO));
+    assert!(is_good_for_now(Duration::from_secs(23 * 3600 - 1)));
+    assert!(!is_good_for_now(Duration::from_secs(23 * 3600)));
+}
+
+#[test]
+fn many_threads_sign_in_once() {
+    let mut answers = vec![begin()];
+    answers.extend((0..8).map(|_| ok(NONE)));
+    let fake = Fake::new(answers);
+    let bucket = fake.bucket();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| bucket.list("", None).unwrap());
+        }
+    });
+    let requests = fake.requests();
+    assert_eq!(requests.iter().filter(|r| r.contains("b2_authorize_account")).count(), 1);
+}
+
+#[test]
+fn an_upload_place_is_used_again() {
+    let fake = Fake::new(vec![begin(), place(1), ok(HELLO), no(400, "bad_request"), ok(HELLO)]);
+    let bucket = fake.bucket();
+    assert_eq!(bucket.put("a", b"hello", "text/plain"), Ok(hello()));
+    // What is wrong with the request is not wrong with the place.
+    assert_eq!(bucket.put("a", b"hello", "x"), Err(Error::Service(400, "bad_request".into())));
+    assert_eq!(bucket.put("a", b"hello", "text/plain"), Ok(hello()));
+    let requests = fake.requests();
+    assert!(requests[2..].iter().all(|r| r.starts_with("POST /upload/1 ")));
+}
+
+#[test]
+fn a_failed_upload_goes_to_another_place() {
+    let ways = [no(401, "expired_auth_token"), no(408, "request_timeout"), no(500, "internal_error"), no(503, "service_unavailable"), no(400, "auth_token_limit"), (0, String::new(), String::new())];
+    for way in ways {
+        let fake = Fake::new(vec![begin(), place(1), way, place(2), ok(HELLO), ok(HELLO)]);
+        let bucket = fake.bucket();
+        assert_eq!(bucket.put("a", b"hello", "text/plain"), Ok(hello()));
+        assert_eq!(bucket.put("a", b"hello", "text/plain"), Ok(hello()));
+        let requests = fake.requests();
+        let seen = seen(&requests);
+        assert_eq!(seen[2], ("POST /upload/1", "place-1".to_string()));
+        assert_eq!((&seen[4], &seen[5]), (&("POST /upload/2", "place-2".to_string()), &("POST /upload/2", "place-2".to_string())));
+        assert_eq!(sent(&requests[4]), "hello");
+    }
+}
+
+#[test]
+fn an_upload_is_tried_three_times() {
+    let busy = || (503, "Retry-After: 7\r\n".to_string(), String::new());
+    let fake = Fake::new(vec![begin(), place(1), busy(), place(2), busy(), place(3), busy()]);
+    assert_eq!(fake.bucket().put("a", b"hello", ""), Err(Error::Busy(Some(Duration::from_secs(7)))));
+    assert_eq!(fake.requests().len(), 7);
+}
+
+/// Places as that many uploads at once leave them.
+fn places(count: usize) -> Places {
+    let places = Places::new();
+    for n in 0..count {
+        places.keep(Place { url: "http://127.0.0.1:1/old".into(), token: format!("old-{n}") });
+    }
+    places
+}
+
+#[test]
+fn old_places_do_not_use_up_the_tries() {
+    // Nothing listens there any more, as when the service has closed them.
+    let fake = Fake::new(vec![begin(), place(1), ok(HELLO)]);
+    let account = Account::new(&fake.address, key(), "my-bucket", Options::default()).unwrap();
+    let response = places(4).send(&account, &|url| Request::new("POST", url)).unwrap();
+    assert_eq!(response.status, 200);
+}
+
+#[test]
+fn only_some_places_are_kept() {
+    let places = places(20);
+    assert_eq!(std::iter::from_fn(|| places.take()).count(), 16);
+}
+
+#[test]
+fn a_file_that_arrives_changed_is_an_error() {
+    let sum = format!("X-Bz-Content-Sha1: {SUM}\r\n");
+    let unverified = format!("X-Bz-Content-Sha1: unverified:{}\r\n", SUM.to_uppercase());
+    let none = "X-Bz-Content-Sha1: none\r\n";
+    let fake = Fake::new(vec![
+        begin(),
+        data(&sum, "hellO"),
+        data(&sum, "hell"),
+        data(&unverified, "hellO"),
+        data("X-Bz-Content-Sha1: x\r\n", "hello"),
+        data(&unverified, "hello"),
+        data(none, "hello"),
+        data("", "hello"),
+    ]);
+    let bucket = fake.bucket();
+    for _ in 0..4 {
+        assert_eq!(bucket.get("a"), Err(Error::Damaged));
+    }
+    // Only the first of these had a checksum to compare, and the others say so.
+    let checked = [(); 3].map(|_| bucket.get("a").unwrap()).map(|object| (object.data == b"hello", object.checked));
+    assert_eq!(checked, [(true, true), (true, false), (true, false)]);
+}
+
+#[test]
+fn an_upload_that_is_stored_otherwise_is_an_error() {
+    let sum = HELLO.replace(SUM, &"0".repeat(40));
+    let size = HELLO.replace(":5,", ":4,");
+    let name = HELLO.replace(r#""a""#, r#""b""#);
+    let without = HELLO.replace(SUM, "none");
+    let fake = Fake::new(vec![begin(), place(1), ok(&sum), ok(&size), ok(&name), ok(&without), ok("{}")]);
+    let bucket = fake.bucket();
+    for _ in 0..4 {
+        assert_eq!(bucket.put("a", b"hello", ""), Err(Error::Damaged));
+    }
+    assert_eq!(bucket.put("a", b"hello", ""), Err(Error::Unreadable));
+}
+
+#[test]
+fn a_name_reaches_one_file() {
+    let names = ["photos/may/1.jpg", "a?b=c&d#e", "50% ü+", "..."];
+    let encoded = ["photos/may/1.jpg", "a%3Fb%3Dc%26d%23e", "50%25%20%C3%BC%2B", "..."];
+    let mut answers = vec![begin(), place(1)];
+    for name in names {
+        answers.extend([ok(&HELLO.replace(r#""a""#, &format!("\"{name}\""))), data("", "")]);
+    }
+    let fake = Fake::new(answers);
+    let bucket = fake.bucket();
+    for name in names {
+        assert_eq!(bucket.put(name, b"hello", "").unwrap().name, name);
+        bucket.get(name).unwrap();
+    }
+    // These never reach the service. The fake one would not answer.
+    for bad in ["", ".", "..", "a/../b", "../other/x", "a/.", "a\rb", "a\nb", "a\u{7f}", &"x".repeat(1025)] {
+        assert!(matches!(bucket.get(bad), Err(Error::BadName(_))), "{bad:?}");
+        assert!(matches!(bucket.put(bad, b"", ""), Err(Error::BadName(_))), "{bad:?}");
+        assert!(matches!(bucket.delete(bad, "4_z1"), Err(Error::BadName(_))), "{bad:?}");
+    }
+    let requests = fake.requests();
+    for (i, name) in encoded.iter().enumerate() {
+        assert_eq!(field(&requests[2 + 2 * i], "x-bz-file-name").unwrap(), *name);
+        assert!(requests[3 + 2 * i].starts_with(&format!("GET /file/my-bucket/{name} HTTP/1.1\r\n")), "{}", requests[3 + 2 * i]);
+    }
+}
+
+#[test]
+fn a_list_with_a_checksum_that_is_none_is_unreadable() {
+    let list = |sum: &str| ok(&format!(r#"{{"files":[{}],"nextFileName":null}}"#, HELLO.replace(&format!("\"{SUM}\""), sum)));
+    let wrong = ["\"\"".to_string(), "\"x\"".into(), "7".into(), format!("\"{}\"", &SUM[1..]), format!("\"{}g\"", &SUM[1..])];
+    let mut answers = vec![begin()];
+    answers.extend(wrong.iter().map(|sum| list(sum)));
+    answers.extend([list("null"), list(&format!("\"unverified:{}\"", SUM.to_uppercase()))]);
+    let fake = Fake::new(answers);
+    let bucket = fake.bucket();
+    for sum in &wrong {
+        assert_eq!(bucket.list("", None), Err(Error::Unreadable), "{sum}");
+    }
+    assert_eq!(bucket.list("", None).unwrap().files[0].sha1, None);
+    assert_eq!(bucket.list("", None).unwrap().files, [hello()]);
+}
+
+#[test]
+fn a_list_goes_on_where_it_ended() {
+    // The service shows numbers as texts in places. A folder and a hidden file are not files.
+    let quoted = HELLO.replace(":5,", ":\"5\",").replace("1760000000123", "\"1760000000123\"");
+    let parts = HELLO.replace(SUM, "none").replace("4_z1", "4_z2");
+    let others = r#"{"action":"folder","fileName":"a/"},{"action":"hide","fileName":"b"}"#;
+    let first = format!(r#"{{"files":[{quoted},{others},{parts}],"nextFileName":"c \"d"}}"#);
+    let fake = Fake::new(vec![begin(), ok(&first), ok(NONE)]);
+    let bucket = fake.bucket();
+    let page = bucket.list("a", None).unwrap();
+    assert_eq!(page.files, [hello(), File { id: "4_z2".into(), sha1: None, ..hello() }]);
+    assert_eq!(bucket.list("a", page.next.as_deref()), Ok(Page { files: vec![], next: None }));
+    let requests = fake.requests();
+    assert_eq!(sent(&requests[2]), r#"{"bucketId":"b-1","prefix":"a","maxFileCount":1000,"startFileName":"c \"d"}"#);
+}
+
+#[test]
+fn a_list_that_cannot_be_read_is_an_error_and_not_an_end() {
+    let bad = ["{}", "[", r#"{"files":[]}"#, r#"{"files":[],"nextFileName":1}"#, r#"{"files":{},"nextFileName":null}"#];
+    let mut answers = vec![begin()];
+    answers.extend(bad.iter().map(|body| ok(body)));
+    for size in ["-5", "5.5", "\"x\"", "1e300", "null"] {
+        answers.push(ok(&format!(r#"{{"files":[{}],"nextFileName":null}}"#, HELLO.replace(":5,", &format!(":{size},")))));
+    }
+    let count = answers.len() - 1;
+    let fake = Fake::new(answers);
+    let bucket = fake.bucket();
+    for i in 0..count {
+        assert_eq!(bucket.list("", None), Err(Error::Unreadable), "{i}");
+    }
+}
+
+#[test]
+fn an_entry_that_does_not_say_what_it_is_is_an_error() {
+    let mut answers = vec![begin()];
+    for action in ["", r#""action":"","#, r#""action":null,"#, r#""action":1,"#] {
+        answers.push(ok(&format!(r#"{{"files":[{}],"nextFileName":null}}"#, HELLO.replace(r#""action":"upload","#, action))));
+    }
+    let fake = Fake::new(answers);
+    let bucket = fake.bucket();
+    for i in 0..4 {
+        assert_eq!(bucket.list("", None), Err(Error::Unreadable), "{i}");
+    }
+}
+
+#[test]
+fn a_file_without_its_id_is_an_error() {
+    let fake = Fake::new(vec![begin(), (200, String::new(), "hello".into()), (200, "X-Bz-File-Id: \r\n".into(), "hello".into())]);
+    let bucket = fake.bucket();
+    for _ in 0..2 {
+        assert_eq!(bucket.get("a"), Err(Error::Unreadable));
+    }
+}
+
+#[test]
+fn a_key_goes_to_this_machine_or_over_tls() {
+    let at = |address: &str, name: &str| Bucket::at(address, name, key(), Options::default()).map(|_| ());
+    for good in ["https://api.backblazeb2.com", "https://10.0.0.1/", "http://127.0.0.1:9000", "http://[::1]:9000", "http://localhost:9000/"] {
+        assert_eq!(at(good, "my-bucket"), Ok(()), "{good}");
+    }
+    for bad in ["http://api.backblazeb2.com", "http://10.0.0.1", "http://localhost.example", "https://example.org/x", "https://example.org#x", "https://example.org/#", "ftp://localhost", ""] {
+        assert!(matches!(at(bad, "my-bucket"), Err(Error::BadName(_))), "{bad}");
+    }
+    for bad in ["", "a/b", "a?b", "a_b", "..", ".bucket", "bucket.", "a..b", &"x".repeat(101)] {
+        assert!(matches!(at("https://api.backblazeb2.com", bad), Err(Error::BadName(_))), "{bad}");
+    }
+    at("https://api.backblazeb2.com", "My-bucket.example.org").unwrap();
+}
+
+#[test]
+fn a_token_goes_only_where_it_may() {
+    // The service names three addresses. In plain text a token goes to this machine only, and none has room for more.
+    for bad in ["http://192.0.2.1", "http://localhost.example", "ftp://localhost", "", "HERE/x", "HERE#x", "HERE/#"] {
+        for name in ["apiUrl", "downloadUrl"] {
+            let (status, fields, body) = begin();
+            let fake = Fake::new(vec![(status, fields, body.replace(&format!(r#""{name}":"HERE""#), &format!(r#""{name}":"{bad}""#)))]);
+            assert_eq!(fake.bucket().list("", None), Err(Error::Unreadable), "{name} {bad}");
+        }
+    }
+    let elsewhere = r#"{"uploadUrl":"http://192.0.2.1/upload","authorizationToken":"place-1"}"#;
+    let fake = Fake::new(vec![begin(), ok(elsewhere)]);
+    assert_eq!(fake.bucket().put("a", b"hello", ""), Err(Error::Unreadable));
+}
+
+#[test]
+fn over_tls_no_address_is_plain() {
+    // Not even one of this machine: the service has no reason to name it, and another program could listen there.
+    let account = Account::new("https://api.backblazeb2.com", key(), "my-bucket", Options::default()).unwrap();
+    let named = |address: &str| account.usable(&crate::json(format!(r#"{{"apiUrl":"{address}"}}"#).as_bytes()).unwrap(), "apiUrl").map(|_| ());
+    assert_eq!(named("https://api005.backblazeb2.com"), Ok(()));
+    assert_eq!(named("http://127.0.0.1:9000"), Err(Error::Unreadable));
+}
+
+#[test]
+fn no_redirect_is_followed() {
+    let fake = Fake::new(vec![begin(), (302, "Location: http://127.0.0.1:1/\r\n".into(), String::new())]);
+    assert_eq!(fake.bucket().get("a"), Err(Error::Service(302, String::new())));
+}
+
+#[test]
+fn a_refusal_says_what_it_was() {
+    let cases = [
+        (no(403, "storage_cap_exceeded"), Error::CapReached),
+        (no(403, "cap_exceeded"), Error::CapReached),
+        (no(400, "bad_bucket_id"), Error::NoBucket),
+        (no(404, "not_found"), Error::NotFound),
+        (no(400, "file_not_present"), Error::NotFound),
+        (no(429, "too_many_requests"), Error::Busy(None)),
+        ((503, "Retry-After: 3\r\n".into(), String::new()), Error::Busy(Some(Duration::from_secs(3)))),
+        ((429, "Retry-After: soon\r\n".into(), String::new()), Error::Busy(None)),
+        (no(500, "internal_error"), Error::Service(500, "internal_error".into())),
+        ((502, String::new(), "<html>".into()), Error::Service(502, String::new())),
+        // A word is one of the service's, and not what a machine on the way has written.
+        (no(500, "a b"), Error::Service(500, String::new())),
+        (no(500, SECRET), Error::Service(500, String::new())),
+        (no(500, &"x".repeat(65)), Error::Service(500, String::new())),
+    ];
+    let (answers, errors): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+    let fake = Fake::new([vec![begin()], answers].concat());
+    let bucket = fake.bucket();
+    for error in errors {
+        assert_eq!(bucket.delete("a", "4_z1"), Err(error));
+    }
+}
+
+#[test]
+fn a_refused_key_is_said_to_be_that() {
+    let fake = Fake::new(vec![no(401, "unauthorized"), no(401, "bad_auth_token"), no(503, "service_unavailable"), ok("{}"), signed_in("a b", MINE), signed_in("", MINE)]);
+    let bucket = fake.bucket();
+    assert_eq!(bucket.list("", None), Err(Error::KeyRefused));
+    assert_eq!(bucket.list("", None), Err(Error::KeyRefused));
+    assert_eq!(bucket.list("", None), Err(Error::Busy(None)));
+    for _ in 0..3 {
+        assert_eq!(bucket.list("", None), Err(Error::Unreadable));
+    }
+}
+
+#[test]
+fn a_file_has_a_largest_size_both_ways() {
+    let fake = Fake::new(vec![begin(), data("", &"x".repeat(1001))]);
+    let bucket = fake.bucket();
+    // The first never leaves.
+    assert_eq!(bucket.put("a", &[b'x'; 1001], ""), Err(Error::TooLarge));
+    assert!(matches!(bucket.get("a"), Err(Error::Connection(client::Error::TooLarge(_)))));
+}
+
+#[test]
+fn the_largest_file_does_not_limit_what_the_service_says() {
+    let fake = Fake::new(vec![begin(), place(1), ok(HELLO)]);
+    let bucket = Bucket::at(&fake.address, "my-bucket", key(), Options { max_body: 5, ..Options::default() }).unwrap();
+    assert_eq!(bucket.put("a", b"hello", "text/plain"), Ok(hello()));
+}
+
+#[test]
+fn a_token_ends_also_where_the_largest_file_is_smaller_than_the_refusal() {
+    let five = data("", "hello");
+    let fake = Fake::new(vec![begin(), no(401, "expired_auth_token"), begin(), five, data("", "hello!")]);
+    let bucket = Bucket::at(&fake.address, "my-bucket", key(), Options { max_body: 5, ..Options::default() }).unwrap();
+    assert_eq!(bucket.get("a").map(|object| object.data), Ok(b"hello".to_vec()));
+    assert!(matches!(bucket.get("a"), Err(Error::Connection(client::Error::TooLarge(_)))));
+}
+
+#[test]
+fn a_key_is_never_printed() {
+    assert_eq!(format!("{:?}", key()), "Key(hidden)");
+    for (id, secret) in [("", "k"), ("i", ""), ("a:b", "k"), ("a b", "k"), ("a", "k\n"), ("ä", "k"), (&*"x".repeat(201), "k")] {
+        let error = Key::new(id, secret).unwrap_err();
+        assert_eq!((format!("{error}"), format!("{error:?}")), ("not an application key and its id".into(), "BadName(\"not an application key and its id\")".into()));
+    }
+}
+
+#[test]
+fn base64_is_written_as_the_standard_says() {
+    for (bytes, text) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+        assert_eq!(crate::base64::encode(bytes.as_bytes()), text);
+    }
+    assert_eq!(crate::base64::encode(&[0xfb, 0xfd, 0x3d]), "+/09");
+}
+
+#[test]
+fn no_part_of_the_code_can_panic_by_construction() {
+    for (name, source) in [
+        ("lib.rt", include_str!("lib.rt")),
+        ("account.rt", include_str!("account.rt")),
+        ("base64.rt", include_str!("base64.rt")),
+        ("bucket.rt", include_str!("bucket.rt")),
+        ("upload.rt", include_str!("upload.rt")),
+    ] {
+        let found = no_panic::sites(source);
+        assert!(found.is_empty(), "{name}: {found:#?}");
+    }
+}

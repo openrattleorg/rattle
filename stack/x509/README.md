@@ -4,7 +4,7 @@ X.509 certificates ([RFC 5280](https://www.rfc-editor.org/rfc/rfc5280)) as pure 
 
 ## Read this first
 
-This is plain Rust, **tested and not proved**, and it has had **no outside review**. `Certificate::parse` checks **nothing about trust**: a certificate that parses is only well formed. Whether it is signed by a key you trust, valid today, for this host and allowed to sign are questions for `verify`, which is part 1 of the verifier (see below). Do not use `Certificate::parse` as a reason to accept anything.
+The [proof](#proof-of-one-der-element) covers the framing of one element by `der::Reader::read`. The rest is plain Rust, **tested and not proved**. The crate has had **no outside review**. `Certificate::parse` checks **nothing about trust**: a certificate that parses is only well formed. Whether it is signed by a key you trust, valid today, for this host and allowed to sign are questions for `verify`, which is part 1 of the verifier (see below). Do not use `Certificate::parse` as a reason to accept anything.
 
 The rules that the tests hold it to:
 
@@ -12,6 +12,33 @@ The rules that the tests hold it to:
 - One way to write each value: DER and nothing else. A second encoding of the same value is a way to make two programs read one signed certificate differently, so it is refused.
 - Every refusal is an `Error` with a fixed text.
 - What this crate does not understand and a verifier must not overlook is refused (a critical extension) or kept apart (a name type, a key type). It is never skipped silently.
+
+## Proof of one DER element
+
+Start with the encoder in [`der/specs/Lib.antt`](der/specs/Lib.antt) and the four clauses on
+[`Reader::read`](der/src/der.rt). On x86_64-linux the method terminates without panic or
+overflow for every byte slice and cursor position. It leaves the input bytes unchanged.
+It succeeds exactly when the remaining input starts with
+
+- one identifier byte (X.690 §8.1.2, tag number below 31, any class, primitive or constructed),
+- the shortest definite length (X.690 §§8.1.3 and 10.1), with at most four digits after
+  the initial byte, a limit of this reader, and
+- that many bytes of content.
+
+On success it returns the identifier, content and exact bytes of this element and
+advances past just those bytes. On failure the cursor stays put.
+[`accepts` and `unique`](der/proofs/Unique.antt) show why refusing all inputs would fail
+the contract and why equal tags and contents imply equal consumed bytes. For example,
+`05 00` and `05 00 FF` have the same first element. Call `finish` to reject a suffix.
+
+The proof says nothing about the choice of error, slice addresses, the meaning of
+the content, the certificate parser or trust. For example, `02 00` passes this read
+and fails the separate INTEGER check.
+
+Run `bazel build //der` here to check the proof; the workflow `crypto-proofs` does it for every change of this crate and once a day.
+[`src/der.rt`](src/der.rt) and [`src/error.rt`](src/error.rt) hold the proved text without its clauses, each between a `BEGIN`
+and an `END` line, and `.github/scripts/proved_text.py` fails if they differ from [`der/src/`](der/src/) by anything else.
+Change both together.
 
 ## What is here
 

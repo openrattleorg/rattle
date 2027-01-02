@@ -45,3 +45,4 @@ The answer is `undefined` for these, so nothing is claimed after them.
 - The instructions between the calls. Joining this model to `../../../x86-model` is step 5 of the RFC, and so is the entry for the threat model.
 - Starting other processes. `std` has no such function on Windows yet.
 - ARM64 Windows.
+- Asking about memory: `VirtualQuery` says of any address whether it is free, and which reservation it is in. The runtime asks about the page after the pages that it unmaps, which may belong to anyone. The model knows only the regions that its own calls made.

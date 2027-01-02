@@ -31,6 +31,7 @@ The model doesn't cover:
 - the name of the folder itself. A folder that was just made can be lost, with all that is in it, until the folder above it is flushed. So make the folder, and flush the one above, before a file in it has to last;
 - a `write` or an `fsync` that fails, and any call but `close` that fails with EIO (the model has no answer then, so nothing is claimed);
 - an `open` with `O_CREAT` that fails, unless `O_EXCL` stands beside it and the error is EEXIST. Linux makes the file before its last checks, and doesn't remove it when one of them refuses;
+- an `open` with `O_EXCL` that answers with a file that the model has, and one without `O_CREAT`, which the manual page leaves undefined (no answer either);
 - the rename of a folder, or of a file from one folder to another (no answer either);
 - a file's mode and owner. `fchmod`, `fchown`, `fstat` and `newfstatat` change no name and no byte in the model, and flush nothing. So it doesn't say which mode a file has after a crash;
 - a file with two names, a file written by two programs, and calls of two threads that overlap, for the model takes the calls in the order of their answers;
@@ -59,7 +60,7 @@ The model says nothing about what is on the disk then. Linux may drop the bytes 
 
 ## What is only tested
 
-Each rule is needed, and a model in which every write lasts at once is refused. So are programs with a flush left out or in the wrong place. So is a model that answers for an `openat`, a `renameat2`, an `unlinkat` or a `newfstatat` from another folder or after EIO, or for one of the last three with a flag, and one in which a change of a file's mode flushes the file. `tests/planted.py` plants each of these errors, and passes if `antt` then refuses the lemma that it names.
+Each rule is needed, and a model in which every write lasts at once is refused. So are programs with a flush left out or in the wrong place. So is a model that answers for an `openat`, a `renameat2`, an `unlinkat` or a `newfstatat` from another folder or after EIO, or for one of the last three with a flag, one that gives an open with `O_EXCL` a file that was there, and one in which a change of a file's mode flushes the file. `tests/planted.py` plants each of these errors, and passes if `antt` then refuses the lemma that it names.
 
 No test here cuts the power, or replays what a real file system wrote.
 
