@@ -32,7 +32,7 @@ These may also panic by their contracts: `home_dir`, most collections' `Debug`, 
 
 A raw call's buffer has what the call received, and then what it had before. Only for data and for a whole struct is the length received bounded from below. So nothing says that `poll` answers for each entry, that its count is at most their number, or that `recvfrom` gives a sender.
 
-Nothing says what the `extend` of a `String`, a `VecDeque` or a `LinkedList` adds, or that it ends. `replace` says nothing of a closure's matches, nor `join` of a `Cow`, `Rc` or `Arc`'s text. Unicode's cases, beyond ASCII, promise only to return. Nothing says what `fmt::Write::write_char` does, or the methods of `ToOwned` and of `os::fd`'s traits.
+Nothing says what the `extend` of a `String`, a `VecDeque` or a `LinkedList` adds, or that it ends. `replace` says nothing of a closure's matches, nor `join` of a `Cow`, `Rc` or `Arc`'s text. Unicode's cases, beyond ASCII, promise only to return. Nothing says what `fmt::Write::write_char` does, or the methods of `os::fd`'s traits.
 
 This crate's `BUILD.bazel` and `alloc`'s list the modules that have no proofs. A program that can reach one gets no verdict, and needs `proved = False`. Among them are `Box::new_uninit`, `spare_capacity_mut` and the like, which have no contracts yet. A proof can use `set_len` only to shorten a vector.
 
