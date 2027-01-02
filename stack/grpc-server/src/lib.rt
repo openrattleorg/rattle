@@ -257,9 +257,17 @@ fn head(fields: Vec<Header>) -> Response {
 fn http_fields(fields: Vec<Header>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for field in fields {
-        if field.name != b":status" {
-            out.push((String::from_utf8(field.name).expect("gRPC field name"), String::from_utf8(field.value).expect("gRPC field value")));
+        if field.name == b":status" {
+            continue;
         }
+        let name = String::from_utf8(field.name).expect("gRPC field name");
+        let mut value = String::from_utf8(field.value).expect("gRPC field value");
+        // HTTP/2 fields cannot start or end with a space. Percent encoding
+        // preserves the handler's text when the client decodes grpc-message.
+        if name == "grpc-message" && (value.starts_with(' ') || value.ends_with(' ')) {
+            value = value.replace(' ', "%20");
+        }
+        out.push((name, value));
     }
     out
 }
