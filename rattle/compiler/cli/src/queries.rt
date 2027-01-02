@@ -1,9 +1,10 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What `rattle --print` and `rattle --explain` tell about the compiler itself. They run no step.
+//! What `rattle --print`, `rattle --explain` and `rattle --version` tell about the compiler itself. They run no step.
 
 use crate::arguments::{TARGETS, parse_feature, parse_name, parse_panic, parse_target};
+use crate::disk;
 use crate::explanations::EXPLANATIONS;
 use driver::{Configuration, Platform, Tests};
 
@@ -13,6 +14,7 @@ pub fn answer(words: &[String]) -> Option<Result<String, String>> {
     match words.first()?.as_str() {
         "--print" => {}
         "--explain" => return Some(explanation(words.get(1..).unwrap_or(&[]))),
+        "--version" | "-V" => return Some(version(words.get(1..).unwrap_or(&[]))),
         _ => return None,
     }
     let options = words.get(2..).unwrap_or(&[]);
@@ -77,6 +79,27 @@ fn compiler_path() -> Result<String, String> {
     let mut text = text.map_err(|_| String::from("error: the compiler's own path isn't UTF-8"))?;
     text.push('\n');
     Ok(text)
+}
+
+/// The release that the compiler was installed from. A package has its tag in the first line of the file `VERSION` beside
+/// the compiler, and a compiler that was built from source has no such file.
+#[unconfined]
+fn version(options: &[String]) -> Result<String, String> {
+    if !options.is_empty() {
+        return Err(String::from("error: `--version` takes nothing after it"));
+    }
+    let path = std::env::current_exe().map_err(|error| {
+        format!("error: can't find the compiler's own path: {error}")
+    })?;
+    let beside = path.with_file_name("VERSION");
+    if let Some(beside) = beside.to_str()
+        && let Ok(bytes) = disk::read(beside)
+        && let Ok(text) = String::from_utf8(bytes)
+        && let Some(tag) = text.lines().next()
+    {
+        return Ok(format!("rattle {tag}\n"));
+    }
+    Ok(String::from("rattle, built from source\n"))
 }
 
 /// A line for each condition that holds in the crate's `.rs` files.

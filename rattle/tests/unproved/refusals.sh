@@ -124,6 +124,17 @@ says cfg --target windows <<< "error: unknown target \`windows\`"
 says sysroot <<< "error: \`--print\` takes \`target-list\`, \`cfg\` or \`compiler-path\`, and not \`sysroot\`"
 says target-list --tests <<< "error: this \`--print\` doesn't take \`--tests\`"
 says cfg --feature app/fast <<< "error: this option names a crate, so it needs \`--crate-name\`"
+
+# The version is that of the package, and a compiler with no file `VERSION` beside it was built from source.
+mkdir package
+cp "$rattle" package/rattle
+[[ $(package/rattle --version) == 'rattle, built from source' ]]
+printf 'v1.2.3\ncommit 0\n' > package/VERSION
+[[ $(package/rattle --version) == 'rattle v1.2.3' ]]
+[[ $(package/rattle -V) == 'rattle v1.2.3' ]]
+if package/rattle --version now 2> errors; then exit 1; fi
+grep -qF 'takes nothing after it' errors
+
 for name in $("$rattle" --print target-list); do
     "$rattle" interface --target "$name" --crate-name core --library-crates core --output "$name.interface" "$core"
 done
