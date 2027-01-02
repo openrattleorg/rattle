@@ -71,6 +71,17 @@ fn eof(socket: &mut TcpStream) {
     assert_eq!(socket.read(&mut byte).unwrap(), 0);
 }
 
+/// The client's own socket to a broker.
+fn socket_to(client: &Client, address: &BrokerAddress) -> TcpStream {
+    client.connections[address].wire.as_ref().unwrap().socket().try_clone().unwrap()
+}
+
+/// Waits until the client's socket shows that the broker closed it, which on macOS can be a moment after the
+/// close. The read timeout that the client left on the socket is the limit.
+fn wait_for_end(socket: TcpStream) {
+    assert_eq!(socket.peek(&mut [0u8; 1]).unwrap(), 0);
+}
+
 /// Expects the first exchange on a fresh connection.
 fn hello(socket: &mut TcpStream) {
     expect(socket, 0, &ApiVersionsRequest {
@@ -915,21 +926,19 @@ fn a_connection_closed_while_idle_is_replaced() {
     let bytes = encode_batch(&batch(0)).unwrap();
     let expected = bytes.clone();
     let (listener, address) = listen();
-    let (closed, wait) = std::sync::mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         leads(&mut socket, &expected, true);
         drop(socket);
-        closed.send(()).unwrap();
         let (mut socket, _) = listener.accept().unwrap();
         leads(&mut socket, &expected, false);
         eof(&mut socket);
     });
-    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    let mut client = Client::connect(&[address.clone()], &Options::default()).unwrap();
     let request = partitions(&[(0, bytes)]);
     let key = TopicPartition::new("t", 0);
     assert_eq!(appended_at(&client.produce(&request, Acks::Leader, 40)[&key]), 3);
-    wait.recv().unwrap();
+    wait_for_end(socket_to(&client, &address));
     assert_eq!(appended_at(&client.produce(&request, Acks::Leader, 40)[&key]), 2);
     drop(client);
     server.join().unwrap();
@@ -1047,10 +1056,11 @@ fn a_leader_that_ended_its_connection_is_looked_up_again() {
         expect(&mut socket, 1, &append(0, &[(0, &expected)]));
     });
     let expected = bytes.clone();
+    let ended = former.clone();
     let (address, seed) = broker(move |mut socket: TcpStream| {
         negotiate(&mut socket);
         let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
-        let brokers = [(1, &mine), (2, &former)];
+        let brokers = [(1, &mine), (2, &ended)];
         expect(&mut socket, 1, &metadata(&[]));
         socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
         for (id, leader) in [(2, 2), (3, 1)] {
@@ -1065,6 +1075,7 @@ fn a_leader_that_ended_its_connection_is_looked_up_again() {
     let key = TopicPartition::new("t", 0);
     assert_eq!(client.produce(&request, Acks::None, 40)[&key], Ok(ProduceOutcome::Unacknowledged));
     old.join().unwrap();
+    wait_for_end(socket_to(&client, &former));
     assert_eq!(client.produce(&request, Acks::None, 40)[&key], Ok(ProduceOutcome::Unacknowledged));
     drop(client);
     seed.join().unwrap();
@@ -1297,9 +1308,10 @@ fn an_error_that_came_with_another_topic_is_asked_about_again() {
 fn a_connection_that_ends_during_an_operation_is_replaced() {
     let bytes = encode_batch(&batch(0)).unwrap();
     let (close, wanted) = std::sync::mpsc::channel::<()>();
-    let (closed, done) = std::sync::mpsc::channel::<()>();
+    let (watch, watched) = std::sync::mpsc::channel::<TcpStream>();
     let (listener, other) = listen();
     let other = BrokerAddress::new("localhost", other.port);
+    let replaced = other.clone();
     let expected = bytes.clone();
     let second = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
@@ -1308,7 +1320,6 @@ fn a_connection_that_ends_during_an_operation_is_replaced() {
         socket.write_all(&appended(1, &[(1, 0, 90)])).unwrap();
         wanted.recv().unwrap();
         drop(socket);
-        closed.send(()).unwrap();
         let (mut socket, _) = listener.accept().unwrap();
         negotiate(&mut socket);
         for id in [1, 2] {
@@ -1331,7 +1342,7 @@ fn a_connection_that_ends_during_an_operation_is_replaced() {
             expect(&mut socket, id, &append(1, &[(0, &expected)]));
             if id == 4 {
                 close.send(()).unwrap();
-                done.recv().unwrap();
+                wait_for_end(watched.recv().unwrap());
             }
             socket.write_all(&appended(id, &[(0, 0, i64::from(id))])).unwrap();
         }
@@ -1350,6 +1361,9 @@ fn a_connection_that_ends_during_an_operation_is_replaced() {
         assert_eq!(client.leader(&TopicPartition::new("t", 1)).unwrap().0.host, "localhost");
         for (id, offset) in [(0, offsets[0]), (1, offsets[1])] {
             assert_eq!(appended_at(&results[&TopicPartition::new("t", id)]), offset);
+        }
+        if offsets[0] == 3 {
+            watch.send(socket_to(&client, &replaced)).unwrap();
         }
     }
     drop(client);

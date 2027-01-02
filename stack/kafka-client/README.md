@@ -36,9 +36,10 @@ Produce returns a result for every supplied partition. With `Acks::None`,
 `Unacknowledged` means the request was written without asking for a reply.
 `Acks::Leader` and `Acks::All` wait for the broker's answer: `Appended` with
 the offset, or `Error::Rejected` if the broker refused the batches before
-appending anything. Any other error leaves the append outcome unknown. So does
-an answer that takes longer than `Options::request_timeout`: keep `timeout_ms`,
-the time the broker may wait for its replicas, well below it. The client
+appending anything. Only `Error::Unknown` leaves the append outcome open: with
+every other error nothing was appended. An answer that takes longer than
+`Options::request_timeout` gives `Error::Unknown`: keep `timeout_ms`, the time
+the broker may wait for its replicas, well below it. The client
 requests fresh Metadata for explicit routing rejections naming an unknown
 partition, a missing leader, the wrong leader or another leader epoch. It
 retries only those rejected partitions. When no refresh is left, the next
