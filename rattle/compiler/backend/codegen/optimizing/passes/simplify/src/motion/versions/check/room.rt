@@ -188,6 +188,8 @@ fn is_width(w: Width, s: Size) -> bool
     matches!((w, s), (Width::W32, Size::S32) | (Width::W64, Size::S64))
 }
 
+/// Product of `x` and `y`, or `None` when either factor exceeds `0xffff_ffff`,
+/// even if the product would otherwise fit.
 pub fn product(x: u64, y: u64) -> Option<u64>
     ensures { IfSome result λ p. p ≡ x * y }
 {
@@ -412,6 +414,10 @@ pub fn has_turns(turns: Reg) -> Test
 ///
 /// Uses the live upper bound on `of` and checks that `turns * space.each`
 /// still fits below `space.top`, with at least `space.extra` left.
+///
+/// Each factor is passed through `product`, which returns `None` when either
+/// factor exceeds `0xffff_ffff`, even if the product would fit, so such an
+/// input makes `starts` return `false` regardless of the available room.
 fn starts(a: &Alive, plan: &Plan, turns: u64, of: Reg, space: Space) -> bool
     requires { Fits a.now × ¬ (of.id ≡ space.turns.id) }
     ensures {
@@ -432,8 +438,11 @@ fn starts(a: &Alive, plan: &Plan, turns: u64, of: Reg, space: Space) -> bool
 
 /// Whether spending one turn leaves `of` with the room in `space`.
 ///
-/// This holds when the turn counter is known to be non-zero, `of` already has room like `space`,
-/// and `space.extra` is at most the one step (`space.each`) that the spent turn frees.
+/// This holds only when a live `has_turns` test with outcome `true` is present;
+/// a counter merely known to be non-zero (for example via `Fact::Is` setting it
+/// to 1) is not sufficient. `of` must already have room like `space`, and the
+/// requested `space.extra` must be at most the one step (`space.each`) that the
+/// spent turn frees.
 fn spends(a: &Alive, plan: &Plan, of: Reg, space: Space) -> bool
     requires { Fits a.now × ¬ (of.id ≡ space.turns.id) }
     ensures { T result → Derived plan.now a.now (Told.spends space.turns) (a_fact_room of space) }
@@ -566,7 +575,9 @@ pub fn derives(a: &Alive, plan: &Plan, inst: &Inst, fact: Fact) -> bool
 /// Whether `x` is known to be no greater than the constant `c` at width `w`.
 ///
 /// Uses the room recorded for `x`: the upper bound from that room
-/// (`space.top - space.extra`) must be no greater than `c`.
+/// (`space.top - space.extra`) must be no greater than `c`. Returns `false`
+/// also when `c` does not fit in width `w`, so callers must account for both
+/// conditions.
 fn below_number(a: &Alive, plan: &Plan, w: Width, x: Reg, c: u64) -> bool
     requires { Fits a.now }
     ensures { T result → NotAbove (living plan.now a.now) w (Operand.Reg x) (Operand.Imm c) }
