@@ -175,6 +175,12 @@ impl Call<'_> {
     pub fn param(&self, name: &str) -> Option<&str> {
         self.params.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
+
+    /// When the server received this HTTP/2 request's head, before the body.
+    /// Available on the connection's thread during the handler call.
+    pub fn received_at(&self) -> Option<Instant> {
+        if self.request.version == (2, 0) { h2::received_at() } else { None }
+    }
 }
 
 /// Answers one request. It must return an error (a 500, say), not panic: under

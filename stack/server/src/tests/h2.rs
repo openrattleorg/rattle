@@ -27,14 +27,15 @@ fn router(calls: Arc<AtomicUsize>) -> Router<Handler> {
     let who = |call: &Call| {
         let r = call.request;
         let text = format!(
-            "{} {} query={:?} host={:?} cookie={:?} version={:?} peer={}",
+            "{} {} query={:?} host={:?} cookie={:?} version={:?} peer={} received={}",
             r.method,
             r.path,
             r.query,
             r.header("host"),
             r.header("cookie"),
             r.version,
-            call.peer.is_some()
+            call.peer.is_some(),
+            call.received_at().is_some()
         );
         Response::text(200, &text)
     };
@@ -341,7 +342,7 @@ fn a_handler_sees_the_same_request_as_over_http_1() {
     let out = client.answer(&router);
     assert_eq!(
         out.on(1).text(),
-        "GET /who query=Some(\"a=b&c\") host=Some(\"example.com:8080\") cookie=Some(\"a=1; b=2\") version=(2, 0) peer=false"
+        "GET /who query=Some(\"a=b&c\") host=Some(\"example.com:8080\") cookie=Some(\"a=1; b=2\") version=(2, 0) peer=false received=true"
     );
     // A `host` field alone, as an HTTP/1.1 client would send, is the same.
     let mut client = Client::new();

@@ -76,6 +76,7 @@ use http2::conn::{Config, Connection, Event};
 use http2::frame::{ErrorCode, FrameError, PREFACE};
 use http2::hpack::Header;
 use http2::stream::State;
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::SocketAddr;
@@ -183,7 +184,7 @@ struct Open {
 /// What to do next on the connection.
 enum Task {
     /// Call the handler.
-    Run { stream: u32, request: Request, body: Vec<u8> },
+    Run { stream: u32, request: Request, body: Vec<u8>, since: Instant },
     /// Send this answer. `stop_body` is set while the client may still send
     /// the request's body: it is stopped after the answer (section 8.1).
     Send { stream: u32, response: Response, head: bool, stop_body: bool },
@@ -525,7 +526,7 @@ impl<S: Read + Write> Session<'_, S> {
                     Ok((mut request, _)) if is_handshake(&request) => {
                         request.version = (2, 0);
                         self.early.insert(stream, Vec::new());
-                        self.todo.push_back(Task::Run { stream, request, body: Vec::new() });
+                        self.todo.push_back(Task::Run { stream, request, body: Vec::new(), since: self.active });
                     }
                     Ok((_, declared)) if declared.is_some_and(|n| n > MAX_BODY) => {
                         let response = Response::text(413, "body too large");
@@ -533,7 +534,7 @@ impl<S: Read + Write> Session<'_, S> {
                     }
                     Ok((mut request, declared)) => {
                         request.version = (2, 0);
-                        let open = Open { request, declared, body: Vec::new(), since: Instant::now() };
+                        let open = Open { request, declared, body: Vec::new(), since: self.active };
                         if end_stream {
                             self.finish(stream, open);
                         } else {
@@ -605,16 +606,16 @@ impl<S: Read + Write> Session<'_, S> {
         if open.declared.is_some_and(|n| n != open.body.len()) {
             self.conn.reset(stream, ErrorCode::PROTOCOL_ERROR);
         } else {
-            self.todo.push_back(Task::Run { stream, request: open.request, body: open.body });
+            self.todo.push_back(Task::Run { stream, request: open.request, body: open.body, since: open.since });
         }
     }
 
     fn perform(&mut self, task: Task) -> io::Result<()> {
         match task {
-            Task::Run { stream, request, .. } if self.early.contains_key(&stream) => self.connect(stream, &request),
-            Task::Run { stream, request, body } => {
+            Task::Run { stream, request, since, .. } if self.early.contains_key(&stream) => self.connect(stream, &request, since),
+            Task::Run { stream, request, body, since } => {
                 let head = request.method == "HEAD";
-                let response = answer_of(self.router, self.life.peer, &request, &body);
+                let response = answer_received(self.router, self.life.peer, &request, &body, Some(since));
                 self.respond(stream, response, head)
             }
             Task::Send { stream, response, head, stop_body } => {
@@ -633,14 +634,14 @@ impl<S: Read + Write> Session<'_, S> {
     /// over runs on a thread of its own with the bytes that came early. Any other answer is sent as it is and
     /// the stream is closed, but for one: a 2xx would tell the client that its tunnel is open (section 5), so a
     /// 2xx (or a 1xx) of a handler that did not switch is a 501.
-    fn connect(&mut self, stream: u32, request: &Request) -> io::Result<()> {
+    fn connect(&mut self, stream: u32, request: &Request, since: Instant) -> io::Result<()> {
         let early = self.early.remove(&stream).unwrap_or_default();
         let held = early.len() as u32;
         // The client has ended its side already: there is nothing to tunnel.
         let response = if self.conn.state(stream) != State::Open {
             Response::text(400, "a WebSocket's stream must stay open")
         } else {
-            answer_of(self.router, self.life.peer, request, &[])
+            answer_received(self.router, self.life.peer, request, &[], Some(since))
         };
         let refusal = match () {
             _ if !response.is_switching() && response.status < 300 => Some(Response::text(501, "this is not a WebSocket")),
@@ -852,6 +853,28 @@ fn trailer_fields(fields: Vec<(String, String)>) -> Option<Vec<Header>> {
 /// The router and the handler, as `answer` in `lib.rs` has them:
 /// `HEAD` is a `GET` whose body is not sent. For HTTP/3 too (`https::h3`).
 pub fn answer_of(router: &Router<Handler>, peer: Option<SocketAddr>, request: &Request, body: &[u8]) -> Response {
+    answer_received(router, peer, request, body, None)
+}
+
+thread_local! {
+    // The handler runs synchronously on this thread. Save and restore the
+    // value so a nested dispatch or unwind cannot leak another call's time.
+    static RECEIVED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+struct Received(Option<Instant>);
+
+impl Drop for Received {
+    fn drop(&mut self) {
+        RECEIVED.with(|slot: &Cell<Option<Instant>>| slot.set(self.0));
+    }
+}
+
+pub(crate) fn received_at() -> Option<Instant> {
+    RECEIVED.with(|slot: &Cell<Option<Instant>>| slot.get())
+}
+
+fn answer_received(router: &Router<Handler>, peer: Option<SocketAddr>, request: &Request, body: &[u8], since: Option<Instant>) -> Response {
     // The handshake of a WebSocket over HTTP/2 goes to the route of the `GET` that it stands for (RFC 8441 section 5).
     let method = if request.method == "HEAD" || is_handshake(request) { "GET" } else { request.method.as_str() };
     let (found, params) = match router.find_request(method, request) {
@@ -863,6 +886,7 @@ pub fn answer_of(router: &Router<Handler>, peer: Option<SocketAddr>, request: &R
         }
     };
     let call = Call { request, params, body, peer };
+    let _received = Received(RECEIVED.with(|slot: &Cell<Option<Instant>>| slot.replace(since)));
     catch_unwind(AssertUnwindSafe(|| found(&call))).unwrap_or_else(|_| Response::text(500, "internal server error"))
 }
 
