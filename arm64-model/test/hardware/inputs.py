@@ -494,6 +494,7 @@ FORMS = {
     "addImmHigh": arithmetic_immediate(0x91400000, False),
     "subImmHigh": arithmetic_immediate(0xD1400000, False),
     "adr": lambda c: 0x10000000 | c.r.randrange(4) << 29 | c.r.getrandbits(19) << 5 | c.reg(),
+    "adrp": lambda c: 0x90000000 | c.r.randrange(4) << 29 | c.r.getrandbits(19) << 5 | c.reg(),
     "bicReg": shifted(0x8A200000),
     "bicRegRor": shifted(0x8AE00000),
     "bicRegAsr": shifted(0x8AA00000),

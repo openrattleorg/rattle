@@ -18,6 +18,8 @@ def emitted : List (BitVec 32 × Instr) := [
   (0x9140043F, .addImmHigh 31 1 1), -- add sp, x1, #1, lsl #12
   (0xD17FFFE0, .subImmHigh 0 31 4095), -- sub x0, sp, #4095, lsl #12
   (0x30FFFFE5, .adr 5 0x1FFFFD), -- adr x5, . - 3
+  (0x90000000, .adrp 0 0), -- adrp x0, .
+  (0xD0000005, .adrp 5 2), -- adrp x5, . + 8192
   (0x9A030041, .adc 1 2 3), -- adc x1, x2, x3
   (0xBA030041, .adcs 1 2 3), -- adcs x1, x2, x3
   (0xDA030041, .sbc 1 2 3), -- sbc x1, x2, x3
@@ -97,6 +99,8 @@ theorem adcAddsCarry : x0 (.adc 0 1 2) 1 2 0 { c := true } = some 4 := by decide
 theorem sbcTakesBorrow : x0 (.sbc 0 1 2) 5 2 0 = some 2 := by decide
 theorem movnComplements : x0 (.movN 0 0xFFFF 0) 0 0 0 = some 0xFFFFFFFFFFFF0000 := by decide
 theorem adrGoesBack : x0 (.adr 0 0x1FFFFF) 0 0 0 = some (-1) := by decide
+theorem adrpPages : x0 (.adrp 0 2) 0 0 0 = some 8192 := by decide
+theorem adrpGoesBack : x0 (.adrp 0 0x1FFFFF) 0 0 0 = some (-4096) := by decide
 
 -- A field from the middle, a field to the middle, and the copies of its highest bit.
 theorem ubfmDown : x0 (.ubfm 0 1 8 15) 0xAABBCC 0 0 = some 0xBB := by decide

@@ -10,7 +10,7 @@ has no dependencies beyond Lean core. Tracking issue:
 
 - `ADD`/`SUB`, immediate and register variants (the register variant takes
   an LSL, LSR or ASR shift amount; ROR does not decode)
-- `ADD`/`SUB` immediate shifted by 12, `ADR`, `MOVZ`/`MOVK`/`MOVN`
+- `ADD`/`SUB` immediate shifted by 12, `ADR`/`ADRP`, `MOVZ`/`MOVK`/`MOVN`
 - `ADC`/`ADCS`/`SBC`/`SBCS`, `MADD`/`MSUB` (so `MUL`), `UMULH`/`SMULH`,
   `UDIV`/`SDIV`
 - `UBFM`/`SBFM` (so shifts by a constant and `UXTB`, `SXTW` and kin),
