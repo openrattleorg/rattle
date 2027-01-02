@@ -21932,7 +21932,7 @@ CONTROLS = [
     ("bindgen", "bindgen/src/lex.rt",
      "                    readable = false;",
      "                    readable = text.len() < 1 << 40;",
-     "an_escape_is_its_byte_and_a_character_that_compilers_differ_on_has_no_value"),
+     ("an_escape_is_its_byte_and_a_character_that_compilers_differ_on_has_no_value", "structs_inside_structs_without_end_are_refused_not_walked")),
     ("bindgen", "bindgen/src/lex.rt",
      "matches!(word, \"L\" | \"u\" | \"U\" | \"u8\")",
      "matches!(word, \"u\" | \"U\" | \"u8\")",
