@@ -113,7 +113,8 @@ Foreign image linking and `coverage --test` require x86 support and are unavaila
 a [toolchain](#toolchains) that you chose, the `rattle` on `PATH` (with `std/` beside it,
 also through a link), then an unpacked package called `rattle-x86_64-linux` or `rattle-x86_64-windows`
 beside this script, in `~/.rattle`, in `~/Downloads` or in `~`. A zip that was unpacked twice
-(`rattle-x86_64-windows\rattle-x86_64-windows`) is found too. `$RATTLE_STD` names another `std/`.
+(`rattle-x86_64-windows\rattle-x86_64-windows`) is found too. `$RATTLE_STD` names another `std/`
+(with `--panic unwind`, another `std-unwind/`).
 The current folder and the folders above it are never searched, and neither is an empty or relative
 entry of `PATH` (on Windows the system's own search would take a `rattle.exe` from the current
 folder): whoever clones a project must not start a compiler that lies in it. If a package does lie
@@ -174,6 +175,31 @@ that ends has no use for it. A library is built by the compiler's steps (`interf
 into `target/check`: it reads the code and checks its types, which is what a type error needs, and
 makes no program. A crate may name the same crates there as in `build`. `clean` removes `target` (`--release`: only `target/release`; `--dry-run`: nothing) and says how much; a
 `target` that is a link is unlinked and what it points to is left alone.
+
+**A panic.** `--panic unwind` on `build`, `run`, `check` and `coverage` builds a program that can outlive a
+panic: it returns through its callers, which drop what they hold, until `std::panic::catch_unwind` or the
+`join` of its thread stops it, or `main` is left, which ends the program with status 101. So a server of
+[`stack/server`](../server/README.md) answers 500 to a request whose handler panics, and goes on:
+
+```console
+$ cargo rattle run --panic unwind
+```
+
+The default is `--panic abort`: a panic ends the process, whatever would have caught it. `cfg(panic = "...")`
+tells the two apart in the source. The choice holds for every crate of the program. Changing it builds all
+of them again, since both kinds share `target/debug`. An [alias](#settings) can keep the option for you
+(`serve = "run --panic unwind"`): `Rattle.json` has no place for it.
+
+- The package of the compiler needs a second standard library, `std-unwind/`, beside `std/`.
+  `stack/rattle-std.sh` makes a package with both. One of `tools/install/package.sh` has only `std/` so far,
+  and with it the option is refused before anything is built.
+- Write what may panic in the Rust dialect (`#![dialect(Rust)]`), which checks each index and overflow. Other
+  Rattle code doesn't check them without a proof. In a crate that is not
+  [unconfined](../../rattle/docs/REFERENCE.md#contracts), `panic!` and `assert!` still end the process.
+  [The reference](../../rattle/docs/REFERENCE.md#a-crate) says what else can't be caught, such as a
+  panic that leaves a destructor.
+- A program gets larger: a small server grew from 1.4 MB to 3.2 MB, and with `--release` from 1.4 MB to 2.5 MB.
+- `test`, `bench` and `fuzz` do not take the option yet: what they build ends at a panic.
 
 **Several programs, examples and tests.** As Cargo does, the commands find these in the package's folders,
 with no entry in the manifest:
@@ -236,7 +262,7 @@ outside ASCII is one argument. The compiler splits `NAME=ROOT,DEPENDENCY` at com
 **SIGTRAP.** When `SIGTRAP` stops the program, `cargo rattle run` always prints a note after
 it exits. `run` leaves the program's standard error untouched, so it cannot tell whether the
 program printed a panic message. If it did not, the program probably ran out of stack or heap
-or hit another runtime limit. `breakpoint()` raises the same signal. On Linux a panic ends with
+or hit another runtime limit. `breakpoint()` raises the same signal. By default a panic on Linux ends with
 `SIGILL`; on a Mac it can end with `SIGTRAP`. A shell usually reports a direct run stopped by
 `SIGTRAP` as status 133 (128 + signal 5). An ordinary exit with status 133 gets no note.
 
@@ -1178,7 +1204,7 @@ mark is written to a file when it first runs, so a panic or `std::process::exit`
 **How often a line ran.** The number is that of its statement that ran most: for `for x in list { f(x) }` on one
 line, how often `f` was called. It is 0 if one of its statements did not run. The runs of all threads, and with
 `--test` of all tests, are added up. The numbers are exact when `main` returns. A process that ends in
-another way (`std::process::exit`, a panic, a signal) leaves out what it had not written yet: a count up to 32 is
+another way (`std::process::exit`, a signal, a panic without `--panic unwind`) leaves out what it had not written yet: a count up to 32 is
 still exact, and a higher one can be up to a 16th too low. A note says so.
 
 **What a line is.** A line counts if a statement starts on it, the value at the end of a block, or the
@@ -1197,7 +1223,8 @@ folder. Limits:
 - a test in a crate that calls foreign code (C, libc included) does not build.
 - it is not available for Windows yet.
 - `should_panic` needs a compiler whose panics end a program with `SIGILL`, as on x86-64. With one that
-  raises `SIGTRAP` on ARM64, such a test counts as failed.
+  raises `SIGTRAP` on ARM64, such a test counts as failed. With `--panic unwind` a panic is status 101 instead,
+  so a test that calls `std::process::exit(101)` counts as one that panicked.
 - `should_panic(expected = "...")` finds the message of a `panic!` or `assert!` only in an unconfined crate,
   since no other crate prints it.
 
@@ -1414,10 +1441,10 @@ the summary line and the exit statuses, against a fake `run_bazel` that records 
 calls (no test starts Bazel or the compiler).
 `tests/test_build.py` covers `new`, `init`, `build`, `run`, `check` and `clean`: the three files of a new package,
 the names it refuses, the finding of the compiler, the command line of each step (Linux's and Windows's), the
-order of crates, what makes a build fresh, a failed build and Ctrl+C, paths with spaces, commas and non-ASCII
-letters, packages by path and by archive, and the status lines. The compiler is a stand-in (`run_compiler`),
+order of crates, what makes a build fresh, `--panic` in every step, a failed build and Ctrl+C, paths with spaces, commas and
+non-ASCII letters, packages by path and by archive, and the status lines. The compiler is a stand-in (`run_compiler`),
 so no test needs the real one; with `RATTLE_COMPILER` set to a Linux compiler package it also builds and runs
-real programs.
+real programs, among them a server of `stack/server` whose handler panics.
 `tests/test_clean.py` covers `clean --dry-run` and the removal of a read-only file.
 `tests/test_package_targets.py` covers `src/bin/`, `examples/` and `tests/`: what is found, each refusal, the
 right program for each name, and passing, failing and unbuildable tests, with and without a Bazel module; with

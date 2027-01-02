@@ -93,9 +93,19 @@ class Verdict(unittest.TestCase):
                 "class A:\n    def test_a(self): pass\n    def test_b(self): pass\n"
                 "class B:\n    def test_c(self): pass\nclass C:\n    def test_d(self): pass\n")
             for test, parts in (("test_b", ["test_x.A"]), (("test_c", "test_a"), ["test_x.A", "test_x.B"]),
-                                (("test_c", "test_inherited"), ["test_x"])):
+                                (("test_c", "?test_a"), ["test_x.A", "test_x.B"]), (("test_c", "test_inherited"), ["test_x"])):
                 self.assertEqual(C.classes_of("test_x", test, pathlib.Path(folder)), parts)
             self.assertEqual(C.classes_of("test_x.A", "test_a", pathlib.Path(folder)), ["test_x.A"])
+
+    def test_a_test_that_may_fail_too_catches_nothing_alone_and_no_other_may(self):
+        row = ("scripts/a.py", "x", "y", "test_a", ("test_one", "?test_two"))
+        for fails, caught in (({"test_one"}, True), ({"test_one", "test_two"}, True), ({"test_two"}, False), (set(), False),
+                              ({"test_one", "test_three"}, False)):
+            with self.subTest(fails=fails):
+                self.assertIn(f"ci-controls: {int(caught)} of 1 caught",
+                              self.said_by([row], lambda control: (fails, set()), code=int(not caught)))
+        only = (*row[:4], "?test_two")
+        self.assertIn("ci-controls: 0 of 1 caught", self.said_by([only], lambda control: (set(), set()), code=1))
 
     def test_apply_requires_the_text_exactly_once(self):
         with tempfile.TemporaryDirectory() as tmp:
