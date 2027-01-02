@@ -32,6 +32,7 @@ unsafe impl<T> Owns for ThreadLocal<T> {
     ghost definition = { specs.local.definition Self-mir T-name };
 }
 
+/// One thread's value of a `ThreadLocal`, and how far it is in its life.
 struct Slot<T> {
     node: Node,
     state: u32,
@@ -101,6 +102,8 @@ pub unsafe fn replace<T: 'static>(
     }
 }
 
+/// Does nothing if `T` needs no drop. If it does, this drops this thread's value, once. No borrow
+/// that `lend` gave may be used afterward, and a later `replace` aborts.
 pub unsafe fn destroy<T: Drop + 'static>(local: *const ThreadLocal<T>)
     spec rows {
         specs.local.destroys T-name λ call.
@@ -126,6 +129,7 @@ pub unsafe fn destroy<T: Drop + 'static>(local: *const ThreadLocal<T>)
     }
 }
 
+/// The value in the cell, or `None` if nothing is stored.
 fn content<T>(stored: Stored<T>) -> Option<T> {
     match stored {
         Some(cell) => cell.into_inner(),
@@ -133,6 +137,7 @@ fn content<T>(stored: Stored<T>) -> Option<T> {
     }
 }
 
+/// Drops its argument. Its contract is that of the drop.
 fn drop_if_any<T: Drop + 'static>(_last: Option<T>)
     total_if { (value : T) → T-Drop.drop-total_if this-call value }
     panics_only_if { (value : T) × T-Drop.drop-allows this-call value panic }
@@ -160,6 +165,7 @@ impl<T> Lent<T> {
     }
 }
 
+/// Calls `borrower` on the value.
 #[inline]
 #[partial]
 #[never_panics]
@@ -183,6 +189,8 @@ pub unsafe fn lend<T: 'static>(local: *const ThreadLocal<T>) -> Result<Lent<T>, 
     }
 }
 
+/// `lend` while no address of the value is kept. Between the first `replace` and the start of the
+/// destructor, it fixes the content for good, even `None`, and lends the value if there is one.
 #[inline(never)]
 unsafe fn start_lending<T: 'static>(local: *const ThreadLocal<T>) -> Result<Lent<T>, bool>
     spec rows { specs.local.lends T-name }
@@ -206,6 +214,7 @@ unsafe fn start_lending<T: 'static>(local: *const ThreadLocal<T>) -> Result<Lent
     }
 }
 
+/// The value in the cell, if there is one.
 fn inside<T>(stored: &mut Stored<T>) -> Option<&T> {
     match stored {
         Some(cell) => cell.get_mut().as_ref(),
@@ -215,6 +224,7 @@ fn inside<T>(stored: &mut Stored<T>) -> Option<&T> {
 
 // ---- The thread's list, which has the highest stage first
 
+/// One thread local on a thread's list of those to drop.
 struct Node {
     next: *mut Node,
     destructor: *const u8,
@@ -222,6 +232,7 @@ struct Node {
     stage: u64,
 }
 
+/// The head of this thread's list.
 struct Registered(UnsafeCell<*mut Node>);
 
 unsafe impl Owns for Registered {
@@ -235,6 +246,9 @@ unsafe impl Owns for Registered {
 #[thread_local]
 static REGISTERED: Registered;
 
+/// Puts `node` on this thread's list, after the nodes with a higher stage. `node` has to live as
+/// long as the thread, and be put there only once. `destructor` has to be able to drop `local`, as
+/// `destroy::<T>` does.
 unsafe fn register(node: *mut Node, destructor: *const u8, local: *const u8, stage: u64)
     spec rows { specs.local.registers }
 {

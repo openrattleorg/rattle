@@ -96,6 +96,8 @@ static MAPPINGS: AtomicUsize = AtomicUsize::new(0);
 
 /// Where there is no memory, a method returns null.
 impl Heaps {
+    /// A block of `size` bytes at `align`, or null. A size of 0 takes no memory. `align` has to be
+    /// a power of two.
     #[inline(always)]
     fn allocate(&self, size: usize, align: usize) -> *mut u8
         requires { specs.IsAlignment align }
@@ -145,6 +147,7 @@ impl Heaps {
         self.allocate(size, align)
     }
 
+    /// Like `allocate`, but every byte of the block is 0. `align` has to be a power of two.
     fn allocate_zeroed(&self, size: usize, align: usize) -> *mut u8
         requires { specs.IsAlignment align }
         ensures* { specs.alloc.zeroed result size align }
@@ -167,6 +170,8 @@ impl Heaps {
         block
     }
 
+    /// Frees a block. One that had pages of its own may be kept for reuse. `size` and `align` have
+    /// to be those of the block.
     #[inline(always)]
     unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize)
         requires* { specs.bytes_at block size }
@@ -184,6 +189,8 @@ impl Heaps {
         }
     }
 
+    /// Resizes a block, where it is or by moving it. A null result leaves the block as it was.
+    /// `size` and `align` have to be those of the block.
     #[inline]
     unsafe fn reallocate(&self, block: *mut u8, size: usize, new_size: usize, align: usize) -> *mut u8
         ghost prefix: { specs.allocator.Prefix }
@@ -210,6 +217,8 @@ impl Heaps {
         unsafe { self.relocate(block, size, new_size, align) }
     }
 
+    /// Moves a block to a new one of `new_size` bytes, copies what fits, and frees the old one. A
+    /// null result leaves the old one. `size` and `align` have to be those of the block.
     #[inline]
     unsafe fn relocate(&self, block: *mut u8, size: usize, new_size: usize, align: usize) -> *mut u8
         ghost prefix: { specs.allocator.Prefix }
@@ -249,6 +258,8 @@ impl Heaps {
     }
 }
 
+/// Whether a block that grows from `old_size` to `size` is then larger than the largest block of a
+/// thread's heap.
 #[inline]
 fn outgrows(old_size: usize, size: usize) -> bool
     ensures { result ≡ true → specs.alloc.max_block < size }
@@ -326,6 +337,7 @@ fn end_mapping() {
     MAPPINGS.fetch_add(usize::MAX, Ordering::Relaxed);
 }
 
+/// Where the header of a mapped block at `address` starts. `address` has to be above `HEADER`.
 fn header_of(address: usize) -> usize
     requires { specs.alloc.header_size < address }
     ensures { result ≡ specs.alloc.header_for address }
@@ -333,6 +345,7 @@ fn header_of(address: usize) -> usize
     address - address % MIN_BLOCK - MIN_BLOCK
 }
 
+/// `align`, raised to `USUAL_ALIGN` if it is less. `align` has to be a power of two.
 fn usual_align(align: usize) -> usize
     requires { specs.IsAlignment align }
     ensures { specs.IsAlignment result × (result % align ≡ 0) }
@@ -340,6 +353,8 @@ fn usual_align(align: usize) -> usize
     if align < USUAL_ALIGN { USUAL_ALIGN } else { align }
 }
 
+/// Whether a thread's heap serves such a block, and it needs no pages of its own. `align` has to be
+/// above 0.
 #[inline]
 fn is_small(size: usize, align: usize) -> bool
     requires { 0 < align }
@@ -355,6 +370,7 @@ fn is_medium(size: usize, align: usize) -> bool
     MAX_SMALL < size && size <= MAX_BLOCK && align <= MAX_ALIGN
 }
 
+/// The program's heaps, as the one value `HEAPS`.
 struct Heaps {
     /// No code uses this. Proofs file the record of live blocks under its address.
     ledger: u8,

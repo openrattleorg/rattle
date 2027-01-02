@@ -50,6 +50,8 @@ pub fn allocate(size: usize, align: usize) -> *mut u8
     }
 }
 
+/// `allocate` for a thread that has no heap yet: it tries to make one, and gives null if it can't.
+/// `align` has to be a power of two. `size + align` has to be at most 256 KiB.
 #[inline(never)]
 fn allocate_first(size: usize, align: usize) -> *mut u8
     requires { specs.IsAlignment align × size + align ≤ specs.max_size }
@@ -81,6 +83,7 @@ fn allocate_zeros(size: usize, align: usize) -> *mut u8
     }
 }
 
+/// Frees a block from `allocate`, with the same size and alignment. Any thread may call it.
 #[inline(always)]
 pub unsafe fn deallocate<level l>(start: *mut u8, size: usize, align: usize)
     logic l
@@ -149,6 +152,8 @@ unsafe impl Owns for Current {
 #[thread_local]
 static HEAP: Current;
 
+/// Makes `new` this thread's heap, and gives the one that was there, or null. `new` has to be null,
+/// or a heap that the caller holds and that isn't installed on any thread.
 #[inline]
 unsafe fn replace_heap(new: *mut Local) -> *mut Local
     total_if { specs.IsFree this-call.alive }
@@ -184,10 +189,12 @@ impl Drop for Ending {
 #[thread_local]
 pub static ENDING: thread_local::ThreadLocal<Ending>;
 
+/// Sets `ENDING`, whose destructor ends this thread's heap.
 fn end_with_thread() {
     core::mem::forget(replace_ending(Some(Ending)));
 }
 
+/// Swaps the value of `ENDING`, and gives the old one.
 fn replace_ending(ending: Option<Ending>) -> Option<Ending> {
     unsafe {
         thread_local::replace(&raw const ENDING, ending, thread_local::destroy::<Ending>, thread_local::stage(&raw const ENDING))

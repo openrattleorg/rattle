@@ -22,6 +22,8 @@ const YIELDS: usize = 16;
 /// How many races the thread in the seat will lose.
 const PATIENCE: usize = 16;
 
+/// A lock without a value: its word, the seat of the thread that is next, and the tail of the
+/// queue.
 #[derive(Drop)]
 #[repr(C)]
 pub struct RawLock {
@@ -30,6 +32,7 @@ pub struct RawLock {
     pub(crate) tail: *mut u32,
 }
 
+/// A new lock, which nobody holds.
 pub const fn unlocked<level l>() -> RawLock
     logic l
     ensures* { specs.fact (result-mir ≡ specs.lock.unlocked_lock {l}) }
@@ -37,6 +40,7 @@ pub const fn unlocked<level l>() -> RawLock
     RawLock { word: 0, seat: 0, tail: 0 as *mut u32 }
 }
 
+/// Takes the lock, and waits while another thread holds it. This thread mustn't hold it already.
 pub unsafe fn acquire(lock: *mut RawLock)
     spec rows { specs.locking.Acquires }
 {
@@ -66,12 +70,15 @@ pub unsafe fn try_acquire(lock: *mut RawLock) -> bool
     unsafe { word::try_lock(&raw mut (*lock).word) }
 }
 
+/// Gives the lock up. This thread has to hold it.
 pub unsafe fn release(lock: *mut RawLock)
     spec rows { specs.locking.Releases }
 {
     unsafe { word::give(&raw mut (*lock).word) }
 }
 
+/// `acquire` when the lock was held: it tries up to `tries` times to barge in, then may yield for a
+/// while, and else queues. It returns once it has the lock.
 unsafe fn contend(lock: *mut RawLock, tries: usize)
     spec rows { specs.locking.Contends }
 {

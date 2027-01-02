@@ -20,6 +20,7 @@ const MOST: usize = 64;
 /// A round lasts this many times the limit, in segments taken and kept. That is eight turns of using them all.
 const ROUND: usize = 16;
 
+/// The empty segments that are kept for reuse, and how many may be kept.
 pub struct Spares {
     pub first: *mut Link,
     pub count: usize,
@@ -36,6 +37,9 @@ pub struct Spares {
     pub in_use: *mut Spares,
 }
 
+/// A segment with no pages, which is a kept one or a new one from the host. It gives null if the
+/// host refuses. A new one has `wanted` bytes or more. `wanted` has to be at least `EXTENT` and at
+/// most `SEGMENT`.
 pub fn take(wanted: usize) -> *mut Segment
     requires* { specs.fact (specs.HasSegments × specs.FitsSegment wanted) }
     ensures* { specs.unless_failed result (specs.some_vacant result) }
@@ -64,6 +68,7 @@ pub fn take_from_host(wanted: usize) -> *mut Segment
     }
 }
 
+/// Keeps an empty segment for reuse, or gives it up. The caller may not use the segment afterward.
 pub unsafe fn keep(segment: *mut Segment)
     requires* { specs.some_vacant segment }
 {
@@ -92,6 +97,7 @@ pub unsafe fn clear(spares: *mut Spares)
     }
 }
 
+/// Takes the use of the kept segments, unless another thread has it. It doesn't wait.
 unsafe fn try_lock(spares: *mut Spares) -> bool
     requires* { specs.shared_spares spares }
     ensures* { specs.shared_spares spares }
@@ -103,6 +109,7 @@ unsafe fn try_lock(spares: *mut Spares) -> bool
     }
 }
 
+/// Ends the use that `try_lock` took.
 unsafe fn unlock(spares: *mut Spares)
     requires* { specs.shared_spares spares }
     requires* { specs.spares spares }
@@ -157,6 +164,8 @@ unsafe fn push(spares: *mut Spares, segment: *mut Segment) -> bool
     }
 }
 
+/// Gives up every kept segment, and starts the limit from 0 again. The caller has to have taken
+/// them with `try_lock`.
 unsafe fn reset(spares: *mut Spares)
     requires* { specs.spares spares }
     ensures* { specs.spares spares }

@@ -38,6 +38,8 @@ impl<T, A: Allocator> Model for Gap<T, A> {
 
 // Some of these read a bound that they don't use, since a proof knows only of those that they fit in a `usize`.
 impl<T, A: Allocator> Gap<T, A> {
+    /// Cuts `elements` into three runs: those before `start`, the middle up to `end`, and those
+    /// from `end` on. `start` has to be at most `end`, and `end` at most the length of `elements`.
     #[inline]
     pub(super) fn new(elements: Vec<T, A>, start: usize, end: usize) -> Gap<T, A>
         requires { start ≤ end × end ≤ length elements }
@@ -46,6 +48,7 @@ impl<T, A: Allocator> Gap<T, A> {
         Gap { slots: elements.into_slots(), kept: start, start, end, tail: end }
     }
 
+    /// All the elements in the middle, with an empty front and tail.
     #[inline]
     pub fn whole(elements: Vec<T, A>) -> Gap<T, A>
         ensures { (result.front ≡ []) × (result.middle ≡ elements) × (result.tail ≡ []) }
@@ -53,6 +56,7 @@ impl<T, A: Allocator> Gap<T, A> {
         Gap::tight(elements)
     }
 
+    /// Like `whole`: all the elements in the middle, and no room before it.
     #[inline]
     pub(super) fn tight(elements: Vec<T, A>) -> Gap<T, A>
         ensures whole { (result.front ≡ []) × (result.middle ≡ elements) × (result.tail ≡ []) }
@@ -74,6 +78,7 @@ impl<T, A: Allocator> Gap<T, A> {
         first_values(slots, kept)
     }
 
+    /// How many elements the middle has.
     #[inline]
     pub fn len(&self) -> usize
         ensures { result ≡ length self.now.middle }
@@ -81,6 +86,7 @@ impl<T, A: Allocator> Gap<T, A> {
         self.end - self.start
     }
 
+    /// Whether the middle is empty.
     #[inline]
     pub fn is_empty(&self) -> bool
         ensures { result ≡ eqb (length self.now.middle) 0 }
@@ -88,6 +94,7 @@ impl<T, A: Allocator> Gap<T, A> {
         self.start == self.end
     }
 
+    /// How many elements the front has.
     #[inline]
     pub(super) fn kept(&self) -> usize
         ensures { result ≡ length self.now.front }
@@ -95,6 +102,7 @@ impl<T, A: Allocator> Gap<T, A> {
         self.kept
     }
 
+    /// Whether there is no room: no empty slot between the front and the middle.
     #[inline]
     pub(super) fn is_tight(&self) -> bool
         ensures { result ≡ eqb self.now.room 0 }
@@ -102,12 +110,14 @@ impl<T, A: Allocator> Gap<T, A> {
         self.kept == self.start
     }
 
+    /// The elements of the middle.
     pub fn middle(&self) -> &[T]
         ensures { result.now ≡ self.now.middle }
     {
         run(self.slots.deref(), self.start, self.end)
     }
 
+    /// The first element of the middle, which mustn't be empty.
     #[inline]
     pub(super) fn first(&self) -> &T
         requires { 0 < length self.now.middle }
@@ -116,6 +126,7 @@ impl<T, A: Allocator> Gap<T, A> {
         self.slots[self.start].get()
     }
 
+    /// The last element of the front, which mustn't be empty.
     #[inline]
     pub(super) fn last_kept(&self) -> &T
         requires { 0 < length self.now.front }
@@ -124,6 +135,7 @@ impl<T, A: Allocator> Gap<T, A> {
         self.slots[self.kept - 1].get()
     }
 
+    /// The first element of the middle, to change it. The middle mustn't be empty.
     #[inline]
     pub fn first_mut(&mut self) -> &mut T
         requires { 0 < length self.old.middle }
@@ -152,6 +164,7 @@ impl<T, A: Allocator> Gap<T, A> {
         (after[0].get_mut(), before[self.kept - 1].get_mut())
     }
 
+    /// Takes the first element of the middle, which mustn't be empty. Its slot becomes room.
     #[inline]
     pub(super) fn take_first(&mut self) -> T
         requires { 0 < length self.old.middle }
@@ -164,6 +177,7 @@ impl<T, A: Allocator> Gap<T, A> {
         self.slots[start].take()
     }
 
+    /// Takes the last element of the middle, which mustn't be empty.
     #[inline]
     pub(super) fn take_last(&mut self) -> T
         requires { 0 < length self.old.middle }
@@ -174,6 +188,7 @@ impl<T, A: Allocator> Gap<T, A> {
         self.slots[self.end].take()
     }
 
+    /// Drops the first element of the middle, which mustn't be empty.
     #[inline]
     pub fn drop_first(&mut self)
     where
@@ -188,6 +203,7 @@ impl<T, A: Allocator> Gap<T, A> {
         self.slots[start].clear();
     }
 
+    /// Drops the whole middle.
     #[inline]
     pub(super) fn drop_middle(&mut self)
     where
@@ -200,6 +216,7 @@ impl<T, A: Allocator> Gap<T, A> {
         self.end = self.tail;
     }
 
+    /// Appends `value` to the front. There has to be room.
     #[inline]
     pub(super) fn push(&mut self, value: T)
         requires { 0 < self.old.room }
@@ -223,6 +240,7 @@ impl<T, A: Allocator> Gap<T, A> {
         if self.kept != self.start { self.move_first() } else { self.pass_first() }
     }
 
+    /// Moves the first element of the middle to the end of the front. The middle mustn't be empty.
     #[inline]
     pub(super) fn move_first(&mut self)
         requires { 0 < length self.old.middle }
@@ -286,6 +304,8 @@ impl<T, A: Allocator> Gap<T, A> {
     }
 }
 
+/// The elements in the slots from `start` up to, but not including, `end`, which all have to be
+/// full. `start` has to be at most `end`, and `end` at most the number of slots.
 #[inline]
 pub(super) fn run<T>(slots: &[Slot<T>], start: usize, end: usize) -> &[T]
     requires { specs.runs.IsRun slots.now start end }
@@ -294,6 +314,8 @@ pub(super) fn run<T>(slots: &[Slot<T>], start: usize, end: usize) -> &[T]
     slot::values(slots.split_at(end).0.split_at(start).1)
 }
 
+/// Drops the values in the slots from `start` up to, but not including, `end`, which all have to be
+/// full. `start` has to be at most `end`, and `end` at most the number of slots.
 #[inline]
 pub(super) fn drop_run<#[may_dangle] T: Drop>(slots: &mut [Slot<T>], mut start: usize, end: usize)
     requires { specs.runs.IsRun slots.old start end }
@@ -316,6 +338,8 @@ pub(super) fn drop_run<#[may_dangle] T: Drop>(slots: &mut [Slot<T>], mut start: 
     }
 }
 
+/// The values of the first `len` slots as a vector, in the same block. Those slots have to be full,
+/// and a value after them is never dropped. `len` has to be at most the number of slots.
 #[inline]
 pub(super) fn first_values<T, A: Allocator>(mut slots: Vec<Slot<T>, A>, len: usize) -> Vec<T, A>
     requires { specs.runs.IsRun slots 0 len }
