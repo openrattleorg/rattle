@@ -127,10 +127,15 @@ def main(argv, ask=ask, sleep=time.sleep, clock=time.monotonic, rerun=rerun, rer
                 green = after
                 print(f"{check}: an older run on {sha[:9]} is red beside the newer one; started once more")
             lost = started and newest(runs, check, after) is None and clock() - since > NO_START
-            if lost and green and not old_red(runs, check) and (newest(runs, check) or {}).get("id") == green:
+            red = old_red(runs, check)
+            gone = started and started["id"] not in [r["id"] for r in red]
+            if lost and green and gone and (newest(runs, check) or {}).get("id") == green:
                 # GitHub kept such a run "queued" for good and refused to cancel it or to start it again. Its red check
-                # is gone, so GitHub merges, and the newest run has passed: nothing is left to wait for.
-                now = verdict(runs, check)
+                # is gone, and the newest run has passed: nothing is left to wait for, unless another old run is red.
+                # That one has its turn now; else its red check held the landing for six hours (1 Jan 2027, #2222).
+                after, started, now = 0, None, verdict(runs, check)
+                if red and now == "passed":
+                    now = "pending"
                 print(f"{check}: GitHub lost the older run on {sha[:9]}; the newest one counts")
             elif lost and tries < 2:
                 since, tries = clock(), tries + 1

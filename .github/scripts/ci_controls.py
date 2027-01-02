@@ -1522,6 +1522,7 @@ CONTROLS = [
      "test_land_pr", ("test_an_old_red_run_beside_a_green_one_judges_again",
                       "test_a_run_that_never_starts_is_started_again",
                       "test_an_older_run_that_github_lost_holds_nothing",
+                      "test_after_a_lost_run_the_next_red_one_has_its_turn",
                       "test_a_rerun_that_github_refused_is_asked_for_again")),
     # An old red run whose second start GitHub refused is never asked for again.
     ("../tools/maintainer/ci_ok.py", "                refused += 1\n", '                judged.add(old[0]["check_suite"]["id"])\n',
@@ -1531,10 +1532,16 @@ CONTROLS = [
      "test_land_pr", "test_a_run_that_never_starts_is_started_again"),
     # An older run that GitHub lost holds a landing for six hours.
     ("../tools/maintainer/ci_ok.py", "if lost and green and", "if False and",
-     "test_land_pr", "test_an_older_run_that_github_lost_holds_nothing"),
+     "test_land_pr", ("test_an_older_run_that_github_lost_holds_nothing",
+                      "test_after_a_lost_run_the_next_red_one_has_its_turn")),
     # The newest run is taken for green while an older one is still red.
-    ("../tools/maintainer/ci_ok.py", "green and not old_red(runs, check) and", "green and",
+    ("../tools/maintainer/ci_ok.py", "green and gone and", "green and",
      "test_land_pr", ("test_an_older_run_that_github_lost_holds_nothing", "test_a_run_that_never_starts_is_started_again")),
+    # An old red run behind a lost one never has its turn.
+    ("../tools/maintainer/ci_ok.py", "if lost and green and gone and", "if lost and green and not red and",
+     "test_land_pr", "test_after_a_lost_run_the_next_red_one_has_its_turn"),
+    ("../tools/maintainer/ci_ok.py", 'if red and now == "passed":', "if False:",
+     "test_land_pr", "test_after_a_lost_run_the_next_red_one_has_its_turn"),
     # A run that the landing started itself is asked about once a minute again, though it ends in half of one.
     ("../tools/maintainer/ci_ok.py", "return SOON if started is not None " "and waited < SOON_FOR else EVERY", "return EVERY",
      "test_land_pr", "test_a_run_that_the_landing_started_is_asked_about_sooner"),
