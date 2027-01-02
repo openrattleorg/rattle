@@ -230,7 +230,7 @@ impl FnSigTracker {
             }
             TokKind::Comma if at_base && self.angle_depth == 0 => {
                 let next_is_contract = starts_contract_clause(tokens, idx + 1)
-                    && !matches!(tokens.get(idx + 2).map(|t| &t.kind), Some(TokKind::Colon));
+                    && !matches!(tokens.get(idx + 2).map(|t| &t.kind), Some(TokKind::Colon | TokKind::Lt));
                 self.expect_type_head = !next_is_contract;
                 FnSigEvent::Continue
             }
@@ -238,9 +238,18 @@ impl FnSigTracker {
                 self.expect_type_head = true;
                 FnSigEvent::Continue
             }
-            TokKind::Lifetime | TokKind::Bang | TokKind::Literal
-                if at_base && self.angle_depth == 0 =>
-            {
+            TokKind::Lifetime if at_base && self.angle_depth == 0 => {
+                // Keep `expect_type_head` for `&'a spec` / `&'a mut spec`, while clearing after `+ 'static` or `'a: 'b`.
+                let after_ref = idx > 0
+                    && tokens.get(idx - 1).map_or(false, |t| {
+                        t.kind == TokKind::Other && bytes.get(t.start) == Some(&b'&')
+                    });
+                if !after_ref {
+                    self.expect_type_head = false;
+                }
+                FnSigEvent::Continue
+            }
+            TokKind::Bang | TokKind::Literal if at_base && self.angle_depth == 0 => {
                 self.expect_type_head = false;
                 FnSigEvent::Continue
             }
