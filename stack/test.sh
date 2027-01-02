@@ -35,6 +35,7 @@ CRATES=(
   "pdf:pdf:"
   "toml:toml:"
   "protobuf:protobuf:"
+  "kafka:kafka:"
   "bson:bson:"
   "xml:xml:"
   "yaml:yaml:"

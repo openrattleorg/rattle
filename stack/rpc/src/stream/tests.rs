@@ -1,6 +1,6 @@
 //! Stream functions end to end, over a real socket.
 
-use crate::{mount, Error, Events, HttpTransport, Reply, Transport, MAX_FAILURES};
+use crate::{mount, Error, Events, HttpTransport, Reply, Transport, MAX_FAILURES, MAX_RETRY};
 use http::router::Router;
 use std::io;
 use std::net::TcpListener;
@@ -131,4 +131,99 @@ fn a_server_that_cannot_be_reached_is_given_up_after_a_bound() {
     assert_eq!(down.0.load(Ordering::SeqCst), MAX_FAILURES as usize);
     let got: Vec<Result<u32, Error<String>>> = ticks::subscribe(&Plain, 5, 5).retry(Duration::from_millis(1)).collect();
     assert!(matches!(got.as_slice(), [Err(Error::Transport(why))] if why.contains("cannot stream")), "{got:?}");
+}
+
+/// A transport that answers each call with the next of its answers, and
+/// keeps the `Last-Event-ID` each call was given.
+struct Script {
+    answers: Mutex<Vec<(u16, &'static str, String)>>,
+    asked: Mutex<Vec<Option<String>>>,
+}
+
+impl Transport for Script {
+    fn post(&self, _: &str, _: &str, _: Vec<u8>) -> Result<Reply, String> {
+        Err("not used".to_string())
+    }
+    fn open(&self, _: &str, _: &str, _: Vec<u8>, headers: &[(&str, &str)]) -> Result<crate::Opened, String> {
+        self.asked.lock().unwrap().push(headers.iter().find(|(n, _)| *n == "last-event-id").map(|(_, v)| v.to_string()));
+        let mut answers = self.answers.lock().unwrap();
+        if answers.is_empty() {
+            return Err("no more answers".to_string());
+        }
+        let (status, content_type, body) = answers.remove(0);
+        Ok(crate::Opened { status, content_type: Some(content_type.to_string()), body: Box::new(io::Cursor::new(body)) })
+    }
+}
+
+/// What a subscription gives when the server answers `answers` in turn,
+/// and the id each call sent.
+fn scripted(answers: Vec<(u16, &'static str, String)>) -> (Vec<Result<u32, Error<String>>>, Vec<Option<String>>) {
+    let script = Script { answers: Mutex::new(answers), asked: Mutex::default() };
+    let got = crate::subscribe(&script, "ticks", vec![]).retry(Duration::from_millis(1)).collect();
+    (got, script.asked.into_inner().unwrap())
+}
+
+const STREAM: &str = "text/event-stream";
+const END: &str = "event: end\ndata: null\n\n";
+
+#[test]
+fn a_subscription_reads_events_by_their_type_and_id() {
+    let first = "id: 3\ndata: 1\n\nevent: other\ndata: 9\n\nevent: message\ndata: 2\n\nid: 4\ndata: 8".to_string();
+    let second = "id\ndata: 3\n\n".to_string();
+    let third = format!("data: 4\n\n{END}data: 5\n\n");
+    let (got, asked) = scripted(vec![(200, STREAM, first), (200, "Text/Event-Stream; charset=utf-8", second), (200, STREAM, third)]);
+    assert_eq!(got, [Ok(1), Ok(2), Ok(3), Ok(4)]);
+    // Event 4 was cut before its end, so it was not seen; an empty id is no id.
+    assert_eq!(asked, [None, Some("3".to_string()), None]);
+}
+
+#[test]
+fn a_call_that_brings_an_event_starts_the_count_of_failures_again() {
+    let calls = MAX_FAILURES * 2;
+    let mut answers: Vec<_> = (0..calls).map(|n| (200, STREAM, format!("data: {n}\n\n"))).collect();
+    answers.push((200, STREAM, END.to_string()));
+    let (got, asked) = scripted(answers);
+    assert_eq!(got, (0..calls).map(Ok).collect::<Vec<_>>());
+    assert_eq!(asked.len() as u32, calls + 1);
+    // An event of another type is no value, so it does not.
+    let (got, asked) = scripted((0..calls).map(|_| (200, STREAM, "event: other\ndata: 1\n\n".to_string())).collect());
+    assert!(matches!(got.as_slice(), [Err(Error::Transport(why))] if why.contains("ended before its end event")), "{got:?}");
+    assert_eq!(asked.len() as u32, MAX_FAILURES);
+}
+
+#[test]
+fn an_answer_that_cannot_be_read_ends_the_subscription() {
+    let json = "application/json";
+    let malformed = |why| Err(Error::Malformed(why));
+    for (answer, want) in [
+        ((200, STREAM, "data: x\n\ndata: 1\n\n".to_string()), malformed("an event that is not JSON")),
+        ((200, STREAM, format!("data: {}\n\n", "1".repeat(crate::sse::MAX_LINE))), malformed("a line or an event over its limit")),
+        ((200, "text/plain", "data: 1\n\n".to_string()), malformed("the answer is not a stream of events")),
+        ((200, json, "{\"err\":\"no\"}".to_string()), Err(Error::Failed("no".to_string()))),
+        ((403, json, "{\"err\":\"no\"}".to_string()), Err(Error::Failed("no".to_string()))),
+        ((200, json, "{\"ok\":1}".to_string()), malformed("the answer is neither a stream nor an error")),
+        ((200, json, "{\"err\":\"a\",\"ok\":1}".to_string()), malformed("the answer is neither a stream nor an error")),
+        ((500, STREAM, "é".repeat(150)), Err(Error::Status(500, "é".repeat(100)))),
+    ] {
+        let said = format!("{} {}", answer.0, answer.1);
+        let (got, asked) = scripted(vec![answer]);
+        assert_eq!((got, asked.len()), (vec![want], 1), "{said}");
+    }
+    let (got, _) = scripted(vec![(200, STREAM, "data: \"1\"\n\n".to_string())]);
+    assert!(matches!(got.as_slice(), [Err(Error::Malformed(_))]), "{got:?}");
+}
+
+#[test]
+fn the_server_sets_the_wait_up_to_a_bound() {
+    let ask = |retry: &str| {
+        let script = Script { answers: Mutex::new(vec![(200, STREAM, format!("{retry}data: 1\n\n"))]), asked: Mutex::default() };
+        let mut subscription = crate::subscribe::<u32, String>(&script, "ticks", vec![]).retry(Duration::from_millis(7));
+        assert_eq!(subscription.next(), Some(Ok(1)));
+        subscription.retry
+    };
+    assert_eq!(ask(""), Duration::from_millis(7));
+    assert_eq!(ask("retry: 25\n"), Duration::from_millis(25));
+    assert_eq!(ask("retry: 60001\n"), MAX_RETRY);
+    assert_eq!(ask("retry: 99999999999999999999\n"), MAX_RETRY);
+    assert_eq!(crate::subscribe::<u32, String>(&Plain, "ticks", vec![]).retry(MAX_RETRY * 2).retry, MAX_RETRY);
 }

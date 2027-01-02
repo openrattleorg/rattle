@@ -30,11 +30,12 @@
 //! `:authority` becomes `Host`, several `cookie` fields become one joined by
 //! `; `, `CONNECT` is answered 501 (but for a WebSocket's, below), and more than `MAX_HEADERS` fields 431.
 //! A body over `MAX_BODY` is answered 413 and the rest of the request is
-//! stopped with RST_STREAM NO_ERROR (section 8.1). Trailers are dropped.
+//! stopped with RST_STREAM NO_ERROR (section 8.1). Request trailers are dropped.
 //!
 //! What a response is made of: the status and the fields in lower case
 //! without the connection-specific ones, `content-length` where the length
-//! is known, the body in DATA frames within the client's windows. A status
+//! is known, the body in DATA frames within the client's windows, and any
+//! response trailers in a final HEADERS frame after the whole body. A status
 //! under 200 becomes a 501 (HTTP/2 has no upgrade, and an interim answer can't
 //! be the last one; a WebSocket's handshake is the one request whose `101` is
 //! served, below). A streamed body that fails,
@@ -700,6 +701,7 @@ impl<S: Read + Write> Session<'_, S> {
         let response = crate::dated(response);
         let streamed = response.is_streamed();
         let has_body = !head && response.has_body();
+        let has_trailers = has_body && response.has_trailers();
         // As for HTTP/1.1, the first piece is read before the head is sent,
         // so that its failure is a clean 500.
         let mut next = if streamed && has_body { Some(pull(&response)) } else { None };
@@ -709,16 +711,21 @@ impl<S: Read + Write> Session<'_, S> {
         let mut fields = vec![Header::new(b":status", response.status.to_string().as_bytes())];
         fields.extend(fields_of(&response).iter().map(|(name, value)| Header::new(name.as_bytes(), value.as_bytes())));
         let bodyless = !has_body || (!streamed && response.body.is_empty());
-        match self.conn.send_headers(stream, &fields, bodyless) {
+        match self.conn.send_headers(stream, &fields, bodyless && !has_trailers) {
             Ok(()) => {}
             Err(FrameError::Stream(..)) => return Ok(()),
             Err(e) => return Err(broken(e)),
         }
         if bodyless {
+            if has_trailers {
+                return self.send_trailers(stream, &response);
+            }
             return self.flush();
         }
         if !streamed {
-            self.send_body(stream, &response.body, true)?;
+            if self.send_body(stream, &response.body, !has_trailers)? && has_trailers {
+                return self.send_trailers(stream, &response);
+            }
             return Ok(());
         }
         let promised = response.promised_length();
@@ -735,6 +742,9 @@ impl<S: Read + Write> Session<'_, S> {
                     }
                 }
                 None if !promised.is_some_and(|promised| sent != promised) => {
+                    if has_trailers {
+                        return self.send_trailers(stream, &response);
+                    }
                     self.send_body(stream, &[], true)?;
                     return Ok(());
                 }
@@ -746,6 +756,30 @@ impl<S: Read + Write> Session<'_, S> {
             self.conn.reset(stream, ErrorCode::INTERNAL_ERROR);
         }
         Ok(())
+    }
+
+    /// Ends a complete response with its trailers on a stream that is still live.
+    fn send_trailers(&mut self, stream: u32, response: &Response) -> io::Result<()> {
+        if !self.live(stream) || self.conn.is_closed() {
+            return Ok(());
+        }
+        // An empty body can leave its head queued. Write it before running the callback.
+        self.flush()?;
+        let Some(trailers) = response.take_trailers() else {
+            // Another clone took the callback after this response began.
+            self.send_body(stream, &[], true)?;
+            return Ok(());
+        };
+        let fields = catch_unwind(AssertUnwindSafe(|| trailers())).ok().and_then(trailer_fields);
+        let Some(fields) = fields else {
+            self.conn.reset(stream, ErrorCode::INTERNAL_ERROR);
+            return self.flush();
+        };
+        match self.conn.send_headers(stream, &fields, true) {
+            Ok(()) => self.flush(),
+            Err(FrameError::Stream(..)) => Ok(()),
+            Err(e) => Err(broken(e)),
+        }
     }
 
     /// Whether the server may still send on `stream`.
@@ -786,6 +820,26 @@ impl<S: Read + Write> Session<'_, S> {
 
 /// Fields that HTTP/2 does not carry (section 8.2.2).
 const CONNECTION_FIELDS: [&str; 5] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"];
+
+/// Trailer fields must pass the response header checks. Fields that affect
+/// framing, routing, authentication, content processing, or request and
+/// response control belong in the head (RFC 9110 section 6.5.1).
+fn trailer_fields(fields: Vec<(String, String)>) -> Option<Vec<Header>> {
+    fields.into_iter().map(|(name, value)| {
+        Response::check_header(&name, &value).ok()?;
+        let lower = name.to_ascii_lowercase();
+        if CONNECTION_FIELDS.contains(&lower.as_str()) || matches!(lower.as_str(),
+            "content-length" | "host" | "trailer" | "te" |
+            "authorization" | "proxy-authorization" | "www-authenticate" | "proxy-authenticate" | "cookie" | "set-cookie" |
+            "content-encoding" | "content-type" | "content-range" | "content-language" | "content-location" | "content-disposition" |
+            "expect" | "max-forwards" | "range" | "if-match" | "if-none-match" | "if-modified-since" | "if-unmodified-since" | "if-range" |
+            "age" | "cache-control" | "date" | "expires" | "location" | "retry-after" | "vary"
+        ) {
+            return None;
+        }
+        Some(Header::new(lower.as_bytes(), value.as_bytes()))
+    }).collect()
+}
 
 /// The router and the handler, as `answer` in `lib.rs` has them:
 /// `HEAD` is a `GET` whose body is not sent. For HTTP/3 too (`https::h3`).

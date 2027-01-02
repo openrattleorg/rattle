@@ -469,6 +469,10 @@ fn a_space_that_keeps_tokens_apart_stays() {
         ("a < !b", "a< !b"),
         ("a-- > b", "a-- >b"),
         ("x = a ** -b", "x=a**-b"),
+        // What follows a number may not be a name, and names after a regular expression are its flags.
+        ("1. in x", "1. in x"),
+        ("/a/ in x", "/a/ in x"),
+        ("'a' in x", "'a'in x"),
     ] {
         assert_eq!(js_minified(script), want, "{script}");
     }
@@ -509,6 +513,19 @@ fn a_slash_is_read_as_the_grammar_reads_it() {
     }
     // As property names they are values, and a slash after them divides.
     assert_eq!(js_minified("x = a.default / 2 / b.extends / 3"), "x=a.default/2/b.extends/3");
+    assert_eq!(js_minified("x = a.b\n/ 2"), "x=a.b\n/2");
+}
+
+#[test]
+fn a_name_ends_at_any_space_and_any_line_end_of_unicode() {
+    for space in "\t\u{b}\u{c} \u{a0}\u{feff}\u{1680}\u{2000}\u{200a}\u{202f}\u{205f}\u{3000}".chars() {
+        assert_eq!(js_minified(&format!("return{space}/a  b/{space}in{space}c")), "return/a  b/ in c", "{space:?}");
+    }
+    for end in ['\n', '\r', '\u{2028}', '\u{2029}'] {
+        assert_eq!(js_minified(&format!("return{end}/a  b/g{end}c")), "return\n/a  b/g\nc", "{end:?}");
+    }
+    // Characters beside them are part of a name.
+    assert_eq!(js_minified("\u{e9} in \u{200c}\u{3001}"), "\u{e9} in \u{200c}\u{3001}");
 }
 
 #[test]
@@ -520,6 +537,11 @@ fn a_script_that_cannot_be_read_with_certainty_is_left_as_it_is() {
         "a++ / 2",
         "of / 2",
         "yield / x /",
+        // At the start of a line, where the line before may have ended a
+        // statement: here each is a regular expression.
+        "var a\n/x  y/.test(z)",
+        "for (;;) { break a\n/x  y/.test(z) }",
+        "import 'a'\n/x  y/.test(z)",
         // HTML-like comments, in scripts.
         "x = 1 <!-- y\n",
         "\n--> comment\n",
@@ -549,6 +571,9 @@ fn private_names_escapes_and_numbers_are_whole_tokens() {
     assert_eq!(js_minified("class A { #x = 1 ; m ( ) { return this . #x } }"), "class A{#x=1;m(){return this.#x}}");
     assert_eq!(js_minified("var \\u0061b = 1_000n + 0x1F + .5e-3"), "var \\u0061b=1_000n+0x1F+.5e-3");
     assert_eq!(js_minified("a ?. b ?? c"), "a?.b??c");
+    // An escape in braces is part of the name, first in it or not.
+    assert_eq!(js_minified("\\u{61} in b\\u{63} in d"), "\\u{61} in b\\u{63} in d");
+    assert_eq!(js_minified("this . #\\u{61}b in c"), "this.#\\u{61}b in c");
 }
 
 #[test]

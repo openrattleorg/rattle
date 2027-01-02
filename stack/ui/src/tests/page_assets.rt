@@ -38,3 +38,37 @@ fn a_face_swaps_in_and_refuses_names_that_break_out() {
     assert!(matches!(font.face("Inter", "400; color: red"), Err(AssetError::BadFace(_))));
     assert!(head::style(&font.face("Inter", "100 900").unwrap()) != head::style(""));
 }
+
+#[test]
+fn a_file_is_known_by_the_end_of_its_name() {
+    for (href, kind) in [("/a.ico", "image/x-icon"), ("/a.png", "image/png"), ("/a.SVG?x=.png#b.ico", "image/svg+xml"), ("a.svg#x/y.png", "image/svg+xml")] {
+        let built = render_to_string(&favicon(href).unwrap());
+        assert!(built.contains(&format!("type=\"{kind}\"")), "{href}: {built}");
+    }
+    for href in ["", "/svg", "/icons.svg/a", "/a.svgz"] {
+        assert_eq!(favicon(href), Err(AssetError::NotAnIcon(href.to_string())), "{href}");
+    }
+    for (href, mime, format) in [
+        ("/f.woff2", "font/woff2", "woff2"),
+        ("/f.woff", "font/woff", "woff"),
+        ("/f.ttf", "font/ttf", "truetype"),
+        ("/f.otf", "font/otf", "opentype"),
+    ] {
+        let font = Font::new(href).unwrap();
+        assert_eq!(font.mime(), mime);
+        assert!(font.face("Inter", "400").unwrap().contains(&format!("format(\"{format}\")")), "{href}");
+    }
+}
+
+#[test]
+fn a_font_address_and_a_family_hold_nothing_that_ends_them() {
+    for bad in ["\"", "'", "(", ")", "\\", " ", "\n", "\u{1}"] {
+        let href = format!("/a{bad}b.woff2");
+        assert_eq!(Font::new(&href), Err(AssetError::NotAFont(href.clone())), "{href:?}");
+    }
+    let font = Font::new("/f.woff2").unwrap();
+    assert!(font.face("My-Font_2 Text", "400").unwrap().starts_with("@font-face { font-family: \"My-Font_2 Text\"; "));
+    for (family, weight, named) in [("", "400", ""), ("Inter\\", "400", "Inter\\"), ("Inter", "", ""), ("Inter", "bold", "bold")] {
+        assert_eq!(font.face(family, weight), Err(AssetError::BadFace(named.to_string())), "{family:?} {weight:?}");
+    }
+}

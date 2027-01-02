@@ -58,7 +58,9 @@ The same port speaks HTTP/2 with prior knowledge ([RFC 9113 section 3.3](https:/
 | Idle for `TIMEOUT` with no request in progress (PING does not count) | `GOAWAY` `NO_ERROR`, then closed |
 | Request not complete `TIMEOUT` after its first frame | `RST_STREAM` `CANCEL` |
 
-Limits of this first slice: no `Upgrade: h2c` (RFC 9113 removed it), no server push (the connection tells the client `ENABLE_PUSH` 0), no priorities (ignored, as RFC 9113 deprecates them), no cap on the number of requests one connection carries (HTTP/1.1 has `MAX_REQUESTS`), `Response::until_close` is sent as any streamed body, trailers of a request are dropped and a response has none. A connection counts as one of `MAX_CONNECTIONS`, however many streams it has, and may hold up to `MAX_STREAMS` request bodies of 1 MiB at once.
+HTTP/2 sends the fields from `Response::with_trailers` in a final HEADERS frame after the body, even when the body is empty or the client's windows have no credit. Invalid fields reset the stream. HTTP/1.1, HTTP/3 and `HEAD` responses skip the callback and its fields.
+
+Limits of this first slice: no `Upgrade: h2c` (RFC 9113 removed it), no server push (the connection tells the client `ENABLE_PUSH` 0), no priorities (ignored, as RFC 9113 deprecates them), no cap on the number of requests one connection carries (HTTP/1.1 has `MAX_REQUESTS`), `Response::until_close` is sent as any streamed body, and trailers of a request are dropped. A connection counts as one of `MAX_CONNECTIONS`, however many streams it has, and may hold up to `MAX_STREAMS` request bodies of 1 MiB at once.
 
 ## WebSockets over HTTP/2
 

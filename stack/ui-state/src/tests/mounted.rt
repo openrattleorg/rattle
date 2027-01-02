@@ -203,3 +203,37 @@ fn a_waker_can_poll_and_ask_again_before_it_returns() {
     // Refused at once: no one is left to answer it.
     assert_eq!(told(), [failed(Failure::Dropped), failed(Failure::Dropped)]);
 }
+
+#[test]
+fn an_answer_wakes_the_one_who_waits() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&count));
+    let bridge = Bridge::new();
+    let field = ElementRef::new();
+    let handle = bridge.attach(&field, ElementId(1));
+    let mut scroll = handle.scroll(Scroll::To { x: 1.0, y: 2.0 });
+    assert!(Pin::new(&mut scroll).poll(&mut Context::from_waker(&waker)).is_pending());
+    let request = bridge.take().pop().unwrap();
+    assert_eq!((request.element, request.op), (ElementId(1), Op::Scroll(Scroll::To { x: 1.0, y: 2.0 })));
+    assert_eq!(count.0.load(Ordering::SeqCst), 0);
+    request.answer(Ok(Answer::Done));
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    assert_eq!(poll(&mut scroll), Poll::Ready(Ok(())));
+
+    // An answer without a rectangle is no rectangle.
+    let mut rect = handle.rect();
+    bridge.take().pop().unwrap().answer(Ok(Answer::Done));
+    assert_eq!(poll(&mut rect), Poll::Ready(Err(Failure::Host("wrong answer Done".into()))));
+    assert_eq!(format!("{handle:?}"), "Mounted { element: ElementId(1), alive: true }");
+}

@@ -1,0 +1,149 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whole answers of a real broker, recorded from the `apache/kafka:4.1.0` container on 2 January 2027.
+
+use super::*;
+
+const API_VERSIONS: &str = "\
+    0000000100004a00000000000d000001000400120000020001000a0000030000000d000008000200090000090001000900000a00000006\
+    00000b0000000900000c0000000400000d0000000500000e0000000500000f000000060000100000000500001100000001000012000000\
+    040000130002000700001400010006000015000000020000160000000500001700020004000018000000050000190000000400001a0000\
+    000500001b0001000100001c0000000500001d0001000300001e0001000300001f00010003000020000100040000210000000200002200\
+    0100020000230001000400002400000002000025000000030000260001000300002700010002000028000100020000290001000300002a\
+    0000000200002b0000000200002c0000000100002d0000000100002e0000000000002f0000000000003000000001000031000000010000\
+    320000000000003300000000000037000000020000390000000200003c0000000200003d00000000000040000000000000410000000000\
+    004200000002000044000000010000450000000100004a0000000100004b0000000000004c0001000100004d0001000100004e00010001\
+    00004f00010001000050000000000000510000000000005300000000000054000000000000550000000000005600000000000057000000\
+    0000005a0000000000005b0000000000005c00000000000000000003001702116d657461646174612e76657273696f6e0007001b000108\
+    00000000000000ea0269050e67726f75702e76657273696f6e0001000100147472616e73616374696f6e2e76657273696f6e0002000200\
+    21656c696769626c652e6c65616465722e7265706c696361732e76657273696f6e0001000100116d657461646174612e76657273696f6e\
+    001b001b00";
+const METADATA: &str = "\
+    00000002000000000002000000010a6c6f63616c686f737400002384000017354c3667336e5368542d654d43744b2d2d58383673770000\
+    000103000006706c61696e0002000000000000000000010000000002000000010200000001010080000000000003086d697373696e6700\
+    0180000000008000000000";
+const PRODUCED: &str = "\
+    00000003000206706c61696e020000000000000000000000000000ffffffffffffffff0000000000000000010000000000000000";
+const REFUSED_PRODUCE: &str = "\
+    00000004000206706c61696e02000000090003ffffffffffffffffffffffffffffffffffffffffffffffff010000000000000000";
+const FETCHED: &str = "\
+    0000000500000000000000000000000206706c61696e0200000000000000000000000000010000000000000001000000000000000000ff\
+    ffffff4900000000000000000000003c00000000022783d5610000000000000000018bcfe568640000018bcfe56860ffffffffffffffff\
+    ffffffffffff0000000114000700026b0102026800000000";
+const PAST_THE_END: &str = "\
+    0000000600000000000000000000000206706c61696e02000000000001ffffffffffffffffffffffffffffffffffffffffffffffff00ff\
+    ffffff01000000";
+const LATEST_OFFSET: &str = "\
+    0000000700000000000206706c61696e02000000000000ffffffffffffffff000000000000000100000000000000";
+const TRANSACTION: &str = "\
+    000000080000000000000000000000020673686f72740200000000000000000000000000030000000000000003000000000000000000ff\
+    ffffffe7010000000000000000000000400000000002b3dac2ee001000000000000001a2d3c137c7000001a2d3c137c700000000000000\
+    00000000000000000000011c0000000110595148484e45425300000000000000000100000040000000000213e6d9080010000000000000\
+    01a2d3c137e4000001a2d3c137e40000000000000000000000000001000000011c00000001104550444e53454946000000000000000002\
+    000000420000000002b72eaaf8003000000000000001a2d3c138aa000001a2d3c138aa00000000000000000001ffffffff000000012000\
+    000008000000010c00000000000000000000";
+
+/// Decodes the answer to the request that had this correlation id.
+fn recorded<R: Request>(hex: &str, correlation: i32) -> R::Response {
+    let bytes: Vec<u8> = (0..hex.len()).step_by(2)
+        .map(|at: usize| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect();
+    decode_response::<R>(&bytes, correlation, &Limits::default()).unwrap()
+}
+
+#[test]
+fn a_broker_says_which_versions_it_speaks() {
+    let answer = recorded::<ApiVersionsRequest>(API_VERSIONS, 1);
+    assert_eq!((answer.error, answer.throttle_ms, answer.api_versions.len()), (ErrorCode::NONE, 0, 73));
+    for (key, min_version, max_version) in [(0, 0, 13), (1, 4, 18), (2, 1, 10), (3, 0, 13), (18, 0, 4)] {
+        let found = answer.api_versions.iter().find(|version: &&ApiVersion| version.api_key == key);
+        assert_eq!(found, Some(&ApiVersion { api_key: key, min_version, max_version }));
+    }
+}
+
+#[test]
+fn a_broker_describes_a_topic_and_names_a_missing_one() {
+    let answer = recorded::<MetadataRequest>(METADATA, 2);
+    assert_eq!(answer, MetadataResponse {
+        throttle_ms: 0,
+        brokers: vec![Broker { node_id: 1, host: "localhost".to_owned(), port: 9092, rack: None }],
+        cluster_id: Some("5L6g3nShT-eMCtK--X86sw".to_owned()),
+        controller_id: 1,
+        topics: vec![
+            MetadataTopic {
+                error: ErrorCode::NONE, name: "plain".to_owned(), internal: false,
+                partitions: vec![MetadataPartition {
+                    error: ErrorCode::NONE, partition: 0, leader_id: 1, leader_epoch: 0,
+                    replicas: vec![1], in_sync_replicas: vec![1], offline_replicas: vec![],
+                }],
+            },
+            MetadataTopic {
+                error: ErrorCode::UNKNOWN_TOPIC_OR_PARTITION, name: "missing".to_owned(), internal: false,
+                partitions: vec![],
+            },
+        ],
+    });
+}
+
+#[test]
+fn a_broker_takes_a_batch_and_refuses_one_for_a_missing_partition() {
+    let append = |partition: i32, error: ErrorCode, base_offset: i64, log_start_offset: i64| ProduceResponse {
+        throttle_ms: 0,
+        topics: vec![Topic { name: "plain".to_owned(), partitions: vec![ProducePartitionResponse {
+            partition, error, base_offset, log_append_time_ms: -1, log_start_offset,
+            record_errors: vec![], error_message: None,
+        }] }],
+    };
+    assert_eq!(recorded::<ProduceRequest>(PRODUCED, 3), append(0, ErrorCode::NONE, 0, 0));
+    assert_eq!(recorded::<ProduceRequest>(REFUSED_PRODUCE, 4), append(9, ErrorCode::UNKNOWN_TOPIC_OR_PARTITION, -1, -1));
+}
+
+#[test]
+fn a_broker_gives_back_the_batch_it_took() {
+    let answer = recorded::<FetchRequest>(FETCHED, 5);
+    let part = &answer.topics[0].partitions[0];
+    assert_eq!((part.error, part.high_watermark, part.last_stable_offset, part.log_start_offset, part.preferred_replica),
+        (ErrorCode::NONE, 1, 1, 0, -1));
+    let mut sent = batch();
+    sent.base_offset = 0;
+    sent.partition_leader_epoch = 0;
+    sent.base_timestamp = 1_700_000_000_100;
+    sent.max_timestamp = 1_700_000_000_096;
+    sent.last_offset_delta = 0;
+    sent.records[0].offset_delta = 0;
+    assert_eq!(part.batches, Some(vec![sent]));
+
+    let answer = recorded::<FetchRequest>(PAST_THE_END, 6);
+    let part = &answer.topics[0].partitions[0];
+    // Offset out of range.
+    assert_eq!((part.error, part.high_watermark, part.batches.as_deref()), (ErrorCode(1), -1, Some(&[][..])));
+}
+
+#[test]
+fn a_broker_knows_its_latest_offset() {
+    assert_eq!(recorded::<ListOffsetsRequest>(LATEST_OFFSET, 7).topics, vec![Topic {
+        name: "plain".to_owned(),
+        partitions: vec![ListOffsetsPartitionResponse {
+            partition: 0, error: ErrorCode::NONE, timestamp: -1, offset: 1, leader_epoch: 0,
+        }],
+    }]);
+}
+
+#[test]
+fn a_transaction_of_the_java_client_is_read_to_its_end() {
+    let answer = recorded::<FetchRequest>(TRANSACTION, 8);
+    let part = &answer.topics[0].partitions[0];
+    let batches = part.batches.as_ref().unwrap();
+    let mut values = Vec::new();
+    for batch in batches {
+        for record in &batch.records {
+            values.push((batch.offset(record).unwrap(), record.value.as_deref().unwrap()));
+        }
+    }
+    assert_eq!(values, [(0, &b"YQHHNEBS"[..]), (1, &b"EPDNSEIF"[..])]);
+    assert_eq!(batches[0].timestamp(&batches[0].records[0]), Ok(0x1a2_d3c1_37c7));
+    // The last of the three batches is the broker's own mark that the transaction ended.
+    assert_eq!(batches.iter().map(|batch: &RecordBatch| batch.control).collect::<Vec<_>>(), [false, false, true]);
+    assert_eq!(batches[2].next_offset(), Ok(part.high_watermark));
+}

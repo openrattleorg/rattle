@@ -40,6 +40,8 @@ pub struct Source {
     pub files: Vec<String>,
     /// The macros without parameters, in the order of their last definitions.
     pub macros: Vec<Macro>,
+    /// Whether `struct tag;` in a struct is a member without a name, as `-fms-extensions` has it.
+    pub has_tagged_members: bool,
 }
 
 /// The longest first, so that `<<=` isn't read as `<<` and `=`.
@@ -160,7 +162,8 @@ pub fn line_tokens(line: &str) -> Vec<Token> {
             while at < bytes.len() {
                 let exponent = matches!(bytes[at], b'+' | b'-') && matches!(bytes[at - 1], b'e' | b'E' | b'p' | b'P');
                 // In 0x1e+2 the sign is an addition, but C reads one token there too, and refuses it.
-                if in_word(bytes[at]) || bytes[at] == b'.' || (at > start && exponent) {
+                let separator = bytes[at] == b'\'' && at + 1 < bytes.len() && bytes[at + 1].is_ascii_alphanumeric();
+                if in_word(bytes[at]) || bytes[at] == b'.' || (at > start && exponent) || (at > start && separator) {
                     at += 1;
                 } else {
                     break;
@@ -275,5 +278,5 @@ pub fn read(text: &str) -> Source {
     }
     let mut macros: Vec<(usize, Macro)> = macros.into_values().collect();
     macros.sort_by_key(|(order, _)| *order);
-    Source { tokens, files, macros: macros.into_iter().map(|(_, one)| one).collect() }
+    Source { tokens, files, macros: macros.into_iter().map(|(_, one)| one).collect(), has_tagged_members: false }
 }

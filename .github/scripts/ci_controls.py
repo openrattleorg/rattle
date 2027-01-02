@@ -596,6 +596,15 @@ CONTROLS = [
     # Claims of documentation use up the ten of the other issues.
     ("scripts/claim.py", " and (DOCS in _labels(item)) == docs:", ":",
      "test_claim", "test_documentation_issues_have_a_larger_limit_and_are_counted_apart"),
+    # Every claim is read each day, also the ones that somebody wrote on an hour ago.
+    ("scripts/stale_claims.py", 'when(issue["updated_at"]) >= NOTICE', 'when(issue["updated_at"]) >= NOTICE * 0',
+     "test_stale_claims", "test_only_an_issue_left_alone_is_read"),
+    # What others write on an issue holds a quiet claim for ever.
+    ("scripts/stale_claims.py", "return now.weekday() == 0 or now", "return now",
+     "test_stale_claims", "test_what_others_write_holds_a_quiet_claim_for_a_week_at_most"),
+    # The code's limit of claims moves and the documents keep the old one.
+    ("scripts/claim.py", "DOCS_LIMIT = 300 ", "DOCS_LIMIT = 30 ",
+     "test_claim", "test_the_documents_name_the_limits_that_hold"),
     # /claim releases and /release claims.
     ("scripts/claim.py", '    if first == "/claim":\n        return claim(', '    if first == "/release":\n        return claim(',
      "test_claim.Commands", "test_each_command_does_its_own_work_and_other_text_does_none"),
@@ -2016,6 +2025,8 @@ WORLD_FILES = (
     "MAINTAINERS",    # pr_box.py asks who is a core maintainer
     "MISTAKES.yaml",  # test_mistakes.py reads the real file
     "AGENTS.md",      # test_check_branch.py reads the rules for maintainers
+    "CONTRIBUTING.yaml",  # test_claim.py compares its limits with those of AGENTS.md
+    "LICENSE",  # test_trusted_base.py asks that its text is the whole of Apache 2.0
     "stack/test.sh", "stack/compiler.sh", "stack/reach.sh", "stack/rattle.sh",  # stack_scope.py, test_stack_controls.py and test_rustc_uses.py read them
     "stack/ui-web/examples/settings.rt",  # test_stack_browser.py plants its bug there
     "tools/check.py",  # test_check.py and test_tracked_binaries.py read it

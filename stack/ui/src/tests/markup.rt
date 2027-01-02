@@ -115,3 +115,63 @@ fn errors_in_the_markup_come_back_like_hand_built_ones() {
 fn by_hand_hidden() -> Result<Element, BuildError> {
     Ok(Element::node(Node::new("p")?.attr("hidden", "")?))
 }
+
+/// Each constant is the name it is called by, with `-` for `_`; no other is there.
+macro_rules! named_as_called {
+    ($module:ident: $($name:ident)*) => {{
+        let called: Vec<String> =
+            vec![$(stringify!($name).trim_start_matches("r#").replace('_', "-")),*];
+        assert_eq!([$(markup::$module::$name),*].to_vec(), called);
+        assert_eq!(markup::$module::ALL, called);
+    }};
+}
+
+#[test]
+fn every_tag_and_attribute_has_the_name_it_is_called_by() {
+    named_as_called!(tag:
+            html head body title meta link style script noscript base main header footer nav section article aside h1
+            h2 h3 h4 h5 h6 hgroup address search p hr pre blockquote ol ul li menu dl dt dd figure figcaption div a
+            em strong small s cite q dfn abbr code var samp kbd sub sup i b u mark span br wbr time data ins del img
+            picture source iframe embed object video audio track canvas map area table caption colgroup col tbody
+            thead tfoot tr td th form label input button select datalist optgroup option textarea output progress
+            meter fieldset legend details summary dialog template slot svg g path circle ellipse line polyline
+            polygon rect text tspan defs r#use symbol marker image stop pattern filter linearGradient radialGradient
+            clipPath mask foreignObject textPath animate animateTransform
+    );
+    named_as_called!(attr:
+            id class style title lang dir hidden tabindex role draggable contenteditable spellcheck translate
+            accesskey autofocus inert slot part nonce popover popovertarget enterkeyhint inputmode is aria_label
+            aria_labelledby aria_describedby aria_hidden aria_expanded aria_selected aria_checked aria_disabled
+            aria_required aria_invalid aria_live aria_current aria_controls aria_haspopup aria_pressed aria_valuenow
+            aria_valuemin aria_valuemax aria_valuetext aria_modal aria_busy aria_level aria_orientation aria_owns
+            aria_activedescendant name value r#type placeholder disabled required readonly checked selected multiple
+            min max step minlength maxlength pattern autocomplete action method enctype novalidate r#for form
+            formaction size rows cols wrap label accept list low high optimum href target rel download hreflang src
+            alt width height loading decoding srcset sizes controls autoplay r#loop muted poster preload playsinline
+            crossorigin integrity referrerpolicy sandbox allow allowfullscreen usemap kind srclang default coords
+            shape charset content http_equiv media r#async defer nomodule blocking colspan rowspan headers scope span
+            abbr open datetime cite start reversed xmlns viewBox preserveAspectRatio fill fill_opacity fill_rule
+            stroke stroke_width stroke_linecap stroke_linejoin stroke_dasharray stroke_opacity opacity transform d cx
+            cy r rx ry x y x1 y1 x2 y2 dx dy points offset stop_color stop_opacity text_anchor dominant_baseline
+            font_size font_family font_weight clip_path mask marker_end gradientUnits pathLength attributeName dur
+            repeatCount from to values
+    );
+}
+
+#[test]
+fn each_type_is_written_as_an_attribute_and_as_a_child() {
+    let owned = String::from("s");
+    let made = markup!(p { id: 'c', title: owned.clone(), lang: &owned, dir: Some("ltr"), tabindex: -1i8, "data-n": 2.5f32,
+        { 'c' } { owned.clone() } { &owned } { 7u128 } { vec![Some("a"), None, Some("b")] } { markup!(b {}) } { Element::text("t") }
+    });
+    assert_eq!(
+        render_to_string(&made.unwrap()),
+        "<p id=\"c\" title=\"s\" lang=\"s\" dir=\"ltr\" tabindex=\"-1\" data-n=\"2.5\">css7ab<b></b>t</p>"
+    );
+}
+
+#[test]
+fn the_first_error_among_the_children_is_the_one_returned() {
+    let made = markup!(div { { markup!(p { "data x": 1 }) } { markup!(p { "data y": 1 }) } });
+    assert_eq!(made, Err(BuildError::BadAttribute("data x".into())));
+}

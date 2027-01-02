@@ -155,6 +155,7 @@ struct Reply {
     status: u16,
     fields: Vec<(String, String)>,
     body: Vec<u8>,
+    trailers: Option<Vec<(String, String)>>,
     ended: bool,
     reset: Option<ErrorCode>,
 }
@@ -192,13 +193,17 @@ impl Out {
                     assert!(end_headers, "the tests keep heads short");
                     let list = dec.decode(&block).unwrap();
                     let reply = out.reply(stream);
-                    for h in list {
-                        let (name, value) = (String::from_utf8(h.name).unwrap(), String::from_utf8(h.value).unwrap());
-                        if name == ":status" {
-                            reply.status = value.parse().unwrap();
-                        } else {
-                            reply.fields.push((name, value));
+                    let fields = list.into_iter().map(|h| (String::from_utf8(h.name).unwrap(), String::from_utf8(h.value).unwrap()));
+                    if reply.status == 0 {
+                        for (name, value) in fields {
+                            if name == ":status" {
+                                reply.status = value.parse().unwrap();
+                            } else {
+                                reply.fields.push((name, value));
+                            }
                         }
+                    } else {
+                        assert!(reply.trailers.replace(fields.collect()).is_none());
                     }
                     reply.ended |= end_stream;
                 }
@@ -238,6 +243,13 @@ impl Out {
 
     fn has(&self, stream: u32) -> bool {
         self.replies.iter().any(|(id, _)| *id == stream)
+    }
+
+    fn stream_frames(&self, stream: u32) -> Vec<&Frame> {
+        self.frames.iter().filter(|frame| match frame {
+            Frame::Headers { stream: id, .. } | Frame::Data { stream: id, .. } | Frame::RstStream { stream: id, .. } => *id == stream,
+            _ => false,
+        }).collect()
     }
 
     /// The streams in the order that their answers began.
@@ -644,6 +656,297 @@ fn a_streamed_body_is_sent_as_it_comes_and_a_failing_one_is_cut() {
     assert_eq!(out.on(13).status, 501);
     assert_eq!(out.on(15).text(), "hi");
     assert_eq!(out.goaway, None);
+}
+
+fn trailer_router(handler: impl Fn(&Call) -> Response + Send + Sync + 'static) -> Router<Handler> {
+    Router::new().route("GET", "/:kind", Box::new(handler) as Handler)
+}
+
+#[test]
+fn trailers_follow_whole_streamed_and_empty_bodies_in_ending_headers() {
+    let router = trailer_router(|call| match call.param("kind").unwrap() {
+        "whole" => Response::text(200, "ab").with_trailers(|| {
+            vec![("Grpc-Status".into(), "0".into()), ("X-Notes".into(), "one\ttwo".into())]
+        }),
+        "streamed" => {
+            let pulls = Arc::new(AtomicUsize::new(0));
+            let source = Arc::clone(&pulls);
+            Response::streaming_sized(200, 4, std::iter::from_fn(move || match source.fetch_add(1, Ordering::SeqCst) {
+                0 => Some(Ok(b"ab".to_vec())),
+                1 => Some(Ok(Vec::new())),
+                2 => Some(Ok(b"cd".to_vec())),
+                _ => None,
+            })).with_trailers(move || vec![("X-Pulls".into(), pulls.load(Ordering::SeqCst).to_string())])
+        }
+        "empty" => Response::new(200).with_trailers(|| vec![("Grpc-Status".into(), "0".into())]),
+        "empty-stream" => Response::streaming(200, std::iter::empty()).with_trailers(Vec::new),
+        _ => unreachable!(),
+    });
+    let out = Client::new().get(1, "/whole").get(3, "/streamed").get(5, "/empty").get(7, "/empty-stream").run(&router, 7);
+    assert!(matches!(out.stream_frames(1).as_slice(), [
+        Frame::Headers { end_stream: false, .. }, Frame::Data { end_stream: false, .. }, Frame::Headers { end_stream: true, .. },
+    ]));
+    assert!(matches!(out.stream_frames(3).as_slice(), [
+        Frame::Headers { end_stream: false, .. }, Frame::Data { end_stream: false, .. },
+        Frame::Data { end_stream: false, .. }, Frame::Headers { end_stream: true, .. },
+    ]));
+    for stream in [5, 7] {
+        assert!(matches!(out.stream_frames(stream).as_slice(), [
+            Frame::Headers { end_stream: false, .. }, Frame::Headers { end_stream: true, .. },
+        ]));
+    }
+    for (stream, body, length, fields) in [
+        (1, "ab", Some("2"), vec![("grpc-status".to_string(), "0".to_string()), ("x-notes".to_string(), "one\ttwo".to_string())]),
+        (3, "abcd", Some("4"), vec![("x-pulls".to_string(), "4".to_string())]),
+        (5, "", Some("0"), vec![("grpc-status".to_string(), "0".to_string())]),
+        (7, "", None, Vec::new()),
+    ] {
+        let reply = out.on(stream);
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.text(), body);
+        assert_eq!(reply.field("content-length"), length);
+        assert_eq!(reply.field("grpc-status"), None);
+        assert_eq!(reply.trailers.as_ref(), Some(&fields));
+        assert_eq!(reply.reset, None);
+    }
+}
+
+#[test]
+fn responses_without_trailers_end_in_the_same_frames_as_before() {
+    let (_, router) = counted();
+    let router = router.route("GET", "/empty", Box::new(|_: &Call| Response::new(200)) as Handler);
+    let out = Client::new().get(1, "/hi").get(3, "/chunks").get(5, "/nocontent").get(7, "/empty").run(&router, 7);
+    assert!(matches!(out.stream_frames(1).as_slice(), [
+        Frame::Headers { end_stream: false, .. }, Frame::Data { end_stream: true, data, .. },
+    ] if data == b"hi"));
+    assert!(matches!(out.stream_frames(3).as_slice(), [
+        Frame::Headers { end_stream: false, .. }, Frame::Data { end_stream: false, data: first, .. },
+        Frame::Data { end_stream: false, data: second, .. }, Frame::Data { end_stream: true, data: end, .. },
+    ] if first == b"ab" && second == b"cd" && end.is_empty()));
+    assert!(matches!(out.stream_frames(5).as_slice(), [Frame::Headers { end_stream: true, .. }]));
+    assert!(matches!(out.stream_frames(7).as_slice(), [Frame::Headers { end_stream: true, .. }]));
+}
+
+#[test]
+fn failed_or_wrong_length_bodies_never_compute_trailers() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let router = trailer_router(move |call| {
+        let fail = || Err(std::io::Error::other("a piece failed"));
+        let response = match call.param("kind").unwrap() {
+            "cut" => Response::streaming(200, pieces(vec![Ok(b"ab".to_vec()), fail()])),
+            "short" => Response::streaming_sized(200, 3, pieces(vec![Ok(b"ab".to_vec())])),
+            "long" => Response::streaming_sized(200, 1, pieces(vec![Ok(b"ab".to_vec())])),
+            "first" => Response::streaming(200, pieces(vec![fail()])),
+            _ => unreachable!(),
+        };
+        let observed = Arc::clone(&observed);
+        response.with_trailers(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        })
+    });
+    let out = Client::new().get(1, "/cut").get(3, "/short").get(5, "/long").get(7, "/first").run(&router, 7);
+    for (stream, body) in [(1, "ab"), (3, "ab"), (5, "")] {
+        let reply = out.on(stream);
+        assert_eq!((reply.status, reply.ended, reply.reset), (200, false, Some(ErrorCode::INTERNAL_ERROR)));
+        assert_eq!(reply.text(), body);
+        assert!(reply.trailers.is_none());
+    }
+    let first = out.on(7);
+    assert_eq!((first.status, first.ended, first.reset), (500, true, None));
+    assert!(first.trailers.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn head_and_bodyless_statuses_never_compute_trailers_or_read_pieces() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let router = trailer_router(move |call| {
+        let status = call.param("kind").unwrap().parse().unwrap();
+        let pulled = Arc::clone(&observed);
+        let called = Arc::clone(&observed);
+        Response::streaming_sized(status, 2, std::iter::from_fn(move || {
+            pulled.fetch_add(1, Ordering::SeqCst);
+            None
+        })).with_trailers(move || {
+            called.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        })
+    });
+    let out = Client::new()
+        .headers(1, &[(":method", "HEAD"), (":scheme", "http"), (":path", "/200"), (":authority", "a")], true)
+        .get(3, "/204").get(5, "/205").get(7, "/304").run(&router, 7);
+    for (stream, status) in [(1, 200), (3, 204), (5, 205), (7, 304)] {
+        assert_eq!(out.on(stream).status, status);
+        assert!(matches!(out.stream_frames(stream).as_slice(), [Frame::Headers { end_stream: true, .. }]));
+    }
+    assert_eq!(out.on(1).field("content-length"), Some("2"));
+    for stream in [3, 5, 7] {
+        assert_eq!(out.on(stream).field("content-length"), None);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn bad_trailers_reset_the_stream_after_its_head_and_body() {
+    let forbidden = [
+        ":status", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade",
+        "content-length", "host", "trailer", "te", "authorization", "proxy-authorization", "www-authenticate",
+        "proxy-authenticate", "cookie", "set-cookie", "content-encoding", "content-type", "content-range",
+        "content-language", "content-location", "content-disposition", "expect", "max-forwards", "range",
+        "if-match", "if-none-match", "if-modified-since", "if-unmodified-since", "if-range", "age", "cache-control",
+        "date", "expires", "location", "retry-after", "vary",
+    ];
+    let cases = forbidden.into_iter().map(|name| (name.to_ascii_uppercase(), "value"));
+    let malformed = [("", "value"), ("bad name", "value"), ("x-test", "a\r\nb"), ("x-test", "\0"), ("x-test", "\u{7f}")];
+    for (name, value) in cases.chain(malformed.into_iter().map(|(name, value)| (name.to_string(), value))) {
+        let bad = name.clone();
+        let router = trailer_router(move |_| {
+            let bad = bad.clone();
+            Response::text(200, "ab").with_trailers(move || vec![("x-valid".into(), "ok".into()), (bad, value.into())])
+        });
+        let out = Client::new().get(1, "/bad").run(&router, 7);
+        assert!(matches!(out.stream_frames(1).as_slice(), [
+            Frame::Headers { end_stream: false, .. }, Frame::Data { end_stream: false, .. },
+            Frame::RstStream { code: ErrorCode::INTERNAL_ERROR, .. },
+        ]), "{name:?}: {value:?}");
+        assert_eq!(out.on(1).text(), "ab");
+        assert_eq!(out.goaway, None);
+    }
+}
+
+#[test]
+fn http_1_responses_with_trailers_have_the_same_wire_bytes() {
+    for kind in ["whole", "streamed", "empty"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let answer = |with_trailers| {
+            let calls = Arc::clone(&calls);
+            let router = trailer_router(move |_| {
+                let response = match kind {
+                    "whole" => Response::text(200, "ab"),
+                    "streamed" => Response::streaming(200, pieces(vec![Ok(b"ab".to_vec())])),
+                    "empty" => Response::new(200),
+                    _ => unreachable!(),
+                }.header("Date", "Thu, 01 Jan 1970 00:00:00 GMT").unwrap();
+                if with_trailers {
+                    let calls = Arc::clone(&calls);
+                    response.with_trailers(move || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        vec![("Grpc-Status".into(), "0".into())]
+                    })
+                } else {
+                    response
+                }
+            });
+            let mut pipe = Pipe { step: 7, input: Cursor::new(b"GET /test HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".to_vec()), output: Vec::new() };
+            handle(&mut pipe, &router).unwrap();
+            assert!(pipe.output.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            let date_lines: Vec<_> = pipe.output.split(|byte| *byte == b'\n').take_while(|line| *line != b"\r")
+                .filter(|line| line.starts_with(b"Date:")).collect();
+            assert_eq!(date_lines, vec![b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r".as_slice()]);
+            pipe.output
+        };
+        assert_eq!(answer(true), answer(false), "{kind}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// The client gives its window update or reset only after the server waits for it.
+struct TrailerPeer {
+    request: Cursor<Vec<u8>>,
+    followup: Cursor<Vec<u8>>,
+    output: Vec<u8>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Read for TrailerPeer {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.request.read(buf)?;
+        if n > 0 {
+            return Ok(n);
+        }
+        if self.followup.position() == 0 {
+            let out = Out::new(&self.output);
+            let reply = out.on(1);
+            assert_eq!(reply.body.len(), 65_535);
+            assert!(!reply.ended && reply.trailers.is_none() && reply.reset.is_none());
+            assert_eq!(self.calls.load(Ordering::SeqCst), 0);
+        }
+        self.followup.read(buf)
+    }
+}
+
+impl Write for TrailerPeer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.output.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn trailers_at_the_window(streamed: bool, reset: bool) -> (Out, usize) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let router = trailer_router(move |call| {
+        if call.param("kind") == Some("next") {
+            return Response::text(200, "next");
+        }
+        let response = if streamed {
+            Response::streaming_sized(200, 65_536, pieces(vec![Ok(vec![b'x'; 65_536])]))
+        } else {
+            Response::text(200, &"x".repeat(65_536))
+        };
+        let observed = Arc::clone(&observed);
+        response.with_trailers(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            vec![("Grpc-Status".into(), "0".into())]
+        })
+    });
+    let mut client = Client::new();
+    client.get(1, "/large");
+    let request = Cursor::new(std::mem::take(&mut client.sent));
+    if reset {
+        client.frame(Frame::RstStream { stream: 1, code: ErrorCode::CANCEL });
+        client.frame(Frame::WindowUpdate { stream: 0, increment: 4 }).get(3, "/next");
+    } else {
+        client.frame(Frame::WindowUpdate { stream: 0, increment: 1 });
+        client.frame(Frame::WindowUpdate { stream: 1, increment: 1 });
+    }
+    let mut peer = TrailerPeer { request, followup: Cursor::new(client.sent), output: Vec::new(), calls: Arc::clone(&calls) };
+    handle(&mut peer, &router).unwrap();
+    (Out::new(&peer.output), calls.load(Ordering::SeqCst))
+}
+
+#[test]
+fn trailers_wait_for_the_body_and_send_with_both_windows_empty() {
+    for streamed in [false, true] {
+        let (out, calls) = trailers_at_the_window(streamed, false);
+        let reply = out.on(1);
+        assert_eq!(reply.body, vec![b'x'; 65_536]);
+        assert_eq!(reply.trailers.as_ref().unwrap(), &vec![("grpc-status".to_string(), "0".to_string())]);
+        let frames = out.stream_frames(1);
+        assert!(matches!(frames.last(), Some(Frame::Headers { end_stream: true, .. })));
+        assert!(frames[1..frames.len() - 1].iter().all(|frame| matches!(frame, Frame::Data { end_stream: false, data, .. } if !data.is_empty())));
+        assert_eq!(reply.reset, None);
+        assert_eq!(calls, 1);
+    }
+}
+
+#[test]
+fn a_client_reset_while_the_body_waits_skips_trailers() {
+    for streamed in [false, true] {
+        let (out, calls) = trailers_at_the_window(streamed, true);
+        let reply = out.on(1);
+        assert_eq!(reply.body, vec![b'x'; 65_535]);
+        assert!(!reply.ended && reply.trailers.is_none() && reply.reset.is_none());
+        assert_eq!(out.on(3).text(), "next");
+        assert!(out.on(3).ended);
+        assert_eq!(calls, 0);
+    }
 }
 
 #[test]

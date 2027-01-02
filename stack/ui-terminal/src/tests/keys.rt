@@ -27,8 +27,40 @@ fn keys_have_the_names_a_browser_gives_them() {
         ("\x1b[6~", key("PageDown", NONE)),
         ("\x1b[1;5C", key("ArrowRight", ctrl)),
         ("\x1bx", key("x", alt)),
+        ("\n", key("Enter", NONE)),
+        ("\x08", key("Backspace", NONE)),
+        ("\0", key(" ", ctrl)),
+        ("\x01", key("a", ctrl)),
+        ("\x1a", key("z", ctrl)),
+        ("\x1c", key("\\", ctrl)),
+        ("\x1f", key("_", ctrl)),
+        ("\u{c9}", key("\u{c9}", shift)),
+        ("\u{4e16}", key("\u{4e16}", NONE)),
+        ("\u{1f600}", key("\u{1f600}", NONE)),
+        ("\x1b[C", key("ArrowRight", NONE)),
+        ("\x1b[D", key("ArrowLeft", NONE)),
+        ("\x1b[F", key("End", NONE)),
+        ("\x1b[H", key("Home", NONE)),
+        ("\x1bOP", key("F1", NONE)),
+        ("\x1bOQ", key("F2", NONE)),
+        ("\x1bOR", key("F3", NONE)),
+        ("\x1bOS", key("F4", NONE)),
+        ("\x1b[1;2A", key("ArrowUp", shift)),
+        ("\x1b[1;3A", key("ArrowUp", alt)),
+        ("\x1b[1;9A", key("ArrowUp", Modifiers { meta: true, ..NONE })),
+        ("\x1b[3;5~", key("Delete", ctrl)),
+        ("\x1b[1;5Z", key("Tab", Modifiers { ctrl: true, ..shift })),
+        ("\x1bX", key("X", Modifiers { alt: true, ..shift })),
+        ("\x1b\x01", key("a", Modifiers { alt: true, ..ctrl })),
     ] {
         assert_eq!(Decoder::new().feed(bytes.as_bytes()), [wanted], "{bytes:?}");
+    }
+    for (number, name) in [
+        (1, "Home"), (2, "Insert"), (3, "Delete"), (4, "End"), (5, "PageUp"), (6, "PageDown"), (7, "Home"), (8, "End"),
+        (11, "F1"), (12, "F2"), (13, "F3"), (14, "F4"), (15, "F5"), (17, "F6"), (18, "F7"), (19, "F8"), (20, "F9"),
+        (21, "F10"), (23, "F11"), (24, "F12"),
+    ] {
+        assert_eq!(Decoder::new().feed(format!("\x1b[{number}~").as_bytes()), [key(name, NONE)], "{number}");
     }
 }
 
@@ -38,6 +70,23 @@ fn the_mouse_counts_cells_from_zero() {
     let inputs = Decoder::new().feed(b"\x1b[<0;5;2M\x1b[<0;5;2m\x1b[<65;1;1M\x1b[<0;0;1M");
     let wheel = Input::Wheel { down: true, x: 0, y: 0, modifiers: NONE };
     assert_eq!(inputs, [mouse(MouseKind::Down), mouse(MouseKind::Up), wheel]);
+}
+
+#[test]
+fn a_mouse_report_says_the_button_and_what_is_held() {
+    let press = |button, modifiers| Input::Mouse { kind: MouseKind::Down, button, x: 0, y: 2, modifiers };
+    let wheel = |down, modifiers| Input::Wheel { down, x: 0, y: 2, modifiers };
+    let (shift, alt, ctrl) = (Modifiers { shift: true, ..NONE }, Modifiers { alt: true, ..NONE }, Modifiers { ctrl: true, ..NONE });
+    for (code, wanted) in [
+        (1, press(1, NONE)), (2, press(2, NONE)), (4, press(0, shift)), (8, press(0, alt)), (18, press(2, ctrl)),
+        (64, wheel(false, NONE)), (81, wheel(true, ctrl)),
+    ] {
+        assert_eq!(Decoder::new().feed(format!("\x1b[<{code};1;3M").as_bytes()), [wanted], "{code}");
+    }
+    // No button, a move, the wheel to the side, and numbers that are too few, too many or none.
+    for report in ["3;1;1", "35;1;1", "66;1;1", "0;1", "0;1;1;1", "0;?;1", "0;1;0"] {
+        assert_eq!(Decoder::new().feed(format!("\x1b[<{report}Ma").as_bytes()), [key("a", NONE)], "{report}");
+    }
 }
 
 #[test]
@@ -98,6 +147,19 @@ fn a_long_paste_with_stray_continuations_does_not_split_a_valid_utf8_char() {
 }
 
 #[test]
+fn a_long_paste_is_not_cut_inside_a_line_break() {
+    let mut decoder = Decoder::new();
+    let mut inputs = decoder.feed(format!("\x1b[200~x{}", "\r\n".repeat(600_000)).as_bytes());
+    assert_eq!(inputs.len(), 1);
+    inputs.extend(decoder.feed(b"\x1b[201~\x1b[200~\x1b[201~a\x1b[200~\r\x1b[201~"));
+    let lines = |input: &Input| if let Input::Paste(text) = input { text.matches('\n').count() } else { 0 };
+    // An empty paste is none.
+    assert_eq!(inputs.len(), 4);
+    assert_eq!(lines(&inputs[0]) + lines(&inputs[1]), 600_000);
+    assert_eq!(inputs[2..], [key("a", NONE), Input::Paste("\n".to_string())]);
+}
+
+#[test]
 fn an_unknown_sequence_gives_nothing() {
     let mut decoder = Decoder::new();
     assert_eq!(decoder.feed(b"\x1b[?1;2c\x1b[99~\x1b[5n\xff\xc3(b"), [key("(", NONE), key("b", NONE)]);
@@ -105,6 +167,8 @@ fn an_unknown_sequence_gives_nothing() {
     long.extend([b'1'; 100]);
     assert!(decoder.feed(&long).is_empty());
     assert_eq!(decoder.feed(b"a"), [key("a", NONE)]);
+    // One that was cut off ends where the next begins.
+    assert_eq!(decoder.feed(b"\x1b[1\x1b[A\x1bOx\xf5\x80a"), [key("ArrowUp", NONE), key("a", NONE)]);
 }
 
 #[test]
@@ -155,4 +219,15 @@ fn the_end_of_a_paste_is_found_however_the_reads_cut_it() {
         inputs.extend(decoder.feed(&whole[cut..]));
         assert_eq!(inputs, [Input::Paste("ab".to_string()), key("c", NONE)], "cut at {cut}");
     }
+}
+
+#[test]
+fn quiet_gives_what_was_held_and_leaves_half_a_character() {
+    let mut decoder = Decoder::new();
+    assert!(decoder.feed(b"\x1b[").is_empty());
+    assert_eq!(decoder.quiet(), [key("Escape", NONE), key("[", NONE)]);
+    assert_eq!(decoder.feed(b"\x1b\x1b[A"), [key("Escape", NONE), key("ArrowUp", NONE)]);
+    assert!(decoder.feed(b"\xe4\xb8").is_empty());
+    assert!(decoder.quiet().is_empty());
+    assert_eq!(decoder.feed(b"\x96"), [key("\u{4e16}", NONE)]);
 }

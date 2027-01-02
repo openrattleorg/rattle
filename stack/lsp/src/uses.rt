@@ -153,11 +153,17 @@ fn place(path: &Path, source: &Source, token: usize, is_declaration: bool) -> Us
     Use { path: path.to_owned(), at: source.tokens[token].start..source.tokens[token].end, is_declaration }
 }
 
+/// Words that the language keeps for later, so that nothing can have them as its name.
+const RESERVED: [&str; 14] = [
+    "abstract", "become", "box", "do", "final", "gen", "macro", "override", "priv", "try", "typeof", "unsized",
+    "virtual", "yield",
+];
+
 /// Where the name at a place would be changed, or why it is not.
 pub fn rename(workspace: &mut Workspace, path: &Path, offset: usize, new: Option<&str>) -> Result<Edits, String> {
     if let Some(new) = new {
         let is_name = new.chars().all(is_word) && !new.starts_with(|c: char| c.is_numeric()) && !new.is_empty() && new != "_";
-        if !is_name || KEYWORDS.contains(&new) {
+        if !is_name || KEYWORDS.contains(&new) || RESERVED.contains(&new) {
             return Err(format!("`{new}` can't be a name"));
         }
     }
@@ -455,7 +461,17 @@ fn is_bound_by_antt(source: &Source, token: usize) -> bool {
     source.is(token + 1, ":") || source.text[before..source.tokens[token].start].contains('λ')
 }
 
-/// Whether a string's text has `{name}` or `{name:..}`.
+/// Whether a string's text has `{name}`, `{name:..}`, or the name as a width or a
+/// precision: `{:name$}`, `{:.name$}` and, filled with zeros, `{:0name$}`.
 fn prints(text: &str, name: &str) -> bool {
-    text.split('{').skip(1).any(|part| part.strip_prefix(name).is_some_and(|rest| rest.starts_with(['}', ':', '.'])))
+    text.split('{').skip(1).any(|part| {
+        let part = part.split_once('}').map_or(part, |(inside, _)| inside);
+        let (value, format) = part.split_once(':').unwrap_or((part, ""));
+        let is_value = value.strip_prefix(name).is_some_and(|rest| rest.trim_end().is_empty() || rest.starts_with('.'));
+        let is_size = |(at, _): (usize, &str)| {
+            let before = format[..at].strip_suffix(name);
+            before.is_some_and(|before| !before.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with(is_word))
+        };
+        is_value || format.match_indices('$').any(is_size)
+    })
 }
