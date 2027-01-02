@@ -65,6 +65,8 @@ CHECKS = (
     Check("every statement of the language reference has a test", script("language_reference.py")),
     Check("the standard library's Windows twins",
           (*PY, "rattle/tests/unproved/std_windows/twins/check.py", "rattle/library/std/src")),
+    Check("the generated Windows twins of the system calls",
+          (*PY, "rattle/tests/unproved/std_windows/seam/gen.py", "--check", "rattle/library/std/src")),
     Check("CODEOWNERS matches MAINTAINERS", script("codeowners.py", "--check")),
     Check("unsafe code has an owner", script("unsafe_owners.py")),
     Check("names follow Rust", script("naming.py", "--check")),

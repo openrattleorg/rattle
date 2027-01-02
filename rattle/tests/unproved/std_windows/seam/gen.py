@@ -133,7 +133,7 @@ def main():
         if not check:
             write(twin_path, twin)
         elif not os.path.exists(twin_path) or read(twin_path) != twin:
-            bad.append(f"{twin_path} is not what gen.py writes")
+            bad.append(f"{twin_path} is not what gen.py writes: run python3 {sys.argv[0]} {std}")
         elif restore(read(twin_path), original) != read(os.path.join(std, original)):
             bad.append(f"{twin_path} differs from {original} in more than the system calls")
     for message in bad:

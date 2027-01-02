@@ -1,4 +1,4 @@
-"""twins/check.py: a file of the standard library that changes without its Windows twin is found."""
+"""twins/check.py and seam/gen.py: a file of the standard library that changes without its Windows twin is found."""
 import shutil
 import subprocess
 import sys
@@ -8,6 +8,7 @@ from pathlib import Path
 
 RATTLE = Path(__file__).resolve().parents[2] / "rattle"
 CHECK = RATTLE / "tests/unproved/std_windows/twins/check.py"
+GENERATOR = RATTLE / "tests/unproved/std_windows/seam/gen.py"
 
 
 class Twins(unittest.TestCase):
@@ -36,6 +37,22 @@ class Twins(unittest.TestCase):
         run = self.check("pub fn parse(text: &[u8])", "pub fn parse(text: &[u8], more: bool)")
         self.assertEqual(run.returncode, 1)
         self.assertIn("the interface differs", run.stdout)
+
+    def test_a_system_call_changed_without_its_generated_twin_is_found(self):
+        with tempfile.TemporaryDirectory() as folder:
+            library = Path(folder, "src")
+            shutil.copytree(RATTLE / "library/std/src", library)
+            command = [sys.executable, "-B", str(GENERATOR), "--check", str(library)]
+            run = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            file = library / "os/linux.rt"
+            line = '    #[system_call = "sethostname"]\n'
+            text = file.read_text(encoding="utf-8")
+            self.assertEqual(text.count(line), 1)
+            file.write_text(text.replace(line, "    /// Sets the host's name.\n" + line), encoding="utf-8")
+            run = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("linux.windows.rt", run.stdout + run.stderr)
 
 
 if __name__ == "__main__":
