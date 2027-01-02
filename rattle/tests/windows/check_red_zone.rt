@@ -1,0 +1,238 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! `check_red_zone EXE`: fails if a program that the linker wrote for Windows uses a word to or from
+//! memory below `rsp`.
+//!
+//! Windows has no red zone: an interrupt may overwrite everything below `rsp` at any instruction.
+//! So a frame lowers `rsp` before it stores into it, and raises `rsp` only after its last read.
+//!
+//! The code section holds tables between the functions, so it cannot be read as one run of
+//! instructions. This looks for the bytes of the instructions that use a frame, at every position:
+//! `mov` and the arithmetic of 64 bits and `vmovups` of 128 or 256 bits, in both directions, with
+//! the operand `[rsp + offset]`, whose offset is one byte or four. It also looks for
+//! `lea rsp, [rbp + offset]` right before `mov rbp, [rbp]`, which raises `rsp` above the word that
+//! it then reads. Another instruction that uses memory below `rsp`, or one that gets there through
+//! another register, is not seen.
+
+use std::{env, fs, process};
+
+const EXECUTABLE: u32 = 0x2000_0000;
+
+fn u16_le(data: &[u8], at: usize) -> Result<u16, String> {
+    let bytes: [u8; 2] = data
+        .get(at..at + 2)
+        .ok_or_else(|| format!("unexpected end of PE at {at:#x}"))?
+        .try_into()
+        .map_err(|_| format!("unexpected end of PE at {at:#x}"))?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
+fn u32_le(data: &[u8], at: usize) -> Result<u32, String> {
+    let bytes: [u8; 4] = data
+        .get(at..at + 4)
+        .ok_or_else(|| format!("unexpected end of PE at {at:#x}"))?
+        .try_into()
+        .map_err(|_| format!("unexpected end of PE at {at:#x}"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+/// Returns `(virtual_address, slice)` for each PE section marked executable.
+fn executable_sections(data: &[u8]) -> Result<Vec<(u64, &[u8])>, String> {
+    let pe = u32_le(data, 0x3C)? as usize;
+    let count = u16_le(data, pe + 6)? as usize;
+    let optional = u16_le(data, pe + 20)? as usize;
+    let mut out = Vec::new();
+    for index in 0..count {
+        let header = pe + 24 + optional + 40 * index;
+        let address = u32_le(data, header + 12)? as u64;
+        let size = u32_le(data, header + 16)? as usize;
+        let offset = u32_le(data, header + 20)? as usize;
+        let flags = u32_le(data, header + 36)?;
+        if (flags & EXECUTABLE) != 0 {
+            let end = offset.saturating_add(size).min(data.len());
+            let start = offset.min(end);
+            out.push((address, &data[start..end]));
+        }
+    }
+    Ok(out)
+}
+
+/// Matches a tracked `[rsp + disp8/disp32]` instruction starting at `code[i]`, returning its signed
+/// displacement if matched.
+fn match_rsp_use(code: &[u8], i: usize) -> Option<i64> {
+    let b0 = *code.get(i)?;
+    let b1 = *code.get(i + 1)?;
+    let modrm_at = if (b0 == 0x48 || b0 == 0x4c)
+        && matches!(
+            b1,
+            0x01 | 0x03 | 0x09 | 0x0b | 0x21 | 0x23 | 0x29 | 0x2b | 0x31 | 0x33 | 0x39 | 0x3b | 0x85 | 0x89 | 0x8b
+        ) {
+        i + 2
+    } else if (b0 == 0x48 || b0 == 0x4c) && b1 == 0x0f && code.get(i + 2) == Some(&0xaf) {
+        i + 3
+    } else if b0 == 0xc5 && matches!(b1, 0x78 | 0x7c | 0xf8 | 0xfc) && matches!(code.get(i + 2), Some(0x10 | 0x11)) {
+        i + 3
+    } else {
+        return None;
+    };
+
+    let modrm = *code.get(modrm_at)?;
+    if code.get(modrm_at + 1) != Some(&0x24) {
+        return None;
+    }
+    if (modrm & 0xc7) == 0x44 {
+        let disp = *code.get(modrm_at + 2)? as i8;
+        Some(disp as i64)
+    } else if (modrm & 0xc7) == 0x84 {
+        let bytes: [u8; 4] = code.get(modrm_at + 2..modrm_at + 6)?.try_into().ok()?;
+        Some(i32::from_le_bytes(bytes) as i64)
+    } else {
+        None
+    }
+}
+
+/// Scans `data` for `[rsp + offset]` uses below `rsp` and late `lea rsp, [rbp + disp8]; mov rbp, [rbp]`
+/// sequences, returning the `OK` or `FAIL` summary line.
+fn check_pe(path: &str, data: &[u8]) -> Result<String, String> {
+    let sections = executable_sections(data)?;
+    let mut uses = Vec::new();
+    for &(address, code) in &sections {
+        for i in 0..code.len() {
+            if let Some(offset) = match_rsp_use(code, i) {
+                uses.push((address + i as u64, offset));
+            }
+        }
+    }
+
+    let mut below = Vec::new();
+    for &(at, offset) in &uses {
+        if offset < 0 {
+            below.push(format!("{at:#x} uses [rsp - {}]", -offset));
+        }
+    }
+    for &(address, code) in &sections {
+        let mut i = 0;
+        while i + 8 <= code.len() {
+            if code[i] == 0x48
+                && code[i + 1] == 0x8d
+                && code[i + 2] == 0x65
+                && (1..=0x7f).contains(&code[i + 3])
+                && code[i + 4] == 0x48
+                && code[i + 5] == 0x8b
+                && code[i + 6] == 0x6d
+                && code[i + 7] == 0x00
+            {
+                below.push(format!("{:#x} raises rsp before it reads the saved rbp", address + i as u64));
+                i += 8;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    if !below.is_empty() {
+        let shown: Vec<&str> = below.iter().take(5).map(String::as_str).collect();
+        return Err(format!(
+            "FAIL {path}: {} places use memory below the stack: {}",
+            below.len(),
+            shown.join(", ")
+        ));
+    }
+    if uses.is_empty() {
+        return Err(format!(
+            "FAIL {path}: no instruction uses [rsp + offset], so this did not read the code of a program"
+        ));
+    }
+    Ok(format!(
+        "OK   {path}: none of the {} uses of [rsp + offset] is below it",
+        uses.len()
+    ))
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: check_red_zone EXE");
+        process::exit(1);
+    }
+    let path = &args[1];
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("{path}: {err}");
+            process::exit(1);
+        }
+    };
+    match check_pe(path, &data) {
+        Ok(msg) => println!("{msg}"),
+        Err(err) => {
+            eprintln!("{err}");
+            process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_u16(buf: &mut [u8], at: usize, v: u16) {
+        buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_u32(buf: &mut [u8], at: usize, v: u32) {
+        buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Builds a minimal PE32+ image with one executable `.text` section at RVA 0x1000.
+    fn pe_with_code(code: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x200 + code.len()];
+        let pe = 0x80usize;
+        let opt_size = 0xf0usize;
+        put_u32(&mut buf, 0x3C, pe as u32);
+        put_u16(&mut buf, pe + 6, 1);
+        put_u16(&mut buf, pe + 20, opt_size as u16);
+
+        let sec = pe + 24 + opt_size;
+        put_u32(&mut buf, sec + 12, 0x1000);
+        put_u32(&mut buf, sec + 16, code.len() as u32);
+        put_u32(&mut buf, sec + 20, 0x200);
+        put_u32(&mut buf, sec + 36, EXECUTABLE);
+        buf[0x200..0x200 + code.len()].copy_from_slice(code);
+        buf
+    }
+
+    #[test]
+    fn accepts_non_negative_rsp_uses() {
+        // `mov [rsp + 8], rax` (48 89 44 24 08) and `vmovups ymm0, [rsp + 0x100]` (c5 fc 10 84 24 00 01 00 00)
+        let pe = pe_with_code(&[0x48, 0x89, 0x44, 0x24, 0x08, 0xc5, 0xfc, 0x10, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00]);
+        assert_eq!(
+            check_pe("ok.exe", &pe).unwrap(),
+            "OK   ok.exe: none of the 2 uses of [rsp + offset] is below it"
+        );
+    }
+
+    #[test]
+    fn rejects_below_rsp_and_late_rsp_raise_and_empty_code() {
+        // `mov [rsp - 8], rax` (48 89 44 24 f8), `mov [rsp - 256], rax` (48 89 84 24 00 ff ff ff),
+        // and `lea rsp, [rbp + 16]; mov rbp, [rbp]`
+        let bad = pe_with_code(&[
+            0x48, 0x89, 0x44, 0x24, 0xf8,
+            0x48, 0x89, 0x84, 0x24, 0x00, 0xff, 0xff, 0xff,
+            0x48, 0x8d, 0x65, 0x10, 0x48, 0x8b, 0x6d, 0x00,
+        ]);
+        assert_eq!(
+            check_pe("bad.exe", &bad).unwrap_err(),
+            "FAIL bad.exe: 3 places use memory below the stack: 0x1000 uses [rsp - 8], 0x1005 uses [rsp - 256], 0x100d raises rsp before it reads the saved rbp"
+        );
+
+        let empty = pe_with_code(&[0x90, 0x90, 0xc3]);
+        assert_eq!(
+            check_pe("empty.exe", &empty).unwrap_err(),
+            "FAIL empty.exe: no instruction uses [rsp + offset], so this did not read the code of a program"
+        );
+    }
+}
