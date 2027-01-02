@@ -189,17 +189,15 @@ def check_system_calls(compiler, folder, args):
         print(f'refused calls {target} {args[0]} OK', flush=True)
 
 
-def check_no_follow(compiler, folder, args, durable=TESTS.parents[3] / 'stack/jobs/src/durable.rs'):
-    """`stack/jobs` picks a flag of `open` by the target, and Rattle passes Linux's numbers on macOS too."""
-    text = durable.read_text()
-    start = text.index('fn no_follow_flag() -> i32 {')
+def check_no_follow(compiler, folder, args):
+    """Rattle passes x86-64 Linux's numbers on macOS too: O_NOFOLLOW (0x20000) opens a file and refuses a symlink."""
     source, file, link = (folder / name for name in ('no_follow.rt', 'no_follow.file', 'no_follow.link'))
-    source.write_text('#![dialect(Rust)]\n#![conditional]\nuse std::os::unix::fs::OpenOptionsExt;\n'
-                      + text[start:text.index('\n}\n', start) + 3] + '''
+    source.write_text('''#![dialect(Rust)]
+use std::os::unix::fs::OpenOptionsExt;
 fn main() -> std::process::ExitCode {
     let paths: Vec<String> = std::env::args().skip(1).collect();
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).custom_flags(no_follow_flag());
+    options.write(true).custom_flags(0x20000);
     let opened = |path: &String| options.open(path).is_ok();
     std::process::ExitCode::from(if opened(&paths[0]) { 1 } else { 0 } + if opened(&paths[1]) { 2 } else { 0 })
 }
