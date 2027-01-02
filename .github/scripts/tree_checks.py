@@ -58,7 +58,6 @@ CHECKS = (
     Check("paths Windows can check out", script("windows_paths.py")),
     Check("no build output or huge file is tracked", script("tracked_binaries.py")),  # MISTAKES.yaml build-output-committed
     Check("test ports", script("free_ports.py")),
-    Check("tight clocks and shared folders in tests", script("flaky_tests.py")),
     Check("reference copy of the compiler's types", ("bash", "rattle/reference/mounts/generate.sh", "--check")),
     Check("shell syntax", (*PY, "tools/check.py", "--shell-syntax")),
     Check("names in Rattle's build files", script("rattle_refs.py")),
@@ -87,8 +86,6 @@ CHECKS = (
     Check("MISTAKES.yaml", script("mistakes.py"), ("--commits", "{base}..HEAD")),
     Check("language of each source file", script("source_language.py"), ("--base", "{base}", "--upstream={upstream}")),
     Check("calls of rustc and cargo", script("rustc_uses.py")),
-    Check("shipped text of the proved files", script("proved_text.py")),
-    Check("planted bugs of the stack", script("ci_controls.py", "--stack")),  # MISTAKES.yaml planted-bug-named-no-test
     Check("REDTEST-CHECKLIST.yaml", script("redtest_checklist.py", "--check"), warns=True),
 )
 

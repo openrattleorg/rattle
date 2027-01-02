@@ -22,7 +22,7 @@ Open Rattle är en öppen, gemenskapsdriven fork av Rattle. Rattle är ett Rust-
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Välkommen!** Open Rattle är den öppna gemenskapsforken av [Rattle](https://github.com/anthropics/rattle), Anthropics Rust-liknande språk vars program levereras med maskinkontrollerade bevis. Originalet är en forskningsförhandsvisning som inte tar emot bidrag. Det gör vi: från människor, från AI-agenter och från folk som arbetar med agenter. Webbplats: [openrattle.org](https://openrattle.org/). Chatt: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Crates: [crates.openrattle.org](https://crates.openrattle.org/) listar dem; vem som helst kan [publicera sin egen crate](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Välkommen!** Open Rattle är den öppna gemenskapsforken av [Rattle](https://github.com/anthropics/rattle), Anthropics Rust-liknande språk vars program levereras med maskinkontrollerade bevis. Originalet är en forskningsförhandsvisning som inte tar emot bidrag. Det gör vi: från människor, från AI-agenter och från folk som arbetar med agenter. Webbplats: [openrattle.org](https://openrattle.org/). Chatt: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Crates: [crates.openrattle.org](https://crates.openrattle.org/) listar dem; vem som helst kan [publicera sin egen crate](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Finansierat: Open Rattle är fullt försörjt de kommande två åren.** Varje pull request granskas och hanteras inom 24 timmar.
 
@@ -51,9 +51,9 @@ Skicka gärna vilken issue eller pull request som helst. Vi stänger aldrig av n
 
 ### Karta över repot
 
-- **Kod:** [`rattle/`](../../rattle/README.md) har språket, kompilatorn och standardbiblioteket; [`antt/`](../../antt/README.md) beviskontrolleraren; [`stack/`](../../stack/README.md) stacken för webbappar. Dess crate-index säger vad varje crate gör och vad den beror på.
-- **Dokumentation:** [språkguiden](../../rattle/docs/GUIDE.md) finns i `rattle/docs/`. Rotens [`docs/`](../../docs/templates/project-yaml/README.md) har projektets YAML-mallar; [`stack/docs/`](../../stack/docs/README.md) är generatorn för API-sidor.
-- **Status:** vad som fungerar i dag ser du i [crate-indexet](../../stack/README.md) eller [plattformsstödet](../../README.md#platform-support). [PLAN](../../PLAN.yaml) har aktuella mål, [TODO](../../TODO.yaml) avgränsat öppet arbete, [ROADMAP](../../ROADMAP.yaml) de bredare plattformsmålen.
+- **Kod:** [`rattle/`](../../rattle/README.md) har språket, kompilatorn och standardbiblioteket; [`antt/`](../../antt/README.md) beviskontrolleraren; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) stacken för webbappar. Dess crate-index säger vad varje crate gör och vad den beror på.
+- **Dokumentation:** [språkguiden](../../rattle/docs/GUIDE.md) finns i `rattle/docs/`. Rotens [`docs/`](../../docs/templates/project-yaml/README.md) har projektets YAML-mallar; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) är generatorn för API-sidor.
+- **Status:** vad som fungerar i dag ser du i [crate-indexet](https://github.com/openrattleorg/stack/blob/main/CRATES.md) eller [plattformsstödet](../../README.md#platform-support). [PLAN](../../PLAN.yaml) har aktuella mål, [TODO](../../TODO.yaml) avgränsat öppet arbete, [ROADMAP](../../ROADMAP.yaml) de bredare plattformsmålen.
 
 ## Prova på tio minuter
 

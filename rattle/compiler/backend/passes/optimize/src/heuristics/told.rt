@@ -500,6 +500,7 @@ impl Run {
         }
     }
 
+    /// Records the saving from a known branch choice or from arithmetic made cheaper by a known value, only inside a loop and only when the call is treated as running often.
     fn decide(&mut self) {
         if self.loops > 0 && self.runs_often {
             self.saved = self.saved.saturating_add(DECIDING_SAVES);
@@ -548,6 +549,7 @@ impl Run {
         self.assigned_outside = self.assigned.len();
     }
 
+    /// Drops knowledge of locals assigned after `count`, which must be a length saved earlier.
     fn forget_since(&mut self, count: usize) {
         while self.assigned.len() > count
             && let Some(local) = self.assigned.pop()
@@ -556,6 +558,7 @@ impl Run {
         }
     }
 
+    /// Returns what is known about `operand`, or `None` when it is not known or is a wide constant that is not tracked.
     fn value(&self, operand: Operand) -> Option<Told> {
         match operand {
             Operand::Copy(local) => self.known.get(&local).copied(),
@@ -564,6 +567,7 @@ impl Run {
         }
     }
 
+    /// Returns `operand` as a constant when its bits are known, otherwise returns it unchanged.
     fn constant(&self, operand: Operand) -> Operand {
         match self.value(operand) {
             Some(Told::Bits(ty, bits)) => Operand::Constant(ty, bits),
@@ -571,6 +575,7 @@ impl Run {
         }
     }
 
+    /// Works out what `rvalue` produces from known operands, or `None` when it cannot be told.
     fn result_of(&self, rvalue: &Rvalue<'_>) -> Option<Told> {
         match rvalue {
             Rvalue::Operand(operand) => self.value(*operand),
@@ -599,6 +604,7 @@ impl Run {
         }
     }
 
+    /// Returns the variant a place points to when the pointer is known to hold that variant, the place has no projections, and no write has been recorded.
     fn held(&self, place: &Place<'_>) -> Option<u32> {
         match self.value(place.pointer)? {
             Told::Holds(variant) if place.projections.len() == 0 && !self.has_written => Some(
@@ -609,6 +615,7 @@ impl Run {
     }
 }
 
+/// Reports whether this statement is a store, call, or bulk operation. Vector stores (`MaskedStore`, `Scatter`) are not counted, and nested statements must be inspected separately.
 fn may_write(statement: &Statement<'_>) -> bool {
     matches!(
         statement,
@@ -616,10 +623,12 @@ fn may_write(statement: &Statement<'_>) -> bool {
     )
 }
 
+/// Wraps a variant number as a known `u32` constant.
 fn number(variant: u32) -> Told {
     Told::Bits(Ty::Int(IntTy::U32), variant as u64)
 }
 
+/// Picks the arm whose key matches `bits`, or returns `last` when no key matches.
 fn arm_for<'b>(arms: List<'b, Arm<'b>>, last: Body<'b>, bits: u64) -> Body<'b> {
     for arm in arms {
         for key in arm.keys {

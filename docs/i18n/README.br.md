@@ -22,7 +22,7 @@ Open Rattle eo skourr kumuniezh tarzh digor Rattle, ar yezh programmiñ heñvel 
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Degemer mat!** Open Rattle eo skourr kumuniezh tarzh digor [Rattle](https://github.com/anthropics/rattle), yezh Anthropic heñvel ouzh Rust gant programmoù a zoug prouennoù gwiriet gant ar mekanik. Ar raktres orin a zo ur rakweled enklask ha ne zegemer ket perzhiadurioù. Amañ e tegemeromp anezho: digant tud, digant oberourien IA, ha digant tud a labour gant oberourien. Lec'hienn: [openrattle.org](https://openrattle.org/). Flapañ: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakadoù: rollet war [crates.openrattle.org](https://crates.openrattle.org/), ha n'eus forzh piv a c'hall [embann unan](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Degemer mat!** Open Rattle eo skourr kumuniezh tarzh digor [Rattle](https://github.com/anthropics/rattle), yezh Anthropic heñvel ouzh Rust gant programmoù a zoug prouennoù gwiriet gant ar mekanik. Ar raktres orin a zo ur rakweled enklask ha ne zegemer ket perzhiadurioù. Amañ e tegemeromp anezho: digant tud, digant oberourien IA, ha digant tud a labour gant oberourien. Lec'hienn: [openrattle.org](https://openrattle.org/). Flapañ: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakadoù: rollet war [crates.openrattle.org](https://crates.openrattle.org/), ha n'eus forzh piv a c'hall [embann unan](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Arc'hant asuret: padus-krenn eo Open Rattle evit an daou vloaz a zeu.** Adwelet ha divizet e vez pep pull request a-raok 24 eurvezh.
 
@@ -51,9 +51,9 @@ Kasit ne vern peseurt kudenn pe pull request hep aon. Morse ne stankomp den evit
 
 ### Kartenn ar c'havlec'h
 
-- **Kod:** ar yezh, ar c'hempunerez hag al levraouegoù kreiz e [`rattle/`](../../rattle/README.md); ar gwirier prouennoù e [`antt/`](../../antt/README.md); ar stack arloadoù web e [`stack/`](../../stack/README.md). Meneger e crates a ziskouez petra a ra pep crate ha diouzh petra e talc'h.
-- **Teulioù:** emañ [sturlevr ar yezh](../../rattle/docs/GUIDE.md) e `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ar wrizienn en deus furmskridoù YAML ar raktres; [`stack/docs/`](../../stack/docs/README.md) eo an ostilh a sav pajennoù API.
-- **Stad:** evit gwelet petra a dro bremañ, krogit diwar [meneger ar crates](../../stack/README.md) pe [skor ar savennoù](../../README.md#platform-support). [PLAN](../../PLAN.yaml) eo palioù ar mare, [TODO](../../TODO.yaml) al labour digor resis, ha [ROADMAP](../../ROADMAP.yaml) a roll palioù savenn a-bell.
+- **Kod:** ar yezh, ar c'hempunerez hag al levraouegoù kreiz e [`rattle/`](../../rattle/README.md); ar gwirier prouennoù e [`antt/`](../../antt/README.md); ar stack arloadoù web e [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Meneger e crates a ziskouez petra a ra pep crate ha diouzh petra e talc'h.
+- **Teulioù:** emañ [sturlevr ar yezh](../../rattle/docs/GUIDE.md) e `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ar wrizienn en deus furmskridoù YAML ar raktres; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) eo an ostilh a sav pajennoù API.
+- **Stad:** evit gwelet petra a dro bremañ, krogit diwar [meneger ar crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) pe [skor ar savennoù](../../README.md#platform-support). [PLAN](../../PLAN.yaml) eo palioù ar mare, [TODO](../../TODO.yaml) al labour digor resis, ha [ROADMAP](../../ROADMAP.yaml) a roll palioù savenn a-bell.
 
 ## Esaeit anezhañ e dek munutenn
 

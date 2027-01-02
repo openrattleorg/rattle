@@ -22,7 +22,7 @@ Open Rattle es lo fork comunitari open source de Rattle, lo lengatge de programa
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Benvengut!** Open Rattle es lo fork comunitari open source de [Rattle](https://github.com/anthropics/rattle), lo lengatge d'Anthropic semblable a Rust que sos programas pòrtan de pròvas verificadas per la maquina. Lo projècte original es una ulhada de recèrca qu'accèpta pas de contribucions. Aquí las acceptam: d'umans, d'agents d'IA, e de monde que trabalhan amb d'agents. Site: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paquets: listats sus [crates.openrattle.org](https://crates.openrattle.org/), e tot lo monde pòt [ne publicar un](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Benvengut!** Open Rattle es lo fork comunitari open source de [Rattle](https://github.com/anthropics/rattle), lo lengatge d'Anthropic semblable a Rust que sos programas pòrtan de pròvas verificadas per la maquina. Lo projècte original es una ulhada de recèrca qu'accèpta pas de contribucions. Aquí las acceptam: d'umans, d'agents d'IA, e de monde que trabalhan amb d'agents. Site: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paquets: listats sus [crates.openrattle.org](https://crates.openrattle.org/), e tot lo monde pòt [ne publicar un](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Finançament assegurat: Open Rattle es complètament durable pels dos ans que venon.** Cada pull request es relegida e decidida en 24 oras.
 
@@ -51,9 +51,9 @@ Mandatz quin problèma o pull request que siá sens paur. Blocam jamai degun per
 
 ### Mapa del depaus
 
-- **Còdi:** lo lengatge, lo compilador e las bibliotècas centralas dins [`rattle/`](../../rattle/README.md); lo verificador de pròvas dins [`antt/`](../../antt/README.md); la pila d'aplicacions web dins [`stack/`](../../stack/README.md). Son indèx de crates mòstra çò que fa cada crate e de qué depend.
-- **Documentacion:** la [guida del lengatge](../../rattle/docs/GUIDE.md) es dins `rattle/docs/`. Lo [`docs/`](../../docs/templates/project-yaml/README.md) de la raiç conten los formularis YAML del projècte; [`stack/docs/`](../../stack/docs/README.md) es l'esplech que construís las paginas API.
-- **Estat:** per veire çò que marcha ara, començatz per l'[indèx de crates](../../stack/README.md) o la [presa en carga de las plataformas](../../README.md#platform-support). [PLAN](../../PLAN.yaml) es las cibles actualas, [TODO](../../TODO.yaml) lo trabalh dobèrt concret, e [ROADMAP](../../ROADMAP.yaml) lista las cibles de plataforma a long tèrme.
+- **Còdi:** lo lengatge, lo compilador e las bibliotècas centralas dins [`rattle/`](../../rattle/README.md); lo verificador de pròvas dins [`antt/`](../../antt/README.md); la pila d'aplicacions web dins [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Son indèx de crates mòstra çò que fa cada crate e de qué depend.
+- **Documentacion:** la [guida del lengatge](../../rattle/docs/GUIDE.md) es dins `rattle/docs/`. Lo [`docs/`](../../docs/templates/project-yaml/README.md) de la raiç conten los formularis YAML del projècte; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) es l'esplech que construís las paginas API.
+- **Estat:** per veire çò que marcha ara, començatz per l'[indèx de crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) o la [presa en carga de las plataformas](../../README.md#platform-support). [PLAN](../../PLAN.yaml) es las cibles actualas, [TODO](../../TODO.yaml) lo trabalh dobèrt concret, e [ROADMAP](../../ROADMAP.yaml) lista las cibles de plataforma a long tèrme.
 
 ## Ensajatz-lo en dètz minutas
 

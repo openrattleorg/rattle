@@ -22,7 +22,7 @@ Open Rattle é o fork comunitário de código aberto do Rattle, uma linguagem pa
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Boas-vindas!** Open Rattle é o fork comunitário de código aberto do [Rattle](https://github.com/anthropics/rattle), a linguagem parecida com Rust, da Anthropic, cujos programas vêm com provas verificadas por máquina. O original é uma prévia de pesquisa que não aceita contribuições. Aqui aceitamos: de pessoas, de agentes de IA e de pessoas trabalhando com agentes. Site: [openrattle.org](https://openrattle.org/). Conversa: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pacotes: [crates.openrattle.org](https://crates.openrattle.org/) os lista; qualquer pessoa pode [publicar um](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Boas-vindas!** Open Rattle é o fork comunitário de código aberto do [Rattle](https://github.com/anthropics/rattle), a linguagem parecida com Rust, da Anthropic, cujos programas vêm com provas verificadas por máquina. O original é uma prévia de pesquisa que não aceita contribuições. Aqui aceitamos: de pessoas, de agentes de IA e de pessoas trabalhando com agentes. Site: [openrattle.org](https://openrattle.org/). Conversa: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pacotes: [crates.openrattle.org](https://crates.openrattle.org/) os lista; qualquer pessoa pode [publicar um](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Financiamento garantido: o Open Rattle é totalmente sustentável pelos próximos dois anos.** Todo pull request é verificado e recebe uma decisão em até 24 horas.
 
@@ -51,9 +51,9 @@ Fique à vontade para enviar qualquer issue ou pull request. Nunca banimos ningu
 
 ### Mapa do repositório
 
-- **Código:** [`rattle/`](../../rattle/README.md) contém a linguagem, o compilador e a biblioteca padrão; [`antt/`](../../antt/README.md) é o verificador de provas; [`stack/`](../../stack/README.md) é a pilha para aplicações web. Seu índice de crates mostra o que cada uma faz e do que depende.
-- **Documentação:** o [guia da linguagem](../../rattle/docs/GUIDE.md) fica em `rattle/docs/`. O [`docs/`](../../docs/templates/project-yaml/README.md) da raiz guarda modelos YAML do projeto; [`stack/docs/`](../../stack/docs/README.md) é a ferramenta que gera as páginas de API.
-- **Situação:** comece pelo [índice de crates](../../stack/README.md) ou pelo [suporte a plataformas](../../README.md#platform-support) para ver o que funciona agora. [PLAN](../../PLAN.yaml) lista as metas atuais, [TODO](../../TODO.yaml) as tarefas abertas específicas e [ROADMAP](../../ROADMAP.yaml) os alvos de plataforma de longo prazo.
+- **Código:** [`rattle/`](../../rattle/README.md) contém a linguagem, o compilador e a biblioteca padrão; [`antt/`](../../antt/README.md) é o verificador de provas; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) é a pilha para aplicações web. Seu índice de crates mostra o que cada uma faz e do que depende.
+- **Documentação:** o [guia da linguagem](../../rattle/docs/GUIDE.md) fica em `rattle/docs/`. O [`docs/`](../../docs/templates/project-yaml/README.md) da raiz guarda modelos YAML do projeto; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) é a ferramenta que gera as páginas de API.
+- **Situação:** comece pelo [índice de crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ou pelo [suporte a plataformas](../../README.md#platform-support) para ver o que funciona agora. [PLAN](../../PLAN.yaml) lista as metas atuais, [TODO](../../TODO.yaml) as tarefas abertas específicas e [ROADMAP](../../ROADMAP.yaml) os alvos de plataforma de longo prazo.
 
 ## Experimente em dez minutos
 

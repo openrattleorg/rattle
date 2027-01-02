@@ -266,6 +266,12 @@ def resolve(ref: str, root: Path) -> str | None:
     if re.match(r"^(RT|OPT)-[A-Z0-9-]+$", ref):
         return None
     kind, _, rest = ref.partition(":")
+    if rest.startswith("stack/"):
+        # A guard in the repository openrattleorg/stack. Its own CI lays that repository into the folder stack/, and its
+        # .github/ over ours, and runs this check there: then the guard has to be found. Without the folder nobody can look.
+        if not (root / "stack").is_dir():
+            return None
+        rest = rest.removeprefix("stack/") if rest.startswith("stack/.github/") else rest
     if kind in ("gate", "lint"):
         return None if (root / rest).is_file() else f"{ref}: no such file"
     if kind == "workflow":

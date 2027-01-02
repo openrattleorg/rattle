@@ -24,7 +24,6 @@ list, which truncates) and never runs anything from the PR.
 
 Usage: automerge_gate.py --explain   (print every reason code and its words)
 """
-import ast
 import collections
 import fnmatch
 import re
@@ -61,7 +60,7 @@ REASONS = {
     "path": "a file name is unusual (non-ASCII, a leading dash or dot, or a case clash)",
     "guidance": "it is a file of instructions for agents below the root",
     "link": "it links to a web host the tree does not already link to",
-    "list": "it removes or rewrites an entry of a shared list (MISTAKES.yaml, NAMING.yaml) or a planted bug of a crate (controls.txt), which may be what guards a rule",
+    "list": "it removes or rewrites an entry of a shared list (MISTAKES.yaml, NAMING.yaml), which may be what guards a rule",
     "unproved": "it changes proved Rattle code, and the bot can't see a proof run of this commit: a maintainer lands it after that run. "
                 "Comments alone in `.rt` files need no such run, so please start none for them",
     "axiom": "it adds an axiom, an unproved escape or a `sorry`",
@@ -109,8 +108,6 @@ GENERATED = {RECONCILE_FILE}
 # Lists that anyone may add to. An entry that goes away may have been the guard
 # of a rule, so `list` holds a removed or changed line.
 SHARED_LISTS = {"MISTAKES.yaml", "NAMING.yaml"}
-# The planted bugs that a crate of stack/ keeps beside its code: each one watches a test.
-OWN_LIST = re.compile(r"stack/[^/]+/controls\.txt")
 
 LINK = re.compile(r"https?://([A-Za-z0-9.-]+)")
 # Names that RFC 2606 and RFC 6761 keep for examples and tests: nobody can own one.
@@ -442,17 +439,6 @@ def removed_lines(f):
     return list((collections.Counter(_lines(old)) - collections.Counter(_lines(f.get("text") or ""))).elements())
 
 
-def loses_a_row(f):
-    """Whether a row of a crate's list of planted bugs is gone or changed. Both texts are read as stack/controls.py
-    reads them; a text that it could not read counts as a loss."""
-    old = f["old"].decode("utf-8", "replace") if f.get("old") is not None else ""
-    try:
-        before, after = (collections.Counter(map(repr, ast.literal_eval(f"[\n{text}\n]"))) for text in (old, f.get("text") or ""))
-    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
-        return True
-    return bool(before - after)
-
-
 def changed_line_count(f):
     return len(added_lines(f)) + len(removed_lines(f))
 
@@ -604,7 +590,7 @@ def file_reasons(f, ctx):
                 out.add("link")
         if not is_md and AXIOM.search(line):
             out.add("axiom")
-    if loses_a_row(f) if OWN_LIST.fullmatch(path) else path in SHARED_LISTS and removed_lines(f):
+    if path in SHARED_LISTS and removed_lines(f):
         out.add("list")
     if path.endswith((".rs", ".rt")) and any(UNSAFE.search(line) for line in added_lines(f) + removed_lines(f)):
         out.add("unsafe")

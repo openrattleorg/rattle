@@ -115,18 +115,7 @@ class Workflows(unittest.TestCase):
             if steps:
                 self.assertRegex(text, r"\n        id: sources\n(?:        if: .*\n)?        run: python3 -B "
                                        r"(own/)?\.github/scripts/compiler_key\.py( \.)? >> \"\$GITHUB_OUTPUT\"\n", path.name)
-        self.assertLessEqual({"bootstrap.yml", "crypto-proofs.yml", "last-compiler.yml", "rattle-programs.yml"}, set(users))
-
-    def test_the_cache_of_the_proofs_is_saved_on_main_right_after_them(self):
-        text = (WORKFLOWS / "crypto-proofs.yml").read_text()
-        steps = [it for it in re.split(r"(?m)^      (?=- |# )", text) if it.startswith("- ")]
-        disk = [it for it in steps if "uses: actions/cache" in it and "bazel-disk-cache" in it]
-        self.assertEqual([re.search(r"uses: (\S+)@", it)[1] for it in disk], ["actions/cache/restore", "actions/cache/save"])
-        self.assertIn("\n        if: github.ref == 'refs/heads/main' && ", disk[1])
-        at = {name: next(i for i, it in enumerate(steps) if it.startswith(f"- name: {name}\n"))
-              for name in ("Check the proofs", "Check stack/db-proofs", "Check the recording of the Try it page")}
-        self.assertEqual(steps.index(disk[1]), at["Check the proofs"] + 1)
-        self.assertEqual(min(at.values()), at["Check the proofs"])
+        self.assertLessEqual({"bootstrap.yml", "last-compiler.yml", "rattle-programs.yml"}, set(users))
 
     def test_main_keeps_its_own_compiler_and_no_trial(self):
         """A compiler of a commit that is not on main, under main's name, would be taken for main's."""

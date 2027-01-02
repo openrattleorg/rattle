@@ -2,7 +2,7 @@
 
 A Rattle contract speaks of the system calls that a program makes. It doesn't say what stays on the disk if the power fails. `rattle/logic/linux/disk` is a model of that, for files and folders on Linux. This page says what the model assumes, what is proved in it, and what is only tested.
 
-The contract of one program uses the model: [`replace/crash_safe`](../rattle/tests/programs/replace/crash_safe), so what it claims is about its own system calls (P5 and P6). Nothing here is claimed of `stack/db`, `stack/jobs` or any other library. No theorem of the compiler itself rests on the model.
+The contract of one program uses the model: [`replace/crash_safe`](../rattle/tests/programs/replace/crash_safe), so what it claims is about its own system calls (P5 and P6). Nothing here is claimed of the libraries `db` and `jobs` of [openrattleorg/stack](https://github.com/openrattleorg/stack) or of any other library. No theorem of the compiler itself rests on the model.
 
 ## The model
 

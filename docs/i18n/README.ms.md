@@ -22,7 +22,7 @@ Open Rattle ialah fork sumber terbuka komuniti bagi Rattle, bahasa pengaturcaraa
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Selamat datang!** Open Rattle ialah fork sumber terbuka komuniti bagi [Rattle](https://github.com/anthropics/rattle), bahasa seperti Rust daripada Anthropic yang programnya disertai bukti yang disemak mesin. Projek asal ialah pratonton penyelidikan yang tidak menerima sumbangan. Kami menerimanya: daripada manusia, ejen AI, dan orang yang bekerja dengan ejen. Laman web: [openrattle.org](https://openrattle.org/). Sembang: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakej: [crates.openrattle.org](https://crates.openrattle.org/) menyenaraikannya; sesiapa boleh [menerbitkan pakej sendiri](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Selamat datang!** Open Rattle ialah fork sumber terbuka komuniti bagi [Rattle](https://github.com/anthropics/rattle), bahasa seperti Rust daripada Anthropic yang programnya disertai bukti yang disemak mesin. Projek asal ialah pratonton penyelidikan yang tidak menerima sumbangan. Kami menerimanya: daripada manusia, ejen AI, dan orang yang bekerja dengan ejen. Laman web: [openrattle.org](https://openrattle.org/). Sembang: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakej: [crates.openrattle.org](https://crates.openrattle.org/) menyenaraikannya; sesiapa boleh [menerbitkan pakej sendiri](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Pembiayaan terjamin: Open Rattle mampan sepenuhnya untuk dua tahun akan datang.** Setiap pull request disemak dan diputuskan dalam masa 24 jam.
 
@@ -51,9 +51,9 @@ Jangan segan menghantar sebarang isu atau pull request. Kami tidak pernah menyek
 
 ### Peta repositori
 
-- **Kod:** [`rattle/`](../../rattle/README.md) mengandungi bahasa, penyusun dan pustaka standard; [`antt/`](../../antt/README.md) ialah penyemak bukti; [`stack/`](../../stack/README.md) ialah tindanan aplikasi web. Indeks cratesnya menunjukkan fungsi setiap satu dan kebergantungannya.
-- **Dokumentasi:** [Panduan bahasa](../../rattle/docs/GUIDE.md) ada dalam `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) akar mengandungi templat YAML projek; [`stack/docs/`](../../stack/docs/README.md) ialah alat yang menjana halaman API.
-- **Status:** Mula dengan [indeks crates](../../stack/README.md) atau [sokongan platform](../../README.md#platform-support) untuk melihat apa yang berfungsi sekarang. [PLAN](../../PLAN.yaml) menyenaraikan matlamat semasa, [TODO](../../TODO.yaml) tugas terbuka yang konkrit, dan [ROADMAP](../../ROADMAP.yaml) matlamat platform jangka panjang.
+- **Kod:** [`rattle/`](../../rattle/README.md) mengandungi bahasa, penyusun dan pustaka standard; [`antt/`](../../antt/README.md) ialah penyemak bukti; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) ialah tindanan aplikasi web. Indeks cratesnya menunjukkan fungsi setiap satu dan kebergantungannya.
+- **Dokumentasi:** [Panduan bahasa](../../rattle/docs/GUIDE.md) ada dalam `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) akar mengandungi templat YAML projek; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) ialah alat yang menjana halaman API.
+- **Status:** Mula dengan [indeks crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) atau [sokongan platform](../../README.md#platform-support) untuk melihat apa yang berfungsi sekarang. [PLAN](../../PLAN.yaml) menyenaraikan matlamat semasa, [TODO](../../TODO.yaml) tugas terbuka yang konkrit, dan [ROADMAP](../../ROADMAP.yaml) matlamat platform jangka panjang.
 
 ## Cuba dalam sepuluh minit
 

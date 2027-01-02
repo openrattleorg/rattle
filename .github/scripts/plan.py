@@ -14,7 +14,7 @@
   plan.py --check                  what the files alone can show
   plan.py --check --issues FILE    also: nothing points at a closed issue.
                                    FILE is `gh issue list --state all --limit
-                                   5000 --json number,state`
+                                   20000 --json number,state`
   PR_BODY=... plan.py --check      also: an issue this pull request closes
                                    ("Closes #12") is left behind by nothing
   plan.py --check --commits RANGE  the same for the messages of its commits:
@@ -67,7 +67,7 @@ NOT_YET = re.compile(r"(?i)\bnot? (?:[^.;]* )?yet\b|\buntil\b|\btracking:|\btrac
 OUR_ISSUE = re.compile(r"(?:(?<![\w/])(?:openrattleorg/rattle)?#|github\.com/openrattleorg/rattle/issues/)(\d+)")
 OTHER_LINK = re.compile(r"\[[^\]]*\]\(https://github\.com/(?!openrattleorg/rattle/)[^)]*\)")
 PROBE_SECONDS = 60
-ISSUES_READ = 5000  # as many as the snapshot asks for; one that is full may lack the oldest
+ISSUES_READ = 20000  # as many as the snapshot asks for; one that is full may lack the oldest
 # Folders with their own history or somebody else's words, and lists whose rows are read by their fields.
 NO_PROSE = ("rattle/", "antt/", "x86-model/", "reviews/", "third_party/", "fork-changes/", "rfcs/", "docs/templates/",
             "MISTAKES.yaml", "FORK-CHANGES.yaml", "HIGHER-MODEL-OPINION.yaml", "OPTIMIZE.yaml", "PLAN.yaml", "TODO.yaml",

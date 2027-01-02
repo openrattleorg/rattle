@@ -15,9 +15,9 @@ class Classify(unittest.TestCase):
         self.assertEqual(r.classify("antt/third_party/x/y.rs"), "vendored")
         self.assertEqual(r.classify("rattle/tests/a.rt"), "test")
         self.assertEqual(r.classify("antt/crates/antt-lsp/src/tests.rs"), "test")
-        self.assertEqual(r.classify("stack/http/src/tests.rt"), "test")
-        self.assertEqual(r.classify("stack/http/src/head_test.rt"), "test")
-        self.assertEqual(r.classify("stack/http/src/head.rt"), "production")
+        self.assertEqual(r.classify("antt/http/src/tests.rt"), "test")
+        self.assertEqual(r.classify("antt/http/src/head_test.rt"), "test")
+        self.assertEqual(r.classify("antt/http/src/head.rt"), "production")
         self.assertEqual(r.classify(".github/workflows/claim.yml"), "tooling")
         # The CI automation is product: a bug in it stalls every pull request.
         self.assertEqual(r.classify(".github/workflows/antt.yml"), "production")
@@ -27,7 +27,7 @@ class Classify(unittest.TestCase):
         self.assertEqual(r.classify("antt/crates/antt-lsp/src/position.rs"), "production")
 
     def test_a_patched_vendored_file_is_ours(self):
-        with mock.patch.object(r, "PATCHED", ["antt/third_party/x/*.antt"]):
+        with mock.patch.object(r, "PATCHED", r.plain_and_patterns(["antt/third_party/x/*.antt"])):
             self.assertEqual(r.classify("antt/third_party/x/a.antt"), "production")
             self.assertEqual(r.module_of("antt/third_party/x/a.antt"), "patched-vendored")
             self.assertEqual(r.classify("antt/third_party/x/a.rs"), "vendored")
@@ -47,14 +47,14 @@ class Covered(unittest.TestCase):
 
     def test_a_module_without_a_check_is_listed(self):
         with mock.patch.object(r, "CHECKS", [c for c in r.CHECKS if "ptx-model" not in c["owners"]]):
-            self.assertEqual(r.uncovered(["ptx-model", "stack"]), ["ptx-model"])
-            self.assertIn("  unmapped:\n    - ptx-model\n", r.render(["ptx-model/PTXModel.lean", "stack/a.rs"]))
+            self.assertEqual(r.uncovered(["ptx-model", "x86-model"]), ["ptx-model"])
+            self.assertIn("  unmapped:\n    - ptx-model\n", r.render(["ptx-model/PTXModel.lean", "x86-model/a.lean"]))
 
     def test_no_module_left_reads_as_an_empty_list(self):
-        self.assertIn("  unmapped: []\n", r.render(["stack/a.rs"]))
+        self.assertIn("  unmapped: []\n", r.render(["x86-model/a.lean"]))
 
     def test_uncovered_and_render_read_one_coverage_map(self):
-        files = ["ptx-model/PTXModel.lean", "stack/a.rs", "antt/crates/antt-lsp/src/a.rs"]
+        files = ["ptx-model/PTXModel.lean", "x86-model/a.lean", "antt/crates/antt-lsp/src/a.rs"]
         with mock.patch.object(r, "CHECKS", [c for c in r.CHECKS if "ptx-model" not in c["owners"]]):
             covered = r.coverage(r.census(files)[2])
             self.assertEqual(r.uncovered(covered), ["ptx-model"])
@@ -63,7 +63,7 @@ class Covered(unittest.TestCase):
                 text = r.render(files)
             self.assertEqual(build.call_count, 1)
             self.assertIn("  unmapped:\n    - ptx-model\n", text)
-            self.assertIn("  - id: stack\n    check_ids: [" + ", ".join(covered["stack"]) + "]\n", text)
+            self.assertIn("  - id: x86-model\n    check_ids: [" + ", ".join(covered["x86-model"]) + "]\n", text)
 
 
 class CheckMode(unittest.TestCase):

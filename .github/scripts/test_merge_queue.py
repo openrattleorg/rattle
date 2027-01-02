@@ -360,7 +360,7 @@ class Bot(unittest.TestCase):
         for bodies, by, count, owes in ((["x"], "Bot", 0, 0), ([note], "Bot", 1, 1), ([note, B.MERGED_MARK], "Bot", 1, 0),
                                         ([note], "User", 0, 0), ([old], "Bot", 0, 0)):
             owed, merged = [], {"merged_by": {"type": by}, "head": {"sha": HEAD}}
-            with mock.patch.multiple(B, REPO="o/r", gh=lambda path: merged if path == "repos/o/r/pulls/5" else
+            with mock.patch.multiple(B, REPO="o/r", merged_by_people=lambda numbers: set(), gh=lambda path: merged if path == "repos/o/r/pulls/5" else
                                      {"items": [{"number": 5, "user": {"id": 1}}]},
                                      bot_comments=lambda number: [{"body": b} for b in bodies]):
                 self.assertEqual(B.merges_today(owed)[1], count)

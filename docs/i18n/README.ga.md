@@ -22,7 +22,7 @@ Is fork pobail ar fhoinse oscailte é Open Rattle de Rattle, teanga ríomhchlár
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Fáilte!** Is fork pobail ar fhoinse oscailte é Open Rattle de [Rattle](https://github.com/anthropics/rattle), teanga Anthropic atá cosúil le Rust a bhfuil cruthúnais mheaisínsheiceáilte ina cuid clár. Réamhamharc taighde is ea upstream nach nglacann le ranníocaíochtaí. Glacaimidne anseo leo: ó dhaoine, ó ghníomhairí AI agus ó dhaoine a oibríonn le gníomhairí. Suíomh gréasáin: [openrattle.org](https://openrattle.org/). Comhrá: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pacáistí: liostaíonn [crates.openrattle.org](https://crates.openrattle.org/) iad, agus is féidir le duine ar bith ceann a [fhoilsiú](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Fáilte!** Is fork pobail ar fhoinse oscailte é Open Rattle de [Rattle](https://github.com/anthropics/rattle), teanga Anthropic atá cosúil le Rust a bhfuil cruthúnais mheaisínsheiceáilte ina cuid clár. Réamhamharc taighde is ea upstream nach nglacann le ranníocaíochtaí. Glacaimidne anseo leo: ó dhaoine, ó ghníomhairí AI agus ó dhaoine a oibríonn le gníomhairí. Suíomh gréasáin: [openrattle.org](https://openrattle.org/). Comhrá: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pacáistí: liostaíonn [crates.openrattle.org](https://crates.openrattle.org/) iad, agus is féidir le duine ar bith ceann a [fhoilsiú](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Tá maoiniú socraithe: tá Open Rattle go hiomlán cobhsaí don dá bhliain atá romhainn.** Breathnaítear ar gach pull request agus socraítear é laistigh de 24 uair an chloig.
 
@@ -51,9 +51,9 @@ Ná bíodh drogall ort issue nó pull request ar bith a sheoladh. Ní chuirimid 
 
 ### Léarscáil na stórlainne
 
-- **Cód:** tá an teanga, an tiomsaitheoir agus an standard library in [`rattle/`](../../rattle/README.md); an proof checker in [`antt/`](../../antt/README.md); stack na n-aipeanna gréasáin in [`stack/`](../../stack/README.md). Taispeánann a innéacs crate cad a dhéanann gach crate agus cad air a bhraitheann sé.
-- **Doiciméid:** tá an [treoirleabhar teanga](../../rattle/docs/GUIDE.md) in `rattle/docs/`. Coinníonn an fhréamh [`docs/`](../../docs/templates/project-yaml/README.md) teimpléid YAML an tionscadail; is é [`stack/docs/`](../../stack/docs/README.md) an uirlis a ghineann leathanaigh an API.
-- **Stádas:** tosaigh leis an [innéacs crate](../../stack/README.md) nó an [tacaíocht ardáin](../../README.md#platform-support) chun a fháil amach cad atá ag obair anois. Liostaíonn [PLAN](../../PLAN.yaml) na spriocanna reatha, [TODO](../../TODO.yaml) na tascanna oscailte sonracha, agus [ROADMAP](../../ROADMAP.yaml) na spriocanna ardáin fadtéarmacha.
+- **Cód:** tá an teanga, an tiomsaitheoir agus an standard library in [`rattle/`](../../rattle/README.md); an proof checker in [`antt/`](../../antt/README.md); stack na n-aipeanna gréasáin in [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Taispeánann a innéacs crate cad a dhéanann gach crate agus cad air a bhraitheann sé.
+- **Doiciméid:** tá an [treoirleabhar teanga](../../rattle/docs/GUIDE.md) in `rattle/docs/`. Coinníonn an fhréamh [`docs/`](../../docs/templates/project-yaml/README.md) teimpléid YAML an tionscadail; is é [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) an uirlis a ghineann leathanaigh an API.
+- **Stádas:** tosaigh leis an [innéacs crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) nó an [tacaíocht ardáin](../../README.md#platform-support) chun a fháil amach cad atá ag obair anois. Liostaíonn [PLAN](../../PLAN.yaml) na spriocanna reatha, [TODO](../../TODO.yaml) na tascanna oscailte sonracha, agus [ROADMAP](../../ROADMAP.yaml) na spriocanna ardáin fadtéarmacha.
 
 ## Bain triail as i ndeich nóiméad
 

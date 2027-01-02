@@ -71,7 +71,7 @@ The facts on 1 January 2027. The counted tables under [Platform support](#platfo
 | Where does the proof checker run? | AnTT builds with Cargo on Linux and on Apple silicon Macs |
 | How far do the proofs reach? | To the machine code on x86-64 Linux, for a program without foreign code. The step from source to MIR is trusted: see [the threat model](rattle/docs/THREAT_MODEL.md) |
 | Is it ready for production? | No. It is not security audited and has known holes: see [Security considerations](#security-considerations) |
-| How do I get it? | Build the proof checker in [about ten minutes](#try-it-in-ten-minutes). [Build the compiler](rattle/README.md#building-from-source), which takes hours, or [fetch the one that CI uses](stack/README.md#build-and-test) |
+| How do I get it? | Build the proof checker in [about ten minutes](#try-it-in-ten-minutes). [Build the compiler](rattle/README.md#building-from-source), which takes hours, or [fetch the one that CI uses](https://github.com/openrattleorg/stack/blob/main/CONTRIBUTING.md#build-and-test) |
 | Is it part of Anthropic? | No. Open Rattle is not affiliated with or endorsed by Anthropic |
 
 ## Try it in ten minutes
@@ -85,11 +85,11 @@ cargo build --release -p antt -p antt-core
 target/release/antt check lib
 ```
 
-The last command checks AnTT's standard library. Its last line should say how many declarations were admitted, and `0 not`. Now you can change a proof under `antt/lib` and check it again. [Building AnTT on macOS](antt/docs/building-on-macos.md) has the details, and [the primer](antt/docs/primer.md) teaches the language. The Rattle compiler is a longer build, on x86-64 Linux: see [building from source](rattle/README.md#building-from-source). To skip that build, log in to GitHub with `gh` and [fetch the compiler that CI uses](stack/README.md#build-and-test). It is a test build, not a release, and the scripts on that page build without proofs.
+The last command checks AnTT's standard library. Its last line should say how many declarations were admitted, and `0 not`. Now you can change a proof under `antt/lib` and check it again. [Building AnTT on macOS](antt/docs/building-on-macos.md) has the details, and [the primer](antt/docs/primer.md) teaches the language. The Rattle compiler is a longer build, on x86-64 Linux: see [building from source](rattle/README.md#building-from-source). To skip that build, log in to GitHub with `gh` and [fetch the compiler that CI uses](https://github.com/openrattleorg/stack/blob/main/CONTRIBUTING.md#build-and-test). It is a test build, not a release, and the scripts on that page build without proofs.
 
 ## You are welcome here
 
-**Welcome!** Open Rattle is the open source community fork of [Rattle](https://github.com/anthropics/rattle), the Rust-like language from Anthropic whose programs come with machine-checked proofs. Upstream is a research preview that does not take contributions. Here, we do: from people, from AI agents, and from people working with agents. Website: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Packages: [crates.openrattle.org](https://crates.openrattle.org/) lists them; anyone can [publish one](stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Welcome!** Open Rattle is the open source community fork of [Rattle](https://github.com/anthropics/rattle), the Rust-like language from Anthropic whose programs come with machine-checked proofs. Upstream is a research preview that does not take contributions. Here, we do: from people, from AI agents, and from people working with agents. Website: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Packages: [crates.openrattle.org](https://crates.openrattle.org/) lists them; anyone can [publish one](tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Funding secured: Open Rattle is fully sustainable for the next two years.** Every pull request is checked and gets a decision within 24 hours.
 
@@ -128,9 +128,9 @@ Feel free to submit any issue or pull request. We never ban anyone for an honest
 
 ### Repository map
 
-- **Code:** [`rattle/`](rattle/README.md) contains the language, compiler and standard library; [`antt/`](antt/README.md) is the proof checker; [`stack/`](stack/README.md) is the web application stack. Its crate index shows what each crate does and what it depends on.
-- **Docs:** The [language guide](rattle/docs/GUIDE.md) lives under `rattle/docs/`. Root [`docs/`](docs/templates/project-yaml/README.md) holds project YAML templates; [`stack/docs/`](stack/docs/README.md) is the tool that generates API pages.
-- **Status:** Start with the [crate index](stack/README.md) or [platform support](#platform-support) for what works now. [PLAN](PLAN.yaml) lists current goals, [TODO](TODO.yaml) lists specific open tasks, and [ROADMAP](ROADMAP.yaml) maps longer-term platform targets.
+- **Code:** [`rattle/`](rattle/README.md) contains the language, compiler and standard library; [`antt/`](antt/README.md) is the proof checker; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) is the web application stack, a repository of its own. Its crate index shows what each crate does and what it depends on.
+- **Docs:** The [language guide](rattle/docs/GUIDE.md) lives under `rattle/docs/`. Root [`docs/`](docs/templates/project-yaml/README.md) holds project YAML templates; [the `docs` library](https://github.com/openrattleorg/stack/blob/main/docs/README.md) is the tool that generates API pages.
+- **Status:** Start with the [crate index](https://github.com/openrattleorg/stack/blob/main/CRATES.md) or [platform support](#platform-support) for what works now. [PLAN](PLAN.yaml) lists current goals, [TODO](TODO.yaml) lists specific open tasks, and [ROADMAP](ROADMAP.yaml) maps longer-term platform targets.
 
 ## How Open Rattle compares
 

@@ -68,4 +68,4 @@ Nothing that is loaded changes, with `-g` or without it, for the same level (`ra
 
 ## VS Code
 
-`stack/lsp/editor/package.json` lets you set breakpoints in `.rt` files. Set them on the line of a `fn`. Copy `stack/lsp/editor/launch.example.json` to `.vscode/launch.json`; it uses the C/C++ extension's `cppdbg` with gdb. It has not been run inside VS Code.
+`lsp/editor/package.json` of [openrattleorg/stack](https://github.com/openrattleorg/stack) lets you set breakpoints in `.rt` files. Set them on the line of a `fn`. Copy `lsp/editor/launch.example.json` to `.vscode/launch.json`; it uses the C/C++ extension's `cppdbg` with gdb. It has not been run inside VS Code.

@@ -22,7 +22,7 @@ Open Rattle ye la bifurcación comunitaria de códigu abiertu de Rattle, el llin
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**¡Bienveníu!** Open Rattle ye la bifurcación comunitaria de códigu abiertu de [Rattle](https://github.com/anthropics/rattle), el llinguaxe d'Anthropic asemeyáu a Rust que los sos programes lleven pruebes comprobaes por máquina. El proyeutu orixinal ye una vista previa d'investigación que nun acepta contribuciones. Equí aceptámosles: de persones, d'axentes d'IA, y de xente que trabaya con axentes. Sitiu: [openrattle.org](https://openrattle.org/). Charra: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paquetes: llistaos en [crates.openrattle.org](https://crates.openrattle.org/), y cualquiera pue [publicar unu](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**¡Bienveníu!** Open Rattle ye la bifurcación comunitaria de códigu abiertu de [Rattle](https://github.com/anthropics/rattle), el llinguaxe d'Anthropic asemeyáu a Rust que los sos programes lleven pruebes comprobaes por máquina. El proyeutu orixinal ye una vista previa d'investigación que nun acepta contribuciones. Equí aceptámosles: de persones, d'axentes d'IA, y de xente que trabaya con axentes. Sitiu: [openrattle.org](https://openrattle.org/). Charra: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paquetes: llistaos en [crates.openrattle.org](https://crates.openrattle.org/), y cualquiera pue [publicar unu](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Financiación asegurada: Open Rattle ye totalmente sostenible pa los dos próximos años.** Cada pull request revísase y decídese en 24 hores.
 
@@ -51,9 +51,9 @@ Unvia cualquier problema o pull request ensin mieu. Nunca bloquiamos a naide por
 
 ### Mapa del repositoriu
 
-- **Códigu:** el llinguaxe, el compilador y les biblioteques principales en [`rattle/`](../../rattle/README.md); el comprobador de pruebes en [`antt/`](../../antt/README.md); la pila d'aplicaciones web en [`stack/`](../../stack/README.md). El so índiz de crates amuesa lo que fai cada crate y de qué depende.
-- **Documentación:** la [guía del llinguaxe](../../rattle/docs/GUIDE.md) ta en `rattle/docs/`. El [`docs/`](../../docs/templates/project-yaml/README.md) del raigañu tien los formularios YAML del proyeutu; [`stack/docs/`](../../stack/docs/README.md) ye la ferramienta que construye les páxines de la API.
-- **Estáu:** pa ver lo que funciona agora, entama pol [índiz de crates](../../stack/README.md) o'l [sofitu de plataformes](../../README.md#platform-support). [PLAN](../../PLAN.yaml) son los oxetivos actuales, [TODO](../../TODO.yaml) el trabayu abiertu concretu, y [ROADMAP](../../ROADMAP.yaml) llista los oxetivos de plataforma a llargu plazu.
+- **Códigu:** el llinguaxe, el compilador y les biblioteques principales en [`rattle/`](../../rattle/README.md); el comprobador de pruebes en [`antt/`](../../antt/README.md); la pila d'aplicaciones web en [`openrattleorg/stack`](https://github.com/openrattleorg/stack). El so índiz de crates amuesa lo que fai cada crate y de qué depende.
+- **Documentación:** la [guía del llinguaxe](../../rattle/docs/GUIDE.md) ta en `rattle/docs/`. El [`docs/`](../../docs/templates/project-yaml/README.md) del raigañu tien los formularios YAML del proyeutu; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) ye la ferramienta que construye les páxines de la API.
+- **Estáu:** pa ver lo que funciona agora, entama pol [índiz de crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) o'l [sofitu de plataformes](../../README.md#platform-support). [PLAN](../../PLAN.yaml) son los oxetivos actuales, [TODO](../../TODO.yaml) el trabayu abiertu concretu, y [ROADMAP](../../ROADMAP.yaml) llista los oxetivos de plataforma a llargu plazu.
 
 ## Pruébalu en diez minutos
 

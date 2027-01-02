@@ -22,7 +22,7 @@ Open Rattle, Rattle-ൻ്റെ ഓപ്പൺ സോഴ്സ് സമൂഹ
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**സ്വാഗതം!** [Rattle](https://github.com/anthropics/rattle)-ൻ്റെ ഓപ്പൺ സോഴ്സ് സമൂഹ ഫോർക്കാണ് Open Rattle; Anthropic-ൻ്റെ ഈ Rust പോലുള്ള ഭാഷയിലെ പ്രോഗ്രാമുകൾ യന്ത്രം പരിശോധിച്ച തെളിവുകളോടെ വരുന്നു. യഥാർത്ഥ പദ്ധതി സംഭാവന സ്വീകരിക്കാത്ത ഗവേഷണ പ്രിവ്യൂ ആണ്. ഞങ്ങൾ സ്വീകരിക്കുന്നു: ആളുകൾ, AI ഏജൻ്റുകൾ, ഏജൻ്റിനൊപ്പം ജോലി ചെയ്യുന്നവർ എന്നിവരിൽ നിന്ന്. വെബ്‌സൈറ്റ്: [openrattle.org](https://openrattle.org/). ചാറ്റ്: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). പാക്കേജുകൾ: [crates.openrattle.org](https://crates.openrattle.org/) അവ പട്ടികപ്പെടുത്തുന്നു; ആർക്കും [സ്വന്തം പാക്കേജ് പ്രസിദ്ധീകരിക്കാം](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**സ്വാഗതം!** [Rattle](https://github.com/anthropics/rattle)-ൻ്റെ ഓപ്പൺ സോഴ്സ് സമൂഹ ഫോർക്കാണ് Open Rattle; Anthropic-ൻ്റെ ഈ Rust പോലുള്ള ഭാഷയിലെ പ്രോഗ്രാമുകൾ യന്ത്രം പരിശോധിച്ച തെളിവുകളോടെ വരുന്നു. യഥാർത്ഥ പദ്ധതി സംഭാവന സ്വീകരിക്കാത്ത ഗവേഷണ പ്രിവ്യൂ ആണ്. ഞങ്ങൾ സ്വീകരിക്കുന്നു: ആളുകൾ, AI ഏജൻ്റുകൾ, ഏജൻ്റിനൊപ്പം ജോലി ചെയ്യുന്നവർ എന്നിവരിൽ നിന്ന്. വെബ്‌സൈറ്റ്: [openrattle.org](https://openrattle.org/). ചാറ്റ്: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). പാക്കേജുകൾ: [crates.openrattle.org](https://crates.openrattle.org/) അവ പട്ടികപ്പെടുത്തുന്നു; ആർക്കും [സ്വന്തം പാക്കേജ് പ്രസിദ്ധീകരിക്കാം](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **ധനസഹായം ഉറപ്പ്: അടുത്ത രണ്ട് വർഷം Open Rattle പൂർണ്ണമായും സുസ്ഥിരം.** ഓരോ pull request-ഉം 24 മണിക്കൂറിനകം അവലോകനം ചെയ്ത് തീരുമാനിക്കുന്നു.
 
@@ -51,9 +51,9 @@ Open Rattle, Rattle-ൻ്റെ ഓപ്പൺ സോഴ്സ് സമൂഹ
 
 ### റിപ്പോസിറ്ററി ഭൂപടം
 
-- **കോഡ്:** [`rattle/`](../../rattle/README.md)-ൽ ഭാഷ, കംപൈലർ, സ്റ്റാൻഡേർഡ് ലൈബ്രറി; [`antt/`](../../antt/README.md) പ്രൂഫ് ചെക്കർ; [`stack/`](../../stack/README.md) വെബ് ആപ്ലിക്കേഷൻ സ്റ്റാക്ക്. അതിൻ്റെ crates സൂചിക ഓരോന്നും എന്ത് ചെയ്യുന്നു, എന്തിനെ ആശ്രയിക്കുന്നു എന്ന് കാണിക്കുന്നു.
-- **ഡോക്യുമെൻ്റേഷൻ:** [ഭാഷാ ഗൈഡുകൾ](../../rattle/docs/GUIDE.md) `rattle/docs/`-ലാണ്. റൂട്ടിലെ [`docs/`](../../docs/templates/project-yaml/README.md)-ൽ പദ്ധതിയുടെ YAML ടെംപ്ലേറ്റുകൾ; [`stack/docs/`](../../stack/docs/README.md) API പേജുകൾ സൃഷ്ടിക്കുന്ന ഉപകരണം.
-- **സ്ഥിതി:** ഇന്ന് എന്ത് പ്രവർത്തിക്കുന്നു എന്നറിയാൻ [crates സൂചിക](../../stack/README.md) അല്ലെങ്കിൽ [പ്ലാറ്റ്‌ഫോം പിന്തുണ](../../README.md#platform-support) നോക്കുക. [PLAN](../../PLAN.yaml) നിലവിലെ ലക്ഷ്യങ്ങളും, [TODO](../../TODO.yaml) ബാക്കിയുള്ള പ്രത്യേക ജോലികളും, [ROADMAP](../../ROADMAP.yaml) ദീർഘകാല പ്ലാറ്റ്‌ഫോം ലക്ഷ്യങ്ങളും പട്ടികപ്പെടുത്തുന്നു.
+- **കോഡ്:** [`rattle/`](../../rattle/README.md)-ൽ ഭാഷ, കംപൈലർ, സ്റ്റാൻഡേർഡ് ലൈബ്രറി; [`antt/`](../../antt/README.md) പ്രൂഫ് ചെക്കർ; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) വെബ് ആപ്ലിക്കേഷൻ സ്റ്റാക്ക്. അതിൻ്റെ crates സൂചിക ഓരോന്നും എന്ത് ചെയ്യുന്നു, എന്തിനെ ആശ്രയിക്കുന്നു എന്ന് കാണിക്കുന്നു.
+- **ഡോക്യുമെൻ്റേഷൻ:** [ഭാഷാ ഗൈഡുകൾ](../../rattle/docs/GUIDE.md) `rattle/docs/`-ലാണ്. റൂട്ടിലെ [`docs/`](../../docs/templates/project-yaml/README.md)-ൽ പദ്ധതിയുടെ YAML ടെംപ്ലേറ്റുകൾ; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) API പേജുകൾ സൃഷ്ടിക്കുന്ന ഉപകരണം.
+- **സ്ഥിതി:** ഇന്ന് എന്ത് പ്രവർത്തിക്കുന്നു എന്നറിയാൻ [crates സൂചിക](https://github.com/openrattleorg/stack/blob/main/CRATES.md) അല്ലെങ്കിൽ [പ്ലാറ്റ്‌ഫോം പിന്തുണ](../../README.md#platform-support) നോക്കുക. [PLAN](../../PLAN.yaml) നിലവിലെ ലക്ഷ്യങ്ങളും, [TODO](../../TODO.yaml) ബാക്കിയുള്ള പ്രത്യേക ജോലികളും, [ROADMAP](../../ROADMAP.yaml) ദീർഘകാല പ്ലാറ്റ്‌ഫോം ലക്ഷ്യങ്ങളും പട്ടികപ്പെടുത്തുന്നു.
 
 ## പത്ത് മിനിറ്റിൽ പരീക്ഷിക്കൂ
 

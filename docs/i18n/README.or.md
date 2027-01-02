@@ -22,7 +22,7 @@ Open Rattle ହେଉଛି Rattle ର ମୁକ୍ତ ଉତ୍ସ ସମ୍ପ
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**ସ୍ୱାଗତ!** Open Rattle ହେଉଛି [Rattle](https://github.com/anthropics/rattle) ର ମୁକ୍ତ ଉତ୍ସ ସମ୍ପ୍ରଦାୟ ଫର୍କ, Anthropic ର Rust ପରି ଭାଷା ଯାହାର ପ୍ରୋଗ୍ରାମଗୁଡ଼ିକ ଯନ୍ତ୍ର ଦ୍ୱାରା ଯାଞ୍ଚ ହୋଇଥିବା ପ୍ରମାଣ ବହନ କରେ। ମୂଳ ପ୍ରକଳ୍ପ ଅବଦାନ ଗ୍ରହଣ କରୁନଥିବା ଏକ ଗବେଷଣା ପୂର୍ବାବଲୋକନ। ଆମେ ଏଠାରେ ଗ୍ରହଣ କରୁ: ମଣିଷଙ୍କଠାରୁ, AI ଏଜେଣ୍ଟଙ୍କଠାରୁ, ଓ ଏଜେଣ୍ଟ ସହିତ କାମ କରୁଥିବା ଲୋକଙ୍କଠାରୁ। ସାଇଟ: [openrattle.org](https://openrattle.org/)। ଚାଟ: [Discord](https://discord.gg/gbQxNXMdR2)। Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/)। ପ୍ୟାକେଜ: [crates.openrattle.org](https://crates.openrattle.org/) ରେ ତାଲିକାଭୁକ୍ତ, ଓ ଯେକେହି [ଗୋଟିଏ ପ୍ରକାଶ](../../stack/cargo-rattle/GUIDE.md#publish-a-package) କରିପାରିବେ।
+**ସ୍ୱାଗତ!** Open Rattle ହେଉଛି [Rattle](https://github.com/anthropics/rattle) ର ମୁକ୍ତ ଉତ୍ସ ସମ୍ପ୍ରଦାୟ ଫର୍କ, Anthropic ର Rust ପରି ଭାଷା ଯାହାର ପ୍ରୋଗ୍ରାମଗୁଡ଼ିକ ଯନ୍ତ୍ର ଦ୍ୱାରା ଯାଞ୍ଚ ହୋଇଥିବା ପ୍ରମାଣ ବହନ କରେ। ମୂଳ ପ୍ରକଳ୍ପ ଅବଦାନ ଗ୍ରହଣ କରୁନଥିବା ଏକ ଗବେଷଣା ପୂର୍ବାବଲୋକନ। ଆମେ ଏଠାରେ ଗ୍ରହଣ କରୁ: ମଣିଷଙ୍କଠାରୁ, AI ଏଜେଣ୍ଟଙ୍କଠାରୁ, ଓ ଏଜେଣ୍ଟ ସହିତ କାମ କରୁଥିବା ଲୋକଙ୍କଠାରୁ। ସାଇଟ: [openrattle.org](https://openrattle.org/)। ଚାଟ: [Discord](https://discord.gg/gbQxNXMdR2)। Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/)। ପ୍ୟାକେଜ: [crates.openrattle.org](https://crates.openrattle.org/) ରେ ତାଲିକାଭୁକ୍ତ, ଓ ଯେକେହି [ଗୋଟିଏ ପ୍ରକାଶ](../../tools/cargo-rattle/GUIDE.md#publish-a-package) କରିପାରିବେ।
 
 **ପାଣ୍ଠି ସୁରକ୍ଷିତ: Open Rattle ଆସନ୍ତା ଦୁଇ ବର୍ଷ ପାଇଁ ସମ୍ପୂର୍ଣ୍ଣ ସ୍ଥାୟୀ।** ପ୍ରତ୍ୟେକ pull request 24 ଘଣ୍ଟା ମଧ୍ୟରେ ସମୀକ୍ଷା ହୋଇ ନିଷ୍ପତ୍ତି ନିଆଯାଏ।
 
@@ -51,9 +51,9 @@ Open Rattle ହେଉଛି Rattle ର ମୁକ୍ତ ଉତ୍ସ ସମ୍ପ
 
 ### ରିପୋଜିଟୋରୀ ମାନଚିତ୍ର
 
-- **କୋଡ:** ଭାଷା, କମ୍ପାଇଲର ଓ ମୂଳ ଲାଇବ୍ରେରୀ [`rattle/`](../../rattle/README.md) ରେ; ପ୍ରମାଣ ଯାଞ୍ଚକାରୀ [`antt/`](../../antt/README.md) ରେ; ୱେବ ଆପ୍ଲିକେସନ ଷ୍ଟାକ [`stack/`](../../stack/README.md) ରେ। ଏହାର crate ସୂଚୀ ପ୍ରତ୍ୟେକ crate କ'ଣ କରେ ଓ କାହା ଉପରେ ନିର୍ଭର କରେ ଦେଖାଏ।
-- **ନଥି:** [ଭାଷା ଗାଇଡ](../../rattle/docs/GUIDE.md) `rattle/docs/` ରେ ଅଛି। ମୂଳ [`docs/`](../../docs/templates/project-yaml/README.md) ପ୍ରକଳ୍ପର YAML ଫର୍ମ ରଖେ; [`stack/docs/`](../../stack/docs/README.md) ହେଉଛି API ପୃଷ୍ଠା ନିର୍ମାଣ କରୁଥିବା ଟୁଲ।
-- **ସ୍ଥିତି:** ଏବେ କ'ଣ କାମ କରେ ଜାଣିବାକୁ [crate ସୂଚୀ](../../stack/README.md) କିମ୍ବା [ପ୍ଲାଟଫର୍ମ ସମର୍ଥନ](../../README.md#platform-support) ରୁ ଆରମ୍ଭ କରନ୍ତୁ। [PLAN](../../PLAN.yaml) ବର୍ତ୍ତମାନର ଲକ୍ଷ୍ୟ, [TODO](../../TODO.yaml) ନିର୍ଦ୍ଦିଷ୍ଟ ଖୋଲା କାମ, ଓ [ROADMAP](../../ROADMAP.yaml) ଦୀର୍ଘମିଆଦୀ ପ୍ଲାଟଫର୍ମ ଲକ୍ଷ୍ୟ ତାଲିକା କରେ।
+- **କୋଡ:** ଭାଷା, କମ୍ପାଇଲର ଓ ମୂଳ ଲାଇବ୍ରେରୀ [`rattle/`](../../rattle/README.md) ରେ; ପ୍ରମାଣ ଯାଞ୍ଚକାରୀ [`antt/`](../../antt/README.md) ରେ; ୱେବ ଆପ୍ଲିକେସନ ଷ୍ଟାକ [`openrattleorg/stack`](https://github.com/openrattleorg/stack) ରେ। ଏହାର crate ସୂଚୀ ପ୍ରତ୍ୟେକ crate କ'ଣ କରେ ଓ କାହା ଉପରେ ନିର୍ଭର କରେ ଦେଖାଏ।
+- **ନଥି:** [ଭାଷା ଗାଇଡ](../../rattle/docs/GUIDE.md) `rattle/docs/` ରେ ଅଛି। ମୂଳ [`docs/`](../../docs/templates/project-yaml/README.md) ପ୍ରକଳ୍ପର YAML ଫର୍ମ ରଖେ; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) ହେଉଛି API ପୃଷ୍ଠା ନିର୍ମାଣ କରୁଥିବା ଟୁଲ।
+- **ସ୍ଥିତି:** ଏବେ କ'ଣ କାମ କରେ ଜାଣିବାକୁ [crate ସୂଚୀ](https://github.com/openrattleorg/stack/blob/main/CRATES.md) କିମ୍ବା [ପ୍ଲାଟଫର୍ମ ସମର୍ଥନ](../../README.md#platform-support) ରୁ ଆରମ୍ଭ କରନ୍ତୁ। [PLAN](../../PLAN.yaml) ବର୍ତ୍ତମାନର ଲକ୍ଷ୍ୟ, [TODO](../../TODO.yaml) ନିର୍ଦ୍ଦିଷ୍ଟ ଖୋଲା କାମ, ଓ [ROADMAP](../../ROADMAP.yaml) ଦୀର୍ଘମିଆଦୀ ପ୍ଲାଟଫର୍ମ ଲକ୍ଷ୍ୟ ତାଲିକା କରେ।
 
 ## ଦଶ ମିନିଟରେ ଚେଷ୍ଟା କରନ୍ତୁ
 

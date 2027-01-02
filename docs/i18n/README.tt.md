@@ -22,7 +22,7 @@ Open Rattle — Rattle'ның ачык кодлы җәмгыять форкы; R
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Рәхим итегез!** Open Rattle — [Rattle](https://github.com/anthropics/rattle)'ның ачык кодлы җәмгыять форкы; Rattle — Anthropic'ның Rust'ка охшаган теле, аның программалары машина тикшергән исбатлаулар йөртә. Асыл проект — өлеш кертүләрне кабул итми торган тикшеренү алдан карау. Монда без аларны кабул итәбез: кешеләрдән, AI агентларыннан һәм агентлар белән эшләүче кешеләрдән. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Пакетлар: [crates.openrattle.org](https://crates.openrattle.org/)'та саналган, һәм теләсә кем [берсен бастыра](../../stack/cargo-rattle/GUIDE.md#publish-a-package) ала.
+**Рәхим итегез!** Open Rattle — [Rattle](https://github.com/anthropics/rattle)'ның ачык кодлы җәмгыять форкы; Rattle — Anthropic'ның Rust'ка охшаган теле, аның программалары машина тикшергән исбатлаулар йөртә. Асыл проект — өлеш кертүләрне кабул итми торган тикшеренү алдан карау. Монда без аларны кабул итәбез: кешеләрдән, AI агентларыннан һәм агентлар белән эшләүче кешеләрдән. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Пакетлар: [crates.openrattle.org](https://crates.openrattle.org/)'та саналган, һәм теләсә кем [берсен бастыра](../../tools/cargo-rattle/GUIDE.md#publish-a-package) ала.
 
 **Финанслау тәэмин ителгән: Open Rattle киләсе ике елга тулысынча тотрыклы.** Һәр pull request 24 сәгать эчендә карала һәм хәл ителә.
 
@@ -51,9 +51,9 @@ Open Rattle — Rattle'ның ачык кодлы җәмгыять форкы; R
 
 ### Репозиторий картасы
 
-- **Код:** тел, компилятор һәм төп китапханәләр [`rattle/`](../../rattle/README.md)'да; исбатлау тикшерүчесе [`antt/`](../../antt/README.md)'та; веб-кушымталар стегы [`stack/`](../../stack/README.md)'та. Аның crate индексы һәр crate'ның нәрсә эшләвен һәм нәрсәгә бәйле икәнен күрсәтә.
-- **Документлар:** [тел кулланмасы](../../rattle/docs/GUIDE.md) `rattle/docs/`'та. Тамыр [`docs/`](../../docs/templates/project-yaml/README.md)'ында проектның YAML формалары бар; [`stack/docs/`](../../stack/docs/README.md) — API битләрен төзи торган корал.
-- **Торыш:** хәзер нәрсә эшләгәнен күрү өчен [crate индексы](../../stack/README.md)ннан яки [платформа ярдәме](../../README.md#platform-support)ннән башлагыз. [PLAN](../../PLAN.yaml) — хәзерге максатлар, [TODO](../../TODO.yaml) — конкрет ачык эш, ә [ROADMAP](../../ROADMAP.yaml) озак вакытлы платформа максатларын саный.
+- **Код:** тел, компилятор һәм төп китапханәләр [`rattle/`](../../rattle/README.md)'да; исбатлау тикшерүчесе [`antt/`](../../antt/README.md)'та; веб-кушымталар стегы [`openrattleorg/stack`](https://github.com/openrattleorg/stack)'та. Аның crate индексы һәр crate'ның нәрсә эшләвен һәм нәрсәгә бәйле икәнен күрсәтә.
+- **Документлар:** [тел кулланмасы](../../rattle/docs/GUIDE.md) `rattle/docs/`'та. Тамыр [`docs/`](../../docs/templates/project-yaml/README.md)'ында проектның YAML формалары бар; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) — API битләрен төзи торган корал.
+- **Торыш:** хәзер нәрсә эшләгәнен күрү өчен [crate индексы](https://github.com/openrattleorg/stack/blob/main/CRATES.md)ннан яки [платформа ярдәме](../../README.md#platform-support)ннән башлагыз. [PLAN](../../PLAN.yaml) — хәзерге максатлар, [TODO](../../TODO.yaml) — конкрет ачык эш, ә [ROADMAP](../../ROADMAP.yaml) озак вакытлы платформа максатларын саный.
 
 ## Ун минутта сынап карагыз
 

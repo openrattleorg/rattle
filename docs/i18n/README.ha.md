@@ -22,7 +22,7 @@ Open Rattle reshen al'umma ne na Rattle mai buɗaɗɗen tushe, harshen shirye-sh
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Barka da zuwa!** Open Rattle reshen al'umma ne mai buɗaɗɗen tushe daga [Rattle](https://github.com/anthropics/rattle), harshen Anthropic mai kama da Rust wanda shirye-shiryensa ke ɗauke da hujjoji da na'ura ke tantancewa. Upstream samfotin bincike ne da ba ya karɓar gudummawa. Mu muna karɓa a nan: daga mutane, daga wakilan AI, da daga mutanen da ke aiki da wakilai. Shafin yanar gizo: [openrattle.org](https://openrattle.org/). Hira: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Fakitoci: [crates.openrattle.org](https://crates.openrattle.org/) yana jera su, kuma kowa zai iya [wallafa ɗaya](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Barka da zuwa!** Open Rattle reshen al'umma ne mai buɗaɗɗen tushe daga [Rattle](https://github.com/anthropics/rattle), harshen Anthropic mai kama da Rust wanda shirye-shiryensa ke ɗauke da hujjoji da na'ura ke tantancewa. Upstream samfotin bincike ne da ba ya karɓar gudummawa. Mu muna karɓa a nan: daga mutane, daga wakilan AI, da daga mutanen da ke aiki da wakilai. Shafin yanar gizo: [openrattle.org](https://openrattle.org/). Hira: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Fakitoci: [crates.openrattle.org](https://crates.openrattle.org/) yana jera su, kuma kowa zai iya [wallafa ɗaya](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **An tabbatar da tallafin kuɗi: Open Rattle yana da cikakken kwanciyar hankali na shekaru biyu masu zuwa.** Ana duba kowace buƙatar pull kuma a yanke shawara cikin awa 24.
 
@@ -51,9 +51,9 @@ Kada ka yi jinkirin aika kowane issue ko buƙatar pull. Ba mu toshe kowa saboda 
 
 ### Taswirar ma'ajiya
 
-- **Lamba:** harshen, compiler da ɗakin karatu na yau da kullum suna cikin [`rattle/`](../../rattle/README.md); mai tantance hujja a [`antt/`](../../antt/README.md); tarin manhajojin yanar gizo a [`stack/`](../../stack/README.md). Fihirisar crate ɗinsa tana nuna abin da kowane crate ke yi da abin da ya dogara a kai.
-- **Takardu:** [jagorar harshe](../../rattle/docs/GUIDE.md) tana cikin `rattle/docs/`. Tushen [`docs/`](../../docs/templates/project-yaml/README.md) yana ɗauke da samfuran YAML na aikin; [`stack/docs/`](../../stack/docs/README.md) kayan aiki ne da ke samar da shafukan API.
-- **Matsayi:** fara da [fihirisar crate](../../stack/README.md) ko [tallafin dandali](../../README.md#platform-support) don ganin abin da ke aiki yanzu. [PLAN](../../PLAN.yaml) yana jera manufofin yanzu, [TODO](../../TODO.yaml) takamaiman ayyuka da ke buɗe, da [ROADMAP](../../ROADMAP.yaml) manufofin dandali na dogon lokaci.
+- **Lamba:** harshen, compiler da ɗakin karatu na yau da kullum suna cikin [`rattle/`](../../rattle/README.md); mai tantance hujja a [`antt/`](../../antt/README.md); tarin manhajojin yanar gizo a [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Fihirisar crate ɗinsa tana nuna abin da kowane crate ke yi da abin da ya dogara a kai.
+- **Takardu:** [jagorar harshe](../../rattle/docs/GUIDE.md) tana cikin `rattle/docs/`. Tushen [`docs/`](../../docs/templates/project-yaml/README.md) yana ɗauke da samfuran YAML na aikin; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) kayan aiki ne da ke samar da shafukan API.
+- **Matsayi:** fara da [fihirisar crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ko [tallafin dandali](../../README.md#platform-support) don ganin abin da ke aiki yanzu. [PLAN](../../PLAN.yaml) yana jera manufofin yanzu, [TODO](../../TODO.yaml) takamaiman ayyuka da ke buɗe, da [ROADMAP](../../ROADMAP.yaml) manufofin dandali na dogon lokaci.
 
 ## Gwada shi cikin minti goma
 

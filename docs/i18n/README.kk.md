@@ -22,7 +22,7 @@ Open Rattle — Rattle-дің ашық кодты қауымдастық fork-ы
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Қош келдіңіз!** Open Rattle — [Rattle](https://github.com/anthropics/rattle)-дің ашық кодты қауымдастық fork-ы; Rattle — Anthropic-тің Rust тәрізді тілі, оның бағдарламалары машина тексерген дәлелдемелермен келеді. Upstream — үлес қабылдамайтын зерттеу алдын ала нұсқасы. Мұнда біз қабылдаймыз: адамдардан, AI агенттерінен және агенттермен жұмыс істейтін адамдардан. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Пакеттер: [crates.openrattle.org](https://crates.openrattle.org/) оларды тізеді; кез келген адам [жариялай алады](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Қош келдіңіз!** Open Rattle — [Rattle](https://github.com/anthropics/rattle)-дің ашық кодты қауымдастық fork-ы; Rattle — Anthropic-тің Rust тәрізді тілі, оның бағдарламалары машина тексерген дәлелдемелермен келеді. Upstream — үлес қабылдамайтын зерттеу алдын ала нұсқасы. Мұнда біз қабылдаймыз: адамдардан, AI агенттерінен және агенттермен жұмыс істейтін адамдардан. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Пакеттер: [crates.openrattle.org](https://crates.openrattle.org/) оларды тізеді; кез келген адам [жариялай алады](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Қаржыландыру қамтамасыз етілген: Open Rattle келесі екі жылға толық тұрақты.** Әр pull request тексеріліп, 24 сағат ішінде шешім алады.
 
@@ -51,9 +51,9 @@ Open Rattle — Rattle-дің ашық кодты қауымдастық fork-ы
 
 ### Репозиторий картасы
 
-- **Код:** [`rattle/`](../../rattle/README.md) тілді, компиляторды және standard library-ді қамтиды; [`antt/`](../../antt/README.md) — proof checker; [`stack/`](../../stack/README.md) — веб қолданба stack-і. Оның crate индексі әр crate не істейтінін және неге тәуелді екенін көрсетеді.
-- **Құжаттар:** [тіл нұсқаулығы](../../rattle/docs/GUIDE.md) `rattle/docs/` астында. Түбірдегі [`docs/`](../../docs/templates/project-yaml/README.md) жобаның YAML үлгілерін сақтайды; [`stack/docs/`](../../stack/docs/README.md) — API беттерін жасайтын құрал.
-- **Күйі:** қазір не жұмыс істейтінін білу үшін [crate индексінен](../../stack/README.md) немесе [платформа қолдауынан](../../README.md#platform-support) бастаңыз. [PLAN](../../PLAN.yaml) ағымдағы мақсаттарды, [TODO](../../TODO.yaml) нақты ашық тапсырмаларды тізеді, ал [ROADMAP](../../ROADMAP.yaml) ұзақ мерзімді платформа нысаналарын көрсетеді.
+- **Код:** [`rattle/`](../../rattle/README.md) тілді, компиляторды және standard library-ді қамтиды; [`antt/`](../../antt/README.md) — proof checker; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) — веб қолданба stack-і. Оның crate индексі әр crate не істейтінін және неге тәуелді екенін көрсетеді.
+- **Құжаттар:** [тіл нұсқаулығы](../../rattle/docs/GUIDE.md) `rattle/docs/` астында. Түбірдегі [`docs/`](../../docs/templates/project-yaml/README.md) жобаның YAML үлгілерін сақтайды; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) — API беттерін жасайтын құрал.
+- **Күйі:** қазір не жұмыс істейтінін білу үшін [crate индексінен](https://github.com/openrattleorg/stack/blob/main/CRATES.md) немесе [платформа қолдауынан](../../README.md#platform-support) бастаңыз. [PLAN](../../PLAN.yaml) ағымдағы мақсаттарды, [TODO](../../TODO.yaml) нақты ашық тапсырмаларды тізеді, ал [ROADMAP](../../ROADMAP.yaml) ұзақ мерзімді платформа нысаналарын көрсетеді.
 
 ## Он минутта байқап көріңіз
 

@@ -24,7 +24,7 @@ Open Rattle د Rattle د خلاصې سرچینې ټولنیز فورک دی، چ
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**ښه راغلاست!** Open Rattle د [Rattle](https://github.com/anthropics/rattle) د خلاصې سرچینې ټولنیز فورک دی، چې د Anthropic د Rust په څېر ژبه ده او پروګرامونه یې د ماشین لخوا کتل شوي ثبوتونه لري. اصلي پروژه د څېړنې مخکتنه ده چې ونډې نه مني. موږ یې دلته منو: له انسانانو، له AI اجنټانو، او له هغو خلکو چې له اجنټ سره کار کوي. سایټ: [openrattle.org](https://openrattle.org/). چیټ: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). بستې: [crates.openrattle.org](https://crates.openrattle.org/) یې لیست کوي، او هر څوک [یوه خپروولی](../../stack/cargo-rattle/GUIDE.md#publish-a-package) شي.
+**ښه راغلاست!** Open Rattle د [Rattle](https://github.com/anthropics/rattle) د خلاصې سرچینې ټولنیز فورک دی، چې د Anthropic د Rust په څېر ژبه ده او پروګرامونه یې د ماشین لخوا کتل شوي ثبوتونه لري. اصلي پروژه د څېړنې مخکتنه ده چې ونډې نه مني. موږ یې دلته منو: له انسانانو، له AI اجنټانو، او له هغو خلکو چې له اجنټ سره کار کوي. سایټ: [openrattle.org](https://openrattle.org/). چیټ: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). بستې: [crates.openrattle.org](https://crates.openrattle.org/) یې لیست کوي، او هر څوک [یوه خپروولی](../../tools/cargo-rattle/GUIDE.md#publish-a-package) شي.
 
 **تمویل خوندي: Open Rattle د راتلونکو دوو کلونو لپاره بشپړ باثباته دی.** هره pull request په 24 ساعتونو کې کتل کیږي او پرېکړه پرې کیږي.
 
@@ -53,9 +53,9 @@ Open Rattle د Rattle د خلاصې سرچینې ټولنیز فورک دی، چ
 
 ### د ریپوزیټورۍ نقشه
 
-- **کوډ:** ژبه، کمپایلر او اصلي کتابتون په [`rattle/`](../../rattle/README.md) کې دي؛ د ثبوت کتونکی په [`antt/`](../../antt/README.md) کې؛ د ویب اپلیکیشن سټیک په [`stack/`](../../stack/README.md) کې. د crate فهرست یې ښيي چې هر crate څه کوي او په څه تکیه لري.
-- **اسناد:** د [ژبې لارښود](../../rattle/docs/GUIDE.md) په `rattle/docs/` کې دی. ریښه [`docs/`](../../docs/templates/project-yaml/README.md) د پروژې YAML کېنډۍ لري؛ [`stack/docs/`](../../stack/docs/README.md) هغه وسیله ده چې API پاڼې جوړوي.
-- **حالت:** له [crate فهرست](../../stack/README.md) یا [د پلاتفارم ملاتړ](../../README.md#platform-support) پیل وکړئ د هغه څه لپاره چې اوس کار کوي. [PLAN](../../PLAN.yaml) اوسنۍ موخې لیست کوي، [TODO](../../TODO.yaml) مشخص خلاص کارونه، او [ROADMAP](../../ROADMAP.yaml) اوږدمهاله پلاتفارم موخې.
+- **کوډ:** ژبه، کمپایلر او اصلي کتابتون په [`rattle/`](../../rattle/README.md) کې دي؛ د ثبوت کتونکی په [`antt/`](../../antt/README.md) کې؛ د ویب اپلیکیشن سټیک په [`openrattleorg/stack`](https://github.com/openrattleorg/stack) کې. د crate فهرست یې ښيي چې هر crate څه کوي او په څه تکیه لري.
+- **اسناد:** د [ژبې لارښود](../../rattle/docs/GUIDE.md) په `rattle/docs/` کې دی. ریښه [`docs/`](../../docs/templates/project-yaml/README.md) د پروژې YAML کېنډۍ لري؛ [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) هغه وسیله ده چې API پاڼې جوړوي.
+- **حالت:** له [crate فهرست](https://github.com/openrattleorg/stack/blob/main/CRATES.md) یا [د پلاتفارم ملاتړ](../../README.md#platform-support) پیل وکړئ د هغه څه لپاره چې اوس کار کوي. [PLAN](../../PLAN.yaml) اوسنۍ موخې لیست کوي، [TODO](../../TODO.yaml) مشخص خلاص کارونه، او [ROADMAP](../../ROADMAP.yaml) اوږدمهاله پلاتفارم موخې.
 
 ## په لسو دقیقو کې یې وآزمایئ
 

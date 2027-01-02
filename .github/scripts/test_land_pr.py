@@ -403,15 +403,15 @@ class Landing(unittest.TestCase):
         self.git("push", "-q", "origin", "main")
 
     def test_rows_that_both_sides_add_need_no_person(self):
-        """cloud-save waited five hours for one row beside another."""
-        self.both_change("stack/test.sh", "a\nz\n", "a\nmine\nz\n", "a\nyours\nz\n")
+        """A pull request waited five hours for one row beside another."""
+        self.both_change("NAMING.yaml", "a\nz\n", "a\nmine\nz\n", "a\nyours\nz\n")
         out, merges = self.land(green="all")
         self.assertEqual((out.returncode, len(merges)), (0, 1), out.stderr)
         self.git("fetch", "-q", "origin", "topic")
-        self.assertEqual(self.git("show", "FETCH_HEAD:stack/test.sh"), "a\nmine\nyours\nz")
+        self.assertEqual(self.git("show", "FETCH_HEAD:NAMING.yaml"), "a\nmine\nyours\nz")
 
     def test_a_row_that_both_sides_change_waits_for_a_person(self):
-        self.both_change("stack/test.sh", "a\nz\n", "mine\nz\n", "yours\nz\n")
+        self.both_change("NAMING.yaml", "a\nz\n", "mine\nz\n", "yours\nz\n")
         out, merges = self.land(green="all")
         self.assertEqual((merges, out.returncode), ([], 1), out.stderr)
         self.assertIn("resolve these by hand", out.stderr)
@@ -461,7 +461,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("the page goes out", out.stdout)
 
-    def test_a_stack_only_pr_ignores_a_dispatched_landing_run(self):
+    def test_a_pr_without_antt_code_ignores_a_dispatched_landing_run(self):
         landing = ('[{"id": 9, "event": "workflow_dispatch", "path": ".github/workflows/landing.yml",'
                    ' "status": "completed", "conclusion": "skipped", "run_started_at": "2026-12-24T08:00:00Z"}]')
         out, merges = self.land(green="all", RUNS=landing)

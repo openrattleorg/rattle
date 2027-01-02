@@ -22,7 +22,7 @@ Open Rattle Rattle-ren kode irekiko komunitate-fork bat da, Rust-en antzeko prog
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Ongi etorri!** Open Rattle [Rattle](https://github.com/anthropics/rattle)-ren kode irekiko komunitate-fork bat da, Anthropic-en Rust-en antzeko lengoaia, zeinaren programek makinaz egiaztatutako frogak dakartzaten. Upstream ikerketa-aurrebista bat da eta ez du ekarpenik onartzen. Hemen onartzen ditugu: pertsonenak, AA agenteenak eta agenteekin lan egiten duten pertsonenak. Webgunea: [openrattle.org](https://openrattle.org/). Txata: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketeak: [crates.openrattle.org](https://crates.openrattle.org/)-k zerrendatzen ditu, eta edonork [argitara dezake bat](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Ongi etorri!** Open Rattle [Rattle](https://github.com/anthropics/rattle)-ren kode irekiko komunitate-fork bat da, Anthropic-en Rust-en antzeko lengoaia, zeinaren programek makinaz egiaztatutako frogak dakartzaten. Upstream ikerketa-aurrebista bat da eta ez du ekarpenik onartzen. Hemen onartzen ditugu: pertsonenak, AA agenteenak eta agenteekin lan egiten duten pertsonenak. Webgunea: [openrattle.org](https://openrattle.org/). Txata: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketeak: [crates.openrattle.org](https://crates.openrattle.org/)-k zerrendatzen ditu, eta edonork [argitara dezake bat](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Finantzaketa ziurtatuta dago: Open Rattle guztiz egonkorra da hurrengo bi urteetarako.** Pull request bakoitza 24 orduren barruan begiratu eta erabakitzen da.
 
@@ -51,9 +51,9 @@ Ez izan zalantzarik edozein issue edo pull request bidaltzeko. Ez dugu inor blok
 
 ### Biltegiaren mapa
 
-- **Kodea:** lengoaia, konpiladorea eta liburutegi estandarra [`rattle/`](../../rattle/README.md)-n daude; froga-egiaztatzailea [`antt/`](../../antt/README.md)-n; web aplikazioen pila [`stack/`](../../stack/README.md)-n. Haren crate-indizeak erakusten du crate bakoitzak zer egiten duen eta zeren mende dagoen.
-- **Dokumentuak:** [lengoaiaren gida](../../rattle/docs/GUIDE.md) `rattle/docs/`-n dago. Erroko [`docs/`](../../docs/templates/project-yaml/README.md)-k proiektuaren YAML txantiloiak gordetzen ditu; [`stack/docs/`](../../stack/docs/README.md) API orriak sortzen dituen tresna da.
-- **Egoera:** hasi [crate-indizetik](../../stack/README.md) edo [plataforma-euskarritik](../../README.md#platform-support) orain zer dabilen ikusteko. [PLAN](../../PLAN.yaml)-ek uneko helburuak zerrendatzen ditu, [TODO](../../TODO.yaml)-k zeregin ireki zehatzak, eta [ROADMAP](../../ROADMAP.yaml)-ek epe luzeko plataforma-helburuak.
+- **Kodea:** lengoaia, konpiladorea eta liburutegi estandarra [`rattle/`](../../rattle/README.md)-n daude; froga-egiaztatzailea [`antt/`](../../antt/README.md)-n; web aplikazioen pila [`openrattleorg/stack`](https://github.com/openrattleorg/stack)-n. Haren crate-indizeak erakusten du crate bakoitzak zer egiten duen eta zeren mende dagoen.
+- **Dokumentuak:** [lengoaiaren gida](../../rattle/docs/GUIDE.md) `rattle/docs/`-n dago. Erroko [`docs/`](../../docs/templates/project-yaml/README.md)-k proiektuaren YAML txantiloiak gordetzen ditu; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) API orriak sortzen dituen tresna da.
+- **Egoera:** hasi [crate-indizetik](https://github.com/openrattleorg/stack/blob/main/CRATES.md) edo [plataforma-euskarritik](../../README.md#platform-support) orain zer dabilen ikusteko. [PLAN](../../PLAN.yaml)-ek uneko helburuak zerrendatzen ditu, [TODO](../../TODO.yaml)-k zeregin ireki zehatzak, eta [ROADMAP](../../ROADMAP.yaml)-ek epe luzeko plataforma-helburuak.
 
 ## Probatu hamar minututan
 

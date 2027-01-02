@@ -22,7 +22,7 @@ Ang Open Rattle mao ang open source nga fork sa komunidad sa Rattle, usa ka pinu
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Maayong pag-abot!** Ang Open Rattle mao ang open source nga fork sa komunidad sa [Rattle](https://github.com/anthropics/rattle), ang pinulongan sa Anthropic nga sama sa Rust kansang mga programa nagdala og mga pruweba nga gisusi sa makina. Ang upstream nga proyekto usa ka research preview nga dili modawat og mga amot. Kami modawat dinhi: gikan sa mga tawo, gikan sa mga AI agent, ug gikan sa mga tawo nga nagtrabaho uban sa agent. Site: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Mga pakete: [crates.openrattle.org](https://crates.openrattle.org/) naglista niini, ug bisan kinsa [makapublish og usa](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Maayong pag-abot!** Ang Open Rattle mao ang open source nga fork sa komunidad sa [Rattle](https://github.com/anthropics/rattle), ang pinulongan sa Anthropic nga sama sa Rust kansang mga programa nagdala og mga pruweba nga gisusi sa makina. Ang upstream nga proyekto usa ka research preview nga dili modawat og mga amot. Kami modawat dinhi: gikan sa mga tawo, gikan sa mga AI agent, ug gikan sa mga tawo nga nagtrabaho uban sa agent. Site: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Mga pakete: [crates.openrattle.org](https://crates.openrattle.org/) naglista niini, ug bisan kinsa [makapublish og usa](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Segurado ang pondo: lig-on kaayo ang Open Rattle alang sa sunod nga duha ka tuig.** Ang matag pull request ma-review ug madesisyonan sulod sa 24 oras.
 
@@ -51,9 +51,9 @@ Ayaw pagduhaduha sa pagpadala og bisan unsang issue o pull request. Wala kami mo
 
 ### Mapa sa repositoryo
 
-- **Code:** ang pinulongan, compiler ug core library anaa sa [`rattle/`](../../rattle/README.md); ang proof checker sa [`antt/`](../../antt/README.md); ang web application stack sa [`stack/`](../../stack/README.md). Ang crate index niini nagpakita kung unsa ang buhat sa matag crate ug unsa ang gisaligan niini.
-- **Dokumentasyon:** ang [giya sa pinulongan](../../rattle/docs/GUIDE.md) anaa sa `rattle/docs/`. Ang [`docs/`](../../docs/templates/project-yaml/README.md) sa gamot adunay mga YAML template sa proyekto; ang [`stack/docs/`](../../stack/docs/README.md) mao ang tool nga naghimo og mga panid sa API.
-- **Kahimtang:** sugdi sa [crate index](../../stack/README.md) o [suporta sa plataporma](../../README.md#platform-support) alang sa naglihok karon. Ang [PLAN](../../PLAN.yaml) naglista sa kasamtangang tumong, ang [TODO](../../TODO.yaml) sa kongkretong bukas nga buluhaton, ug ang [ROADMAP](../../ROADMAP.yaml) sa dugay nga tumong sa plataporma.
+- **Code:** ang pinulongan, compiler ug core library anaa sa [`rattle/`](../../rattle/README.md); ang proof checker sa [`antt/`](../../antt/README.md); ang web application stack sa [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Ang crate index niini nagpakita kung unsa ang buhat sa matag crate ug unsa ang gisaligan niini.
+- **Dokumentasyon:** ang [giya sa pinulongan](../../rattle/docs/GUIDE.md) anaa sa `rattle/docs/`. Ang [`docs/`](../../docs/templates/project-yaml/README.md) sa gamot adunay mga YAML template sa proyekto; ang [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) mao ang tool nga naghimo og mga panid sa API.
+- **Kahimtang:** sugdi sa [crate index](https://github.com/openrattleorg/stack/blob/main/CRATES.md) o [suporta sa plataporma](../../README.md#platform-support) alang sa naglihok karon. Ang [PLAN](../../PLAN.yaml) naglista sa kasamtangang tumong, ang [TODO](../../TODO.yaml) sa kongkretong bukas nga buluhaton, ug ang [ROADMAP](../../ROADMAP.yaml) sa dugay nga tumong sa plataporma.
 
 ## Sulayi sulod sa napulo ka minuto
 

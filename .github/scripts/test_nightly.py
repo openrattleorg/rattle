@@ -180,7 +180,7 @@ class Workflows(unittest.TestCase):
 
     def test_a_long_daily_job_asks_whether_it_is_needed(self):
         found = list(self.long_daily_jobs())
-        self.assertGreater(len(found), 1)
+        self.assertTrue(found)
         for name, blocks, condition in found:
             self.assertIn("needs.ready.outputs.go", condition, name)
             self.assertIn(f"nightly.py needed {name} | tee -a \"$GITHUB_OUTPUT\"\n", blocks["ready"])

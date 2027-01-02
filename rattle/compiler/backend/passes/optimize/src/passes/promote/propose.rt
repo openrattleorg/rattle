@@ -436,6 +436,7 @@ fn whole(ty: Ty, parent: PartId, variant: u32, index: u32, terms: &mut Terms<'_>
     }
 }
 
+/// Splits the plan along the access path described by `steps`, advancing through each step in order.
 fn split_along(plan: &mut Plan, steps: &Table<Step>, terms: &mut Terms<'_>)
     requires steps { All (StartsBelow (length plan.old.roots)) steps.now }
     requires typed { ArePartsIn (count_of terms.old) plan.old }
@@ -450,6 +451,9 @@ fn split_along(plan: &mut Plan, steps: &Table<Step>, terms: &mut Terms<'_>)
     }
 }
 
+/// Advances one step from `reached` (or from a root for `From`), splitting the current part before
+/// entering a non-`Further` projection unless the part must stay whole. Returns the reached part,
+/// or `None` when the step cannot be followed.
 #[inline]
 fn advance(
     plan: &mut Plan,
@@ -484,6 +488,7 @@ fn advance(
     }
 }
 
+/// Steps from `id` by `projection`, refusing `id` when no such field exists.
 fn step_or_refuse(plan: &mut Plan, id: PartId, projection: Projection) -> Option<PartId>
     requires { Has plan.old id }
     ensures narrows { Narrows plan.old plan.new }
@@ -521,6 +526,7 @@ fn refuse_sparse(plan: &mut Plan, steps: &Table<Step>, terms: &Terms<'_>)
     }
 }
 
+/// Builds a per-part naming table by walking `steps` and recording which parts are named, filled, or loaded.
 fn namings(plan: &Plan, steps: &Table<Step>) -> Table<Naming>
     requires { All (StartsBelow (length plan.now.roots)) steps.now }
     ensures { length result ≡ length plan.now.parts }
@@ -540,6 +546,7 @@ fn namings(plan: &Plan, steps: &Table<Step>) -> Table<Naming>
     namings
 }
 
+/// Marks `reached` as named by `step`, and records whether that step filled or loaded it. Does nothing if no part was reached.
 fn note(namings: &mut Table<Naming>, reached: Option<PartId>, step: Step)
     requires { IfSome reached λ id. id < length namings.old }
     ensures { length namings.new ≡ length namings.old }
@@ -556,6 +563,7 @@ fn note(namings: &mut Table<Naming>, reached: Option<PartId>, step: Step)
     namings.put(id, naming);
 }
 
+/// Follows one step through the plan without mutating it, returning the reached part or keeping the previous one for non-movement steps.
 pub fn follow(plan: &Plan, reached: Option<PartId>, step: Step) -> Option<PartId>
     requires reached { IfSome reached (Has plan.now) }
     requires step { StartsBelow (length plan.now.roots) step }
@@ -568,6 +576,7 @@ pub fn follow(plan: &Plan, reached: Option<PartId>, step: Step) -> Option<PartId
     }
 }
 
+/// Reports whether an array part has few named elements relative to its length, so splitting it would require many per-element moves.
 fn is_sparse(plan: &Plan, id: PartId, namings: &Table<Naming>, terms: &Terms<'_>) -> bool
     requires part { Has plan.now id }
     requires count { length namings.now ≡ length plan.now.parts }
@@ -618,6 +627,8 @@ fn split_blanks(plan: &mut Plan, terms: &mut Terms<'_>)
     }
 }
 
+/// Splits a part whose type needs no bytes, such as `PhantomData`, so it needs no first value.
+/// Skips parts that are already split, inside an enum, `is_blank`, or staying whole, and refuses the part if it ends up with no variants.
 fn split_if_blank(plan: &mut Plan, id: PartId, terms: &mut Terms<'_>)
     requires part { Has plan.old id }
     requires typed { ArePartsIn (count_of terms.old) plan.old }
@@ -642,6 +653,7 @@ fn split_if_blank(plan: &mut Plan, id: PartId, terms: &mut Terms<'_>)
     }
 }
 
+/// Reports whether `id` lies inside an enum variant, meaning an ancestor has more than one variant.
 pub fn is_in_enum(plan: &Plan, id: PartId) -> bool
     requires { Has plan.now id }
     ensures { IsTrue result → IsFresh (plan_of plan.now) id → ⊥ }
@@ -741,6 +753,7 @@ fn add_variant(
     Some(())
 }
 
+/// Appends `count` field parts for variant `variant` of `id` to the plan. Returns `None` if any field type cannot be resolved.
 fn add_fields(
     plan: &mut Plan,
     id: PartId,

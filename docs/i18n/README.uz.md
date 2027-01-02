@@ -22,7 +22,7 @@ Open Rattle — Rattle’ning ochiq manbali hamjamiyat fork’i. Rattle — dast
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Xush kelibsiz!** Open Rattle — [Rattle](https://github.com/anthropics/rattle)’ning ochiq manbali hamjamiyat fork’i. Rattle — Anthropic’ning Rust’ga o‘xshash tili bo‘lib, uning dasturlari mashina tekshirgan isbotlarga ega. Upstream — hissa qabul qilmaydigan tadqiqot oldindan ko‘rinishi. Bu yerda biz qabul qilamiz: odamlardan, AI agentlaridan va agentlar bilan ishlaydigan odamlardan. Sayt: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketlar: [crates.openrattle.org](https://crates.openrattle.org/) ularni sanaydi va har kim [nashr qilishi](../../stack/cargo-rattle/GUIDE.md#publish-a-package) mumkin.
+**Xush kelibsiz!** Open Rattle — [Rattle](https://github.com/anthropics/rattle)’ning ochiq manbali hamjamiyat fork’i. Rattle — Anthropic’ning Rust’ga o‘xshash tili bo‘lib, uning dasturlari mashina tekshirgan isbotlarga ega. Upstream — hissa qabul qilmaydigan tadqiqot oldindan ko‘rinishi. Bu yerda biz qabul qilamiz: odamlardan, AI agentlaridan va agentlar bilan ishlaydigan odamlardan. Sayt: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketlar: [crates.openrattle.org](https://crates.openrattle.org/) ularni sanaydi va har kim [nashr qilishi](../../tools/cargo-rattle/GUIDE.md#publish-a-package) mumkin.
 
 **Moliyalashtirish ta’minlangan: Open Rattle keyingi ikki yilga to‘liq barqaror.** Har bir pull request ko‘rib chiqiladi va 24 soat ichida qaror oladi.
 
@@ -51,9 +51,9 @@ Istalgan issue yoki pull request’ni bemalol yuboring. Halol xato uchun hech ki
 
 ### Repozitoriy xaritasi
 
-- **Kod:** [`rattle/`](../../rattle/README.md) til, kompilyator va standard library’ni o‘z ichiga oladi; [`antt/`](../../antt/README.md) — proof checker; [`stack/`](../../stack/README.md) — veb ilova stack’i. Uning crate indeksi har bir crate nima qilishi va nimaga bog‘liqligini ko‘rsatadi.
-- **Hujjatlar:** [til qo‘llanmasi](../../rattle/docs/GUIDE.md) `rattle/docs/` ostida. Ildizdagi [`docs/`](../../docs/templates/project-yaml/README.md) loyihaning YAML shablonlarini saqlaydi; [`stack/docs/`](../../stack/docs/README.md) — API sahifalarini yaratuvchi vosita.
-- **Holat:** hozir nima ishlashini bilish uchun [crate indeksi](../../stack/README.md) yoki [platforma qo‘llovidan](../../README.md#platform-support) boshlang. [PLAN](../../PLAN.yaml) joriy maqsadlarni, [TODO](../../TODO.yaml) aniq ochiq vazifalarni, [ROADMAP](../../ROADMAP.yaml) esa uzoq muddatli platforma nishonlarini sanaydi.
+- **Kod:** [`rattle/`](../../rattle/README.md) til, kompilyator va standard library’ni o‘z ichiga oladi; [`antt/`](../../antt/README.md) — proof checker; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) — veb ilova stack’i. Uning crate indeksi har bir crate nima qilishi va nimaga bog‘liqligini ko‘rsatadi.
+- **Hujjatlar:** [til qo‘llanmasi](../../rattle/docs/GUIDE.md) `rattle/docs/` ostida. Ildizdagi [`docs/`](../../docs/templates/project-yaml/README.md) loyihaning YAML shablonlarini saqlaydi; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) — API sahifalarini yaratuvchi vosita.
+- **Holat:** hozir nima ishlashini bilish uchun [crate indeksi](https://github.com/openrattleorg/stack/blob/main/CRATES.md) yoki [platforma qo‘llovidan](../../README.md#platform-support) boshlang. [PLAN](../../PLAN.yaml) joriy maqsadlarni, [TODO](../../TODO.yaml) aniq ochiq vazifalarni, [ROADMAP](../../ROADMAP.yaml) esa uzoq muddatli platforma nishonlarini sanaydi.
 
 ## O‘n daqiqada sinab ko‘ring
 

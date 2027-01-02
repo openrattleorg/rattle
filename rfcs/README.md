@@ -1,6 +1,6 @@
 # Open Rattle RFCs
 
-Big changes start as an RFC (request for comments): a short design document that people discuss before anyone writes the code. The idea comes from [Rust's RFC process](https://github.com/rust-lang/rfcs), scaled down for a young project.
+Big changes start as an RFC (request for comments): a short design document that people discuss before anyone writes the code. The idea comes from [Rust's RFC process](https://github.com/rust-lang/rfcs), scaled down for a young project. A path like `stack/ui` in an RFC means the library of that name, which has lived in [openrattleorg/stack](https://github.com/openrattleorg/stack) since January 2027.
 
 ## When you need one
 

@@ -2,7 +2,7 @@
 
 *This page is Open Rattle's, not upstream's (#1371). It is kept beside the script, under `tools/`, where the owner reads a change before it merges: it holds the command that people paste into a shell, and the steps that make the release key.*
 
-**No release has been published yet.** Everything below is ready for the first one, which is the owner's decision. Until then, contributors use the compiler that CI uses, which [stack/README.md](../../stack/README.md#build-and-test) says how to fetch, and everyone else builds it from source as [the README](../../rattle/README.md#building-from-source) says. `install.sh` installs nothing: it holds the project's release key, and there is nothing to download until the first release is published.
+**No release has been published yet.** Everything below is ready for the first one, which is the owner's decision. Until then, contributors use the compiler that CI uses, which [the README of openrattleorg/stack](https://github.com/openrattleorg/stack/blob/main/CONTRIBUTING.md#build-and-test) says how to fetch, and everyone else builds it from source as [the README](../../rattle/README.md#building-from-source) says. `install.sh` installs nothing: it holds the project's release key, and there is nothing to download until the first release is published.
 
 ## One command
 
@@ -43,7 +43,7 @@ note: nothing was proved, so the program comes with no guarantee.
 Hello, Rattle! Twice 21 is 42.
 ```
 
-`cargo-rattle` is the same script as [`stack/cargo-rattle`](../../stack/cargo-rattle/README.md); with Cargo installed, `cargo rattle` works too. To call the compiler yourself, give it the package's `std/`:
+`cargo-rattle` is the same script as [`tools/cargo-rattle`](../../tools/cargo-rattle/README.md); with Cargo installed, `cargo rattle` works too. To call the compiler yourself, give it the package's `std/`:
 
 ```sh
 std=~/.rattle/rattle-x86_64-linux/std
@@ -71,7 +71,7 @@ A port that ships a package adds one line to the platform table in `install.sh` 
 
 ## What the package holds
 
-`rattle-x86_64-linux/` holds what [`stack/rattle.sh`](../../stack/rattle.sh) and `cargo-rattle` call a compiler package:
+`rattle-x86_64-linux/` holds what [`tools/compiler.sh`](../compiler.sh) and `cargo-rattle` call a compiler package:
 
 - `rattle`, the compiler that [`bootstrap.yml`](../../.github/workflows/bootstrap.yml) built at the tag's commit, with no seed;
 - `std/`, the code of the standard library's seven crates (`core`, `os`, `access`, `heap`, `global`, `alloc`, `std`), built without proofs as [Building without proofs](../../rattle/README.md#building-without-proofs) does;
@@ -110,10 +110,10 @@ Publishing the draft is the owner's decision. A published release also gets its 
 
 The one command installs the release that GitHub marks as the latest. A tag with a `-` in it, such as `v0.2.0-rc.1`, is drafted as a pre-release, and GitHub never gives a pre-release that mark. A release of an older line that is published after a newer one would take the mark: when publishing it, the owner deselects "Set as the latest release".
 
-**Review the contents before tagging.** [CODEOWNERS](../../.github/CODEOWNERS) allows changes to `stack/cargo-rattle` and parts of `antt/crates/` to merge without a maintainer reading them. The package ships the first and the compiler links code from the second. The package also includes license and notice files from paths without an owner, as text. Compare the two trees so the review includes changes made while resolving a merge. Set `previous` to the last release tag (for the first release, the last commit the owner reviewed) and `commit` to the commit to tag.
+**Review the contents before tagging.** [CODEOWNERS](../../.github/CODEOWNERS) allows changes to `tools/cargo-rattle` and parts of `antt/crates/` to merge without a maintainer reading them. The package ships the first and the compiler links code from the second. The package also includes license and notice files from paths without an owner, as text. Compare the two trees so the review includes changes made while resolving a merge. Set `previous` to the last release tag (for the first release, the last commit the owner reviewed) and `commit` to the commit to tag.
 
 ```sh
-git diff "$previous" "$commit" -- stack/cargo-rattle antt/crates
+git diff "$previous" "$commit" -- tools/cargo-rattle antt/crates
 git diff --no-renames --name-only "$previous" "$commit" -- rattle antt |
   grep -E '(^|/)(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE|AUTHORS)[^/]*$' |
   grep -vE '(^|/)(tests|examples)/'

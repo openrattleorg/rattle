@@ -22,7 +22,7 @@ Open Rattle は Rattle のオープンソースコミュニティフォークで
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**ようこそ！** Open Rattle は、Anthropic の Rust 風言語 [Rattle](https://github.com/anthropics/rattle) のオープンソースコミュニティフォークです。Rattle のプログラムには機械検査された証明が付きます。本家は研究プレビューで貢献を受け付けていませんが、ここでは受け付けます。人からも、AI エージェントからも、エージェントと作業する人からも。Web サイト：[openrattle.org](https://openrattle.org/)。チャット：[Discord](https://discord.gg/gbQxNXMdR2)。Reddit：[r/openrattle](https://www.reddit.com/r/openrattle/)。パッケージ：[crates.openrattle.org](https://crates.openrattle.org/) に一覧があり、誰でも[公開できます](../../stack/cargo-rattle/GUIDE.md#publish-a-package)。
+**ようこそ！** Open Rattle は、Anthropic の Rust 風言語 [Rattle](https://github.com/anthropics/rattle) のオープンソースコミュニティフォークです。Rattle のプログラムには機械検査された証明が付きます。本家は研究プレビューで貢献を受け付けていませんが、ここでは受け付けます。人からも、AI エージェントからも、エージェントと作業する人からも。Web サイト：[openrattle.org](https://openrattle.org/)。チャット：[Discord](https://discord.gg/gbQxNXMdR2)。Reddit：[r/openrattle](https://www.reddit.com/r/openrattle/)。パッケージ：[crates.openrattle.org](https://crates.openrattle.org/) に一覧があり、誰でも[公開できます](../../tools/cargo-rattle/GUIDE.md#publish-a-package)。
 
 **資金確保済み：Open Rattle は今後2年間、完全に持続可能です。**すべてのプルリクエストは確認され、24時間以内に判断されます。
 
@@ -51,9 +51,9 @@ Open Rattle は Rattle のオープンソースコミュニティフォークで
 
 ### リポジトリの構成
 
-- **コード：**[`rattle/`](../../rattle/README.md) に言語、コンパイラ、標準ライブラリがあり、[`antt/`](../../antt/README.md) は証明検査器、[`stack/`](../../stack/README.md) は Web アプリケーションスタックです。crate の索引に各 crate の役割と依存先が載っています。
-- **ドキュメント：**[言語ガイド](../../rattle/docs/GUIDE.md)は `rattle/docs/` にあります。ルートの [`docs/`](../../docs/templates/project-yaml/README.md) はプロジェクトの YAML テンプレート、[`stack/docs/`](../../stack/docs/README.md) は API ページを生成するツールです。
-- **現状：**今動くものは [crate の索引](../../stack/README.md)か[プラットフォーム対応](../../README.md#platform-support)をご覧ください。[PLAN](../../PLAN.yaml) は現在の目標、[TODO](../../TODO.yaml) は個別の未完了タスク、[ROADMAP](../../ROADMAP.yaml) は長期のプラットフォーム目標です。
+- **コード：**[`rattle/`](../../rattle/README.md) に言語、コンパイラ、標準ライブラリがあり、[`antt/`](../../antt/README.md) は証明検査器、[`openrattleorg/stack`](https://github.com/openrattleorg/stack) は Web アプリケーションスタックです。crate の索引に各 crate の役割と依存先が載っています。
+- **ドキュメント：**[言語ガイド](../../rattle/docs/GUIDE.md)は `rattle/docs/` にあります。ルートの [`docs/`](../../docs/templates/project-yaml/README.md) はプロジェクトの YAML テンプレート、[`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) は API ページを生成するツールです。
+- **現状：**今動くものは [crate の索引](https://github.com/openrattleorg/stack/blob/main/CRATES.md)か[プラットフォーム対応](../../README.md#platform-support)をご覧ください。[PLAN](../../PLAN.yaml) は現在の目標、[TODO](../../TODO.yaml) は個別の未完了タスク、[ROADMAP](../../ROADMAP.yaml) は長期のプラットフォーム目標です。
 
 ## 10分で試す
 

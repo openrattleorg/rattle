@@ -1,6 +1,6 @@
 # pe
 
-Writes a PE32+ executable (a Windows `.exe`) for x86-64: the counterpart of the ELF writer in `../link`, for step 3 of `rfcs/0190-windows-target.md`. Nothing calls it yet, so no build changes.
+Writes a PE32+ executable (a Windows `.exe`) for x86-64: the counterpart of the ELF writer in `../link`, for step 3 of `rfcs/0190-windows-target.md`. [The Windows backend](../windows/src/image.rt) calls `src/mapped.rt` for the image that it writes. Only the programs of `hello/` and `sample/` call `write`.
 
 | Part | What it does |
 |---|---|
@@ -10,7 +10,7 @@ Writes a PE32+ executable (a Windows `.exe`) for x86-64: the counterpart of the 
 | `pe_hash/` | a crate of its own, which is proved: SHA-256, and `put_own_hash`, which puts a file's hash into the file |
 | `src/imports.rt` | the `.idata` section: DLL names, function names, and the import address table (IAT) that code calls through |
 | `src/relocations.rt` | the `.reloc` section: one block of `IMAGE_REL_BASED_DIR64` entries for each page that holds an address |
-| `src/mapped.rt` | the headers and import tables of an image whose sections lie at the same offsets in the file as in memory, on pages: the form in which the linker can write its one layout as a PE. Nothing calls it yet |
+| `src/mapped.rt` | the headers and import tables of an image whose sections lie at the same offsets in the file as in memory, on pages: the form in which the linker writes its one layout as a PE, called by [the Windows backend](../windows/src/image.rt) |
 | `src/tests.rt` | `#[test]`s that read the output back at the offsets of the specification |
 | `specs/` | every byte that the writer makes, as functions in AnTT: see below |
 | `check/` | `check.sh`, `planted.sh` and the reader |
@@ -60,7 +60,7 @@ Proved, in the crate `pe_hash`, by `bazel test //compiler/backend/pe/pe_hash:pe_
 
 This proof is about the hashing, and would not have caught the fault that made SHA-256 necessary. The build id was four `FoldHasher`s, whose code did what it was meant to, but which forget all that came before certain eight bytes. A proof that code computes a given hash doesn't say that the hash is a good one. The test `build_id_changes_with_a_byte_before_the_multiplier_of_fold_hasher` catches that fault. That nobody finds two files with one SHA-256 is an assumption, not a theorem.
 
-`stack/crypto` has a proved SHA-256 too, against a specification of its own. The compiler can't use it: that crate is only for Linux, and it is in a package that depends on Rattle, which would then depend on itself.
+The crate `crypto` of [openrattleorg/stack](https://github.com/openrattleorg/stack) has a proved SHA-256 too, against a specification of its own. The compiler can't use it: that crate is only for Linux, and it is in a package that depends on Rattle, which would then depend on itself.
 
 A build of the compiler checks none of this, and a test of `pe` doesn't either: only that test does. It is about the source: the compiler that translates it for Windows isn't covered.
 

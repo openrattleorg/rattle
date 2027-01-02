@@ -22,7 +22,7 @@ Open Rattle ass den Open-Source-Community-Fork vu Rattle, der Programméiersproo
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Wëllkomm!** Open Rattle ass den Open-Source-Community-Fork vu [Rattle](https://github.com/anthropics/rattle), der Sprooch ähnlech wéi Rust vun Anthropic, där hir Programmer maschinn-iwwerpréift Beweiser droen. Den ursprénglechen Projet ass eng Fuerschungsvirschau, déi keng Bäiträg unhëlt. Mir huelen se hei un: vu Mënschen, vu KI-Agenten a vu Leit, déi mat Agente schaffen. Websäit: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Päck: opgelëscht op [crates.openrattle.org](https://crates.openrattle.org/), a jiddereen ka [een publizéieren](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Wëllkomm!** Open Rattle ass den Open-Source-Community-Fork vu [Rattle](https://github.com/anthropics/rattle), der Sprooch ähnlech wéi Rust vun Anthropic, där hir Programmer maschinn-iwwerpréift Beweiser droen. Den ursprénglechen Projet ass eng Fuerschungsvirschau, déi keng Bäiträg unhëlt. Mir huelen se hei un: vu Mënschen, vu KI-Agenten a vu Leit, déi mat Agente schaffen. Websäit: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Päck: opgelëscht op [crates.openrattle.org](https://crates.openrattle.org/), a jiddereen ka [een publizéieren](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Finanzéierung geséchert: Open Rattle ass fir déi nächst zwee Joer komplett nohalteg.** All Pull Request gëtt bannent 24 Stonnen iwwerpréift an entscheet.
 
@@ -51,9 +51,9 @@ Schéckt ouni Angscht all Problem oder Pull Request. Mir spären ni ee wéinst e
 
 ### Kaart vum Repository
 
-- **Code:** d'Sprooch, de Compiler an d'Kärbibliothéiken an [`rattle/`](../../rattle/README.md); de Beweispréifer an [`antt/`](../../antt/README.md); de Stack fir Webapplikatiounen an [`stack/`](../../stack/README.md). Säin Crate-Verzeechnes weist, wat all Crate mécht a vu wat en ofhänkt.
-- **Dokumentatioun:** de [Guide vun der Sprooch](../../rattle/docs/GUIDE.md) läit an `rattle/docs/`. D'Wuerzel [`docs/`](../../docs/templates/project-yaml/README.md) enthält d'YAML-Formulairë vum Projet; [`stack/docs/`](../../stack/docs/README.md) ass d'Tool, dat d'API-Säiten erstellt.
-- **Stand:** fir ze gesinn, wat elo geet, fänkt mam [Crate-Verzeechnes](../../stack/README.md) oder der [Plattform-Ënnerstëtzung](../../README.md#platform-support) un. [PLAN](../../PLAN.yaml) sinn déi aktuell Ziler, [TODO](../../TODO.yaml) déi konkret oppen Aarbecht, an [ROADMAP](../../ROADMAP.yaml) lëscht d'Plattformziler op laang Siicht op.
+- **Code:** d'Sprooch, de Compiler an d'Kärbibliothéiken an [`rattle/`](../../rattle/README.md); de Beweispréifer an [`antt/`](../../antt/README.md); de Stack fir Webapplikatiounen an [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Säin Crate-Verzeechnes weist, wat all Crate mécht a vu wat en ofhänkt.
+- **Dokumentatioun:** de [Guide vun der Sprooch](../../rattle/docs/GUIDE.md) läit an `rattle/docs/`. D'Wuerzel [`docs/`](../../docs/templates/project-yaml/README.md) enthält d'YAML-Formulairë vum Projet; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) ass d'Tool, dat d'API-Säiten erstellt.
+- **Stand:** fir ze gesinn, wat elo geet, fänkt mam [Crate-Verzeechnes](https://github.com/openrattleorg/stack/blob/main/CRATES.md) oder der [Plattform-Ënnerstëtzung](../../README.md#platform-support) un. [PLAN](../../PLAN.yaml) sinn déi aktuell Ziler, [TODO](../../TODO.yaml) déi konkret oppen Aarbecht, an [ROADMAP](../../ROADMAP.yaml) lëscht d'Plattformziler op laang Siicht op.
 
 ## Probéiert et an zéng Minutten
 

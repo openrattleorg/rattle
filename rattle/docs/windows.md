@@ -6,7 +6,7 @@ Short version:
 
 - There is no Windows installer and no prebuilt `rattle.exe` anywhere. On 21 December 2026 the repository had no release and no tag.
 - You build `rattle.exe` yourself. That takes a Linux x86-64 machine (hours) and a Windows x86-64 machine (about 20 minutes).
-- The programs it makes run on Windows. **Nothing about them is proved**: nothing models Windows yet, so the compiler refuses every proof step for it.
+- The programs it makes run on Windows. **Nothing about them is proved**: no proof uses the [models of Windows](../../win-model/README.md) yet, so the compiler refuses every proof step for it.
 - It is a preview. [`FUNCTIONALITY-CHECKLIST.yaml`](../../FUNCTIONALITY-CHECKLIST.yaml) lists "The Rattle compiler runs on Windows" ([#291](https://github.com/openrattleorg/rattle/issues/291)) and "Compile programs for Windows x86-64 and ARM64" ([#294](https://github.com/openrattleorg/rattle/issues/294)) as `No`.
 
 ## What you need
@@ -120,7 +120,7 @@ Taken from the pages named in each row. The numbers are those of the day they we
 | Gap | What is true today |
 |---|---|
 | A download | None. You build everything, and the Linux half takes hours |
-| Proofs | None for Windows. `--unproved` is required, and a step that makes or checks a proof refuses `--target x86_64-windows`, since nothing models Windows. A `rattle.exe` has no verdict. This is the roadmap's A2 level for a target: calls into the OS would be stated assumptions, and even that model is not written |
+| Proofs | None for Windows. `--unproved` is required, and a step that makes or checks a proof refuses `--target x86_64-windows`, since no proof uses the [models of Windows](../../win-model/README.md) yet. A `rattle.exe` has no verdict. This is the roadmap's A2 level for a target: calls into the OS would be stated assumptions, and those models state them |
 | The compiler on Windows | A preview, built by cross-compiling. [A GitHub job](../../.github/workflows/windows-compiler.yml) builds it once a week and compares what it writes with what the Linux compiler writes. The checklist says `No` |
 | The standard library | Most system calls have no Windows body yet and answer `-38` (`ENOSYS`). Programs that reach one can fail to link and say which |
 | Programs | Of 441 test programs, 18 are not run on Windows (they say `#![targets("x86_64-linux")]`, or link C or Rust code, or need a signal). Of the 423 that run, 416 give the expected result and 7 are known to fail: raw socket options, `read_vectored` of a pipe, `dup2` onto descriptors 1 and 2, `TcpStream::try_clone` (works since a5bc40985), `UnixStream::pair` and file attributes. Measured on `main` 54f640de4. [The list with each cause](../tests/windows/programs/README.md) |
@@ -131,7 +131,7 @@ Taken from the pages named in each row. The numbers are those of the day they we
 Other pieces that run on Windows:
 
 - **AnTT** is being ported. Its CI lanes build it on Windows and run its tests there every day (`platforms.yml`, `windows-tests.yml`). They are experimental and not required checks. The checklist lists "AnTT runs on Windows" as `No` ([#289](https://github.com/openrattleorg/rattle/issues/289)). [How its cache tells builds apart on Windows](../../antt/docs/windows-build-id.md).
-- **`cargo rattle`** is a Python script. Cargo looks for `cargo-rattle.exe` on Windows, so run it as `python path\to\cargo-rattle`. [Its README](../../stack/cargo-rattle/README.md#install) says how. Its `test` and `install` commands need Bazel and a Linux compiler.
+- **`cargo rattle`** is a Python script. Cargo looks for `cargo-rattle.exe` on Windows, so run it as `python path\to\cargo-rattle`. [Its README](../../tools/cargo-rattle/README.md#install) says how. Its `test` and `install` commands need Bazel and a Linux compiler.
 
 ## Where to read more
 

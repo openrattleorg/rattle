@@ -24,7 +24,7 @@ Open Rattle انشعاب باز Rattle است که جامعه اداره‌اش 
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**خوش آمدید!** Open Rattle انشعاب باز و مردمی [Rattle](https://github.com/anthropics/rattle) است، زبان شبیه Rust از Anthropic که برنامه‌هایش همراه اثبات‌های بررسی‌شده توسط ماشین‌اند. اصلِ آن پیش‌نمایشی پژوهشی است که مشارکت نمی‌پذیرد. ما اینجا می‌پذیریم: از انسان‌ها، از عامل‌های هوش مصنوعی و از کسانی که با عامل‌ها کار می‌کنند. وب‌گاه: [openrattle.org](https://openrattle.org/). گفتگو: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Crateها: [crates.openrattle.org](https://crates.openrattle.org/) فهرستشان می‌کند؛ هر کسی می‌تواند [crate خودش را منتشر کند](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**خوش آمدید!** Open Rattle انشعاب باز و مردمی [Rattle](https://github.com/anthropics/rattle) است، زبان شبیه Rust از Anthropic که برنامه‌هایش همراه اثبات‌های بررسی‌شده توسط ماشین‌اند. اصلِ آن پیش‌نمایشی پژوهشی است که مشارکت نمی‌پذیرد. ما اینجا می‌پذیریم: از انسان‌ها، از عامل‌های هوش مصنوعی و از کسانی که با عامل‌ها کار می‌کنند. وب‌گاه: [openrattle.org](https://openrattle.org/). گفتگو: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Crateها: [crates.openrattle.org](https://crates.openrattle.org/) فهرستشان می‌کند؛ هر کسی می‌تواند [crate خودش را منتشر کند](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **تأمین بودجه‌شده: Open Rattle برای دو سال آینده کاملاً پایدار است.** هر pull request ظرف ۲۴ ساعت بازبینی و رسیدگی می‌شود.
 
@@ -53,9 +53,9 @@ Open Rattle انشعاب باز Rattle است که جامعه اداره‌اش 
 
 ### نقشه مخزن
 
-- **کد:** [`rattle/`](../../rattle/README.md) زبان، کامپایلر و کتابخانه استاندارد را دارد؛ [`antt/`](../../antt/README.md) بررسی‌کننده اثبات را؛ [`stack/`](../../stack/README.md) پشته برنامه‌های وب را. فهرست crateهای آن می‌گوید هر crate چه می‌کند و به چه وابسته است.
-- **مستندات:** [راهنمای زبان](../../rattle/docs/GUIDE.md) در `rattle/docs/` است. [`docs/`](../../docs/templates/project-yaml/README.md) در ریشه قالب‌های YAML پروژه را دارد؛ [`stack/docs/`](../../stack/docs/README.md) سازنده صفحه‌های API است.
-- **وضعیت:** برای آنچه امروز کار می‌کند [فهرست crateها](../../stack/README.md) یا [پشتیبانی سکوها](../../README.md#platform-support) را ببینید. [PLAN](../../PLAN.yaml) هدف‌های کنونی، [TODO](../../TODO.yaml) کارهای بازِ شرح‌داده‌شده و [ROADMAP](../../ROADMAP.yaml) هدف‌های بزرگ‌تر سکوها را دارد.
+- **کد:** [`rattle/`](../../rattle/README.md) زبان، کامپایلر و کتابخانه استاندارد را دارد؛ [`antt/`](../../antt/README.md) بررسی‌کننده اثبات را؛ [`openrattleorg/stack`](https://github.com/openrattleorg/stack) پشته برنامه‌های وب را. فهرست crateهای آن می‌گوید هر crate چه می‌کند و به چه وابسته است.
+- **مستندات:** [راهنمای زبان](../../rattle/docs/GUIDE.md) در `rattle/docs/` است. [`docs/`](../../docs/templates/project-yaml/README.md) در ریشه قالب‌های YAML پروژه را دارد؛ [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) سازنده صفحه‌های API است.
+- **وضعیت:** برای آنچه امروز کار می‌کند [فهرست crateها](https://github.com/openrattleorg/stack/blob/main/CRATES.md) یا [پشتیبانی سکوها](../../README.md#platform-support) را ببینید. [PLAN](../../PLAN.yaml) هدف‌های کنونی، [TODO](../../TODO.yaml) کارهای بازِ شرح‌داده‌شده و [ROADMAP](../../ROADMAP.yaml) هدف‌های بزرگ‌تر سکوها را دارد.
 
 ## در ده دقیقه بیازمایید
 

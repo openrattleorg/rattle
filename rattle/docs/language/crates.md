@@ -2,7 +2,7 @@
 
 A crate is what the compiler builds at once: a root file and the modules below it. A program is one crate and the crates that it depends on. Paths, privacy across crates and the rule of which crate may write an impl follow Rust's, and the messages are Rattle's. These differ: an impl with a name may be in any crate, a `Pin<Box<_>>` of one's own type isn't one's own, `main` has to be written in the root, and a `.rt` file refuses some crate attributes, such as `#![no_std]`. [One program](../../tests/language/reference/crates/main.rt) uses [a crate](../../tests/language/reference/crates/geometry/src/lib.rt) that uses [another](../../tests/language/reference/crates/lengths/src/lib.rt), [a second one](../../tests/language/reference/crates/differs/main.rt) shows what is only in Rattle, and [a folder of refusals](../../tests/errors/reference) shows the errors.
 
-How a crate is laid out in files and built is in [the guide](../REFERENCE.md#a-crate). Packages, with their versions and what they depend on, are in [the README of `cargo rattle`](../../../stack/cargo-rattle/README.md).
+How a crate is laid out in files and built is in [the guide](../REFERENCE.md#a-crate). Packages, with their versions and what they depend on, are in [the README of `cargo rattle`](../../../tools/cargo-rattle/README.md).
 
 ## The name of a crate
 

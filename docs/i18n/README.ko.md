@@ -22,7 +22,7 @@ Open Rattle은 커뮤니티가 운영하는 Rattle의 열린 포크입니다. Ra
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**환영합니다!** Open Rattle은 Anthropic의 Rust 계열 언어 [Rattle](https://github.com/anthropics/rattle)의 열린 커뮤니티 포크입니다. Rattle 프로그램은 기계가 검사하는 증명을 함께 담습니다. 원본은 기여를 받지 않는 연구 프리뷰입니다. 여기서는 사람, AI 에이전트, 에이전트와 함께 일하는 사람의 기여를 모두 받습니다. 웹사이트: [openrattle.org](https://openrattle.org/). 채팅: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). 패키지: [crates.openrattle.org](https://crates.openrattle.org/)에 목록이 있으며, 누구나 [자신의 것을 게시](../../stack/cargo-rattle/GUIDE.md#publish-a-package)할 수 있습니다.
+**환영합니다!** Open Rattle은 Anthropic의 Rust 계열 언어 [Rattle](https://github.com/anthropics/rattle)의 열린 커뮤니티 포크입니다. Rattle 프로그램은 기계가 검사하는 증명을 함께 담습니다. 원본은 기여를 받지 않는 연구 프리뷰입니다. 여기서는 사람, AI 에이전트, 에이전트와 함께 일하는 사람의 기여를 모두 받습니다. 웹사이트: [openrattle.org](https://openrattle.org/). 채팅: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). 패키지: [crates.openrattle.org](https://crates.openrattle.org/)에 목록이 있으며, 누구나 [자신의 것을 게시](../../tools/cargo-rattle/GUIDE.md#publish-a-package)할 수 있습니다.
 
 **자금 확보: Open Rattle은 앞으로 2년간 온전히 지속할 수 있습니다.** 모든 pull request는 24시간 안에 검토하고 결정합니다.
 
@@ -51,9 +51,9 @@ Open Rattle은 커뮤니티가 운영하는 Rattle의 열린 포크입니다. Ra
 
 ### 저장소 지도
 
-- **코드:** [`rattle/`](../../rattle/README.md)에 언어, 컴파일러, 표준 라이브러리, [`antt/`](../../antt/README.md)에 증명 검사기, [`stack/`](../../stack/README.md)에 웹 애플리케이션 스택이 있습니다. 스택의 crate 색인이 각 crate가 하는 일과 의존 관계를 보여 줍니다.
-- **문서:** [언어 안내서](../../rattle/docs/GUIDE.md)는 `rattle/docs/`에 있습니다. 루트의 [`docs/`](../../docs/templates/project-yaml/README.md)에는 프로젝트의 YAML 템플릿이, [`stack/docs/`](../../stack/docs/README.md)에는 API 페이지를 만드는 도구가 있습니다.
-- **상태:** 지금 무엇이 동작하는지는 [crate 색인](../../stack/README.md)이나 [플랫폼 지원](../../README.md#platform-support)에서 보세요. [PLAN](../../PLAN.yaml)에는 현재 목표, [TODO](../../TODO.yaml)에는 구체적인 열린 작업, [ROADMAP](../../ROADMAP.yaml)에는 장기 플랫폼 목표가 있습니다.
+- **코드:** [`rattle/`](../../rattle/README.md)에 언어, 컴파일러, 표준 라이브러리, [`antt/`](../../antt/README.md)에 증명 검사기, [`openrattleorg/stack`](https://github.com/openrattleorg/stack)에 웹 애플리케이션 스택이 있습니다. 스택의 crate 색인이 각 crate가 하는 일과 의존 관계를 보여 줍니다.
+- **문서:** [언어 안내서](../../rattle/docs/GUIDE.md)는 `rattle/docs/`에 있습니다. 루트의 [`docs/`](../../docs/templates/project-yaml/README.md)에는 프로젝트의 YAML 템플릿이, [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md)에는 API 페이지를 만드는 도구가 있습니다.
+- **상태:** 지금 무엇이 동작하는지는 [crate 색인](https://github.com/openrattleorg/stack/blob/main/CRATES.md)이나 [플랫폼 지원](../../README.md#platform-support)에서 보세요. [PLAN](../../PLAN.yaml)에는 현재 목표, [TODO](../../TODO.yaml)에는 구체적인 열린 작업, [ROADMAP](../../ROADMAP.yaml)에는 장기 플랫폼 목표가 있습니다.
 
 ## 10분 만에 해 보기
 

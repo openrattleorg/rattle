@@ -22,7 +22,7 @@ Open Rattle হলো কমিউনিটি পরিচালিত Rattle-�
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**স্বাগতম!** Open Rattle হলো [Rattle](https://github.com/anthropics/rattle)-এর উন্মুক্ত কমিউনিটি ফর্ক, Anthropic-এর Rust-সদৃশ ভাষা যার প্রোগ্রাম যন্ত্রে যাচাই করা প্রমাণসহ আসে। মূলটি গবেষণা প্রিভিউ, যা অবদান নেয় না। আমরা এখানে নিই: মানুষ থেকে, AI এজেন্ট থেকে, আর এজেন্ট নিয়ে কাজ করা মানুষ থেকে। ওয়েবসাইট: [openrattle.org](https://openrattle.org/)। চ্যাট: [Discord](https://discord.gg/gbQxNXMdR2)। Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/)। ক্রেট: [crates.openrattle.org](https://crates.openrattle.org/) তালিকা দেয়; যে কেউ [নিজের ক্রেট প্রকাশ](../../stack/cargo-rattle/GUIDE.md#publish-a-package) করতে পারেন।
+**স্বাগতম!** Open Rattle হলো [Rattle](https://github.com/anthropics/rattle)-এর উন্মুক্ত কমিউনিটি ফর্ক, Anthropic-এর Rust-সদৃশ ভাষা যার প্রোগ্রাম যন্ত্রে যাচাই করা প্রমাণসহ আসে। মূলটি গবেষণা প্রিভিউ, যা অবদান নেয় না। আমরা এখানে নিই: মানুষ থেকে, AI এজেন্ট থেকে, আর এজেন্ট নিয়ে কাজ করা মানুষ থেকে। ওয়েবসাইট: [openrattle.org](https://openrattle.org/)। চ্যাট: [Discord](https://discord.gg/gbQxNXMdR2)। Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/)। ক্রেট: [crates.openrattle.org](https://crates.openrattle.org/) তালিকা দেয়; যে কেউ [নিজের ক্রেট প্রকাশ](../../tools/cargo-rattle/GUIDE.md#publish-a-package) করতে পারেন।
 
 **অর্থায়িত: Open Rattle আগামী দুই বছরের জন্য পুরোপুরি টেকসই।** প্রতিটি পুল রিকোয়েস্ট ২৪ ঘণ্টার মধ্যে পর্যালোচনা ও নিষ্পত্তি করা হয়।
 
@@ -51,9 +51,9 @@ Open Rattle হলো কমিউনিটি পরিচালিত Rattle-�
 
 ### রিপোজিটরির মানচিত্র
 
-- **কোড:** [`rattle/`](../../rattle/README.md)-এ আছে ভাষা, কম্পাইলার ও স্ট্যান্ডার্ড লাইব্রেরি; [`antt/`](../../antt/README.md)-এ প্রমাণ যাচাইকারী; [`stack/`](../../stack/README.md)-এ ওয়েব অ্যাপ স্ট্যাক। এর ক্রেট সূচি বলে প্রতিটি ক্রেট কী করে ও কীসের ওপর নির্ভর করে।
-- **ডকুমেন্টেশন:** [ভাষা গাইড](../../rattle/docs/GUIDE.md) আছে `rattle/docs/`-এ। মূলের [`docs/`](../../docs/templates/project-yaml/README.md)-এ প্রকল্পের YAML টেমপ্লেট; [`stack/docs/`](../../stack/docs/README.md) হলো API পাতার জেনারেটর।
-- **অবস্থা:** আজ কী কাজ করে জানতে [ক্রেট সূচি](../../stack/README.md) বা [প্ল্যাটফর্ম সমর্থন](../../README.md#platform-support) দেখুন। [PLAN](../../PLAN.yaml)-এ বর্তমান লক্ষ্য, [TODO](../../TODO.yaml)-তে নির্ধারিত খোলা কাজ, [ROADMAP](../../ROADMAP.yaml)-এ দূরের প্ল্যাটফর্ম লক্ষ্য।
+- **কোড:** [`rattle/`](../../rattle/README.md)-এ আছে ভাষা, কম্পাইলার ও স্ট্যান্ডার্ড লাইব্রেরি; [`antt/`](../../antt/README.md)-এ প্রমাণ যাচাইকারী; [`openrattleorg/stack`](https://github.com/openrattleorg/stack)-এ ওয়েব অ্যাপ স্ট্যাক। এর ক্রেট সূচি বলে প্রতিটি ক্রেট কী করে ও কীসের ওপর নির্ভর করে।
+- **ডকুমেন্টেশন:** [ভাষা গাইড](../../rattle/docs/GUIDE.md) আছে `rattle/docs/`-এ। মূলের [`docs/`](../../docs/templates/project-yaml/README.md)-এ প্রকল্পের YAML টেমপ্লেট; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) হলো API পাতার জেনারেটর।
+- **অবস্থা:** আজ কী কাজ করে জানতে [ক্রেট সূচি](https://github.com/openrattleorg/stack/blob/main/CRATES.md) বা [প্ল্যাটফর্ম সমর্থন](../../README.md#platform-support) দেখুন। [PLAN](../../PLAN.yaml)-এ বর্তমান লক্ষ্য, [TODO](../../TODO.yaml)-তে নির্ধারিত খোলা কাজ, [ROADMAP](../../ROADMAP.yaml)-এ দূরের প্ল্যাটফর্ম লক্ষ্য।
 
 ## দশ মিনিটে চেষ্টা করুন
 

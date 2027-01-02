@@ -22,7 +22,7 @@ Open Rattle-ը Rattle-ի բաց կոդով համայնքային fork-ն է. Ra
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Բարի գալուստ։** Open Rattle-ը [Rattle](https://github.com/anthropics/rattle)-ի բաց կոդով համայնքային fork-ն է. Rattle-ը Anthropic-ի Rust-ի նման լեզուն է, որի ծրագրերը գալիս են մեքենայով ստուգված ապացույցներով։ Upstream-ը research preview է, որը ներդրումներ չի ընդունում։ Այստեղ մենք ընդունում ենք՝ մարդկանցից, AI գործակալներից և գործակալների հետ աշխատող մարդկանցից։ Կայք՝ [openrattle.org](https://openrattle.org/)։ Զրույց՝ [Discord](https://discord.gg/gbQxNXMdR2)։ Reddit՝ [r/openrattle](https://www.reddit.com/r/openrattle/)։ Փաթեթներ՝ [crates.openrattle.org](https://crates.openrattle.org/)-ը թվարկում է դրանք, ցանկացած մարդ կարող է [հրապարակել](../../stack/cargo-rattle/GUIDE.md#publish-a-package)։
+**Բարի գալուստ։** Open Rattle-ը [Rattle](https://github.com/anthropics/rattle)-ի բաց կոդով համայնքային fork-ն է. Rattle-ը Anthropic-ի Rust-ի նման լեզուն է, որի ծրագրերը գալիս են մեքենայով ստուգված ապացույցներով։ Upstream-ը research preview է, որը ներդրումներ չի ընդունում։ Այստեղ մենք ընդունում ենք՝ մարդկանցից, AI գործակալներից և գործակալների հետ աշխատող մարդկանցից։ Կայք՝ [openrattle.org](https://openrattle.org/)։ Զրույց՝ [Discord](https://discord.gg/gbQxNXMdR2)։ Reddit՝ [r/openrattle](https://www.reddit.com/r/openrattle/)։ Փաթեթներ՝ [crates.openrattle.org](https://crates.openrattle.org/)-ը թվարկում է դրանք, ցանկացած մարդ կարող է [հրապարակել](../../tools/cargo-rattle/GUIDE.md#publish-a-package)։
 
 **Ֆինանսավորումն ապահովված է. Open Rattle-ը լիովին կայուն է առաջիկա երկու տարիներին։** Յուրաքանչյուր pull request ստուգվում է և որոշում ստանում 24 ժամվա ընթացքում։
 
@@ -51,9 +51,9 @@ Open Rattle-ը Rattle-ի բաց կոդով համայնքային fork-ն է. Ra
 
 ### Ռեպոզիտորիայի քարտեզ
 
-- **Կոդ.** [`rattle/`](../../rattle/README.md)-ը պարունակում է լեզուն, կոմպիլյատորը և standard library-ն, [`antt/`](../../antt/README.md)-ը proof checker-ն է, [`stack/`](../../stack/README.md)-ը՝ վեբ հավելվածի stack-ը։ Նրա crate-երի ցանկը ցույց է տալիս, թե ամեն crate ինչ է անում և ինչից է կախված։
-- **Փաստաթղթեր.** [լեզվի ուղեցույցը](../../rattle/docs/GUIDE.md) գտնվում է `rattle/docs/`-ում։ Արմատային [`docs/`](../../docs/templates/project-yaml/README.md)-ը պահում է նախագծի YAML ձևանմուշները, [`stack/docs/`](../../stack/docs/README.md)-ը API էջեր ստեղծող գործիքն է։
-- **Կարգավիճակ.** հիմա աշխատողի համար սկսեք [crate-երի ցանկից](../../stack/README.md) կամ [հարթակների աջակցությունից](../../README.md#platform-support)։ [PLAN](../../PLAN.yaml)-ը թվարկում է ընթացիկ նպատակները, [TODO](../../TODO.yaml)-ն՝ կոնկրետ բաց խնդիրները, իսկ [ROADMAP](../../ROADMAP.yaml)-ը ցույց է տալիս երկարաժամկետ հարթակային թիրախները։
+- **Կոդ.** [`rattle/`](../../rattle/README.md)-ը պարունակում է լեզուն, կոմպիլյատորը և standard library-ն, [`antt/`](../../antt/README.md)-ը proof checker-ն է, [`openrattleorg/stack`](https://github.com/openrattleorg/stack)-ը՝ վեբ հավելվածի stack-ը։ Նրա crate-երի ցանկը ցույց է տալիս, թե ամեն crate ինչ է անում և ինչից է կախված։
+- **Փաստաթղթեր.** [լեզվի ուղեցույցը](../../rattle/docs/GUIDE.md) գտնվում է `rattle/docs/`-ում։ Արմատային [`docs/`](../../docs/templates/project-yaml/README.md)-ը պահում է նախագծի YAML ձևանմուշները, [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md)-ը API էջեր ստեղծող գործիքն է։
+- **Կարգավիճակ.** հիմա աշխատողի համար սկսեք [crate-երի ցանկից](https://github.com/openrattleorg/stack/blob/main/CRATES.md) կամ [հարթակների աջակցությունից](../../README.md#platform-support)։ [PLAN](../../PLAN.yaml)-ը թվարկում է ընթացիկ նպատակները, [TODO](../../TODO.yaml)-ն՝ կոնկրետ բաց խնդիրները, իսկ [ROADMAP](../../ROADMAP.yaml)-ը ցույց է տալիս երկարաժամկետ հարթակային թիրախները։
 
 ## Փորձեք տասը րոպեում
 

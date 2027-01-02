@@ -10,7 +10,7 @@ The index is used when you write `Rattle.json`, never when you build. A build st
 
 # Motivation
 
-[`rfcs/0157-packages.md`](0157-packages.md#finding-packages) leaves "find the URL yourself" as the first step and names an index as the fifth. Since then [`rattle/bazel/crates.bzl`](../rattle/bazel/crates.bzl) has learned to take a package from a `url` and its `sha256`, and [`stack/cargo-rattle`](../stack/cargo-rattle/README.md) (#513 and #520, by Zdgsd) has `cargo rattle pack`, `add URL` and `proof-status`. Its README says: "`cargo rattle add` takes a URL because there is no index yet (that is issue #405's job)."
+[`rfcs/0157-packages.md`](0157-packages.md#finding-packages) leaves "find the URL yourself" as the first step and names an index as the fifth. Since then [`rattle/bazel/crates.bzl`](../rattle/bazel/crates.bzl) has learned to take a package from a `url` and its `sha256`, and [`tools/cargo-rattle`](../tools/cargo-rattle/README.md) (#513 and #520, by Zdgsd) has `cargo rattle pack`, `add URL` and `proof-status`. Its README says: "`cargo rattle add` takes a URL because there is no index yet (that is issue #405's job)."
 
 Missing is the answer to "where is `http`, and which versions exist?" Issue #405 asked the maintainers three questions (where the index lives, which address the website has, whether to keep copies). They answered on 2026-12-20, and "Unresolved questions" has their words. Zdgsd asked on #405 whether an entry carries one release or the version list. This RFC says the version list, each with its URL and hash.
 
@@ -37,7 +37,7 @@ This RFC uses these words only for these things.
 
 ## Which commands exist
 
-`stack/cargo-rattle/cargo-rattle` is v0.1.0, in Python.
+`tools/cargo-rattle/cargo-rattle` is v0.1.0, in Python.
 
 | Command | Today | With this RFC |
 |---|---|---|
@@ -96,7 +96,7 @@ package-index/
 
 A client takes the index's URL from its settings. A key `archives`, the URL of a copy by hash, is added to `config.json` the day copies exist; until then a client knows of none.
 
-**Names.** `crates.bzl` fails a name unless it "needs a name of lowercase letters and digits that starts with a letter", and fails one that "has the name of a crate in Rattle's library". `stack/cargo-rattle` has the same rule (`^[a-z][a-z0-9]*$`). The index adds a length of 3 to 32, in the index only: `crates.bzl` stays as it is. `reserved.txt` holds `rattle`, `cargo` and `antt` (Rust's `cargo` crate belongs to Rust in the same way), and the crates of Rattle's library.
+**Names.** `crates.bzl` fails a name unless it "needs a name of lowercase letters and digits that starts with a letter", and fails one that "has the name of a crate in Rattle's library". `tools/cargo-rattle` has the same rule (`^[a-z][a-z0-9]*$`). The index adds a length of 3 to 32, in the index only: `crates.bzl` stays as it is. `reserved.txt` holds `rattle`, `cargo` and `antt` (Rust's `cargo` crate belongs to Rust in the same way), and the crates of Rattle's library.
 
 **Paths.** A package's file is `packages/` + the first two letters + `/` + the name + `.json`. GitHub [recommends at most 3,000 entries in a directory](https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits). Two letters keep that for about 2.8 million packages (26 x 36 folders x 3,000).
 
@@ -117,7 +117,7 @@ For `version`:
 
 - `vers` is three numbers without leading zeros, as `_check_version` requires ("needs a version of three numbers, like \"0.1.0\"").
 - `url` is `https://`, a lowercase host name, and a path of letters, digits, `-._~` and `/`, with `%` and two upper case hex digits for any other byte (the extension also takes `file:///`; the index does not). It has no port (the port is 443), user name, query or fragment, no empty, `.` or `..` part, and at most 1,024 characters. An escape may not stand for a letter, a digit, one of `-._~`, `/`, `\` or a control. So a URL has one spelling, and no part of it changes where a runner connects or what it sends. Its host is in `hosts.txt`. `repository` has the same form, but its host is never asked and needs no entry. `sha256` is 64 lowercase hex digits.
-- `size` is the archive's bytes, at most 32 MiB: `_MOST_BYTES = 32 << 20` in `crates.bzl` ("The largest archive, in bytes. A package is source code."), and `MOST_BYTES` in `stack/cargo-rattle`.
+- `size` is the archive's bytes, at most 32 MiB: `_MOST_BYTES = 32 << 20` in `crates.bzl` ("The largest archive, in bytes. A package is source code."), and `MOST_BYTES` in `tools/cargo-rattle`.
 - `crates` is the sorted crate names of the manifest. `requires` is the manifest's `requires`. `crates.bzl` refuses that key today (`_LATER = ["requires"]`), so it is `{}` until step 3 of the RFC for packages. `rattle` is the manifest's commit hint, left out if absent.
 - Every name in `requires` has a package file in the index at `main`, with a `version` record for exactly the version asked for that is not yanked then; at most 32 names. A name that nobody owns yet could be taken later by anyone, and `add` would then pull that package into every user of this one. A version can only ask for what was merged before it, so no cycle can exist. A later yank of a required version breaks nothing: locks keep building, and `add` skips it, as for any yank.
 - `description` and `reason` have no control character, no character that changes direction (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), no zero-width or filler character, no variation selector and no space but U+0020, and do not begin or end with a space: such characters make a line read other than it is written. Every other field that the website or the bot shows is ASCII.
@@ -216,7 +216,7 @@ The bot never runs, builds, imports or installs anything from a package or pull 
 
 **Owner changes.** An `owners` record must be added by a current owner. It may add accounts only if each added account approves the pull request. It may remove only the author. Removing anyone else, or leaving no owner, waits for a maintainer, who may also take back an abandoned or squatted name. Model: [RFC 3463](https://rust-lang.github.io/rfcs/3463-crates-io-policy-update.html) ("If the current owner agrees, they can add you as an owner").
 
-The validator is `.github/scripts/crate_index.py` with its test and vectors beside it (see question 6 for why there). The index repository's workflow checks this repository out at a pinned commit (`RATTLE_COMMIT`), which a maintainer moves by pull request, and as its first step stops unless that commit is on `main` of this repository: `git fetch origin main` and `git merge-base --is-ancestor "$RATTLE_COMMIT" origin/main`. (A fetch by SHA also finds a commit that exists only in a fork's network.) `build.sh` has the same pin and the same check. The validator, `stack/cargo-rattle` and the website builder pass the same vectors.
+The validator is `.github/scripts/crate_index.py` with its test and vectors beside it (see question 6 for why there). The index repository's workflow checks this repository out at a pinned commit (`RATTLE_COMMIT`), which a maintainer moves by pull request, and as its first step stops unless that commit is on `main` of this repository: `git fetch origin main` and `git merge-base --is-ancestor "$RATTLE_COMMIT" origin/main`. (A fetch by SHA also finds a commit that exists only in a fork's network.) `build.sh` has the same pin and the same check. The validator, `tools/cargo-rattle` and the website builder pass the same vectors.
 
 ## 3. Archive copies
 
@@ -296,7 +296,7 @@ Pages: `/` (search, newest), `/p/NAME/` (versions, yanks, owners, license, repos
 Each step is one pull request (or a few), has its own tests, and is useful alone.
 
 1. **The format and the validator for index changes:** `.github/scripts/crate_index.py` with V1 to V3 and the record builder (no network, no archive, no Bazel), its test, and vectors (the example above as a valid index, one invalid case per refusal). *Done when:* the vectors pass in CI and the example's lines are rebuilt byte for byte from a manifest. Anyone can then run an index on a static host.
-2. **`cargo rattle add NAME`, `update`, `audit`** in `stack/cargo-rattle`, against an index folder or URL, passing the same vectors. *Done when:* `add http` on the example index writes the lock above and `audit` reports the yank.
+2. **`cargo rattle add NAME`, `update`, `audit`** in `tools/cargo-rattle`, against an index folder or URL, passing the same vectors. *Done when:* `add http` on the example index writes the lock above and `audit` reports the yank.
 3. **The archive part:** V4 to V6, with built hostile zips (duplicate name, `../x`, symbolic link, bomb, header mismatch, duplicate JSON key, a name that Windows or Bazel reads otherwise, one that is too deep or too long) and a download that is tried against a redirect to a private address, to a host that is not listed, to another port, and to an address from the table of V4. *Done when:* each is refused with its reason and the archive of `tests/packages` passes.
 4. **The index repository and a read-only bot:** `config.json`, `reserved.txt`, `hosts.txt`, branch protection, and a workflow that validates every pull request and comments, while maintainers merge by hand; with a trial pull request from an account that has never contributed. The bot runs V1 to V6; V7 (`bazel query`) is done by hand until the bot has it. *Done when:* a good pull request passes, and one that edits a workflow or changes a past line gets its reason. A wrong hash gets its reason only from V4.
 5. **`mirrors` in `crates.bzl`** (trusted path), with cases in `check.sh`: a dead first mirror, a mirror with other bytes, an `http://` mirror, a non-string value. *Waits until copies exist* (section 3): with no copies, nothing writes a `mirrors` list. *Done when:* a lock with a dead `url` and a good mirror builds, and other bytes fail with the hash error.
@@ -341,7 +341,7 @@ Each step is one pull request (or a few), has its own tests, and is useful alone
 | This repository's [`automerge.yml`](../.github/workflows/automerge.yml) | A scheduled bot reading pull requests as git data; numeric ids; off switches | Its rule that owned paths never merge |
 | [rattlebell](https://github.com/rattlebell/rattlebell) | Nothing yet | An independent "security-first package manager and registry" with its own CLI, `bell`. I read only its README. Not an index for `cargo rattle` |
 
-**Coordination.** The [`rattle-pm`](https://github.com/Zdgsd/rattle-pm) README (the prototype that `stack/cargo-rattle` grew from) says it does not host a registry and that "The index (`cargo rattle add http`), publishing CI, and the website are the next steps (openrattleorg/rattle#405)". It plans no index of its own. Its open issue on a registry-independent proof-evidence receipt is where "checked" could take its format. The reader of the index in `stack/cargo-rattle` should be written with its author (step 2).
+**Coordination.** The [`rattle-pm`](https://github.com/Zdgsd/rattle-pm) README (the prototype that `tools/cargo-rattle` grew from) says it does not host a registry and that "The index (`cargo rattle add http`), publishing CI, and the website are the next steps (openrattleorg/rattle#405)". It plans no index of its own. Its open issue on a registry-independent proof-evidence receipt is where "checked" could take its format. The reader of the index in `tools/cargo-rattle` should be written with its author (step 2).
 
 # Unresolved questions
 

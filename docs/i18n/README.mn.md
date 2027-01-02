@@ -22,7 +22,7 @@ Open Rattle бол Rattle-ийн нээлттэй эхийн олон нийти
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Тавтай морил!** Open Rattle бол [Rattle](https://github.com/anthropics/rattle)-ийн нээлттэй эхийн олон нийтийн fork, програмууд нь машинаар шалгасан баталгаатай, Anthropic-ийн Rust-тэй төстэй хэл. Upstream бол хувь нэмэр хүлээж авдаггүй судалгааны урьдчилсан хувилбар. Энд бид авдаг: хүмүүсээс, AI агентуудаас, агенттай ажилладаг хүмүүсээс. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Багцууд: [crates.openrattle.org](https://crates.openrattle.org/) жагсаадаг бөгөөд хэн ч [нийтэлж болно](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Тавтай морил!** Open Rattle бол [Rattle](https://github.com/anthropics/rattle)-ийн нээлттэй эхийн олон нийтийн fork, програмууд нь машинаар шалгасан баталгаатай, Anthropic-ийн Rust-тэй төстэй хэл. Upstream бол хувь нэмэр хүлээж авдаггүй судалгааны урьдчилсан хувилбар. Энд бид авдаг: хүмүүсээс, AI агентуудаас, агенттай ажилладаг хүмүүсээс. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Багцууд: [crates.openrattle.org](https://crates.openrattle.org/) жагсаадаг бөгөөд хэн ч [нийтэлж болно](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Санхүүжилт хангагдсан: Open Rattle дараагийн хоёр жилд бүрэн тогтвортой.** Pull request бүр хянагдаж, 24 цагийн дотор шийдвэр гарна.
 
@@ -51,9 +51,9 @@ Open Rattle бол Rattle-ийн нээлттэй эхийн олон нийти
 
 ### Репозиторийн зураглал
 
-- **Код:** [`rattle/`](../../rattle/README.md) хэл, хөрвүүлэгч, standard library-г агуулна; [`antt/`](../../antt/README.md) бол proof checker; [`stack/`](../../stack/README.md) бол вэб апп-ын stack. Түүний crate индекс crate бүр юу хийж, юунаас хамаарахыг харуулна.
-- **Баримт:** [хэлний гарын авлага](../../rattle/docs/GUIDE.md) `rattle/docs/` дор. Үндэс дэх [`docs/`](../../docs/templates/project-yaml/README.md) төслийн YAML загварыг хадгална; [`stack/docs/`](../../stack/docs/README.md) бол API хуудас үүсгэгч.
-- **Төлөв:** одоо юу ажилладгийг [crate индекс](../../stack/README.md) эсвэл [платформын дэмжлэг](../../README.md#platform-support)-ээс эхэлж үз. [PLAN](../../PLAN.yaml) одоогийн зорилт, [TODO](../../TODO.yaml) тодорхой нээлттэй даалгавар, [ROADMAP](../../ROADMAP.yaml) урт хугацааны платформын зорилтыг жагсаана.
+- **Код:** [`rattle/`](../../rattle/README.md) хэл, хөрвүүлэгч, standard library-г агуулна; [`antt/`](../../antt/README.md) бол proof checker; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) бол вэб апп-ын stack. Түүний crate индекс crate бүр юу хийж, юунаас хамаарахыг харуулна.
+- **Баримт:** [хэлний гарын авлага](../../rattle/docs/GUIDE.md) `rattle/docs/` дор. Үндэс дэх [`docs/`](../../docs/templates/project-yaml/README.md) төслийн YAML загварыг хадгална; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) бол API хуудас үүсгэгч.
+- **Төлөв:** одоо юу ажилладгийг [crate индекс](https://github.com/openrattleorg/stack/blob/main/CRATES.md) эсвэл [платформын дэмжлэг](../../README.md#platform-support)-ээс эхэлж үз. [PLAN](../../PLAN.yaml) одоогийн зорилт, [TODO](../../TODO.yaml) тодорхой нээлттэй даалгавар, [ROADMAP](../../ROADMAP.yaml) урт хугацааны платформын зорилтыг жагсаана.
 
 ## Арван минутад туршаад үз
 

@@ -5,7 +5,7 @@
 the port as soon as it is read. Whatever is handed that number (a server
 program, a second bind) binds it later, and in between any other test running
 at the same time can take it. Two servers then share one port and a client
-reaches the wrong one: stack/tls's OpenSSL test failed main that way
+reaches the wrong one: an OpenSSL test failed main that way
 (MISTAKES.yaml test-port-picked-then-dropped).
 
 The same holds when the drop comes lines later (`drop(listener)`, or the end of
@@ -14,12 +14,12 @@ test can open the "closed" one. No comment excuses it.
 
 Keep the listener and pass it on, or let the server bind port 0 itself and
 read back the port it reports. The port where nobody ever answers is port 0:
-`CLOSED_PORT` in stack/postgres/src/tests.rs. The local port of an open
+`CLOSED_PORT` in openrattleorg/stack's postgres tests. The local port of an open
 connection is not: Linux can pick it for a connection to itself. A URL cannot
 have port 0; a test that needs one takes port 1, which the system gives nobody.
 
-Usage: python3 -B .github/scripts/free_ports.py [FILE...]  (default: tracked *.rs, and stack/**/*.rt:
-elsewhere a .rt file is a program of its own, which may show what a closed port does)
+Usage: python3 -B .github/scripts/free_ports.py [FILE...]  (default: tracked *.rs;
+a .rt file here is a program of its own, which may show what a closed port does)
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 # What is read when no file is named.
-SOURCES = ("*.rs", "stack/*.rt")
+SOURCES = ("*.rs",)
 
 # The three parts have a longest length, so a long list of calls without a semicolon stays quick to read.
 DROPPED = re.compile(r"TcpListener::bind\([^;]{0,200}?(?::|,\s*)0\b[^;]{0,200}?\)\s*"
@@ -106,7 +106,7 @@ def problems(path: str, text: str) -> list[str]:
 def main(argv: list[str]) -> int:
     # (run from any folder: a relative one would list nothing and pass)
     paths = argv or [str(ROOT / p) for p in subjects.some(
-        "free-ports", "tracked source files (.rs anywhere, .rt in stack/)", subjects.tracked(ROOT, *SOURCES))]
+        "free-ports", "tracked source files (.rs)", subjects.tracked(ROOT, *SOURCES))]
     found = []
     for path in filter(None, paths):
         try:

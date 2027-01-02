@@ -8,11 +8,11 @@
 # from that checkout. Builds the code of the standard library's seven crates
 # with Bazel (no proofs, as rattle/README.md's "Building without proofs" does),
 # and writes OUT/rattle-x86_64-linux.tar.gz and OUT/SHA256SUMS. The package is
-# what stack/rattle.sh and cargo-rattle call a compiler package:
+# what tools/compiler.sh and cargo-rattle call a compiler package:
 #
 #   rattle-x86_64-linux/
 #     rattle          the compiler
-#     cargo-rattle    stack/cargo-rattle/cargo-rattle
+#     cargo-rattle    tools/cargo-rattle/cargo-rattle
 #     std/            each crate's .rti, .rtc, .rtg, .rtb, .rts and .rto
 #     VERSION         VERSION, the commit, the compiler's SHA-256, the platform
 #     LICENSE, NOTICE, licenses/   this repository's, and every third-party
@@ -56,7 +56,7 @@ trap 'rm -rf "$stage"' EXIT
 dest=$stage/$package
 mkdir -p "$dest/std"
 cp "$compiler" "$dest/rattle"
-cp "$root/stack/cargo-rattle/cargo-rattle" "$dest/cargo-rattle"
+cp "$root/tools/cargo-rattle/cargo-rattle" "$dest/cargo-rattle"
 chmod 755 "$dest/rattle" "$dest/cargo-rattle"
 
 # The code output group of rattle_library (rattle/bazel/rules.bzl): the

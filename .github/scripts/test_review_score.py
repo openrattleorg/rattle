@@ -34,7 +34,7 @@ def write(path, text):
 
 
 def small_checkout(folder, files=30):
-    """Writes a made-up stack/ with one row of controls.py for each file, and returns the pool."""
+    """Writes a made-up stack/ with one planted bug in its list for each file, and returns the pool."""
     controls, pool = [], []
     for n in range(files):
         old, new = f"count <= {n + 3}", f"count < {n + 3}"

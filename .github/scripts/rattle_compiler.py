@@ -14,7 +14,7 @@ Every workflow and script that needs a Rattle compiler it did not build itself a
   compilers   one row for each system that a compiler of that commit runs on: the name of its artifact and
               the SHA-256 of the artifact's zip. A system with no row has no Rattle compiler, and fetch says so
               and stops. No other compiler stands in.
-  targets     one row for each system that stack/ is built and tested for with Rattle. `required` rows are
+  targets     one row for each system that openrattleorg/stack is built and tested for with Rattle. `required` rows are
               the parts of the job that every merge waits for (antt.yml takes them from `matrix`); a `waiting`
               row runs nothing and says in `waits_for` what it waits for. A row is added here, never as a
               copied job.
@@ -119,7 +119,7 @@ def problems(data, workflows):
         if not row.get("runner"):
             out.append(f"target {name}: it needs `runner`")
     if not required(data):
-        out.append("no target is required, so nothing would build stack/ with Rattle before a merge")
+        out.append("no target is required, so nothing would be built with Rattle before a merge")
     return out
 
 
@@ -135,7 +135,7 @@ def compiler_for(data, system, machine):
             return row
     have = ", ".join(f"{row['system']} {row['machine']}" for row in data["compilers"])
     raise Refused(f"there is no Rattle compiler for {system} {machine} yet (there is one for: {have}). "
-                  "No other compiler stands in: `stack/in-linux.sh COMMAND` runs a command of this checkout in an "
+                  "No other compiler stands in: `tools/in-linux.sh COMMAND` runs a command of this checkout in an "
                   "x86-64 Linux container. A system is added to .github/rattle-compiler.json once bootstrap.yml "
                   "builds its compiler.")
 
@@ -201,7 +201,7 @@ def fetch(data, folder, system, machine, today, ask=gh, run=subprocess.run):
                     ["git", "-C", str(sources), "fetch", "-q", "--depth", "1", "--filter=blob:none", f"https://github.com/{repo}.git", commit],
                     ["git", "-C", str(sources), "sparse-checkout", "set", "rattle/library"],
                     ["git", "-C", str(sources), "-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD"],
-                    [str(ROOT / "stack/rattle-std.sh"), str(compiler), str(sources / "rattle"), str(folder / "package")]):
+                    [str(ROOT / "tools/rattle-std.sh"), str(compiler), str(sources / "rattle"), str(folder / "package")]):
         run(command, check=True)
     return folder / "package"
 
@@ -242,13 +242,13 @@ def of_run(data, run_id, ask, run):
 def body(new, run_id):
     """The description of the pull request that moves the pin."""
     commit, repo = new["pin"]["commit"], new["repository"]
-    return (f"The runners build and test `stack/` with the Rattle compiler that `{new['workflow']}` built from source at {commit}, "
+    return (f"The runners test `cargo rattle` and the repository openrattleorg/stack with the Rattle compiler that `{new['workflow']}` built from source at {commit}, "
             f"in [this run](https://github.com/{repo}/actions/runs/{int(run_id)}). GitHub keeps it until {new['pin']['expires']}.\n\n"
-            "The tests of this pull request ran with the new compiler. If a test that `stack/rattle.sh` lists as failing "
-            "now passes, the job says so: take its row out here, so that no other pull request meets it.\n\n"
+            "The tests of this pull request ran with the new compiler. The tests of openrattleorg/stack "
+            "run with it when that repository moves its `main.commit`, in a pull request of its own.\n\n"
             "## Soundness\n\n"
             "Two builds from source on main gave this compiler, byte for byte, and `rattle_compiler.py fetch` takes only the bytes "
-            "whose SHA-256 sum this file names. Nothing is proved with it: the stack is built `--unproved`.\n")
+            "whose SHA-256 sum this file names. Nothing is proved with it: the crates are built `--unproved`.\n")
 
 
 def offer(data, run_id, path=FILE, ask=gh, run=subprocess.run):
@@ -301,7 +301,7 @@ def main(argv):
         except Refused as why:
             print(f"::error::rattle_compiler.py: {why}", file=sys.stderr)
             return 1
-        print(f"rattle_compiler.py: now run stack/rattle.sh {package}")
+        print(f"rattle_compiler.py: now give {package} to tools/rattle-std.sh, or as STACK_RATTLE to the tests of openrattleorg/stack")
         return 0
     sys.exit(__doc__.split("Usage: ", 1)[1].rstrip())
 

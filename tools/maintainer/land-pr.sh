@@ -84,13 +84,11 @@ if ! git -c merge.conflictStyle=merge merge -q --no-edit origin/main; then
   # Three files resolve themselves: FORK-CHANGES.yaml keeps both sides' rows,
   # MISTAKES.yaml keeps both sides' lessons (mistakes.py --resolve stops when
   # both sides changed the same lesson), and REDTEST-CHECKLIST.yaml is
-  # regenerated just below, so either side does. Four lists keep both sides' new
+  # regenerated just below, so either side does. NAMING.yaml keeps both sides' new
   # rows when neither side changed an old one. Anything else is resolved by hand.
-  for list in NAMING.yaml stack/README.md stack/test.sh stack/controls.py; do
-    if git diff --name-only --diff-filter=U | grep -qxF "$list"; then
-      "$sb" python3 -B "$keep_both" "$list" || true  # what it leaves is still in conflict, and stops the landing below
-    fi
-  done
+  if git diff --name-only --diff-filter=U | grep -qxF NAMING.yaml; then
+    "$sb" python3 -B "$keep_both" NAMING.yaml || true  # what it leaves is still in conflict, and stops the landing below
+  fi
   conflicted=$(git diff --name-only --diff-filter=U)
   others=$(printf '%s\n' "$conflicted" | grep -vxF -e FORK-CHANGES.yaml -e MISTAKES.yaml -e REDTEST-CHECKLIST.yaml || true)
   if [ -n "$others" ]; then

@@ -22,7 +22,7 @@ An Open Rattle amo an open source nga fork han komunidad han Rattle, an yinaknan
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Maupay nga pag-abot!** An Open Rattle amo an open source nga fork han komunidad han [Rattle](https://github.com/anthropics/rattle), an yinaknan han Anthropic nga sugad hin Rust nga an mga programa may dara nga mga pamatuod nga ginsusi han makina. An orihinal nga proyekto usa nga research preview nga diri nakarawat hin mga kontribusyon. Dinhi ginkakarawat namon hira: tikang ha mga tawo, ha mga ahente han AI, ngan ha mga tawo nga nagtatrabaho upod an mga ahente. Site: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Mga pakete: nakalista ha [crates.openrattle.org](https://crates.openrattle.org/), ngan bisan hin-o mahimo [mag-publish hin usa](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Maupay nga pag-abot!** An Open Rattle amo an open source nga fork han komunidad han [Rattle](https://github.com/anthropics/rattle), an yinaknan han Anthropic nga sugad hin Rust nga an mga programa may dara nga mga pamatuod nga ginsusi han makina. An orihinal nga proyekto usa nga research preview nga diri nakarawat hin mga kontribusyon. Dinhi ginkakarawat namon hira: tikang ha mga tawo, ha mga ahente han AI, ngan ha mga tawo nga nagtatrabaho upod an mga ahente. Site: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Mga pakete: nakalista ha [crates.openrattle.org](https://crates.openrattle.org/), ngan bisan hin-o mahimo [mag-publish hin usa](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Segurado an pundo: an Open Rattle bug-os nga magpapadayon para ha masunod nga duha ka tuig.** Kada pull request ginrerepaso ngan gindedesisyonan ha sulod hin 24 ka oras.
 
@@ -51,9 +51,9 @@ Ipadara an bisan ano nga problema o pull request nga waray kahadlok. Diri gud ka
 
 ### Mapa han repository
 
-- **Code:** an yinaknan, compiler ngan panguna nga mga librarya aada ha [`rattle/`](../../rattle/README.md); an nagsususi han pamatuod ha [`antt/`](../../antt/README.md); an web app nga stack ha [`stack/`](../../stack/README.md). An iya crate index nagpapakita han ginbubuhat han kada crate ngan han iya ginsasarigan.
-- **Mga dokumento:** an [giya ha yinaknan](../../rattle/docs/GUIDE.md) aada ha `rattle/docs/`. An [`docs/`](../../docs/templates/project-yaml/README.md) ha gamot may mga porma nga YAML han proyekto; an [`stack/docs/`](../../stack/docs/README.md) amo an galamiton nga naghihimo han mga panid han API.
-- **Kahimtang:** basi makita kon ano an nadalagan yana, tikang ha [crate index](../../stack/README.md) o ha [suporta ha plataporma](../../README.md#platform-support). An [PLAN](../../PLAN.yaml) amo an yana nga mga katuyoan, an [TODO](../../TODO.yaml) an konkreto nga abrido nga trabaho, ngan an [ROADMAP](../../ROADMAP.yaml) naglilista han maiha nga mga katuyoan ha plataporma.
+- **Code:** an yinaknan, compiler ngan panguna nga mga librarya aada ha [`rattle/`](../../rattle/README.md); an nagsususi han pamatuod ha [`antt/`](../../antt/README.md); an web app nga stack ha [`openrattleorg/stack`](https://github.com/openrattleorg/stack). An iya crate index nagpapakita han ginbubuhat han kada crate ngan han iya ginsasarigan.
+- **Mga dokumento:** an [giya ha yinaknan](../../rattle/docs/GUIDE.md) aada ha `rattle/docs/`. An [`docs/`](../../docs/templates/project-yaml/README.md) ha gamot may mga porma nga YAML han proyekto; an [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) amo an galamiton nga naghihimo han mga panid han API.
+- **Kahimtang:** basi makita kon ano an nadalagan yana, tikang ha [crate index](https://github.com/openrattleorg/stack/blob/main/CRATES.md) o ha [suporta ha plataporma](../../README.md#platform-support). An [PLAN](../../PLAN.yaml) amo an yana nga mga katuyoan, an [TODO](../../TODO.yaml) an konkreto nga abrido nga trabaho, ngan an [ROADMAP](../../ROADMAP.yaml) naglilista han maiha nga mga katuyoan ha plataporma.
 
 ## Sariha ha napulo ka minuto
 

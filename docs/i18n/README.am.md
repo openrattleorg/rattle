@@ -22,7 +22,7 @@ Open Rattle የRattle የክፍት ምንጭ የማህበረሰብ fork ነው�
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**እንኳን ደህና መጡ!** Open Rattle የ[Rattle](https://github.com/anthropics/rattle) የክፍት ምንጭ የማህበረሰብ fork ነው፤ Rattle ከAnthropic የመጣ Rust መሰል ቋንቋ ሲሆን ፕሮግራሞቹ በማሽን ከተረጋገጡ ማስረጃዎች ጋር ይመጣሉ። Upstream አስተዋጽኦ የማይቀበል research preview ነው። እዚህ እንቀበላለን፦ ከሰዎች፣ ከAI agent እና ከagent ጋር ከሚሠሩ ሰዎች። ድረ ገጽ፦ [openrattle.org](https://openrattle.org/)። ውይይት፦ [Discord](https://discord.gg/gbQxNXMdR2)። Reddit፦ [r/openrattle](https://www.reddit.com/r/openrattle/)። ፓኬጆች፦ [crates.openrattle.org](https://crates.openrattle.org/) ይዘረዝራቸዋል፤ ማንም [ማተም ይችላል](../../stack/cargo-rattle/GUIDE.md#publish-a-package)።
+**እንኳን ደህና መጡ!** Open Rattle የ[Rattle](https://github.com/anthropics/rattle) የክፍት ምንጭ የማህበረሰብ fork ነው፤ Rattle ከAnthropic የመጣ Rust መሰል ቋንቋ ሲሆን ፕሮግራሞቹ በማሽን ከተረጋገጡ ማስረጃዎች ጋር ይመጣሉ። Upstream አስተዋጽኦ የማይቀበል research preview ነው። እዚህ እንቀበላለን፦ ከሰዎች፣ ከAI agent እና ከagent ጋር ከሚሠሩ ሰዎች። ድረ ገጽ፦ [openrattle.org](https://openrattle.org/)። ውይይት፦ [Discord](https://discord.gg/gbQxNXMdR2)። Reddit፦ [r/openrattle](https://www.reddit.com/r/openrattle/)። ፓኬጆች፦ [crates.openrattle.org](https://crates.openrattle.org/) ይዘረዝራቸዋል፤ ማንም [ማተም ይችላል](../../tools/cargo-rattle/GUIDE.md#publish-a-package)።
 
 **ገንዘብ ተረጋግጧል፦ Open Rattle ለሚቀጥሉት ሁለት ዓመታት ሙሉ በሙሉ ዘላቂ ነው።** እያንዳንዱ pull request ይፈተሻል፣ በ24 ሰዓት ውስጥም ውሳኔ ያገኛል።
 
@@ -51,9 +51,9 @@ Open Rattle የRattle የክፍት ምንጭ የማህበረሰብ fork ነው�
 
 ### የrepository ካርታ
 
-- **ኮድ፦** [`rattle/`](../../rattle/README.md) ቋንቋውን፣ compiler እና standard library ይይዛል፤ [`antt/`](../../antt/README.md) proof checker ነው፤ [`stack/`](../../stack/README.md) የweb application stack ነው። የcrate ማውጫው እያንዳንዱ crate ምን እንደሚሠራና በምን ላይ እንደሚመሠረት ያሳያል።
-- **ሰነዶች፦** [የቋንቋ መመሪያው](../../rattle/docs/GUIDE.md) በ`rattle/docs/` ስር ነው። በroot ያለው [`docs/`](../../docs/templates/project-yaml/README.md) የፕሮጀክት YAML template ይይዛል፤ [`stack/docs/`](../../stack/docs/README.md) የAPI ገጾችን የሚያመነጭ መሣሪያ ነው።
-- **ሁኔታ፦** አሁን ለሚሠራው ከ[crate ማውጫ](../../stack/README.md) ወይም ከ[platform ድጋፍ](../../README.md#platform-support) ጀምሩ። [PLAN](../../PLAN.yaml) የአሁን ዓላማዎችን፣ [TODO](../../TODO.yaml) የተወሰኑ ክፍት ተግባሮችን ይዘረዝራል፣ [ROADMAP](../../ROADMAP.yaml) ደግሞ የረዥም ጊዜ የplatform ዒላማዎችን ያሳያል።
+- **ኮድ፦** [`rattle/`](../../rattle/README.md) ቋንቋውን፣ compiler እና standard library ይይዛል፤ [`antt/`](../../antt/README.md) proof checker ነው፤ [`openrattleorg/stack`](https://github.com/openrattleorg/stack) የweb application stack ነው። የcrate ማውጫው እያንዳንዱ crate ምን እንደሚሠራና በምን ላይ እንደሚመሠረት ያሳያል።
+- **ሰነዶች፦** [የቋንቋ መመሪያው](../../rattle/docs/GUIDE.md) በ`rattle/docs/` ስር ነው። በroot ያለው [`docs/`](../../docs/templates/project-yaml/README.md) የፕሮጀክት YAML template ይይዛል፤ [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) የAPI ገጾችን የሚያመነጭ መሣሪያ ነው።
+- **ሁኔታ፦** አሁን ለሚሠራው ከ[crate ማውጫ](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ወይም ከ[platform ድጋፍ](../../README.md#platform-support) ጀምሩ። [PLAN](../../PLAN.yaml) የአሁን ዓላማዎችን፣ [TODO](../../TODO.yaml) የተወሰኑ ክፍት ተግባሮችን ይዘረዝራል፣ [ROADMAP](../../ROADMAP.yaml) ደግሞ የረዥም ጊዜ የplatform ዒላማዎችን ያሳያል።
 
 ## በአሥር ደቂቃ ውስጥ ሞክሩት
 

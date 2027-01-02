@@ -1,7 +1,10 @@
 """automerge_bot.py: boxes, notes, merges and the caps the search answer feeds."""
 import datetime as dt
+import fnmatch
+import re
 import subprocess
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import automerge_bot as B
@@ -303,9 +306,23 @@ class MainGateDispatch(unittest.TestCase):
 
     def test_landing_is_dispatched_only_for_antt_code(self):
         self.assertEqual(self.dispatched(["antt/crates/a.rs"]), ["antt.yml", "platforms.yml", "landing.yml"])
-        self.assertEqual(self.dispatched(["antt/README.md", "antt/docs/a.rs"]), ["antt.yml", "platforms.yml"])
+        self.assertEqual(self.dispatched(["antt/README.md", "antt/docs/a.rs"]), ["antt.yml"])
         self.assertEqual(self.dispatched([".github/workflows/landing.yml"]), ["antt.yml", "landing.yml"])
-        self.assertEqual(self.dispatched(["stack/a.rs"]), ["antt.yml", "stack-cloud.yml"])
+        self.assertEqual(self.dispatched(["tools/a.py"]), ["antt.yml"])
+
+    def test_platforms_starts_for_the_files_that_the_bot_starts_it_for(self):
+        text = (Path(B.__file__).parents[1] / "workflows" / "platforms.yml").read_text(encoding="utf-8")
+        lists = re.findall(r"^    paths: \[(.*)\]$", text, re.M)
+        self.assertEqual(len(lists), 2)   # of a push and of a pull request
+        for line in lists:
+            rows = [row.strip().strip('"') for row in line.split(",")]
+            for path in ("antt/crates/a.rs", "antt/lib/a.antt", "antt/Cargo.lock", "antt/README.md", "antt/crates/a/README.md",
+                         "antt/docs/a.rs", "docs/a.rs", "stack/a.rt"):
+                starts = False
+                for row in rows:   # (the last row that matches decides; fnmatch's star crosses folders, like **)
+                    if fnmatch.fnmatchcase(path, row.lstrip("!")):
+                        starts = not row.startswith("!")
+                self.assertEqual(starts, "platforms.yml" in self.dispatched([path]), path)
 
     def test_the_old_path_of_a_rename_also_asks_for_landing(self):
         self.assertEqual(self.dispatched(["antt/docs/a.rt", "antt/src/a.rt"]),
@@ -351,6 +368,7 @@ class MergesToday(unittest.TestCase):
             return {"items": found}
 
         with mock.patch.multiple(B, REPO="o/r", gh=gh, now=lambda: clock[0],
+                                 merged_by_people=lambda numbers: set(),
                                  bot_comments=lambda number: [{"body": B.MERGED_MARK}]):
             per, total = B.merges_today()
         # The merge at 23h50m before the start is still inside the 24 hours on page 2.
@@ -369,9 +387,73 @@ class MergesToday(unittest.TestCase):
             return pages[int(path.rsplit("page=", 1)[1]) - 1]
 
         with mock.patch.multiple(B, REPO="o/r", gh=gh,
+                                 merged_by_people=lambda numbers: set(),
                                  bot_comments=lambda number: [{"body": B.MERGED_MARK}]):
             with self.assertRaises(B.SearchIncomplete):
                 B.merges_today()
+
+
+    def test_only_the_comments_of_what_no_person_merged_are_read(self):
+        """A merge whose merger GitHub doesn't name is read too, so the caps never count too few."""
+        mergers = {1: {"__typename": "User"}, 2: {"__typename": "Bot"}, 3: None}
+        read, asked = [], []
+
+        def gh(path, *args, data=None):
+            if path == "graphql":
+                asked.append(args)
+                return {"data": {"repository": {f"p{n}": {"mergedBy": who} for n, who in mergers.items()}}}
+            return {"items": [{"number": n, "user": {"id": n}} for n in mergers]}
+
+        with mock.patch.multiple(B, REPO="o/r", gh=gh,
+                                 bot_comments=lambda number: read.append(number) or [{"body": B.MERGED_MARK}]):
+            self.assertEqual(B.merges_today(), ({2: 1, 3: 1}, 2))
+        self.assertEqual((read, len(asked)), ([2, 3], 1))
+
+
+class QuickPass(unittest.TestCase):
+    """merge() after a gate run: what has a red or a running check costs one question."""
+
+    GREEN = [{"name": name, "status": "completed", "conclusion": "success", "app": "github-actions"}
+             for name in B.G.REQUIRED_CHECKS]
+    # The landing gate counts only for antt code, which the quick look doesn't know.
+    LANDING = [*GREEN, {"name": B.G.LANDING, "status": "completed", "conclusion": "failure", "app": "github-actions"}]
+    RED = [*GREEN, {"name": "other", "status": "completed", "conclusion": "failure", "app": "github-actions"}]
+    RUNNING = [*GREEN, {"name": "other", "status": "in_progress", "conclusion": None, "app": "github-actions"}]
+
+    def go(self, event, runs=()):
+        """(the pull requests that were read, the workflows that were started)."""
+        checks = {"a": self.GREEN, "b": self.RED, "c": self.RUNNING, "d": self.LANDING, "e": []}
+        read, started = [], []
+
+        def gh(path, *args, **more):
+            return {"workflow_runs": [r for r in runs if f"event={r['event']}&" in path]} if "/automerge.yml/runs" in path else []
+        with mock.patch.dict(B.os.environ, {"EVENT": event}), mock.patch.multiple(
+                B, tell_holds=lambda: None, git=mock.DEFAULT, log=mock.DEFAULT, acting=lambda: True,
+                base_context=lambda: {"policy": {"merges_per_run": 5}}, main_red=lambda: False,
+                merges_today=lambda owed: ({}, 0), checklist_stale=lambda: (False, b""), gh=gh,
+                open_prs=lambda: [{"number": n, "head": {"sha": sha}} for n, sha in enumerate("abcde")],
+                head_checks=checks.get, pr_facts=lambda raw: read.append(raw["number"]) or {"head_sha": "a", "author_id": 1},
+                note_conflict=lambda number, facts: False, read_files=lambda *a: [], clear=lambda number: None,
+                subprocess=mock.Mock(run=lambda args, **k: started.append(args[3]),
+                                     CalledProcessError=subprocess.CalledProcessError)), \
+                mock.patch.object(B.G, "is_reconcile", lambda facts: False), \
+                mock.patch.object(B.G, "judge", lambda *a: ("hold", ["ci"])):
+            self.assertEqual(B.merge(), 0)
+        return read, started
+
+    def test_only_those_with_green_checks_are_read(self):
+        recent = [{"event": "schedule", "conclusion": "success"}]
+        self.assertEqual(self.go("workflow_run", recent)[0], [0, 3])
+        self.assertEqual(self.go("schedule")[0], [0, 1, 2, 3, 4])
+
+    def test_a_whole_pass_is_started_when_an_hour_had_none(self):
+        self.assertEqual(self.go("workflow_run")[1], ["automerge.yml"])
+        for run, due in (("success", False), (None, False), ("failure", False), ("cancelled", True)):
+            for event in ("schedule", "workflow_dispatch"):
+                with self.subTest(run=run, event=event):
+                    started = self.go("workflow_run", [{"event": event, "conclusion": run}])[1]
+                    self.assertEqual(started, ["automerge.yml"] if due else [])
+        self.assertEqual(self.go("workflow_dispatch")[1], [])  # a whole pass starts no other
 
 
 class IncompleteSearch(unittest.TestCase):

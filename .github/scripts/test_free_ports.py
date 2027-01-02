@@ -127,15 +127,15 @@ class FreePorts(unittest.TestCase):
     def test_the_tree_has_none(self):
         self.assertEqual(free_ports.main([]), 0)
 
-    def test_a_new_file_ends_in_rt_and_is_read_too(self):
+    def test_the_tracked_files_are_read(self):
         with tempfile.TemporaryDirectory() as folder:
-            (Path(folder) / "stack/a/src").mkdir(parents=True)
-            (Path(folder) / "stack/a/src/tests.rt").write_text('let p = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();\n')
+            (Path(folder) / "antt/a/src").mkdir(parents=True)
+            (Path(folder) / "antt/a/src/tests.rs").write_text('let p = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();\n')
             for command in (["init", "-q"], ["add", "."]):
                 subprocess.run(["git", *command], cwd=folder, check=True)
             with mock.patch.object(free_ports, "ROOT", Path(folder)), contextlib.redirect_stdout(io.StringIO()) as shown:
                 self.assertEqual(free_ports.main([]), 1)
-        self.assertIn("tests.rt:1:", shown.getvalue())
+        self.assertIn("tests.rs:1:", shown.getvalue())
 
 
 if __name__ == "__main__":

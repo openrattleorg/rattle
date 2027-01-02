@@ -237,6 +237,11 @@ class Plan(unittest.TestCase):
             with mock.patch.object(plan, "ISSUES_READ", 1):
                 self.assertEqual(plan.main(["--check", "--issues", str(rows)]), 0)
 
+    def test_the_daily_check_reads_as_many_issues_as_the_script_expects(self):
+        text = (plan.ROOT / ".github/workflows/plan-drift.yml").read_text()
+        # Once to read them, once in the words that tell a person how to look.
+        self.assertEqual(re.findall(r"gh issue list --state all --limit (\d+)", text), [str(plan.ISSUES_READ)] * 2)
+
     def test_closing_keywords(self):
         self.assertEqual(plan.closes("Fixes #1, #2 and #3. resolved: #4\nCLOSED openrattleorg/rattle#5"), {1, 2, 3, 4, 5})
         self.assertEqual(plan.closes("See #6. Part of #7. Discloses #8? prefixes #9"), set())

@@ -22,7 +22,7 @@ Open Rattle dia fork open source an'ny vondrom-piarahamonina avy amin'ny Rattle,
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Tonga soa!** Open Rattle dia fork open source an'ny vondrom-piarahamonina avy amin'ny [Rattle](https://github.com/anthropics/rattle), fitenin'ny Anthropic mitovitovy amin'ny Rust izay mitondra porofo voamarin'ny milina ny programany. Ny upstream dia santionam-pikarohana tsy mandray fandraisan'anjara. Eto kosa izahay mandray: avy amin'ny olona, avy amin'ny agent AI, ary avy amin'ny olona miara-miasa amin'ny agent. Tranonkala: [openrattle.org](https://openrattle.org/). Resaka: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Fonosana: [crates.openrattle.org](https://crates.openrattle.org/) no mitanisa azy, ary afaka [mamoaka iray](../../stack/cargo-rattle/GUIDE.md#publish-a-package) ny rehetra.
+**Tonga soa!** Open Rattle dia fork open source an'ny vondrom-piarahamonina avy amin'ny [Rattle](https://github.com/anthropics/rattle), fitenin'ny Anthropic mitovitovy amin'ny Rust izay mitondra porofo voamarin'ny milina ny programany. Ny upstream dia santionam-pikarohana tsy mandray fandraisan'anjara. Eto kosa izahay mandray: avy amin'ny olona, avy amin'ny agent AI, ary avy amin'ny olona miara-miasa amin'ny agent. Tranonkala: [openrattle.org](https://openrattle.org/). Resaka: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Fonosana: [crates.openrattle.org](https://crates.openrattle.org/) no mitanisa azy, ary afaka [mamoaka iray](../../tools/cargo-rattle/GUIDE.md#publish-a-package) ny rehetra.
 
 **Azo antoka ny famatsiam-bola: marin-toerana tanteraka ny Open Rattle mandritra ny roa taona manaraka.** Jerena sy tapahina ao anatin'ny 24 ora ny pull request rehetra.
 
@@ -51,9 +51,9 @@ Aza misalasala mandefa issue na pull request. Tsy manakana olona noho ny hadisoa
 
 ### Sarintanin'ny repository
 
-- **Kaody:** ny fiteny, compiler ary tranomboky fototra dia ao amin'ny [`rattle/`](../../rattle/README.md); ny mpanamarina porofo ao amin'ny [`antt/`](../../antt/README.md); ny stack fampiharana web ao amin'ny [`stack/`](../../stack/README.md). Ny fanoroan-takelaka crate ao aminy dia mampiseho izay ataon'ny crate tsirairay sy izay iankinany.
-- **Antontan-taratasy:** ny [torolalan'ny fiteny](../../rattle/docs/GUIDE.md) dia ao amin'ny `rattle/docs/`. Ny [`docs/`](../../docs/templates/project-yaml/README.md) ao amin'ny fototra dia misy ny môdely YAML an'ny tetikasa; ny [`stack/docs/`](../../stack/docs/README.md) no fitaovana mamokatra pejy API.
-- **Sata:** atombohy amin'ny [fanoroan-takelaka crate](../../stack/README.md) na ny [fanohanana sehatra](../../README.md#platform-support) ho an'izay mandeha izao. Ny [PLAN](../../PLAN.yaml) mitanisa ny tanjona ankehitriny, ny [TODO](../../TODO.yaml) ny asa mivaingana misokatra, ary ny [ROADMAP](../../ROADMAP.yaml) ny tanjona sehatra maharitra.
+- **Kaody:** ny fiteny, compiler ary tranomboky fototra dia ao amin'ny [`rattle/`](../../rattle/README.md); ny mpanamarina porofo ao amin'ny [`antt/`](../../antt/README.md); ny stack fampiharana web ao amin'ny [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Ny fanoroan-takelaka crate ao aminy dia mampiseho izay ataon'ny crate tsirairay sy izay iankinany.
+- **Antontan-taratasy:** ny [torolalan'ny fiteny](../../rattle/docs/GUIDE.md) dia ao amin'ny `rattle/docs/`. Ny [`docs/`](../../docs/templates/project-yaml/README.md) ao amin'ny fototra dia misy ny môdely YAML an'ny tetikasa; ny [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) no fitaovana mamokatra pejy API.
+- **Sata:** atombohy amin'ny [fanoroan-takelaka crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) na ny [fanohanana sehatra](../../README.md#platform-support) ho an'izay mandeha izao. Ny [PLAN](../../PLAN.yaml) mitanisa ny tanjona ankehitriny, ny [TODO](../../TODO.yaml) ny asa mivaingana misokatra, ary ny [ROADMAP](../../ROADMAP.yaml) ny tanjona sehatra maharitra.
 
 ## Andramo ao anatin'ny folo minitra
 

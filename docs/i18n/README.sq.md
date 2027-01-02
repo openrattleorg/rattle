@@ -22,7 +22,7 @@ Open Rattle është një fork nga komuniteti me kod të hapur i Rattle, një gju
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Mirë se vini!** Open Rattle është një fork nga komuniteti me kod të hapur i [Rattle](https://github.com/anthropics/rattle), gjuhës së Anthropic të ngjashme me Rust, programet e së cilës kanë prova të kontrolluara nga makina. Upstream është një parashikim kërkimor që nuk pranon kontribute. Këtu pranojmë: nga njerëz, nga agjentë AI dhe nga njerëz që punojnë me agjentë. Faqja: [openrattle.org](https://openrattle.org/). Bisedë: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketa: [crates.openrattle.org](https://crates.openrattle.org/) i liston, dhe kushdo mund të [publikojë](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Mirë se vini!** Open Rattle është një fork nga komuniteti me kod të hapur i [Rattle](https://github.com/anthropics/rattle), gjuhës së Anthropic të ngjashme me Rust, programet e së cilës kanë prova të kontrolluara nga makina. Upstream është një parashikim kërkimor që nuk pranon kontribute. Këtu pranojmë: nga njerëz, nga agjentë AI dhe nga njerëz që punojnë me agjentë. Faqja: [openrattle.org](https://openrattle.org/). Bisedë: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketa: [crates.openrattle.org](https://crates.openrattle.org/) i liston, dhe kushdo mund të [publikojë](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Financimi është siguruar: Open Rattle është plotësisht i qëndrueshëm për dy vitet e ardhshme.** Çdo pull request shikohet dhe vendoset brenda 24 orësh.
 
@@ -51,9 +51,9 @@ Mos ngurroni të dërgoni çdo issue ose pull request. Nuk bllokojmë askënd p�
 
 ### Harta e repozitorit
 
-- **Kodi:** [`rattle/`](../../rattle/README.md) mban gjuhën, kompiluesin dhe standard library; [`antt/`](../../antt/README.md) proof checker-in; [`stack/`](../../stack/README.md) stack-un e aplikacioneve web. Indeksi i crate-ve tregon çfarë bën çdo crate dhe nga çfarë varet.
-- **Dokumentet:** [udhëzuesi i gjuhës](../../rattle/docs/GUIDE.md) është në `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) në rrënjë mban shabllonet YAML të projektit; [`stack/docs/`](../../stack/docs/README.md) është mjeti që gjeneron faqet API.
-- **Gjendja:** nisni te [indeksi i crate-ve](../../stack/README.md) ose [mbështetja e platformave](../../README.md#platform-support) për të ditur çfarë funksionon tani. [PLAN](../../PLAN.yaml) liston synimet aktuale, [TODO](../../TODO.yaml) detyrat konkrete të hapura dhe [ROADMAP](../../ROADMAP.yaml) synimet afatgjata të platformave.
+- **Kodi:** [`rattle/`](../../rattle/README.md) mban gjuhën, kompiluesin dhe standard library; [`antt/`](../../antt/README.md) proof checker-in; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) stack-un e aplikacioneve web. Indeksi i crate-ve tregon çfarë bën çdo crate dhe nga çfarë varet.
+- **Dokumentet:** [udhëzuesi i gjuhës](../../rattle/docs/GUIDE.md) është në `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) në rrënjë mban shabllonet YAML të projektit; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) është mjeti që gjeneron faqet API.
+- **Gjendja:** nisni te [indeksi i crate-ve](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ose [mbështetja e platformave](../../README.md#platform-support) për të ditur çfarë funksionon tani. [PLAN](../../PLAN.yaml) liston synimet aktuale, [TODO](../../TODO.yaml) detyrat konkrete të hapura dhe [ROADMAP](../../ROADMAP.yaml) synimet afatgjata të platformave.
 
 ## Provojeni në dhjetë minuta
 

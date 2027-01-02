@@ -22,7 +22,7 @@ Open Rattle es el fork comunitario de código abierto de Rattle, un lenguaje de 
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**¡Bienvenido!** Open Rattle es el fork comunitario de código abierto de [Rattle](https://github.com/anthropics/rattle), el lenguaje parecido a Rust de Anthropic cuyos programas vienen con pruebas verificadas por máquina. El original es una versión preliminar de investigación que no acepta contribuciones. Aquí sí: de personas, de agentes de IA y de personas que trabajan con agentes. Sitio web: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paquetes: [crates.openrattle.org](https://crates.openrattle.org/) los enumera; cualquiera puede [publicar uno](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**¡Bienvenido!** Open Rattle es el fork comunitario de código abierto de [Rattle](https://github.com/anthropics/rattle), el lenguaje parecido a Rust de Anthropic cuyos programas vienen con pruebas verificadas por máquina. El original es una versión preliminar de investigación que no acepta contribuciones. Aquí sí: de personas, de agentes de IA y de personas que trabajan con agentes. Sitio web: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paquetes: [crates.openrattle.org](https://crates.openrattle.org/) los enumera; cualquiera puede [publicar uno](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Financiación asegurada: Open Rattle es totalmente sostenible durante los próximos dos años.** Cada pull request se comprueba y recibe una decisión en menos de 24 horas.
 
@@ -51,9 +51,9 @@ Envía con confianza cualquier incidencia o pull request. Nunca vetamos a nadie 
 
 ### Mapa del repositorio
 
-- **Código:** [`rattle/`](../../rattle/README.md) contiene el lenguaje, el compilador y la biblioteca estándar; [`antt/`](../../antt/README.md) es el verificador de pruebas; [`stack/`](../../stack/README.md) es la pila para aplicaciones web. Su índice de crates muestra qué hace cada crate y de qué depende.
-- **Documentación:** La [guía del lenguaje](../../rattle/docs/GUIDE.md) está en `rattle/docs/`. La carpeta raíz [`docs/`](../../docs/templates/project-yaml/README.md) guarda plantillas YAML del proyecto; [`stack/docs/`](../../stack/docs/README.md) es la herramienta que genera las páginas de API.
-- **Estado:** Empieza por el [índice de crates](../../stack/README.md) o la [compatibilidad de plataformas](../../README.md#platform-support) para ver qué funciona ya. [PLAN](../../PLAN.yaml) enumera los objetivos actuales, [TODO](../../TODO.yaml) las tareas concretas pendientes y [ROADMAP](../../ROADMAP.yaml) traza las plataformas a largo plazo.
+- **Código:** [`rattle/`](../../rattle/README.md) contiene el lenguaje, el compilador y la biblioteca estándar; [`antt/`](../../antt/README.md) es el verificador de pruebas; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) es la pila para aplicaciones web. Su índice de crates muestra qué hace cada crate y de qué depende.
+- **Documentación:** La [guía del lenguaje](../../rattle/docs/GUIDE.md) está en `rattle/docs/`. La carpeta raíz [`docs/`](../../docs/templates/project-yaml/README.md) guarda plantillas YAML del proyecto; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) es la herramienta que genera las páginas de API.
+- **Estado:** Empieza por el [índice de crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) o la [compatibilidad de plataformas](../../README.md#platform-support) para ver qué funciona ya. [PLAN](../../PLAN.yaml) enumera los objetivos actuales, [TODO](../../TODO.yaml) las tareas concretas pendientes y [ROADMAP](../../ROADMAP.yaml) traza las plataformas a largo plazo.
 
 ## Pruébalo en diez minutos
 

@@ -22,7 +22,7 @@ Open Rattle არის Rattle-ის ღია კოდის საზოგ
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**მოგესალმებით!** Open Rattle არის [Rattle](https://github.com/anthropics/rattle)-ის ღია კოდის საზოგადოებრივი fork; Rattle არის Anthropic-ის Rust-ის მსგავსი ენა, რომლის პროგრამებს მანქანურად შემოწმებული დამტკიცებები მოჰყვება. Upstream არის research preview, რომელიც წვლილს არ იღებს. აქ ჩვენ ვიღებთ: ადამიანებისგან, AI აგენტებისგან და აგენტებთან მომუშავე ადამიანებისგან. ვებსაიტი: [openrattle.org](https://openrattle.org/). ჩატი: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). პაკეტები: [crates.openrattle.org](https://crates.openrattle.org/) ჩამოთვლის მათ; ნებისმიერს შეუძლია [გამოქვეყნება](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**მოგესალმებით!** Open Rattle არის [Rattle](https://github.com/anthropics/rattle)-ის ღია კოდის საზოგადოებრივი fork; Rattle არის Anthropic-ის Rust-ის მსგავსი ენა, რომლის პროგრამებს მანქანურად შემოწმებული დამტკიცებები მოჰყვება. Upstream არის research preview, რომელიც წვლილს არ იღებს. აქ ჩვენ ვიღებთ: ადამიანებისგან, AI აგენტებისგან და აგენტებთან მომუშავე ადამიანებისგან. ვებსაიტი: [openrattle.org](https://openrattle.org/). ჩატი: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). პაკეტები: [crates.openrattle.org](https://crates.openrattle.org/) ჩამოთვლის მათ; ნებისმიერს შეუძლია [გამოქვეყნება](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **დაფინანსება უზრუნველყოფილია: Open Rattle სრულად მდგრადია მომდევნო ორი წლის განმავლობაში.** ყველა pull request მოწმდება და 24 საათში იღებს გადაწყვეტილებას.
 
@@ -51,9 +51,9 @@ Open Rattle არის Rattle-ის ღია კოდის საზოგ
 
 ### რეპოზიტორიის რუკა
 
-- **კოდი:** [`rattle/`](../../rattle/README.md) შეიცავს ენას, კომპილატორსა და standard library-ს; [`antt/`](../../antt/README.md) არის proof checker; [`stack/`](../../stack/README.md) არის ვებ აპლიკაციის stack. მისი crate-ების ინდექსი აჩვენებს, რას აკეთებს თითოეული crate და რაზეა დამოკიდებული.
-- **დოკუმენტაცია:** [ენის სახელმძღვანელო](../../rattle/docs/GUIDE.md) მდებარეობს `rattle/docs/`-ში. ძირეული [`docs/`](../../docs/templates/project-yaml/README.md) შეიცავს პროექტის YAML შაბლონებს; [`stack/docs/`](../../stack/docs/README.md) არის ხელსაწყო, რომელიც API გვერდებს აგენერირებს.
-- **სტატუსი:** დაიწყეთ [crate-ების ინდექსით](../../stack/README.md) ან [პლატფორმების მხარდაჭერით](../../README.md#platform-support), რომ ნახოთ, რა მუშაობს ახლა. [PLAN](../../PLAN.yaml) ჩამოთვლის მიმდინარე მიზნებს, [TODO](../../TODO.yaml) კონკრეტულ ღია ამოცანებს, ხოლო [ROADMAP](../../ROADMAP.yaml) ასახავს გრძელვადიან პლატფორმულ სამიზნეებს.
+- **კოდი:** [`rattle/`](../../rattle/README.md) შეიცავს ენას, კომპილატორსა და standard library-ს; [`antt/`](../../antt/README.md) არის proof checker; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) არის ვებ აპლიკაციის stack. მისი crate-ების ინდექსი აჩვენებს, რას აკეთებს თითოეული crate და რაზეა დამოკიდებული.
+- **დოკუმენტაცია:** [ენის სახელმძღვანელო](../../rattle/docs/GUIDE.md) მდებარეობს `rattle/docs/`-ში. ძირეული [`docs/`](../../docs/templates/project-yaml/README.md) შეიცავს პროექტის YAML შაბლონებს; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) არის ხელსაწყო, რომელიც API გვერდებს აგენერირებს.
+- **სტატუსი:** დაიწყეთ [crate-ების ინდექსით](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ან [პლატფორმების მხარდაჭერით](../../README.md#platform-support), რომ ნახოთ, რა მუშაობს ახლა. [PLAN](../../PLAN.yaml) ჩამოთვლის მიმდინარე მიზნებს, [TODO](../../TODO.yaml) კონკრეტულ ღია ამოცანებს, ხოლო [ROADMAP](../../ROADMAP.yaml) ასახავს გრძელვადიან პლატფორმულ სამიზნეებს.
 
 ## სცადეთ ათ წუთში
 

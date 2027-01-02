@@ -22,7 +22,7 @@ Open Rattle হৈছে Rattle ৰ মুক্ত উৎস সম্প্ৰ
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**স্বাগতম!** Open Rattle হৈছে [Rattle](https://github.com/anthropics/rattle) ৰ মুক্ত উৎস সম্প্ৰদায়িক ফৰ্ক, Anthropic ৰ Rust ৰ দৰে ভাষা যাৰ প্ৰগ্ৰেমবোৰে যন্ত্ৰই পৰীক্ষা কৰা প্ৰমাণ বহন কৰে। মূল প্ৰকল্পটো অৱদান গ্ৰহণ নকৰা গৱেষণা পূৰ্বদৰ্শন। আমি ইয়াত গ্ৰহণ কৰো: মানুহৰ পৰা, AI এজেণ্টৰ পৰা, আৰু এজেণ্টৰ সৈতে কাম কৰা লোকৰ পৰা। ছাইট: [openrattle.org](https://openrattle.org/)। চেট: [Discord](https://discord.gg/gbQxNXMdR2)। Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/)। পেকেজ: [crates.openrattle.org](https://crates.openrattle.org/) ত তালিকাভুক্ত, আৰু যিকোনোৱে [এটা প্ৰকাশ](../../stack/cargo-rattle/GUIDE.md#publish-a-package) কৰিব পাৰে।
+**স্বাগতম!** Open Rattle হৈছে [Rattle](https://github.com/anthropics/rattle) ৰ মুক্ত উৎস সম্প্ৰদায়িক ফৰ্ক, Anthropic ৰ Rust ৰ দৰে ভাষা যাৰ প্ৰগ্ৰেমবোৰে যন্ত্ৰই পৰীক্ষা কৰা প্ৰমাণ বহন কৰে। মূল প্ৰকল্পটো অৱদান গ্ৰহণ নকৰা গৱেষণা পূৰ্বদৰ্শন। আমি ইয়াত গ্ৰহণ কৰো: মানুহৰ পৰা, AI এজেণ্টৰ পৰা, আৰু এজেণ্টৰ সৈতে কাম কৰা লোকৰ পৰা। ছাইট: [openrattle.org](https://openrattle.org/)। চেট: [Discord](https://discord.gg/gbQxNXMdR2)। Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/)। পেকেজ: [crates.openrattle.org](https://crates.openrattle.org/) ত তালিকাভুক্ত, আৰু যিকোনোৱে [এটা প্ৰকাশ](../../tools/cargo-rattle/GUIDE.md#publish-a-package) কৰিব পাৰে।
 
 **পুঁজি সুৰক্ষিত: Open Rattle আহা দুবছৰৰ বাবে সম্পূৰ্ণ বহনক্ষম।** প্ৰতিটো pull request 24 ঘণ্টাৰ ভিতৰত পৰ্যালোচনা আৰু সিদ্ধান্ত লোৱা হয়।
 
@@ -51,9 +51,9 @@ Open Rattle হৈছে Rattle ৰ মুক্ত উৎস সম্প্ৰ
 
 ### ভঁৰালৰ মানচিত্ৰ
 
-- **ক'ড:** ভাষা, কম্পাইলাৰ আৰু মূল লাইব্ৰেৰী [`rattle/`](../../rattle/README.md) ত; প্ৰমাণ পৰীক্ষক [`antt/`](../../antt/README.md) ত; ৱেব এপ্লিকেচন ষ্টেক [`stack/`](../../stack/README.md) ত। ইয়াৰ crate সূচীয়ে প্ৰতিটো crate এ কি কৰে আৰু কিহৰ ওপৰত নিৰ্ভৰ কৰে দেখুৱায়।
-- **নথি:** [ভাষা সহায়িকা](../../rattle/docs/GUIDE.md) `rattle/docs/` ত আছে। মূল [`docs/`](../../docs/templates/project-yaml/README.md) এ প্ৰকল্পৰ YAML ফৰ্ম ৰাখে; [`stack/docs/`](../../stack/docs/README.md) হৈছে API পৃষ্ঠা নিৰ্মাণ কৰা সঁজুলি।
-- **অৱস্থা:** এতিয়া কি কাম কৰে জানিবলৈ [crate সূচী](../../stack/README.md) বা [প্লেটফৰ্ম সমৰ্থন](../../README.md#platform-support) ৰ পৰা আৰম্ভ কৰক। [PLAN](../../PLAN.yaml) এ বৰ্তমানৰ লক্ষ্য, [TODO](../../TODO.yaml) এ নিৰ্দিষ্ট খোলা কাম, আৰু [ROADMAP](../../ROADMAP.yaml) এ দীৰ্ঘম্যাদী প্লেটফৰ্ম লক্ষ্য তালিকাভুক্ত কৰে।
+- **ক'ড:** ভাষা, কম্পাইলাৰ আৰু মূল লাইব্ৰেৰী [`rattle/`](../../rattle/README.md) ত; প্ৰমাণ পৰীক্ষক [`antt/`](../../antt/README.md) ত; ৱেব এপ্লিকেচন ষ্টেক [`openrattleorg/stack`](https://github.com/openrattleorg/stack) ত। ইয়াৰ crate সূচীয়ে প্ৰতিটো crate এ কি কৰে আৰু কিহৰ ওপৰত নিৰ্ভৰ কৰে দেখুৱায়।
+- **নথি:** [ভাষা সহায়িকা](../../rattle/docs/GUIDE.md) `rattle/docs/` ত আছে। মূল [`docs/`](../../docs/templates/project-yaml/README.md) এ প্ৰকল্পৰ YAML ফৰ্ম ৰাখে; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) হৈছে API পৃষ্ঠা নিৰ্মাণ কৰা সঁজুলি।
+- **অৱস্থা:** এতিয়া কি কাম কৰে জানিবলৈ [crate সূচী](https://github.com/openrattleorg/stack/blob/main/CRATES.md) বা [প্লেটফৰ্ম সমৰ্থন](../../README.md#platform-support) ৰ পৰা আৰম্ভ কৰক। [PLAN](../../PLAN.yaml) এ বৰ্তমানৰ লক্ষ্য, [TODO](../../TODO.yaml) এ নিৰ্দিষ্ট খোলা কাম, আৰু [ROADMAP](../../ROADMAP.yaml) এ দীৰ্ঘম্যাদী প্লেটফৰ্ম লক্ষ্য তালিকাভুক্ত কৰে।
 
 ## দহ মিনিটত চেষ্টা কৰক
 

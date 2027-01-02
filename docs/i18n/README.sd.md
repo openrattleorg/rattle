@@ -24,7 +24,7 @@ Open Rattle، Rattle جو اوپن سورس ڪميونٽي فورڪ آھي، Rus
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**ڀليڪار!** Open Rattle، [Rattle](https://github.com/anthropics/rattle) جو اوپن سورس ڪميونٽي فورڪ آھي، Anthropic جي Rust جھڙي ٻولي جنھن جا پروگرام مشين سان جانچيل ثبوت کڻن ٿا. اصل پروجيڪٽ ھڪ تحقيقي پيش منظر آھي جيڪو حصيداريون قبول نٿو ڪري. اسين ھتي قبول ڪريون ٿا: انسانن کان، AI ايجنٽن کان، ۽ ايجنٽن سان ڪم ڪندڙ ماڻھن کان. سائيٽ: [openrattle.org](https://openrattle.org/). چيٽ: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). پيڪيج: [crates.openrattle.org](https://crates.openrattle.org/) تي فھرست ٿيل، ۽ ڪو به [ھڪ شايع](../../stack/cargo-rattle/GUIDE.md#publish-a-package) ڪري سگھي ٿو.
+**ڀليڪار!** Open Rattle، [Rattle](https://github.com/anthropics/rattle) جو اوپن سورس ڪميونٽي فورڪ آھي، Anthropic جي Rust جھڙي ٻولي جنھن جا پروگرام مشين سان جانچيل ثبوت کڻن ٿا. اصل پروجيڪٽ ھڪ تحقيقي پيش منظر آھي جيڪو حصيداريون قبول نٿو ڪري. اسين ھتي قبول ڪريون ٿا: انسانن کان، AI ايجنٽن کان، ۽ ايجنٽن سان ڪم ڪندڙ ماڻھن کان. سائيٽ: [openrattle.org](https://openrattle.org/). چيٽ: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). پيڪيج: [crates.openrattle.org](https://crates.openrattle.org/) تي فھرست ٿيل، ۽ ڪو به [ھڪ شايع](../../tools/cargo-rattle/GUIDE.md#publish-a-package) ڪري سگھي ٿو.
 
 **فنڊنگ محفوظ: Open Rattle ايندڙ ٻن سالن لاءِ مڪمل طور پائيدار آھي.** ھر pull request 24 ڪلاڪن اندر جائزو وٺي فيصلو ڪيو وڃي ٿو.
 
@@ -53,9 +53,9 @@ Open Rattle، Rattle جو اوپن سورس ڪميونٽي فورڪ آھي، Rus
 
 ### ريپوزيٽري جو نقشو
 
-- **ڪوڊ:** ٻولي، ڪمپائلر ۽ بنيادي لائبريريون [`rattle/`](../../rattle/README.md) ۾؛ ثبوت جانچيندڙ [`antt/`](../../antt/README.md) ۾؛ ويب ايپليڪيشن اسٽيڪ [`stack/`](../../stack/README.md) ۾. ان جو crate انڊيڪس ڏيکاري ٿو ته ھر crate ڇا ڪري ٿو ۽ ڪنھن تي منحصر آھي.
-- **دستاويز:** [ٻوليءَ جو گائيڊ](../../rattle/docs/GUIDE.md) `rattle/docs/` ۾ آھي. مکيه [`docs/`](../../docs/templates/project-yaml/README.md) پروجيڪٽ جا YAML فارم رکي ٿو؛ [`stack/docs/`](../../stack/docs/README.md) API صفحا ٺاھيندڙ اوزار آھي.
-- **حالت:** ھاڻي ڇا ھلي ٿو ڏسڻ لاءِ [crate انڊيڪس](../../stack/README.md) يا [پليٽ فارم سپورٽ](../../README.md#platform-support) کان شروع ڪريو. [PLAN](../../PLAN.yaml) موجوده مقصد، [TODO](../../TODO.yaml) مخصوص کليل ڪم، ۽ [ROADMAP](../../ROADMAP.yaml) ڊگھي مدي جا پليٽ فارم مقصد فھرست ڪري ٿو.
+- **ڪوڊ:** ٻولي، ڪمپائلر ۽ بنيادي لائبريريون [`rattle/`](../../rattle/README.md) ۾؛ ثبوت جانچيندڙ [`antt/`](../../antt/README.md) ۾؛ ويب ايپليڪيشن اسٽيڪ [`openrattleorg/stack`](https://github.com/openrattleorg/stack) ۾. ان جو crate انڊيڪس ڏيکاري ٿو ته ھر crate ڇا ڪري ٿو ۽ ڪنھن تي منحصر آھي.
+- **دستاويز:** [ٻوليءَ جو گائيڊ](../../rattle/docs/GUIDE.md) `rattle/docs/` ۾ آھي. مکيه [`docs/`](../../docs/templates/project-yaml/README.md) پروجيڪٽ جا YAML فارم رکي ٿو؛ [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) API صفحا ٺاھيندڙ اوزار آھي.
+- **حالت:** ھاڻي ڇا ھلي ٿو ڏسڻ لاءِ [crate انڊيڪس](https://github.com/openrattleorg/stack/blob/main/CRATES.md) يا [پليٽ فارم سپورٽ](../../README.md#platform-support) کان شروع ڪريو. [PLAN](../../PLAN.yaml) موجوده مقصد، [TODO](../../TODO.yaml) مخصوص کليل ڪم، ۽ [ROADMAP](../../ROADMAP.yaml) ڊگھي مدي جا پليٽ فارم مقصد فھرست ڪري ٿو.
 
 ## ڏھن منٽن ۾ آزمايو
 

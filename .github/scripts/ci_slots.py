@@ -13,6 +13,13 @@ holds every number and lists every workflow with the way it takes machines.
            first step starts no other job, so the run gives its machine back
            within seconds and waits without one. A run the pump started is
            always let in: the pump did the counting.
+  widen    a later step of the same job. It lets a run with many parts take
+           idle machines while few runs are going. Each other run that has not
+           decided yet counts as one that did, so of any number of runs that
+           decide at once the last to look sees all the others, and no more
+           than wide_runs ever get more machines. A step of the run's own name
+           (WIDE_STEP) records it, and `admit` and `pump` leave its machines out
+           of what they give away.
   pump     run from main by ci-sweep.yml. It starts the waiting runs again in
            a fair order (people who are not maintainers first, then whoever
            has the fewest runs going, then the longest wait), starts the runs
@@ -37,7 +44,8 @@ holds every number and lists every workflow with the way it takes machines.
 It reads runs and pull requests as API data and never checks out or runs a
 file from a pull request. Environment: GH_TOKEN, GH_REPO, DRY_RUN (`true`
 to only report), GITHUB_STEP_SUMMARY (optional); admit also reads
-GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_RUN_ID, GITHUB_TRIGGERING_ACTOR.
+GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_RUN_ID, GITHUB_TRIGGERING_ACTOR;
+widen reads GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_OUTPUT and PARTS, the list of parts as JSON.
 """
 from __future__ import annotations
 
@@ -60,13 +68,21 @@ BUDGET = HERE.parents[1] / "ci-budget.yaml"
 WORKFLOWS = HERE.parents[1] / "workflows"
 
 BOT = "github-actions[bot]"
-TESTS = "antt.yml"
+TESTS = os.environ.get("CI_TESTS") or "antt.yml"  # openrattleorg/stack runs this script for its ci.yml
 LANE = "landing.yml"
 # The step of antt.yml that runs `admit`. The pump tells a run that waits
 # for a slot from one whose tests failed by this name.
 ADMIT_STEP = "A CI slot is free for this pusher (ci_slots.py)"
 BOX_STEP = "Its author ran tools/check.py (the line in the description)"  # automerge_bot.py names it too
 ADMIT_CALL = "ci_slots.py\" admit"
+WIDEN_CALL = "ci_slots.py\" widen"
+# This step of antt.yml runs only in a run that takes idle machines: the list of its jobs says so to every other run.
+WIDE_STEP = "This run takes idle machines too (ci_slots.py)"
+WIDE_MARK = f"- name: {WIDE_STEP}\n        if: steps.width.outputs.wide\n"   # any other condition could hide a wide run
+# The attempt is compared since `Re-run failed jobs` keeps the answer of an earlier one, which nobody counts any more.
+WIDE_MATRIX = r"\$\{\{ needs\.changes\.outputs\.stack_wide == github\.run_attempt && (\d+) \|\| (\d+) \}\}"
+# A run's decision shows in the list of its jobs well within this time.
+DECISION_SHOWS = dt.timedelta(minutes=2)
 # What a long job says so that a push starts it on no machine and only the
 # pump (a run started again by GITHUB_TOKEN) really runs it.
 LANE_IF = "github.event_name != 'pull_request' || github.triggering_actor == 'github-actions[bot]'"
@@ -97,7 +113,8 @@ def load_budget(text: str) -> tuple[dict[str, int], dict[str, str]]:
             limits[m[1]] = int(m[2])
         else:
             raise ValueError(f"ci-budget.yaml line {n}: not `key: number` or `  file.yml: kind`")
-    need = {"slots", "pr_runs", "contributor_runs", "author_runs", "matrix_parallel", "long_jobs",
+    need = {"slots", "pr_runs", "contributor_runs", "author_runs", "matrix_parallel", "wide_parallel",
+            "wide_runs", "wide_while", "long_jobs",
             "long_jobs_idle", "long_minutes", "light_minutes", "max_attempts", "max_waits", "max_starts",
             "max_job_reads", "spare_requests", "enforce_after_minutes", "stall_hours", "report_job_reads", "broken_after_failures",
             "near_limit_percent"}
@@ -122,19 +139,91 @@ def is_active(run: dict) -> bool:
     return run.get("status") in ACTIVE
 
 
+# ---------- wide runs: idle machines for a pull request with many parts ----------
+
+def places(limits: dict, wide: int) -> int:
+    """How many test runs fit while `wide` of them take wide_parallel parts at once."""
+    more = wide * (limits["wide_parallel"] - limits["matrix_parallel"])
+    return min(limits["pr_runs"], (limits["slots"] - limits["long_jobs_idle"] - more) // limits["matrix_parallel"])
+
+
+def decided(jobs: list[dict]) -> bool | None:
+    """Whether this run takes idle machines; None while it has not said."""
+    for job in jobs:
+        names = {step.get("name"): step for step in job.get("steps") or []}
+        said = names.get(WIDE_STEP) or {}
+        if said.get("status") == "completed":
+            return said.get("conclusion") == "success"
+        if ADMIT_STEP in names and job.get("status") == "completed":
+            return False
+    return None
+
+
+def maybe_wide(runs: list[dict], jobs_of, limits: dict, now: dt.datetime) -> int:
+    """How many of these runs take idle machines, or may have just decided to.
+
+    One that has not said so yet counts too, unless more than wide_while runs have been going for
+    DECISION_SHOWS: then whoever looked since has seen that many, and took none. One whose jobs
+    can't be read always counts. But these unclear ones never make it more than wide_runs, as
+    `widen` lets no more in: otherwise slots stay empty while many runs start at once.
+    """
+    going = [r for r in runs if is_active(r) and r.get("event") == "pull_request"]
+    settled = sum(now - when(r.get("run_started_at") or r["created_at"]) > DECISION_SHOWS for r in going)
+    jobs = [jobs_of(r["id"]) for r in going]
+    said = [decided(j) for j in jobs if j]
+    unclear = sum(not j for j in jobs) + (said.count(None) if settled <= limits["wide_while"] else 0)
+    return said.count(True) + min(unclear, max(0, limits["wide_runs"] - said.count(True)))
+
+
+def widen(run_id: int, parts: int, runs: list[dict], jobs_of, limits: dict, now: dt.datetime) -> tuple[bool, str]:
+    """(whether this run may take wide_parallel parts at once, why)."""
+    if parts <= limits["matrix_parallel"]:
+        return False, f"it has {parts} part(s)"
+    others = [r for r in runs if r["id"] != run_id and is_active(r) and r.get("event") == "pull_request"]
+    if len(others) + 1 > limits["wide_while"]:
+        return False, f"{len(others) + 1} test runs are going, and idle machines are given out up to {limits['wide_while']}"
+    wide = maybe_wide(others, jobs_of, limits, now)
+    if wide >= limits["wide_runs"]:
+        return False, f"{wide} other run(s) take idle machines or may be about to, and {limits['wide_runs']} may"
+    return True, f"{len(others) + 1} test run(s) are going, and {wide} other(s) may take idle machines"
+
+
+def widen_main(env=os.environ, api=None, now: dt.datetime | None = None) -> int:
+    api = api or gh
+    try:
+        limits, _ = load_budget(BUDGET.read_text(encoding="utf-8"))
+        parts, runs = len(json.loads(env["PARTS"])), []
+        # Most runs are narrow, or come while many are going. Those read next to nothing.
+        for page in (1, 2, 3) if parts > limits["matrix_parallel"] else ():
+            if sum(map(is_active, runs)) <= limits["wide_while"]:
+                runs += api(f"repos/{env['GH_REPO']}/actions/workflows/{TESTS}/runs"
+                            f"?event=pull_request&per_page=100&page={page}")["workflow_runs"]
+        ok, why = widen(int(env["GITHUB_RUN_ID"]), parts, runs, jobs_reader(api, env["GH_REPO"]),
+                        limits, now or dt.datetime.now(dt.timezone.utc))
+        if ok:
+            with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                f.write(f"wide={int(env['GITHUB_RUN_ATTEMPT'])}\n")
+    except Exception as e:  # noqa: BLE001  without a count the run keeps to matrix_parallel
+        print(f"::warning::ci_slots.py could not count the wide runs ({e}); this one stays narrow")
+        return 0
+    print(f"{limits['wide_parallel' if ok else 'matrix_parallel']} parts at once: {why}")
+    return 0
+
+
 # ---------- admit: is a slot free for this pusher? ----------
 
-def admit(run_id: int, who: str, core: bool, runs: list[dict], limits: dict) -> tuple[bool, str]:
+def admit(run_id: int, who: str, core: bool, runs: list[dict], limits: dict, wide: int = 0) -> tuple[bool, str]:
     """(let in, why). runs: the newest pull request runs of the test workflow.
 
     Only the runs ahead of this one count: those with a lower number and
     those the pump started. So of two pushes at the same moment the earlier
-    one is let in, whichever reads the list first.
+    one is let in, whichever reads the list first. wide: how many runs take
+    idle machines (maybe_wide).
     """
     ahead = [r for r in runs if r["id"] != run_id and is_active(r)
              and (r["id"] < run_id or starter(r) == BOT)]
     own = sum(1 for r in ahead if pusher(r) == who)
-    room = limits["pr_runs"] - (limits["contributor_runs"] if core else 0)
+    room = places(limits, wide) - (limits["contributor_runs"] if core else 0)
     if own >= limits["author_runs"]:
         return False, (f"{who} has {own} test run(s) waiting or running, and one pusher starts "
                        f"at most {limits['author_runs']} at once")
@@ -164,12 +253,14 @@ def admit_main(env=os.environ, api=None) -> int:
         event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
         runs = api(f"repos/{env['GH_REPO']}/actions/workflows/{TESTS}/runs?event=pull_request&per_page=100")
         core = (event.get("pull_request") or {}).get("author_association") in CORE
+        # With room even beside as many wide runs as there may be, no run's jobs have to be read.
         ok, why = admit(int(env["GITHUB_RUN_ID"]), env.get("GITHUB_ACTOR", "?"), core,
-                        runs["workflow_runs"], limits)
+                        runs["workflow_runs"], limits, limits["wide_runs"])
         if not ok:
             jobs_of = jobs_reader(api, env["GH_REPO"])
-            ok, why = admit(int(env["GITHUB_RUN_ID"]), env.get("GITHUB_ACTOR", "?"), core,
-                            in_the_way(runs["workflow_runs"], jobs_of), limits)
+            going = in_the_way([r for r in runs["workflow_runs"] if r["id"] != int(env["GITHUB_RUN_ID"])], jobs_of)
+            ok, why = admit(int(env["GITHUB_RUN_ID"]), env.get("GITHUB_ACTOR", "?"), core, going, limits,
+                            maybe_wide(going, jobs_of, limits, dt.datetime.now(dt.timezone.utc)))
     except Exception as e:  # noqa: BLE001  a slot check that cannot read never blocks a run
         print(f"::warning::ci_slots.py could not count the runs ({e}); letting this one in")
         return 0
@@ -383,10 +474,11 @@ def turned(cands: list[dict], now: dt.datetime, reads: int) -> list[dict]:
 
 
 def fair(cands: list[dict], runs: list[dict], core_shas: set, limits: dict, confirm, reads: int,
-         start=lambda c: True) -> list[dict]:
+         start=lambda c: True, wide: int = 0) -> list[dict]:
     """The waiting runs started now, in order.
 
-    Free slots are pr_runs less the test runs going. Maintainers' pull
+    Free slots are pr_runs less the test runs going, and fewer while `wide` of
+    those take idle machines (places). Maintainers' pull
     requests never take the last contributor_runs slots. Among the rest: a
     pusher under their share before one over it (so the slots are never left
     empty), people who are not maintainers first, then the fewest runs going,
@@ -401,7 +493,8 @@ def fair(cands: list[dict], runs: list[dict], core_shas: set, limits: dict, conf
     going = [r for r in runs if is_active(r) and r.get("event") == "pull_request"]
     count = collections.Counter(pusher(r) for r in going)
     core_going = sum(1 for r in going if r.get("head_sha") in core_shas)
-    free = limits["pr_runs"] - len(going)
+    room = places(limits, wide)
+    free = room - len(going)
     left = list(cands)
     # Whose jobs may be read is the start of the line, not whoever has waited longest: a dozen failed runs would
     # otherwise take every read at every sweep.
@@ -409,7 +502,7 @@ def fair(cands: list[dict], runs: list[dict], core_shas: set, limits: dict, conf
     out = []
     while free > 0 and left and len(out) < limits["max_starts"]:
         ok = [c for c in left
-              if not (c["core"] and core_going >= limits["pr_runs"] - limits["contributor_runs"])]
+              if not (c["core"] and core_going >= room - limits["contributor_runs"])]
         if not ok:
             break
         pick = min(ok, key=lambda c: (count[c["who"]] >= limits["author_runs"], c["core"],
@@ -636,7 +729,8 @@ def pump(repo: str, dry_run: bool, now: dt.datetime | None = None, api=None) -> 
         log(f"pump: cancelling {name}")
         post(f"repos/{repo}/actions/runs/{run['id']}/cancel")
 
-    starts = fair(cands, going, core_shas, limits, may_start, limits["max_job_reads"], start)
+    starts = fair(cands, going, core_shas, limits, may_start, limits["max_job_reads"], start,
+                  maybe_wide(going, jobs_of, limits, now))
     log(f"pump: {sum(map(is_active, tests))} test run(s) going, {sum(map(is_active, going))} of them in a slot, "
         f"{len(cands)} ended without a verdict or failed, started {len(starts)}")
     pending.difference_update(c["run"]["id"] for c in starts)
@@ -1007,6 +1101,13 @@ def workflow_problems(name: str, text: str, kind: str, limits: dict) -> list[str
 
     for job, block in blocks.items():
         if re.search(r"^      matrix:", block, re.M) and pulls:
+            wide = kind == "tests" and re.search(rf"^      max-parallel: {WIDE_MATRIX}\s*(?:#.*)?$", block, re.M)
+            gate = blocks.get("changes", "")
+            if wide and int(wide[1]) <= limits["wide_parallel"] and int(wide[2]) <= limits["matrix_parallel"]:
+                if WIDEN_CALL not in gate or WIDE_MARK not in gate:
+                    out.append(f"{name}: the matrix of job `{job}` may take idle machines, but `changes` does not ask for "
+                               f"them (`ci_slots.py widen`) or does not record each time it gets them (the step `{WIDE_STEP}`)")
+                continue
             m = re.search(r"^      max-parallel: (\d+)\s*(?:#.*)?$", block, re.M)
             if not m or int(m[1]) > limits["matrix_parallel"]:
                 out.append(f"{name}: the matrix of job `{job}` needs `max-parallel` of at most "
@@ -1064,6 +1165,9 @@ def check(workflows: Path = WORKFLOWS, budget: Path = BUDGET) -> list[str]:
     if limits["pr_runs"] * limits["matrix_parallel"] + limits["long_jobs"] > limits["slots"]:
         out.append("ci-budget.yaml: pr_runs x matrix_parallel + long_jobs is more than slots, so short jobs "
                    "(the merge bot, ci-ok) would wait behind tests again")
+    if limits["wide_parallel"] < limits["matrix_parallel"] or places(limits, limits["wide_runs"]) < \
+            max(limits["wide_while"], limits["author_runs"] + limits["contributor_runs"]):
+        out.append("ci-budget.yaml: with wide_runs runs of wide_parallel parts each, too few other test runs fit in slots")
     files = {p.name: p for p in sorted(workflows.glob("*.y*ml"))}
     for name in sorted(files.keys() - kinds.keys()):
         out.append(f"{name}: not listed under `workflows:` in .github/ci-budget.yaml; every workflow "
@@ -1106,6 +1210,8 @@ def main(argv: list[str]) -> int:
         return 1 if out else 0
     if cmd == "admit":
         return admit_main()
+    if cmd == "widen":
+        return widen_main()
     repo = os.environ.get("GH_REPO", "")
     dry = os.environ.get("DRY_RUN") == "true"
     if cmd in ("pump", "watch", "report"):

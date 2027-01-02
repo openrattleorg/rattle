@@ -41,7 +41,7 @@ class CheckBranch(unittest.TestCase):
 
     def test_the_compiler_is_fetched_before_the_branch_is_there(self):
         # The one step with the token runs main's own script; check.py finds the compiler in STACK_RATTLE.
-        fetch = step("The Rattle compiler that builds stack/")
+        fetch = step("The Rattle compiler of the tests")
         self.assertIn('rattle_compiler.py fetch "$RUNNER_TEMP/rattle"', fetch)
         self.assertIn('STACK_RATTLE=$RUNNER_TEMP/rattle/package" >> "$GITHUB_ENV"', fetch)
         self.assertLess(CODE.index("rattle_compiler.py fetch"), CODE.index("Merge the branch into main"))

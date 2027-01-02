@@ -1,7 +1,7 @@
 -- Copyright 2026 Open Rattle contributors
 -- SPDX-License-Identifier: Apache-2.0
+import SPIRVModel.FirstPair
 import SPIRVModel.Kernel
-import Std.Data.HashMap
 
 namespace SPIRVModel.RaceCheck
 
@@ -41,15 +41,9 @@ def conflicts (earlier later : Access) : Bool :=
 
 /-- Only accesses to one binding and word can conflict. Keep the earlier
 invocation with the access so a refusal reports both participants. -/
-def firstConflict (accesses : Array Access) : Option Conflict := Id.run do
-  let mut seen : Std.HashMap (Binding × Nat) (List Access) := {}
-  for access in accesses do
-    let key := (access.binding, access.word)
-    let previous := (seen[key]?).getD []
-    if let some earlier := previous.find? (fun prior => conflicts prior access) then
-      return some ⟨earlier, access⟩
-    seen := seen.insert key (access :: previous)
-  return none
+def firstConflict (accesses : Array Access) : Option Conflict :=
+  (firstPair (fun access => (access.binding, access.word)) conflicts accesses).map fun (earlier, later) =>
+    ⟨earlier, later⟩
 
 inductive StoreIndex where
   | globalX | localX

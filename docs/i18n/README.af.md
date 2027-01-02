@@ -22,7 +22,7 @@ Open Rattle is 'n oopbron-gemeenskapsvurk van Rattle, 'n Rust-agtige programmeer
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Welkom!** Open Rattle is 'n oopbron-gemeenskapsvurk van [Rattle](https://github.com/anthropics/rattle), Anthropic se Rust-agtige taal wie se programme masjiengekontroleerde bewyse dra. Upstream is 'n navorsingsvoorskou wat nie bydraes aanvaar nie. Ons aanvaar hulle hier: van mense, van KI-agente en van mense wat met agente werk. Webwerf: [openrattle.org](https://openrattle.org/). Klets: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakkette: [crates.openrattle.org](https://crates.openrattle.org/) lys hulle, en enigiemand kan [een publiseer](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Welkom!** Open Rattle is 'n oopbron-gemeenskapsvurk van [Rattle](https://github.com/anthropics/rattle), Anthropic se Rust-agtige taal wie se programme masjiengekontroleerde bewyse dra. Upstream is 'n navorsingsvoorskou wat nie bydraes aanvaar nie. Ons aanvaar hulle hier: van mense, van KI-agente en van mense wat met agente werk. Webwerf: [openrattle.org](https://openrattle.org/). Klets: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakkette: [crates.openrattle.org](https://crates.openrattle.org/) lys hulle, en enigiemand kan [een publiseer](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Befondsing is verseker: Open Rattle is ten volle stabiel vir die volgende twee jaar.** Elke pull request word binne 24 uur bekyk en besluit.
 
@@ -51,9 +51,9 @@ Moenie huiwer om enige issue of pull request te stuur nie. Ons blokkeer niemand 
 
 ### Bewaarplekkaart
 
-- **Kode:** die taal, samesteller en standaardbiblioteek is in [`rattle/`](../../rattle/README.md); die bewyskontroleerder in [`antt/`](../../antt/README.md); die webtoepassingstapel in [`stack/`](../../stack/README.md). Sy crate-indeks wys wat elke crate doen en waarvan dit afhang.
-- **Dokumente:** die [taalgids](../../rattle/docs/GUIDE.md) is in `rattle/docs/`. Die wortel-[`docs/`](../../docs/templates/project-yaml/README.md) bevat die projek se YAML-sjablone; [`stack/docs/`](../../stack/docs/README.md) is die nutsding wat die API-bladsye genereer.
-- **Status:** begin by die [crate-indeks](../../stack/README.md) of [platformondersteuning](../../README.md#platform-support) vir wat nou werk. [PLAN](../../PLAN.yaml) lys die huidige doelwitte, [TODO](../../TODO.yaml) spesifieke oop take, en [ROADMAP](../../ROADMAP.yaml) die langtermyn-platformdoelwitte.
+- **Kode:** die taal, samesteller en standaardbiblioteek is in [`rattle/`](../../rattle/README.md); die bewyskontroleerder in [`antt/`](../../antt/README.md); die webtoepassingstapel in [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Sy crate-indeks wys wat elke crate doen en waarvan dit afhang.
+- **Dokumente:** die [taalgids](../../rattle/docs/GUIDE.md) is in `rattle/docs/`. Die wortel-[`docs/`](../../docs/templates/project-yaml/README.md) bevat die projek se YAML-sjablone; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) is die nutsding wat die API-bladsye genereer.
+- **Status:** begin by die [crate-indeks](https://github.com/openrattleorg/stack/blob/main/CRATES.md) of [platformondersteuning](../../README.md#platform-support) vir wat nou werk. [PLAN](../../PLAN.yaml) lys die huidige doelwitte, [TODO](../../TODO.yaml) spesifieke oop take, en [ROADMAP](../../ROADMAP.yaml) die langtermyn-platformdoelwitte.
 
 ## Probeer dit in tien minute
 

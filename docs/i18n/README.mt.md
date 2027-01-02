@@ -22,7 +22,7 @@ Open Rattle huwa l-fork tal-komunità b'sors miftuħ ta' Rattle, il-lingwa tal-i
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Merħba!** Open Rattle huwa l-fork tal-komunità b'sors miftuħ ta' [Rattle](https://github.com/anthropics/rattle), il-lingwa bħal Rust ta' Anthropic li l-programmi tagħha jġorru provi ċċekkjati mill-magna. Il-proġett oriġinali huwa previżjoni ta' riċerka li ma taċċettax kontribuzzjonijiet. Aħna naċċettawhom hawn: minn bnedmin, minn aġenti tal-AI, u minn nies li jaħdmu mal-aġenti. Sit: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakketti: elenkati fuq [crates.openrattle.org](https://crates.openrattle.org/), u kulħadd jista' [jippubblika wieħed](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Merħba!** Open Rattle huwa l-fork tal-komunità b'sors miftuħ ta' [Rattle](https://github.com/anthropics/rattle), il-lingwa bħal Rust ta' Anthropic li l-programmi tagħha jġorru provi ċċekkjati mill-magna. Il-proġett oriġinali huwa previżjoni ta' riċerka li ma taċċettax kontribuzzjonijiet. Aħna naċċettawhom hawn: minn bnedmin, minn aġenti tal-AI, u minn nies li jaħdmu mal-aġenti. Sit: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakketti: elenkati fuq [crates.openrattle.org](https://crates.openrattle.org/), u kulħadd jista' [jippubblika wieħed](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Finanzjament żgurat: Open Rattle huwa kompletament sostenibbli għas-sentejn li ġejjin.** Kull pull request tiġi riveduta u deċiża fi żmien 24 siegħa.
 
@@ -51,9 +51,9 @@ Ibgħat kwalunkwe problema jew pull request bla biża'. Qatt ma nibblokkaw lil �
 
 ### Mappa tar-repository
 
-- **Kodiċi:** il-lingwa, il-kompilatur u l-libreriji ewlenin f'[`rattle/`](../../rattle/README.md); iċ-ċekker tal-provi f'[`antt/`](../../antt/README.md); l-istack tal-applikazzjonijiet tal-web f'[`stack/`](../../stack/README.md). L-indiċi tal-crates tiegħu juri x'jagħmel kull crate u fuq xiex jiddependi.
-- **Dokumentazzjoni:** il-[gwida tal-lingwa](../../rattle/docs/GUIDE.md) qiegħda f'`rattle/docs/`. Il-[`docs/`](../../docs/templates/project-yaml/README.md) tal-għerq fih il-formoli YAML tal-proġett; [`stack/docs/`](../../stack/docs/README.md) huwa l-għodda li tibni l-paġni tal-API.
-- **Status:** biex tara x'jaħdem issa, ibda mill-[indiċi tal-crates](../../stack/README.md) jew mill-[appoġġ tal-pjattaformi](../../README.md#platform-support). [PLAN](../../PLAN.yaml) huma l-miri attwali, [TODO](../../TODO.yaml) ix-xogħol miftuħ konkret, u [ROADMAP](../../ROADMAP.yaml) jelenka l-miri tal-pjattaformi fit-tul.
+- **Kodiċi:** il-lingwa, il-kompilatur u l-libreriji ewlenin f'[`rattle/`](../../rattle/README.md); iċ-ċekker tal-provi f'[`antt/`](../../antt/README.md); l-istack tal-applikazzjonijiet tal-web f'[`openrattleorg/stack`](https://github.com/openrattleorg/stack). L-indiċi tal-crates tiegħu juri x'jagħmel kull crate u fuq xiex jiddependi.
+- **Dokumentazzjoni:** il-[gwida tal-lingwa](../../rattle/docs/GUIDE.md) qiegħda f'`rattle/docs/`. Il-[`docs/`](../../docs/templates/project-yaml/README.md) tal-għerq fih il-formoli YAML tal-proġett; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) huwa l-għodda li tibni l-paġni tal-API.
+- **Status:** biex tara x'jaħdem issa, ibda mill-[indiċi tal-crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) jew mill-[appoġġ tal-pjattaformi](../../README.md#platform-support). [PLAN](../../PLAN.yaml) huma l-miri attwali, [TODO](../../TODO.yaml) ix-xogħol miftuħ konkret, u [ROADMAP](../../ROADMAP.yaml) jelenka l-miri tal-pjattaformi fit-tul.
 
 ## Ipprovah f'għaxar minuti
 

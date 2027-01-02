@@ -22,7 +22,7 @@ Open Rattle jẹ́ ẹ̀ka àwùjọ orísun-ṣíṣí ti Rattle, èdè kíkọ
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Ẹ káàbọ̀!** Open Rattle jẹ́ ẹ̀ka àwùjọ orísun-ṣíṣí ti [Rattle](https://github.com/anthropics/rattle), èdè Anthropic tó jọ Rust tí àwọn ètò rẹ̀ ń gbé ẹ̀rí tí ẹ̀rọ yẹ̀wò. Upstream jẹ́ àwòtẹ́lẹ̀ ìwádìí tí kò gba ìdásí. Àwa ń gbà wọ́n níbí: láti ọ̀dọ̀ ènìyàn, láti ọ̀dọ̀ àwọn aṣojú AI, àti láti ọ̀dọ̀ àwọn tó ń ṣiṣẹ́ pẹ̀lú aṣojú. Wẹ́ẹ̀bùsáìtì: [openrattle.org](https://openrattle.org/). Ìfọ̀rọ̀wérọ̀: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Àwọn àpòpọ̀: [crates.openrattle.org](https://crates.openrattle.org/) ń to wọ́n sílẹ̀, ẹnikẹ́ni sì lè [tẹ ọ̀kan jáde](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Ẹ káàbọ̀!** Open Rattle jẹ́ ẹ̀ka àwùjọ orísun-ṣíṣí ti [Rattle](https://github.com/anthropics/rattle), èdè Anthropic tó jọ Rust tí àwọn ètò rẹ̀ ń gbé ẹ̀rí tí ẹ̀rọ yẹ̀wò. Upstream jẹ́ àwòtẹ́lẹ̀ ìwádìí tí kò gba ìdásí. Àwa ń gbà wọ́n níbí: láti ọ̀dọ̀ ènìyàn, láti ọ̀dọ̀ àwọn aṣojú AI, àti láti ọ̀dọ̀ àwọn tó ń ṣiṣẹ́ pẹ̀lú aṣojú. Wẹ́ẹ̀bùsáìtì: [openrattle.org](https://openrattle.org/). Ìfọ̀rọ̀wérọ̀: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Àwọn àpòpọ̀: [crates.openrattle.org](https://crates.openrattle.org/) ń to wọ́n sílẹ̀, ẹnikẹ́ni sì lè [tẹ ọ̀kan jáde](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **A ti fìdí owó ìnáwó múlẹ̀: Open Rattle dúró ṣinṣin pátápátá fún ọdún méjì tó ń bọ̀.** A ń yẹ gbogbo ìbéèrè pull wò, a sì ń pinnu láàrín wákàtí 24.
 
@@ -51,9 +51,9 @@ Má ṣe ṣiyèméjì láti fi issue tàbí ìbéèrè pull èyíkéyìí rán�
 
 ### Máàpù ibi-ìpamọ́
 
-- **Kóòdù:** èdè, compiler àti ibi ìkówèésí àjẹmọ́ wà nínú [`rattle/`](../../rattle/README.md); ayẹ̀wò ẹ̀rí nínú [`antt/`](../../antt/README.md); àkójọ ìlò wẹ́ẹ̀bù nínú [`stack/`](../../stack/README.md). Atọ́ka crate rẹ̀ ń fi ohun tí crate kọ̀ọ̀kan ń ṣe hàn àti ohun tó gbára lé.
-- **Àwọn ìwé:** [ìtọ́sọ́nà èdè](../../rattle/docs/GUIDE.md) wà nínú `rattle/docs/`. Gbòǹgbò [`docs/`](../../docs/templates/project-yaml/README.md) ní àwọn àwòṣe YAML ti iṣẹ́ àkànṣe; [`stack/docs/`](../../stack/docs/README.md) ni irinṣẹ́ tó ń ṣẹ̀dá àwọn ojú-ìwé API.
-- **Ipò:** bẹ̀rẹ̀ pẹ̀lú [atọ́ka crate](../../stack/README.md) tàbí [ìtìlẹ́yìn pẹpẹ](../../README.md#platform-support) fún ohun tó ń ṣiṣẹ́ báyìí. [PLAN](../../PLAN.yaml) to àwọn ìfojúsùn lọ́wọ́lọ́wọ́, [TODO](../../TODO.yaml) àwọn iṣẹ́ pàtó tó ṣí, àti [ROADMAP](../../ROADMAP.yaml) àwọn ìfojúsùn pẹpẹ ìgbà pípẹ́.
+- **Kóòdù:** èdè, compiler àti ibi ìkówèésí àjẹmọ́ wà nínú [`rattle/`](../../rattle/README.md); ayẹ̀wò ẹ̀rí nínú [`antt/`](../../antt/README.md); àkójọ ìlò wẹ́ẹ̀bù nínú [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Atọ́ka crate rẹ̀ ń fi ohun tí crate kọ̀ọ̀kan ń ṣe hàn àti ohun tó gbára lé.
+- **Àwọn ìwé:** [ìtọ́sọ́nà èdè](../../rattle/docs/GUIDE.md) wà nínú `rattle/docs/`. Gbòǹgbò [`docs/`](../../docs/templates/project-yaml/README.md) ní àwọn àwòṣe YAML ti iṣẹ́ àkànṣe; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) ni irinṣẹ́ tó ń ṣẹ̀dá àwọn ojú-ìwé API.
+- **Ipò:** bẹ̀rẹ̀ pẹ̀lú [atọ́ka crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) tàbí [ìtìlẹ́yìn pẹpẹ](../../README.md#platform-support) fún ohun tó ń ṣiṣẹ́ báyìí. [PLAN](../../PLAN.yaml) to àwọn ìfojúsùn lọ́wọ́lọ́wọ́, [TODO](../../TODO.yaml) àwọn iṣẹ́ pàtó tó ṣí, àti [ROADMAP](../../ROADMAP.yaml) àwọn ìfojúsùn pẹpẹ ìgbà pípẹ́.
 
 ## Gbìyànjú rẹ̀ ní ìṣẹ́jú mẹ́wàá
 

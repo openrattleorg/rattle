@@ -22,7 +22,7 @@ Open Rattle on kogukonna avatud lähtekoodiga haru Rattle'ist, Rustile sarnasest
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Tere tulemast!** Open Rattle on kogukonna avatud lähtekoodiga [Rattle](https://github.com/anthropics/rattle) haru; see on Anthropicu Rustile sarnane keel, mille programmid tulevad masinkontrollitud tõestustega. Algne projekt on uurimuslik eelvaade, mis ei võta panuseid vastu. Meie võtame: inimestelt, AI-agentidelt ja agentidega töötavatelt inimestelt. Veebileht: [openrattle.org](https://openrattle.org/). Vestlus: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketid: [crates.openrattle.org](https://crates.openrattle.org/) loetleb need; igaüks võib [avaldada oma](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Tere tulemast!** Open Rattle on kogukonna avatud lähtekoodiga [Rattle](https://github.com/anthropics/rattle) haru; see on Anthropicu Rustile sarnane keel, mille programmid tulevad masinkontrollitud tõestustega. Algne projekt on uurimuslik eelvaade, mis ei võta panuseid vastu. Meie võtame: inimestelt, AI-agentidelt ja agentidega töötavatelt inimestelt. Veebileht: [openrattle.org](https://openrattle.org/). Vestlus: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketid: [crates.openrattle.org](https://crates.openrattle.org/) loetleb need; igaüks võib [avaldada oma](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Rahastus tagatud: Open Rattle on täielikult kestlik järgmised kaks aastat.** Iga pull request vaadatakse üle ja saab otsuse 24 tunni jooksul.
 
@@ -51,9 +51,9 @@ Saatke julgelt ükskõik milline probleemiteade või pull request. Ausa vea eest
 
 ### Repositooriumi kaart
 
-- **Kood:** [`rattle/`](../../rattle/README.md) sisaldab keelt, kompilaatorit ja standardteeki; [`antt/`](../../antt/README.md) on tõestuste kontrollija; [`stack/`](../../stack/README.md) on veebirakenduste pinu. Selle crates register näitab, mida igaüks teeb ja millest sõltub.
-- **Dokumentatsioon:** [Keele juhend](../../rattle/docs/GUIDE.md) on kaustas `rattle/docs/`. Juurkausta [`docs/`](../../docs/templates/project-yaml/README.md) sisaldab projekti YAML-malle; [`stack/docs/`](../../stack/docs/README.md) on tööriist, mis genereerib API-lehti.
-- **Olek:** alustage [crates registrist](../../stack/README.md) või [platvormide toest](../../README.md#platform-support), et näha, mis praegu töötab. [PLAN](../../PLAN.yaml) loetleb praegused eesmärgid, [TODO](../../TODO.yaml) konkreetsed avatud ülesanded ja [ROADMAP](../../ROADMAP.yaml) pikaajalised platvormieesmärgid.
+- **Kood:** [`rattle/`](../../rattle/README.md) sisaldab keelt, kompilaatorit ja standardteeki; [`antt/`](../../antt/README.md) on tõestuste kontrollija; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) on veebirakenduste pinu. Selle crates register näitab, mida igaüks teeb ja millest sõltub.
+- **Dokumentatsioon:** [Keele juhend](../../rattle/docs/GUIDE.md) on kaustas `rattle/docs/`. Juurkausta [`docs/`](../../docs/templates/project-yaml/README.md) sisaldab projekti YAML-malle; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) on tööriist, mis genereerib API-lehti.
+- **Olek:** alustage [crates registrist](https://github.com/openrattleorg/stack/blob/main/CRATES.md) või [platvormide toest](../../README.md#platform-support), et näha, mis praegu töötab. [PLAN](../../PLAN.yaml) loetleb praegused eesmärgid, [TODO](../../TODO.yaml) konkreetsed avatud ülesanded ja [ROADMAP](../../ROADMAP.yaml) pikaajalised platvormieesmärgid.
 
 ## Proovige kümne minutiga
 

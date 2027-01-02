@@ -22,7 +22,7 @@ Open Rattle este fork-ul comunitar open source al Rattle, un limbaj de programar
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Bine ai venit!** Open Rattle este fork-ul comunitar open source al [Rattle](https://github.com/anthropics/rattle), limbajul asemănător cu Rust de la Anthropic ale cărui programe vin cu demonstrații verificate automat. Originalul este o previzualizare de cercetare care nu primește contribuții. Noi primim: de la oameni, de la agenți IA și de la cei care lucrează cu agenți. Site: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pachete: [crates.openrattle.org](https://crates.openrattle.org/) le listează; oricine poate [publica unul](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Bine ai venit!** Open Rattle este fork-ul comunitar open source al [Rattle](https://github.com/anthropics/rattle), limbajul asemănător cu Rust de la Anthropic ale cărui programe vin cu demonstrații verificate automat. Originalul este o previzualizare de cercetare care nu primește contribuții. Noi primim: de la oameni, de la agenți IA și de la cei care lucrează cu agenți. Site: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pachete: [crates.openrattle.org](https://crates.openrattle.org/) le listează; oricine poate [publica unul](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Finanțare asigurată: Open Rattle este pe deplin sustenabil pentru următorii doi ani.** Fiecare pull request este verificat și primește o decizie în 24 de ore.
 
@@ -51,9 +51,9 @@ Trimite liniștit orice issue sau pull request. Nu interzicem niciodată pe nime
 
 ### Harta depozitului
 
-- **Cod:** [`rattle/`](../../rattle/README.md) conține limbajul, compilatorul și biblioteca standard; [`antt/`](../../antt/README.md) este verificatorul de demonstrații; [`stack/`](../../stack/README.md) este stiva pentru aplicații web. Indexul său de crate-uri arată ce face fiecare crate și de ce depinde.
-- **Documentație:** [Ghidul limbajului](../../rattle/docs/GUIDE.md) se află în `rattle/docs/`. Folderul rădăcină [`docs/`](../../docs/templates/project-yaml/README.md) conține șabloanele YAML ale proiectului; [`stack/docs/`](../../stack/docs/README.md) este unealta care generează paginile API.
-- **Stare:** Începe cu [indexul de crate-uri](../../stack/README.md) sau cu [platformele suportate](../../README.md#platform-support) ca să vezi ce merge acum. [PLAN](../../PLAN.yaml) enumeră obiectivele curente, [TODO](../../TODO.yaml) enumeră sarcini deschise concrete, iar [ROADMAP](../../ROADMAP.yaml) trasează țintele de platformă pe termen lung.
+- **Cod:** [`rattle/`](../../rattle/README.md) conține limbajul, compilatorul și biblioteca standard; [`antt/`](../../antt/README.md) este verificatorul de demonstrații; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) este stiva pentru aplicații web. Indexul său de crate-uri arată ce face fiecare crate și de ce depinde.
+- **Documentație:** [Ghidul limbajului](../../rattle/docs/GUIDE.md) se află în `rattle/docs/`. Folderul rădăcină [`docs/`](../../docs/templates/project-yaml/README.md) conține șabloanele YAML ale proiectului; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) este unealta care generează paginile API.
+- **Stare:** Începe cu [indexul de crate-uri](https://github.com/openrattleorg/stack/blob/main/CRATES.md) sau cu [platformele suportate](../../README.md#platform-support) ca să vezi ce merge acum. [PLAN](../../PLAN.yaml) enumeră obiectivele curente, [TODO](../../TODO.yaml) enumeră sarcini deschise concrete, iar [ROADMAP](../../ROADMAP.yaml) trasează țintele de platformă pe termen lung.
 
 ## Încearcă în zece minute
 

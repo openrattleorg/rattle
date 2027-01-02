@@ -54,7 +54,7 @@ LEFT = {
     "rattle/examples/ptx-host/README.md": 10,
     "site/index.html": 1,
     "site/install/index.html": 1,
-    "stack/cargo-rattle/tests/test_publish.py": 1,
+    "tools/cargo-rattle/tests/test_publish.py": 1,
     "tools/check.py": 4,
     "tools/hooks/pre-push": 2,
 }
@@ -171,7 +171,7 @@ def main(argv=()):
     for line in wrong:
         print(f"rustc_uses: {line}", file=sys.stderr)
     if wrong:
-        print("rustc_uses: build it with the Rattle compiler (stack/programs.py, stack/rattle.sh), format it with rattle/tools/format "
+        print("rustc_uses: build it with the Rattle compiler (tools/compiler.sh), format it with rattle/tools/format "
               "and check it with rattle lint", file=sys.stderr)
         return 1
     print(f"rustc_uses: ok (nothing new starts a Rust tool; {sum(LEFT.values())} calls in {len(LEFT)} files are left outside antt/)")

@@ -20,7 +20,7 @@ This RFC does not ship compiler code. It builds directly on RFC #74 without cont
 
 # Motivation
 
-Today, Rattle's compiler (`rattle/compiler/backend/`) compiles only to x86-64 under [`IsBuiltFrom`](../rattle/compiler/backend/codegen/specs/Program.antt) and [`IsCompiledFrom`](../rattle/compiler/backend/refinement/README.md). There is no `#[kernel]` attribute, no device pointer or slice type, no PTX emitter inside `rattle/compiler/`, and no host CUDA crate in [`stack/`](../stack/README.md). The proof-of-concept host runner in `rattle/examples/ptx-host/` (PR `#987`) validates PTX emission, ABI layout, launch geometry, and live RTX 5070 execution, but it emits hand-coded PTX strings from Rust rather than compiling Rattle MIR.
+Today, Rattle's compiler (`rattle/compiler/backend/`) compiles only to x86-64 under [`IsBuiltFrom`](../rattle/compiler/backend/codegen/specs/Program.antt) and [`IsCompiledFrom`](../rattle/compiler/backend/refinement/README.md). There is no `#[kernel]` attribute, no device pointer or slice type, no PTX emitter inside `rattle/compiler/`, and no host CUDA crate in [`stack/`](https://github.com/openrattleorg/stack/blob/main/README.md). The proof-of-concept host runner in `rattle/examples/ptx-host/` (PR `#987`) validates PTX emission, ABI layout, launch geometry, and live RTX 5070 execution, but it emits hand-coded PTX strings from Rust rather than compiling Rattle MIR.
 
 To reach `compute-nvidia: "Yes"` honestly — and to unblock PyTorch custom CUDA operators (`#26`, [`0075-python-interop.md`](0075-python-interop.md)) — implementers need one concrete contract covering:
 
@@ -304,7 +304,7 @@ Note: if a phase-2 kernel uses `sync_threads()` (`bar.sync`), an early `bra done
 - Context creation, device capability query, `CudaModule`, `CudaFunction`, reusable `DeviceBuffer<T>`, context-ownership checks (`ContextMismatch`), overflow-safe launch validation, synchronous and async launch helpers, and `cuCtxSynchronize`.
 - Live RTX 5070 (`sm_120`, driver `616.64`, CUDA `13.3`) bit-exact execution across `count = [0, 1, 3, 256, 300, 10000]` with a 37-element `0xDEAD_BEEF` sentinel tail, subnormals, signed zeros, and bandwidth benchmarks (`531.2 GB/s` add / `544.3 GB/s` axpy at `sm_70`, `515.9 GB/s` / `524.0 GB/s` at `sm_120`, `16M × 3 × 4 = 192 MiB`).
 
-To promote it into `stack/gpu` (following [`stack/README.md`](../stack/README.md)'s rules — Rattle's Rust dialect `.rs`, `std`-only, pure logic separated from I/O, tests matching every module claim):
+To promote it into `stack/gpu` (following [`stack/README.md`](https://github.com/openrattleorg/stack/blob/main/README.md)'s rules — Rattle's Rust dialect `.rs`, `std`-only, pure logic separated from I/O, tests matching every module claim):
 
 1. **Split pure vs FFI crates**:
    - `stack/gpu-core` (pure, zero `unsafe`): `Dim3`, `LaunchConfig`, `LaunchError`, `DeviceSliceSpec`, `overflow_safe_blocks`, `checked_byte_len`, `PtxTarget`, `KernelAbi`, and PTX formatting helpers. Runnable and testable in every CI job without a GPU.

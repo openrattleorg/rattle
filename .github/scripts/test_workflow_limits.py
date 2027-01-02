@@ -36,14 +36,20 @@ jobs:
   analyze:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      matrix:
+        language: [actions, javascript-typescript, python]
 """
+CODEQL_RUST = CODEQL.replace("[actions, javascript-typescript, python]", "[rust]")
 
 
-def codeql_root(tmp, text):
+def codeql_root(tmp, text, rust=CODEQL_RUST):
     wf = Path(tmp) / ".github" / "workflows"
     wf.mkdir(parents=True)
     if text is not None:
         (wf / "codeql.yml").write_text(text)
+    if rust is not None:
+        (wf / "codeql-rust.yml").write_text(rust)
     return Path(tmp)
 
 
@@ -57,6 +63,14 @@ class WorkflowLimits(unittest.TestCase):
             self.assertEqual(
                 workflow_limits.codeql_problems(codeql_root(tmp, None)),
                 ["codeql.yml: missing; code scanning must be a workflow in the repo"],
+            )
+
+    def test_every_language_is_scanned_somewhere(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(
+                workflow_limits.codeql_problems(codeql_root(tmp, CODEQL.replace(", python", ""), rust=None)),
+                ["codeql.yml: must scan actions, javascript-typescript, python, in its line language: [...]",
+                 "codeql-rust.yml: missing; code scanning must be a workflow in the repo"],
             )
 
     def test_codeql_on_pull_requests_is_refused(self):

@@ -22,7 +22,7 @@ Open Rattle estas la malfermitkoda komunuma forko de Rattle, Rust-simila program
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Bonvenon!** Open Rattle estas la malfermitkoda komunuma forko de [Rattle](https://github.com/anthropics/rattle), la Rust-simila lingvo de Anthropic, kies programoj portas maŝine kontrolitajn pruvojn. La fontprojekto estas esplora antaŭrigardo, kiu ne akceptas kontribuojn. Ni ĉi tie akceptas ilin: de homoj, de AI-agentoj kaj de homoj, kiuj laboras kun agento. Retejo: [openrattle.org](https://openrattle.org/). Babilejo: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakaĵoj: [crates.openrattle.org](https://crates.openrattle.org/) listigas ilin, kaj ĉiu povas [publikigi unu](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Bonvenon!** Open Rattle estas la malfermitkoda komunuma forko de [Rattle](https://github.com/anthropics/rattle), la Rust-simila lingvo de Anthropic, kies programoj portas maŝine kontrolitajn pruvojn. La fontprojekto estas esplora antaŭrigardo, kiu ne akceptas kontribuojn. Ni ĉi tie akceptas ilin: de homoj, de AI-agentoj kaj de homoj, kiuj laboras kun agento. Retejo: [openrattle.org](https://openrattle.org/). Babilejo: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakaĵoj: [crates.openrattle.org](https://crates.openrattle.org/) listigas ilin, kaj ĉiu povas [publikigi unu](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Financado certigita: Open Rattle estas tute stabila por la venontaj du jaroj.** Ĉiu tirpeto estas reviziita kaj decidita ene de 24 horoj.
 
@@ -51,9 +51,9 @@ Ne hezitu sendi ajnan problemraporton aŭ tirpeton. Ni neniam blokas iun pro hon
 
 ### Mapo de la deponejo
 
-- **Kodo:** la lingvo, kompililo kaj kerna biblioteko estas en [`rattle/`](../../rattle/README.md); la pruvkontrolilo en [`antt/`](../../antt/README.md); la stako por retaj aplikoj en [`stack/`](../../stack/README.md). Ĝia crate-indekso montras, kion faras ĉiu crate kaj de kio ĝi dependas.
-- **Dokumentaro:** la [gvidilo de la lingvo](../../rattle/docs/GUIDE.md) estas en `rattle/docs/`. La radika [`docs/`](../../docs/templates/project-yaml/README.md) havas la YAML-ŝablonojn de la projekto; [`stack/docs/`](../../stack/docs/README.md) estas la ilo, kiu generas API-paĝojn.
-- **Stato:** komencu per la [crate-indekso](../../stack/README.md) aŭ la [platforma subteno](../../README.md#platform-support) por tio, kio funkcias nun. [PLAN](../../PLAN.yaml) listigas la nunajn celojn, [TODO](../../TODO.yaml) la konkretajn malfermajn taskojn, kaj [ROADMAP](../../ROADMAP.yaml) la longdaŭrajn platformajn celojn.
+- **Kodo:** la lingvo, kompililo kaj kerna biblioteko estas en [`rattle/`](../../rattle/README.md); la pruvkontrolilo en [`antt/`](../../antt/README.md); la stako por retaj aplikoj en [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Ĝia crate-indekso montras, kion faras ĉiu crate kaj de kio ĝi dependas.
+- **Dokumentaro:** la [gvidilo de la lingvo](../../rattle/docs/GUIDE.md) estas en `rattle/docs/`. La radika [`docs/`](../../docs/templates/project-yaml/README.md) havas la YAML-ŝablonojn de la projekto; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) estas la ilo, kiu generas API-paĝojn.
+- **Stato:** komencu per la [crate-indekso](https://github.com/openrattleorg/stack/blob/main/CRATES.md) aŭ la [platforma subteno](../../README.md#platform-support) por tio, kio funkcias nun. [PLAN](../../PLAN.yaml) listigas la nunajn celojn, [TODO](../../TODO.yaml) la konkretajn malfermajn taskojn, kaj [ROADMAP](../../ROADMAP.yaml) la longdaŭrajn platformajn celojn.
 
 ## Provu ĝin en dek minutoj
 

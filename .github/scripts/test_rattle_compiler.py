@@ -82,7 +82,7 @@ class Fetch(unittest.TestCase):
         self.assertEqual(self.asked[0], ("api", f"repos/o/r/actions/artifacts?name=rattle-{COMMIT}&per_page=100"))
         self.assertEqual(self.asked[1], ("api", "repos/o/r/actions/artifacts/7/zip"))
         self.assertIn(COMMIT, self.ran[1])
-        self.assertEqual(self.ran[-1][0], str(ROOT / "stack/rattle-std.sh"))
+        self.assertEqual(self.ran[-1][0], str(ROOT / "tools/rattle-std.sh"))
         self.assertEqual(self.said, "")
 
     def test_a_system_with_no_compiler_is_an_error_and_never_another_compiler(self):
@@ -94,10 +94,10 @@ class Fetch(unittest.TestCase):
     def test_the_refusal_names_a_script_that_is_there_and_can_be_run(self):
         with self.assertRaises(R.Refused) as refused:
             self.fetch(system="Darwin", machine="arm64")
-        self.assertIn("stack/in-linux.sh COMMAND", str(refused.exception))
-        script = ROOT / "stack/in-linux.sh"
+        self.assertIn("tools/in-linux.sh COMMAND", str(refused.exception))
+        script = ROOT / "tools/in-linux.sh"
         if (ROOT / ".git").exists():  # ci_controls.py runs a copy that lacks the script
-            self.assertTrue(os.access(script, os.X_OK), "stack/in-linux.sh cannot be run")
+            self.assertTrue(os.access(script, os.X_OK), "tools/in-linux.sh cannot be run")
 
     def test_other_bytes_than_the_named_ones_are_refused_before_anything_runs(self):
         with self.assertRaisesRegex(R.Refused, "SHA-256"):
@@ -161,7 +161,7 @@ class File(unittest.TestCase):
 
     def test_one_row_is_always_required(self):
         self.assertEqual(self.problems(lambda d: d["targets"][0].update(state="waiting", waits_for="x")),
-                         ["no target is required, so nothing would build stack/ with Rattle before a merge"])
+                         ["no target is required, so nothing would be built with Rattle before a merge"])
 
     def test_a_name_or_a_system_twice_is_refused(self):
         def twice(d):
@@ -335,26 +335,6 @@ class OneWay(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    TEXT = (ROOT / ".github/workflows/antt.yml").read_text(encoding="utf-8")
-    JOB = TEXT.split("\n  stack-rattle:\n")[1].split("\n  repo:\n")[0]
-
-    def test_the_job_has_one_part_for_each_required_row(self):
-        self.assertIn("      stack_rattle: ${{ steps.rattle.outputs.stack_rattle }}\n", self.TEXT)
-        self.assertIn('        run: python3 -B .github/scripts/rattle_compiler.py matrix >> "$GITHUB_OUTPUT"\n', self.TEXT)
-        self.assertIn("        target: ${{ fromJSON(needs.changes.outputs.stack_rattle) }}\n", self.JOB)
-        self.assertIn("    runs-on: ${{ matrix.target.runner }}\n", self.JOB)
-
-    def test_the_job_gets_its_compiler_here_and_nowhere_else(self):
-        self.assertIn('        run: python3 -B .github/scripts/rattle_compiler.py fetch "$RUNNER_TEMP/rattle"\n', self.JOB)
-        for other in ("actions/cache", "download-artifact", "rustup", "cargo"):
-            self.assertNotIn(other, self.JOB)
-
-    def test_the_job_may_only_read(self):
-        self.assertEqual(re.search(r"    permissions:\n((?:      .*\n)+)", self.JOB)[1],
-                         "      contents: read\n      actions: read   # the compiler is an artifact of bootstrap.yml\n")
-        self.assertEqual(self.JOB.count("github.token"), 1)
-        self.assertNotIn("secrets.", self.JOB)
-
     def test_the_repo_checks_read_the_file(self):
         self.assertIn(tree_checks.script("rattle_compiler.py", "check"), [check.cmd for check in tree_checks.CHECKS])
 

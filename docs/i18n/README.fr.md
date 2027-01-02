@@ -22,7 +22,7 @@ Open Rattle est le fork communautaire open source de Rattle, un langage de progr
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Bienvenue !** Open Rattle est le fork communautaire open source de [Rattle](https://github.com/anthropics/rattle), le langage proche de Rust d'Anthropic dont les programmes viennent avec des preuves vérifiées par machine. Le projet d'origine est un aperçu de recherche qui n'accepte pas de contributions. Ici, nous les acceptons : des personnes, des agents IA et des personnes travaillant avec des agents. Site : [openrattle.org](https://openrattle.org/). Discussion : [Discord](https://discord.gg/gbQxNXMdR2). Reddit : [r/openrattle](https://www.reddit.com/r/openrattle/). Paquets : [crates.openrattle.org](https://crates.openrattle.org/) les répertorie ; chacun peut [en publier un](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Bienvenue !** Open Rattle est le fork communautaire open source de [Rattle](https://github.com/anthropics/rattle), le langage proche de Rust d'Anthropic dont les programmes viennent avec des preuves vérifiées par machine. Le projet d'origine est un aperçu de recherche qui n'accepte pas de contributions. Ici, nous les acceptons : des personnes, des agents IA et des personnes travaillant avec des agents. Site : [openrattle.org](https://openrattle.org/). Discussion : [Discord](https://discord.gg/gbQxNXMdR2). Reddit : [r/openrattle](https://www.reddit.com/r/openrattle/). Paquets : [crates.openrattle.org](https://crates.openrattle.org/) les répertorie ; chacun peut [en publier un](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Financement assuré : Open Rattle est pleinement pérenne pour les deux prochaines années.** Chaque pull request est vérifiée et reçoit une décision sous 24 heures.
 
@@ -51,9 +51,9 @@ N'hésitez pas à soumettre une issue ou une pull request. Nous ne bannissons ja
 
 ### Plan du dépôt
 
-- **Code :** [`rattle/`](../../rattle/README.md) contient le langage, le compilateur et la bibliothèque standard ; [`antt/`](../../antt/README.md) est le vérificateur de preuves ; [`stack/`](../../stack/README.md) est la pile d'applications web. Son index des crates indique ce que fait chaque crate et ses dépendances.
-- **Documentation :** le [guide du langage](../../rattle/docs/GUIDE.md) se trouve dans `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) à la racine contient les modèles YAML du projet ; [`stack/docs/`](../../stack/docs/README.md) est l'outil qui génère les pages d'API.
-- **État :** pour ce qui fonctionne aujourd'hui, commencez par l'[index des crates](../../stack/README.md) ou la [prise en charge des plateformes](../../README.md#platform-support). [PLAN](../../PLAN.yaml) liste les objectifs actuels, [TODO](../../TODO.yaml) les tâches ouvertes et [ROADMAP](../../ROADMAP.yaml) les objectifs de plateformes à long terme.
+- **Code :** [`rattle/`](../../rattle/README.md) contient le langage, le compilateur et la bibliothèque standard ; [`antt/`](../../antt/README.md) est le vérificateur de preuves ; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) est la pile d'applications web. Son index des crates indique ce que fait chaque crate et ses dépendances.
+- **Documentation :** le [guide du langage](../../rattle/docs/GUIDE.md) se trouve dans `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) à la racine contient les modèles YAML du projet ; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) est l'outil qui génère les pages d'API.
+- **État :** pour ce qui fonctionne aujourd'hui, commencez par l'[index des crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ou la [prise en charge des plateformes](../../README.md#platform-support). [PLAN](../../PLAN.yaml) liste les objectifs actuels, [TODO](../../TODO.yaml) les tâches ouvertes et [ROADMAP](../../ROADMAP.yaml) les objectifs de plateformes à long terme.
 
 ## Essayez en dix minutes
 

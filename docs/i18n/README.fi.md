@@ -22,7 +22,7 @@ Open Rattle on avoimen lähdekoodin yhteisöforkki Rattlesta, Rustin kaltaisesta
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Tervetuloa!** Open Rattle on [Rattlen](https://github.com/anthropics/rattle) avoimen lähdekoodin yhteisöforkki. Rattle on Anthropicin Rustin kaltainen kieli, jonka ohjelmissa on koneellisesti tarkistetut todistukset. Alkuperäinen on tutkimusesiversio, joka ei ota vastaan kontribuutioita. Me otamme: ihmisiltä, tekoälyagenteilta ja agenttien kanssa työskenteleviltä. Verkkosivu: [openrattle.org](https://openrattle.org/). Keskustelu: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketit: [crates.openrattle.org](https://crates.openrattle.org/) luettelee ne; kuka tahansa voi [julkaista sellaisen](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Tervetuloa!** Open Rattle on [Rattlen](https://github.com/anthropics/rattle) avoimen lähdekoodin yhteisöforkki. Rattle on Anthropicin Rustin kaltainen kieli, jonka ohjelmissa on koneellisesti tarkistetut todistukset. Alkuperäinen on tutkimusesiversio, joka ei ota vastaan kontribuutioita. Me otamme: ihmisiltä, tekoälyagenteilta ja agenttien kanssa työskenteleviltä. Verkkosivu: [openrattle.org](https://openrattle.org/). Keskustelu: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketit: [crates.openrattle.org](https://crates.openrattle.org/) luettelee ne; kuka tahansa voi [julkaista sellaisen](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Rahoitus varmistettu: Open Rattle on täysin kestävällä pohjalla seuraavat kaksi vuotta.** Jokainen pull request tarkistetaan ja saa päätöksen 24 tunnissa.
 
@@ -51,9 +51,9 @@ Lähetä vapaasti mikä tahansa issue tai pull request. Emme koskaan anna portti
 
 ### Repositorion kartta
 
-- **Koodi:** [`rattle/`](../../rattle/README.md) sisältää kielen, kääntäjän ja standardikirjaston; [`antt/`](../../antt/README.md) on todistustarkistin; [`stack/`](../../stack/README.md) on verkkosovelluspino. Sen crate-hakemisto kertoo, mitä kukin crate tekee ja mistä se riippuu.
-- **Dokumentaatio:** [Kieliopas](../../rattle/docs/GUIDE.md) on kansiossa `rattle/docs/`. Juuren [`docs/`](../../docs/templates/project-yaml/README.md) sisältää projektin YAML-pohjat; [`stack/docs/`](../../stack/docs/README.md) on työkalu, joka tuottaa API-sivut.
-- **Tila:** Katso [crate-hakemistosta](../../stack/README.md) tai [alustatuesta](../../README.md#platform-support), mikä toimii nyt. [PLAN](../../PLAN.yaml) luettelee nykyiset tavoitteet, [TODO](../../TODO.yaml) yksittäiset avoimet tehtävät ja [ROADMAP](../../ROADMAP.yaml) pidemmän aikavälin kohdealustat.
+- **Koodi:** [`rattle/`](../../rattle/README.md) sisältää kielen, kääntäjän ja standardikirjaston; [`antt/`](../../antt/README.md) on todistustarkistin; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) on verkkosovelluspino. Sen crate-hakemisto kertoo, mitä kukin crate tekee ja mistä se riippuu.
+- **Dokumentaatio:** [Kieliopas](../../rattle/docs/GUIDE.md) on kansiossa `rattle/docs/`. Juuren [`docs/`](../../docs/templates/project-yaml/README.md) sisältää projektin YAML-pohjat; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) on työkalu, joka tuottaa API-sivut.
+- **Tila:** Katso [crate-hakemistosta](https://github.com/openrattleorg/stack/blob/main/CRATES.md) tai [alustatuesta](../../README.md#platform-support), mikä toimii nyt. [PLAN](../../PLAN.yaml) luettelee nykyiset tavoitteet, [TODO](../../TODO.yaml) yksittäiset avoimet tehtävät ja [ROADMAP](../../ROADMAP.yaml) pidemmän aikavälin kohdealustat.
 
 ## Kokeile kymmenessä minuutissa
 

@@ -1,7 +1,7 @@
 # X25519: what the ladder computes
 
 RFC 7748 defines the function X25519 by a program, the Montgomery ladder, and
-[`stack/crypto/x25519`](../../../stack/crypto/x25519/specs/Lib.antt) follows it: its contracts say that the code computes
+[`stack/crypto/x25519`](https://github.com/openrattleorg/stack/blob/main/crypto/x25519/specs/Lib.antt) follows it: its contracts say that the code computes
 that function. These proofs, on top of this Mathlib, say what the function means: it multiplies a point of the curve by a
 number. Nothing in `stack/crypto` imports them.
 

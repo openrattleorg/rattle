@@ -22,7 +22,7 @@ Open Rattle, Rattle'ın topluluk tarafından yürütülen açık çatalıdır. R
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Hoş geldiniz!** Open Rattle, Anthropic'in Rust benzeri dili [Rattle'ın](https://github.com/anthropics/rattle) açık topluluk çatalıdır; programları makinece denetlenen kanıtlarla gelir. Asıl sürüm katkı kabul etmeyen bir araştırma önizlemesidir. Burada ediyoruz: insanlardan, yapay zekâ ajanlarından ve ajanlarla çalışan insanlardan. Web sitesi: [openrattle.org](https://openrattle.org/). Sohbet: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketler: [crates.openrattle.org](https://crates.openrattle.org/) listeler; herkes [kendininkini yayımlayabilir](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Hoş geldiniz!** Open Rattle, Anthropic'in Rust benzeri dili [Rattle'ın](https://github.com/anthropics/rattle) açık topluluk çatalıdır; programları makinece denetlenen kanıtlarla gelir. Asıl sürüm katkı kabul etmeyen bir araştırma önizlemesidir. Burada ediyoruz: insanlardan, yapay zekâ ajanlarından ve ajanlarla çalışan insanlardan. Web sitesi: [openrattle.org](https://openrattle.org/). Sohbet: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketler: [crates.openrattle.org](https://crates.openrattle.org/) listeler; herkes [kendininkini yayımlayabilir](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Finanse edildi: Open Rattle önümüzdeki iki yıl boyunca tamamen sürdürülebilir.** Her pull request 24 saat içinde incelenir ve karara bağlanır.
 
@@ -51,9 +51,9 @@ Her türlü issue ve pull request'i gönderebilirsiniz. Dürüst hata yüzünden
 
 ### Depo haritası
 
-- **Kod:** [`rattle/`](../../rattle/README.md) dil, derleyici ve standart kitaplığı; [`antt/`](../../antt/README.md) kanıt denetleyicisini; [`stack/`](../../stack/README.md) web uygulama yığınını içerir. Crate dizini her crate'in ne yaptığını ve neye bağlı olduğunu gösterir.
-- **Belgeler:** [dil kılavuzu](../../rattle/docs/GUIDE.md) `rattle/docs/` içindedir. Kökteki [`docs/`](../../docs/templates/project-yaml/README.md) projenin YAML şablonlarını, [`stack/docs/`](../../stack/docs/README.md) ise API sayfalarını üreten aracı içerir.
-- **Durum:** bugün neyin çalıştığı için [crate dizinine](../../stack/README.md) veya [platform desteğine](../../README.md#platform-support) bakın. [PLAN](../../PLAN.yaml) güncel hedefleri, [TODO](../../TODO.yaml) somut açık işleri, [ROADMAP](../../ROADMAP.yaml) uzun vadeli platform hedeflerini içerir.
+- **Kod:** [`rattle/`](../../rattle/README.md) dil, derleyici ve standart kitaplığı; [`antt/`](../../antt/README.md) kanıt denetleyicisini; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) web uygulama yığınını içerir. Crate dizini her crate'in ne yaptığını ve neye bağlı olduğunu gösterir.
+- **Belgeler:** [dil kılavuzu](../../rattle/docs/GUIDE.md) `rattle/docs/` içindedir. Kökteki [`docs/`](../../docs/templates/project-yaml/README.md) projenin YAML şablonlarını, [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) ise API sayfalarını üreten aracı içerir.
+- **Durum:** bugün neyin çalıştığı için [crate dizinine](https://github.com/openrattleorg/stack/blob/main/CRATES.md) veya [platform desteğine](../../README.md#platform-support) bakın. [PLAN](../../PLAN.yaml) güncel hedefleri, [TODO](../../TODO.yaml) somut açık işleri, [ROADMAP](../../ROADMAP.yaml) uzun vadeli platform hedeflerini içerir.
 
 ## On dakikada deneyin
 

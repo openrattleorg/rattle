@@ -22,7 +22,7 @@ Open Rattle је заједнички огранак отвореног кода
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Добро дошли!** Open Rattle је заједнички огранак отвореног кода језика [Rattle](https://github.com/anthropics/rattle), језика сличног Rust-у компаније Anthropic чији програми долазе са машински провереним доказима. Изворни пројекат је истраживачка претпрегледна верзија која не прима доприносе. Овде примамо: од људи, од ВИ агената и од људи који раде са агентима. Веб сајт: [openrattle.org](https://openrattle.org/). Ћаскање: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Пакети: [crates.openrattle.org](https://crates.openrattle.org/) их наводи; свако може да [објави свој](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Добро дошли!** Open Rattle је заједнички огранак отвореног кода језика [Rattle](https://github.com/anthropics/rattle), језика сличног Rust-у компаније Anthropic чији програми долазе са машински провереним доказима. Изворни пројекат је истраживачка претпрегледна верзија која не прима доприносе. Овде примамо: од људи, од ВИ агената и од људи који раде са агентима. Веб сајт: [openrattle.org](https://openrattle.org/). Ћаскање: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Пакети: [crates.openrattle.org](https://crates.openrattle.org/) их наводи; свако може да [објави свој](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Финансирање обезбеђено: Open Rattle је потпуно одржив наредне две године.** Сваки захтев за повлачење се проверава и добија одлуку у року од 24 сата.
 
@@ -51,9 +51,9 @@ Open Rattle је заједнички огранак отвореног кода
 
 ### Мапа репозиторијума
 
-- **Код:** [`rattle/`](../../rattle/README.md) садржи језик, компајлер и стандардну библиотеку; [`antt/`](../../antt/README.md) је проверивач доказа; [`stack/`](../../stack/README.md) је стек за веб апликације. Његов индекс crate-ова показује шта сваки ради и од чега зависи.
-- **Документација:** [Водич за језик](../../rattle/docs/GUIDE.md) налази се у `rattle/docs/`. Коренски [`docs/`](../../docs/templates/project-yaml/README.md) садржи YAML шаблоне пројекта; [`stack/docs/`](../../stack/docs/README.md) је алат који генерише API странице.
-- **Стање:** Почните од [индекса crate-ова](../../stack/README.md) или [подршке платформама](../../README.md#platform-support) за оно што сада ради. [PLAN](../../PLAN.yaml) наводи тренутне циљеве, [TODO](../../TODO.yaml) конкретне отворене задатке, а [ROADMAP](../../ROADMAP.yaml) дугорочне платформске циљеве.
+- **Код:** [`rattle/`](../../rattle/README.md) садржи језик, компајлер и стандардну библиотеку; [`antt/`](../../antt/README.md) је проверивач доказа; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) је стек за веб апликације. Његов индекс crate-ова показује шта сваки ради и од чега зависи.
+- **Документација:** [Водич за језик](../../rattle/docs/GUIDE.md) налази се у `rattle/docs/`. Коренски [`docs/`](../../docs/templates/project-yaml/README.md) садржи YAML шаблоне пројекта; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) је алат који генерише API странице.
+- **Стање:** Почните од [индекса crate-ова](https://github.com/openrattleorg/stack/blob/main/CRATES.md) или [подршке платформама](../../README.md#platform-support) за оно што сада ради. [PLAN](../../PLAN.yaml) наводи тренутне циљеве, [TODO](../../TODO.yaml) конкретне отворене задатке, а [ROADMAP](../../ROADMAP.yaml) дугорочне платформске циљеве.
 
 ## Испробајте за десет минута
 

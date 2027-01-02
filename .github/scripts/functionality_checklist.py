@@ -125,6 +125,12 @@ def tracked() -> set[str]:
     return {p for p in out.split("\0") if p}
 
 
+def beside(path: str, files: set[str]) -> bool:
+    """Whether the path is one of openrattleorg/stack and that repository is not here. Its own CI runs this check
+    with its files in the folder stack/, so there each of these paths has to be a file."""
+    return path.startswith("stack/") and not any(f.startswith("stack/") for f in files)
+
+
 def is_tracked(path: str, files: set[str]) -> bool:
     path = path.rstrip("/")
     return path in files or any(f.startswith(path + "/") for f in files)
@@ -204,10 +210,10 @@ def problems(meta: dict, rows: list[dict], files: set[str]) -> list[str]:
         if "achieved_at" in row and not is_calendar_date(row["achieved_at"]):
             out.append(f"{where} achieved_at must be a valid YYYY-MM-DD date")
         for path in row.get("evidence") or []:
-            if not is_tracked(path, files):
+            if not beside(path, files) and not is_tracked(path, files):
                 out.append(f"{where} evidence {path} is not a tracked file or folder")
         test_file = row.get("test_file")
-        if test_file:
+        if test_file and not beside(test_file, files):
             if test_file not in files:
                 out.append(f"{where} test_file {test_file} is not tracked")
             elif not contains_test(ROOT / test_file, row.get("test_name")):
@@ -225,7 +231,7 @@ def problems(meta: dict, rows: list[dict], files: set[str]) -> list[str]:
                 path, _, name = str(row[key]).partition("::")
                 if not done:
                     out.append(f"{where} {key} belongs on a finished row")
-                elif path not in files or not contains_test(ROOT / path, name):
+                elif not beside(path, files) and (path not in files or not contains_test(ROOT / path, name)):
                     out.append(f"{where} {key} {row[key]} names no test that is there")
     for key in meta.get("stored_totals", []):
         out.append(

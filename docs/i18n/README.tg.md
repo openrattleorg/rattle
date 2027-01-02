@@ -22,7 +22,7 @@ Open Rattle fork-и кушодаасоси ҷамъиятии Rattle аст, з�
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Хуш омадед!** Open Rattle fork-и кушодаасоси ҷамъиятии [Rattle](https://github.com/anthropics/rattle) аст, забони ба Rust монанди Anthropic, ки барномаҳояш далелҳои санҷидаи мошинӣ доранд. Upstream пешнамоиши тадқиқотӣ аст, ки саҳм қабул намекунад. Дар ин ҷо мо қабул мекунем: аз одамон, аз агентҳои AI ва аз одамоне, ки бо агентҳо кор мекунанд. Сомона: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Бастаҳо: [crates.openrattle.org](https://crates.openrattle.org/) онҳоро номбар мекунад ва ҳар кас метавонад [нашр кунад](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Хуш омадед!** Open Rattle fork-и кушодаасоси ҷамъиятии [Rattle](https://github.com/anthropics/rattle) аст, забони ба Rust монанди Anthropic, ки барномаҳояш далелҳои санҷидаи мошинӣ доранд. Upstream пешнамоиши тадқиқотӣ аст, ки саҳм қабул намекунад. Дар ин ҷо мо қабул мекунем: аз одамон, аз агентҳои AI ва аз одамоне, ки бо агентҳо кор мекунанд. Сомона: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Бастаҳо: [crates.openrattle.org](https://crates.openrattle.org/) онҳоро номбар мекунад ва ҳар кас метавонад [нашр кунад](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Маблағгузорӣ таъмин аст: Open Rattle барои ду соли оянда комилан устувор аст.** Ҳар pull request баррасӣ мешавад ва дар давоми 24 соат қарор мегирад.
 
@@ -51,9 +51,9 @@ Open Rattle fork-и кушодаасоси ҷамъиятии Rattle аст, з�
 
 ### Харитаи репозиторий
 
-- **Код:** [`rattle/`](../../rattle/README.md) забон, компилятор ва standard library-ро дар бар мегирад; [`antt/`](../../antt/README.md) proof checker аст; [`stack/`](../../stack/README.md) stack-и барномаи веб. Индекси crate-и он нишон медиҳад, ки ҳар crate чӣ мекунад ва ба чӣ вобаста аст.
-- **Ҳуҷҷатҳо:** [дастури забон](../../rattle/docs/GUIDE.md) зери `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) дар реша қолабҳои YAML-и лоиҳаро нигоҳ медорад; [`stack/docs/`](../../stack/docs/README.md) абзорест, ки саҳифаҳои API месозад.
-- **Ҳолат:** барои донистани он чи ҳоло кор мекунад, аз [индекси crate](../../stack/README.md) ё [дастгирии платформаҳо](../../README.md#platform-support) оғоз кунед. [PLAN](../../PLAN.yaml) ҳадафҳои ҷориро, [TODO](../../TODO.yaml) вазифаҳои мушаххаси кушодаро, [ROADMAP](../../ROADMAP.yaml) бошад ҳадафҳои дарозмуддати платформаҳоро номбар мекунад.
+- **Код:** [`rattle/`](../../rattle/README.md) забон, компилятор ва standard library-ро дар бар мегирад; [`antt/`](../../antt/README.md) proof checker аст; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) stack-и барномаи веб. Индекси crate-и он нишон медиҳад, ки ҳар crate чӣ мекунад ва ба чӣ вобаста аст.
+- **Ҳуҷҷатҳо:** [дастури забон](../../rattle/docs/GUIDE.md) зери `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) дар реша қолабҳои YAML-и лоиҳаро нигоҳ медорад; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) абзорест, ки саҳифаҳои API месозад.
+- **Ҳолат:** барои донистани он чи ҳоло кор мекунад, аз [индекси crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ё [дастгирии платформаҳо](../../README.md#platform-support) оғоз кунед. [PLAN](../../PLAN.yaml) ҳадафҳои ҷориро, [TODO](../../TODO.yaml) вазифаҳои мушаххаси кушодаро, [ROADMAP](../../ROADMAP.yaml) бошад ҳадафҳои дарозмуддати платформаҳоро номбар мекунад.
 
 ## Дар даҳ дақиқа санҷед
 

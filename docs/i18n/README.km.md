@@ -22,7 +22,7 @@ Open Rattle គឺជា community fork ប្រភពបើកចំហរប�
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**សូមស្វាគមន៍!** Open Rattle គឺជា community fork ប្រភពបើកចំហរបស់ [Rattle](https://github.com/anthropics/rattle) ដែលជាភាសាស្រដៀង Rust ពី Anthropic ដែលកម្មវិធីមកជាមួយភស្តុតាងដែលម៉ាស៊ីនបានពិនិត្យ។ Upstream ជា research preview ដែលមិនទទួលការរួមចំណែក។ នៅទីនេះ យើងទទួល៖ ពីមនុស្ស ពី AI agent និងពីមនុស្សដែលធ្វើការជាមួយ agent។ គេហទំព័រ៖ [openrattle.org](https://openrattle.org/)។ ជជែក៖ [Discord](https://discord.gg/gbQxNXMdR2)។ Reddit៖ [r/openrattle](https://www.reddit.com/r/openrattle/)។ កញ្ចប់៖ [crates.openrattle.org](https://crates.openrattle.org/) រាយពួកវា; នរណាក៏អាច [ចេញផ្សាយមួយ](../../stack/cargo-rattle/GUIDE.md#publish-a-package)។
+**សូមស្វាគមន៍!** Open Rattle គឺជា community fork ប្រភពបើកចំហរបស់ [Rattle](https://github.com/anthropics/rattle) ដែលជាភាសាស្រដៀង Rust ពី Anthropic ដែលកម្មវិធីមកជាមួយភស្តុតាងដែលម៉ាស៊ីនបានពិនិត្យ។ Upstream ជា research preview ដែលមិនទទួលការរួមចំណែក។ នៅទីនេះ យើងទទួល៖ ពីមនុស្ស ពី AI agent និងពីមនុស្សដែលធ្វើការជាមួយ agent។ គេហទំព័រ៖ [openrattle.org](https://openrattle.org/)។ ជជែក៖ [Discord](https://discord.gg/gbQxNXMdR2)។ Reddit៖ [r/openrattle](https://www.reddit.com/r/openrattle/)។ កញ្ចប់៖ [crates.openrattle.org](https://crates.openrattle.org/) រាយពួកវា; នរណាក៏អាច [ចេញផ្សាយមួយ](../../tools/cargo-rattle/GUIDE.md#publish-a-package)។
 
 **មានថវិកាធានា៖ Open Rattle ស្ថិតស្ថេរពេញលេញសម្រាប់ពីរឆ្នាំខាងមុខ។** pull request នីមួយៗត្រូវបានពិនិត្យ ហើយទទួលការសម្រេចក្នុង 24 ម៉ោង។
 
@@ -51,9 +51,9 @@ Open Rattle គឺជា community fork ប្រភពបើកចំហរប�
 
 ### ផែនទី repository
 
-- **កូដ៖** [`rattle/`](../../rattle/README.md) មានភាសា compiler និង standard library; [`antt/`](../../antt/README.md) ជា proof checker; [`stack/`](../../stack/README.md) ជា web application stack។ crate index របស់វាបង្ហាញថា crate នីមួយៗធ្វើអ្វី និងពឹងលើអ្វី។
-- **ឯកសារ៖** [មគ្គុទ្ទេសក៍ភាសា](../../rattle/docs/GUIDE.md) ស្ថិតក្រោម `rattle/docs/`។ [`docs/`](../../docs/templates/project-yaml/README.md) នៅ root មាន template YAML របស់គម្រោង; [`stack/docs/`](../../stack/docs/README.md) ជាឧបករណ៍បង្កើតទំព័រ API។
-- **ស្ថានភាព៖** ចាប់ផ្ដើមពី [crate index](../../stack/README.md) ឬ [ការគាំទ្រ platform](../../README.md#platform-support) សម្រាប់អ្វីដែលដំណើរការឥឡូវ។ [PLAN](../../PLAN.yaml) រាយគោលដៅបច្ចុប្បន្ន [TODO](../../TODO.yaml) រាយកិច្ចការជាក់លាក់ដែលបើក ហើយ [ROADMAP](../../ROADMAP.yaml) គូសគោលដៅ platform រយៈពេលវែង។
+- **កូដ៖** [`rattle/`](../../rattle/README.md) មានភាសា compiler និង standard library; [`antt/`](../../antt/README.md) ជា proof checker; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) ជា web application stack។ crate index របស់វាបង្ហាញថា crate នីមួយៗធ្វើអ្វី និងពឹងលើអ្វី។
+- **ឯកសារ៖** [មគ្គុទ្ទេសក៍ភាសា](../../rattle/docs/GUIDE.md) ស្ថិតក្រោម `rattle/docs/`។ [`docs/`](../../docs/templates/project-yaml/README.md) នៅ root មាន template YAML របស់គម្រោង; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) ជាឧបករណ៍បង្កើតទំព័រ API។
+- **ស្ថានភាព៖** ចាប់ផ្ដើមពី [crate index](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ឬ [ការគាំទ្រ platform](../../README.md#platform-support) សម្រាប់អ្វីដែលដំណើរការឥឡូវ។ [PLAN](../../PLAN.yaml) រាយគោលដៅបច្ចុប្បន្ន [TODO](../../TODO.yaml) រាយកិច្ចការជាក់លាក់ដែលបើក ហើយ [ROADMAP](../../ROADMAP.yaml) គូសគោលដៅ platform រយៈពេលវែង។
 
 ## សាកក្នុងដប់នាទី
 

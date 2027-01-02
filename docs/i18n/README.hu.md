@@ -22,7 +22,7 @@ Az Open Rattle a Rattle nyílt, közösség által fenntartott forkja. A Rattle 
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Üdvözlünk!** Az Open Rattle a [Rattle](https://github.com/anthropics/rattle) nyílt közösségi forkja; a Rattle az Anthropic Rust-szerű nyelve, amelynek programjai géppel ellenőrzött bizonyításokkal érkeznek. Az eredeti kutatási előzetes, nem fogad hozzájárulást. Mi igen: emberektől, MI-ügynököktől és ügynökökkel dolgozó emberektől. Webhely: [openrattle.org](https://openrattle.org/). Csevegés: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Crate-ek: a [crates.openrattle.org](https://crates.openrattle.org/) listázza őket; bárki [közzéteheti a saját crate-jét](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Üdvözlünk!** Az Open Rattle a [Rattle](https://github.com/anthropics/rattle) nyílt közösségi forkja; a Rattle az Anthropic Rust-szerű nyelve, amelynek programjai géppel ellenőrzött bizonyításokkal érkeznek. Az eredeti kutatási előzetes, nem fogad hozzájárulást. Mi igen: emberektől, MI-ügynököktől és ügynökökkel dolgozó emberektől. Webhely: [openrattle.org](https://openrattle.org/). Csevegés: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Crate-ek: a [crates.openrattle.org](https://crates.openrattle.org/) listázza őket; bárki [közzéteheti a saját crate-jét](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Finanszírozva: az Open Rattle a következő két évre teljesen biztosított.** Minden pull requestet 24 órán belül átnézünk és elintézünk.
 
@@ -51,9 +51,9 @@ Küldj be nyugodtan bármilyen issue-t vagy pull requestet. Becsületes hibáér
 
 ### A tároló térképe
 
-- **Kód:** a [`rattle/`](../../rattle/README.md) a nyelv, a fordító és a standard könyvtár; az [`antt/`](../../antt/README.md) a bizonyításellenőrző; a [`stack/`](../../stack/README.md) a webalkalmazások stackje. A crate-indexe megmondja, melyik crate mit csinál és mitől függ.
-- **Dokumentáció:** a [nyelvi útmutató](../../rattle/docs/GUIDE.md) a `rattle/docs/` mappában van. A gyökér [`docs/`](../../docs/templates/project-yaml/README.md) a projekt YAML-sablonjait tartalmazza; a [`stack/docs/`](../../stack/docs/README.md) az API-oldalak generátora.
-- **Állapot:** hogy ma mi működik, azt a [crate-index](../../stack/README.md) vagy a [platformtámogatás](../../README.md#platform-support) mutatja. A [PLAN](../../PLAN.yaml) a jelenlegi célokat, a [TODO](../../TODO.yaml) a körülhatárolt nyitott munkát, a [ROADMAP](../../ROADMAP.yaml) a tágabb platformcélokat tartalmazza.
+- **Kód:** a [`rattle/`](../../rattle/README.md) a nyelv, a fordító és a standard könyvtár; az [`antt/`](../../antt/README.md) a bizonyításellenőrző; a [`openrattleorg/stack`](https://github.com/openrattleorg/stack) a webalkalmazások stackje. A crate-indexe megmondja, melyik crate mit csinál és mitől függ.
+- **Dokumentáció:** a [nyelvi útmutató](../../rattle/docs/GUIDE.md) a `rattle/docs/` mappában van. A gyökér [`docs/`](../../docs/templates/project-yaml/README.md) a projekt YAML-sablonjait tartalmazza; a [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) az API-oldalak generátora.
+- **Állapot:** hogy ma mi működik, azt a [crate-index](https://github.com/openrattleorg/stack/blob/main/CRATES.md) vagy a [platformtámogatás](../../README.md#platform-support) mutatja. A [PLAN](../../PLAN.yaml) a jelenlegi célokat, a [TODO](../../TODO.yaml) a körülhatárolt nyitott munkát, a [ROADMAP](../../ROADMAP.yaml) a tágabb platformcélokat tartalmazza.
 
 ## Próbáld ki tíz perc alatt
 

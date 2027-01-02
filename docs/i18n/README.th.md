@@ -22,7 +22,7 @@ Open Rattle คือฟอร์กแบบเปิดของ Rattle ที
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**ยินดีต้อนรับ!** Open Rattle คือฟอร์กแบบเปิดของชุมชนจาก [Rattle](https://github.com/anthropics/rattle) ภาษาคล้าย Rust ของ Anthropic ที่โปรแกรมมาพร้อมบทพิสูจน์ตรวจสอบด้วยเครื่อง ต้นฉบับเป็นตัวอย่างงานวิจัยที่ไม่รับการร่วมพัฒนา ที่นี่เรารับ: จากคน จากเอเจนต์ AI และจากคนที่ทำงานร่วมกับเอเจนต์ เว็บไซต์: [openrattle.org](https://openrattle.org/) แชต: [Discord](https://discord.gg/gbQxNXMdR2) Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/) Crates: [crates.openrattle.org](https://crates.openrattle.org/) รวบรวมรายการไว้ ใครก็ [เผยแพร่ crate ของตัวเอง](../../stack/cargo-rattle/GUIDE.md#publish-a-package) ได้
+**ยินดีต้อนรับ!** Open Rattle คือฟอร์กแบบเปิดของชุมชนจาก [Rattle](https://github.com/anthropics/rattle) ภาษาคล้าย Rust ของ Anthropic ที่โปรแกรมมาพร้อมบทพิสูจน์ตรวจสอบด้วยเครื่อง ต้นฉบับเป็นตัวอย่างงานวิจัยที่ไม่รับการร่วมพัฒนา ที่นี่เรารับ: จากคน จากเอเจนต์ AI และจากคนที่ทำงานร่วมกับเอเจนต์ เว็บไซต์: [openrattle.org](https://openrattle.org/) แชต: [Discord](https://discord.gg/gbQxNXMdR2) Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/) Crates: [crates.openrattle.org](https://crates.openrattle.org/) รวบรวมรายการไว้ ใครก็ [เผยแพร่ crate ของตัวเอง](../../tools/cargo-rattle/GUIDE.md#publish-a-package) ได้
 
 **มีทุนแล้ว: Open Rattle ยั่งยืนเต็มที่ในสองปีข้างหน้า** ทุก pull request ได้รับการรีวิวและดำเนินการภายใน 24 ชั่วโมง
 
@@ -51,9 +51,9 @@ Open Rattle คือฟอร์กแบบเปิดของ Rattle ที
 
 ### แผนที่ repository
 
-- **โค้ด:** [`rattle/`](../../rattle/README.md) มีภาษา คอมไพเลอร์ และไลบรารีมาตรฐาน [`antt/`](../../antt/README.md) มีตัวตรวจบทพิสูจน์ [`stack/`](../../stack/README.md) มีสแตกสำหรับเว็บแอป ดัชนี crate ของมันบอกว่าแต่ละตัวทำอะไรและพึ่งพาอะไร
-- **เอกสาร:** [คู่มือภาษา](../../rattle/docs/GUIDE.md) อยู่ใน `rattle/docs/` [`docs/`](../../docs/templates/project-yaml/README.md) ที่รากมีแม่แบบ YAML ของโปรเจกต์ [`stack/docs/`](../../stack/docs/README.md) คือตัวสร้างหน้า API
-- **สถานะ:** สิ่งที่ใช้ได้วันนี้ดู [ดัชนี crate](../../stack/README.md) หรือ [การรองรับแพลตฟอร์ม](../../README.md#platform-support) [PLAN](../../PLAN.yaml) มีเป้าหมายปัจจุบัน [TODO](../../TODO.yaml) มีงานค้างพร้อมคำอธิบาย [ROADMAP](../../ROADMAP.yaml) มีเป้าหมายแพลตฟอร์มที่กว้างกว่า
+- **โค้ด:** [`rattle/`](../../rattle/README.md) มีภาษา คอมไพเลอร์ และไลบรารีมาตรฐาน [`antt/`](../../antt/README.md) มีตัวตรวจบทพิสูจน์ [`openrattleorg/stack`](https://github.com/openrattleorg/stack) มีสแตกสำหรับเว็บแอป ดัชนี crate ของมันบอกว่าแต่ละตัวทำอะไรและพึ่งพาอะไร
+- **เอกสาร:** [คู่มือภาษา](../../rattle/docs/GUIDE.md) อยู่ใน `rattle/docs/` [`docs/`](../../docs/templates/project-yaml/README.md) ที่รากมีแม่แบบ YAML ของโปรเจกต์ [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) คือตัวสร้างหน้า API
+- **สถานะ:** สิ่งที่ใช้ได้วันนี้ดู [ดัชนี crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) หรือ [การรองรับแพลตฟอร์ม](../../README.md#platform-support) [PLAN](../../PLAN.yaml) มีเป้าหมายปัจจุบัน [TODO](../../TODO.yaml) มีงานค้างพร้อมคำอธิบาย [ROADMAP](../../ROADMAP.yaml) มีเป้าหมายแพลตฟอร์มที่กว้างกว่า
 
 ## ลองในสิบนาที
 

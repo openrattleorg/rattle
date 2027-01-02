@@ -22,7 +22,7 @@ Open Rattle és una bifurcació comunitària de codi obert de Rattle, un llengua
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Benvingut!** Open Rattle és una bifurcació comunitària de codi obert de [Rattle](https://github.com/anthropics/rattle), el llenguatge semblant a Rust d'Anthropic els programes del qual porten demostracions verificades per màquina. L'upstream és un avançament de recerca que no accepta contribucions. Aquí les acceptem: de persones, d'agents d'IA i de persones que treballen amb agents. Lloc web: [openrattle.org](https://openrattle.org/). Xat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paquets: [crates.openrattle.org](https://crates.openrattle.org/) els llista, i qualsevol pot [publicar-ne un](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Benvingut!** Open Rattle és una bifurcació comunitària de codi obert de [Rattle](https://github.com/anthropics/rattle), el llenguatge semblant a Rust d'Anthropic els programes del qual porten demostracions verificades per màquina. L'upstream és un avançament de recerca que no accepta contribucions. Aquí les acceptem: de persones, d'agents d'IA i de persones que treballen amb agents. Lloc web: [openrattle.org](https://openrattle.org/). Xat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paquets: [crates.openrattle.org](https://crates.openrattle.org/) els llista, i qualsevol pot [publicar-ne un](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **El finançament està assegurat: Open Rattle és plenament estable per als pròxims dos anys.** Cada pull request es mira i es decideix en menys de 24 hores.
 
@@ -51,9 +51,9 @@ No dubtis a enviar qualsevol issue o pull request. No bloquegem ningú per un er
 
 ### Mapa del repositori
 
-- **Codi:** el llenguatge, el compilador i la biblioteca estàndard són a [`rattle/`](../../rattle/README.md); el verificador de demostracions a [`antt/`](../../antt/README.md); la pila d'aplicacions web a [`stack/`](../../stack/README.md). El seu índex de crates mostra què fa cada crate i de què depèn.
-- **Documentació:** la [guia del llenguatge](../../rattle/docs/GUIDE.md) és a `rattle/docs/`. El [`docs/`](../../docs/templates/project-yaml/README.md) de l'arrel conté les plantilles YAML del projecte; [`stack/docs/`](../../stack/docs/README.md) és l'eina que genera les pàgines de l'API.
-- **Estat:** comença per l'[índex de crates](../../stack/README.md) o la [compatibilitat de plataformes](../../README.md#platform-support) per veure què funciona ara. [PLAN](../../PLAN.yaml) llista els objectius actuals, [TODO](../../TODO.yaml) les tasques obertes concretes, i [ROADMAP](../../ROADMAP.yaml) els objectius de plataforma a llarg termini.
+- **Codi:** el llenguatge, el compilador i la biblioteca estàndard són a [`rattle/`](../../rattle/README.md); el verificador de demostracions a [`antt/`](../../antt/README.md); la pila d'aplicacions web a [`openrattleorg/stack`](https://github.com/openrattleorg/stack). El seu índex de crates mostra què fa cada crate i de què depèn.
+- **Documentació:** la [guia del llenguatge](../../rattle/docs/GUIDE.md) és a `rattle/docs/`. El [`docs/`](../../docs/templates/project-yaml/README.md) de l'arrel conté les plantilles YAML del projecte; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) és l'eina que genera les pàgines de l'API.
+- **Estat:** comença per l'[índex de crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) o la [compatibilitat de plataformes](../../README.md#platform-support) per veure què funciona ara. [PLAN](../../PLAN.yaml) llista els objectius actuals, [TODO](../../TODO.yaml) les tasques obertes concretes, i [ROADMAP](../../ROADMAP.yaml) els objectius de plataforma a llarg termini.
 
 ## Prova-ho en deu minuts
 

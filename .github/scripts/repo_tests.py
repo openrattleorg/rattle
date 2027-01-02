@@ -10,7 +10,7 @@
     repo_tests.py scope --all       the same for a run that is whole, whatever changed
 
 Every pull request ran every test module and every planted bug of ci_controls.py, 13 to 18 minutes
-of the "repo checks" job, also when it changed one library of stack/ or one page of docs/ that none
+of the "repo checks" job, also when it changed one program of rattle/ or one page of docs/ that none
 of them reads (30 Dec 2026). Now a module runs when the change touches a file that the module reads:
 any file of .github/, and outside it what READS names for the module. The planted bugs of a module
 run when the change touches such a file that ci_controls.py copies for them (ci_controls.in_world):
@@ -53,7 +53,7 @@ READS = {
     "test_check": ("*",),
     "test_check_branch": ("AGENTS.md",),
     "test_ci_controls": ("AGENTS.md", "CONTRIBUTING.yaml", "GC.yaml", "LICENSE", "MAINTAINERS", "MISTAKES.yaml", "docs/templates/", "ptx-model/emitted/matmul.ptx",
-                         "ptx-model/emitted/reductions.ptx", "rattle/tests/checks/", "stack/", "tools/"),
+                         "ptx-model/emitted/reductions.ptx", "rattle/tests/checks/", "tools/"),
     "test_ci_queue": ("GC.yaml",),
     "test_ci_slots": ("GC.yaml", "MAINTAINERS"),
     "test_claim": ("AGENTS.md", "CONTRIBUTING.yaml"),
@@ -63,9 +63,7 @@ READS = {
     "test_crate_checks": ("rattle/tests/checks/",),
     "test_crate_index": ("rattle/bazel/crates.bzl", "rattle/tests/packages/larger/"),
     "test_crate_site": ("site/",),
-    "test_crypto_proofs": ("stack/",),
     "test_first_proof": ("antt/docs/first-proof.md", "antt/docs/first-proof/"),
-    "test_flaky_tests": ("*",),
     "test_floor_docs": ("*",),
     "test_fork_changes": ("FORK-CHANGES.yaml",),
     "test_fork_table": ("README.md", "site/index.html", "tools/site-stats/numbers.json"),
@@ -85,20 +83,17 @@ READS = {
     "test_live_tables": ("FUNCTIONALITY-CHECKLIST.yaml", "site/index.html", "site/live-tables.js", "site/support.json"),
     "test_md_links": ("*",),
     "test_merge_queue": ("GC.yaml",),
-    "test_merge_tier": ("tools/maintainer/merge_tier.py",),
     "test_mistakes": ("MISTAKES.yaml",),
     "test_model_checks": ("arm64-model/", "ptx-model/", "win-model/", "x86-model/"),
     "test_model_hardware": ("arm64-model/", "x86-model/"),
     "test_named_scripts": ("*",),
     "test_naming": ("*",),
     "test_plan": ("FUNCTIONALITY-CHECKLIST.yaml", "OPTIMIZE.yaml", "PLAN.yaml", "ROADMAP.yaml", "TODO.yaml", "docs/templates/project-yaml/check_project_yaml.py"),
-    "test_playground": ("stack/playground/",),
     "test_pr_box": ("GC.yaml", "MAINTAINERS"),
     "test_pr_closed": ("GC.yaml",),
     "test_pre_commit_hook": ("tools/hooks/pre-commit", "tools/maintainer/sandboxed.sh", "tools/no-core-in-checkout.sh"),
     "test_pre_push_hook": ("tools/",),
     "test_project_yaml": ("antt/crates/antt-cli/templates/project-yaml/", "docs/templates/project-yaml/"),
-    "test_proved_text": ("stack/",),
     "test_rattle_refs": ("*",),
     "test_redtest_checklist": ("*",),
     "test_reference_mounts": ("rattle/",),
@@ -113,13 +108,7 @@ READS = {
     "test_site_fit": ("*",),
     "test_site_stats": ("AGENTS.md", "PROVIDER-SETUP.yaml", "tools/site-stats/"),
     "test_skill_models": ("skills/optimize/SKILL.md", "skills/redtest/SKILL.md"),
-    "test_source_language": ("stack/",),
     "test_sponsors": ("tools/site-stats/src/sponsors.js", "tools/site-stats/src/sponsors.mjs"),
-    "test_stack_browser": ("stack/ui-web/examples/settings.rt", "stack/ui-web/test_lazy.py"),
-    "test_stack_controls": ("stack/",),
-    "test_stack_driver": ("stack/compiler.sh", "stack/test.sh"),
-    "test_stack_programs": ("stack/",),
-    "test_stack_scope": ("*",),
     "test_support_matrix": ("FUNCTIONALITY-CHECKLIST.yaml", "README.md", "docs/i18n/", "site/index.html", "site/style.css", "site/support.json"),
     "test_tracked_binaries": ("tools/maintainer/land-pr.sh",),
     "test_tree_checks": ("*",),
@@ -129,7 +118,7 @@ READS = {
     "test_week_list": ("tools/maintainer/week-list.py",),
     "test_windows_programs": ("rattle/tests/windows/programs/",),
     "test_windows_twins": ("rattle/",),
-    "test_workflow_steps": ("stack/", "tools/"),
+    "test_workflow_steps": ("tools/",),
 }
 
 # Loaded by each watched Python as sitecustomize: it writes down what the process reads of the repository.

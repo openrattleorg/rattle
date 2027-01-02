@@ -429,6 +429,7 @@ impl Plan {
         Some(id)
     }
 
+    /// Resolves one projection step from a part, returning the target part, the same part when it stays in storage, or `None` when the projection cannot be resolved.
     fn step_within(&self, id: PartId, step: Projection) -> Option<PartId>
         requires { Has self.now id }
         ensures step { within_step (plan_of self.now) step id ≡ id_of result }
@@ -441,6 +442,7 @@ impl Plan {
         }
     }
 
+    /// Resolves a field projection, returning the same part when it stays in storage, the child part when present in the plan, or `None` when that child is missing.
     fn field_within(&self, id: PartId, variant: u32, index: u32) -> Option<PartId>
         requires { Has self.now id }
         ensures step { Plans.field_within (plan_of self.now) variant index id ≡ id_of result }
@@ -452,6 +454,7 @@ impl Plan {
         self.child(id, variant, index)
     }
 
+    /// Resolves an array element projection, returning the same part only when it stays in storage and the index is kept.
     fn element_within(&self, id: PartId, index: Operand) -> Option<PartId>
         requires { Has self.now id }
         ensures step {
@@ -465,6 +468,7 @@ impl Plan {
         None
     }
 
+    /// Reports whether an index operand allows an array access to stay in place: constants are kept, and copies only when the local is known and not promoted.
     fn is_kept(&self, operand: Operand) -> bool
         ensures { result ≡ Plans.is_kept (plan_of self.now) (operand_of operand) }
     {
@@ -480,6 +484,7 @@ impl Plan {
         false
     }
 
+    /// Classifies a statement as a resolved access to promoted storage, or returns `None` when no access is resolved (including some promoted accesses handled elsewhere).
     pub fn access(&self, statement: &Statement<'_>) -> Option<Access>
         requires { NamesOnly (HasLocal self.now) (statement_of statement.now) }
         ensures access { IsAccess self.now (statement_of statement.now) result }
@@ -499,6 +504,7 @@ impl Plan {
         }
     }
 
+    /// Builds the access for a store to a promoted place: a candidate clear for a covered part when `source` is a composite constant, otherwise a store.
     #[inline]
     fn write(&self, place: &Place<'_>, source: Operand) -> Option<Access>
         requires { PlaceNames (HasLocal self.now) (place_of place.now) }
@@ -521,6 +527,7 @@ impl Plan {
         Some(Access::Store(id, source))
     }
 
+    /// Reports whether storing `source` into part `id` clears it, which happens for a composite constant when the part has a cover type.
     #[inline]
     pub fn is_cleared(&self, source: Operand, id: PartId) -> bool
         requires { Has self.now id }
@@ -529,6 +536,7 @@ impl Plan {
         is_composite(source) & self.part(id).cover.is_some()
     }
 
+    /// Builds the access for an assignment that reads a promoted place, for loads and variant reads only.
     #[inline]
     fn read(&self, target: Local, rvalue: &Rvalue<'_>) -> Option<Access>
         requires { NamesOnly (HasLocal self.now) (Syntax.assign target (rvalue_of rvalue.now)) }
@@ -544,6 +552,7 @@ impl Plan {
         }
     }
 
+    /// Reports whether `inner` is the same part as `outer` or nested below it in the parent chain.
     pub fn is_under(&self, inner: PartId, outer: PartId) -> bool
         requires { Has self.now inner }
         ensures { IsFalse result → IsOutside self.now outer inner }

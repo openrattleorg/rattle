@@ -123,13 +123,17 @@ class Due(unittest.TestCase):
     def test_only_an_issue_left_alone_is_read(self):
         """One person may hold 300 claims, and each timeline is a request."""
         now = datetime.datetime(2027, 1, 2, 7, 23, tzinfo=datetime.timezone.utc)
-        self.assertFalse(claims.may_be_due({"updated_at": "2027-01-01T20:00:00Z"}, now))
+        self.assertFalse(claims.may_be_due({"number": 7, "updated_at": "2027-01-01T20:00:00Z"}, now))
         # Yesterday's reminder is the last change of an issue that is released today.
-        self.assertTrue(claims.may_be_due({"updated_at": "2027-01-01T07:40:00Z"}, now))
+        self.assertTrue(claims.may_be_due({"number": 7, "updated_at": "2027-01-01T07:40:00Z"}, now))
 
     def test_what_others_write_holds_a_quiet_claim_for_a_week_at_most(self):
-        monday = datetime.datetime(2027, 1, 4, 7, 23, tzinfo=datetime.timezone.utc)
-        self.assertTrue(claims.may_be_due({"updated_at": "2027-01-04T07:00:00Z"}, monday))
+        days = [datetime.datetime(2027, 1, 4 + day, 7, 23, tzinfo=datetime.timezone.utc) for day in range(7)]
+        read = {number: [now.day for now in days if claims.may_be_due(
+            {"number": number, "updated_at": now.strftime("%Y-%m-%dT07:00:00Z")}, now)] for number in range(700, 714)}
+        self.assertEqual({len(found) for found in read.values()}, {1})
+        # And not all on one day, since each is a request.
+        self.assertEqual([found[0] for found in read.values()], [4, 5, 6, 7, 8, 9, 10] * 2)
 
 
 class Wired(unittest.TestCase):

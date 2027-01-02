@@ -131,7 +131,7 @@ V13.3.33):
 ## The PTX that `emit_ptx` writes
 
 The models above are of kernels written by hand. `emitted/vector_add.ptx` is what `emit_ptx` (#297) wrote for the
-`vector_add` of `rattle/tests/ptx/device/lib.rt`, and the theorem `vector_add` of `PTXModel/EmittedVectorAddProof.lean`
+`vector_add` of `rattle/tests/ptx/kernels/lib.rt`, and the theorem `vector_add` of `PTXModel/EmittedVectorAddProof.lean`
 is about that text:
 
 > For every memory and every launch whose three arrays start at multiples of 4 and whose result is apart from its
@@ -335,8 +335,9 @@ vendors. Device execution and other launch dimensions are outside this check.
 
 ### Run a freshly compiled matrix product on the CPU
 
-From the repository root, build the host reference with the Stack compiler and
-build `ptx-cosim` with Lean. Use matching `rattle` and `emit_ptx` executables.
+The reference is a program of [openrattleorg/stack](https://github.com/openrattleorg/stack):
+clone it into the folder `stack/` of this repository. From the repository root, build
+the reference with it and `ptx-cosim` with Lean. Use matching `rattle` and `emit_ptx` executables.
 
 ```sh
 STACK_OUT="$PWD/out" STACK_PROGRAMS=$'gpu_matmul_reference\tgpu-core/src/shapes/matmul_fixture.rt' \

@@ -22,7 +22,7 @@ Open Rattle bụ fork obodo isi mmalite mepere emepe nke Rattle, asụsụ mmemm
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Nnọọ!** Open Rattle bụ fork obodo isi mmalite mepere emepe nke [Rattle](https://github.com/anthropics/rattle), asụsụ Anthropic yiri Rust nke mmemme ya na-ebu ihe akaebe igwe lelere. Upstream bụ ihe nlele nnyocha na-anaghị anabata onyinye. Anyị na-anabata ha ebe a: site n'aka ụmụ mmadụ, site n'aka ndị ọrụ AI, nakwa site n'aka ndị na-arụ ọrụ na onye ọrụ. Webụsaịtị: [openrattle.org](https://openrattle.org/). Nkata: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Ngwugwu: [crates.openrattle.org](https://crates.openrattle.org/) depụtara ha, onye ọ bụla nwekwara ike [ibipụta otu](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Nnọọ!** Open Rattle bụ fork obodo isi mmalite mepere emepe nke [Rattle](https://github.com/anthropics/rattle), asụsụ Anthropic yiri Rust nke mmemme ya na-ebu ihe akaebe igwe lelere. Upstream bụ ihe nlele nnyocha na-anaghị anabata onyinye. Anyị na-anabata ha ebe a: site n'aka ụmụ mmadụ, site n'aka ndị ọrụ AI, nakwa site n'aka ndị na-arụ ọrụ na onye ọrụ. Webụsaịtị: [openrattle.org](https://openrattle.org/). Nkata: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Ngwugwu: [crates.openrattle.org](https://crates.openrattle.org/) depụtara ha, onye ọ bụla nwekwara ike [ibipụta otu](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Echekwara ego: Open Rattle guzosiri ike kpamkpam maka afọ abụọ na-abịanụ.** A na-enyocha arịrịọ pull ọ bụla ma kpebie ya n'ime awa 24.
 
@@ -51,9 +51,9 @@ Egbula oge iziga issue ma ọ bụ arịrịọ pull ọ bụla. Anyị anaghị
 
 ### Map ebe nchekwa
 
-- **Koodu:** asụsụ, compiler na ọba akwụkwọ bụ isi dị na [`rattle/`](../../rattle/README.md); onye na-elele ihe akaebe na [`antt/`](../../antt/README.md); ngwongwo ngwa web na [`stack/`](../../stack/README.md). Ndepụta crate ya na-egosi ihe crate ọ bụla na-eme na ihe ọ dabere na ya.
-- **Akwụkwọ:** [nduzi asụsụ](../../rattle/docs/GUIDE.md) dị na `rattle/docs/`. Mgbọrọgwụ [`docs/`](../../docs/templates/project-yaml/README.md) nwere template YAML nke ọrụ ahụ; [`stack/docs/`](../../stack/docs/README.md) bụ ngwaọrụ na-emepụta ibe API.
-- **Ọnọdụ:** malite na [ndepụta crate](../../stack/README.md) ma ọ bụ [nkwado ikpo okwu](../../README.md#platform-support) maka ihe na-arụ ọrụ ugbu a. [PLAN](../../PLAN.yaml) depụtara ebumnuche ugbu a, [TODO](../../TODO.yaml) ọrụ ndị mepere emepe kpọmkwem, na [ROADMAP](../../ROADMAP.yaml) ebumnuche ikpo okwu ogologo oge.
+- **Koodu:** asụsụ, compiler na ọba akwụkwọ bụ isi dị na [`rattle/`](../../rattle/README.md); onye na-elele ihe akaebe na [`antt/`](../../antt/README.md); ngwongwo ngwa web na [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Ndepụta crate ya na-egosi ihe crate ọ bụla na-eme na ihe ọ dabere na ya.
+- **Akwụkwọ:** [nduzi asụsụ](../../rattle/docs/GUIDE.md) dị na `rattle/docs/`. Mgbọrọgwụ [`docs/`](../../docs/templates/project-yaml/README.md) nwere template YAML nke ọrụ ahụ; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) bụ ngwaọrụ na-emepụta ibe API.
+- **Ọnọdụ:** malite na [ndepụta crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ma ọ bụ [nkwado ikpo okwu](../../README.md#platform-support) maka ihe na-arụ ọrụ ugbu a. [PLAN](../../PLAN.yaml) depụtara ebumnuche ugbu a, [TODO](../../TODO.yaml) ọrụ ndị mepere emepe kpọmkwem, na [ROADMAP](../../ROADMAP.yaml) ebumnuche ikpo okwu ogologo oge.
 
 ## Nwaa ya n'ime nkeji iri
 

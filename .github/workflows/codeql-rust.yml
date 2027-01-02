@@ -1,0 +1,74 @@
+# Code scanning of the Rust code: each night, and when a push to main changes
+# it. It ran in codeql.yml on every push, 15 to 25 minutes for main's code of
+# another language too, on runners that pull requests waited for (2 Jan 2027).
+# The other languages are in codeql.yml. Rattle's own .rt files are no Rust
+# that CodeQL can read.
+name: CodeQL of the Rust code
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/*.rs"
+      - "**/Cargo.lock"
+      - ".github/workflows/codeql-rust.yml"
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: codeql-rust-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ready:
+    name: main has a commit that the last scan of the night did not see
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read   # the last scheduled run that passed
+      contents: read
+    outputs:
+      go: ${{ steps.new.outputs.go }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'schedule'
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: The commit is not the one the last scheduled run passed on
+        id: new
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash   # with pipefail, so a crash of the question is red
+        run: python3 -B .github/scripts/nightly.py needed codeql-rust.yml | tee -a "$GITHUB_OUTPUT"
+
+  analyze:
+    needs: ready
+    name: analyze (${{ matrix.language }})
+    # the schedule runs in this repository only, not in every fork
+    if: github.event_name != 'schedule' || (github.repository == 'openrattleorg/rattle' && needs.ready.outputs.go != 'false')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}

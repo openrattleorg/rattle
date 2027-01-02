@@ -22,7 +22,7 @@ Open Rattle ni tawi huria la jumuiya la Rattle, lugha ya programu kama Rust amba
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Karibu!** Open Rattle ni tawi huria la jumuiya la [Rattle](https://github.com/anthropics/rattle), lugha kama Rust kutoka Anthropic ambayo programu zake huja na uthibitisho unaokaguliwa na mashine. Mradi asilia ni onyesho la awali la utafiti lisilopokea michango. Sisi tunapokea: kutoka kwa watu, mawakala wa AI, na watu wanaofanya kazi na mawakala. Tovuti: [openrattle.org](https://openrattle.org/). Gumzo: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Vifurushi: [crates.openrattle.org](https://crates.openrattle.org/) vimeorodheshwa; yeyote anaweza [kuchapisha chake](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Karibu!** Open Rattle ni tawi huria la jumuiya la [Rattle](https://github.com/anthropics/rattle), lugha kama Rust kutoka Anthropic ambayo programu zake huja na uthibitisho unaokaguliwa na mashine. Mradi asilia ni onyesho la awali la utafiti lisilopokea michango. Sisi tunapokea: kutoka kwa watu, mawakala wa AI, na watu wanaofanya kazi na mawakala. Tovuti: [openrattle.org](https://openrattle.org/). Gumzo: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Vifurushi: [crates.openrattle.org](https://crates.openrattle.org/) vimeorodheshwa; yeyote anaweza [kuchapisha chake](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Ufadhili umehakikishwa: Open Rattle ni endelevu kikamilifu kwa miaka miwili ijayo.** Kila pull request hukaguliwa na kuamuliwa ndani ya saa 24.
 
@@ -51,9 +51,9 @@ Jisikie huru kutuma suala au pull request yoyote. Hatumpigi marufuku yeyote kwa 
 
 ### Ramani ya hazina
 
-- **Msimbo:** [`rattle/`](../../rattle/README.md) ina lugha, kompaila na maktaba ya kawaida; [`antt/`](../../antt/README.md) ni kikagua uthibitisho; [`stack/`](../../stack/README.md) ni rafu ya programu za wavuti. Faharasa yake ya crates inaonyesha kazi ya kila moja na tegemezi zake.
-- **Nyaraka:** [Miongozo ya lugha](../../rattle/docs/GUIDE.md) imo katika `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ya mzizi ina violezo vya YAML vya mradi; [`stack/docs/`](../../stack/docs/README.md) ni zana inayozalisha kurasa za API.
-- **Hali:** Anza na [faharasa ya crates](../../stack/README.md) au [usaidizi wa majukwaa](../../README.md#platform-support) kuona kinachofanya kazi sasa. [PLAN](../../PLAN.yaml) inaorodhesha malengo ya sasa, [TODO](../../TODO.yaml) kazi mahususi zilizo wazi, na [ROADMAP](../../ROADMAP.yaml) malengo ya muda mrefu ya majukwaa.
+- **Msimbo:** [`rattle/`](../../rattle/README.md) ina lugha, kompaila na maktaba ya kawaida; [`antt/`](../../antt/README.md) ni kikagua uthibitisho; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) ni rafu ya programu za wavuti. Faharasa yake ya crates inaonyesha kazi ya kila moja na tegemezi zake.
+- **Nyaraka:** [Miongozo ya lugha](../../rattle/docs/GUIDE.md) imo katika `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ya mzizi ina violezo vya YAML vya mradi; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) ni zana inayozalisha kurasa za API.
+- **Hali:** Anza na [faharasa ya crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) au [usaidizi wa majukwaa](../../README.md#platform-support) kuona kinachofanya kazi sasa. [PLAN](../../PLAN.yaml) inaorodhesha malengo ya sasa, [TODO](../../TODO.yaml) kazi mahususi zilizo wazi, na [ROADMAP](../../ROADMAP.yaml) malengo ya muda mrefu ya majukwaa.
 
 ## Ijaribu kwa dakika kumi
 

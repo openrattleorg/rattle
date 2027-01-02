@@ -48,7 +48,7 @@ only as a quoted JSON string, cut short, with every backtick escaped. It is stil
 reason to people shows it in a fenced code block, which that text cannot close, so nothing in it is read as markup.
 
 Standard library only (`socket`, `ssl` and `threading` are imported by the two functions of the real network, and nowhere
-else). Python 3.13 and 3.14. The vectors in crate_index_vectors/ are the specification as data: any other implementation of the format (`stack/cargo-rattle`, the website builder) passes the same files.
+else). Python 3.13 and 3.14. The vectors in crate_index_vectors/ are the specification as data: any other implementation of the format (`tools/cargo-rattle`, the website builder) passes the same files.
 """
 import argparse
 import bisect

@@ -22,7 +22,7 @@ Open Rattle ir kopienas atvērtā koda atzars valodai Rattle, Rust līdzīgai pr
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Laipni lūdzam!** Open Rattle ir kopienas atvērtā koda [Rattle](https://github.com/anthropics/rattle) atzars, Anthropic veidotas Rust līdzīgas valodas, kuras programmas nāk ar mašīnpārbaudītiem pierādījumiem. Sākotnējais projekts ir pētniecisks priekšskatījums, kas nepieņem ieguldījumus. Mēs pieņemam: no cilvēkiem, MI aģentiem un cilvēkiem, kas strādā ar aģentiem. Vietne: [openrattle.org](https://openrattle.org/). Tērzēšana: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakotnes: [crates.openrattle.org](https://crates.openrattle.org/) tās uzskaita; ikviens var [publicēt savu](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Laipni lūdzam!** Open Rattle ir kopienas atvērtā koda [Rattle](https://github.com/anthropics/rattle) atzars, Anthropic veidotas Rust līdzīgas valodas, kuras programmas nāk ar mašīnpārbaudītiem pierādījumiem. Sākotnējais projekts ir pētniecisks priekšskatījums, kas nepieņem ieguldījumus. Mēs pieņemam: no cilvēkiem, MI aģentiem un cilvēkiem, kas strādā ar aģentiem. Vietne: [openrattle.org](https://openrattle.org/). Tērzēšana: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakotnes: [crates.openrattle.org](https://crates.openrattle.org/) tās uzskaita; ikviens var [publicēt savu](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Finansējums nodrošināts: Open Rattle ir pilnībā ilgtspējīgs nākamos divus gadus.** Katrs pull request tiek pārskatīts un par to tiek pieņemts lēmums 24 stundu laikā.
 
@@ -51,9 +51,9 @@ Droši sūtiet jebkuru problēmas ziņojumu vai pull request. Par godīgu kļūd
 
 ### Repozitorija karte
 
-- **Kods:** [`rattle/`](../../rattle/README.md) satur valodu, kompilatoru un standarta bibliotēku; [`antt/`](../../antt/README.md) ir pierādījumu pārbaudītājs; [`stack/`](../../stack/README.md) ir tīmekļa lietotņu steks. Tā crates rādītājs parāda, ko katrs dara un no kā ir atkarīgs.
-- **Dokumentācija:** [Valodas ceļvedis](../../rattle/docs/GUIDE.md) ir mapē `rattle/docs/`. Saknes [`docs/`](../../docs/templates/project-yaml/README.md) satur projekta YAML veidnes; [`stack/docs/`](../../stack/docs/README.md) ir rīks, kas ģenerē API lapas.
-- **Stāvoklis:** sāciet ar [crates rādītāju](../../stack/README.md) vai [platformu atbalstu](../../README.md#platform-support), lai redzētu, kas darbojas tagad. [PLAN](../../PLAN.yaml) uzskaita pašreizējos mērķus, [TODO](../../TODO.yaml) konkrētus atvērtus uzdevumus, bet [ROADMAP](../../ROADMAP.yaml) ilgtermiņa platformu mērķus.
+- **Kods:** [`rattle/`](../../rattle/README.md) satur valodu, kompilatoru un standarta bibliotēku; [`antt/`](../../antt/README.md) ir pierādījumu pārbaudītājs; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) ir tīmekļa lietotņu steks. Tā crates rādītājs parāda, ko katrs dara un no kā ir atkarīgs.
+- **Dokumentācija:** [Valodas ceļvedis](../../rattle/docs/GUIDE.md) ir mapē `rattle/docs/`. Saknes [`docs/`](../../docs/templates/project-yaml/README.md) satur projekta YAML veidnes; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) ir rīks, kas ģenerē API lapas.
+- **Stāvoklis:** sāciet ar [crates rādītāju](https://github.com/openrattleorg/stack/blob/main/CRATES.md) vai [platformu atbalstu](../../README.md#platform-support), lai redzētu, kas darbojas tagad. [PLAN](../../PLAN.yaml) uzskaita pašreizējos mērķus, [TODO](../../TODO.yaml) konkrētus atvērtus uzdevumus, bet [ROADMAP](../../ROADMAP.yaml) ilgtermiņa platformu mērķus.
 
 ## Izmēģiniet desmit minūtēs
 

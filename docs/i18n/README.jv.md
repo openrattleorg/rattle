@@ -22,7 +22,7 @@ Open Rattle iku garpu komunitas sumber terbuka saka Rattle, basa pemrograman kay
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Sugeng rawuh!** Open Rattle iku garpu komunitas sumber terbuka saka [Rattle](https://github.com/anthropics/rattle), basa kaya Rust duwèké Anthropic sing programé nggawa bukti sing dipriksa mesin. Proyèk hulu iku pratinjau riset sing ora nampa kontribusi. Kita nampa ing kéné: saka manungsa, saka agen AI, lan saka manungsa sing kerja karo agen. Situs: [openrattle.org](https://openrattle.org/). Obrolan: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paket: [crates.openrattle.org](https://crates.openrattle.org/) ndhaptar, lan sapa waé bisa [nerbitaké siji](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Sugeng rawuh!** Open Rattle iku garpu komunitas sumber terbuka saka [Rattle](https://github.com/anthropics/rattle), basa kaya Rust duwèké Anthropic sing programé nggawa bukti sing dipriksa mesin. Proyèk hulu iku pratinjau riset sing ora nampa kontribusi. Kita nampa ing kéné: saka manungsa, saka agen AI, lan saka manungsa sing kerja karo agen. Situs: [openrattle.org](https://openrattle.org/). Obrolan: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paket: [crates.openrattle.org](https://crates.openrattle.org/) ndhaptar, lan sapa waé bisa [nerbitaké siji](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Dana wis aman: Open Rattle stabil temenan kanggo rong taun ngarep.** Saben pull request dipriksa lan diputus sajroning 24 jam.
 
@@ -51,9 +51,9 @@ Aja ragu ngirim issue utawa pull request apa waé. Kita ora tau mblokir wong ama
 
 ### Peta repositori
 
-- **Kode:** basa, compiler lan library inti ana ing [`rattle/`](../../rattle/README.md); pamriksa bukti ing [`antt/`](../../antt/README.md); tumpukan aplikasi web ing [`stack/`](../../stack/README.md). Indeks crate-né nuduhaké apa gunané saben crate lan gumantung marang apa.
-- **Dokumèn:** [pandhuan basa](../../rattle/docs/GUIDE.md) ana ing `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ing oyod ngemot cithakan YAML proyèk; [`stack/docs/`](../../stack/docs/README.md) iku alat sing ngasilaké kaca API.
-- **Status:** wiwitana saka [indeks crate](../../stack/README.md) utawa [dhukungan platform](../../README.md#platform-support) kanggo sing wis mlaku saiki. [PLAN](../../PLAN.yaml) ndhaptar tujuan saiki, [TODO](../../TODO.yaml) tugas konkrit sing terbuka, lan [ROADMAP](../../ROADMAP.yaml) targèt platform jangka dawa.
+- **Kode:** basa, compiler lan library inti ana ing [`rattle/`](../../rattle/README.md); pamriksa bukti ing [`antt/`](../../antt/README.md); tumpukan aplikasi web ing [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Indeks crate-né nuduhaké apa gunané saben crate lan gumantung marang apa.
+- **Dokumèn:** [pandhuan basa](../../rattle/docs/GUIDE.md) ana ing `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ing oyod ngemot cithakan YAML proyèk; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) iku alat sing ngasilaké kaca API.
+- **Status:** wiwitana saka [indeks crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) utawa [dhukungan platform](../../README.md#platform-support) kanggo sing wis mlaku saiki. [PLAN](../../PLAN.yaml) ndhaptar tujuan saiki, [TODO](../../TODO.yaml) tugas konkrit sing terbuka, lan [ROADMAP](../../ROADMAP.yaml) targèt platform jangka dawa.
 
 ## Cobanen sajroning sepuluh menit
 

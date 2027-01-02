@@ -546,6 +546,9 @@ impl Builder {
         }
     }
 
+    /// Places a label marker at the current position and restores variable knowledge to what
+    /// holds on entry to it. `is_only_way` means this position is reached only by that jump,
+    /// with no fallthrough path.
     fn place_label(&mut self, label: Label, target: Target, is_only_way: bool)
         requires { IsIndexed self.old × LabelExists self.old label }
         ensures meaning { PlacesLabel self.old self.new label target is_only_way }
@@ -559,6 +562,8 @@ impl Builder {
         self.is_reached = true;
     }
 
+    /// Marks the start of a loop for `label` and records its position as the target for
+    /// back-edge jumps.
     pub fn start_loop(&mut self, label: Label)
         requires { IsIndexed self.old × LabelExists self.old label }
         ensures meaning { StartsLoop self.old self.new label }
@@ -582,6 +587,8 @@ impl Builder {
         self.push(marker(Kind::EndLoop, label, 0));
     }
 
+    /// Appends a jump or branch operation and records it as another incoming edge to its
+    /// target label.
     #[inline(always)]
     fn aim(&mut self, op: Op)
         requires { IsIndexed self.old × MayAdd self.old op × LabelExists self.old op.c }
@@ -601,6 +608,8 @@ impl Builder {
         );
     }
 
+    /// Emits an unconditional jump to `label` when the current position is reachable, and
+    /// marks the following code as unreachable.
     pub fn jump(&mut self, label: Label)
         requires { IsIndexed self.old × LabelExists self.old label }
         ensures meaning { Jumps self.old self.new label }
@@ -613,6 +622,8 @@ impl Builder {
         }
     }
 
+    /// Emits a conditional branch to `label` when reachable. A condition that is known to be
+    /// constant may be folded into a jump or dropped instead of branching.
     pub fn branch(&mut self, condition: u8, width: u8, left: Value, right: Value, label: Label)
         requires {
             IsIndexed self.old
@@ -670,6 +681,7 @@ impl Builder {
     }
 }
 
+/// Reports whether `op` is an unconditional jump to `label`.
 #[inline(always)]
 fn is_jump(op: Op, label: Label) -> bool
     ensures { IsTrue result → (op.kind ≡ Kind.Jump) × (op.c ≡ label) }
@@ -677,6 +689,7 @@ fn is_jump(op: Op, label: Label) -> bool
     matches!(op.kind, Kind::Jump) && op.c == label
 }
 
+/// Reports whether `target` is reached only by a single jump and not by fallthrough.
 #[inline(always)]
 fn is_only_jump(target: Target, is_reached: bool) -> bool
     ensures { IsTrue result → (target.jumps ≡ 1) × (is_reached ≡ false) }
@@ -684,6 +697,7 @@ fn is_only_jump(target: Target, is_reached: bool) -> bool
     target.jumps == 1 && !is_reached
 }
 
+/// Returns an unknown value for a variable, marked as floating-point when `is_float` is true.
 #[inline(always)]
 fn unknown(is_float: bool) -> Knowledge
     ensures { result ≡ unknown is_float }

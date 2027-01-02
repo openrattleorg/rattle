@@ -4,24 +4,16 @@
 """Every source file is in the language its folder is written in.
 
 Open Rattle is written in Rattle. A `.rs` file is Rattle too, in its Rust dialect
-(rattle/tests/dialect/README.md), but only where the Rattle compiler builds it. Until
-24 Dec 2026 only rustc built stack/ in CI, so it was Rattle by name alone (MISTAKES.yaml
-stack-was-rattle-in-name-only). This reads names and a few lines, builds nothing, and refuses:
+(rattle/tests/dialect/README.md), but only where the Rattle compiler builds it. The crates of
+openrattleorg/stack have a check of their own there. This reads names and a few lines, builds
+nothing, and refuses:
 
-- rust-outside: a `.rs` file outside antt/, rattle/ and stack/;
-- cargo: a Cargo.toml, Cargo.lock or build.rs in stack/, or a Cargo.toml outside CARGO;
-- crate-not-built: a crate of stack/ that CRATES of stack/test.sh does not name, so that
-  stack/rattle.sh, which reads that list, would never build it with Rattle;
-- not-built: a `.rs` file of stack/ outside a crate's src/ and outside WAITING;
-- two-files: NAME.rt beside NAME.rs or NAME/mod.rs in stack/, which Rattle refuses;
-- left-out-list: a crate of stack/ with a line such as `#[cfg(all(panic = "unwind", panic = "abort"))]` that the list at the top of
-  stack/rattle.sh does not name with its reason, or a crate in that list that has no such line;
+- rust-outside: a `.rs` file outside antt/ and rattle/;
+- cargo: a Cargo.toml outside CARGO;
 and with --base REF, against that commit (a pull request into another branch than main may also bring what main
 already has, since it came in there by this same check):
-- no-doc-comment: a function or type of stack/ or rattle/ that comes in with no /// comment (not a test, main or a method of a
+- no-doc-comment: a function or type of rattle/ that comes in with no /// comment (not a test, main or a method of a
   trait impl, and not one of upstream's);
-- hidden-from-rattle: more lines such as `#[cfg(all(panic = "unwind", panic = "abort"))]` in a crate than before
-  (what it marks is in no build, since a panic never does both);
 - contracts-lost: NAME.rt gone and NAME.rs there in its place;
 - rust-comes-back: a `.rs` file, or a file that only a Rust tool reads (TOOL_FILES), that the commit does not have,
   wherever it is. Rust only goes: a new file is a `.rt` file. Upstream's own files, with --upstream=REF, and those of
@@ -39,12 +31,9 @@ import sys
 
 import subjects
 
-RUST_ROOTS = ("antt/", "rattle/", "stack/")
+RUST_ROOTS = ("antt/", "rattle/")
 # Upstream's Rust, built with Cargo, and the hosts that have to be Rust.
 CARGO = ("antt/", "rattle/bootstrap/image/", "rattle/examples/ptx-host/")
-# Programs for a browser, macOS or Windows: they wait for Rattle's target (.github/rattle-compiler.json).
-WAITING = ("stack/ui-web/examples/", "stack/ui-web/tests/", "stack/ui-desktop/examples/",
-              "stack/ui-live/examples/", "stack/ui-primitives/examples/", "stack/ui-state/browser/")
 # What only Cargo, rustup, rustfmt or clippy reads.
 TOOL_FILES = ("Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain", "rust-toolchain.toml", "rustfmt.toml", ".rustfmt.toml",
               "clippy.toml", ".clippy.toml", "miri.sh")
@@ -98,9 +87,9 @@ OPEN_BEFORE_THE_REFUSAL = (
     "wasm-model/wasm/scripts/run_spec_tests.py",
     "wasm-model/wasm/scripts/test_run_spec_tests.py",
     # 1172
-    "stack/cargo-rattle/tests/test_advisories.py",
+    "tools/cargo-rattle/tests/test_advisories.py",
     # 1230
-    "stack/cargo-rattle/tests/test_clean.py",
+    "tools/cargo-rattle/tests/test_clean.py",
     # 1281
     "rattle/tests/ptx/driver_faults.py",
     "rattle/tests/ptx/gpu_check.sh",
@@ -148,98 +137,33 @@ KEPT = {
     ".github/scripts/test_repo_tests.py": "tests of that runner",
     ".github/scripts/crate_site_markup.py": "a helper of test_crate_site.py, renamed because it holds no tests",
     ".github/scripts/test_sandboxed.py": "tests of the shell sandbox and of who calls it",
+    ".github/scripts/chrome.py": "drives Chrome for test_site_fit.py; it came from stack/, where the crates' browser tests use theirs",
+    "tools/compiler.sh": "fetches the Rattle compiler, so it runs before there is one",
+    "tools/in-linux.sh": "starts a container on a machine that has no Rattle compiler",
+    "tools/cargo-rattle/": "came from stack/ as it was, when that folder got a repository of its own",
+    "tools/rattle-std.sh": "builds the standard library for the compiler that tools/compiler.sh fetched",
     ".github/scripts/test_build_site.py": "tests of the shell script that builds the page",
-    "stack/guide/test.py": "builds and starts the guide's programs through the shell, as a reader of the guide does",
 }
-HIDDEN = '#[cfg(all(panic = "unwind", panic = "abort"))]'
-# The same mark in each spelling, also with more conditions, and a mark for abort alone: no build of stack/ has what it marks,
-# since each is made with --panic unwind. stack/controls.py (Waiting.left_out) looks for them too, and test_source_language.py
-# holds the two together.
-HIDES = re.compile(r'#!?\[\s*cfg\s*\((?:(?!not)(?:[^\n]*?|[^\]]*?)panic\s*=\s*"(?:unwind|abort)"|not\(panic\s*=\s*"unwind")')
-# The list in stack/rattle.sh of what such a mark leaves out: comment lines, up to the first line that is none.
-LEFT_OUT = re.compile(r"^# Left out, and not in the lists below:[^\n]*\n((?:#[^\n]*\n)*)", re.M)
-ROOTS = ("src/lib.rs", "src/main.rs", "src/lib.rt", "src/main.rt")
-# Built and proved by crypto-proofs.yml instead of stack/rattle.sh.
-PROVED_ALONE = ("db-proofs",)
 
 
-def crates(test_sh):
-    """The folders that CRATES of stack/test.sh names."""
-    block = re.search(r"^CRATES=\(\n(.*?)^\)", test_sh, re.S | re.M)
-    return set(re.findall(r'^\s*"([^:"]+):', block.group(1), re.M)) if block else set()
-
-
-def crate_of(path):
-    parts = path.split("/")
-    return parts[1] if len(parts) > 2 and parts[0] == "stack" else None
-
-
-def state_problems(files, built):
-    """What is wrong in a tree: `files` are its tracked paths, `built` the crates of test.sh."""
-    out, have = [], set(files)
+def state_problems(files):
+    """What is wrong in a tree: `files` are its tracked paths."""
+    out = []
     for f in sorted(files):
-        name = f.rsplit("/", 1)[-1]
         if f.endswith(".rs") and not f.startswith(RUST_ROOTS):
             out.append(f"rust-outside: {f}: Rust source belongs to antt/ (the proof checker), and Rattle's "
-                       "Rust dialect to rattle/ and stack/. Write this in Rattle (.rt)")
-        if f.startswith("stack/") and name in ("Cargo.toml", "Cargo.lock", "build.rs"):
-            out.append(f"cargo: {f}: a crate of stack/ uses the standard library only and Cargo never builds it; "
-                       "name it in CRATES of stack/test.sh instead")
-        elif name == "Cargo.toml" and not f.startswith(CARGO):
+                       "Rust dialect to rattle/. Write this in Rattle (.rt)")
+        if f.rsplit("/", 1)[-1] == "Cargo.toml" and not f.startswith(CARGO):
             out.append(f"cargo: {f}: a new Cargo crate is a new program in Rust. Rattle code needs no Cargo.toml; "
                        "if this must be Rust, add its folder to CARGO in this script and say why in the pull request")
-        crate = crate_of(f)
-        if crate is None:
-            continue
-        rest = f.split("/", 2)[2]
-        if rest in ROOTS and crate not in built and crate not in PROVED_ALONE:
-            out.append(f"crate-not-built: {f}: stack/{crate} is not in CRATES of stack/test.sh, so the "
-                       "Rattle compiler (stack/rattle.sh) would not build it. Add its line there")
-        if f.endswith(".rs") and name != "build.rs" and not rest.startswith("src/") and not f.startswith(WAITING):
-            out.append(f"not-built: {f}: nothing builds a .rs file outside its crate's src/. "
-                       f"Move it under stack/{crate}/src/ so that stack/rattle.sh builds it")
-        if f.endswith(".rt") and (f[:-3] + ".rs" in have or f[:-3] + "/mod.rs" in have):
-            out.append(f"two-files: {f}: the same module also has a .rs file. Rattle refuses a module with two files, "
-                       "so the crate does not build. Give the .rs copy another name")
     return out
 
 
-def hidden(texts):
-    """crate -> how many lines hide a test or a module from the Rattle build."""
-    count = {}
-    for path, text in texts.items():
-        if path.endswith((".rs", ".rt")) and crate_of(path):
-            count[crate_of(path)] = count.get(crate_of(path), 0) + len(HIDES.findall(text))
-    return count
-
-
-def left_out(rattle_sh):
-    """The crates that the comment at the top of stack/rattle.sh says to have something in no Rattle build."""
-    said = LEFT_OUT.search(rattle_sh)
-    return set(re.findall(r"^#   ([\w-]+): ", said[1], re.M)) if said else set()
-
-
-def list_problems(now_hidden, rattle_sh):
-    """Where the list of stack/rattle.sh and the marks in the sources say different things."""
-    listed, marked = left_out(rattle_sh), {crate.replace("_", "-") for crate, count in now_hidden.items() if count}
-    out = [f"left-out-list: stack/{crate} has lines like {HIDDEN}, and the list at the top of stack/rattle.sh does not name it. "
-           "Write there what is left out, and why" for crate in sorted(marked - listed)]
-    return out + [f"left-out-list: the list at the top of stack/rattle.sh names {crate}, which has no line like {HIDDEN}. "
-                  "Delete its lines there" for crate in sorted(listed - marked)]
-
-
-def delta_problems(old_files, new_files, old_hidden, new_hidden, main_gained=None):
-    """What a change makes worse. What main itself gained since the two parted is not the change's."""
-    out, new = [], set(new_files)
-    for crate in sorted(new_hidden):
-        was, now = old_hidden.get(crate, 0) + (main_gained or {}).get(crate, 0), new_hidden[crate]
-        if now > was:
-            out.append(f"hidden-from-rattle: stack/{crate}: {now} lines like {HIDDEN}, and {was} before. What it marks "
-                       "is in no build. Write the test so that Rattle runs it too")
-    for f in sorted(set(old_files) - new):
-        if f.endswith(".rt") and f.startswith(("stack/", "rattle/")) and f[:-3] + ".rs" in new:
-            out.append(f"contracts-lost: {f} became {f[:-3]}.rs: a .rs file can hold no contract. Keep the .rt file")
-    return out
+def delta_problems(old_files, new_files):
+    """What a change makes worse: a file that held contracts and is now one that can hold none."""
+    new = set(new_files)
+    return [f"contracts-lost: {f} became {f[:-3]}.rs: a .rs file can hold no contract. Keep the .rt file"
+            for f in sorted(set(old_files) - new) if f.endswith(".rt") and f.startswith("rattle/") and f[:-3] + ".rs" in new]
 
 
 ITEM = re.compile(r'\s*(?:pub(?:\([^)]*\))? )?(?:(?:const|unsafe|async|extern "[^"]*") )*(fn|struct|enum|trait) (\w+)')
@@ -348,12 +272,8 @@ def git(*args):
 
 
 def tree(ref):
-    """The paths of a commit, and the text of each stack/ file that may have the mark."""
-    files = [f for f in git("ls-tree", "-rz", "--name-only", ref).split("\0") if f]
-    marked = git("grep", "-lF", "-e", '"unwind"', "-e", '"abort"', ref, "--", "stack/*.rs", "stack/*.rt").splitlines() if any(
-        f.startswith("stack/") for f in files) else []
-    texts = {m.split(":", 1)[1]: git("show", m) for m in marked}
-    return files, texts
+    """The paths of a commit."""
+    return [f for f in git("ls-tree", "-rz", "--name-only", ref).split("\0") if f]
 
 
 def marked(ref):
@@ -376,9 +296,9 @@ def taken_from_main(base, main="refs/remotes/origin/main"):
 
 
 def changed(base, *others):
-    """The texts of the .rt files of stack/ and rattle/ that the change touches: before, after, and those of the other commits."""
+    """The texts of the .rt files of rattle/ that the change touches: before, after, and those of the other commits."""
     said = git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")
-    paths = [f for f in said if f.endswith(".rt") and f.startswith(("stack/", "rattle/"))]
+    paths = [f for f in said if f.endswith(".rt") and f.startswith("rattle/")]
     out = []
     for ref in (base, "HEAD", *others):
         there = set(git("ls-tree", "-rz", "--name-only", ref, "--", *paths).split("\0")) if ref and paths else set()
@@ -390,16 +310,14 @@ def main(argv):
     base = argv[argv.index("--base") + 1] if "--base" in argv else None
     # As one word, so that tree_checks.py can leave it empty where upstream's main is not here.
     upstream = next((a.split("=", 1)[1] for a in argv if a.startswith("--upstream=")), "")
-    files, texts = tree("HEAD")
-    problems = state_problems(files, crates(git("show", "HEAD:stack/test.sh")))
-    problems += list_problems(hidden(texts), git("show", "HEAD:stack/rattle.sh"))
+    files = tree("HEAD")
+    problems = state_problems(files)
     if base:
-        (old_files, old_texts), main_has = tree(base), taken_from_main(base)
-        main_files, main_texts = tree(main_has) if main_has else ([], {})
+        old_files, main_has = tree(base), taken_from_main(base)
+        main_files = tree(main_has) if main_has else []
         parted = git("merge-base", base, main_has).strip() if main_has else ""
-        gained = collections.Counter(hidden(main_texts)) - collections.Counter(hidden(tree(parted)[1]) if parted else {})
-        problems += delta_problems(old_files, files, hidden(old_texts), hidden(texts), gained)
-        problems += comes_back(old_files, files, {*(tree(upstream)[0] if upstream else ()), *main_files})
+        problems += delta_problems(old_files, files)
+        problems += comes_back(old_files, files, {*(tree(upstream) if upstream else ()), *main_files})
         problems += dialect_comes_in(old_files, marked(base), marked("HEAD"), marked(main_has) if main_has else ())
         problems += comment_problems(*changed(base, upstream, main_has, parted))
     for line in problems:

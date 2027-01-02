@@ -26,13 +26,8 @@ class Naming(unittest.TestCase):
         self.assertEqual(naming.check(ROOT, naming.tracked(ROOT)), [])
 
     def test_plain_names_pass(self):
-        root, files = tree({"stack/ui-web/README.md": "", "stack/http2/README.md": "", "rattle/bazel/crates.bzl": ""})
+        root, files = tree({"rattle/bazel/crates.bzl": "", "rattle/bazel/http2.bzl": ""})
         self.assertEqual(naming.check(root, files), [])
-
-    def test_an_invented_crate_folder_is_refused(self):
-        root, files = tree({"stack/snakeskin/README.md": ""})
-        [error] = naming.check(root, files)
-        self.assertIn("stack/snakeskin/: the word 'snakeskin'", error)
 
     def test_an_invented_word_in_a_bazel_file_is_refused(self):
         root, files = tree({"rattle/bazel/fangs.bzl": ""})

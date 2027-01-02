@@ -22,7 +22,7 @@ I-Open Rattle iyimfoloko yomphakathi ye-Rattle enomthombo ovulekile, ulimi lokuh
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Siyakwamukela!** I-Open Rattle iyimfoloko yomphakathi enomthombo ovulekile ye-[Rattle](https://github.com/anthropics/rattle), ulimi lwe-Anthropic olufana ne-Rust olunezinhlelo eziphethe ubufakazi obuhlolwa umshini. I-upstream iyisibonelo socwaningo esingayamukeli iminikelo. Thina siyayamukela lapha: evela kubantu, kuma-ejenti e-AI, nakubantu abasebenza nama-ejenti. Iwebhusayithi: [openrattle.org](https://openrattle.org/). Ingxoxo: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Amaphakheji: i-[crates.openrattle.org](https://crates.openrattle.org/) iyawabala, futhi noma ubani [angashicilela elilodwa](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Siyakwamukela!** I-Open Rattle iyimfoloko yomphakathi enomthombo ovulekile ye-[Rattle](https://github.com/anthropics/rattle), ulimi lwe-Anthropic olufana ne-Rust olunezinhlelo eziphethe ubufakazi obuhlolwa umshini. I-upstream iyisibonelo socwaningo esingayamukeli iminikelo. Thina siyayamukela lapha: evela kubantu, kuma-ejenti e-AI, nakubantu abasebenza nama-ejenti. Iwebhusayithi: [openrattle.org](https://openrattle.org/). Ingxoxo: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Amaphakheji: i-[crates.openrattle.org](https://crates.openrattle.org/) iyawabala, futhi noma ubani [angashicilela elilodwa](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Uxhaso luqinisekisiwe: i-Open Rattle izinze ngokuphelele iminyaka emibili ezayo.** Zonke izicelo zokudonsa ziyabukezwa futhi kuthathwe isinqumo kungakapheli amahora angu-24.
 
@@ -51,9 +51,9 @@ Ungangabazi ukuthumela noma iyiphi i-issue noma isicelo sokudonsa. Asivimbi munt
 
 ### Imephu yerepozitri
 
-- **Ikhodi:** ulimi, umhlanganisi nomtapo ojwayelekile kuku-[`rattle/`](../../rattle/README.md); isihloli sobufakazi kuku-[`antt/`](../../antt/README.md); isitaki sezinhlelo zewebhu siku-[`stack/`](../../stack/README.md). Inkomba yaso yama-crate ibonisa ukuthi i-crate ngayinye yenzani nokuthi incike kuphi.
-- **Amadokhumenti:** [umhlahlandlela wolimi](../../rattle/docs/GUIDE.md) uku-`rattle/docs/`. Impande [`docs/`](../../docs/templates/project-yaml/README.md) iphethe izifanekiso ze-YAML zephrojekthi; [`stack/docs/`](../../stack/docs/README.md) yithuluzi elikhiqiza amakhasi e-API.
-- **Isimo:** qala [ngenkomba yama-crate](../../stack/README.md) noma [ukusekelwa kwezinkundla](../../README.md#platform-support) ukuthola okusebenza manje. [PLAN](../../PLAN.yaml) ibala izinhloso zamanje, [TODO](../../TODO.yaml) imisebenzi ethile evulekile, kanti [ROADMAP](../../ROADMAP.yaml) izinhloso zezinkundla zesikhathi eside.
+- **Ikhodi:** ulimi, umhlanganisi nomtapo ojwayelekile kuku-[`rattle/`](../../rattle/README.md); isihloli sobufakazi kuku-[`antt/`](../../antt/README.md); isitaki sezinhlelo zewebhu siku-[`openrattleorg/stack`](https://github.com/openrattleorg/stack). Inkomba yaso yama-crate ibonisa ukuthi i-crate ngayinye yenzani nokuthi incike kuphi.
+- **Amadokhumenti:** [umhlahlandlela wolimi](../../rattle/docs/GUIDE.md) uku-`rattle/docs/`. Impande [`docs/`](../../docs/templates/project-yaml/README.md) iphethe izifanekiso ze-YAML zephrojekthi; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) yithuluzi elikhiqiza amakhasi e-API.
+- **Isimo:** qala [ngenkomba yama-crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) noma [ukusekelwa kwezinkundla](../../README.md#platform-support) ukuthola okusebenza manje. [PLAN](../../PLAN.yaml) ibala izinhloso zamanje, [TODO](../../TODO.yaml) imisebenzi ethile evulekile, kanti [ROADMAP](../../ROADMAP.yaml) izinhloso zezinkundla zesikhathi eside.
 
 ## Kuzame ngemizuzu eyishumi
 

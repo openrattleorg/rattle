@@ -22,7 +22,7 @@ Open Rattle forka civakê ya çavkaniya vekirî ya Rattle ye, zimanekî bernamek
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Bi xêr hatî!** Open Rattle forka civakê ya çavkaniya vekirî ya [Rattle](https://github.com/anthropics/rattle) ye, zimanê Anthropic ê mîna Rust ku bernameyên wî delîlên ji aliyê makîneyê ve kontrolkirî hildigirin. Projeya eslî pêşdîtineke lêkolînê ye ku beşdariyan qebûl nake. Em li vir qebûl dikin: ji mirovan, ji ajanên AI, û ji kesên ku bi ajanekî re dixebitin. Malper: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakêt: [crates.openrattle.org](https://crates.openrattle.org/) wan rêz dike, û her kes dikare [yekê biweşîne](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Bi xêr hatî!** Open Rattle forka civakê ya çavkaniya vekirî ya [Rattle](https://github.com/anthropics/rattle) ye, zimanê Anthropic ê mîna Rust ku bernameyên wî delîlên ji aliyê makîneyê ve kontrolkirî hildigirin. Projeya eslî pêşdîtineke lêkolînê ye ku beşdariyan qebûl nake. Em li vir qebûl dikin: ji mirovan, ji ajanên AI, û ji kesên ku bi ajanekî re dixebitin. Malper: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakêt: [crates.openrattle.org](https://crates.openrattle.org/) wan rêz dike, û her kes dikare [yekê biweşîne](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Fînansman ewle ye: Open Rattle ji bo du salên pêş bi tevahî domdar e.** Her pull request di nav 24 saetan de tê nirxandin û biryar lê tê dayîn.
 
@@ -51,9 +51,9 @@ Her pirsgirêk an pull request bê tirs bişîne. Em tu kesî ji ber xeletiyeke 
 
 ### Nexşeya repoyê
 
-- **Kod:** ziman, berhevkar û pirtûkxaneya bingehîn di [`rattle/`](../../rattle/README.md) de ne; kontrolkarê delîlan di [`antt/`](../../antt/README.md) de; stack-a sepanên webê di [`stack/`](../../stack/README.md) de. Nîşana crate-ên wê nîşan dide her crate çi dike û pişta xwe bi çi ve girê dide.
-- **Belge:** [rêbera ziman](../../rattle/docs/GUIDE.md) di `rattle/docs/` de ye. [`docs/`](../../docs/templates/project-yaml/README.md) ya kokê qalibên YAML ên projeyê hildigire; [`stack/docs/`](../../stack/docs/README.md) amûra ku rûpelên API ava dike ye.
-- **Rewş:** ji [nîşana crate-an](../../stack/README.md) an [piştgiriya platforman](../../README.md#platform-support) dest pê bike ji bo tiştên ku niha dixebitin. [PLAN](../../PLAN.yaml) armancên niha rêz dike, [TODO](../../TODO.yaml) karên vekirî yên diyar, û [ROADMAP](../../ROADMAP.yaml) armancên platforman ên demdirêj.
+- **Kod:** ziman, berhevkar û pirtûkxaneya bingehîn di [`rattle/`](../../rattle/README.md) de ne; kontrolkarê delîlan di [`antt/`](../../antt/README.md) de; stack-a sepanên webê di [`openrattleorg/stack`](https://github.com/openrattleorg/stack) de. Nîşana crate-ên wê nîşan dide her crate çi dike û pişta xwe bi çi ve girê dide.
+- **Belge:** [rêbera ziman](../../rattle/docs/GUIDE.md) di `rattle/docs/` de ye. [`docs/`](../../docs/templates/project-yaml/README.md) ya kokê qalibên YAML ên projeyê hildigire; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) amûra ku rûpelên API ava dike ye.
+- **Rewş:** ji [nîşana crate-an](https://github.com/openrattleorg/stack/blob/main/CRATES.md) an [piştgiriya platforman](../../README.md#platform-support) dest pê bike ji bo tiştên ku niha dixebitin. [PLAN](../../PLAN.yaml) armancên niha rêz dike, [TODO](../../TODO.yaml) karên vekirî yên diyar, û [ROADMAP](../../ROADMAP.yaml) armancên platforman ên demdirêj.
 
 ## Di deh deqeyan de biceribîne
 

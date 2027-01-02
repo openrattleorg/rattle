@@ -8,7 +8,7 @@
 The pool is a JSON list of [file, part of the old text, part of the new text], one row of controls.py for each file.
 It says which bug a file may get, so whoever has it can tell the answers: keep it as secret as them.
 
-Each case adds one function of stack/ to its file. The function is either as main has it, or with the
+Each case adds one function of stack/ (openrattleorg/stack, cloned into that folder) to its file. The function is either as main has it, or with the
 bug planted that a row of stack/controls.py describes. A random draw decides which, after everything
 else about the case is fixed, so nothing but the function's code can differ.
 

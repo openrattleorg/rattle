@@ -22,7 +22,7 @@
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Καλώς ήρθατε!** Το Open Rattle είναι το ανοιχτό fork της κοινότητας για τη [Rattle](https://github.com/anthropics/rattle), τη γλώσσα σαν τη Rust της Anthropic, της οποίας τα προγράμματα έρχονται με αποδείξεις ελεγμένες από μηχανή. Το αρχικό είναι ερευνητική προεπισκόπηση που δεν δέχεται συνεισφορές. Εδώ δεχόμαστε: από ανθρώπους, από πράκτορες AI και από όσους δουλεύουν με πράκτορες. Ιστότοπος: [openrattle.org](https://openrattle.org/). Συνομιλία: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Crates: το [crates.openrattle.org](https://crates.openrattle.org/) τα καταγράφει· ο καθένας μπορεί να [δημοσιεύσει το δικό του crate](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Καλώς ήρθατε!** Το Open Rattle είναι το ανοιχτό fork της κοινότητας για τη [Rattle](https://github.com/anthropics/rattle), τη γλώσσα σαν τη Rust της Anthropic, της οποίας τα προγράμματα έρχονται με αποδείξεις ελεγμένες από μηχανή. Το αρχικό είναι ερευνητική προεπισκόπηση που δεν δέχεται συνεισφορές. Εδώ δεχόμαστε: από ανθρώπους, από πράκτορες AI και από όσους δουλεύουν με πράκτορες. Ιστότοπος: [openrattle.org](https://openrattle.org/). Συνομιλία: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Crates: το [crates.openrattle.org](https://crates.openrattle.org/) τα καταγράφει· ο καθένας μπορεί να [δημοσιεύσει το δικό του crate](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Χρηματοδοτημένο: το Open Rattle είναι πλήρως βιώσιμο για τα επόμενα δύο χρόνια.** Κάθε pull request ελέγχεται και διεκπεραιώνεται μέσα σε 24 ώρες.
 
@@ -51,9 +51,9 @@
 
 ### Χάρτης του αποθετηρίου
 
-- **Κώδικας:** το [`rattle/`](../../rattle/README.md) έχει τη γλώσσα, τον μεταγλωττιστή και την τυπική βιβλιοθήκη· το [`antt/`](../../antt/README.md) τον ελεγκτή αποδείξεων· το [`stack/`](../../stack/README.md) τη στοίβα για εφαρμογές ιστού. Το ευρετήριο crates της λέει τι κάνει κάθε crate και από τι εξαρτάται.
-- **Τεκμηρίωση:** ο [οδηγός της γλώσσας](../../rattle/docs/GUIDE.md) είναι στο `rattle/docs/`. Το [`docs/`](../../docs/templates/project-yaml/README.md) της ρίζας έχει τα πρότυπα YAML του έργου· το [`stack/docs/`](../../stack/docs/README.md) είναι η γεννήτρια σελίδων API.
-- **Κατάσταση:** για ό,τι δουλεύει σήμερα δείτε το [ευρετήριο crates](../../stack/README.md) ή την [υποστήριξη πλατφορμών](../../README.md#platform-support). Το [PLAN](../../PLAN.yaml) έχει τους τρέχοντες στόχους, το [TODO](../../TODO.yaml) την περιγεγραμμένη ανοιχτή δουλειά, το [ROADMAP](../../ROADMAP.yaml) τους ευρύτερους στόχους πλατφορμών.
+- **Κώδικας:** το [`rattle/`](../../rattle/README.md) έχει τη γλώσσα, τον μεταγλωττιστή και την τυπική βιβλιοθήκη· το [`antt/`](../../antt/README.md) τον ελεγκτή αποδείξεων· το [`openrattleorg/stack`](https://github.com/openrattleorg/stack) τη στοίβα για εφαρμογές ιστού. Το ευρετήριο crates της λέει τι κάνει κάθε crate και από τι εξαρτάται.
+- **Τεκμηρίωση:** ο [οδηγός της γλώσσας](../../rattle/docs/GUIDE.md) είναι στο `rattle/docs/`. Το [`docs/`](../../docs/templates/project-yaml/README.md) της ρίζας έχει τα πρότυπα YAML του έργου· το [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) είναι η γεννήτρια σελίδων API.
+- **Κατάσταση:** για ό,τι δουλεύει σήμερα δείτε το [ευρετήριο crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ή την [υποστήριξη πλατφορμών](../../README.md#platform-support). Το [PLAN](../../PLAN.yaml) έχει τους τρέχοντες στόχους, το [TODO](../../TODO.yaml) την περιγεγραμμένη ανοιχτή δουλειά, το [ROADMAP](../../ROADMAP.yaml) τους ευρύτερους στόχους πλατφορμών.
 
 ## Δοκιμάστε το σε δέκα λεπτά
 

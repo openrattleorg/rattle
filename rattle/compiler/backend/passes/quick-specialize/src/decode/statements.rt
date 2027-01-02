@@ -528,6 +528,11 @@ where
     open_arm(b, arms, keyed, otherwise)
 }
 
+/// Selects the next switch arm to decode and returns the `Open` state to resume with.
+///
+/// Uses the next keyed arm when one remains; otherwise falls back to `otherwise` as the
+/// final arm. `go_on` saves the returned `Open` state, and `Reader::resume` passes it to
+/// `after_body` after the arm body is decoded.
 #[inline(always)]
 #[never_panics]
 fn open_arm<'a, level l>(
@@ -551,6 +556,9 @@ where
     }
 }
 
+/// Closes a switch after its final arm has been decoded.
+///
+/// Marks the switch control as complete and returns no further work for this branch.
 #[inline(always)]
 #[never_panics]
 fn after_last_arm<'a, level l>(b: &mut Builder<'a>, arms: Arms) -> Inside<'a>
@@ -564,6 +572,10 @@ where
     None
 }
 
+/// Records the key list for each keyed arm in order, then appends an empty key list for the default arm.
+///
+/// Call this before opening the switch so the store holds one arm entry per switch case,
+/// including the default case.
 #[never_panics]
 fn read_all_keys<'a>(store: &mut Store<'_>, mut keyed: List<'a, Arm<'a>>)
     ensures { (otherwise : _) → AddsArms store.old store.new (arms_with body_of keyed otherwise) }
@@ -574,6 +586,10 @@ fn read_all_keys<'a>(store: &mut Store<'_>, mut keyed: List<'a, Arm<'a>>)
     read_keys(store, List::empty());
 }
 
+/// Records key ranges for a covering switch, where the last arm covers the remaining cases.
+///
+/// Pushes the keys for every arm except the final one, then appends an empty range for that
+/// final covering arm. The first arm is passed separately to match the covering split shape.
 #[never_panics]
 fn read_covering_keys<'a>(store: &mut Store<'_>, first: &Arm<'a>, mut rest: List<'a, Arm<'a>>)
     ensures { AddsArms store.old store.new (covering first.now rest) }
@@ -586,6 +602,10 @@ fn read_covering_keys<'a>(store: &mut Store<'_>, first: &Arm<'a>, mut rest: List
     read_keys(store, List::empty());
 }
 
+/// Appends one arm entry to the store containing the given keys.
+///
+/// The keys are copied into the store's key buffer and the resulting range is recorded as
+/// the next switch arm.
 #[never_panics]
 fn read_keys(store: &mut Store<'_>, mut keys: List<'_, u128>)
     ensures { AddsKeys store.old store.new keys }

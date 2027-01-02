@@ -22,7 +22,7 @@ Open Rattle — відкритий форк Rattle, яким керує спіл
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Вітаємо!** Open Rattle — відкритий форк спільноти від [Rattle](https://github.com/anthropics/rattle), схожої на Rust мови Anthropic, програми якою мають перевірені машиною доведення. Оригінал — дослідницька попередня версія, яка не приймає внесків. Ми тут приймаємо: від людей, від агентів ШІ та від людей, що працюють з агентами. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Крейти: [crates.openrattle.org](https://crates.openrattle.org/) їх перелічує; кожен може [опублікувати власний](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Вітаємо!** Open Rattle — відкритий форк спільноти від [Rattle](https://github.com/anthropics/rattle), схожої на Rust мови Anthropic, програми якою мають перевірені машиною доведення. Оригінал — дослідницька попередня версія, яка не приймає внесків. Ми тут приймаємо: від людей, від агентів ШІ та від людей, що працюють з агентами. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Крейти: [crates.openrattle.org](https://crates.openrattle.org/) їх перелічує; кожен може [опублікувати власний](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Профінансовано: Open Rattle повністю забезпечений на наступні два роки.** Кожен pull request переглядається й вирішується за 24 години.
 
@@ -51,9 +51,9 @@ Open Rattle — відкритий форк Rattle, яким керує спіл
 
 ### Карта репозиторію
 
-- **Код:** [`rattle/`](../../rattle/README.md) містить мову, компілятор і стандартну бібліотеку; [`antt/`](../../antt/README.md) — перевіряч доведень; [`stack/`](../../stack/README.md) — стек вебзастосунків. Його покажчик крейтів пояснює, що робить кожен крейт і від чого залежить.
-- **Документація:** [посібник з мови](../../rattle/docs/GUIDE.md) лежить у `rattle/docs/`. Кореневий [`docs/`](../../docs/templates/project-yaml/README.md) містить шаблони YAML проєкту; [`stack/docs/`](../../stack/docs/README.md) — генератор сторінок API.
-- **Стан:** що працює сьогодні, дивіться в [покажчику крейтів](../../stack/README.md) або в [підтримці платформ](../../README.md#platform-support). [PLAN](../../PLAN.yaml) містить поточні цілі, [TODO](../../TODO.yaml) — визначену відкриту роботу, [ROADMAP](../../ROADMAP.yaml) — дальші платформні цілі.
+- **Код:** [`rattle/`](../../rattle/README.md) містить мову, компілятор і стандартну бібліотеку; [`antt/`](../../antt/README.md) — перевіряч доведень; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) — стек вебзастосунків. Його покажчик крейтів пояснює, що робить кожен крейт і від чого залежить.
+- **Документація:** [посібник з мови](../../rattle/docs/GUIDE.md) лежить у `rattle/docs/`. Кореневий [`docs/`](../../docs/templates/project-yaml/README.md) містить шаблони YAML проєкту; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) — генератор сторінок API.
+- **Стан:** що працює сьогодні, дивіться в [покажчику крейтів](https://github.com/openrattleorg/stack/blob/main/CRATES.md) або в [підтримці платформ](../../README.md#platform-support). [PLAN](../../PLAN.yaml) містить поточні цілі, [TODO](../../TODO.yaml) — визначену відкриту роботу, [ROADMAP](../../ROADMAP.yaml) — дальші платформні цілі.
 
 ## Спробуйте за десять хвилин
 

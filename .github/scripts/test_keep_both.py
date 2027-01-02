@@ -73,7 +73,7 @@ class InAMerge(unittest.TestCase):
         return code, (Path(folder.name) / path).read_text(), git("diff", "--name-only", "--diff-filter=U").split()
 
     def test_a_merge_with_two_added_rows_goes_on(self):
-        got = self.merge("stack/test.sh", "a\nz\n", "a\nmine\nz\n", "a\nyours\nz\n")
+        got = self.merge("NAMING.yaml", "a\nz\n", "a\nmine\nz\n", "a\nyours\nz\n")
         self.assertEqual(got, (0, "a\nmine\nyours\nz\n", []))
 
     def test_a_merge_with_a_changed_row_stays_stopped(self):
@@ -81,13 +81,9 @@ class InAMerge(unittest.TestCase):
         self.assertEqual((code, left), (1, ["NAMING.yaml"]))
         self.assertIn("<<<<<<<", text)
 
-    def test_rows_that_do_not_fit_together_stay_stopped(self):
-        code, _, left = self.merge("stack/controls.py", "R = [\n]\n", "R = [\n    (1,\n]\n", "R = [\n    2)),\n]\n")
-        self.assertEqual((code, left), (1, ["stack/controls.py"]))
-
     def test_no_other_file_is_touched(self):
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(keep_both.main(["stack/db/src/lib.rt"]), 2)
+            self.assertEqual(keep_both.main(["rattle/library/core/src/lib.rt"]), 2)
 
 
 if __name__ == "__main__":

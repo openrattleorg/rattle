@@ -105,8 +105,8 @@ INDEX_AT = "index"  # the folder of the site that holds the index files (the RFC
 RFC_URL = "https://github.com/openrattleorg/rattle/blob/main/rfcs/0554-package-index.md"
 MAIN_URL = "https://openrattle.org/"
 INDEX_REPO_URL = "https://github.com/openrattleorg/crates-index"  # true wherever the site is hosted
-CARGO_RATTLE_URL = "https://github.com/openrattleorg/rattle/tree/main/stack/cargo-rattle"
-PUBLISH_URL = "https://github.com/openrattleorg/rattle/blob/main/stack/cargo-rattle/GUIDE.md#publish-a-package"
+CARGO_RATTLE_URL = "https://github.com/openrattleorg/rattle/tree/main/tools/cargo-rattle"
+PUBLISH_URL = "https://github.com/openrattleorg/rattle/blob/main/tools/cargo-rattle/GUIDE.md#publish-a-package"
 DISCORD_URL = "https://discord.gg/gbQxNXMdR2"
 GITHUB_URL = "https://github.com/openrattleorg/rattle"
 # What the page says of a version that has `requires` (rattle/bazel/crates.bzl, `_check_listed`).

@@ -28,7 +28,7 @@ import types
 RULES = ".github/scripts/trusted_base.py"  # owner-only, so main's copy may run here
 OWNERS = ".github/CODEOWNERS"
 # land-pr.sh resolves a conflict in these itself, keeping both sides' rows.
-MERGED_BY_US = {"FORK-CHANGES.yaml", "MISTAKES.yaml", "NAMING.yaml", "stack/README.md", "stack/test.sh", "stack/controls.py"}
+MERGED_BY_US = {"FORK-CHANGES.yaml", "MISTAKES.yaml", "NAMING.yaml"}
 
 
 def git(*args, ok=(0,)):

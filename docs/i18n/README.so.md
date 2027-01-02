@@ -22,7 +22,7 @@ Open Rattle waa laan bulsho oo il-furan oo Rattle ah, oo ah luqad barnaamij-qori
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Soo dhawow!** Open Rattle waa laan bulsho oo il-furan oo ka farcantay [Rattle](https://github.com/anthropics/rattle), luqadda Anthropic ee u eg Rust oo barnaamijyadeedu wataan caddaymo mashiin hubiyo. Upstream waa horudhac cilmi-baaris oo aan aqbalin wax-ku-biirin. Halkan waan ku aqbalnaa: dad, wakiillo AI, iyo dad la shaqeeya wakiillo. Website: [openrattle.org](https://openrattle.org/). Sheeko: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Xirmooyinka: [crates.openrattle.org](https://crates.openrattle.org/) ayaa taxa, qof walbana [mid wuu daabici karaa](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Soo dhawow!** Open Rattle waa laan bulsho oo il-furan oo ka farcantay [Rattle](https://github.com/anthropics/rattle), luqadda Anthropic ee u eg Rust oo barnaamijyadeedu wataan caddaymo mashiin hubiyo. Upstream waa horudhac cilmi-baaris oo aan aqbalin wax-ku-biirin. Halkan waan ku aqbalnaa: dad, wakiillo AI, iyo dad la shaqeeya wakiillo. Website: [openrattle.org](https://openrattle.org/). Sheeko: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Xirmooyinka: [crates.openrattle.org](https://crates.openrattle.org/) ayaa taxa, qof walbana [mid wuu daabici karaa](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Maalgelintu waa la xaqiijiyay: Open Rattle si buuxda ayey u deggan tahay labada sano ee soo socda.** Codsi kasta oo pull ah waa la eegaa oo go'aan baa laga gaaraa 24 saacadood gudahood.
 
@@ -51,9 +51,9 @@ Ha ka gabban inaad soo dirto issue ama codsi pull kasta. Cidna kuma xannibno kha
 
 ### Khariidadda kaydka
 
-- **Koodhka:** luqadda, compiler-ka iyo maktabadda caadiga ah waxay ku jiraan [`rattle/`](../../rattle/README.md); hubiyaha caddayntu [`antt/`](../../antt/README.md); stack-ga barnaamijyada web-ku [`stack/`](../../stack/README.md). Tusmada crate-kiisu wuxuu muujinayaa waxa crate kasta qabto iyo waxa uu ku tiirsan yahay.
-- **Dukumentiyo:** [hagaha luqadda](../../rattle/docs/GUIDE.md) wuxuu ku jiraa `rattle/docs/`. Xididka [`docs/`](../../docs/templates/project-yaml/README.md) wuxuu hayaa qaababka YAML ee mashruuca; [`stack/docs/`](../../stack/docs/README.md) waa qalabka soo saara bogagga API.
-- **Xaalada:** ka bilow [tusmada crate](../../stack/README.md) ama [taageerada madallada](../../README.md#platform-support) si aad u ogaato waxa hadda shaqeeya. [PLAN](../../PLAN.yaml) wuxuu taxaa hadafyada hadda, [TODO](../../TODO.yaml) hawlaha furan ee gaarka ah, [ROADMAP](../../ROADMAP.yaml) hadafyada madallada ee muddada dheer.
+- **Koodhka:** luqadda, compiler-ka iyo maktabadda caadiga ah waxay ku jiraan [`rattle/`](../../rattle/README.md); hubiyaha caddayntu [`antt/`](../../antt/README.md); stack-ga barnaamijyada web-ku [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Tusmada crate-kiisu wuxuu muujinayaa waxa crate kasta qabto iyo waxa uu ku tiirsan yahay.
+- **Dukumentiyo:** [hagaha luqadda](../../rattle/docs/GUIDE.md) wuxuu ku jiraa `rattle/docs/`. Xididka [`docs/`](../../docs/templates/project-yaml/README.md) wuxuu hayaa qaababka YAML ee mashruuca; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) waa qalabka soo saara bogagga API.
+- **Xaalada:** ka bilow [tusmada crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ama [taageerada madallada](../../README.md#platform-support) si aad u ogaato waxa hadda shaqeeya. [PLAN](../../PLAN.yaml) wuxuu taxaa hadafyada hadda, [TODO](../../TODO.yaml) hawlaha furan ee gaarka ah, [ROADMAP](../../ROADMAP.yaml) hadafyada madallada ee muddada dheer.
 
 ## Ku tijaabi toban daqiiqo
 

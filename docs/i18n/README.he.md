@@ -24,7 +24,7 @@ Open Rattle הוא פיצול פתוח של Rattle שמנוהל בידי הקה�
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**ברוכים הבאים!** Open Rattle הוא הפיצול הקהילתי הפתוח של [Rattle](https://github.com/anthropics/rattle), שפה דומה ל-Rust מבית Anthropic שתוכניותיה מגיעות עם הוכחות שנבדקות במכונה. המקור הוא תצוגה מקדימה מחקרית שאינה מקבלת תרומות. כאן אנחנו מקבלים: מבני אדם, מסוכני בינה מלאכותית ומאנשים שעובדים עם סוכנים. אתר: [openrattle.org](https://openrattle.org/). צ'אט: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Crates: ב-[crates.openrattle.org](https://crates.openrattle.org/) הרשימה; כל אחד יכול [לפרסם crate משלו](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**ברוכים הבאים!** Open Rattle הוא הפיצול הקהילתי הפתוח של [Rattle](https://github.com/anthropics/rattle), שפה דומה ל-Rust מבית Anthropic שתוכניותיה מגיעות עם הוכחות שנבדקות במכונה. המקור הוא תצוגה מקדימה מחקרית שאינה מקבלת תרומות. כאן אנחנו מקבלים: מבני אדם, מסוכני בינה מלאכותית ומאנשים שעובדים עם סוכנים. אתר: [openrattle.org](https://openrattle.org/). צ'אט: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Crates: ב-[crates.openrattle.org](https://crates.openrattle.org/) הרשימה; כל אחד יכול [לפרסם crate משלו](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **ממומן: Open Rattle בר קיימא לחלוטין לשנתיים הקרובות.** כל pull request נסקר ומטופל תוך 24 שעות.
 
@@ -53,9 +53,9 @@ Open Rattle הוא פיצול פתוח של Rattle שמנוהל בידי הקה�
 
 ### מפת המאגר
 
-- **קוד:** ב-[`rattle/`](../../rattle/README.md) השפה, המהדר והספרייה התקנית; ב-[`antt/`](../../antt/README.md) בודק ההוכחות; ב-[`stack/`](../../stack/README.md) המחסנית ליישומי אינטרנט. אינדקס ה-crates שלה אומר מה עושה כל crate ובמה הוא תלוי.
-- **תיעוד:** [מדריך השפה](../../rattle/docs/GUIDE.md) ב-`rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) שבשורש מכיל את תבניות ה-YAML של הפרויקט; [`stack/docs/`](../../stack/docs/README.md) הוא מחולל עמודי ה-API.
-- **מצב:** למה שעובד היום ראו את [אינדקס ה-crates](../../stack/README.md) או את [התמיכה בפלטפורמות](../../README.md#platform-support). ב-[PLAN](../../PLAN.yaml) המטרות הנוכחיות, ב-[TODO](../../TODO.yaml) העבודה הפתוחה המתוארת, ב-[ROADMAP](../../ROADMAP.yaml) יעדי הפלטפורמות הרחבים.
+- **קוד:** ב-[`rattle/`](../../rattle/README.md) השפה, המהדר והספרייה התקנית; ב-[`antt/`](../../antt/README.md) בודק ההוכחות; ב-[`openrattleorg/stack`](https://github.com/openrattleorg/stack) המחסנית ליישומי אינטרנט. אינדקס ה-crates שלה אומר מה עושה כל crate ובמה הוא תלוי.
+- **תיעוד:** [מדריך השפה](../../rattle/docs/GUIDE.md) ב-`rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) שבשורש מכיל את תבניות ה-YAML של הפרויקט; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) הוא מחולל עמודי ה-API.
+- **מצב:** למה שעובד היום ראו את [אינדקס ה-crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) או את [התמיכה בפלטפורמות](../../README.md#platform-support). ב-[PLAN](../../PLAN.yaml) המטרות הנוכחיות, ב-[TODO](../../TODO.yaml) העבודה הפתוחה המתוארת, ב-[ROADMAP](../../ROADMAP.yaml) יעדי הפלטפורמות הרחבים.
 
 ## נסו בעשר דקות
 

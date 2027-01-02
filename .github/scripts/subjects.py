@@ -7,7 +7,7 @@ Most checks here list what they judge: the files with one ending, the folders wi
 table. When a rename or a move takes all of those away, such a check judges nothing, finds nothing wrong and
 prints ok. So each of them gives its list to `some` before it judges it:
 
-    paths = subjects.some("flaky-tests", "source files of stack/", tracked("stack/*.rs", "stack/*.rt"))
+    paths = subjects.some("free-ports", "source files", tracked("*.rs"))
 
 `some` returns the list, or ends the check with status 1 and one line that says what was looked for. A check
 that is given its files as arguments does not ask: whoever names the files knows how many there are.

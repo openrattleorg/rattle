@@ -22,7 +22,7 @@ Open Rattle er opinn samfélags-fork af Rattle, forritunarmáli sem líkist Rust
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Velkomin!** Open Rattle er opinn samfélags-fork af [Rattle](https://github.com/anthropics/rattle), máli Anthropic sem líkist Rust og forritin í því hafa vélyfirfarnar sannanir. Upstream er rannsóknarforsmekkur sem tekur ekki við framlögum. Hér gerum við það: frá fólki, gervigreindarfulltrúum og fólki sem vinnur með fulltrúum. Vefsíða: [openrattle.org](https://openrattle.org/). Spjall: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakkar: [crates.openrattle.org](https://crates.openrattle.org/) telur þá upp og hver sem er getur [gefið út](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Velkomin!** Open Rattle er opinn samfélags-fork af [Rattle](https://github.com/anthropics/rattle), máli Anthropic sem líkist Rust og forritin í því hafa vélyfirfarnar sannanir. Upstream er rannsóknarforsmekkur sem tekur ekki við framlögum. Hér gerum við það: frá fólki, gervigreindarfulltrúum og fólki sem vinnur með fulltrúum. Vefsíða: [openrattle.org](https://openrattle.org/). Spjall: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakkar: [crates.openrattle.org](https://crates.openrattle.org/) telur þá upp og hver sem er getur [gefið út](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Fjármögnun er tryggð: Open Rattle er fullkomlega stöðugt næstu tvö árin.** Hvert pull request er skoðað og afgreitt innan 24 klukkustunda.
 
@@ -51,9 +51,9 @@ Sendu hiklaust hvaða issue eða pull request sem er. Við útilokum engan fyrir
 
 ### Kort af geymslunni
 
-- **Kóði:** [`rattle/`](../../rattle/README.md) geymir málið, þýðandann og standard library; [`antt/`](../../antt/README.md) proof checker; [`stack/`](../../stack/README.md) vefforrita-staflann. Crate-skrá hans sýnir hvað hver crate gerir og er háður.
-- **Skjöl:** [handbók málsins](../../rattle/docs/GUIDE.md) er í `rattle/docs/`. Rótar-[`docs/`](../../docs/templates/project-yaml/README.md) geymir YAML-sniðmát verkefnisins; [`stack/docs/`](../../stack/docs/README.md) er tólið sem býr til API-síður.
-- **Staða:** byrjaðu á [crate-skránni](../../stack/README.md) eða [kerfastuðningnum](../../README.md#platform-support) til að sjá hvað virkar núna. [PLAN](../../PLAN.yaml) telur upp núverandi markmið, [TODO](../../TODO.yaml) tiltekin opin verk og [ROADMAP](../../ROADMAP.yaml) langtímamarkmið kerfa.
+- **Kóði:** [`rattle/`](../../rattle/README.md) geymir málið, þýðandann og standard library; [`antt/`](../../antt/README.md) proof checker; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) vefforrita-staflann. Crate-skrá hans sýnir hvað hver crate gerir og er háður.
+- **Skjöl:** [handbók málsins](../../rattle/docs/GUIDE.md) er í `rattle/docs/`. Rótar-[`docs/`](../../docs/templates/project-yaml/README.md) geymir YAML-sniðmát verkefnisins; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) er tólið sem býr til API-síður.
+- **Staða:** byrjaðu á [crate-skránni](https://github.com/openrattleorg/stack/blob/main/CRATES.md) eða [kerfastuðningnum](../../README.md#platform-support) til að sjá hvað virkar núna. [PLAN](../../PLAN.yaml) telur upp núverandi markmið, [TODO](../../TODO.yaml) tiltekin opin verk og [ROADMAP](../../ROADMAP.yaml) langtímamarkmið kerfa.
 
 ## Prófaðu á tíu mínútum
 

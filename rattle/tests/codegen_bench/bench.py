@@ -6,7 +6,7 @@
     bench.py PACKAGE [--target NAME] [--samples N] [--save FILE] [--baseline FILE] [--threshold PERCENT]
              [WORKLOAD...]
 
-PACKAGE is a folder with `rattle` (the compiler) and `std/` (the library, built), as stack/rattle-std.sh
+PACKAGE is a folder with `rattle` (the compiler) and `std/` (the library, built), as tools/rattle-std.sh
 makes it. Every program is built with `--unproved -O3`, so nothing here is a theorem. README.md says what
 the workloads are, how a sample is taken and how to update the baseline.
 

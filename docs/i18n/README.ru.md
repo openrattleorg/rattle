@@ -22,7 +22,7 @@ Open Rattle — открытый форк Rattle, развиваемый соо�
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Добро пожаловать!** Open Rattle — открытый форк сообщества для [Rattle](https://github.com/anthropics/rattle), Rust-подобного языка от Anthropic, программы на котором идут с машинно проверяемыми доказательствами. Оригинал — исследовательская предварительная версия, не принимающая вклад. Здесь мы принимаем: от людей, от ИИ-агентов и от людей, работающих с агентами. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Пакеты: их список на [crates.openrattle.org](https://crates.openrattle.org/); [опубликовать свой](../../stack/cargo-rattle/GUIDE.md#publish-a-package) может любой.
+**Добро пожаловать!** Open Rattle — открытый форк сообщества для [Rattle](https://github.com/anthropics/rattle), Rust-подобного языка от Anthropic, программы на котором идут с машинно проверяемыми доказательствами. Оригинал — исследовательская предварительная версия, не принимающая вклад. Здесь мы принимаем: от людей, от ИИ-агентов и от людей, работающих с агентами. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Пакеты: их список на [crates.openrattle.org](https://crates.openrattle.org/); [опубликовать свой](../../tools/cargo-rattle/GUIDE.md#publish-a-package) может любой.
 
 **Финансирование обеспечено: Open Rattle полностью устойчив на ближайшие два года.** Каждый pull request проверяется и получает решение в течение 24 часов.
 
@@ -51,9 +51,9 @@ Open Rattle — открытый форк Rattle, развиваемый соо�
 
 ### Карта репозитория
 
-- **Код:** в [`rattle/`](../../rattle/README.md) — язык, компилятор и стандартная библиотека; [`antt/`](../../antt/README.md) — проверка доказательств; [`stack/`](../../stack/README.md) — стек веб-приложений. Его указатель crate показывает, что делает каждый crate и от чего зависит.
-- **Документация:** [руководство по языку](../../rattle/docs/GUIDE.md) лежит в `rattle/docs/`. В корневой [`docs/`](../../docs/templates/project-yaml/README.md) — YAML-шаблоны проекта; [`stack/docs/`](../../stack/docs/README.md) — инструмент, создающий страницы API.
-- **Статус:** о том, что работает сейчас, расскажут [указатель crate](../../stack/README.md) или [поддержка платформ](../../README.md#platform-support). В [PLAN](../../PLAN.yaml) — текущие цели, в [TODO](../../TODO.yaml) — конкретные открытые задачи, в [ROADMAP](../../ROADMAP.yaml) — долгосрочные цели по платформам.
+- **Код:** в [`rattle/`](../../rattle/README.md) — язык, компилятор и стандартная библиотека; [`antt/`](../../antt/README.md) — проверка доказательств; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) — стек веб-приложений. Его указатель crate показывает, что делает каждый crate и от чего зависит.
+- **Документация:** [руководство по языку](../../rattle/docs/GUIDE.md) лежит в `rattle/docs/`. В корневой [`docs/`](../../docs/templates/project-yaml/README.md) — YAML-шаблоны проекта; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) — инструмент, создающий страницы API.
+- **Статус:** о том, что работает сейчас, расскажут [указатель crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) или [поддержка платформ](../../README.md#platform-support). В [PLAN](../../PLAN.yaml) — текущие цели, в [TODO](../../TODO.yaml) — конкретные открытые задачи, в [ROADMAP](../../ROADMAP.yaml) — долгосрочные цели по платформам.
 
 ## Попробуйте за десять минут
 

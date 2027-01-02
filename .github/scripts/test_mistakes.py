@@ -60,6 +60,15 @@ class MistakesTest(unittest.TestCase):
         r = Repo(GOOD.replace("gate:tools/guard.sh", "gate:tools/gone.sh"))
         self.assertIn("slow-thing: gate:tools/gone.sh: no such file", r.check())
 
+    def test_a_guard_of_the_libraries_is_looked_for_only_where_they_are(self):
+        r = Repo(GOOD.replace("gate:tools/guard.sh", "gate:stack/.github/scripts/gone.py"))
+        self.assertEqual(r.check(), [])
+        (r.root / "stack").mkdir()
+        self.assertEqual(len(r.check()), 1)
+        (r.root / ".github/scripts").mkdir(parents=True)
+        (r.root / ".github/scripts/gone.py").write_text("")
+        self.assertEqual(r.check(), [])
+
     def test_a_test_ref_whose_name_is_absent_fails(self):
         r = Repo(GOOD.replace("::test_fast", "::test_renamed"))
         self.assertIn("slow-thing: test:tests/t.py::test_renamed: tests/t.py has no test_renamed", r.check())

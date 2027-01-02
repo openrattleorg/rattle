@@ -22,7 +22,7 @@ emit_ptx --crate-name kernels --output lines.ptx operations.bodies core.bodies \
 
 The paths are visible in the PTX. The default build omits them. Source mode uses forward slashes for Windows paths. It rejects double quotes, control characters and literal backslashes in file names because the assembler cannot preserve them. The compiler gets the bodies and the source positions from the same session. With `--from-source`, it warns on standard error for each kernel it cannot trace to a file, such as a macro expansion, and omits that kernel’s line record.
 
-On Linux with the [GPU host](../../../stack/gpu/README.md) on `PATH`, try:
+On Linux with the [GPU host](https://github.com/openrattleorg/stack/blob/main/gpu/README.md) on `PATH`, try:
 
 ```sh
 nsys profile --trace=cuda --sample=none --cpuctxsw=none -o kernels gpu lines.ptx 100003

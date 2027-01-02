@@ -24,7 +24,7 @@ Open Rattle هو التفرّع المجتمعي (fork) من Rattle، وهي ل�
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**أهلًا بك!** Open Rattle هو التفرّع المجتمعي (fork) من [Rattle](https://github.com/anthropics/rattle)، اللغة التي طوّرتها Anthropic بأسلوب قريب من Rust، وتحمل برامجها براهين مُتحقَّقًا منها آليًا. المشروع الأصلي معاينة بحثية لا تقبل المساهمات، أما هنا فنرحّب بها من الجميع: من المطورين، ومن وكلاء الذكاء الاصطناعي، وممّن يستعينون بالوكلاء في عملهم. الموقع: [openrattle.org](https://openrattle.org/) · الدردشة: [Discord](https://discord.gg/gbQxNXMdR2) · Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/) · الحزم: تُعرَض في [crates.openrattle.org](https://crates.openrattle.org/)، ويمكن لأي شخص [نشر حزمته](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**أهلًا بك!** Open Rattle هو التفرّع المجتمعي (fork) من [Rattle](https://github.com/anthropics/rattle)، اللغة التي طوّرتها Anthropic بأسلوب قريب من Rust، وتحمل برامجها براهين مُتحقَّقًا منها آليًا. المشروع الأصلي معاينة بحثية لا تقبل المساهمات، أما هنا فنرحّب بها من الجميع: من المطورين، ومن وكلاء الذكاء الاصطناعي، وممّن يستعينون بالوكلاء في عملهم. الموقع: [openrattle.org](https://openrattle.org/) · الدردشة: [Discord](https://discord.gg/gbQxNXMdR2) · Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/) · الحزم: تُعرَض في [crates.openrattle.org](https://crates.openrattle.org/)، ويمكن لأي شخص [نشر حزمته](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **التمويل مؤمَّن: مشروع Open Rattle مستدام بالكامل خلال العامين المقبلين.** يُفحَص كل طلب دمج (PR) ونردّ عليه بقرار خلال 24 ساعة.
 
@@ -53,9 +53,9 @@ Open Rattle هو التفرّع المجتمعي (fork) من Rattle، وهي ل�
 
 ### خريطة المستودع
 
-- **الكود:** يضم [`rattle/`](../../rattle/README.md) اللغة والمترجم البرمجي (compiler) والمكتبة القياسية؛ ويضم [`antt/`](../../antt/README.md) مدقق البراهين؛ ويضم [`stack/`](../../stack/README.md) حزمة تطبيقات الويب. يوضّح فهرس الحزم وظيفة كل حزمة واعتمادياتها.
-- **التوثيق:** يوجد [دليل اللغة](../../rattle/docs/GUIDE.md) داخل `rattle/docs/`. كما يحتوي [`docs/`](../../docs/templates/project-yaml/README.md) في الجذر على قوالب YAML للمشروع، و[`stack/docs/`](../../stack/docs/README.md) على أداة توليد صفحات توثيق الواجهات البرمجية (API).
-- **الحالة:** لمعرفة ما يعمل حاليًا، راجع [فهرس الحزم](../../stack/README.md) أو قسم [دعم المنصات](../../README.md#platform-support). يسرد [PLAN](../../PLAN.yaml) الأهداف الحالية، و[TODO](../../TODO.yaml) المهام المفتوحة المحددة، و[ROADMAP](../../ROADMAP.yaml) أهداف المنصات بعيدة المدى.
+- **الكود:** يضم [`rattle/`](../../rattle/README.md) اللغة والمترجم البرمجي (compiler) والمكتبة القياسية؛ ويضم [`antt/`](../../antt/README.md) مدقق البراهين؛ ويضم [`openrattleorg/stack`](https://github.com/openrattleorg/stack) حزمة تطبيقات الويب. يوضّح فهرس الحزم وظيفة كل حزمة واعتمادياتها.
+- **التوثيق:** يوجد [دليل اللغة](../../rattle/docs/GUIDE.md) داخل `rattle/docs/`. كما يحتوي [`docs/`](../../docs/templates/project-yaml/README.md) في الجذر على قوالب YAML للمشروع، و[`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) على أداة توليد صفحات توثيق الواجهات البرمجية (API).
+- **الحالة:** لمعرفة ما يعمل حاليًا، راجع [فهرس الحزم](https://github.com/openrattleorg/stack/blob/main/CRATES.md) أو قسم [دعم المنصات](../../README.md#platform-support). يسرد [PLAN](../../PLAN.yaml) الأهداف الحالية، و[TODO](../../TODO.yaml) المهام المفتوحة المحددة، و[ROADMAP](../../ROADMAP.yaml) أهداف المنصات بعيدة المدى.
 
 ## جرّبه في عشر دقائق
 

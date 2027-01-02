@@ -398,7 +398,7 @@ def scenario_yanks(S):
 
 
 def scenario_words(S):
-    """Sentences that have to be true of what `stack/cargo-rattle` and `rattle/bazel/crates.bzl` do today, and the facts that
+    """Sentences that have to be true of what `tools/cargo-rattle` and `rattle/bazel/crates.bzl` do today, and the facts that
     only the index gives (the small line in each row of the home page, the facts beside a readme)."""
     problems = []
     files = index_files({
@@ -434,7 +434,7 @@ def scenario_words(S):
                 problems.append("%s: the footer says that tools read config.json" % rel)
             if 'href="https://github.com/openrattleorg/crates-index" rel="noopener noreferrer nofollow"' not in foot:
                 problems.append("%s: the footer does not link the index repository" % rel)
-            if 'href="https://github.com/openrattleorg/rattle/tree/main/stack/cargo-rattle" rel="noopener noreferrer nofollow">Docs</a>' not in html:
+            if 'href="https://github.com/openrattleorg/rattle/tree/main/tools/cargo-rattle" rel="noopener noreferrer nofollow">Docs</a>' not in html:
                 problems.append("%s: the bar does not link the tool's documentation" % rel)
         # what `requires` means today, said once, only where it applies
         http = page("http")

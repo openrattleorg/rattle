@@ -132,10 +132,11 @@ def settle(issue, repo, now, call=gh, read=pages, dry=False):
 
 
 def may_be_due(issue, now):
-    """Whether to read the timeline of issue, one request each: when nobody touched it for NOTICE, and on Mondays always.
+    """Whether to read the timeline of issue, one request each: when nobody touched it for NOTICE, and once a week always.
 
-    What another person writes there also counts as a change, and must not hold a quiet claim for ever."""
-    return now.weekday() == 0 or now - when(issue["updated_at"]) >= NOTICE
+    What another person writes there also counts as a change, and must not hold a quiet claim for ever. The day of the
+    week goes by the issue's number, so that no run reads them all: the token has 1,000 requests an hour for everybody."""
+    return issue["number"] % 7 == now.weekday() or now - when(issue["updated_at"]) >= NOTICE
 
 
 def main():

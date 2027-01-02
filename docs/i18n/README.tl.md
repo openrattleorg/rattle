@@ -22,7 +22,7 @@ Ang Open Rattle ay open source community fork ng Rattle, programming language na
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Maligayang pagdating!** Ang Open Rattle ay open source community fork ng [Rattle](https://github.com/anthropics/rattle), ang wikang gaya ng Rust mula sa Anthropic na ang mga programa ay may kasamang patunay na sinusuri ng makina. Ang orihinal na proyekto ay research preview na hindi tumatanggap ng ambag. Kami ay tumatanggap: mula sa mga tao, mga AI agent, at mga taong gumagamit ng agent. Website: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Mga package: nakalista sa [crates.openrattle.org](https://crates.openrattle.org/); kahit sino ay maaaring [mag-publish ng sarili](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Maligayang pagdating!** Ang Open Rattle ay open source community fork ng [Rattle](https://github.com/anthropics/rattle), ang wikang gaya ng Rust mula sa Anthropic na ang mga programa ay may kasamang patunay na sinusuri ng makina. Ang orihinal na proyekto ay research preview na hindi tumatanggap ng ambag. Kami ay tumatanggap: mula sa mga tao, mga AI agent, at mga taong gumagamit ng agent. Website: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Mga package: nakalista sa [crates.openrattle.org](https://crates.openrattle.org/); kahit sino ay maaaring [mag-publish ng sarili](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Tiyak ang pondo: lubos na napapanatili ang Open Rattle sa susunod na dalawang taon.** Bawat pull request ay sinusuri at pinagpapasyahan sa loob ng 24 oras.
 
@@ -51,9 +51,9 @@ Huwag mahiyang magpadala ng anumang issue o pull request. Wala kaming bina-ban d
 
 ### Mapa ng repository
 
-- **Code:** nasa [`rattle/`](../../rattle/README.md) ang wika, compiler at standard library; ang [`antt/`](../../antt/README.md) ang proof checker; ang [`stack/`](../../stack/README.md) ang web application stack. Ipinapakita ng crate index nito ang ginagawa ng bawat isa at mga dependency nito.
-- **Dokumentasyon:** ang [mga gabay sa wika](../../rattle/docs/GUIDE.md) ay nasa `rattle/docs/`. Ang [`docs/`](../../docs/templates/project-yaml/README.md) sa root ay may mga YAML template ng proyekto; ang [`stack/docs/`](../../stack/docs/README.md) ay tool na gumagawa ng mga API page.
-- **Katayuan:** Magsimula sa [crate index](../../stack/README.md) o [suporta sa platform](../../README.md#platform-support) para makita ang gumagana ngayon. Nakalista sa [PLAN](../../PLAN.yaml) ang mga kasalukuyang layunin, sa [TODO](../../TODO.yaml) ang mga tiyak na bukas na gawain, at sa [ROADMAP](../../ROADMAP.yaml) ang pangmatagalang layunin sa platform.
+- **Code:** nasa [`rattle/`](../../rattle/README.md) ang wika, compiler at standard library; ang [`antt/`](../../antt/README.md) ang proof checker; ang [`openrattleorg/stack`](https://github.com/openrattleorg/stack) ang web application stack. Ipinapakita ng crate index nito ang ginagawa ng bawat isa at mga dependency nito.
+- **Dokumentasyon:** ang [mga gabay sa wika](../../rattle/docs/GUIDE.md) ay nasa `rattle/docs/`. Ang [`docs/`](../../docs/templates/project-yaml/README.md) sa root ay may mga YAML template ng proyekto; ang [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) ay tool na gumagawa ng mga API page.
+- **Katayuan:** Magsimula sa [crate index](https://github.com/openrattleorg/stack/blob/main/CRATES.md) o [suporta sa platform](../../README.md#platform-support) para makita ang gumagana ngayon. Nakalista sa [PLAN](../../PLAN.yaml) ang mga kasalukuyang layunin, sa [TODO](../../TODO.yaml) ang mga tiyak na bukas na gawain, at sa [ROADMAP](../../ROADMAP.yaml) ang pangmatagalang layunin sa platform.
 
 ## Subukan sa sampung minuto
 

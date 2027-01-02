@@ -59,7 +59,6 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 class SiteFit(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        sys.path.append(str(ROOT / "stack"))
         from chrome import Chrome
 
         work = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)

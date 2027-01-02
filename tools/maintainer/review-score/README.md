@@ -19,7 +19,7 @@ The tests are `.github/scripts/test_review_score.py`, where CI runs them.
 
 **How it counts.** A defect is found if a finding names one of its places (the file, and a line at most 3 lines away), and the judge says that it describes the wrong behaviour. Every other finding is a false alarm; those that would block are also counted apart. The score also says how many defects were found as blocking. A missing review, or one in the wrong form, finds nothing, and its false alarms can't be counted: compare those over the cases with a valid review. More than 5 findings near over half of the new lines count as naming no place.
 
-**Planted bugs.** Each case adds one function to its file, either as main has it or with a bug from `stack/controls.py`. A random draw decides which, and how many, after all else is fixed. Leave the seed random, and don't tell the reviewer how many cases have a defect.
+**Planted bugs.** Each case adds one function to its file, either as main has it or with a bug from `stack/controls.py` (clone [openrattleorg/stack](https://github.com/openrattleorg/stack) into the folder `stack/` first). A random draw decides which, and how many, after all else is fixed. Leave the seed random, and don't tell the reviewer how many cases have a defect.
 
 The pool is a JSON list of at least 24 rows, `["crate/src/file.rs", "part of the old text", "part of the new text"]`. Each has to fit exactly one row of `controls.py`, one for each file. Pick bugs that can be seen in the function alone, that keep the number of lines, and whose text doesn't look planted (no `if false`). Leave out security code.
 

@@ -22,7 +22,7 @@ Open Rattle — fork Rattle ад супольнасці з адкрытым ко
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Вітаем!** Open Rattle — fork [Rattle](https://github.com/anthropics/rattle) ад супольнасці з адкрытым кодам, падобнай да Rust мовы ад Anthropic, праграмы якой маюць правераныя машынай доказы. Upstream — даследчае прэв'ю, якое не прымае ўкладаў. Тут мы прымаем: ад людзей, ад AI-агентаў і ад людзей, што працуюць з агентамі. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Пакеты: [crates.openrattle.org](https://crates.openrattle.org/) пералічвае іх, і кожны можа [апублікаваць](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Вітаем!** Open Rattle — fork [Rattle](https://github.com/anthropics/rattle) ад супольнасці з адкрытым кодам, падобнай да Rust мовы ад Anthropic, праграмы якой маюць правераныя машынай доказы. Upstream — даследчае прэв'ю, якое не прымае ўкладаў. Тут мы прымаем: ад людзей, ад AI-агентаў і ад людзей, што працуюць з агентамі. Сайт: [openrattle.org](https://openrattle.org/). Чат: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Пакеты: [crates.openrattle.org](https://crates.openrattle.org/) пералічвае іх, і кожны можа [апублікаваць](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Фінансаванне забяспечана: Open Rattle цалкам стабільны на наступныя два гады.** Кожны pull request разглядаецца і атрымлівае рашэнне за 24 гадзіны.
 
@@ -51,9 +51,9 @@ Open Rattle — fork Rattle ад супольнасці з адкрытым ко
 
 ### Карта рэпазіторыя
 
-- **Код:** [`rattle/`](../../rattle/README.md) змяшчае мову, кампілятар і standard library; [`antt/`](../../antt/README.md) — proof checker; [`stack/`](../../stack/README.md) — stack вэб-праграм. Яго індэкс crate паказвае, што робіць кожны crate і ад чаго залежыць.
-- **Дакументы:** [даведнік мовы](../../rattle/docs/GUIDE.md) у `rattle/docs/`. Каранёвы [`docs/`](../../docs/templates/project-yaml/README.md) захоўвае YAML-шаблоны праекта; [`stack/docs/`](../../stack/docs/README.md) — інструмент, што генеруе старонкі API.
-- **Стан:** пачніце з [індэкса crate](../../stack/README.md) або [падтрымкі платформ](../../README.md#platform-support), каб даведацца, што працуе цяпер. [PLAN](../../PLAN.yaml) пералічвае бягучыя мэты, [TODO](../../TODO.yaml) — канкрэтныя адкрытыя задачы, а [ROADMAP](../../ROADMAP.yaml) — доўгатэрміновыя мэты па платформах.
+- **Код:** [`rattle/`](../../rattle/README.md) змяшчае мову, кампілятар і standard library; [`antt/`](../../antt/README.md) — proof checker; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) — stack вэб-праграм. Яго індэкс crate паказвае, што робіць кожны crate і ад чаго залежыць.
+- **Дакументы:** [даведнік мовы](../../rattle/docs/GUIDE.md) у `rattle/docs/`. Каранёвы [`docs/`](../../docs/templates/project-yaml/README.md) захоўвае YAML-шаблоны праекта; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) — інструмент, што генеруе старонкі API.
+- **Стан:** пачніце з [індэкса crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) або [падтрымкі платформ](../../README.md#platform-support), каб даведацца, што працуе цяпер. [PLAN](../../PLAN.yaml) пералічвае бягучыя мэты, [TODO](../../TODO.yaml) — канкрэтныя адкрытыя задачы, а [ROADMAP](../../ROADMAP.yaml) — доўгатэрміновыя мэты па платформах.
 
 ## Паспрабуйце за дзесяць хвілін
 

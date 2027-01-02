@@ -532,6 +532,8 @@ fn has_no_effect(kind: Kind) -> bool
     (kind as u8) < Kind::Store as u8
 }
 
+/// Reports whether `op` must be kept; drops a `Set` whose variable has no `Get`, updates the
+/// last-set position for a kept `Set`, and drops only an unmarked effect-free op.
 #[inline(always)]
 fn is_needed(last_sets: &mut Table<u32>, b: &Builder, op: Op, position: u32, mark: u32) -> bool
     requires {
@@ -571,6 +573,7 @@ fn note_objects(levels: &mut Table<u32>, b: &Builder, op: Op)
     }
 }
 
+/// Raises the level for the frame object behind `pointer` to `level`, if it is a `Frame` op.
 #[inline(always)]
 fn note_object(levels: &mut Table<u32>, b: &Builder, pointer: Value, level: u32)
     requires {
@@ -615,6 +618,7 @@ fn note_use(accesses: &mut Table<Accesses>, b: &Builder, op: Op, mark: u32) -> u
     }
 }
 
+/// Returns true when `op` is a load or store addressed directly from a `Frame` with no index.
 #[inline(always)]
 fn is_based(b: &Builder, op: Op) -> bool
     requires { IsIndexed b.now × ValueExists b.now op.a }
@@ -625,6 +629,8 @@ fn is_based(b: &Builder, op: Op) -> bool
         && matches!(b.at(op.a).kind, Kind::Frame)
 }
 
+/// Records one direct frame access in `accesses`, or marks the object escaping when the access
+/// falls outside its promotable flat range.
 fn note(accesses: &mut Table<Accesses>, b: &Builder, op: Op)
     requires {
         IsIndexed b.now
@@ -653,6 +659,8 @@ fn note(accesses: &mut Table<Accesses>, b: &Builder, op: Op)
     accesses.put(frame.c, noted(it, at, op.width, is_store, is_float, peeks));
 }
 
+/// Checks that an access of `width` bytes at `offset` fits within `size` and the object is
+/// small enough to be promoted as flat bytes.
 #[inline(always)]
 fn is_inside(offset: u64, width: u8, size: u32) -> bool
     ensures { IsTrue result → (offset + width ≤ size) × (size ≤ MAX_FLAT_PROMOTED_BYTES) }
@@ -660,6 +668,8 @@ fn is_inside(offset: u64, width: u8, size: u32) -> bool
     size <= MAX_FLAT_PROMOTED_BYTES && offset <= size as u64 && offset + width as u64 <= size as u64
 }
 
+/// Returns `it` updated for one in-bounds access, recording halved-word, float, peek/load, and
+/// whole-vector-store information while preserving used/escapes/first.
 #[inline(always)]
 fn noted(
     it: Accesses,
@@ -689,7 +699,7 @@ fn noted(
     }
 }
 
-/// What is only taken apart is split once.
+/// Reports whether accesses keep the object in whole-vector form instead of splitting it apart.
 #[inline(always)]
 fn keeps_whole(it: Accesses) -> bool
     ensures { result ≡ keeps_whole it }
@@ -705,6 +715,7 @@ fn is_promoted(it: Accesses, align: u32) -> bool
     it.is_used & !it.escapes & !(it.by_parts & it.is_loaded & (it.stores > 1) & (align >= 32))
 }
 
+/// Creates builder variables for each 8-byte word of a promoted object.
 fn add_cells(b: &mut Builder, it: Accesses, words: u32)
     requires { IsIndexed b.old }
     ensures adds { AddsCells b.old b.new it.halved words }
@@ -716,6 +727,9 @@ fn add_cells(b: &mut Builder, it: Accesses, words: u32)
     }
 }
 
+/// Creates one variable for word `word`, or two 4-byte ones when the word is halved. A variable
+/// is marked float-capable when the object is kept whole, or when a float of that variable's own
+/// size was recorded there (4-byte slots check `singles`, not `doubles`).
 #[inline(always)]
 fn add_word(b: &mut Builder, it: Accesses, word: u32)
     requires { IsIndexed b.old }
@@ -732,6 +746,7 @@ fn add_word(b: &mut Builder, it: Accesses, word: u32)
     }
 }
 
+/// Reports whether an op passes the rebuild filter: marked used (`mark != 0`) or a `Frame`.
 #[inline(always)]
 fn is_built(op: Op, mark: u32) -> bool
     ensures { IsTrue result ↔ (¬ (mark ≡ 0) ⊎ (op.kind ≡ Kind.Frame)) }
@@ -739,6 +754,8 @@ fn is_built(op: Op, mark: u32) -> bool
     mark != 0 || matches!(op.kind, Kind::Frame)
 }
 
+/// Computes the rebuilt address for `old` from `base`, adding its fixed offset and any scaled
+/// index operand.
 #[inline(always)]
 fn locate(b: &mut Builder, old: Op, base: Value, index: Value) -> Address
     requires { IsIndexed b.old × ValueExists b.old base × ValueExists b.old index }

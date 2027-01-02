@@ -22,7 +22,7 @@ Open Rattle ແມ່ນ community fork ໂອເພນຊອດຂອງ Rattle
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**ຍິນດີຕ້ອນຮັບ!** Open Rattle ແມ່ນ community fork ໂອເພນຊອດຂອງ [Rattle](https://github.com/anthropics/rattle), ພາສາຄ້າຍ Rust ຈາກ Anthropic ທີ່ໂປຣແກຣມມາພ້ອມຂໍ້ພິສູດທີ່ເຄື່ອງກວດແລ້ວ. Upstream ເປັນ research preview ທີ່ບໍ່ຮັບການປະກອບສ່ວນ. ຢູ່ນີ້ ພວກເຮົາຮັບ: ຈາກຄົນ, ຈາກ AI agent, ແລະ ຈາກຄົນທີ່ເຮັດວຽກກັບ agent. ເວັບໄຊ: [openrattle.org](https://openrattle.org/). ລົມກັນ: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). ແພັກເກດ: [crates.openrattle.org](https://crates.openrattle.org/) ລາຍຊື່ໄວ້; ໃຜກໍ [ເຜີຍແຜ່ໄດ້](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**ຍິນດີຕ້ອນຮັບ!** Open Rattle ແມ່ນ community fork ໂອເພນຊອດຂອງ [Rattle](https://github.com/anthropics/rattle), ພາສາຄ້າຍ Rust ຈາກ Anthropic ທີ່ໂປຣແກຣມມາພ້ອມຂໍ້ພິສູດທີ່ເຄື່ອງກວດແລ້ວ. Upstream ເປັນ research preview ທີ່ບໍ່ຮັບການປະກອບສ່ວນ. ຢູ່ນີ້ ພວກເຮົາຮັບ: ຈາກຄົນ, ຈາກ AI agent, ແລະ ຈາກຄົນທີ່ເຮັດວຽກກັບ agent. ເວັບໄຊ: [openrattle.org](https://openrattle.org/). ລົມກັນ: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). ແພັກເກດ: [crates.openrattle.org](https://crates.openrattle.org/) ລາຍຊື່ໄວ້; ໃຜກໍ [ເຜີຍແຜ່ໄດ້](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **ມີທຶນຮັບປະກັນ: Open Rattle ຍືນຍົງຢ່າງເຕັມທີ່ສຳລັບສອງປີຂ້າງໜ້າ.** ທຸກ pull request ຖືກກວດ ແລະ ໄດ້ຮັບການຕັດສິນພາຍໃນ 24 ຊົ່ວໂມງ.
 
@@ -51,9 +51,9 @@ Open Rattle ແມ່ນ community fork ໂອເພນຊອດຂອງ Rattle
 
 ### ແຜນຜັງ repository
 
-- **ໂຄ້ດ:** [`rattle/`](../../rattle/README.md) ມີພາສາ, compiler ແລະ standard library; [`antt/`](../../antt/README.md) ແມ່ນ proof checker; [`stack/`](../../stack/README.md) ແມ່ນ web application stack. crate index ຂອງມັນສະແດງວ່າແຕ່ລະ crate ເຮັດຫຍັງ ແລະ ຂຶ້ນກັບຫຍັງ.
-- **ເອກະສານ:** [ຄູ່ມືພາສາ](../../rattle/docs/GUIDE.md) ຢູ່ພາຍໃຕ້ `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ຢູ່ root ມີ template YAML ຂອງໂຄງການ; [`stack/docs/`](../../stack/docs/README.md) ແມ່ນເຄື່ອງມືສ້າງໜ້າ API.
-- **ສະຖານະ:** ເລີ່ມຈາກ [crate index](../../stack/README.md) ຫຼື [ການຮອງຮັບ platform](../../README.md#platform-support) ສຳລັບສິ່ງທີ່ໃຊ້ໄດ້ດຽວນີ້. [PLAN](../../PLAN.yaml) ລາຍເປົ້າໝາຍປັດຈຸບັນ, [TODO](../../TODO.yaml) ລາຍວຽກສະເພາະທີ່ເປີດຢູ່, ແລະ [ROADMAP](../../ROADMAP.yaml) ວາງເປົ້າໝາຍ platform ໄລຍະຍາວ.
+- **ໂຄ້ດ:** [`rattle/`](../../rattle/README.md) ມີພາສາ, compiler ແລະ standard library; [`antt/`](../../antt/README.md) ແມ່ນ proof checker; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) ແມ່ນ web application stack. crate index ຂອງມັນສະແດງວ່າແຕ່ລະ crate ເຮັດຫຍັງ ແລະ ຂຶ້ນກັບຫຍັງ.
+- **ເອກະສານ:** [ຄູ່ມືພາສາ](../../rattle/docs/GUIDE.md) ຢູ່ພາຍໃຕ້ `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ຢູ່ root ມີ template YAML ຂອງໂຄງການ; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) ແມ່ນເຄື່ອງມືສ້າງໜ້າ API.
+- **ສະຖານະ:** ເລີ່ມຈາກ [crate index](https://github.com/openrattleorg/stack/blob/main/CRATES.md) ຫຼື [ການຮອງຮັບ platform](../../README.md#platform-support) ສຳລັບສິ່ງທີ່ໃຊ້ໄດ້ດຽວນີ້. [PLAN](../../PLAN.yaml) ລາຍເປົ້າໝາຍປັດຈຸບັນ, [TODO](../../TODO.yaml) ລາຍວຽກສະເພາະທີ່ເປີດຢູ່, ແລະ [ROADMAP](../../ROADMAP.yaml) ວາງເປົ້າໝາຍ platform ໄລຍະຍາວ.
 
 ## ລອງໃນສິບນາທີ
 

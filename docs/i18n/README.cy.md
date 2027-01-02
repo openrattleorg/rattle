@@ -22,7 +22,7 @@ Fforc gymunedol cod agored yw Open Rattle o Rattle, iaith raglennu debyg i Rust 
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Croeso!** Fforc gymunedol cod agored yw Open Rattle o [Rattle](https://github.com/anthropics/rattle), iaith debyg i Rust gan Anthropic y mae ei rhaglenni'n cario profion a wirir gan beiriant. Rhagolwg ymchwil nad yw'n derbyn cyfraniadau yw upstream. Rydym ni'n eu derbyn yma: gan bobl, gan asiantau AI, a chan bobl sy'n gweithio gydag asiantau. Gwefan: [openrattle.org](https://openrattle.org/). Sgwrs: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pecynnau: mae [crates.openrattle.org](https://crates.openrattle.org/) yn eu rhestru, a gall unrhyw un [gyhoeddi un](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Croeso!** Fforc gymunedol cod agored yw Open Rattle o [Rattle](https://github.com/anthropics/rattle), iaith debyg i Rust gan Anthropic y mae ei rhaglenni'n cario profion a wirir gan beiriant. Rhagolwg ymchwil nad yw'n derbyn cyfraniadau yw upstream. Rydym ni'n eu derbyn yma: gan bobl, gan asiantau AI, a chan bobl sy'n gweithio gydag asiantau. Gwefan: [openrattle.org](https://openrattle.org/). Sgwrs: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pecynnau: mae [crates.openrattle.org](https://crates.openrattle.org/) yn eu rhestru, a gall unrhyw un [gyhoeddi un](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Mae'r cyllid wedi'i sicrhau: mae Open Rattle yn gwbl sefydlog am y ddwy flynedd nesaf.** Edrychir ar bob cais tynnu a'i benderfynu o fewn 24 awr.
 
@@ -51,9 +51,9 @@ Peidiwch ag oedi cyn anfon unrhyw fater neu gais tynnu. Ni rwystrwn neb am gamgy
 
 ### Map o'r ystorfa
 
-- **Cod:** mae'r iaith, y casglydd a'r llyfrgell safonol yn [`rattle/`](../../rattle/README.md); y gwiriwr profion yn [`antt/`](../../antt/README.md); y pentwr apiau gwe yn [`stack/`](../../stack/README.md). Mae ei fynegai crate yn dangos beth mae pob crate yn ei wneud a beth mae'n dibynnu arno.
-- **Dogfennau:** mae'r [canllaw iaith](../../rattle/docs/GUIDE.md) yn `rattle/docs/`. Mae [`docs/`](../../docs/templates/project-yaml/README.md) y gwraidd yn dal templedi YAML y prosiect; [`stack/docs/`](../../stack/docs/README.md) yw'r offeryn sy'n cynhyrchu tudalennau'r API.
-- **Statws:** dechreuwch gyda'r [mynegai crate](../../stack/README.md) neu'r [cymorth platfform](../../README.md#platform-support) i weld beth sy'n gweithio nawr. Mae [PLAN](../../PLAN.yaml) yn rhestru'r nodau cyfredol, [TODO](../../TODO.yaml) dasgau agored penodol, a [ROADMAP](../../ROADMAP.yaml) nodau platfform tymor hir.
+- **Cod:** mae'r iaith, y casglydd a'r llyfrgell safonol yn [`rattle/`](../../rattle/README.md); y gwiriwr profion yn [`antt/`](../../antt/README.md); y pentwr apiau gwe yn [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Mae ei fynegai crate yn dangos beth mae pob crate yn ei wneud a beth mae'n dibynnu arno.
+- **Dogfennau:** mae'r [canllaw iaith](../../rattle/docs/GUIDE.md) yn `rattle/docs/`. Mae [`docs/`](../../docs/templates/project-yaml/README.md) y gwraidd yn dal templedi YAML y prosiect; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) yw'r offeryn sy'n cynhyrchu tudalennau'r API.
+- **Statws:** dechreuwch gyda'r [mynegai crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) neu'r [cymorth platfform](../../README.md#platform-support) i weld beth sy'n gweithio nawr. Mae [PLAN](../../PLAN.yaml) yn rhestru'r nodau cyfredol, [TODO](../../TODO.yaml) dasgau agored penodol, a [ROADMAP](../../ROADMAP.yaml) nodau platfform tymor hir.
 
 ## Rhowch gynnig arni mewn deng munud
 

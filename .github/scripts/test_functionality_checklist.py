@@ -31,9 +31,9 @@ GOOD_YES = """  - id: server-serve
     rust: "hyper"
     openrattle: "Yes"
     origin: fork
-    evidence: [stack/server/src/lib.rs]
-    test_file: stack/server/src/tests.rs
-    test_name: a_panicking_handler_gets_500
+    evidence: [rattle/compiler/antt/src/lib.rt]
+    test_file: rattle/compiler/antt/tests/src/tests.rt
+    test_name: a_true_claim_passes
     achieved_at: 2026-12-20
 """
 
@@ -75,9 +75,9 @@ class Checklist(unittest.TestCase):
             self.assertEqual(len(run(bad)), 1, bad)
 
     def test_a_platforms_test_is_there_and_on_a_finished_row(self):
-        there = "    web_test: stack/ui-web/tests.js::every_standard_event_reaches_the_app\n"
+        there = "    web_test: rattle/compiler/antt/tests/src/tests.rt::a_false_claim_fails_at_its_tactic\n"
         self.assertEqual(run(GOOD_YES + there), [])
-        for bad in (GOOD_NO + there, GOOD_YES + there.replace("every_", "no_"), GOOD_YES + "    macos_test: gone.py::x\n"):
+        for bad in (GOOD_NO + there, GOOD_YES + there.replace("a_false_", "no_"), GOOD_YES + "    macos_test: gone.py::x\n"):
             self.assertEqual(len(run(bad)), 1, bad)
 
     def test_the_real_file_passes(self):
@@ -89,33 +89,41 @@ class Checklist(unittest.TestCase):
         self.assertTrue(any("needs the issue" in p for p in found), found)
 
     def test_yes_whose_test_is_not_there(self):
-        found = run(GOOD_YES.replace("a_panicking_handler_gets_500", "no_such_test") + GOOD_NO)
+        found = run(GOOD_YES.replace("a_true_claim_passes", "no_such_test") + GOOD_NO)
         self.assertTrue(any("does not contain" in p for p in found), found)
 
     def test_yes_whose_test_name_is_only_a_substring_or_helper(self):
-        for name in ("panicking", "exchange_in_steps"):
+        for name in ("true_claim", "axioms_after"):
             with self.subTest(name=name):
-                found = run(GOOD_YES.replace("a_panicking_handler_gets_500", name) + GOOD_NO)
+                found = run(GOOD_YES.replace("a_true_claim_passes", name) + GOOD_NO)
                 self.assertTrue(any("does not contain" in p for p in found), found)
 
     def test_evidence_matches_declarations_and_complete_markers(self):
         cases = (
-            ("test.js", "async function test_result() {}", "test_result", "result"),
-            ("test.py", "def test_result(): pass", "test_result", "result"),
-            ("test.yml", "    runner: ubuntu-24.04-arm", "ubuntu-24.04-arm", "24.04"),
-            ("test.sh", "test $(id -u) -eq 65534", "65534", "5534"),
-            ("test.rs", "#[test]\n// comment\n#[ignore]\nfn test_result() {}", "test_result", "result"),
+            (".js", "async function test_result() {}", "test_result", "result"),
+            (".py", "def test_result(): pass", "test_result", "result"),
+            (".yml", "    runner: ubuntu-24.04-arm", "ubuntu-24.04-arm", "24.04"),
+            (".sh", "test $(id -u) -eq 65534", "65534", "5534"),
+            (".rs", "#[test]\n// comment\n#[ignore]\nfn test_result() {}", "test_result", "result"),
         )
         with TemporaryDirectory() as directory:
-            for filename, source, full, partial in cases:
-                with self.subTest(filename=filename):
-                    path = Path(directory) / filename
+            for ending, source, full, partial in cases:
+                with self.subTest(ending=ending):
+                    path = Path(directory) / f"sample{ending}"
                     path.write_text(source, encoding="utf-8")
                     self.assertTrue(fc.contains_test(path, full))
                     self.assertFalse(fc.contains_test(path, partial))
 
+    def test_a_path_of_the_libraries_is_looked_at_only_where_they_are(self):
+        # They have a repository of their own, whose CI lays them into stack/ and runs this check.
+        rows = GOOD_YES.replace("rattle/compiler/antt/", "stack/gone/") + "    web_test: stack/gone/tests.js::it\n"
+        meta, parsed = fc.parse(HEAD + rows)
+        ours = {path for path in fc.tracked() if not path.startswith("stack/")}
+        self.assertEqual(fc.problems(meta, parsed, ours), [])
+        self.assertEqual(len(fc.problems(meta, parsed, ours | {"stack/README.md"})), 3)
+
     def test_yes_with_missing_evidence(self):
-        found = run(GOOD_YES.replace("stack/server/src/lib.rs", "stack/server/src/gone.rs") + GOOD_NO)
+        found = run(GOOD_YES.replace("rattle/compiler/antt/src/lib.rt", "rattle/compiler/antt/src/gone.rt") + GOOD_NO)
         self.assertTrue(any("not a tracked" in p for p in found), found)
 
     def test_fork_yes_without_date(self):

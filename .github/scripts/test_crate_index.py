@@ -4,7 +4,7 @@
 The archive part (V4 to V6, from `ZIP_CASES` on) builds its hostile zips here from bytes, and fakes the network.
 
 The vectors are files in crate_index_vectors/ (see its README.md): this test is one reader of them, and
-stack/cargo-rattle will be another. Each vector runs twice, on trees in memory and on folders on disk.
+tools/cargo-rattle will be another. Each vector runs twice, on trees in memory and on folders on disk.
 """
 import ast
 import contextlib

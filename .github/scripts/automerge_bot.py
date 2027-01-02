@@ -8,7 +8,7 @@ never runs a file from one. The decisions are automerge_gate.py's; this file
 only gathers the inputs and acts on the verdicts.
 
 Usage: automerge_bot.py approve-ci | boxes | merge | reconcile | hold
-Environment: GH_REPO (owner/name), AUTOMERGE (`on` to act), DRY_RUN (`true`
+Environment: EVENT (what started the run), GH_REPO (owner/name), AUTOMERGE (`on` to act), DRY_RUN (`true`
 to only report), GITHUB_STEP_SUMMARY (optional).
 """
 import datetime as dt
@@ -231,6 +231,23 @@ def queue_merged(number, bodies):
     return by_bot and any(merge_queue.tried([b]).get(pr["head"]["sha"]) for b in notes)
 
 
+def merged_by_people(numbers):
+    """Which of these merged pull requests a person merged, asked fifty at a time.
+
+    One whose merger GitHub doesn't say isn't among them: its comments are read.
+    """
+    owner, name = REPO.split("/")
+    people = set()
+    for start in range(0, len(numbers), 50):
+        asked = " ".join(f"p{n}: pullRequest(number: {n}) {{ mergedBy {{ __typename }} }}" for n in numbers[start:start + 50])
+        answer = gh("graphql", "-f", "query=query($owner: String!, $name: String!) "
+                    f"{{ repository(owner: $owner, name: $name) {{ {asked} }} }}",
+                    "-f", f"owner={owner}", "-f", f"name={name}")["data"]["repository"]
+        people |= {int(key[1:]) for key, pr in answer.items()
+                   if ((pr or {}).get("mergedBy") or {}).get("__typename") == "User"}
+    return people
+
+
 def merges_today(owed=None):
     """(per-author counts, total) of the bot's merges in the last 24 hours.
 
@@ -259,7 +276,11 @@ def merges_today(owed=None):
             # and the caps would let too many merges through.
             raise SearchIncomplete(f"page {page} of the search answer is incomplete")
         items = found.get("items", [])
+        # Most merges are a person's, and reading the comments of each took two minutes of every pass.
+        people = merged_by_people([item["number"] for item in items])
         for item in items:
+            if item["number"] in people:
+                continue
             # Only the bot's own marker counts: anyone can paste the text, and
             # pasted copies would use up the caps and stall the bot.
             bodies = [c.get("body") or "" for c in bot_comments(item["number"])]
@@ -576,12 +597,10 @@ def broken_by_merge(head):
 def dispatch_main_gates(paths):
     """A merge by GITHUB_TOKEN starts no push runs; start main's gates by hand."""
     wanted = ["antt.yml"]
-    if any(p.startswith("antt/") for p in paths):
+    if needs_landing(p for p in paths if p.startswith("antt/")):   # (the same code of AnTT, and the paths of platforms.yml)
         wanted.append("platforms.yml")
     if needs_landing(paths):
         wanted.append("landing.yml")
-    if any(p.startswith("stack/") for p in paths):
-        wanted.append("stack-cloud.yml")
     for wf in wanted:
         subprocess.run(["gh", "workflow", "run", wf, "--ref", "main"], check=True)
 
@@ -702,6 +721,18 @@ def tell_holds():
         after = page["pageInfo"]["endCursor"]
 
 
+def whole_pass_due():
+    """Whether no whole pass has run or waits to run since an hour ago.
+
+    The schedule alone is not enough: GitHub starts it every few hours, and a pass that
+    waits is cancelled when a newer one comes to wait behind the same running one.
+    """
+    return not any(run["conclusion"] not in ("cancelled", "skipped")
+                   for event in ("schedule", "workflow_dispatch")
+                   for run in gh(f"repos/{REPO}/actions/workflows/automerge.yml/runs?event={event}"
+                                 f"&created=%3E{since(1)}&per_page=30")["workflow_runs"])
+
+
 def checklist_stale():
     git("fetch", "--quiet", "origin", "main")
     fresh = regenerate()
@@ -709,6 +740,14 @@ def checklist_stale():
 
 
 def merge():
+    """One pass over the open pull requests.
+
+    A finished gate run starts a quick one: only those whose checks have all passed are judged,
+    since none of the others can merge. All of them, and not just the one whose run finished: a
+    pass that waits is cancelled by the next, and its pull request would be forgotten. What the
+    bot tells the authors of the others comes with the whole pass, about once an hour.
+    """
+    quick = os.environ.get("EVENT") == "workflow_run"
     git("fetch", "--quiet", "origin", "main")
     ctx = base_context()
     policy = ctx["policy"]
@@ -758,6 +797,10 @@ def merge():
             rows.append((number, "wait", ["next run"]))
             continue
         try:
+            # Judged as if no landing gate were needed; the gate asks again with the files at hand.
+            if quick and G.checks_reasons(head_checks(raw["head"]["sha"]), []):
+                rows.append((number, "wait", ["ci"]))
+                continue
             facts = pr_facts(raw)
         except subprocess.CalledProcessError as e:
             rows.append((number, "hold", ["unreadable"]))
@@ -831,6 +874,9 @@ def merge():
         # GitHub needs some seconds to build the commit; what is not there by then starts on the next pass.
         time.sleep(QUEUE_SETTLE)
         start_queued(queue_entries())
+    if quick and acting() and whole_pass_due():
+        log("merge: an hour without a whole pass, so one is started")
+        subprocess.run(["gh", "workflow", "run", "automerge.yml", "--ref", "main", "-f", "dry_run=false"], check=True)
     return 1 if refused else 0
 
 

@@ -8,7 +8,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import flaky_tests
 import free_ports
 import functionality_checklist
 import md_links
@@ -32,8 +31,8 @@ class Some(unittest.TestCase):
 
     def test_an_empty_list_ends_the_check_with_a_failure(self):
         with self.assertRaises(SystemExit) as ended:
-            subjects.some("a-check", "source files of stack/", [])
-        self.assertIn("a-check: found 0 source files of stack/, and needs 1 or more", str(ended.exception))
+            subjects.some("a-check", "source files of rattle/", [])
+        self.assertIn("a-check: found 0 source files of rattle/, and needs 1 or more", str(ended.exception))
         # (a text is printed and gives status 1; a number or None would not)
         self.assertIsInstance(ended.exception.code, str)
 
@@ -127,18 +126,13 @@ class Checks(unittest.TestCase):
         subprocess.run(["git", "add", "."], cwd=root, check=True)
         return root
 
-    def test_flaky_tests_with_no_source_file(self):
-        with mock.patch.object(flaky_tests, "ROOT", self.tree("stack/a/notes.md")):
-            self.ends("flaky-tests: found 0 tracked source files of stack/", flaky_tests.main, [])
-
     def test_free_ports_with_no_source_file(self):
-        with mock.patch.object(free_ports, "ROOT", self.tree("stack/a/notes.md")):
+        with mock.patch.object(free_ports, "ROOT", self.tree("a/notes.md")):
             self.ends("free-ports: found 0 tracked source files", free_ports.main, [])
 
     def test_a_check_of_named_files_looks_for_none(self):
-        for check in (flaky_tests, free_ports):
-            with mock.patch.object(check, "ROOT", self.tree("notes.md")):
-                self.assertEqual(check.main(["a file that is gone.rt"]), 0)
+        with mock.patch.object(free_ports, "ROOT", self.tree("notes.md")):
+            self.assertEqual(free_ports.main(["a file that is gone.rs"]), 0)
 
     def test_functionality_checklist_with_no_rows(self):
         root = self.tree(functionality_checklist.NAME)
@@ -158,7 +152,7 @@ class Checks(unittest.TestCase):
     def test_naming_with_no_name(self):
         with mock.patch.object(naming, "tracked", return_value=["README.md"]), \
                 mock.patch.object(naming, "check", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
-            self.ends("naming: found 0 names of stack/ folders", naming.main, [])
+            self.ends("naming: found 0 names of rattle/bazel files", naming.main, [])
 
     def test_rattle_refs_with_no_build_file(self):
         tree = rattle_refs.Tree(["rattle/README.md"], {}, lambda path: "")

@@ -111,6 +111,161 @@ class Admit(unittest.TestCase):
         self.assertTrue(S.admit(9, "ann", False, [run(9, "ann")] * 3, L)[0])
 
 
+def says(wide):
+    """The jobs of a run that decided (True or False), or has not yet (None)."""
+    said = {True: ("completed", "success"), False: ("completed", "skipped"), None: ("queued", None)}[wide]
+    return [{"name": "does this touch antt", "status": "in_progress", "labels": ["ubuntu-latest"],
+             "steps": [{"name": S.ADMIT_STEP, "status": "completed", "conclusion": "success"},
+                       {"name": S.WIDE_STEP, "status": said[0], "conclusion": said[1]}]}]
+
+
+class Wide(Quiet):
+    """A run with many parts takes idle machines, and all runs together stay within the slots."""
+    W = dict(LIMITS, pr_runs=15, slots=40, long_jobs=2, long_jobs_idle=4, matrix_parallel=2, wide_parallel=6,
+             wide_runs=3, wide_while=5)
+
+    def ask(self, others, jobs=None, parts=18, **limits):
+        jobs = jobs or {}
+        return S.widen(9, parts, [*others, run(9)], lambda id: jobs.get(id, says(False)), dict(self.W, **limits), NOW)[0]
+
+    def test_only_a_run_with_many_parts_while_few_are_going(self):
+        four = [run(n) for n in (1, 2, 3, 14)]
+        self.assertTrue(self.ask(four))
+        self.assertFalse(self.ask(four, parts=2))
+        self.assertFalse(self.ask([*four, run(15)]))
+        # A finished run holds nothing.
+        self.assertTrue(self.ask([*four, done(15, "success")]))
+        self.assertFalse(self.ask([], wide_runs=0))
+
+    def test_no_more_wide_runs_than_the_budget(self):
+        four = [run(n) for n in (1, 2, 3, 14)]
+        self.assertTrue(self.ask(four, {1: says(True), 2: says(True)}))
+        self.assertFalse(self.ask(four, {1: says(True), 2: says(True), 14: says(True)}))
+
+    def test_runs_that_decide_at_once_never_take_more_than_there_is(self):
+        """Four runs look and then say what they decided, in each order in which those eight steps can happen."""
+        ids = (1, 2, 3, 4)
+        runs = [run(n, age=0) for n in ids]
+
+        def orders(left, looked=()):
+            if not left and not looked:
+                yield ()
+            for n in left:
+                for rest in orders(left - {n}, (*looked, n)):
+                    yield ((n, "looks"), *rest)
+            for n in looked:
+                for rest in orders(left, tuple(x for x in looked if x != n)):
+                    yield ((n, "says"), *rest)
+
+        for most in (1, 2):
+            limits, seen = dict(self.W, wide_runs=most), set()
+            for order in orders(frozenset(ids)):
+                decided, said = {}, {}
+                for n, step in order:
+                    if step == "looks":
+                        decided[n] = S.widen(n, 18, runs, lambda id: says(said.get(id)), limits, NOW)[0]
+                    else:
+                        said[n] = decided[n]
+                seen.add(sum(decided.values()))
+                self.assertLessEqual(sum(decided.values()), most, order)
+            self.assertIn(most, seen)
+
+    def test_a_run_says_what_it_decided_by_one_step(self):
+        self.assertIs(S.decided(says(True)), True)
+        self.assertIs(S.decided(says(False)), False)
+        self.assertIsNone(S.decided(says(None)))
+        # It waits for its first machine.
+        self.assertIsNone(S.decided([LINUX]))
+        # A run of a workflow without the step.
+        self.assertIs(S.decided([{"status": "completed", "steps": [{"name": S.ADMIT_STEP, "status": "completed"}]}]), False)
+
+    def test_all_runs_together_stay_within_the_slots(self):
+        for limits in (self.W, LIMITS):
+            more = limits["wide_parallel"] - limits["matrix_parallel"]
+            for wide in range(limits["wide_runs"] + 1):
+                runs = S.places(limits, wide)
+                self.assertLessEqual(runs * limits["matrix_parallel"] + wide * more + limits["long_jobs_idle"], limits["slots"])
+                self.assertGreaterEqual(runs, limits["wide_while"])
+        self.assertEqual([S.places(self.W, n) for n in range(4)], [15, 15, 14, 12])
+
+    def test_wide_runs_leave_fewer_slots(self):
+        going = [run(n, f"u{n}") for n in range(-12, 0)]
+        self.assertTrue(S.admit(9, "ann", False, going, self.W)[0])
+        self.assertTrue(S.admit(9, "ann", False, going, self.W, wide=2)[0])
+        self.assertFalse(S.admit(9, "ann", False, going, self.W, wide=3)[0])
+
+    def test_the_pump_leaves_the_machines_of_wide_runs(self):
+        going = [run(n, f"u{n}", sha=f"s{n}") for n in range(-12, 0)]
+        cands = S.waiting([pr(1, "a")], [done(1, "cancelled", sha="a")], self.W)
+        for wide, started in ((0, 1), (3, 0)):
+            self.assertEqual(len(S.fair(cands, going, set(), self.W, lambda r: True, 9, wide=wide)), started)
+
+    def test_a_run_that_has_not_decided_counts_until_it_cannot_take_more(self):
+        young, old = [run(n, age=1) for n in (1, 2)], [run(n, age=30) for n in range(11, 17)]
+        none = lambda id: says(None if id < 10 else False)  # noqa: E731
+        self.assertEqual(S.maybe_wide(young, none, self.W, NOW), 2)
+        self.assertEqual(S.maybe_wide(young + old[:5], none, self.W, NOW), 2)
+        # Six runs have been going for longer than a decision takes to show: whoever looked since saw them.
+        self.assertEqual(S.maybe_wide(young + old, none, self.W, NOW), 0)
+        # A run that was started again is as old as its newest attempt.
+        again = [dict(r, run_started_at=ago(1)) for r in old]
+        self.assertEqual(S.maybe_wide(young + again, none, self.W, NOW), 2)
+        # One whose jobs can't be read always counts, and so does one that said yes.
+        self.assertEqual(S.maybe_wide(old, lambda id: [] if id == 11 else says(False), self.W, NOW), 1)
+        self.assertEqual(S.maybe_wide(old, lambda id: says(id == 11), self.W, NOW), 1)
+
+    def test_many_runs_that_start_at_once_leave_no_slot_empty(self):
+        # Eight runs have not decided. At most wide_runs of them will be wide, so no more machines are kept for them.
+        eight = [run(n, age=1) for n in range(21, 29)]
+        for most in (3, 1, 0):
+            limits = dict(self.W, wide_runs=most)
+            self.assertEqual(S.maybe_wide(eight, lambda id: says(None), limits, NOW), most)
+            self.assertEqual(S.maybe_wide(eight, lambda id: [], limits, NOW), most)
+        # The limit was lowered: a run that is wide already still holds its machines.
+        self.assertEqual(S.maybe_wide(eight, lambda id: says(True if id < 23 else None), dict(self.W, wide_runs=1), NOW), 2)
+        # Switched off, the pump starts as many as it did before there were wide runs.
+        off = dict(self.W, wide_runs=0)
+        cands = S.waiting([pr(n, f"c{n}", f"p{n}") for n in range(1, 7)], [done(n, "cancelled", sha=f"c{n}") for n in range(1, 7)], off)
+        wide = S.maybe_wide(eight, lambda id: says(None), off, NOW)
+        self.assertEqual(len(S.fair(cands, eight, set(), off, lambda r: True, 9, wide=wide)),
+                         len(S.fair(cands, eight, set(), off, lambda r: True, 9)))
+
+    def step(self, api, **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            code = S.widen_main(dict({"GH_REPO": "o/r", "GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "2",
+                                      "GITHUB_OUTPUT": str(out), "PARTS": "[1,2,3]"}, **env), api, NOW)
+            return code, out.read_text() if out.exists() else ""
+
+    def test_the_step_names_its_attempt_and_stays_narrow_without_an_answer(self):
+        def alone(path, *args, check=True):
+            return {"workflow_runs": [run(9)] if path.endswith("&page=1") else []}
+
+        def broken(*args, **kw):
+            raise RuntimeError("HTTP 502")
+        self.assertEqual(self.step(alone), (0, "wide=2\n"))
+        self.assertEqual(self.step(alone, PARTS="[1,2]"), (0, ""))
+        self.assertEqual(self.step(broken), (0, ""))
+        self.assertEqual(self.step(alone, PARTS=""), (0, ""))
+
+    def test_a_run_that_cannot_be_wide_asks_for_next_to_nothing(self):
+        for parts, going, reads in (("[1,2]", 0, 0), ("[1,2,3]", 6, 1), ("[1,2,3]", 0, 3)):
+            asked = []
+
+            def api(path, *args, check=True):
+                asked.append(path)
+                return {"workflow_runs": [run(n) for n in range(10, 10 + going)]}
+            self.step(api, PARTS=parts)
+            self.assertEqual(len(asked), reads)
+
+    def test_other_runs_whose_jobs_cannot_be_read_count_as_wide(self):
+        def api(path, *args, check=True):
+            if "/jobs" in path:
+                return None
+            return {"workflow_runs": [run(n) for n in (1, 2, 3, 9)] if path.endswith("&page=1") else []}
+        self.assertEqual(self.step(api), (0, ""))
+
+
 class AdmitStep(Quiet):
     def env(self, tmp, **kw):
         event = Path(tmp) / "event.json"
@@ -153,6 +308,18 @@ class AdmitStep(Quiet):
         self.assertFalse(self.admitted([OVER]))
         # The label says what a job runs on, not its name.
         self.assertFalse(self.admitted([dict(LINUX, name=MAC["name"])]))
+
+    def test_the_step_leaves_the_machines_of_wide_runs(self):
+        fits = S.places(LIMITS, LIMITS["wide_runs"])
+        self.assertLess(fits, LIMITS["pr_runs"])
+        for wide, let_in in ((LIMITS["wide_runs"], False), (0, True)):
+            def api(path, *args, check=True):
+                if "/jobs" in path:
+                    return {"jobs": says(int(path.split("/runs/-")[1].split("/")[0]) <= wide)}
+                return {"workflow_runs": [run(-n, "bob", age=60) for n in range(1, fits + 1)]}
+            limits = dict(LIMITS, author_runs=LIMITS["pr_runs"])
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(S, "load_budget", lambda text: (limits, KINDS)):
+                self.assertEqual(S.admit_main(self.env(tmp), api) == 0, let_in)
 
     def test_a_run_whose_jobs_cannot_be_read_takes_a_slot(self):
         self.assertFalse(self.admitted(None))
@@ -374,6 +541,24 @@ class Pump(unittest.TestCase):
         self.assertTrue(started([dict(MAC, status="in_progress"), CI_OK]))
         self.assertFalse(started([MAC, LINUX]))
         self.assertFalse(started(None))
+
+    def test_a_pass_of_the_pump_counts_the_wide_runs(self):
+        """Twelve runs are going and one waits: beside three wide ones it has to wait on."""
+        going = [run(n, f"u{n}", sha=f"g{n}") for n in range(1, 13)]
+        for wide, starts in ((3, False), (2, True)):
+            def api(path, *args, check=True):
+                if "/pulls/" in path:
+                    return {"mergeable": True, "head": {"sha": "f"}}
+                if "/pulls?" in path:
+                    return [pr(20, "f")]
+                if "/jobs?" in path:
+                    return {"jobs": says(int(path.split("/runs/")[1].split("/")[0]) <= wide)}
+                waits = done(20, "cancelled", who="flo", sha="f")
+                return {"workflow_runs": going + [waits] if S.TESTS in path and path.endswith("&page=1") else []}
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(S, "load_budget", lambda text: (Wide.W, KINDS)):
+                S.pump("o/r", True, now=NOW, api=api)
+            self.assertEqual("starting the tests of #20" in out.getvalue(), starts)
 
     def started(self, conflicting=(), refused=()):
         """The pull requests whose tests one pass of the pump asks GitHub to start; two slots are free."""
@@ -1076,6 +1261,32 @@ class Budget(unittest.TestCase):
                 "x.yml: the matrix of job `stack` needs `max-parallel` of at most "
                 f"{LIMITS['matrix_parallel']}, or one push takes "
                 "a machine for every part at once"])
+
+    def test_a_matrix_takes_idle_machines_only_if_the_run_asks_and_says_so(self):
+        line = "      max-parallel: ${{{{ needs.changes.outputs.stack_wide == github.run_attempt && {} || {} }}}}\n"
+        wide, narrow = LIMITS["wide_parallel"], LIMITS["matrix_parallel"]
+        ask = '        run: python3 -B "$RUNNER_TEMP/slots/scripts/ci_slots.py" widen\n'
+        say = f"      - name: {S.WIDE_STEP}\n        if: steps.width.outputs.wide\n        run: echo\n"
+        good = GOOD_TESTS.replace("      max-parallel: 2\n", line.format(wide, narrow)) \
+            .replace("      - uses: actions/checkout@v7\n", "      - uses: actions/checkout@v7\n      - id: width\n" + ask + say)
+        self.assertEqual(self.problems(good, "tests"), [])
+        for missing in (ask, say):
+            self.assertEqual(len(self.problems(good.replace(missing, ""), "tests")), 1, missing)
+        # A step that never runs hides every wide run.
+        self.assertEqual(len(self.problems(good.replace("if: steps.width.outputs.wide\n", "if: false\n"), "tests")), 1)
+        for more in ((wide + 1, narrow), (wide, narrow + 1)):
+            self.assertEqual(len(self.problems(good.replace(line.format(wide, narrow), line.format(*more)), "tests")), 1, more)
+        # An answer of an earlier attempt is not this one's.
+        self.assertEqual(len(self.problems(good.replace(" == github.run_attempt", ""), "tests")), 1)
+
+    def test_a_budget_with_too_many_wide_runs_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            budget = Path(tmp) / "ci-budget.yaml"
+            for old, new, fits in (("wide_runs: 1\n", "wide_runs: 0\n", True), ("wide_runs: 1\n", "wide_runs: 8\n", False)):
+                text = S.BUDGET.read_text()
+                self.assertIn(old, text)
+                budget.write_text(text.replace(old, new))
+                self.assertEqual(not any("too few other test runs" in p for p in S.check(WF, budget)), fits)
 
     def test_a_long_job_cannot_hide_in_the_tests(self):
         long = GOOD_TESTS + "  landing:\n    needs: changes\n    timeout-minutes: 350\n"

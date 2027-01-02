@@ -10,7 +10,6 @@ that part is empty, nobody changed or removed anything, and both additions
 stay, the branch's first. If one place is not like that, the file is left as it
 was and the exit code is 1: a person decides.
 
-The order may still be wrong (stack/test.sh wants a crate after those it uses).
 CI runs on the result before anything merges.
 """
 
@@ -18,7 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-LISTS = ("NAMING.yaml", "stack/README.md", "stack/test.sh", "stack/controls.py")
+LISTS = ("NAMING.yaml",)
 OURS, BASE, THEIRS, END = "<<<<<<<", "|||||||", "=======", ">>>>>>>"
 
 

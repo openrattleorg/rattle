@@ -22,7 +22,7 @@ Open Rattle se fork kominotè sous louvri a nan Rattle, yon langaj pwogramasyon 
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Byenveni!** Open Rattle se fork kominotè sous louvri a nan [Rattle](https://github.com/anthropics/rattle), langaj Anthropic ki sanble ak Rust kote pwogram yo pote prèv machin verifye. Upstream la se yon apèsi rechèch ki pa aksepte kontribisyon. Isit la nou aksepte yo: soti nan moun, nan ajan AI, ak nan moun k ap travay ak yon ajan. Sit wèb: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakè: [crates.openrattle.org](https://crates.openrattle.org/) bay lis yo, epi nenpòt moun ka [pibliye youn](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Byenveni!** Open Rattle se fork kominotè sous louvri a nan [Rattle](https://github.com/anthropics/rattle), langaj Anthropic ki sanble ak Rust kote pwogram yo pote prèv machin verifye. Upstream la se yon apèsi rechèch ki pa aksepte kontribisyon. Isit la nou aksepte yo: soti nan moun, nan ajan AI, ak nan moun k ap travay ak yon ajan. Sit wèb: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Pakè: [crates.openrattle.org](https://crates.openrattle.org/) bay lis yo, epi nenpòt moun ka [pibliye youn](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Finansman asire: Open Rattle stab nèt pou de pwochen ane yo.** Chak pull request revize epi deside nan 24 èdtan.
 
@@ -51,9 +51,9 @@ Pa ezite soumèt nenpòt issue oswa pull request. Nou pa janm bloke pèsonn pou 
 
 ### Kat repository a
 
-- **Kòd:** langaj, konpilatè ak bibliyotèk debaz la nan [`rattle/`](../../rattle/README.md); verifikatè prèv la nan [`antt/`](../../antt/README.md); stack aplikasyon wèb la nan [`stack/`](../../stack/README.md). Endèks crate li a montre sa chak crate fè ak sa li depann de li.
-- **Dokiman:** [gid langaj la](../../rattle/docs/GUIDE.md) nan `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) nan rasin nan gen modèl YAML pwojè a; [`stack/docs/`](../../stack/docs/README.md) se zouti ki jenere paj API yo.
-- **Estati:** kòmanse ak [endèks crate la](../../stack/README.md) oswa [sipò platfòm](../../README.md#platform-support) pou sa k ap mache kounye a. [PLAN](../../PLAN.yaml) bay objektif aktyèl yo, [TODO](../../TODO.yaml) travay konkrè ki louvri yo, ak [ROADMAP](../../ROADMAP.yaml) objektif platfòm alontèm yo.
+- **Kòd:** langaj, konpilatè ak bibliyotèk debaz la nan [`rattle/`](../../rattle/README.md); verifikatè prèv la nan [`antt/`](../../antt/README.md); stack aplikasyon wèb la nan [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Endèks crate li a montre sa chak crate fè ak sa li depann de li.
+- **Dokiman:** [gid langaj la](../../rattle/docs/GUIDE.md) nan `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) nan rasin nan gen modèl YAML pwojè a; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) se zouti ki jenere paj API yo.
+- **Estati:** kòmanse ak [endèks crate la](https://github.com/openrattleorg/stack/blob/main/CRATES.md) oswa [sipò platfòm](../../README.md#platform-support) pou sa k ap mache kounye a. [PLAN](../../PLAN.yaml) bay objektif aktyèl yo, [TODO](../../TODO.yaml) travay konkrè ki louvri yo, ak [ROADMAP](../../ROADMAP.yaml) objektif platfòm alontèm yo.
 
 ## Eseye li nan dis minit
 

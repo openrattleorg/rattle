@@ -6,7 +6,7 @@
     python3 tools/check.py            # everything your change needs
     python3 tools/check.py --quick    # only the repo checks, a few minutes
     python3 tools/check.py --shell-syntax   # only parse tracked shell scripts, offline
-    python3 tools/check.py --before-ci   # only what CI does not run for your pull request, and the repo checks
+    python3 tools/check.py --before-ci   # only the quick checks, and what CI does not run for your pull request
     python3 tools/check.py --list     # name the steps, run nothing
     python3 tools/check.py --merge-of COMMIT   # HEAD is COMMIT merged with main: name COMMIT in the result
 
@@ -18,7 +18,8 @@ When everything passed it prints one ticked line. Put it in the pull request's
 description: without it CI starts no long job and nothing merges (pr_box.py).
 
 --before-ci leaves out each step that a job behind `ci-ok` runs on the pull
-request (test_check.py compares the two), and its line says so. A failure in
+request (test_check.py compares the two), and its line says so. The quick checks
+of the whole tree stay in, though CI has them too: they take seconds. A failure in
 one of those then shows on the pull request and not here.
 
 A step that cannot run on this machine (no Chrome, no bash on Windows) is
@@ -45,15 +46,12 @@ PY = [sys.executable, "-B"]
 sys.path.insert(0, str(ROOT / SCRIPTS))
 import pr_box  # noqa: E402  (the lines for the description)
 import repo_tests  # noqa: E402  (which unit tests of the repo checks a change runs, and whose planted bugs)
-import rattle_compiler  # noqa: E402  (which systems have a Rattle compiler)
-from stack_scope import EXTERNAL_INPUTS  # noqa: E402  (inputs outside stack/)
 import tree_checks  # noqa: E402  (the list of the quick checks)
 # Their tests need more memory or time than a check before each push should
 # take, and no required job runs them.
 LONG_TESTS = {"antt", "antt-elab"}
 # How much of a failed step's output is shown: its end, and before that the lines that name what failed.
 END, NAMED = 40, 30
-# (stack/controls.py says on the lines after its FAIL what went wrong, and what the tests that failed said)
 NAMES_A_FAILURE = re.compile(r"(FAIL|ERROR|FAILED|MISSED)\b|error(\[\w+\])?:|test .* \.\.\. FAILED$"
                              r"|\s+(errored|undetected): |\S+ said:$|thread '.*' .*panicked at ")
 SHELL_SHEBANG = re.compile(rb"^#![ \t]*(?:(?:/usr|/usr/local)?/bin/|/usr/bin/env[ \t]+(?:-S[ \t]*)?)(bash|sh)(?=[ \t\r]|$)")
@@ -129,11 +127,11 @@ def repo_steps(base, upstream, files):
     tree = [Step(c.name, tree_checks.command(c, base, upstream), missing=tree_checks.missing(c, upstream))
             for c in tree_checks.CHECKS if not c.warns]
     steps = tree + [
-        Step("unit tests of the repo checks", script("repo_tests.py", "run", *scope["repo_tests"].split())),
+        Step("unit tests of the repo checks", script("repo_tests.py", "run", *scope["repo_tests"].split()), job="repo-tests"),
         Step("no key or token in a commit", script("no_secrets.py", base, "HEAD")),
     ]
     if scope["repo_controls"] != repo_tests.NONE:
-        steps.append(Step("planted CI bugs are caught", script("ci_controls.py", *scope["repo_controls"].split())))
+        steps.append(Step("planted CI bugs are caught", script("ci_controls.py", *scope["repo_controls"].split()), job="repo-tests"))
     return steps
 
 
@@ -166,46 +164,6 @@ def antt_steps(files):
     return steps
 
 
-def has_compiler():
-    """Whether stack/test.sh gets a Rattle compiler here (stack/compiler.sh)."""
-    try:
-        return bool(os.environ.get("STACK_RATTLE") or rattle_compiler.compiler_for(
-            rattle_compiler.load(), platform.system(), platform.machine()))
-    except rattle_compiler.Refused:
-        return False
-
-
-def has_chrome():
-    return bool(os.environ.get("CHROME")) or any(shutil.which(n) for n in (
-        "google-chrome", "chromium", "chromium-browser", "chrome",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
-
-
-def stack_scope(files, base):
-    """What the change can break in stack/, as antt.yml's `changes` job asks it."""
-    said = subprocess.run(script("stack_scope.py", "--base", base), cwd=ROOT, input="\n".join(files) + "\n",
-                          capture_output=True, text=True, check=True).stdout
-    return dict(line.split("=", 1) for line in said.splitlines() if "=" in line)
-
-
-def stack_steps(files, base):
-    scope = stack_scope(files, base)
-    crates = scope["stack_crates"].split()
-    rattle = None if has_compiler() else "there is no Rattle compiler for this system yet; --before-ci leaves it to the pull request's CI"
-    bash = None if shutil.which("bash") else "test.sh needs bash (Git for Windows has one)"
-    web = None if has_chrome() else "no Chrome or Chromium found; set CHROME to one"
-    steps = [Step("stack crate tests", ["bash", "stack/test.sh", *crates], missing=rattle or bash, job="stack-rattle")]
-    if scope["stack_controls"] == "true":
-        steps.append(Step("planted stack bugs are caught", PY + ["stack/controls.py", *crates], missing=rattle or bash,
-                          job="stack"))
-    steps.append(Step("cargo rattle", PY + ["-m", "unittest", "discover", "-s", "stack/cargo-rattle/tests"], job="stack"))
-    steps.append(Step("Node.js tests", ["node", "--test", "stack/*/test_*.mjs"],
-                      missing=None if shutil.which("node") else "the JavaScript tests need Node.js", job="stack"))
-    if browser := scope["stack_browser"].split():
-        steps.append(Step("browser tests", script("stack_browser.py", *browser), missing=rattle or web, job="stack"))
-    return steps
-
-
 def steps_for(files, base, upstream, quick=False):
     """What a pull request changing `files` must pass."""
     steps = repo_steps(base, upstream, files)
@@ -214,9 +172,8 @@ def steps_for(files, base, upstream, quick=False):
     ci = ".github/workflows/antt.yml" in files
     if ci or any(f.startswith("antt/") for f in files):
         steps += antt_steps(files)
-    if (ci or any(f"{SCRIPTS}/{own}" in files for own in ("stack_scope.py", "stack_browser.py", "subjects.py"))
-            or any(f.startswith("stack/") or f in EXTERNAL_INPUTS for f in files)):
-        steps += stack_steps(files, base)
+    if ci or any(f.startswith("tools/cargo-rattle/") or f == "tools/rattle-std.sh" for f in files):
+        steps.append(Step("cargo rattle", PY + ["-m", "unittest", "discover", "-s", "tools/cargo-rattle/tests"], job="cargo-rattle"))
     return steps
 
 

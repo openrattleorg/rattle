@@ -2,7 +2,7 @@
 
 Proofs about the curve P-256 on top of this Mathlib. They show that the polynomials in
 [`Formulas.antt`](src/Formulas.antt), the complete formulas of Renes, Costello and Batina for a = -3, are the group law
-that Mathlib has for this curve. [`stack/crypto`](../../../stack/crypto/README.md) adds and doubles points by those
+that Mathlib has for this curve. [`stack/crypto`](https://github.com/openrattleorg/stack/blob/main/crypto/README.md) adds and doubles points by those
 formulas. That its code returns these polynomials is not proved here. Nothing in `stack/crypto` imports these proofs.
 
 The two theorems are `sum` and `double` in [`P256.antt`](src/P256.antt). `Stands b X Y Z P` says that (X : Y : Z) are

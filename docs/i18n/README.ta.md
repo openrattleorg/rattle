@@ -22,7 +22,7 @@ Open Rattle என்பது Rattle இன் திறந்த மூலச�
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**வரவேற்கிறோம்!** Open Rattle என்பது [Rattle](https://github.com/anthropics/rattle) இன் திறந்த மூலச் சமூகக் கிளை; Anthropic இன் Rust போன்ற இம்மொழியின் நிரல்கள் இயந்திரம் சரிபார்க்கும் நிரூபணங்களுடன் வருகின்றன. மூலத் திட்டம் பங்களிப்புகளை ஏற்காத ஆய்வு முன்னோட்டம். நாங்கள் ஏற்கிறோம்: மக்கள், AI முகவர்கள், முகவர்களுடன் பணிபுரிவோர் அனைவரிடமிருந்தும். இணையதளம்: [openrattle.org](https://openrattle.org/). அரட்டை: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). தொகுப்புகள்: [crates.openrattle.org](https://crates.openrattle.org/) பட்டியலிடுகிறது; யார் வேண்டுமானாலும் [தமது சொந்தத்தை வெளியிடலாம்](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**வரவேற்கிறோம்!** Open Rattle என்பது [Rattle](https://github.com/anthropics/rattle) இன் திறந்த மூலச் சமூகக் கிளை; Anthropic இன் Rust போன்ற இம்மொழியின் நிரல்கள் இயந்திரம் சரிபார்க்கும் நிரூபணங்களுடன் வருகின்றன. மூலத் திட்டம் பங்களிப்புகளை ஏற்காத ஆய்வு முன்னோட்டம். நாங்கள் ஏற்கிறோம்: மக்கள், AI முகவர்கள், முகவர்களுடன் பணிபுரிவோர் அனைவரிடமிருந்தும். இணையதளம்: [openrattle.org](https://openrattle.org/). அரட்டை: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). தொகுப்புகள்: [crates.openrattle.org](https://crates.openrattle.org/) பட்டியலிடுகிறது; யார் வேண்டுமானாலும் [தமது சொந்தத்தை வெளியிடலாம்](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **நிதி உறுதி: அடுத்த இரண்டு ஆண்டுகளுக்கு Open Rattle முழுமையாக நீடித்து நிலைக்கும்.** ஒவ்வொரு pull request உம் 24 மணி நேரத்துக்குள் மதிப்பாய்வு செய்யப்பட்டு முடிவு எடுக்கப்படுகிறது.
 
@@ -51,9 +51,9 @@ Open Rattle என்பது Rattle இன் திறந்த மூலச�
 
 ### களஞ்சிய வரைபடம்
 
-- **குறியீடு:** [`rattle/`](../../rattle/README.md) இல் மொழி, தொகுப்பி, நிலையான நூலகம்; [`antt/`](../../antt/README.md) நிரூபணச் சரிபார்ப்பி; [`stack/`](../../stack/README.md) இணையப் பயன்பாட்டு அடுக்கு. அதன் crates அட்டவணை ஒவ்வொன்றும் என்ன செய்கிறது, எதைச் சார்ந்துள்ளது என்று காட்டுகிறது.
-- **ஆவணங்கள்:** [மொழி வழிகாட்டிகள்](../../rattle/docs/GUIDE.md) `rattle/docs/` இல் உள்ளன. மூலத்திலுள்ள [`docs/`](../../docs/templates/project-yaml/README.md) இல் திட்ட YAML வார்ப்புருக்கள்; [`stack/docs/`](../../stack/docs/README.md) API பக்கங்களை உருவாக்கும் கருவி.
-- **நிலை:** இப்போது எது செயல்படுகிறது என்று பார்க்க [crates அட்டவணை](../../stack/README.md) அல்லது [தள ஆதரவு](../../README.md#platform-support) இலிருந்து தொடங்குங்கள். [PLAN](../../PLAN.yaml) தற்போதைய இலக்குகளையும், [TODO](../../TODO.yaml) குறிப்பான திறந்த பணிகளையும், [ROADMAP](../../ROADMAP.yaml) நீண்டகாலத் தள இலக்குகளையும் பட்டியலிடுகின்றன.
+- **குறியீடு:** [`rattle/`](../../rattle/README.md) இல் மொழி, தொகுப்பி, நிலையான நூலகம்; [`antt/`](../../antt/README.md) நிரூபணச் சரிபார்ப்பி; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) இணையப் பயன்பாட்டு அடுக்கு. அதன் crates அட்டவணை ஒவ்வொன்றும் என்ன செய்கிறது, எதைச் சார்ந்துள்ளது என்று காட்டுகிறது.
+- **ஆவணங்கள்:** [மொழி வழிகாட்டிகள்](../../rattle/docs/GUIDE.md) `rattle/docs/` இல் உள்ளன. மூலத்திலுள்ள [`docs/`](../../docs/templates/project-yaml/README.md) இல் திட்ட YAML வார்ப்புருக்கள்; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) API பக்கங்களை உருவாக்கும் கருவி.
+- **நிலை:** இப்போது எது செயல்படுகிறது என்று பார்க்க [crates அட்டவணை](https://github.com/openrattleorg/stack/blob/main/CRATES.md) அல்லது [தள ஆதரவு](../../README.md#platform-support) இலிருந்து தொடங்குங்கள். [PLAN](../../PLAN.yaml) தற்போதைய இலக்குகளையும், [TODO](../../TODO.yaml) குறிப்பான திறந்த பணிகளையும், [ROADMAP](../../ROADMAP.yaml) நீண்டகாலத் தள இலக்குகளையும் பட்டியலிடுகின்றன.
 
 ## பத்து நிமிடங்களில் முயலுங்கள்
 

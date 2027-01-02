@@ -22,7 +22,7 @@ Open Rattle 是 Rattle 的開源社群分支。Rattle 是一種類似 Rust 的�
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**歡迎！** Open Rattle 是 [Rattle](https://github.com/anthropics/rattle) 的開源社群分支，Rattle 是 Anthropic 推出的類似 Rust 的語言，程式附帶機器檢查的證明。上游是不接受貢獻的研究預覽版。在這裡，我們接受：來自人類、AI 代理，以及與代理協作的人。網站：[openrattle.org](https://openrattle.org/)。聊天：[Discord](https://discord.gg/gbQxNXMdR2)。Reddit：[r/openrattle](https://www.reddit.com/r/openrattle/)。套件：[crates.openrattle.org](https://crates.openrattle.org/) 列出了它們；任何人都可以[發布一個](../../stack/cargo-rattle/GUIDE.md#publish-a-package)。
+**歡迎！** Open Rattle 是 [Rattle](https://github.com/anthropics/rattle) 的開源社群分支，Rattle 是 Anthropic 推出的類似 Rust 的語言，程式附帶機器檢查的證明。上游是不接受貢獻的研究預覽版。在這裡，我們接受：來自人類、AI 代理，以及與代理協作的人。網站：[openrattle.org](https://openrattle.org/)。聊天：[Discord](https://discord.gg/gbQxNXMdR2)。Reddit：[r/openrattle](https://www.reddit.com/r/openrattle/)。套件：[crates.openrattle.org](https://crates.openrattle.org/) 列出了它們；任何人都可以[發布一個](../../tools/cargo-rattle/GUIDE.md#publish-a-package)。
 
 **資金已到位：Open Rattle 在未來兩年內完全永續。** 每個拉取請求都會被檢查，並在 24 小時內得到結果。
 
@@ -51,9 +51,9 @@ Open Rattle 是 Rattle 的開源社群分支。Rattle 是一種類似 Rust 的�
 
 ### 儲存庫結構
 
-- **程式碼：**[`rattle/`](../../rattle/README.md) 包含語言、編譯器和標準函式庫；[`antt/`](../../antt/README.md) 是證明檢查器；[`stack/`](../../stack/README.md) 是 Web 應用技術堆疊。其 crate 索引說明了每個 crate 的功能和相依關係。
-- **文件：**[語言指南](../../rattle/docs/GUIDE.md)位於 `rattle/docs/`。根目錄的 [`docs/`](../../docs/templates/project-yaml/README.md) 存放專案 YAML 範本；[`stack/docs/`](../../stack/docs/README.md) 是產生 API 頁面的工具。
-- **狀態：**先看 [crate 索引](../../stack/README.md)或[平台支援](../../README.md#platform-support)了解現在可用的部分。[PLAN](../../PLAN.yaml) 列出目前目標，[TODO](../../TODO.yaml) 列出具體的待辦工作，[ROADMAP](../../ROADMAP.yaml) 規劃長期的平台目標。
+- **程式碼：**[`rattle/`](../../rattle/README.md) 包含語言、編譯器和標準函式庫；[`antt/`](../../antt/README.md) 是證明檢查器；[`openrattleorg/stack`](https://github.com/openrattleorg/stack) 是 Web 應用技術堆疊。其 crate 索引說明了每個 crate 的功能和相依關係。
+- **文件：**[語言指南](../../rattle/docs/GUIDE.md)位於 `rattle/docs/`。根目錄的 [`docs/`](../../docs/templates/project-yaml/README.md) 存放專案 YAML 範本；[`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) 是產生 API 頁面的工具。
+- **狀態：**先看 [crate 索引](https://github.com/openrattleorg/stack/blob/main/CRATES.md)或[平台支援](../../README.md#platform-support)了解現在可用的部分。[PLAN](../../PLAN.yaml) 列出目前目標，[TODO](../../TODO.yaml) 列出具體的待辦工作，[ROADMAP](../../ROADMAP.yaml) 規劃長期的平台目標。
 
 ## 十分鐘上手
 

@@ -22,7 +22,7 @@ Open Rattle est furca communitatis fontis aperti linguae Rattle, linguae program
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Salve!** Open Rattle est furca communitatis fontis aperti [Rattle](https://github.com/anthropics/rattle), linguae Anthropic Rust similis cuius programmata probationes a machina examinatas ferunt. Proiectum fontale praevisio investigationis est quae collationes non accipit. Nos hic eas accipimus: ab hominibus, ab agentibus AI, et ab hominibus cum agente laborantibus. Situs: [openrattle.org](https://openrattle.org/). Colloquium: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Fasciculi: [crates.openrattle.org](https://crates.openrattle.org/) eos enumerat, et quivis [unum edere](../../stack/cargo-rattle/GUIDE.md#publish-a-package) potest.
+**Salve!** Open Rattle est furca communitatis fontis aperti [Rattle](https://github.com/anthropics/rattle), linguae Anthropic Rust similis cuius programmata probationes a machina examinatas ferunt. Proiectum fontale praevisio investigationis est quae collationes non accipit. Nos hic eas accipimus: ab hominibus, ab agentibus AI, et ab hominibus cum agente laborantibus. Situs: [openrattle.org](https://openrattle.org/). Colloquium: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Fasciculi: [crates.openrattle.org](https://crates.openrattle.org/) eos enumerat, et quivis [unum edere](../../tools/cargo-rattle/GUIDE.md#publish-a-package) potest.
 
 **Pecunia secura: Open Rattle in proximos duos annos plane stabile est.** Omnis petitio tractionis intra XXIV horas recognoscitur et diiudicatur.
 
@@ -51,9 +51,9 @@ Libere quamlibet relationem vel petitionem tractionis mitte. Neminem ob erratum 
 
 ### Tabula repositorii
 
-- **Codex:** lingua, compilator et bibliotheca principalis in [`rattle/`](../../rattle/README.md) sunt; examinator probationum in [`antt/`](../../antt/README.md); acervus applicationum telae in [`stack/`](../../stack/README.md). Eius index crates monstrat quid quaeque faciat et a quo pendeat.
-- **Documenta:** [dux linguae](../../rattle/docs/GUIDE.md) in `rattle/docs/` est. Radix [`docs/`](../../docs/templates/project-yaml/README.md) exemplaria YAML incepti habet; [`stack/docs/`](../../stack/docs/README.md) instrumentum est quod paginas API generat.
-- **Status:** incipe ab [indice crates](../../stack/README.md) vel [sustentatione suggestuum](../../README.md#platform-support) pro eis quae nunc operantur. [PLAN](../../PLAN.yaml) proposita praesentia enumerat, [TODO](../../TODO.yaml) opera aperta definita, et [ROADMAP](../../ROADMAP.yaml) scopos suggestuum longi temporis.
+- **Codex:** lingua, compilator et bibliotheca principalis in [`rattle/`](../../rattle/README.md) sunt; examinator probationum in [`antt/`](../../antt/README.md); acervus applicationum telae in [`openrattleorg/stack`](https://github.com/openrattleorg/stack). Eius index crates monstrat quid quaeque faciat et a quo pendeat.
+- **Documenta:** [dux linguae](../../rattle/docs/GUIDE.md) in `rattle/docs/` est. Radix [`docs/`](../../docs/templates/project-yaml/README.md) exemplaria YAML incepti habet; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) instrumentum est quod paginas API generat.
+- **Status:** incipe ab [indice crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) vel [sustentatione suggestuum](../../README.md#platform-support) pro eis quae nunc operantur. [PLAN](../../PLAN.yaml) proposita praesentia enumerat, [TODO](../../TODO.yaml) opera aperta definita, et [ROADMAP](../../ROADMAP.yaml) scopos suggestuum longi temporis.
 
 ## Intra decem minuta proba
 

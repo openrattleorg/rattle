@@ -17,7 +17,7 @@ This is a survey first. The decisions that it needs are under [Unresolved questi
 | Write source: tables, parsers, a schema's types | A Bazel `genrule` can write a whole crate. `compiler/cli/source-hash` and `compiler/proving/logic-hashes` do | Only with Bazel, only in a language other than Rattle by habit, and not for one module of a crate |
 | Pass a value, such as a version or a commit | `crate_env` in a Bazel rule, or `--env CRATE/NAME=VALUE`, read by `env!` | `cargo rattle` has no setting for it that its documents name |
 | Turn on a `cfg` after probing the system | `crate_features` in a Bazel rule | No probing, on purpose: the build should not depend on the machine |
-| Compile C code and link it | `cc_deps` in a Bazel rule, and [`bindgen`](../stack/bindgen/README.md) for the declarations | None for your own program. Packages can't have foreign code ([RFC 0157](0157-packages.md)) |
+| Compile C code and link it | `cc_deps` in a Bazel rule, and [`bindgen`](https://github.com/openrattleorg/stack/blob/main/bindgen/README.md) for the declarations | None for your own program. Packages can't have foreign code ([RFC 0157](0157-packages.md)) |
 | Embed files | `include_str!` and `include_bytes!` | The file has to lie in the folder of the crate's root, so a generated one can't be named |
 
 So what is missing is the first row, outside of Bazel and written in Rattle, and a way to use it from `cargo rattle`.

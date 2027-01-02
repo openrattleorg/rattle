@@ -22,7 +22,7 @@ Open Rattle yra bendruomenės atvirojo kodo atšaka Rattle, į Rust panašios pr
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Sveiki atvykę!** Open Rattle yra bendruomenės atvirojo kodo [Rattle](https://github.com/anthropics/rattle) atšaka, į Rust panašios Anthropic kalbos, kurios programos pateikiamos su mašina patikrintais įrodymais. Pradinis projektas yra tyrimų peržiūra, nepriimanti indėlių. Mes priimame: iš žmonių, DI agentų ir su agentais dirbančių žmonių. Svetainė: [openrattle.org](https://openrattle.org/). Pokalbiai: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketai: [crates.openrattle.org](https://crates.openrattle.org/) juos išvardija; bet kas gali [paskelbti savo](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Sveiki atvykę!** Open Rattle yra bendruomenės atvirojo kodo [Rattle](https://github.com/anthropics/rattle) atšaka, į Rust panašios Anthropic kalbos, kurios programos pateikiamos su mašina patikrintais įrodymais. Pradinis projektas yra tyrimų peržiūra, nepriimanti indėlių. Mes priimame: iš žmonių, DI agentų ir su agentais dirbančių žmonių. Svetainė: [openrattle.org](https://openrattle.org/). Pokalbiai: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Paketai: [crates.openrattle.org](https://crates.openrattle.org/) juos išvardija; bet kas gali [paskelbti savo](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Finansavimas užtikrintas: Open Rattle visiškai tvarus kitiems dvejiems metams.** Kiekvienas pull request peržiūrimas ir dėl jo nusprendžiama per 24 valandas.
 
@@ -51,9 +51,9 @@ Drąsiai siųskite bet kokį pranešimą ar pull request. Už sąžiningą klaid
 
 ### Saugyklos žemėlapis
 
-- **Kodas:** [`rattle/`](../../rattle/README.md) yra kalba, kompiliatorius ir standartinė biblioteka; [`antt/`](../../antt/README.md) yra įrodymų tikrintuvas; [`stack/`](../../stack/README.md) yra žiniatinklio programų rinkinys. Jo crates rodyklė parodo, ką kiekvienas daro ir nuo ko priklauso.
-- **Dokumentacija:** [Kalbos vadovas](../../rattle/docs/GUIDE.md) yra `rattle/docs/`. Šakniniame [`docs/`](../../docs/templates/project-yaml/README.md) yra projekto YAML šablonai; [`stack/docs/`](../../stack/docs/README.md) yra įrankis, generuojantis API puslapius.
-- **Būklė:** pradėkite nuo [crates rodyklės](../../stack/README.md) arba [platformų palaikymo](../../README.md#platform-support), kas veikia dabar. [PLAN](../../PLAN.yaml) pateikia dabartinius tikslus, [TODO](../../TODO.yaml) konkrečias atviras užduotis, o [ROADMAP](../../ROADMAP.yaml) ilgalaikius platformų tikslus.
+- **Kodas:** [`rattle/`](../../rattle/README.md) yra kalba, kompiliatorius ir standartinė biblioteka; [`antt/`](../../antt/README.md) yra įrodymų tikrintuvas; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) yra žiniatinklio programų rinkinys. Jo crates rodyklė parodo, ką kiekvienas daro ir nuo ko priklauso.
+- **Dokumentacija:** [Kalbos vadovas](../../rattle/docs/GUIDE.md) yra `rattle/docs/`. Šakniniame [`docs/`](../../docs/templates/project-yaml/README.md) yra projekto YAML šablonai; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) yra įrankis, generuojantis API puslapius.
+- **Būklė:** pradėkite nuo [crates rodyklės](https://github.com/openrattleorg/stack/blob/main/CRATES.md) arba [platformų palaikymo](../../README.md#platform-support), kas veikia dabar. [PLAN](../../PLAN.yaml) pateikia dabartinius tikslus, [TODO](../../TODO.yaml) konkrečias atviras užduotis, o [ROADMAP](../../ROADMAP.yaml) ilgalaikius platformų tikslus.
 
 ## Išbandykite per dešimt minučių
 

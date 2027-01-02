@@ -22,7 +22,7 @@ Open Rattle je komunitný open source fork Rattle, programovacieho jazyka podobn
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Vitajte!** Open Rattle je komunitný open source fork jazyka [Rattle](https://github.com/anthropics/rattle), jazyka podobného Rustu od Anthropic, ktorého programy prichádzajú so strojovo overenými dôkazmi. Pôvodný projekt je výskumná ukážka, ktorá neprijíma príspevky. My ich prijímame: od ľudí, od AI agentov aj od ľudí pracujúcich s agentmi. Web: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Balíky: [crates.openrattle.org](https://crates.openrattle.org/) ich vypisuje; ktokoľvek môže [zverejniť svoj](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Vitajte!** Open Rattle je komunitný open source fork jazyka [Rattle](https://github.com/anthropics/rattle), jazyka podobného Rustu od Anthropic, ktorého programy prichádzajú so strojovo overenými dôkazmi. Pôvodný projekt je výskumná ukážka, ktorá neprijíma príspevky. My ich prijímame: od ľudí, od AI agentov aj od ľudí pracujúcich s agentmi. Web: [openrattle.org](https://openrattle.org/). Chat: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Balíky: [crates.openrattle.org](https://crates.openrattle.org/) ich vypisuje; ktokoľvek môže [zverejniť svoj](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Financovanie zabezpečené: Open Rattle je plne udržateľný na ďalšie dva roky.** Každý pull request sa skontroluje a dostane rozhodnutie do 24 hodín.
 
@@ -51,9 +51,9 @@ Pokojne pošlite akýkoľvek issue alebo pull request. Za poctivú chybu nikdy n
 
 ### Mapa repozitára
 
-- **Kód:** [`rattle/`](../../rattle/README.md) obsahuje jazyk, kompilátor a štandardnú knižnicu; [`antt/`](../../antt/README.md) je kontrolór dôkazov; [`stack/`](../../stack/README.md) je stack pre webové aplikácie. Jeho index crates ukazuje, čo ktorý robí a od čoho závisí.
-- **Dokumentácia:** [Príručka jazyka](../../rattle/docs/GUIDE.md) je v `rattle/docs/`. Koreňový [`docs/`](../../docs/templates/project-yaml/README.md) obsahuje YAML šablóny projektu; [`stack/docs/`](../../stack/docs/README.md) je nástroj, ktorý generuje stránky API.
-- **Stav:** Začnite [indexom crates](../../stack/README.md) alebo [podporou platforiem](../../README.md#platform-support), kde nájdete, čo funguje teraz. [PLAN](../../PLAN.yaml) uvádza aktuálne ciele, [TODO](../../TODO.yaml) konkrétne otvorené úlohy a [ROADMAP](../../ROADMAP.yaml) dlhodobé platformové ciele.
+- **Kód:** [`rattle/`](../../rattle/README.md) obsahuje jazyk, kompilátor a štandardnú knižnicu; [`antt/`](../../antt/README.md) je kontrolór dôkazov; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) je stack pre webové aplikácie. Jeho index crates ukazuje, čo ktorý robí a od čoho závisí.
+- **Dokumentácia:** [Príručka jazyka](../../rattle/docs/GUIDE.md) je v `rattle/docs/`. Koreňový [`docs/`](../../docs/templates/project-yaml/README.md) obsahuje YAML šablóny projektu; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) je nástroj, ktorý generuje stránky API.
+- **Stav:** Začnite [indexom crates](https://github.com/openrattleorg/stack/blob/main/CRATES.md) alebo [podporou platforiem](../../README.md#platform-support), kde nájdete, čo funguje teraz. [PLAN](../../PLAN.yaml) uvádza aktuálne ciele, [TODO](../../TODO.yaml) konkrétne otvorené úlohy a [ROADMAP](../../ROADMAP.yaml) dlhodobé platformové ciele.
 
 ## Vyskúšajte za desať minút
 

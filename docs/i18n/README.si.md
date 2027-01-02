@@ -22,7 +22,7 @@ Open Rattle යනු Rattle හි විවෘත මූලාශ්‍ර ප
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**සාදරයෙන් පිළිගනිමු!** Open Rattle යනු [Rattle](https://github.com/anthropics/rattle) හි විවෘත මූලාශ්‍ර ප්‍රජා fork එකයි; Anthropic හි Rust වැනි භාෂාවක් වන එහි ක්‍රමලේඛ යන්ත්‍රයෙන් පරීක්ෂා කළ සාධන සමඟ පැමිණේ. මුල් ගබඩාව දායකත්ව භාර නොගන්නා පර්යේෂණ පෙරදසුනකි. මෙහිදී අපි භාර ගනිමු: පුද්ගලයින්ගෙන්, AI නියෝජිතයින්ගෙන්, සහ නියෝජිතයින් සමඟ වැඩ කරන පුද්ගලයින්ගෙන්. වෙබ් අඩවිය: [openrattle.org](https://openrattle.org/). කතාබස්: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). පැකේජ: [crates.openrattle.org](https://crates.openrattle.org/) ඒවා ලැයිස්තුගත කරයි; ඕනෑම කෙනෙකුට [එකක් ප්‍රකාශ කළ හැක](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**සාදරයෙන් පිළිගනිමු!** Open Rattle යනු [Rattle](https://github.com/anthropics/rattle) හි විවෘත මූලාශ්‍ර ප්‍රජා fork එකයි; Anthropic හි Rust වැනි භාෂාවක් වන එහි ක්‍රමලේඛ යන්ත්‍රයෙන් පරීක්ෂා කළ සාධන සමඟ පැමිණේ. මුල් ගබඩාව දායකත්ව භාර නොගන්නා පර්යේෂණ පෙරදසුනකි. මෙහිදී අපි භාර ගනිමු: පුද්ගලයින්ගෙන්, AI නියෝජිතයින්ගෙන්, සහ නියෝජිතයින් සමඟ වැඩ කරන පුද්ගලයින්ගෙන්. වෙබ් අඩවිය: [openrattle.org](https://openrattle.org/). කතාබස්: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). පැකේජ: [crates.openrattle.org](https://crates.openrattle.org/) ඒවා ලැයිස්තුගත කරයි; ඕනෑම කෙනෙකුට [එකක් ප්‍රකාශ කළ හැක](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **අරමුදල් සුරක්ෂිතයි: Open Rattle ඉදිරි වසර දෙක සඳහා සම්පූර්ණයෙන්ම තිරසාරයි.** සෑම pull request එකක්ම පරීක්ෂා කර පැය 24ක් ඇතුළත තීරණයක් ලැබේ.
 
@@ -51,9 +51,9 @@ Open Rattle යනු Rattle හි විවෘත මූලාශ්‍ර ප
 
 ### ගබඩා සිතියම
 
-- **කේතය:** [`rattle/`](../../rattle/README.md) හි භාෂාව, සම්පාදකය සහ සම්මත පුස්තකාලය ඇත; [`antt/`](../../antt/README.md) සාධන පරීක්ෂකයයි; [`stack/`](../../stack/README.md) වෙබ් යෙදුම් stack එකයි. එහි crate දර්ශකය සෑම crate එකක්ම කරන දේ සහ රඳා පවතින දේ පෙන්වයි.
-- **ලේඛන:** [භාෂා මාර්ගෝපදේශය](../../rattle/docs/GUIDE.md) `rattle/docs/` යටතේ ඇත. මූල [`docs/`](../../docs/templates/project-yaml/README.md) හි ව්‍යාපෘති YAML අච්චු ඇත; [`stack/docs/`](../../stack/docs/README.md) API පිටු ජනනය කරන මෙවලමයි.
-- **තත්ත්වය:** දැන් ක්‍රියා කරන දේ දැනගැනීමට [crate දර්ශකය](../../stack/README.md) හෝ [වේදිකා සහාය](../../README.md#platform-support) වෙතින් ආරම්භ කරන්න. [PLAN](../../PLAN.yaml) වත්මන් ඉලක්ක, [TODO](../../TODO.yaml) නිශ්චිත විවෘත කාර්ය, [ROADMAP](../../ROADMAP.yaml) දිගුකාලීන වේදිකා ඉලක්ක පෙන්වයි.
+- **කේතය:** [`rattle/`](../../rattle/README.md) හි භාෂාව, සම්පාදකය සහ සම්මත පුස්තකාලය ඇත; [`antt/`](../../antt/README.md) සාධන පරීක්ෂකයයි; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) වෙබ් යෙදුම් stack එකයි. එහි crate දර්ශකය සෑම crate එකක්ම කරන දේ සහ රඳා පවතින දේ පෙන්වයි.
+- **ලේඛන:** [භාෂා මාර්ගෝපදේශය](../../rattle/docs/GUIDE.md) `rattle/docs/` යටතේ ඇත. මූල [`docs/`](../../docs/templates/project-yaml/README.md) හි ව්‍යාපෘති YAML අච්චු ඇත; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) API පිටු ජනනය කරන මෙවලමයි.
+- **තත්ත්වය:** දැන් ක්‍රියා කරන දේ දැනගැනීමට [crate දර්ශකය](https://github.com/openrattleorg/stack/blob/main/CRATES.md) හෝ [වේදිකා සහාය](../../README.md#platform-support) වෙතින් ආරම්භ කරන්න. [PLAN](../../PLAN.yaml) වත්මන් ඉලක්ක, [TODO](../../TODO.yaml) නිශ්චිත විවෘත කාර්ය, [ROADMAP](../../ROADMAP.yaml) දිගුකාලීන වේදිකා ඉලක්ක පෙන්වයි.
 
 ## මිනිත්තු දහයකින් අත්හදා බලන්න
 

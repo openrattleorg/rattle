@@ -22,7 +22,7 @@ Open Rattle là bản fork mở của Rattle do cộng đồng vận hành. Ratt
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**Chào mừng!** Open Rattle là bản fork cộng đồng mở của [Rattle](https://github.com/anthropics/rattle), ngôn ngữ giống Rust của Anthropic, có chương trình đi kèm chứng minh được máy kiểm tra. Bản gốc là bản xem trước nghiên cứu không nhận đóng góp. Ở đây chúng tôi nhận: từ con người, tác tử AI và người làm việc cùng tác tử. Trang web: [openrattle.org](https://openrattle.org/). Trò chuyện: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Gói: [crates.openrattle.org](https://crates.openrattle.org/) liệt kê chúng; ai cũng có thể [phát hành gói của mình](../../stack/cargo-rattle/GUIDE.md#publish-a-package).
+**Chào mừng!** Open Rattle là bản fork cộng đồng mở của [Rattle](https://github.com/anthropics/rattle), ngôn ngữ giống Rust của Anthropic, có chương trình đi kèm chứng minh được máy kiểm tra. Bản gốc là bản xem trước nghiên cứu không nhận đóng góp. Ở đây chúng tôi nhận: từ con người, tác tử AI và người làm việc cùng tác tử. Trang web: [openrattle.org](https://openrattle.org/). Trò chuyện: [Discord](https://discord.gg/gbQxNXMdR2). Reddit: [r/openrattle](https://www.reddit.com/r/openrattle/). Gói: [crates.openrattle.org](https://crates.openrattle.org/) liệt kê chúng; ai cũng có thể [phát hành gói của mình](../../tools/cargo-rattle/GUIDE.md#publish-a-package).
 
 **Đã có kinh phí: Open Rattle hoàn toàn bền vững trong hai năm tới.** Mọi pull request được xem xét và quyết định trong 24 giờ.
 
@@ -51,9 +51,9 @@ Cứ thoải mái gửi mọi issue và pull request. Chúng tôi không bao gi�
 
 ### Bản đồ kho mã
 
-- **Mã:** [`rattle/`](../../rattle/README.md) chứa ngôn ngữ, trình biên dịch và thư viện chuẩn; [`antt/`](../../antt/README.md) là trình kiểm tra chứng minh; [`stack/`](../../stack/README.md) là ngăn xếp ứng dụng web. Chỉ mục crate của nó cho biết mỗi crate làm gì và phụ thuộc gì.
-- **Tài liệu:** [hướng dẫn ngôn ngữ](../../rattle/docs/GUIDE.md) nằm trong `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ở gốc chứa mẫu YAML của dự án; [`stack/docs/`](../../stack/docs/README.md) là công cụ tạo trang API.
-- **Trạng thái:** để biết cái gì đang chạy, xem [chỉ mục crate](../../stack/README.md) hoặc [hỗ trợ nền tảng](../../README.md#platform-support). [PLAN](../../PLAN.yaml) có mục tiêu hiện tại, [TODO](../../TODO.yaml) có việc mở cụ thể, [ROADMAP](../../ROADMAP.yaml) có mục tiêu nền tảng dài hạn.
+- **Mã:** [`rattle/`](../../rattle/README.md) chứa ngôn ngữ, trình biên dịch và thư viện chuẩn; [`antt/`](../../antt/README.md) là trình kiểm tra chứng minh; [`openrattleorg/stack`](https://github.com/openrattleorg/stack) là ngăn xếp ứng dụng web. Chỉ mục crate của nó cho biết mỗi crate làm gì và phụ thuộc gì.
+- **Tài liệu:** [hướng dẫn ngôn ngữ](../../rattle/docs/GUIDE.md) nằm trong `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ở gốc chứa mẫu YAML của dự án; [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) là công cụ tạo trang API.
+- **Trạng thái:** để biết cái gì đang chạy, xem [chỉ mục crate](https://github.com/openrattleorg/stack/blob/main/CRATES.md) hoặc [hỗ trợ nền tảng](../../README.md#platform-support). [PLAN](../../PLAN.yaml) có mục tiêu hiện tại, [TODO](../../TODO.yaml) có việc mở cụ thể, [ROADMAP](../../ROADMAP.yaml) có mục tiêu nền tảng dài hạn.
 
 ## Thử trong mười phút
 

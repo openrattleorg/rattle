@@ -22,7 +22,7 @@ Open Rattle သည် Rattle ၏ open source community fork ဖြစ်သည�
   <a href="https://discord.gg/gbQxNXMdR2"><img alt="Join the Open Rattle Discord" height="60" src="https://img.shields.io/badge/Join%20our%20Discord-chat%20with%20contributors-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
-**ကြိုဆိုပါသည်!** Open Rattle သည် Anthropic ၏ Rust ဆန်သော ဘာသာစကား [Rattle](https://github.com/anthropics/rattle) ၏ open source community fork ဖြစ်ပြီး ၎င်း၏ ပရိုဂရမ်များ စက်စစ်ဆေးပြီး သက်သေနှင့်အတူ လာသည်။ Upstream သည် ပါဝင်မှုမလက်ခံသော သုတေသန preview ဖြစ်သည်။ ဤနေရာတွင် လူများ၊ AI agent များနှင့် agent များနှင့် တွဲလုပ်သူများထံမှ လက်ခံသည်။ Website - [openrattle.org](https://openrattle.org/)။ Chat - [Discord](https://discord.gg/gbQxNXMdR2)။ Reddit - [r/openrattle](https://www.reddit.com/r/openrattle/)။ Package - [crates.openrattle.org](https://crates.openrattle.org/) တွင် စာရင်းရှိပြီး မည်သူမဆို [တစ်ခု ထုတ်ဝေနိုင်သည်](../../stack/cargo-rattle/GUIDE.md#publish-a-package)။
+**ကြိုဆိုပါသည်!** Open Rattle သည် Anthropic ၏ Rust ဆန်သော ဘာသာစကား [Rattle](https://github.com/anthropics/rattle) ၏ open source community fork ဖြစ်ပြီး ၎င်း၏ ပရိုဂရမ်များ စက်စစ်ဆေးပြီး သက်သေနှင့်အတူ လာသည်။ Upstream သည် ပါဝင်မှုမလက်ခံသော သုတေသန preview ဖြစ်သည်။ ဤနေရာတွင် လူများ၊ AI agent များနှင့် agent များနှင့် တွဲလုပ်သူများထံမှ လက်ခံသည်။ Website - [openrattle.org](https://openrattle.org/)။ Chat - [Discord](https://discord.gg/gbQxNXMdR2)။ Reddit - [r/openrattle](https://www.reddit.com/r/openrattle/)။ Package - [crates.openrattle.org](https://crates.openrattle.org/) တွင် စာရင်းရှိပြီး မည်သူမဆို [တစ်ခု ထုတ်ဝေနိုင်သည်](../../tools/cargo-rattle/GUIDE.md#publish-a-package)။
 
 **ရန်ပုံငွေ ရရှိပြီး - Open Rattle သည် လာမည့် နှစ်နှစ်အတွက် အပြည့်အဝ ရေရှည်တည်တံ့သည်။** pull request တိုင်းကို စစ်ဆေးပြီး ၂၄ နာရီအတွင်း ဆုံးဖြတ်ချက် ရသည်။
 
@@ -51,9 +51,9 @@ Open Rattle သည် Rattle ၏ open source community fork ဖြစ်သည�
 
 ### Repository မြေပုံ
 
-- **ကုဒ် -** [`rattle/`](../../rattle/README.md) တွင် ဘာသာစကား၊ compiler နှင့် standard library ရှိသည်၊ [`antt/`](../../antt/README.md) သည် proof checker၊ [`stack/`](../../stack/README.md) သည် web application stack ဖြစ်သည်။ ၎င်း၏ crate index က crate တစ်ခုစီ ဘာလုပ်ပြီး ဘာပေါ်မူတည်သည်ကို ပြသည်။
-- **စာရွက်စာတမ်း -** [ဘာသာစကား လမ်းညွှန်](../../rattle/docs/GUIDE.md) သည် `rattle/docs/` အောက်တွင် ရှိသည်။ root [`docs/`](../../docs/templates/project-yaml/README.md) တွင် project YAML template များ ရှိပြီး [`stack/docs/`](../../stack/docs/README.md) သည် API စာမျက်နှာ ထုတ်သော tool ဖြစ်သည်။
-- **အခြေအနေ -** ယခု ဘာအလုပ်လုပ်သည်ကို သိရန် [crate index](../../stack/README.md) သို့မဟုတ် [platform ပံ့ပိုးမှု](../../README.md#platform-support) မှ စပါ။ [PLAN](../../PLAN.yaml) တွင် လက်ရှိ ရည်မှန်းချက်၊ [TODO](../../TODO.yaml) တွင် တိကျသော လုပ်ငန်း၊ [ROADMAP](../../ROADMAP.yaml) တွင် ရေရှည် platform ပစ်မှတ်များ ရှိသည်။
+- **ကုဒ် -** [`rattle/`](../../rattle/README.md) တွင် ဘာသာစကား၊ compiler နှင့် standard library ရှိသည်၊ [`antt/`](../../antt/README.md) သည် proof checker၊ [`openrattleorg/stack`](https://github.com/openrattleorg/stack) သည် web application stack ဖြစ်သည်။ ၎င်း၏ crate index က crate တစ်ခုစီ ဘာလုပ်ပြီး ဘာပေါ်မူတည်သည်ကို ပြသည်။
+- **စာရွက်စာတမ်း -** [ဘာသာစကား လမ်းညွှန်](../../rattle/docs/GUIDE.md) သည် `rattle/docs/` အောက်တွင် ရှိသည်။ root [`docs/`](../../docs/templates/project-yaml/README.md) တွင် project YAML template များ ရှိပြီး [`docs`](https://github.com/openrattleorg/stack/blob/main/docs/README.md) သည် API စာမျက်နှာ ထုတ်သော tool ဖြစ်သည်။
+- **အခြေအနေ -** ယခု ဘာအလုပ်လုပ်သည်ကို သိရန် [crate index](https://github.com/openrattleorg/stack/blob/main/CRATES.md) သို့မဟုတ် [platform ပံ့ပိုးမှု](../../README.md#platform-support) မှ စပါ။ [PLAN](../../PLAN.yaml) တွင် လက်ရှိ ရည်မှန်းချက်၊ [TODO](../../TODO.yaml) တွင် တိကျသော လုပ်ငန်း၊ [ROADMAP](../../ROADMAP.yaml) တွင် ရေရှည် platform ပစ်မှတ်များ ရှိသည်။
 
 ## ဆယ်မိနစ်အတွင်း စမ်းပါ
 
