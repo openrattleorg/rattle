@@ -1027,8 +1027,8 @@ class Workflows(unittest.TestCase):
         for name in ("antt.yml", "trusted-base.yml"):
             for job, text in jobs(self.texts[name]).items():
                 self.assertNotRegex(text, r"(?i)runs-on:.*macos", f"{name}: {job}")
-        # The Mac build still runs, by the clock and for a release that calls it.
-        self.assertLessEqual({"schedule", "workflow_call"}, set(self.on["macos-build.yml"]))
+        # The Mac build still runs, by the clock and by hand for a release, which looks for a green one.
+        self.assertLessEqual({"schedule", "workflow_dispatch"}, set(self.on["macos-build.yml"]))
         mac = jobs(self.texts["macos-build.yml"])["macos"]
         self.assertIn("    runs-on: macos-latest\n", mac)
         linux = jobs(self.texts["antt.yml"])["antt"]

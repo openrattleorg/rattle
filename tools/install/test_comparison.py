@@ -186,6 +186,13 @@ class Selection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must name"):
             comparison.pair(REPO, "", NEW, self.api)
 
+    def test_the_packages_own_build_may_still_be_at_its_later_jobs_but_the_earlier_one_may_not(self):
+        self.new = run(12, NEW, head_branch="v1", conclusion=None)
+        self.assertEqual(self.choose()["last"]["run"], 5)
+        self.old["conclusion"] = None
+        with self.assertRaisesRegex(ValueError, "no source build of an older commit"):
+            self.choose()
+
     def test_two_uploads_of_the_earlier_compiler_hold_the_release(self):
         self.files[5] *= 2
         with self.assertRaisesRegex(ValueError, "more than one"):
@@ -217,21 +224,25 @@ class Release(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "just rattle"):
                 comparison.unpack(archive, hashlib.sha256(archive.read_bytes()).hexdigest(), binary)
 
-    def test_sign_waits_for_both_workflows_before_the_release_environment(self):
+    def test_sign_waits_for_all_checks_before_the_release_environment(self):
         release = (WORKFLOWS / "release.yml").read_text()
         self.assertIn("source_run: ${{ steps.source.outputs.run }}", release)
         self.assertIn("compiler_sha256: ${{ steps.inputs.outputs.compiler_sha256 }}", release)
-        mac, rest = release.split("\n  macos:\n")[1].split("\n  outside:\n")
+        mac, rest = release.split("\n  macos:\n")[1].split("\n  built:\n")
+        built, rest = rest.split("\n  outside:\n")
         outside, sign = rest.split("\n  sign:\n")
-        for name, job in (("macos-build", mac), ("outside-projects", outside)):
-            self.assertIn(f"uses: ./.github/workflows/{name}.yml", job)
+        self.assertIn("uses: ./.github/workflows/outside-projects.yml", outside)
+        self.assertNotIn("needs:", mac)
+        for job in (built, outside):
             self.assertIn("needs: package", job)
+        self.assertIn("RUN: ${{ needs.package.outputs.source_run }}", built)
+        for job in (mac, built, outside):
             for word in ("secrets", "environment:", "write"):
                 self.assertNotIn(word, job)
         self.assertIn("for_release: true", outside)
         self.assertIn("new: ${{ needs.package.outputs.source_run }}", outside)
         self.assertIn("compiler_sha256: ${{ needs.package.outputs.compiler_sha256 }}", outside)
-        self.assertIn("needs: [package, trial, macos, outside]", sign)
+        self.assertIn("needs: [package, trial, macos, outside, built]", sign)
         self.assertIn("environment: release", sign)
 
     def test_who_looked_is_read_from_main(self):

@@ -15,9 +15,10 @@
 #   trial    downloads that upload on a fresh runner and records the hash
 #            of the archive it is about to test. It signs with a temporary
 #            key, installs and runs hello world. Both jobs can only read.
-#   macos    runs AnTT's release checks on a Mac.
+#   macos    finds a green run of AnTT's release checks on a Mac at this commit.
 #   outside  compares this compiler with an earlier one on public projects.
-#   sign     waits for all four checks and a reviewer's approval, then downloads the same upload
+#   built    waits until the source build that made the compiler has passed as a whole.
+#   sign     waits for all five checks and a reviewer's approval, then downloads the same upload
 #            by ID. It checks the tested archive's hash, the compiler
 #            against the original build and cargo-rattle against the tag.
 #            It signs SHA256SUMS, installs the signed files with the tag's
@@ -47,7 +48,7 @@
 # such job on a branch. On a tag it refuses nothing, and a tag v* can sit on
 # any commit, so the approval decides each run: a reviewer approves only after
 # seeing that the run is on the tag they pushed and at the commit they tagged,
-# and that package, trial, macos and outside passed. Approval comes before the first
+# and that package, trial, macos, outside and built passed. Approval comes before the first
 # step of the sign job. A secret stored before both limits are set can be
 # read by a run on any branch until they are.
 #
@@ -67,8 +68,11 @@
 #
 # Use a scheduled or manual run of this commit's bootstrap.yml. A pull
 # request run can be listed at its head commit while running the workflow
-# as merged into a different base. Require success on the first attempt,
-# before any re-run could reuse a stage 1 upload from a previous attempt.
+# as merged into a different base. Take only a first attempt, before any
+# re-run could reuse a stage 1 upload from a previous attempt. The package
+# is made as soon as stages 2 to 5 have uploaded the compiler; the comparison
+# of the two builds, the test programs and the Windows compiler go on beside
+# it, and built lets nothing be signed before the whole run has passed.
 # The build job records its upload's ID and SHA-256 in a step name. Later
 # jobs run test programs and can replace a file under the same artifact
 # name. They cannot change the build job's completed step. Download by
@@ -127,7 +131,7 @@ jobs:
           tagged=$(gh api "repos/$GH_REPO/commits/tags/$TAG" --jq .sha)
           [ "$tagged" = "$GITHUB_SHA" ] ||
             { echo "::error::$TAG now names $tagged, not $GITHUB_SHA, the commit this run was started at. Start a new run"; exit 1; }
-          status=$(gh api "repos/$GH_REPO/compare/main...$GITHUB_SHA" --jq .status)
+          status=$(gh api "repos/$GH_REPO/compare/main...$GITHUB_SHA?per_page=1" --jq .status)
           case $status in
             identical|behind) echo "$TAG is $GITHUB_SHA, on main" ;;
             *) echo "::error::$TAG ($GITHUB_SHA) is not a commit of main (compare: $status)"; exit 1 ;;
@@ -150,13 +154,13 @@ jobs:
         run: |
           set -o pipefail
           fail() { echo "::error::$*"; exit 1; }
-          again="Start bootstrap.yml on $TAG with from=source (tools/install/README.md, Making a release), wait for it to pass, then run this workflow again."
+          again="Start bootstrap.yml on $TAG with from=source (tools/install/README.md, Making a release), wait for its stages 2 to 5, then run this workflow again."
           api=repos/$GH_REPO/actions
           # Filter on the server before paging. A re-run can reuse artifacts
           # from an earlier attempt, including the input to stage 2.
           runs=$(for event in workflow_dispatch schedule; do
-            gh api --paginate "$api/workflows/bootstrap.yml/runs?head_sha=$GITHUB_SHA&event=$event&status=success&per_page=100" \
-              --jq ".workflow_runs[] | select(.head_sha == \"$GITHUB_SHA\" and .event == \"$event\" and .conclusion == \"success\" and .run_attempt == 1) | .id" || exit 1
+            gh api --paginate "$api/workflows/bootstrap.yml/runs?head_sha=$GITHUB_SHA&event=$event&per_page=100" \
+              --jq ".workflow_runs[] | select(.head_sha == \"$GITHUB_SHA\" and .event == \"$event\" and (.conclusion == \"success\" or .status != \"completed\") and .run_attempt == 1) | \"\(.id) \(.status)\"" || exit 1
           done) || fail "Could not list runs of bootstrap.yml at $GITHUB_SHA. Retry this workflow."
           # A manual run with from=last can succeed without building anything.
           # The jobs API lists a called workflow as "caller / job". Match
@@ -165,7 +169,7 @@ jobs:
           ordered=$(sort -nru <<< "$runs")
           run=
           pattern='^Compiler artifact ([0-9]+) ([0-9a-f]{64})$'
-          while IFS= read -r candidate; do
+          while read -r candidate status; do
             [ -n "$candidate" ] || continue
             [[ $candidate =~ ^[0-9]+$ ]] || fail "Invalid bootstrap.yml run ID."
             record=$(gh api --paginate "$api/runs/$candidate/attempts/1/jobs?per_page=100" \
@@ -177,6 +181,8 @@ jobs:
                 else empty end') ||
               fail "Could not read the jobs of bootstrap.yml run $candidate. Retry this workflow."
             [ "$record" != last ] || continue
+            # It is still building. An older one may have the compiler.
+            [ -n "$record" ] || [ "$status" = completed ] || continue
             [[ $record =~ $pattern ]] ||
               fail "Expected one compiler artifact ID and SHA-256 from stages 2 to 5 in run $candidate. $again"
             id=${BASH_REMATCH[1]}
@@ -185,7 +191,7 @@ jobs:
             break
           done <<< "$ordered"
           [ -n "$run" ] ||
-            fail "No scheduled or manual bootstrap.yml run passed on its first attempt from source at $GITHUB_SHA. If one is still running, wait for it. Otherwise: $again"
+            fail "No scheduled or manual bootstrap.yml run has made the compiler on its first attempt from source at $GITHUB_SHA. If one is still at its stages, wait for stages 2 to 5. Otherwise: $again"
 
           # The same name can refer to a different upload later in the run.
           name=rattle-$GITHUB_SHA
@@ -319,11 +325,59 @@ jobs:
           HOME=$trial/home bash tools/install/hello.sh
           echo "Installed the package with install.sh and a key made for this run, then built and ran hello world." >> "$GITHUB_STEP_SUMMARY"
 
+  # GitHub often has no Mac for hours and gives up after 15 minutes, and a job
+  # of this run can be re-run only when the whole run has ended. So the Mac
+  # build is a run of its own, started with the source build and re-run until a
+  # Mac comes. It has no input but the commit.
   macos:
-    needs: package
-    uses: ./.github/workflows/macos-build.yml
+    name: AnTT's release build on a Mac has passed at this commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
-      contents: read
+      actions: read
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Find the run of macos-build.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -o pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          runs=$(for event in workflow_dispatch schedule; do
+            gh api --paginate "repos/$GH_REPO/actions/workflows/macos-build.yml/runs?head_sha=$GITHUB_SHA&event=$event&status=success&per_page=100" \
+              --jq ".workflow_runs[] | select(.head_sha == \"$GITHUB_SHA\" and .event == \"$event\" and .conclusion == \"success\") | .id" || exit 1
+          done) || fail "Could not list runs of macos-build.yml at $GITHUB_SHA. Re-run this job."
+          run=$(sort -nru <<< "$runs" | sed -n 1p)
+          [ -n "$run" ] ||
+            fail "No run of macos-build.yml has passed at $GITHUB_SHA. Start macos-build.yml on $TAG by hand, re-run its failed job until a Mac comes, then re-run this job."
+          echo "AnTT's release build passed on a Mac in [macos-build.yml run $run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$run)." >> "$GITHUB_STEP_SUMMARY"
+
+  built:
+    name: the source build has passed as a whole
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for the run that made the compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ needs.package.outputs.source_run }}
+        run: |
+          while true; do
+            # A failed question is asked again, until the job's time is over.
+            said=$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq '"\(.run_attempt) \(.status) \(.conclusion)"') || said="1 unknown"
+            case $said in
+              "1 completed success") echo "bootstrap.yml run $RUN passed on its first attempt"; exit 0 ;;
+              "1 completed "*) echo "::error::bootstrap.yml run $RUN, which made the compiler, did not pass: $said. Start a new source build, then this workflow again"; exit 1 ;;
+              "1 "*) sleep 60 ;;
+              *) echo "::error::bootstrap.yml run $RUN was started again: $said. Only a first attempt counts"; exit 1 ;;
+            esac
+          done
 
   outside:
     needs: package
@@ -338,7 +392,7 @@ jobs:
 
   sign:
     name: sign the package and draft the release
-    needs: [package, trial, macos, outside]
+    needs: [package, trial, macos, outside, built]
     if: github.repository == 'openrattleorg/rattle'
     runs-on: ubuntu-24.04
     # The wait for approval is not counted.
