@@ -1,0 +1,245 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- FIPS 203 multiplies polynomials of ML-KEM by algorithms 9, 11 and 10: transform both, multiply pair by pair, and
+-- transform back. This is the product in the ring of ML-KEM, the polynomials over the integers modulo 3329 taken modulo
+-- X ^ 256 + 1. The standard says so in section 4.3; here it is proved of the loops.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ
+from mathlib.Algebra.BigOperators.Group.Finset.Basic.Finset use sum-range-succ
+from mathlib.Algebra.BigOperators.Group.Finset.Defs use ∑∈
+from mathlib.Algebra.BigOperators.Group.Finset.Defs.Finset use sum-range-zero
+from mathlib.Algebra.Divisibility.Basic.Dvd use intro
+from mathlib.Algebra.Group.Hom.Defs use map-mul
+from mathlib.Algebra.Group.Monoid use pow-add, pow-one, pow-two, pow-zero
+from mathlib.Algebra.Polynomial.Basic use ◌[X], 𝐂◌
+from mathlib.Algebra.Polynomial.Basic.Polynomial use C-add, C-mul, C-neg, C_0, C_1, X
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.Data.Finset.Range.Finset use range
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, 𝟘, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌^ₙ◌, ◌^◌, ◌∣◌, ◌≡◌, ⟦◌⟧
+from mathlib.RingTheory.AdjoinRoot use AdjoinRoot
+from mathlib.RingTheory.AdjoinRoot.AdjoinRoot use mk, mk-eq-mk
+from mathlib.Solve.Omega use nat_arith
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from package.mlkem.Fips203 use Array, multiply_ntts, ntt, ntt_inverse, up_layers
+from package.mlkem.Loops use
+    Pairs, block, block_both, multiply_ntts_is, ntt_inverse_is, ntt_is, size
+from package.mlkem.Tables use
+    Z_q, back, backs, constants, first_square, gamma, gamma_is, scale, scale_undoes, square, zeta
+from package.mlkem.Transform use
+    Keeps, Remainders, backward, doubled, forward, forward_remainders, linear, multiplies, power,
+    products, value
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+
+-- The polynomial with the first 256 places of an array as its coefficients.
+unfoldable pub polynomial : Array Z_q → Z_q [X]
+polynomial f = ∑∈ (range 256) λ i. 𝐂 (f i) * X ^ i
+
+unfoldable pub modulus : Z_q [X]
+modulus = X ^ₙ 256 + 𝟙
+
+-- The ring R_q of FIPS 203, section 2.3.
+abbrev pub R_q : Type 0
+R_q = AdjoinRoot modulus
+
+abbrev pub in_ring : Z_q [X] → R_q
+in_ring = ⟦ mk modulus ⟧
+
+-- ---- Values are sums
+
+mod _ {ℓ} {A : Type ℓ} ⦃cA : Coded A⦄ ⦃rA : CommRing A⦄ where
+  unfoldable pub total : (n : ℕ) → (ℕ → A) → A
+  total zero t = 𝟘
+  total (suc n) t = total n t + t n
+
+  pub total_is : (n : ℕ) (t : ℕ → A) → ∑∈ (range n) t ≡ total n t
+  unfolding total
+  total_is zero t = sum-range-zero t
+  total_is (suc n) t =
+      ap (λ m. ∑∈ (range m) t) (omega nat_arith)
+      ∙ sum-range-succ t n
+      ∙ ap (λ s. s + t n) (total_is n t)
+
+  powers_add : (x : A) (m n : ℕ) → x ^ (m N.+ n) ≡ x ^ m * x ^ n
+  powers_add x m n = ap {A = ℕ} (λ k. x ^ k) (omega nat_arith) ∙ pow-add x m n
+
+  power_is : (x : A) (d : ℕ) → power x d ≡ x ^ size d
+  power_is x zero = sym (pow-two x)
+  power_is x (suc d) = ap₂ ◌*◌ (power_is x d) (power_is x d) ∙ sym (powers_add x (size d) (size d))
+
+mod _ (c : Z_q → Z_q [X]) (keeps : Keeps c) where
+  term : Array Z_q → ℕ → Z_q [X]
+  term f i = c (f i) * X ^ i
+
+  next_power : (s : ℕ) → X {R = Z_q} ^ suc s ≡ X ^ s * X
+  next_power s = ap {A = ℕ} (λ k. X ^ k) omega ∙ powers_add X s 1 ∙ ap (λ t. X ^ s * t) (pow-one X)
+
+  value_is : (d s : ℕ) (f : Array Z_q)
+      → total s (term f) + X ^ s * value c keeps X d (block d s f) ≡ total (s N.+ size d) (term f)
+  unfolding total term
+  value_is zero s f =
+      let e : total s (term f) + X ^ s * (c (f s) + c (f (suc s)) * X)
+          ≡ total s (term f) + c (f s) * X ^ s + c (f (suc s)) * (X ^ s * X) =
+        by_ring (reify terms) tt in
+      e
+      ∙ ap (λ t. total s (term f) + c (f s) * X ^ s + c (f (suc s)) * t) (sym (next_power s))
+      ∙ ap (λ m. total m (term f)) let two : suc (suc s) ≡ s N.+ 2 = omega in two
+  value_is (suc d) s f =
+      let low = value c keeps X d (block d s f) in
+      let high = value c keeps X d (block d (s N.+ size d) f) in
+      let e : total s (term f) + X ^ s * (low + power X d * high)
+          ≡ total s (term f) + X ^ s * low + X ^ s * power X d * high =
+        by_ring (reify terms) tt in
+      e
+      ∙ ap₂ (λ a b. a + b * high) (value_is d s f)
+          (ap (λ t. X ^ s * t) (power_is X d) ∙ sym (powers_add X s (size d)))
+      ∙ value_is d (s N.+ size d) f
+      ∙ ap (λ m. total m (term f))
+          let all : s N.+ size d N.+ size d ≡ s N.+ (size d N.+ size d) = omega in all
+
+-- ---- The theorem
+
+unfoldable pub coefficient : Z_q → Z_q [X]
+coefficient a = 𝐂 a
+
+pub keeps : Keeps coefficient
+unfolding coefficient
+keeps = record {
+  zero' = C_0;
+  one' = C_1;
+  plus = λ a b. C-add;
+  times = λ a b. C-mul;
+  opposite = λ a. C-neg;
+}
+
+pub whole : (f : Array Z_q) → value coefficient keeps X 7 (block 7 0 f) ≡ polynomial f
+unfolding polynomial total term coefficient
+whole f =
+    let v = value coefficient keeps X 7 (block 7 0 f) in
+    let e : v ≡ 𝟘 + 𝟙 * v = by_ring (reify terms) tt in
+    e
+    ∙ ap (λ t. 𝟘 + t * v) (sym (pow-zero X))
+    ∙ value_is coefficient keeps 7 0 f
+    ∙ sym (total_is 256 (term coefficient keeps f))
+
+-- The pair number k, at each of the 128 nodes at the bottom.
+each_pair : (F : Z_q [X]) (d n : ℕ)
+    → Pairs {R = Z_q} d n
+    → (f : Array Z_q) (b s i : ℕ) → s ≡ b N.* size d
+    → i ≡ n N.+ b
+    → Remainders coefficient keeps X square F d i (block d s f)
+    → (k : ℕ) → s N.≤ 2 N.* k
+    → 2 N.* k N.< s N.+ size d
+    → (u : Z_q [X]) × (F - (coefficient (f (2 N.* k)) + coefficient (f (2 N.* k N.+ 1)) * X)
+        ≡ (X * X - coefficient (square (128 N.+ k))) * u)
+each_pair F zero n pairs f b s i e g it k low high = (it.0,
+    ap₂ (λ p q. F - (coefficient (f p) + coefficient (f q) * X)) (omega only (e, low, high))
+        (omega only (e, low, high))
+      ∙ it.1
+      ∙ ap (λ m. (X * X - coefficient (square m)) * it.0) (omega only (e, g, low, high, pairs)))
+each_pair F (suc d) n pairs f b s i e g it k low high = elim (half k) [
+  | inl first ↦
+      each_pair F d (n N.+ n) pairs f (2 N.* b) s (2 N.* i) (omega only e) (omega only g) it.0 k low
+        first
+  | inr second ↦
+      each_pair F d (n N.+ n) pairs f (2 N.* b N.+ 1) (s N.+ size d) (2 N.* i N.+ 1) (omega only e)
+        (omega only g) it.1 k second (omega only high)
+]
+  where
+    half : (k : ℕ) → (2 N.* k N.< s N.+ size d) ⊎ (s N.+ size d N.≤ 2 N.* k)
+    half k = omega
+
+-- Algorithm 9 gives the 128 remainders of f modulo X ^ 2 - gamma k, two coefficients each, in the order that
+-- section 4.3 of FIPS 203 gives.
+pub the_transform_takes_remainders : (f : Array Z_q) (k : ℕ)
+    → k N.< 128
+    → (X ^ₙ 2 - 𝐂 (gamma k))
+      ∣ (polynomial f - (𝐂 (ntt zeta f (2 N.* k)) + 𝐂 (ntt zeta f (2 N.* k N.+ 1)) * X))
+unfolding coefficient
+the_transform_takes_remainders f k small =
+    let start : polynomial f - value coefficient keeps X 7 (block 7 0 f)
+        ≡ (power X 7 - coefficient (square 1)) * 𝟘 =
+      ap (λ t. polynomial f - t) (whole f) ∙ by_ring (reify terms) tt in
+    let it =
+      each_pair (polynomial f) 7 1 refl (ntt zeta f) 0 0 1 refl refl
+        (subst (Remainders coefficient keeps X square (polynomial f) 7 1) (sym (ntt_is zeta f)) (
+          forward_remainders coefficient keeps X zeta back square (polynomial f) 7 1 constants
+            (block 7 0 f) 𝟘 start))
+        k omega (omega only small) in
+    intro it.0 (
+      sym (
+        it.1
+        ∙ ap (λ t. (X * X - coefficient t) * it.0) (sym (gamma_is k small))
+        ∙ by_ring (reify terms) tt))
+
+doubled_there : (d : ℕ) → doubled {A = Z_q [X]} d ≡ coefficient (doubled d)
+doubled_there zero = sym keeps.one'
+doubled_there (suc d) =
+    ap₂ ◌+◌ (doubled_there d) (doubled_there d) ∙ sym (keeps.plus (doubled d) (doubled d))
+
+-- f * g is what comes back from the transforms, up to a multiple of X ^ 256 + 1.
+divides : (f g : Array Z_q)
+    → (u : Z_q [X]) × (polynomial f * polynomial g
+          - polynomial (ntt_inverse zeta scale (multiply_ntts gamma (ntt zeta f) (ntt zeta g)))
+        ≡ modulus * u)
+unfolding modulus
+divides f g =
+    let c = coefficient in
+    let product = multiply_ntts gamma (ntt zeta f) (ntt zeta g) in
+    let back_up = up_layers zeta [ 2, 4, 8, 16, 32, 64, 128 ] 127 product in
+    let came =
+      backward back 7 1
+        (products square 7 1 (forward zeta 7 1 (block 7 0 f)) (forward zeta 7 1 (block 7 0 g))) in
+    let all_back : block 7 0 back_up ≡ came =
+      ntt_inverse_is zeta back backs product
+      ∙ ap (backward back 7 1) (
+          multiply_ntts_is gamma square gamma_is (ntt zeta f) (ntt zeta g)
+          ∙ ap₂ (products square 7 1) (ntt_is zeta f) (ntt_is zeta g)) in
+    let scaled : polynomial (ntt_inverse zeta scale product) ≡ c scale * value c keeps X 7 came =
+      sym (whole (ntt_inverse zeta scale product))
+      ∙ ap (value c keeps X 7) (
+          block_both (λ a _. a * scale) 7 0 0 0 back_up (ntt_inverse zeta scale product)
+            λ r p q v _ ep _ ev. ap (λ k. back_up k * scale) (omega only (ep, ev)))
+      ∙ linear c keeps X (λ a _. a * scale) (c scale) 𝟘
+          (λ a b. keeps.times a scale ∙ by_ring (reify terms) tt) 7 (block 7 0 back_up)
+          (block 7 0 back_up)
+      ∙ ap₂ (λ s t. c scale * s + 𝟘 * t) (ap (value c keeps X 7) all_back)
+          (ap (value c keeps X 7) all_back)
+      ∙ by_ring (reify terms) tt in
+    let found = multiplies c keeps X zeta back square 7 1 constants (block 7 0 f) (block 7 0 g) in
+    let F = polynomial f in
+    let G = polynomial g in
+    let k : Z_q [X] = doubled 7 in
+    let n = c scale in
+    let w = value c keeps X 7 came in
+    let one : k * n ≡ 𝟙 =
+      ap (λ t. t * n) (doubled_there 7)
+      ∙ sym (keeps.times (doubled 7) scale)
+      ∙ ap c scale_undoes
+      ∙ keeps.one' in
+    let found' : k * (F * G) - w ≡ (X ^ₙ 256 + 𝟙) * found.0 =
+      ap₂ (λ s t. k * (s * t) - w) (sym (whole f)) (sym (whole g))
+      ∙ found.1
+      ∙ ap₂ (λ s t. (s - t) * found.0) (power_is X 7)
+          (ap c first_square ∙ keeps.opposite 𝟙 ∙ ap (λ t. - t) keeps.one')
+      ∙ by_ring (reify terms) tt in
+    let e' : k * n * (F * G) - n * w ≡ n * (k * (F * G) - w) = by_ring (reify terms) tt in
+    let e'' : F * G - n * w ≡ 𝟙 * (F * G) - n * w = by_ring (reify terms) tt in
+    (n * found.0,
+      ap (λ t. F * G - t) scaled
+        ∙ e''
+        ∙ ap (λ t. t * (F * G) - n * w) (sym one)
+        ∙ e'
+        ∙ ap (λ t. n * t) found'
+        ∙ by_ring (reify terms) tt)
+
+pub the_loops_multiply : (f g : Array Z_q)
+    → in_ring (polynomial (ntt_inverse zeta scale (multiply_ntts gamma (ntt zeta f) (ntt zeta g))))
+      ≡ in_ring (polynomial f) * in_ring (polynomial g)
+the_loops_multiply f g =
+    let it = divides f g in
+    sym (
+      sym (map-mul (mk modulus) (polynomial f) (polynomial g)) ∙ mk-eq-mk.1 (intro it.0 (sym it.1)))

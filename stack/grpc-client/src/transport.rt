@@ -146,8 +146,11 @@ impl Transport {
     pub(crate) fn read(&mut self, buf: &mut [u8], deadline: Instant, ready_only: bool) -> io::Result<Option<usize>> {
         loop {
             time_left(deadline)?;
-            let wait_until = if ready_only { None } else { Some(deadline) };
-            self.prepare(wait_until, false)?;
+            self.prepare(Some(deadline), false)?;
+            if ready_only {
+                // TLS keeps the deadline: it can read many records that carry no data before it returns.
+                self.socket().set_nonblocking(true)?;
+            }
             let read = match self {
                 Transport::Plain(socket) => socket.read(buf),
                 Transport::Tls(tls) => tls.read(buf),

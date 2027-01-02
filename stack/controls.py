@@ -2758,7 +2758,7 @@ CONTROLS = [
     ("grpc-client", "grpc-client/src/lib.rt",
      "            wire.abort();\n            return Err(error);",
      "            self.wire = Some(wire);\n            return Err(error);",
-     "failed_output_discards_the_connection"),
+     ("failed_output_discards_the_connection", "an_answer_that_came_before_a_failed_write_counts")),
     ("grpc-client", "grpc-client/src/lib.rt",
      "if stream == self.stream => self.reader.reset(code),",
      "if stream == self.stream => self.reader.reset(ErrorCode::INTERNAL_ERROR),",
@@ -2831,11 +2831,15 @@ CONTROLS = [
      "if self.http.release(stream, 0).is_err() {",
      "even_the_last_response_bytes_go_back_to_the_connection_window"),
     ("grpc-client", "grpc-client/src/lib.rt",
-     "        let handled = self.handle(events, reply);\n        let written = self.write_output(Some(deadline));",
+     "        let handled = self.handle(events, reply.as_deref_mut());\n        let written = self.write_output(Some(deadline), reply);",
      """        let control_only = events.is_empty() && !ready_only;
-        let handled = self.handle(events, reply);
-        let written = if control_only { Ok(()) } else { self.write_output(Some(deadline)) };""",
+        let handled = self.handle(events, reply.as_deref_mut());
+        let written = if control_only { Ok(()) } else { self.write_output(Some(deadline), reply) };""",
      ("settings_and_ping_are_answered_while_waiting_for_status", "broken_http2_ends_the_call_and_writes_goaway")),
+    # A server that refuses a call and closes: its status is thrown away with the failed write.
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "                self.read_last(&mut wire, deadline, reply);", "                let _ = (reply, deadline);",
+     "an_answer_that_came_before_a_failed_write_counts"),
     ("grpc-client", "grpc-client/src/lib.rt",
      "if let Err(error) = self.drain_ready(deadline, None) {",
      "if let Err(error) = time_left(deadline) {",
@@ -2869,6 +2873,7 @@ CONTROLS = [
       "a_server_that_never_answers_gives_a_deadline_status",
       "an_expired_open_stream_sends_cancel_and_leaves_the_connection_usable",
       "failed_output_discards_the_connection",
+      "an_answer_that_came_before_a_failed_write_counts",
       "a_refused_or_reset_stream_produces_one_status_without_a_retry",
       "goaway_above_and_within_its_last_stream", "eof_before_status_ends_the_call_and_the_connection",
       "idle_eof_refuses_the_next_call_before_sending_any_request", "broken_http2_ends_the_call_and_writes_goaway", "ready_idle_control_frames_are_handled_before_a_new_request",
