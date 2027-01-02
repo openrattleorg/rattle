@@ -1,0 +1,236 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use bson::Value;
+
+const REQUEST: &[u8] = &[
+    0x33, 0, 0, 0, 83, 0, 0, 0, 0, 0, 0, 0, 0xdd, 7, 0, 0, 0, 0, 0, 0,
+    0, 0x1e, 0, 0, 0, 0x10, b'p', b'i', b'n', b'g', 0, 1, 0, 0, 0,
+    2, b'$', b'd', b'b', 0, 6, 0, 0, 0, b'a', b'd', b'm', b'i', b'n', 0, 0,
+];
+const REPLY: &[u8] = &[
+    0x26, 0, 0, 0, 0xed, 0xff, 0xff, 0xff, 83, 0, 0, 0, 0xdd, 7, 0, 0, 0, 0, 0, 0,
+    0, 0x11, 0, 0, 0, 1, b'o', b'k', 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0,
+];
+const SEQUENCE: &[u8] = &[
+    1, 0x26, 0, 0, 0, b'd', b'o', b'c', b'u', b'm', b'e', b'n', b't', b's', 0,
+    0x0c, 0, 0, 0, 0x10, b'x', 0, 2, 0, 0, 0, 0,
+    0x0c, 0, 0, 0, 0x10, b'x', 0, 3, 0, 0, 0, 0,
+];
+const EMPTY_BODY: &[u8] = &[0, 5, 0, 0, 0, 0];
+const X_SEQUENCE: &[u8] = &[1, 6, 0, 0, 0, b'x', 0];
+
+fn request() -> Message {
+    Message {
+        request_id: 83,
+        response_to: 0,
+        body: vec![("ping".to_owned(), Value::Int32(1)),
+                   ("$db".to_owned(), Value::String("admin".to_owned()))],
+        sequences: Vec::new(),
+    }
+}
+
+fn frame(sections: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = REQUEST[..20].to_vec();
+    for section in sections {
+        bytes.extend_from_slice(section);
+    }
+    let len = bytes.len() as i32;
+    bytes[..4].copy_from_slice(&len.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn exact_request_and_reply_bytes() {
+    assert_eq!(decode(REQUEST), Ok(request()));
+    assert_eq!(encode(&request()).unwrap(), REQUEST);
+    let response = Message {
+        request_id: -19,
+        response_to: 83,
+        body: vec![("ok".to_owned(), Value::Double(1.0))],
+        sequences: Vec::new(),
+    };
+    assert_eq!(decode(REPLY), Ok(response.clone()));
+    assert_eq!(encode(&response).unwrap(), REPLY);
+}
+
+#[test]
+fn body_and_document_sequences_keep_their_contents() {
+    let mut message = request();
+    message.sequences.push(DocumentSequence {
+        identifier: "documents".to_owned(),
+        documents: vec![vec![("x".to_owned(), Value::Int32(2))],
+                        vec![("x".to_owned(), Value::Int32(3))]],
+    });
+    let body = &REQUEST[20..];
+    let encoded = frame(&[body, SEQUENCE]);
+    assert_eq!(decode(&encoded), Ok(message.clone()));
+    assert_eq!(encode(&message), Ok(encoded));
+    assert_eq!(decode(&frame(&[SEQUENCE, body])), Ok(message.clone()));
+    message.sequences.push(DocumentSequence { identifier: "x".to_owned(), documents: Vec::new() });
+    assert_eq!(decode(&frame(&[SEQUENCE, body, X_SEQUENCE])), Ok(message.clone()));
+    assert_eq!(encode(&message), Ok(frame(&[body, SEQUENCE, X_SEQUENCE])));
+}
+
+#[test]
+fn exactly_one_message_and_one_body() {
+    for end in 0..REQUEST.len() {
+        assert_eq!(decode(&REQUEST[..end]), Err(Error::Truncated));
+    }
+    let mut extra = REQUEST.to_vec();
+    extra.extend_from_slice(REPLY);
+    assert_eq!(decode(&extra), Err(Error::TrailingBytes));
+    assert_eq!(decode(&frame(&[])), Err(Error::MissingBody));
+    assert_eq!(decode(&frame(&[X_SEQUENCE])), Err(Error::MissingBody));
+    assert_eq!(decode(&frame(&[EMPTY_BODY, EMPTY_BODY])), Err(Error::DuplicateBody));
+}
+
+#[test]
+fn lengths_and_opcode_are_checked() {
+    let mut bytes = REQUEST.to_vec();
+    for len in [-1, 0, 19] {
+        bytes[..4].copy_from_slice(&i32::to_le_bytes(len));
+        assert_eq!(decode(&bytes), Err(Error::Length));
+    }
+    let max = MAX_MESSAGE_BYTES as i32;
+    bytes[..4].copy_from_slice(&max.to_le_bytes());
+    assert_eq!(decode(&bytes), Err(Error::Truncated));
+    bytes[..4].copy_from_slice(&(max + 1).to_le_bytes());
+    assert_eq!(decode(&bytes), Err(Error::MessageLimit));
+    bytes[..4].copy_from_slice(&REQUEST[..4]);
+    bytes[12..16].copy_from_slice(&2012i32.to_le_bytes());
+    assert_eq!(decode(&bytes), Err(Error::Opcode(2012)));
+}
+
+#[test]
+fn unsupported_flags_and_sections_are_not_accepted() {
+    let mut bytes = REQUEST.to_vec();
+    for flags in [1u32, 2, 1 << 15, 1 << 16] {
+        bytes[16..20].copy_from_slice(&flags.to_le_bytes());
+        assert_eq!(decode(&bytes), Err(Error::Flags(flags)));
+    }
+    bytes[16..20].copy_from_slice(&(1u32 << 31).to_le_bytes());
+    assert_eq!(decode(&bytes), Ok(request()));
+    for kind in [2, 3, 255] {
+        assert_eq!(decode(&frame(&[EMPTY_BODY, &[kind]])), Err(Error::Section(kind)));
+    }
+}
+
+#[test]
+fn documents_and_identifiers_cannot_cross_their_sections() {
+    assert_eq!(decode(&frame(&[&[1, 4, 0, 0, 0], EMPTY_BODY])), Err(Error::Length));
+    assert_eq!(decode(&frame(&[EMPTY_BODY, &[1, 15, 0, 0, 0, b'x', 0]])), Err(Error::Truncated));
+    let no_name_end = &[1, 5, 0, 0, 0, b'x'];
+    assert_eq!(decode(&frame(&[no_name_end, EMPTY_BODY])), Err(Error::Identifier));
+    let outside_document = &[1, 10, 0, 0, 0, b'x', 0, 5, 0, 0, 0];
+    assert_eq!(decode(&frame(&[outside_document, EMPTY_BODY])), Err(Error::Truncated));
+    assert_eq!(decode(&frame(&[EMPTY_BODY, &[1, 6, 0, 0, 0, 0xff, 0]])), Err(Error::Identifier));
+    assert_eq!(decode(&frame(&[EMPTY_BODY, &[1, 8, 0, 0, 0, b'x', b'.', b'y', 0]])),
+               Err(Error::Identifier));
+    assert_eq!(decode(&frame(&[&[0, 4, 0, 0, 0]])), Err(Error::Length));
+}
+
+#[test]
+fn rejects_duplicate_fields_and_sequence_names() {
+    let body = vec![("x".to_owned(), Value::Null), ("x".to_owned(), Value::Int32(1))];
+    let mut section = vec![0];
+    section.extend_from_slice(&bson::encode(&body).unwrap());
+    assert_eq!(decode(&frame(&[&section])), Err(Error::DuplicateBodyField));
+    let mut message = request();
+    message.body = body;
+    assert_eq!(encode(&message), Err(Error::DuplicateBodyField));
+
+    message.body.clear();
+    let sequence = DocumentSequence { identifier: "x".to_owned(), documents: Vec::new() };
+    message.sequences = vec![sequence.clone(), sequence];
+    assert_eq!(encode(&message), Err(Error::DuplicateIdentifier));
+    assert_eq!(decode(&frame(&[X_SEQUENCE, EMPTY_BODY, X_SEQUENCE])), Err(Error::DuplicateIdentifier));
+
+    message.sequences.pop();
+    message.body.push(("x".to_owned(), Value::Null));
+    assert_eq!(encode(&message), Err(Error::IdentifierInBody));
+    section.truncate(1);
+    section.extend_from_slice(&bson::encode(&message.body).unwrap());
+    assert_eq!(decode(&frame(&[X_SEQUENCE, &section])), Err(Error::IdentifierInBody));
+}
+
+#[test]
+fn sequence_identifiers_have_a_bounded_nonempty_utf8_name() {
+    let mut message = request();
+    let name = "é".repeat(MAX_IDENTIFIER_BYTES / 2);
+    message.sequences.push(DocumentSequence { identifier: name, documents: Vec::new() });
+    assert_eq!(decode(&encode(&message).unwrap()), Ok(message.clone()));
+    for name in ["".to_owned(), "x.y".to_owned(), "a\0b".to_owned(),
+                 "x".repeat(MAX_IDENTIFIER_BYTES + 1)] {
+        message.sequences[0].identifier = name;
+        assert_eq!(encode(&message), Err(Error::Identifier));
+    }
+
+    let mut section = vec![1];
+    section.extend_from_slice(&((MAX_IDENTIFIER_BYTES + 6) as i32).to_le_bytes());
+    section.resize(MAX_IDENTIFIER_BYTES + 6, b'x');
+    section.push(0);
+    assert_eq!(decode(&frame(&[EMPTY_BODY, &section])), Err(Error::Identifier));
+}
+
+#[test]
+fn reports_bson_errors_including_nested_section_position() {
+    let mut damaged = SEQUENCE.to_vec();
+    damaged[26] = 1; // final byte of the first BSON document
+    assert_eq!(decode(&frame(&[&damaged, EMPTY_BODY])),
+               Err(Error::DecodeBson { offset: 46, kind: bson::DecodeErrorKind::MissingTerminator }));
+    let missing_end = &[0, 5, 0, 0, 0, 1];
+    assert_eq!(decode(&frame(&[missing_end])),
+               Err(Error::DecodeBson { offset: 25, kind: bson::DecodeErrorKind::MissingTerminator }));
+
+    let mut message = request();
+    message.body.push(("bad\0field".to_owned(), Value::Null));
+    assert_eq!(encode(&message), Err(Error::EncodeBson(bson::EncodeError::NameContainsZero)));
+}
+
+#[test]
+fn sequence_count_limit_is_checked_in_both_directions() {
+    let mut message = request();
+    for index in 0..MAX_SEQUENCES {
+        message.sequences.push(DocumentSequence { identifier: index.to_string(), documents: Vec::new() });
+    }
+    let bytes = encode(&message).unwrap();
+    assert_eq!(decode(&bytes).unwrap().sequences.len(), MAX_SEQUENCES);
+    message.sequences.push(DocumentSequence { identifier: "x".to_owned(), documents: Vec::new() });
+    assert_eq!(encode(&message), Err(Error::SequenceLimit));
+    assert_eq!(decode(&frame(&[&bytes[20..], X_SEQUENCE])), Err(Error::SequenceLimit));
+}
+
+#[test]
+fn sequence_document_budget_is_shared_across_sections() {
+    let mut message = request();
+    for name in ["first", "second"] {
+        message.sequences.push(DocumentSequence {
+            identifier: name.to_owned(),
+            documents: vec![Vec::new(); MAX_SEQUENCE_DOCUMENTS / 2],
+        });
+    }
+    let bytes = encode(&message).unwrap();
+    assert_eq!(decode(&bytes), Ok(message.clone()));
+    message.sequences[1].documents.push(Vec::new());
+    assert_eq!(encode(&message), Err(Error::DocumentLimit));
+    let extra_document = &[1, 11, 0, 0, 0, b'x', 0, 5, 0, 0, 0, 0];
+    assert_eq!(decode(&frame(&[&bytes[20..], extra_document])), Err(Error::DocumentLimit));
+}
+
+#[test]
+fn frame_cap_includes_header_and_sections() {
+    // At exactly the cap the opcode is inspected; a byte more is refused first.
+    let mut bytes = vec![0; MAX_MESSAGE_BYTES];
+    bytes[..4].copy_from_slice(&(MAX_MESSAGE_BYTES as i32).to_le_bytes());
+    assert_eq!(decode(&bytes), Err(Error::Opcode(0)));
+    bytes.push(0);
+    assert_eq!(decode(&bytes), Err(Error::MessageLimit));
+
+    let mut output = vec![0; MAX_MESSAGE_BYTES - 1];
+    assert_eq!(append(&mut output, &[0]), Ok(()));
+    assert_eq!(output.len(), MAX_MESSAGE_BYTES);
+    assert_eq!(append(&mut output, &[0]), Err(Error::MessageLimit));
+    assert_eq!(output.len(), MAX_MESSAGE_BYTES);
+}

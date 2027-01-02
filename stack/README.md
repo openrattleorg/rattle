@@ -28,6 +28,7 @@ Open Rattle's libraries for building apps in Rattle: front end, back end and clo
 | [`kafka`](kafka/README.md) | Kafka protocol codecs for version discovery, metadata, produce, fetch, offset lookup and uncompressed record batches | | [#2329](https://github.com/openrattleorg/rattle/issues/2329) |
 | [`kafka-client`](kafka-client/README.md) | Blocking TCP and TLS connections, leader discovery, produce, fetch and offset lookup | `kafka`, `client`, `tls`, `x509` | [#2329](https://github.com/openrattleorg/rattle/issues/2329) |
 | [`bson`](bson/README.md) | Bounded BSON 1.1 document and value codec, without I/O | | [#2325](https://github.com/openrattleorg/rattle/issues/2325) |
+| [`mongodb`](mongodb/README.md) | Bounded MongoDB OP_MSG wire frames, without I/O | `bson` | [#2325](https://github.com/openrattleorg/rattle/issues/2325) |
 | [`xml`](xml/README.md) | Bounded streaming XML 1.0 in UTF-8, with a deterministic escaping writer and no DTD or external entities | | [#2331](https://github.com/openrattleorg/rattle/issues/2331) |
 | [`yaml`](yaml/README.md) | Bounded YAML 1.2 configuration subset: typed scalars, block and flow collections and a deterministic writer; no aliases | | [#2332](https://github.com/openrattleorg/rattle/issues/2332) |
 | [`regex`](regex/README.md) | Regular expressions with a search in linear time for every pattern: alternatives, repetitions, classes, anchors, flags, and captures by number or name. No classes of single scripts | | [#2326](https://github.com/openrattleorg/rattle/issues/2326) |

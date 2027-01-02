@@ -37,6 +37,7 @@ CRATES=(
   "protobuf:protobuf:"
   "kafka:kafka:"
   "bson:bson:"
+  "mongodb:mongodb:bson"
   "xml:xml:"
   "yaml:yaml:"
   "regex:regex:"

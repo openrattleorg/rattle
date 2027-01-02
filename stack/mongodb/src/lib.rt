@@ -1,0 +1,274 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! A bounded codec for one uncompressed MongoDB OP_MSG frame, without I/O.
+
+use std::collections::BTreeSet;
+
+#[cfg(test)]
+mod tests;
+
+const OP_MSG: i32 = 2013;
+const PREFIX_BYTES: usize = 20;
+const MAX_SEQUENCES: usize = 128;
+const MAX_SEQUENCE_DOCUMENTS: usize = 100_000;
+const MAX_IDENTIFIER_BYTES: usize = 1024;
+
+/// Maximum frame size including the header. Negotiated server limits may be lower.
+pub const MAX_MESSAGE_BYTES: usize = 48_000_000;
+
+/// The identifiers and document sections of one request or reply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub request_id: i32,
+    pub response_to: i32,
+    pub body: bson::Document,
+    pub sequences: Vec<DocumentSequence>,
+}
+
+/// A top-level field carried separately as a sequence of documents.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentSequence {
+    pub identifier: String,
+    pub documents: Vec<bson::Document>,
+}
+
+/// A malformed or unsupported message, or a value that cannot be encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Truncated,
+    TrailingBytes,
+    Length,
+    MessageLimit,
+    Opcode(i32),
+    Flags(u32),
+    Section(u8),
+    MissingBody,
+    DuplicateBody,
+    DuplicateBodyField,
+    Identifier,
+    DuplicateIdentifier,
+    IdentifierInBody,
+    SequenceLimit,
+    DocumentLimit,
+    DecodeBson { offset: usize, kind: bson::DecodeErrorKind },
+    EncodeBson(bson::EncodeError),
+}
+
+/// A bounded cursor whose position is relative to the original frame.
+struct Reader<'a> {
+    rest: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// Advances by exactly this many bytes, or leaves the cursor unchanged.
+    fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
+        if count > self.rest.len() {
+            return Err(Error::Truncated);
+        }
+        let (bytes, rest) = self.rest.split_at(count);
+        self.rest = rest;
+        self.offset += count;
+        Ok(bytes)
+    }
+
+    /// Copies a fixed-width field without reading past the current section.
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.take(N)?);
+        Ok(bytes)
+    }
+
+    /// Reads a signed wire length and refuses lengths too short for the field.
+    fn length(&mut self, minimum: i32) -> Result<usize, Error> {
+        let len = i32::from_le_bytes(self.fixed()?);
+        if len < minimum {
+            return Err(Error::Length);
+        }
+        Ok(len as usize)
+    }
+
+    /// Gives BSON only the span declared for this one document.
+    fn document(&mut self) -> Result<bson::Document, Error> {
+        let start = self.offset;
+        let mut prefix = Self { rest: self.rest, offset: start };
+        let len = prefix.length(5)?;
+        let bytes = self.take(len)?;
+        bson::decode(bytes).map_err(|error| Error::DecodeBson {
+            offset: start + error.offset,
+            kind: error.kind,
+        })
+    }
+
+    /// Reads a bounded zero-terminated name within the current section.
+    fn identifier(&mut self) -> Result<&'a str, Error> {
+        let len = self.rest.iter().take(MAX_IDENTIFIER_BYTES + 1)
+            .position(|&byte| byte == 0).ok_or(Error::Identifier)?;
+        let bytes = self.take(len + 1)?;
+        let name = std::str::from_utf8(&bytes[..len]).map_err(|_| Error::Identifier)?;
+        check_identifier(name)?;
+        Ok(name)
+    }
+}
+
+/// This subset accepts only nonempty names of top-level fields.
+fn check_identifier(name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.len() > MAX_IDENTIFIER_BYTES
+        || name.as_bytes().iter().any(|&byte| matches!(byte, 0 | b'.'))
+    {
+        return Err(Error::Identifier);
+    }
+    Ok(())
+}
+
+/// Indexes distinct body fields for checks against document sequences.
+fn body_fields(body: &bson::Document) -> Result<BTreeSet<&str>, Error> {
+    let mut fields = BTreeSet::new();
+    for (name, _) in body {
+        if !fields.insert(name.as_str()) {
+            return Err(Error::DuplicateBodyField);
+        }
+    }
+    Ok(fields)
+}
+
+/// Decodes exactly one frame. Unknown optional flags are ignored, but
+/// checksums, streamed replies and requests allowing them are unsupported.
+pub fn decode(bytes: &[u8]) -> Result<Message, Error> {
+    if bytes.len() > MAX_MESSAGE_BYTES {
+        return Err(Error::MessageLimit);
+    }
+    let mut input = Reader { rest: bytes, offset: 0 };
+    let len = input.length(PREFIX_BYTES as i32)?;
+    if len > MAX_MESSAGE_BYTES {
+        return Err(Error::MessageLimit);
+    }
+    if len > bytes.len() {
+        return Err(Error::Truncated);
+    }
+    if len < bytes.len() {
+        return Err(Error::TrailingBytes);
+    }
+    let request_id = i32::from_le_bytes(input.fixed()?);
+    let response_to = i32::from_le_bytes(input.fixed()?);
+    let opcode = i32::from_le_bytes(input.fixed()?);
+    if opcode != OP_MSG {
+        return Err(Error::Opcode(opcode));
+    }
+    let flags = u32::from_le_bytes(input.fixed()?);
+    if flags & 0x1ffff != 0 {
+        return Err(Error::Flags(flags));
+    }
+    let mut body = None;
+    let mut sequences = Vec::new();
+    let mut identifiers = BTreeSet::new();
+    let mut left = MAX_SEQUENCE_DOCUMENTS;
+    while !input.rest.is_empty() {
+        let [kind] = input.fixed()?;
+        match kind {
+            0 => {
+                if body.is_some() {
+                    return Err(Error::DuplicateBody);
+                }
+                body = Some(input.document()?);
+            }
+            1 => {
+                if sequences.len() >= MAX_SEQUENCES {
+                    return Err(Error::SequenceLimit);
+                }
+                let len = input.length(5)?;
+                let start = input.offset;
+                let mut section = Reader { rest: input.take(len - 4)?, offset: start };
+                let identifier = section.identifier()?;
+                if !identifiers.insert(identifier) {
+                    return Err(Error::DuplicateIdentifier);
+                }
+                let mut documents = Vec::new();
+                while !section.rest.is_empty() {
+                    if left == 0 {
+                        return Err(Error::DocumentLimit);
+                    }
+                    left -= 1;
+                    documents.push(section.document()?);
+                }
+                sequences.push(DocumentSequence { identifier: identifier.to_owned(), documents });
+            }
+            _ => return Err(Error::Section(kind)),
+        }
+    }
+    let body = body.ok_or(Error::MissingBody)?;
+    let fields = body_fields(&body)?;
+    if identifiers.iter().any(|name| fields.contains(name)) {
+        return Err(Error::IdentifierInBody);
+    }
+    Ok(Message { request_id, response_to, body, sequences })
+}
+
+/// Enforces the same output byte bound on every variable-length append.
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() > MAX_MESSAGE_BYTES - out.len() {
+        return Err(Error::MessageLimit);
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Appends one BSON document after both codecs have checked their bounds.
+fn append_document(out: &mut Vec<u8>, document: &bson::Document) -> Result<(), Error> {
+    let bytes = bson::encode(document).map_err(Error::EncodeBson)?;
+    append(out, &bytes)
+}
+
+/// Fills in the frame or sequence length at its reserved position.
+fn set_length(out: &mut [u8], start: usize) {
+    // All lengths are below i32::MAX, and the caller reserved four bytes.
+    let len = (out.len() - start) as i32;
+    out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+}
+
+/// Encodes one frame with zero flags, writing the body before any sequences.
+pub fn encode(message: &Message) -> Result<Vec<u8>, Error> {
+    if message.sequences.len() > MAX_SEQUENCES {
+        return Err(Error::SequenceLimit);
+    }
+    let fields = body_fields(&message.body)?;
+    let mut identifiers = BTreeSet::new();
+    let mut left = MAX_SEQUENCE_DOCUMENTS;
+    for sequence in &message.sequences {
+        let name = sequence.identifier.as_str();
+        check_identifier(name)?;
+        if !identifiers.insert(name) {
+            return Err(Error::DuplicateIdentifier);
+        }
+        if fields.contains(name) {
+            return Err(Error::IdentifierInBody);
+        }
+        if sequence.documents.len() > left {
+            return Err(Error::DocumentLimit);
+        }
+        left -= sequence.documents.len();
+    }
+
+    let mut out = vec![0; 4];
+    out.extend_from_slice(&message.request_id.to_le_bytes());
+    out.extend_from_slice(&message.response_to.to_le_bytes());
+    out.extend_from_slice(&OP_MSG.to_le_bytes());
+    out.extend_from_slice(&[0; 4]); // flags
+    out.push(0); // body
+    append_document(&mut out, &message.body)?;
+    for sequence in &message.sequences {
+        append(&mut out, &[1])?;
+        let start = out.len();
+        append(&mut out, &[0; 4])?;
+        append(&mut out, sequence.identifier.as_bytes())?;
+        append(&mut out, &[0])?;
+        for document in &sequence.documents {
+            append_document(&mut out, document)?;
+        }
+        set_length(&mut out, start);
+    }
+    set_length(&mut out, 0);
+    Ok(out)
+}
