@@ -41,7 +41,7 @@ An HTTP/1.1 connection is kept for up to 100 requests, and pipelined requests ar
 
 ## HTTP/2
 
-The same port speaks HTTP/2 with prior knowledge ([RFC 9113 section 3.3](https://www.rfc-editor.org/rfc/rfc9113#section-3.3)): a client that starts with the 24-byte preface `PRI * HTTP/2.0 ...` gets HTTP/2, and any other first bytes get HTTP/1.1 as before. Nothing is set up for it: `curl --http2-prior-knowledge http://127.0.0.1:8080/` works against any server built with `serve`. A handler is the same for both: it gets a `Call` with the same `Request` (`:method`, `:path` and `:authority` become the method, the path and query, and `Host`; several `cookie` fields become one; the version reads `(1, 1)`), and its `Response` is sent as HTTP/2 frames.
+The same port speaks HTTP/2 with prior knowledge ([RFC 9113 section 3.3](https://www.rfc-editor.org/rfc/rfc9113#section-3.3)). A client that starts with the 24-byte preface `PRI * HTTP/2.0 ...` gets HTTP/2, and any other first bytes get HTTP/1.1. A route can serve both. On HTTP/2, `:method`, `:path` and `:authority` become the method, the path and query, and `Host`. Several `cookie` fields become one. The request version is `(2, 0)`, and `Call::received_at` gives the time when the head arrived. The server sends the response as HTTP/2 frames.
 
 | What | How |
 |---|---|

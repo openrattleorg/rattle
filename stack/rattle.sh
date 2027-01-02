@@ -14,6 +14,7 @@
 # STACK_OUT names the folder for the outputs (default: a new one). STACK_JOBS (a positive integer, default 4) is how many
 # crates run their tests side by side, STACK_TESTS (the same) how many tests of one crate, and STACK_TEST_TIMEOUT
 # (default 60) the seconds that one test may take.
+# For a targeted unwind test, set STACK_RATTLE_PANIC=unwind and use a package made with the same setting.
 #
 # For each crate, in the order of test.sh: its library, then its tests, then each test in a process of its
 # own (the harness of rattle/bazel/harness, as the Bazel rule rattle_test runs it), and the programs
@@ -171,6 +172,12 @@ fi
 
 rattle=$package/rattle
 std=$package/std
+panic_options=()
+case ${STACK_RATTLE_PANIC:-abort} in
+  abort) ;;
+  unwind) panic_options=(--panic unwind) ;;
+  *) echo 'rattle.sh: STACK_RATTLE_PANIC must be abort or unwind' >&2; exit 2 ;;
+esac
 libraries=core,os,access,heap,global,alloc,std
 harness_source=$(cd ../rattle/bazel/harness && pwd)
 out=$(realpath -m "${STACK_OUT:-$(mktemp -d)}")
@@ -207,7 +214,7 @@ root_of() { if [ -f "$1.rt" ]; then echo "$1.rt"; else echo "$1.rs"; fi; }
 # build_crate NAME ROOT WHERE [--tests]: interface, bodies and object of one crate into WHERE
 build_crate() {
   local name=$1 root=$2 where=$3 tests=${4:-} dep
-  local common=(--library-crates "$libraries" --crate-name "$name" ${tests:+$tests})
+  local common=("${panic_options[@]}" --library-crates "$libraries" --crate-name "$name" ${tests:+$tests})
   local opts=(); mapfile -t opts < <(interfaces "$name" "$out/lib")
   local exports=() lib; for lib in ${libraries//,/ }; do exports+=("$std/$lib.rtg"); done
   for dep in $(below "$name"); do exports+=("$out/lib/$dep.rtg"); done
@@ -222,7 +229,7 @@ build_crate() {
 # every crate below, into FOLDER of the outputs (programs, unless it is given)
 link_program() {
   local name=$1 root=$2 direct=$3 tested=${4:-} into=$out/${5:-programs} dep lib
-  local common=(--library-crates "$libraries" --crate-name "$name") opts=() exports=() objects=() seen=
+  local common=("${panic_options[@]}" --library-crates "$libraries" --crate-name "$name") opts=() exports=() objects=() seen=
   for lib in core alloc std; do opts+=(--interface "$std/$lib.rti" --codegen-interface "$std/$lib.rtc"); done
   for lib in ${libraries//,/ }; do exports+=("$std/$lib.rtg"); objects+=("$std/$lib.rts"); done
   for dep in $direct; do
@@ -335,7 +342,7 @@ check_gpu_borrow() {
   mkdir -p "$dir" || return
   mapfile -t opts < <(interfaces gpu "$out/lib")
   opts+=(--interface "$out/tests/gpu.rti" --codegen-interface "$out/tests/gpu.rtc")
-  local compiler=("$rattle" bodies --library-crates "$libraries" --crate-name borrow "${opts[@]}")
+  local compiler=("$rattle" bodies "${panic_options[@]}" --library-crates "$libraries" --crate-name borrow "${opts[@]}")
   sed -n '/^    \/\/\/ ```compile_fail$/,/^    \/\/\/ ```$/ {
     /```/d
     s|^    /// # ||
@@ -361,7 +368,7 @@ run_crate() {
     echo "failed to build" > "$log.tests"; first_error "$log.tests.log" >> "$log.tests"; return
   fi
   local opts=(); mapfile -t opts < <(interfaces "$name" "$out/lib")
-  if ! "$rattle" test-list --library-crates "$libraries" --crate-name "$name" --tests --output "$log.list" "${opts[@]}" "$(root_of "$here/$folder/src/lib")" > "$log.list.log" 2>&1; then
+  if ! "$rattle" test-list "${panic_options[@]}" --library-crates "$libraries" --crate-name "$name" --tests --output "$log.list" "${opts[@]}" "$(root_of "$here/$folder/src/lib")" > "$log.list.log" 2>&1; then
     # A crate whose tests are all for other systems (foreign) has none to run.
     if grep -qxF "error: \`$name\` has no tests" "$log.list.log"; then : > "$log.results"; echo ran > "$log.tests"; return; fi
     echo "failed to list" > "$log.tests"; first_error "$log.list.log" >> "$log.tests"; return

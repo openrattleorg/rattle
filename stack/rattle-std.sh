@@ -8,6 +8,7 @@
 #
 # For each of the seven crates it writes what rattle/bazel/rules.bzl ships: .rti (interface), .rtc (layouts and
 # inline functions), .rtg (generic and inline bodies) and .rts (the code, at O3). Nothing is proved.
+# STACK_RATTLE_PANIC=unwind builds a package for the stack runner in unwind mode.
 set -euo pipefail
 
 if [ $# -ne 3 ] || [ ! -x "$1" ] || [ ! -f "$2/library/std/src/lib.rt" ]; then
@@ -16,6 +17,12 @@ if [ $# -ne 3 ] || [ ! -x "$1" ] || [ ! -f "$2/library/std/src/lib.rt" ]; then
 fi
 compiler=$1 sources=$2/library package=$3
 std=$package/std
+panic_options=()
+case ${STACK_RATTLE_PANIC:-abort} in
+  abort) ;;
+  unwind) panic_options=(--panic unwind) ;;
+  *) echo 'rattle-std.sh: STACK_RATTLE_PANIC must be abort or unwind' >&2; exit 2 ;;
+esac
 libraries=(core os access heap global alloc std)
 words=$(IFS=,; echo "${libraries[*]}")
 mkdir -p "$std"
@@ -35,7 +42,7 @@ below() {
 }
 
 for crate in "${libraries[@]}"; do
-  common=(--library-crates "$words" --crate-name "$crate")
+  common=(${panic_options[@]+"${panic_options[@]}"} --library-crates "$words" --crate-name "$crate")
   options=() bodies=()
   for dep in $(dependencies "$crate"); do options+=(--interface "$std/$dep.rti" --codegen-interface "$std/$dep.rtc"); done
   for dep in $(below "$crate"); do bodies+=("$std/$dep.rtb"); done
