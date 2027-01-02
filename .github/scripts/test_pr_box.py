@@ -220,7 +220,7 @@ class Workflows(unittest.TestCase):
     def test_the_long_jobs_of_a_pull_request_wait_for_the_quick_checks(self):
         found = jobs(self.texts["antt.yml"])
         self.assertIn("(github.event_name != 'pull_request' || needs.changes.result == 'success')", found["repo"])
-        for job in ("antt", "cargo-rattle"):
+        for job in ("antt", "cargo-rattle", "repo-tests"):
             self.assertIn("    needs: [changes, repo]\n", found[job], job)
             self.assertIn("(github.event_name != 'pull_request' || needs.repo.result == 'success')", found[job], job)
 

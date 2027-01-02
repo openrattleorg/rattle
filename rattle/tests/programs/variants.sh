@@ -1209,7 +1209,7 @@ check_in_copy() {
     touch "$work/passed"
 }
 
-programs=${VARIANTS:-"quadratic vec counter promised guard endless dekker queue cat echo variable cp linux replace cancel later separate families shapes lending steps triples marks allowing local destructors set allocator chosen noting writers operations boxes macros hello pointers lent_fields any impl_trait keyed text tied asm_identity assuming importing contract_mutations"}
+programs=${VARIANTS:-"quadratic vec counter promised guard endless dekker queue cat echo variable cp linux replace cancel later separate families shapes lending steps triples marks allowing local destructors set allocator chosen noting writers operations boxes macros hello pointers lent_fields any impl_trait keyed cells text tied asm_identity assuming importing contract_mutations"}
 for program in $programs; do
     while (($(jobs -r | wc -l) >= 4)); do wait -n || true; done
     check_in_copy $program > "$work/$program.log" 2>&1 &

@@ -2,7 +2,7 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# build.sh COMPILER LIBDIR OUT LINKER: links each program of src/ for Windows into OUT/NAME.exe, and reads each file back with check_mapped.py.
+# build.sh COMPILER LIBDIR OUT LINKER: links each program of src/ for Windows into OUT/NAME.exe, and reads each file back with check_mapped.py and check_red_zone.py.
 # COMPILER is a `rattle` (or `bootstrap`) that makes the objects, LINKER is the program `link_windows` (`bazel build //compiler/cli/link_windows`,
 # or with the bootstrap's `compile` and `link` steps on compiler/cli/link_windows), and LIBDIR holds the standard library that it built (core, os, access,
 # heap, global, alloc and std, each with .object, .interface and .codegen-interface). Run the files on Windows with run.cmd.
@@ -35,6 +35,7 @@ for source in "$here"/src/*.rt; do
     *) uses=$printing;;
   esac
   python3 -B "$here/check_mapped.py" "$out/$name.exe" --uses "$uses" --entry "$entry" --stack $stack
+  python3 -B "$here/check_red_zone.py" "$out/$name.exe"
   if [ "$name" = threads ]; then python3 -B "$here/check_shim.py" "$out/$name.exe"; fi
 done
 

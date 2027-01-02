@@ -90,7 +90,7 @@ class SameAsCi(unittest.TestCase):
 
     def test_every_repo_check_of_ci_runs_here(self):
         here = C.steps_for([".github/workflows/antt.yml"], "BASE", "UP")
-        self.assertLessEqual(scripts(self.jobs["repo"]) - {"tree_checks.py"}, scripts(words(here)))
+        self.assertLessEqual(scripts(self.jobs["repo"] + self.jobs["repo-tests"]) - {"tree_checks.py"}, scripts(words(here)))
         for check in C.tree_checks.CHECKS:  # one only warns, on a pull request and on main
             self.assertEqual(check.name in [s.name for s in here], not check.warns, check.name)
         self.assertIn("repo_tests.py run test_", words(here))
@@ -99,7 +99,7 @@ class SameAsCi(unittest.TestCase):
         # The same modules for the same change, on a runner and here: both ask repo_tests.py, and are compared word by word.
         asked = set()
         for files in self.CHANGES + (["MISTAKES.yaml"], ["tools/compiler.sh", "rattle/library/core/src/lib.rt"]):
-            ci = Ci(files).commands("repo")
+            ci = Ci(files).commands("repo-tests")
             steps = {s.name: (s.cwd, plain(s.cmd)) for s in C.repo_steps("BASE", "UP", files)}
             self.assertIn(steps["unit tests of the repo checks"], ci, files)
             controls = [words for _, words in ci if "ci_controls.py" in " ".join(words)]
@@ -124,9 +124,9 @@ class SameAsCi(unittest.TestCase):
                 self.assertNotIn("continue-on-error", ci.jobs[step.job])
                 jobs_named.add(step.job)
             for step in here[tree:]:
-                for job in ("repo", "antt", "cargo-rattle"):
+                for job in ("repo", "repo-tests", "antt", "cargo-rattle"):
                     self.assertNotIn((step.cwd, plain(step.cmd)), ci.commands(job), f"{files}: {step.name}")
-        self.assertEqual(jobs_named, {"repo", "antt", "cargo-rattle"})
+        self.assertEqual(jobs_named, {"repo-tests", "antt", "cargo-rattle"})
 
     def test_every_command_of_the_build_job_runs_here(self):
         here = words(C.antt_steps([]))

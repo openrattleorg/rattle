@@ -278,6 +278,25 @@ jobs:
           # that the bot started there has no other word of it.
           case "$REF" in gh-readonly-queue/*) BASE=${REF: -40} ;; esac
           python3 -B .github/scripts/tree_checks.py --all --base "$BASE" --upstream refs/upstream/main
+
+  # The tests of the scripts themselves, 2 to 19 minutes. They run beside the library parts, which wait only
+  # for the quick checks above. ci-ok needs both jobs, so nothing merges before these passed too.
+  # Meanwhile a run holds one machine more, which the sum in ci-budget.yaml leaves out like the builds.
+  repo-tests:
+    name: repo checks (tests of the CI scripts)
+    needs: [changes, repo]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.repo.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # As in the job above: the whole history without file contents.
+          fetch-depth: 0
+          filter: blob:none
       # Only the modules that read a file of the change (the job `changes` asks repo_tests.py), side by side.
       # Without a word of them, every module runs: a scope that got lost never reads as "nothing to test".
       - name: Unit tests for the repo-check scripts
@@ -333,7 +352,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, antt, cargo-rattle, libraries, repo]
+    needs: [changes, antt, cargo-rattle, libraries, repo, repo-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

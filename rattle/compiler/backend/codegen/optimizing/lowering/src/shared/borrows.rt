@@ -415,6 +415,8 @@ impl Borrows {
         self.borrow_result(here, local, self.is_returned(local, rest));
     }
 
+    /// Reports whether `rest` starts by storing this local and the local is still open,
+    /// so the value may be borrowed from that memory instead of copied.
     fn is_stored(&self, local: Local, mut rest: Body<'_>) -> bool
         requires { local < length self.now.locals }
     {
@@ -426,6 +428,7 @@ impl Borrows {
         }
     }
 
+    /// Reports whether `rest` starts by returning this local and the local is still open.
     fn is_returned(&self, local: Local, mut rest: Body<'_>) -> bool
         requires { local < length self.now.locals }
     {
@@ -447,6 +450,7 @@ impl Borrows {
         }
     }
 
+    /// Records that this local uses its own buffer, not a borrow from another place.
     fn fill_buffer(&mut self, here: usize, local: Local)
         requires { IsAt self.old here (local + 1) }
         ensures { SameSizes self.old self.new }
@@ -454,6 +458,7 @@ impl Borrows {
         self.define(here, Loan::of_buffer(local), false, self.memory);
     }
 
+    /// Records that this local borrows from memory in its current state.
     fn borrow_memory(&mut self, here: usize, local: Local)
         requires { IsAt self.old here (local + 1) }
         ensures { SameSizes self.old self.new }
@@ -466,6 +471,8 @@ impl Borrows {
         self.define(here, loan, true, self.memory);
     }
 
+    /// Records a whole loan from the caller for this local, marks the hint as a result,
+    /// and sets whether that borrow is kept.
     fn borrow_result(&mut self, here: usize, local: Local, borrows: bool)
         requires { IsAt self.old here (local + 1) }
         ensures { SameSizes self.old self.new }
@@ -479,6 +486,11 @@ impl Borrows {
         self.hints[here].is_result = true;
     }
 
+    /// Borrows this local's value from `source`. Reads `source` first; if `source` is not an
+    /// open local, this local gets its own buffer instead. Marks the source as lent when it
+    /// already was or when this local is still open. If the source's last definition is not
+    /// fixed and was itself borrowed, that loan is passed on; otherwise the source's own
+    /// buffer is used. The new definition is recorded as a borrow.
     fn borrow_local(&mut self, here: usize, local: Local, source: Operand, is_whole: bool)
         requires { IsAt self.old here (local + 1) × IsAt self.old here (named_by source) }
         ensures { SameSizes self.old self.new }
@@ -503,6 +515,8 @@ impl Borrows {
         self.define(here, loan.passed_to(local, is_whole), true, memory);
     }
 
+    /// Records `loan` as this open local's latest definition and stores whether it is
+    /// treated as a borrow. Does nothing when the local is not open.
     fn define(&mut self, here: usize, loan: Loan, borrows: bool, memory: usize)
         requires { IsAt self.old here (loan.local + 1) }
         ensures { SameSizes self.old self.new }
@@ -531,6 +545,7 @@ impl Borrows {
         );
     }
 
+    /// Returns the local named by `operand` if it is a copy of a local that is still open.
     fn open_local(&self, operand: Operand) -> Option<Local>
         requires { named_by operand ≤ length self.now.locals }
         ensures { IfSome result λ local. local < length self.now.locals }
@@ -557,6 +572,10 @@ impl Borrows {
         !has_more
     }
 
+    /// Records a read of `operand`. If `operand` names an open local whose last definition
+    /// is the only way here, that definition's borrow hint is extended to `here`, staying
+    /// borrowed only when the value is unchanged and meets `need`; otherwise the local is
+    /// marked fixed. Does nothing when `operand` is not an open local.
     fn read(&mut self, here: usize, operand: Operand, need: Need)
         requires { IsAt self.old here (named_by operand) }
         ensures { SameSizes self.old self.new }
@@ -586,6 +605,8 @@ impl Borrows {
         }
     }
 
+    /// Reports whether `definition` is the only definition reaching here: it is within the
+    /// innermost loop's scope and the body recorded for its depth is still active.
     fn is_only_way(&self, definition: Definition) -> bool {
         definition.depth >= self.outside_loop
             && self.bodies.get(definition.depth).copied() == Some(definition.body)

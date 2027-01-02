@@ -830,7 +830,8 @@ class Workflows(unittest.TestCase):
         # (a skipped required check reads as passed).
         self.assertIn("    if: always()\n", ci_ok)
         needs = re.search(r"^    needs: \[(.+)\]$", ci_ok, re.M)[1].split(", ")
-        self.assertLessEqual({"changes", "antt", "cargo-rattle", "repo"}, set(needs))
+        # Every job but ci-ok itself and the one that passes its word on: one that is left out can be red unseen.
+        self.assertEqual(set(jobs(self.texts["antt.yml"])) - {"ci-ok", "queue-status"}, set(needs))
 
     def test_no_merge_waits_for_a_mac(self):
         for name in ("antt.yml", "trusted-base.yml"):
@@ -847,7 +848,10 @@ class Workflows(unittest.TestCase):
 
     def test_the_repo_checks_job_runs_these_tests(self):
         repo = jobs(self.texts["antt.yml"])["repo"]
-        self.assertIn("python3 -B .github/scripts/repo_tests.py run $MODULES\n", repo)
+        self.assertIn("python3 -B .github/scripts/tree_checks.py --all", repo)
+        tests = jobs(self.texts["antt.yml"])["repo-tests"]
+        self.assertIn("python3 -B .github/scripts/repo_tests.py run $MODULES\n", tests)
+        self.assertNotIn("continue-on-error", tests)
         # It runs on everything but a pull request that `changes` sent back, where ci-ok is red already.
         self.assertEqual(re.findall(r"(?m)^    if: (.+)$", repo), [
             "${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result == 'success') }}"])

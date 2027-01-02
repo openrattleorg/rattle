@@ -327,6 +327,11 @@ fn picks_room(a: &Alive, plan: &Plan, inst: &Inst, of: Reg, space: Space) -> boo
     has_room(a, plan, no, space)
 }
 
+/// Whether an `Add` gives `of` the room described by `space`.
+///
+/// The instruction must add into `of` (not the turn counter), at a size that
+/// fits the space's top bound, and the sum's known offset must leave at least
+/// `space.extra` free.
 fn adds_in_room(a: &Alive, plan: &Plan, inst: &Inst, of: Reg, space: Space) -> bool
     requires { Fits a.now }
     ensures { T result → Derived plan.now a.now inst.now (a_fact_room of space) }
@@ -353,6 +358,10 @@ fn adds_in_room(a: &Alive, plan: &Plan, inst: &Inst, of: Reg, space: Space) -> b
     space.extra <= made.space.extra - made.part
 }
 
+/// The upper bound on `x` recorded by the `k`th live fact, if that fact is a
+/// true unsigned 64-bit `x <= c` test with an immediate `c`.
+///
+/// Returns `None` when the fact is not such a test, or is not on in the live set.
 fn low_at(a: &Alive, plan: &Plan, k: usize, x: Reg) -> Option<u64>
     requires { Fits a.now × (k < a.now.set.len) }
     ensures { IfSome result λ c. Decides (living plan.now a.now) (is_low x c) true }
@@ -387,6 +396,7 @@ fn low(a: &Alive, plan: &Plan, x: Reg) -> Option<u64>
     None
 }
 
+/// The test that is true when the turn counter is not zero.
 pub fn has_turns(turns: Reg) -> Test
     ensures { result ≡ Told.has_turns turns }
 {
@@ -398,6 +408,10 @@ pub fn has_turns(turns: Reg) -> Test
     }
 }
 
+/// Whether a known starting turn count leaves `of` with the room in `space`.
+///
+/// Uses the live upper bound on `of` and checks that `turns * space.each`
+/// still fits below `space.top`, with at least `space.extra` left.
 fn starts(a: &Alive, plan: &Plan, turns: u64, of: Reg, space: Space) -> bool
     requires { Fits a.now × ¬ (of.id ≡ space.turns.id) }
     ensures {
@@ -416,6 +430,10 @@ fn starts(a: &Alive, plan: &Plan, turns: u64, of: Reg, space: Space) -> bool
     space.extra <= space.top - all - c
 }
 
+/// Whether spending one turn leaves `of` with the room in `space`.
+///
+/// This holds when the turn counter is known to be non-zero, `of` already has room like `space`,
+/// and `space.extra` is at most the one step (`space.each`) that the spent turn frees.
 fn spends(a: &Alive, plan: &Plan, of: Reg, space: Space) -> bool
     requires { Fits a.now × ¬ (of.id ≡ space.turns.id) }
     ensures { T result → Derived plan.now a.now (Told.spends space.turns) (a_fact_room of space) }
@@ -433,6 +451,10 @@ fn spends(a: &Alive, plan: &Plan, of: Reg, space: Space) -> bool
     space.extra <= space.each
 }
 
+/// Whether a turn-counting instruction gives `of` the room in `space`.
+///
+/// Matches `turns = n - 0` to establish the starting room, or `turns = turns - 1`
+/// to show one step was spent and enough room remains.
 fn counts_turns(a: &Alive, plan: &Plan, inst: &Inst, of: Reg, space: Space) -> bool
     requires { Fits a.now }
     ensures { T result → Derived plan.now a.now inst.now (a_fact_room of space) }
@@ -457,6 +479,10 @@ fn counts_turns(a: &Alive, plan: &Plan, inst: &Inst, of: Reg, space: Space) -> b
     }
 }
 
+/// Whether an `Add` makes `high` a value known to be at least `of`.
+///
+/// The instruction must add into `high`, the sum must be based on `of`, and
+/// the added part must fit within the known room at the instruction's size.
 fn raises(a: &Alive, plan: &Plan, inst: &Inst, high: Reg, of: Reg) -> bool
     requires { Fits a.now }
     ensures { T result → Derived plan.now a.now inst.now (a_fact_above high of) }
@@ -483,6 +509,9 @@ fn raises(a: &Alive, plan: &Plan, inst: &Inst, high: Reg, of: Reg) -> bool
     is_in_size(made.space.top, s)
 }
 
+/// Whether a `Not` instruction produces `turned` as the bit-flip of `of`.
+///
+/// The size must match and the two registers must be different.
 fn flips(a: &Alive, plan: &Plan, inst: &Inst, turned: Reg, of: Reg, size: Size) -> bool
     ensures { T result → Derived plan.now a.now inst.now (a_fact_flip turned of size) }
 {
@@ -497,6 +526,10 @@ fn flips(a: &Alive, plan: &Plan, inst: &Inst, turned: Reg, of: Reg, size: Size) 
     }
 }
 
+/// Whether this instruction establishes the `Room` fact for `of`.
+///
+/// Tries the move, add, select, and turn-counting forms that can prove the
+/// register has the required space.
 fn gives_room(a: &Alive, plan: &Plan, inst: &Inst, of: Reg, space: Space) -> bool
     requires { Fits a.now }
     ensures { T result → Derived plan.now a.now inst.now (a_fact_room of space) }
@@ -530,6 +563,10 @@ pub fn derives(a: &Alive, plan: &Plan, inst: &Inst, fact: Fact) -> bool
     }
 }
 
+/// Whether `x` is known to be no greater than the constant `c` at width `w`.
+///
+/// Uses the room recorded for `x`: the upper bound from that room
+/// (`space.top - space.extra`) must be no greater than `c`.
 fn below_number(a: &Alive, plan: &Plan, w: Width, x: Reg, c: u64) -> bool
     requires { Fits a.now }
     ensures { T result → NotAbove (living plan.now a.now) w (Operand.Reg x) (Operand.Imm c) }

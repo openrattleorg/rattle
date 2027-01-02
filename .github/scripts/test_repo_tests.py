@@ -101,7 +101,7 @@ class Workflow(unittest.TestCase):
             self.assertIn("      %s: ${{ steps.diff.outputs.%s }}\n" % (name, name), changes)
 
     def test_the_repo_checks_job_runs_what_the_scope_names(self):
-        repo = self.jobs["repo"]
+        repo = self.jobs["repo-tests"]
         for output, command in (("repo_tests", "repo_tests.py run"), ("repo_controls", "ci_controls.py")):
             self.assertIn("          MODULES: ${{ needs.changes.outputs.%s }}\n        run: |\n"
                           "          # shellcheck disable=SC2086 # MODULES is split into words on purpose\n"

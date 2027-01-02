@@ -471,6 +471,8 @@ impl Tables {
         self.has_room() && !word.is_plain && !word.leaves_lanes && word.copied_at.is_none()
     }
 
+    /// Allocates the next even register as the low half of a new pair and advances `next` by two.
+    /// If the register table is full, returns the current `next` without reserving space.
     fn new_pair(&mut self) -> Reg {
         let low = Reg { id: self.next };
         if (self.next as usize) < REGS {
@@ -480,12 +482,14 @@ impl Tables {
         low
     }
 
+    /// Seats `a` as the low half and `b` as the high half of a freshly allocated pair.
     fn join(&mut self, a: Reg, b: Reg) {
         let low = self.new_pair();
         self.set_seat(a, Seat::Low { low });
         self.set_seat(b, Seat::High { low });
     }
 
+    /// Seats `r` as the high half of a new pair and marks the unused low half as idle.
     fn seat_alone(&mut self, r: Reg) {
         let low = self.new_pair();
         self.set_seat(r, Seat::High { low });
@@ -494,6 +498,7 @@ impl Tables {
         }
     }
 
+    /// Reports whether `a` is a register currently placed in the high half of a pair.
     fn is_high(&self, a: Operand) -> bool {
         if let Operand::Reg { reg } = a {
             if let Seat::High { .. } = self.seat(reg) {
@@ -503,6 +508,7 @@ impl Tables {
         false
     }
 
+    /// Reports whether `a` and `b` occupy the low and high halves of the same allocated pair.
     fn are_mates(&self, a: Reg, b: Reg) -> bool {
         if let Seat::Low { low } = self.seat(a) {
             if let Seat::High { low: other } = self.seat(b) {
@@ -520,6 +526,7 @@ impl Tables {
         }
     }
 
+    /// Records a built copy pair, dropping it if the built table is already full.
     fn push_built(&mut self, built: Built) {
         if self.nbuilt < MAX_BUILT {
             self.built[self.nbuilt] = built;
@@ -538,6 +545,7 @@ impl Tables {
         }
     }
 
+    /// Returns the number of built-pair entries currently stored, capped at `MAX_BUILT`.
     fn built_len(&self) -> usize
         ensures { result ≤ 64 }
     {
@@ -548,6 +556,7 @@ impl Tables {
         }
     }
 
+    /// Finds the pair register already built to copy `x` (low) and `y` (high), if one exists.
     fn built_of(&self, x: Reg, y: Reg) -> Option<Reg> {
         for k in 0..self.built_len() {
             let words = self.built[k].words;
@@ -634,6 +643,9 @@ impl Tables {
         }
     }
 
+    /// Tries to pair two adjacent loads: when lines on lanes use both destinations and may take them,
+    /// or when a copy of the two suits. Returns `true` if the loads were paired or merged into an
+    /// existing seat.
     fn pair_loads(
         &mut self,
         f: &Func,
@@ -662,6 +674,8 @@ impl Tables {
         self.seat_merged(roles, dst, high)
     }
 
+    /// Pairs two adjacent instructions based on their joint kind, updating seats and wants as needed.
+    /// Returns `true` when the two lines can be treated as a pair.
     fn pair_lines(
         &mut self,
         f: &Func,
