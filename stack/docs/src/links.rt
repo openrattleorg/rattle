@@ -13,7 +13,7 @@
 //! through more re-exports until a definition is found, and a circle gives
 //! no address.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::page;
 use crate::source::{Item, Module};
@@ -51,6 +51,7 @@ impl Links {
     pub fn from_crates(crates: &[(&str, &[(Vec<String>, Module)])]) -> Links {
         let mut links = Links::default();
         for (krate, modules) in crates {
+            let pages: BTreeSet<&[String]> = modules.iter().map(|(path, _)| path.as_slice()).collect();
             let entry = links.crates.entry((*krate).to_string()).or_default();
             for (path, module) in *modules {
                 let file = page::file_name(krate, path);
@@ -62,7 +63,10 @@ impl Links {
                     if item.kind == "use" {
                         entry.uses.insert(key.clone(), item.target.clone());
                     }
-                    entry.add(key.clone(), &item.kind, format!("{file}#{}", page::anchor(item)));
+                    // A module that is written out for one target and a file for another is the page of the file.
+                    if item.kind != "mod" || !pages.contains(full.as_slice()) {
+                        entry.add(key.clone(), &item.kind, format!("{file}#{}", page::anchor(item)));
+                    }
                     for member in &item.members {
                         entry.add(format!("{key}::{}", member.name), member.kind, format!("{file}#{}", page::member_anchor(item, member)));
                     }

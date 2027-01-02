@@ -49,6 +49,8 @@ pub fn rewrite(html: &str, hashed: impl Fn(&str) -> Option<String>, import_map: 
     let mut out = String::with_capacity(html.len() + 256);
     let mut copied = 0;
     let mut map = import_map;
+    // How many `<svg>` are open here, and whether a `</title>` may still follow.
+    let (mut drawings, mut titles_end) = (0usize, true);
     let mut at = 0;
     while let Some(offset) = html[at..].find('<') {
         let start = at + offset;
@@ -58,6 +60,10 @@ pub fn rewrite(html: &str, hashed: impl Fn(&str) -> Option<String>, import_map: 
             continue;
         }
         if rest.starts_with("<!") || rest.starts_with("<?") || rest.starts_with("</") {
+            let name = &html[start + 1..tag_name_end(bytes, start + 2).max(start + 2)];
+            if name.eq_ignore_ascii_case("/svg") {
+                drawings = drawings.saturating_sub(1);
+            }
             at = rest.find('>').map_or(html.len(), |end| start + end + 1);
             continue;
         }
@@ -99,9 +105,19 @@ pub fn rewrite(html: &str, hashed: impl Fn(&str) -> Option<String>, import_map: 
             continue;
         }
         if tag == "title" {
-            // So is a page's title. One in an SVG can end in its own tag (`<title/>`), and then the search goes on.
-            at = find_raw_text_end(html, at, &tag).unwrap_or(at);
+            // So is a page's title. In an SVG, `<title/>` has no text and no end tag.
+            let closed = drawings > 0 && html[..at].ends_with("/>");
+            if titles_end && !closed {
+                match find_raw_text_end(html, at, &tag) {
+                    Some(end) => at = end,
+                    // Nor is there one for any title after this.
+                    None => titles_end = false,
+                }
+            }
             continue;
+        }
+        if tag == "svg" && !html[..at].ends_with("/>") {
+            drawings += 1;
         }
         if tag == "style" {
             let end = find_raw_text_end(html, at, &tag).unwrap_or(html.len());
