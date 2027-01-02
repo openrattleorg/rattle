@@ -246,3 +246,88 @@ fn byte_limit_includes_lengths_and_terminators() {
     too_big.push(0);
     assert_eq!(decode(&too_big), Err(DecodeError { offset: 0, kind: Kind::Bytes }));
 }
+
+#[test]
+fn timestamps_keep_unsigned_parts_in_wire_order() {
+    // A logical timestamp, a DateTime and an Int64 have different tags,
+    // even though all three occupy eight bytes.
+    let bytes = [
+        38, 0, 0, 0,
+        0x11, b't', 0, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0xf1,
+        0x09, b'd', 0, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0xf1,
+        0x12, b'i', 0, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0xf1,
+        0,
+    ];
+    let integer = i64::from_le_bytes([0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0xf1]);
+    let expected = vec![
+        ("t".to_owned(), Value::Timestamp { seconds: 0xf123_4567, increment: 0x89ab_cdef }),
+        ("d".to_owned(), Value::DateTime(integer)),
+        ("i".to_owned(), Value::Int64(integer)),
+    ];
+    assert_eq!(decode(&bytes), Ok(expected.clone()));
+    assert_eq!(encode(&expected).unwrap(), bytes);
+
+    for (seconds, increment) in [(0, 0), (u32::MAX, 0), (0, u32::MAX), (u32::MAX, u32::MAX)] {
+        let doc = field("t", Value::Timestamp { seconds, increment });
+        let mut bytes = vec![16, 0, 0, 0, 0x11, b't', 0];
+        bytes.extend_from_slice(&increment.to_le_bytes());
+        bytes.extend_from_slice(&seconds.to_le_bytes());
+        bytes.push(0);
+        assert_eq!(decode(&bytes), Ok(doc.clone()));
+        assert_eq!(encode(&doc), Ok(bytes));
+    }
+}
+
+#[test]
+fn incomplete_timestamps_cannot_cross_their_container() {
+    // Adjust the outer length so that the timestamp payload, not the
+    // declared document, is short. The closing zero is not its last byte.
+    let payload = [0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0xf1];
+    for len in 0..8 {
+        let mut bytes = vec![(8 + len) as u8, 0, 0, 0, 0x11, b't', 0];
+        bytes.extend_from_slice(&payload[..len]);
+        bytes.push(0);
+        assert_eq!(decode(&bytes), Err(DecodeError { offset: 7 + len, kind: Kind::Truncated }));
+    }
+    // A truncated timestamp is inside a child that closes at byte 21.
+    // The following root field cannot contribute bytes to that timestamp.
+    let bytes = [
+        26, 0, 0, 0,
+        0x03, b'c', 0,
+        15, 0, 0, 0, 0x11, b't', 0, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0,
+        0x0a, b'n', 0,
+        0,
+    ];
+    assert_eq!(decode(&bytes), Err(DecodeError { offset: 21, kind: Kind::Truncated }));
+}
+
+#[test]
+fn logical_time_metadata_round_trips_as_nested_document() {
+    // Constructed from the documented command metadata shape and byte layout,
+    // not recorded from a MongoDB server or signed by one.
+    let bytes = [
+        0x8e, 0x00, 0x00, 0x00, 0x01, 0x6f, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f,
+        0x03, 0x24, 0x63, 0x6c, 0x75, 0x73, 0x74, 0x65, 0x72, 0x54, 0x69, 0x6d, 0x65, 0x00, 0x58, 0x00,
+        0x00, 0x00, 0x11, 0x63, 0x6c, 0x75, 0x73, 0x74, 0x65, 0x72, 0x54, 0x69, 0x6d, 0x65, 0x00, 0xef,
+        0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0xf1, 0x03, 0x73, 0x69, 0x67, 0x6e, 0x61, 0x74, 0x75, 0x72,
+        0x65, 0x00, 0x33, 0x00, 0x00, 0x00, 0x05, 0x68, 0x61, 0x73, 0x68, 0x00, 0x14, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x10, 0x11, 0x12, 0x13, 0x12, 0x6b, 0x65, 0x79, 0x49, 0x64, 0x00, 0x40, 0xe2, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x6f, 0x70, 0x65, 0x72, 0x61, 0x74, 0x69, 0x6f, 0x6e,
+        0x54, 0x69, 0x6d, 0x65, 0x00, 0xee, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0xf1, 0x00,
+    ];
+    let cluster = Value::Document(vec![
+        ("clusterTime".to_owned(), Value::Timestamp { seconds: 0xf123_4567, increment: 0x89ab_cdef }),
+        ("signature".to_owned(), Value::Document(vec![
+            ("hash".to_owned(), Value::Binary((0u8..20).collect())),
+            ("keyId".to_owned(), Value::Int64(123456)),
+        ])),
+    ]);
+    let expected = vec![
+        ("ok".to_owned(), Value::Double(1.0)),
+        ("$clusterTime".to_owned(), cluster),
+        ("operationTime".to_owned(), Value::Timestamp { seconds: 0xf123_4567, increment: 0x89ab_cdee }),
+    ];
+    assert_eq!(decode(&bytes), Ok(expected.clone()));
+    assert_eq!(encode(&expected).unwrap(), bytes);
+}

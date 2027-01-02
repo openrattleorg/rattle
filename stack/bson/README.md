@@ -21,10 +21,18 @@ keys starting at 0 on the wire and are vectors in memory.
 
 The codec supports binary64 doubles, UTF-8 strings, nested documents and
 arrays, generic binary (subtype 0), raw 12-byte ObjectIds, booleans, UTC
-datetimes as signed Unix milliseconds, null, and signed 32- and 64-bit
-integers. It rejects other tags and binary subtypes instead of treating them
-as a different value. In particular it does not yet support Decimal128,
-regular expressions, MongoDB's replication timestamp, or UUID subtypes.
+datetimes as signed Unix milliseconds, null, signed 32- and 64-bit
+integers, and MongoDB's logical timestamps (tag 0x11). A timestamp stores
+two unsigned 32-bit integers, `seconds` since the Unix epoch and
+`increment` within that second; its eight payload bytes contain the
+increment first, then the seconds. It remains distinct from the UTC
+datetime and integer tags. This lets the codec preserve timestamp fields
+in MongoDB reply metadata such as `operationTime` and `$clusterTime`
+without interpreting or trusting the metadata.
+
+It rejects other tags and binary subtypes instead of treating them as a
+different value. In particular it does not yet support Decimal128,
+regular expressions or UUID subtypes (including session IDs).
 
 Lengths and numbers are read and written in little-endian order. The
 decoder reads exactly one document and reports the byte offset of an error.
