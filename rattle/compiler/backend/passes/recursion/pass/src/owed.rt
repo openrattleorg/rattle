@@ -324,6 +324,10 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// Follows an `exit` that leaves `count` levels from `depth` levels in: at depth 0 the exit
+    /// leaves the function and the walk ends; a `Rest` level lets it pass with its count; a
+    /// `Block` or a `Loop` meets it, and then the body ends when the count is spent, or the
+    /// count goes on one level out, one less.
     fn exit(&self, depth: usize, count: u32, holds: Holds) -> Next<'a>
         requires { depth ≤ length self.now.levels }
         ensures { Goes following self.now (Task.Exit depth count holds) self.now result }
@@ -338,6 +342,9 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// Goes into a block's body or a branch's arm: it puts the statements after it (and the
+    /// block's level, when it is a block) around the inner body, and calls that. When the inner
+    /// body ends, `Frame::Inside` puts the levels back.
     fn nested(&mut self, it: Nested<'a>) -> Next<'a>
         requires { it.depth ≤ length self.old.levels }
         ensures { Goes following self.old (Task.Nested it) self.new result }
@@ -353,6 +360,7 @@ impl<'a> Walk<'a> {
         )
     }
 
+    /// Puts the levels a nested body set aside back, from `depth` on.
     fn put_back(&mut self, depth: usize, mut above: Vec<Level<'a>>)
         ensures { PutsBack self.old depth above self.new }
     {
@@ -360,6 +368,9 @@ impl<'a> Walk<'a> {
         self.levels.append(&mut above);
     }
 
+    /// What an assignment holds from its value: an operand holds what its source holds, and a
+    /// binary operation in the join's form holds the two sides joined. Anything else holds
+    /// nothing, and the walk ends.
     fn assigned(&self, value: &Rvalue<'_>, holds: &Holds) -> Option<Held>
         ensures {
             Gives result
@@ -375,6 +386,8 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// Whether a binary operation is in the walk's join's form: its operation and its type are
+    /// the join's.
     fn joins(&self, operator: BinaryOp, ty: Ty) -> bool
         ensures {
             IsTrue result
@@ -387,6 +400,9 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// What returning the held value owes: the result itself, or the two joined. An earlier
+    /// value owes just the result when the result is `()`, since all values of the unit type are
+    /// the same, and owes nothing otherwise.
     fn returned(&self, held: Held) -> Option<Owed>
         ensures { Finds result (returned (ty_of self.now.result) (held_of held)) }
     {
@@ -399,6 +415,9 @@ impl<'a> Walk<'a> {
     }
 }
 
+/// Follows a `Cond` whose test is the first test of the held result, as `a || f(x)` does: it
+/// walks the true arm, then the false one, and answers what both owe together. A test that is
+/// not the first ends the walk.
 fn branch<'a>(
     depth: usize,
     rest: Body<'a>,
@@ -441,6 +460,8 @@ fn branch<'a>(
     Step::Call(Task::Nested(first), Frame::OnTrue(second))
 }
 
+/// What the two arms of a branch owe together: just the result when both owe just the result,
+/// and nothing otherwise.
 fn in_both(if_true: Owed, if_false: Owed) -> Option<Owed>
     ensures { Finds result (in_both (some (owed_of if_true)) (some (owed_of if_false))) }
 {
@@ -450,6 +471,8 @@ fn in_both(if_true: Owed, if_false: Owed) -> Option<Owed>
     }
 }
 
+/// What a join of two held values holds: the result and an earlier value become the two
+/// joined; anything else holds nothing.
 fn join_of(left: Held, right: Held) -> Option<Held>
     ensures { Gives result (join_of (held_of left) (held_of right)) }
 {
