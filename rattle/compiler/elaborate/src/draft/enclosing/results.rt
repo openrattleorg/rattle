@@ -1,0 +1,159 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Start a stack local at the move from its initializer. The first store can then
+//! share the call's return slot even when evaluating the arguments took several steps.
+
+ghost { from Rattle.elaborate.specs.Internal.Drafting use Edits, Has, IsPosition, IsWhole };
+ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, Fits };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::context::Context;
+use crate::draft::{Draft, ScopeId};
+use crate::op::{Name, Op, Rvalue, Value};
+use crate::place::{Place, Use};
+use crate::walk::unnamed;
+
+/// Each result scans its function a few times and moves the statements after it, so a function with
+/// many initializers would take quadratic time. The others stay as they were.
+const MOST_RESULTS: usize = 16;
+
+impl Draft {
+    /// It starts from the end, so that a change moves no position that is still to come.
+    pub(crate) fn scope_results(&mut self, cx: &mut Context<'_>)
+        requires known { Fits cx.old.types self.old × IsWhole self.old }
+        ensures {
+            Edits self.old self.new
+            × Extends cx.old.types cx.new.types
+            × Fits cx.new.types self.new
+        }
+    {
+        let mut before = self.ops.len();
+        'results: for _ in 0..MOST_RESULTS {
+            let Some(position) = self.result_before(cx, before) else {
+                break;
+            };
+            self.scope_result(cx, position);
+            before = position;
+        }
+    }
+
+    /// The last call before `end` that fills a local of its own.
+    fn result_before(&self, cx: &mut Context<'_>, end: usize) -> Option<usize>
+        requires known { Fits cx.old.types self.now }
+        ensures position { IfSome result (IsPosition self.now) }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let mut position = end;
+        while position > 0 {
+            position -= 1;
+            if let Some((Op::Call(place, ..), _, Name::Written(_))) = self.op(position)
+                && self.can_start_late(cx, place)
+            {
+                return Some(position);
+            }
+        }
+        None
+    }
+
+    /// Whether this local may start only when its value is there: nothing pins, drops or tracks it, and it
+    /// lives in memory.
+    fn can_start_late(&self, cx: &mut Context<'_>, place: Place) -> bool
+        requires place { Has self.now place }
+        requires known { Fits cx.old.types self.now }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let places = &self.places;
+        places.has_children(place)
+            && !places.is(place, Use::Unassigned)
+            && !places.is(place, Use::Stored)
+            && !places.is(place, Use::Pinned)
+            && !places.is(place, Use::PinnedLater)
+            && !places.is(place, Use::Dropped)
+            && !places.is(place, Use::HoldsTracked)
+            && cx.is_trivial(places.ty(place))
+            && crate::drops::needs_memory(cx, places, place)
+    }
+
+    /// Lets the call at `position` fill a temporary, and starts its own local in a new scope at the move from it.
+    /// It changes nothing where the local is used earlier or a later local has a destructor.
+    fn scope_result(&mut self, cx: &mut Context<'_>, position: usize)
+        requires known { Fits cx.old.types self.old × IsWhole self.old }
+        ensures {
+            Edits self.old self.new
+            × Extends cx.old.types cx.new.types
+            × Fits cx.new.types self.new
+        }
+    {
+        let Some((Op::Call(place, ..), span, name)) = self.op(position) else {
+            return;
+        };
+        let Some((Op::Close(_), _, _)) = self.op(position + 1) else {
+            return;
+        };
+        let Some(start) = self.scope_around_statement(position) else {
+            return;
+        };
+        let Some((Op::Scope(scope), _, _)) = self.op(start) else {
+            return;
+        };
+        let end = self.close_of(start);
+        let declared = self.only(self.variables_of(scope), place, true);
+        if position + 2 > end
+            || declared.len() != 1
+            || self.is_used_in(place, start + 1, position)
+            || self.variables_at(position).iter().filter(|it| **it == place).count() != 1
+            || self.drops_after(cx, scope, place)
+        {
+            return;
+        }
+
+        let ty = self.places.ty(place);
+        let kept = self.others_in(scope, &declared);
+        self.set_variables(scope, kept);
+        let result = self.declare(scope, unnamed(span), ty);
+        self.mark(result, Use::Written);
+        self.mark(result, Use::Moved);
+        self.give_to(position, result);
+        let value = Rvalue::Value(Value::Move(result));
+        self.insert_plain(position + 2, Op::Assign(place, value), span, name);
+        self.add_scope(position + 2, end + 1, declared, span);
+    }
+
+    /// The call at this position fills another place, which has no name.
+    fn give_to(&mut self, position: usize, target: Place)
+        requires { Has self.old target }
+        ensures { Edits self.old self.new × (self.new.ops ≡ self.old.ops) }
+    {
+        if let Some((Op::Call(_, callee, args), span, _)) = self.op(position) {
+            self.replace_plain(position, Op::Call(target, callee, args), span, Name::None);
+        }
+    }
+
+    /// Where the scope starts that holds the statement whose own scope is the innermost at `position`.
+    fn scope_around_statement(&self, position: usize) -> Option<usize> {
+        let mut open = self.open_at(position);
+        let inner = open.pop()?;
+        let Op::Scope(_) = self.op(inner)?.0 else {
+            return None;
+        };
+        open.pop()
+    }
+
+    /// Whether the scope drops a variable that it declares after this one. The new scope ends before
+    /// that, and the `drop` could still read a borrow of this variable.
+    fn drops_after(&self, cx: &mut Context<'_>, scope: ScopeId, place: Place) -> bool
+        requires scope { scope < self.now.scopes }
+        requires known { Fits cx.old.types self.now }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let mut is_later = false;
+        for &variable in self.variables_of(scope) {
+            if is_later && !cx.is_trivial(self.places.ty(variable.place)) {
+                return true;
+            }
+            is_later |= variable.place == place;
+        }
+        false
+    }
+}
