@@ -166,14 +166,6 @@ impl FnSigTracker {
             self.expect_name = false;
             return FnSigEvent::Continue;
         }
-        if tok.kind == TokKind::RParen
-            && self.angle_depth == 0
-            && paren_depth == self.paren_base + 1
-            && bracket_depth == self.bracket_base
-        {
-            self.saw_params = true;
-            return FnSigEvent::Continue;
-        }
         if let TokKind::Ident(word) = &tok.kind {
             if at_base && self.angle_depth == 0 {
                 if self.expect_type_head {
@@ -192,6 +184,23 @@ impl FnSigTracker {
                     self.pending_contract_brace = true;
                 }
             }
+            return FnSigEvent::Continue;
+        }
+        if tok.kind == TokKind::RParen
+            && self.angle_depth == 0
+            && paren_depth == self.paren_base + 1
+            && bracket_depth == self.bracket_base
+        {
+            self.saw_params = true;
+            self.expect_type_head = false;
+            return FnSigEvent::Continue;
+        }
+        if tok.kind == TokKind::RBracket
+            && self.angle_depth == 0
+            && paren_depth == self.paren_base
+            && bracket_depth == self.bracket_base + 1
+        {
+            self.expect_type_head = false;
             return FnSigEvent::Continue;
         }
         match tok.kind {
@@ -213,17 +222,23 @@ impl FnSigTracker {
                 }
                 FnSigEvent::Continue
             }
-            TokKind::Arrow | TokKind::Colon | TokKind::ColonColon | TokKind::Comma
+            TokKind::Arrow | TokKind::Colon | TokKind::ColonColon
                 if at_base && self.angle_depth == 0 =>
             {
                 self.expect_type_head = true;
+                FnSigEvent::Continue
+            }
+            TokKind::Comma if at_base && self.angle_depth == 0 => {
+                let next_is_contract = starts_contract_clause(tokens, idx + 1)
+                    && !matches!(tokens.get(idx + 2).map(|t| &t.kind), Some(TokKind::Colon));
+                self.expect_type_head = !next_is_contract;
                 FnSigEvent::Continue
             }
             TokKind::Other if at_base && self.angle_depth == 0 && bytes.get(tok.start) == Some(&b'+') => {
                 self.expect_type_head = true;
                 FnSigEvent::Continue
             }
-            TokKind::RParen | TokKind::RBracket | TokKind::Bang | TokKind::Literal
+            TokKind::Lifetime | TokKind::Bang | TokKind::Literal
                 if at_base && self.angle_depth == 0 =>
             {
                 self.expect_type_head = false;
@@ -886,6 +901,9 @@ fn is_skipped_zone(
     pending_cfg_test: bool,
     turbofish_active: bool,
     in_match_pattern: bool,
+    in_closure_params: bool,
+    in_closure_ret: bool,
+    pending_type_def: bool,
 ) -> bool {
     let top_kind = frames.last().map(|f| f.kind);
     skip_item_active
@@ -900,6 +918,9 @@ fn is_skipped_zone(
         || pending_cfg_test
         || turbofish_active
         || in_match_pattern
+        || in_closure_params
+        || in_closure_ret
+        || pending_type_def
         || matches!(
             top_kind,
             Some(
@@ -1149,6 +1170,9 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
             pending_cfg_test,
             turbofish_depth > 0,
             in_active_match_pattern(&frames),
+            in_closure_params,
+            in_closure_ret,
+            pending_type_def,
         );
 
         // Evaluate directives positioned right before `tok` using the live skip state.
@@ -1222,7 +1246,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                         if word == "fn" {
                             item.mode = SkipMode::FnItem;
                             item.fn_sig = FnSigTracker::new(sk.paren_base, sk.bracket_base);
-                        } else if word == "let" || word == "use" || word == "type" || word == "static" {
+                        } else if word == "let" || word == "use" || word == "type" || word == "static" || word == "ghost" {
                             item.mode = SkipMode::LetOrSemi;
                         } else if word == "const" {
                             if const_starts_fn(&tokens, idx + 1) {
@@ -1472,6 +1496,14 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                     let popped = pop_frame(&mut frames, &mut report).map(|f| f.kind);
                     if popped == Some(BraceKind::ClosureContractSkip) {
                         after_closure_head = true;
+                    } else if popped == Some(BraceKind::GhostSkip)
+                        && matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(TokKind::Eq))
+                    {
+                        in_decl_semi = true;
+                        pending_ghost = true;
+                        decl_brace_base = frames.len();
+                        decl_paren_base = paren_depth;
+                        decl_bracket_base = bracket_depth;
                     } else if popped != Some(BraceKind::ContractSkip) {
                         at_stmt_or_item_start = true;
                     }
@@ -2244,6 +2276,9 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
         pending_cfg_test,
         turbofish_depth > 0,
         in_active_match_pattern(&frames),
+        in_closure_params,
+        in_closure_ret,
+        pending_type_def,
     );
     while dir_idx < directives.len() {
         let dir = &directives[dir_idx];
