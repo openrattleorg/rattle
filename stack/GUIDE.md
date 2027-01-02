@@ -342,14 +342,14 @@ impl Store for Memory {
 
 ### Reading a form: `form.rt`
 
-A browser sends a form as `name=ann&text=hello+world%21`. A `+` is a space and `%21` is a byte written in hex. `percent_decode` from `http` does the second; the first is one `replace`. The function refuses a body that is not valid, and one with more than 20 fields.
+A browser sends a form as `name=ann&text=hello+world%21`. A `+` is a space and `%21` is a byte written in hex. The module `form` of `http` reads both. The function refuses a body that is not valid, and one with more than 20 fields, and says why in the app's words.
 
 <!-- file: stack/guide/src/form.rt -->
 ```rust
 //! Reads the body of an HTML form: `application/x-www-form-urlencoded`
 //! (WHATWG URL Standard, section 5.1). Pure: bytes in, fields out.
 
-use http::router::percent_decode;
+use http::form::{self, Refused};
 
 /// The most fields one form may have.
 pub const MAX_FIELDS: usize = 20;
@@ -360,26 +360,16 @@ pub const MAX_FIELDS: usize = 20;
 /// skipped. A body that is not UTF-8, has a bad `%XX` or has more than
 /// `MAX_FIELDS` fields is not a form.
 pub fn parse(body: &[u8]) -> Result<Vec<(String, String)>, &'static str> {
-    let text = std::str::from_utf8(body).map_err(|_| "the form is not UTF-8")?;
-    let mut fields = Vec::new();
-    for piece in text.split('&').filter(|piece| !piece.is_empty()) {
-        if fields.len() == MAX_FIELDS {
-            return Err("the form has too many fields");
-        }
-        let (name, value) = piece.split_once('=').unwrap_or((piece, ""));
-        fields.push((decode(name)?, decode(value)?));
-    }
-    Ok(fields)
-}
-
-/// One name or value of a form: `+` is a space, and `%XX` is a byte.
-fn decode(part: &str) -> Result<String, &'static str> {
-    percent_decode(&part.replace('+', " ")).ok_or("the form has a bad %-escape")
+    form::parse_limited(body, MAX_FIELDS).map_err(|why| match why {
+        Refused::NotUtf8 => "the form is not UTF-8",
+        Refused::BadEscape => "the form has a bad %-escape",
+        Refused::TooManyFields => "the form has too many fields",
+    })
 }
 
 /// The first field called `name`.
 pub fn get<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    fields.iter().find(|(field, _)| field == name).map(|(_, value)| value.as_str())
+    form::get(fields, name)
 }
 ```
 
