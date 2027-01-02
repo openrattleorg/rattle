@@ -21536,7 +21536,7 @@ CONTROLS = [
      "without_a_token_nothing_is_sent"),
     ("client", "client/src/bearer.rt",
      "f.write_str(\"Bearer(hidden)\")",
-     "write!(f, \"{:?}\", self.hold())",
+     "write!(f, \"{:?}\", self.hold().token)",
      "no_token_leaves_in_the_clear_or_in_words"),
     ("client", "client/src/bearer.rt",
      ".filter(|_| Some(current.turn) != ended)",
