@@ -1,0 +1,328 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{
+    Attribute, Error, ErrorKind, Event, Reader, Writer,
+    MAX_ATTRIBUTES, MAX_BYTES, MAX_DEPTH, MAX_EVENT_BYTES, MAX_NAME_BYTES,
+};
+use std::io::{self, Read};
+
+fn attr(name: &str, value: &str) -> Attribute {
+    Attribute { name: name.to_string(), value: value.to_string() }
+}
+
+fn events<R: Read>(source: R) -> Result<Vec<Event>, Error> {
+    let mut reader = Reader::new(source);
+    let mut all = Vec::new();
+    while let Some(event) = reader.read_event()? {
+        all.push(event);
+    }
+    Ok(all)
+}
+
+fn refused(text: &str, kind: ErrorKind) {
+    assert_eq!(events(text.as_bytes()).unwrap_err().kind, kind, "accepted or misclassified {text:?}");
+}
+
+struct Short<'a> {
+    rest: &'a [u8],
+    chunk: usize,
+}
+
+impl<'a> Read for Short<'a> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.rest.len().min(buf.len()).min(self.chunk);
+        buf[..n].copy_from_slice(&self.rest[..n]);
+        self.rest = &self.rest[n..];
+        Ok(n)
+    }
+}
+
+#[test]
+fn the_writer_and_reader_round_trip_escaped_utf8_and_child_elements() {
+    let mut writer = Writer::new();
+    writer.comment("a preface").unwrap();
+    writer.processing_instruction("view", " data & stuff").unwrap();
+    writer.start("é:root", &[attr("b", "x<&>\"'\n\r\t"), attr("a", "文")]).unwrap();
+    writer.text("x<&>\r🙂]]>").unwrap();
+    writer.empty("𐀀child", &[]).unwrap();
+    writer.end("é:root").unwrap();
+    let xml = writer.finish().unwrap();
+    assert_eq!(
+        xml,
+        "<!--a preface--><?view  data & stuff?><é:root b=\"x&lt;&amp;&gt;&quot;&apos;&#10;&#13;&#9;\" a=\"文\">x&lt;&amp;&gt;&#13;🙂]]&gt;<𐀀child/></é:root>",
+    );
+    let wanted = vec![
+        Event::Comment("a preface".to_string()),
+        Event::ProcessingInstruction { target: "view".to_string(), data: " data & stuff".to_string() },
+        Event::Start {
+            name: "é:root".to_string(), empty: false,
+            attributes: vec![attr("b", "x<&>\"'\n\r\t"), attr("a", "文")],
+        },
+        Event::Text("x<&>\r🙂]]>".to_string()),
+        Event::Start { name: "𐀀child".to_string(), attributes: Vec::new(), empty: true },
+        Event::End("é:root".to_string()),
+    ];
+    for chunk in 1..=12 {
+        assert_eq!(events(Short { rest: xml.as_bytes(), chunk }).unwrap(), wanted);
+    }
+    let mut replay = Writer::new();
+    for event in &wanted {
+        replay.write_event(event).unwrap();
+    }
+    assert_eq!(replay.finish().unwrap(), xml);
+}
+
+#[test]
+fn declaration_cdata_and_literal_line_endings_work_across_single_byte_reads() {
+    let xml = "\u{feff}<?xml version = '1.0' encoding='utf-8' standalone=\"no\"?>\n<r a='a\r\nb\rc\td&#xA;&#xD;&#9;'>\r\nx\ry<![CDATA[<a>&hi\r\n]]>z</r>\n<?done?>";
+    let all = events(Short { rest: xml.as_bytes(), chunk: 1 }).unwrap();
+    assert_eq!(all, vec![
+        Event::Start { name: "r".to_string(), empty: false,
+            attributes: vec![attr("a", "a b c d\n\r\t")] },
+        Event::Text("\nx\ny".to_string()),
+        Event::Text("<a>&hi\n".to_string()),
+        Event::Text("z".to_string()),
+        Event::End("r".to_string()),
+        Event::ProcessingInstruction { target: "done".to_string(), data: String::new() },
+    ]);
+}
+
+struct OneThenError {
+    sent: bool,
+}
+
+impl Read for OneThenError {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.sent {
+            return Err(io::Error::from(io::ErrorKind::Other));
+        }
+        buf[..3].copy_from_slice(b"<r>");
+        self.sent = true;
+        Ok(3)
+    }
+}
+
+#[test]
+fn pull_returns_the_first_event_before_reading_the_tail_and_keeps_errors() {
+    let mut reader = Reader::new(OneThenError { sent: false });
+    assert_eq!(reader.read_event().unwrap(), Some(Event::Start {
+        name: "r".to_string(), empty: false, attributes: Vec::new(),
+    }));
+    let error = reader.read_event().unwrap_err();
+    assert_eq!(error, Error { kind: ErrorKind::Io, offset: 3 });
+    assert_eq!(reader.read_event(), Err(error));
+}
+
+#[test]
+fn only_predefined_and_numeric_references_are_decoded_once() {
+    let all = events("<x>&amp;lt; &lt;&gt;&apos;&quot; &#65; &#x1F642;</x>".as_bytes()).unwrap();
+    assert_eq!(all[1], Event::Text("&lt; <>'\" A 🙂".to_string()));
+    for text in ["<x>&unknown;</x>", "<x>&</x>", "<x>&#;</x>", "<x>&#x;</x>", "<x>&#+1;</x>", "<x>&#X41;</x>"] {
+        refused(text, ErrorKind::InvalidEntity);
+    }
+    for text in ["<x>&#0;</x>", "<x>&#xD800;</x>", "<x>&#xFFFE;</x>", "<x>&#x110000;</x>"] {
+        refused(text, ErrorKind::InvalidCharacter);
+    }
+}
+
+#[test]
+fn dtd_declarations_are_never_read() {
+    refused("<!DOCTYPE x><x/>", ErrorKind::UnsupportedDeclaration);
+    refused("<!DOCTYPE x SYSTEM 'unused.xml'><x/>", ErrorKind::UnsupportedDeclaration);
+    refused("<x><!ENTITY e 'value'></x>", ErrorKind::UnsupportedDeclaration);
+    let all = events("<!-- <!DOCTYPE x> --><x><![CDATA[<!DOCTYPE x>]]></x>".as_bytes()).unwrap();
+    assert_eq!(all[2], Event::Text("<!DOCTYPE x>".to_string()));
+}
+
+#[test]
+fn document_and_attribute_grammar_refuse_malformed_input() {
+    for (text, kind) in [
+        ("", ErrorKind::MissingRoot),
+        ("<!-- no root -->", ErrorKind::MissingRoot),
+        ("<a/><b/>", ErrorKind::MultipleRoots),
+        ("<a/><!----> tail", ErrorKind::TextOutsideRoot),
+        ("text<a/>", ErrorKind::TextOutsideRoot),
+        ("<a></A>", ErrorKind::MismatchedEnd),
+        ("<a><b></a>", ErrorKind::MismatchedEnd),
+        ("</a>", ErrorKind::MismatchedEnd),
+        ("<a/", ErrorKind::UnexpectedEnd),
+        ("<a>", ErrorKind::UnexpectedEnd),
+        ("<1a/>", ErrorKind::InvalidName),
+        ("<a b='1' b=\"2\"/>", ErrorKind::DuplicateAttribute),
+        ("<a b='1'c='2'/>", ErrorKind::InvalidMarkup),
+        ("<a b=x/>", ErrorKind::InvalidMarkup),
+        ("<a b='<'/>", ErrorKind::InvalidMarkup),
+        ("<a/ >", ErrorKind::InvalidMarkup),
+        ("<a>]]></a>", ErrorKind::InvalidMarkup),
+        ("<!--x--y--><a/>", ErrorKind::InvalidMarkup),
+        ("<!--x---><a/>", ErrorKind::InvalidMarkup),
+        ("<a/> <! [CDATA[x]]>", ErrorKind::UnsupportedDeclaration),
+        ("<![CDATA[x]]><a/>", ErrorKind::TextOutsideRoot),
+        (" <?xml version='1.0'?><a/>", ErrorKind::InvalidMarkup),
+        ("<?XML version='1.0'?><a/>", ErrorKind::InvalidMarkup),
+        ("<?xml version='1.1'?><a/>", ErrorKind::UnsupportedDeclaration),
+        ("<?xml version='1.0' encoding='other'?><a/>", ErrorKind::UnsupportedDeclaration),
+        ("<?xml encoding='UTF-8'?><a/>", ErrorKind::InvalidMarkup),
+        ("<?xml version='1.0' standalone='maybe'?><a/>", ErrorKind::InvalidMarkup),
+        ("<a>\0</a>", ErrorKind::InvalidCharacter),
+    ] {
+        refused(text, kind);
+    }
+    assert_eq!(events(&b"<a>\xff</a>"[..]).unwrap_err().kind, ErrorKind::InvalidUtf8);
+}
+
+#[test]
+fn every_truncated_prefix_of_a_nested_document_is_refused() {
+    let bytes = "<?xml version='1.0'?><r k='é&amp;'><e/>🙂<![CDATA[c<]]></r>".as_bytes();
+    for end in 0..bytes.len() {
+        assert!(events(Short { rest: &bytes[..end], chunk: 1 }).is_err(), "prefix length {end}");
+    }
+    assert!(events(Short { rest: bytes, chunk: 1 }).is_ok());
+}
+
+#[test]
+fn depths_at_the_limit_pass_and_the_next_empty_element_does_not() {
+    let prefix = "<a>".repeat(MAX_DEPTH - 1);
+    let suffix = "</a>".repeat(MAX_DEPTH - 1);
+    assert!(events(format!("{prefix}<b/>{suffix}").as_bytes()).is_ok());
+    refused(&format!("{prefix}<a><b/></a>{suffix}"), ErrorKind::Limit);
+}
+
+#[test]
+fn name_attribute_and_token_limits_are_checked() {
+    let name = "n".repeat(MAX_NAME_BYTES);
+    assert!(events(format!("<{name}/>").as_bytes()).is_ok());
+    refused(&format!("<{name}x/>"), ErrorKind::Limit);
+    let mut tag = String::new();
+    for i in 0..MAX_ATTRIBUTES {
+        tag.push_str(&format!(" a{i}='j'"));
+    }
+    assert!(events(format!("<r{tag}/>").as_bytes()).is_ok());
+    refused(&format!("<r{tag} more='j'/>"), ErrorKind::Limit);
+    let exact = "a".repeat(MAX_EVENT_BYTES);
+    assert!(events(format!("<r>{exact}</r>").as_bytes()).is_ok());
+    assert_eq!(events(format!("<r>{exact}a</r>").as_bytes()).unwrap_err().kind, ErrorKind::Limit);
+}
+
+#[test]
+fn writer_refuses_bad_events_without_changing_the_document() {
+    let mut writer = Writer::new();
+    assert_eq!(writer.text("outside").unwrap_err().kind, ErrorKind::TextOutsideRoot);
+    assert_eq!(writer.start("3x", &[]).unwrap_err().kind, ErrorKind::InvalidName);
+    assert_eq!(
+        writer.empty("r", &[attr("a", "x"), attr("a", "y")]).unwrap_err().kind,
+        ErrorKind::DuplicateAttribute,
+    );
+    writer.start("r", &[]).unwrap();
+    assert_eq!(writer.text("before\0after").unwrap_err().kind, ErrorKind::InvalidCharacter);
+    assert_eq!(writer.end("x").unwrap_err().kind, ErrorKind::MismatchedEnd);
+    assert_eq!(writer.comment("bad--comment").unwrap_err().kind, ErrorKind::InvalidMarkup);
+    assert_eq!(writer.comment("final-").unwrap_err().kind, ErrorKind::InvalidMarkup);
+    assert_eq!(writer.processing_instruction("view", "?>").unwrap_err().kind, ErrorKind::InvalidMarkup);
+    for text in ["before\0after", "before\rafter"] {
+        assert_eq!(writer.comment(text).unwrap_err().kind, ErrorKind::InvalidCharacter);
+        assert_eq!(
+            writer.processing_instruction("view", text).unwrap_err().kind,
+            ErrorKind::InvalidCharacter,
+        );
+    }
+    assert_eq!(
+        writer.processing_instruction("XmL", "version='1.0'").unwrap_err().kind,
+        ErrorKind::InvalidMarkup,
+    );
+    writer.end("r").unwrap();
+    assert_eq!(writer.empty("s", &[]).unwrap_err().kind, ErrorKind::MultipleRoots);
+    assert_eq!(writer.finish().unwrap(), "<r></r>");
+    assert_eq!(Writer::new().finish().unwrap_err().kind, ErrorKind::MissingRoot);
+    let mut writer = Writer::new();
+    writer.start("r", &[]).unwrap();
+    assert_eq!(writer.finish().unwrap_err().kind, ErrorKind::UnexpectedEnd);
+}
+
+#[test]
+fn writer_matches_the_readers_text_span_and_depth_bounds() {
+    let mut writer = Writer::new();
+    for _ in 0..MAX_DEPTH {
+        writer.start("r", &[]).unwrap();
+    }
+    assert_eq!(writer.empty("x", &[]).unwrap_err().kind, ErrorKind::Limit);
+    writer.text(&"a".repeat(MAX_EVENT_BYTES)).unwrap();
+    assert_eq!(writer.text("b").unwrap_err().kind, ErrorKind::Limit);
+    writer.comment("span boundary").unwrap();
+    writer.text("b").unwrap();
+    for _ in 0..MAX_DEPTH {
+        writer.end("r").unwrap();
+    }
+    let xml = writer.finish().unwrap();
+    assert!(events(xml.as_bytes()).is_ok());
+}
+
+#[test]
+fn writer_checks_name_and_attribute_bounds_before_appending_a_tag() {
+    let name = "n".repeat(MAX_NAME_BYTES);
+    let mut attributes = Vec::new();
+    for index in 0..MAX_ATTRIBUTES {
+        attributes.push(attr(&format!("a{index}"), "value"));
+    }
+    let mut writer = Writer::new();
+    writer.start("r", &[]).unwrap();
+    let limit = Error { kind: ErrorKind::Limit, offset: 3 };
+    assert_eq!(writer.empty(&format!("{name}n"), &[]), Err(limit));
+    attributes.push(attr("extra", "value"));
+    assert_eq!(writer.empty("child", &attributes), Err(limit));
+    attributes.pop();
+    writer.empty(&name, &attributes).unwrap();
+    writer.end("r").unwrap();
+    let xml = writer.finish().unwrap();
+    let read = events(xml.as_bytes()).unwrap();
+    assert_eq!(read.len(), 3);
+    assert_eq!(read[1], Event::Start { name, attributes, empty: true });
+}
+
+#[test]
+fn writer_counts_the_whole_document_before_appending_an_event() {
+    let mut writer = Writer::new();
+    let comment = " ".repeat(MAX_EVENT_BYTES - 7);
+    for _ in 0..MAX_BYTES / MAX_EVENT_BYTES - 1 {
+        writer.comment(&comment).unwrap();
+    }
+    writer.empty("r", &[]).unwrap();
+    let used = MAX_BYTES - MAX_EVENT_BYTES + "<r/>".len();
+    let last = " ".repeat(MAX_BYTES - used - 7);
+    assert_eq!(
+        writer.comment(&format!("{last} ")),
+        Err(Error { kind: ErrorKind::Limit, offset: used }),
+    );
+    writer.comment(&last).unwrap();
+    assert_eq!(
+        writer.comment(""),
+        Err(Error { kind: ErrorKind::Limit, offset: MAX_BYTES }),
+    );
+    assert_eq!(writer.finish().unwrap().len(), MAX_BYTES);
+}
+
+#[test]
+fn streaming_whole_document_bound_counts_ignored_whitespace_too() {
+    // One large text span would hit the per-event bound first. Split it
+    // with empty comments instead, retaining only the current event.
+    let piece = " ".repeat(MAX_EVENT_BYTES - 7);
+    let segment = format!("<!--{piece}-->");
+    let mut text = segment.repeat(MAX_BYTES / MAX_EVENT_BYTES - 1);
+    text.push_str("<r/>");
+    text.push_str(&" ".repeat(MAX_EVENT_BYTES - 4));
+    let mut reader = Reader::new(text.as_bytes());
+    while reader.read_event().unwrap().is_some() {}
+    text.push(' ');
+    let mut reader = Reader::new(text.as_bytes());
+    loop {
+        match reader.read_event() {
+            Ok(Some(_)) => {}
+            Err(error) => {
+                assert_eq!(error, Error { kind: ErrorKind::Limit, offset: MAX_BYTES });
+                break;
+            }
+            Ok(None) => panic!("read past MAX_BYTES"),
+        }
+    }
+}

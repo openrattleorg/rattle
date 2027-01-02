@@ -8,9 +8,11 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
+mod calls;
 mod events;
 mod format;
 mod instrument;
+mod record;
 mod replay;
 mod report;
 
@@ -20,7 +22,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 const USAGE: &str =
-    "usage: tracer instrument PROGRAM COPY TRACE [LIST..] | report TRACE [ROWS] | json TRACE [MICROSECONDS]";
+    "usage: tracer instrument PROGRAM COPY TRACE [LIST..] | record PROGRAM COPY CALLS | calls CALLS | report TRACE [ROWS] | json TRACE [MICROSECONDS]";
 
 /// The most that a table has, by default.
 const ROWS: u64 = 26;
@@ -49,6 +51,8 @@ fn run(words: &[String]) -> Result<(), String> {
     };
     match (command, words.len()) {
         ("instrument", 4..) => write_copy(&words[1], &words[2], &words[3], &words[4..]),
+        ("record", 4) => write_recording(&words[1], &words[2], &words[3]),
+        ("calls", 2) => print(&lines(&words[1])?),
         ("report", 2 | 3) => print(&report::text(
             &load(&words[1], u64::MAX)?,
             number(words, ROWS)? as usize,
@@ -86,6 +90,20 @@ fn write_copy(program: &str, copy: &str, trace: &str, paths: &[String]) -> Resul
         eprintln!("note: {note}");
     }
     fs::write(copy, &file).map_err(|error| format!("can't write {copy}: {error}"))
+}
+
+/// Writes a copy of `program` that records its system calls to `calls`.
+#[unconfined]
+fn write_recording(program: &str, copy: &str, calls: &str) -> Result<(), String> {
+    let mut file = read(program)?;
+    record::record(&mut file, calls)?;
+    fs::write(copy, &file).map_err(|error| format!("can't write {copy}: {error}"))
+}
+
+/// The lines of a file of calls, or an error that names the file.
+#[unconfined]
+fn lines(calls: &str) -> Result<String, String> {
+    calls::text(&read(calls)?).map_err(|reason| format!("{calls} {reason}"))
 }
 
 #[unconfined]

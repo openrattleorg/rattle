@@ -16,6 +16,7 @@ const DATA: u32 = 8;
 const COPY: u32 = 16;
 const NO_GPR: u32 = 32;
 
+/// Classifies which GPR fields a recognized instruction reads or writes, returning zero for unknown encodings.
 fn fields(w: u32) -> u32 {
     if w & 0xffe0_ffe0 == mov_reg(0, 0) { return DEST | RIGHT | COPY; }
     // The first source of an add/sub immediate can be SP. Never redirect SP or XZR.
@@ -47,6 +48,7 @@ fn fields(w: u32) -> u32 {
     }
 }
 
+/// Tracks a GPR's last definition, copy origin, removability, and useful bit width within a block.
 #[derive(Clone, Copy)]
 struct Value {
     set: usize,
@@ -64,6 +66,7 @@ fn known_bits(regs: &[Value], reg: u32, start: usize) -> u32 {
     }
 }
 
+/// Bounds the live low bits produced by recognized zero-extending instructions, defaulting to 64.
 fn result_bits(w: u32, regs: &[Value], start: usize) -> u32 {
     if w & 0xffe0_ffe0 == mov_reg(0, 0) {
         return known_bits(regs, (w >> 16) & 31, start);
@@ -79,6 +82,7 @@ fn result_bits(w: u32, regs: &[Value], start: usize) -> u32 {
     64
 }
 
+/// Recovers a copy's source register only if its value has survived within this stretch.
 fn original(regs: &[Value], reg: u32, start: usize) -> u32 {
     if reg == XZR { return reg; }
     if let Some(v) = regs.get(reg as usize) {
@@ -91,6 +95,7 @@ fn original(regs: &[Value], reg: u32, start: usize) -> u32 {
     reg
 }
 
+/// Redirects a register field to an equivalent source and marks that definition as needed.
 fn operand(w: u32, shift: u32, regs: &mut [Value], start: usize) -> u32 {
     let from = (w >> shift) & 31;
     let r = original(regs, from, start);
@@ -101,6 +106,7 @@ fn operand(w: u32, shift: u32, regs: &mut [Value], start: usize) -> u32 {
 }
 
 impl CodeBuf {
+    /// Forwards GPR values within straight-line code and compacts redundant moves and branches before label fixups.
     #[partial]
     pub fn simplify_copies(&mut self) {
         let mut regs = [Value { set: 0, source: XZR, discardable: false, bits: 64 }; 32];
@@ -210,6 +216,7 @@ impl CodeBuf {
         Some(BranchPatch { word_idx: pc, label: next.label, kind })
     }
 
+    /// Inverts eligible conditional branches over an adjacent jump and drops jumps to the next instruction.
     #[partial]
     fn fold_branches(&mut self, targets: &[bool], remove: &mut [bool]) {
         let mut out = Vec::with_capacity(self.patches.len());
@@ -234,6 +241,7 @@ impl CodeBuf {
         self.patches = out;
     }
 
+    /// Applies an old-to-new word index map to labels, local patches, and linker fixups after rewriting code.
     #[partial]
     pub(super) fn reindex(&mut self, now: &[usize]) {
         for label in &mut self.labels {

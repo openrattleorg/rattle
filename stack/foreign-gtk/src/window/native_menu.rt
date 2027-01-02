@@ -1,0 +1,526 @@
+#![dialect(Rust)]
+
+//! GTK menu widgets for the shared program menu and per-window popup requests.
+
+use super::gtk::{Api, Callback, Ptr, Rectangle};
+use super::{Happened, Object, Running, Shown, active, callback, wake};
+use foreign::program::menu::{Entry, Held, Menu};
+use std::cell::Cell;
+use std::ffi::{CStr, CString, c_int, c_uint, c_ulong};
+use std::mem::transmute;
+use std::ptr::null_mut;
+use std::rc::Rc;
+
+/// Stores the shared menu model and native widgets for the current run.
+#[derive(Default)]
+pub(super) struct Menus {
+    model: Rc<Vec<Menu>>,
+    bars: Vec<(u64, Native)>,
+    popup: Option<Popup>,
+    input: Option<Input>,
+}
+
+/// Owns a GTK menu root and indexes its enabled items by program ID.
+struct Native {
+    root: Object,
+    items: Items,
+    deactivate: c_ulong,
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        // Keep each item alive and disconnect its actions before destroying the menu tree.
+        self.items.signals.clear();
+        let Object { ptr, api } = self.root;
+        // SAFETY: the root and any deactivate handler are live while we own this reference.
+        unsafe {
+            if self.deactivate != 0 {
+                (api.disconnect)(ptr, self.deactivate);
+            }
+            (api.destroy)(ptr);
+        }
+    }
+}
+
+/// Looks up enabled app commands and owns the signal connections for all enabled items.
+#[derive(Default)]
+struct Items {
+    by_number: Vec<(u64, Ptr)>,
+    signals: Vec<ItemSignal>,
+}
+
+/// Keeps an item alive until its activation is disconnected.
+struct ItemSignal {
+    item: Object,
+    handler: c_ulong,
+}
+
+impl Drop for ItemSignal {
+    fn drop(&mut self) {
+        let Object { ptr, api } = self.item;
+        // SAFETY: the reference in item keeps the signal valid through disconnection.
+        unsafe { (api.disconnect)(ptr, self.handler) };
+    }
+}
+
+/// Keeps a window's popup alive until GTK deactivates it or the owner closes.
+struct Popup {
+    window: u64,
+    menu: Native,
+    closed: bool,
+}
+
+/// Owns a copy of the last event that can anchor a window's popup.
+struct Input {
+    window: u64,
+    event: Ptr,
+    api: &'static Api,
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        // SAFETY: this owns the copy from gdk_event_copy.
+        unsafe { (self.api.event_free)(self.event) };
+    }
+}
+
+/// Selects the program event or native operation for an activated item.
+#[derive(Clone, Copy)]
+enum Command {
+    Item(u64),
+    Edit(&'static CStr),
+    Minimize,
+    Close,
+}
+
+/// Carries the window, command and check mark state into GTK's signal handler.
+struct Activation {
+    window: u64,
+    command: Command,
+    checked: bool,
+    handler: Cell<c_ulong>,
+}
+
+/// Rebuilds the bars for live windows and adjusts their size to preserve page space.
+pub(super) fn set_bar(run: &Running, menus: Vec<Menu>) {
+    let windows = run.windows.borrow().clone();
+    let windows: Vec<_> = windows.into_iter().map(|shown| (shown, height(run, shown.number))).collect();
+    let prior = {
+        let mut state = run.menus.borrow_mut();
+        state.model = Rc::new(menus);
+        std::mem::take(&mut state.bars)
+    };
+    drop(prior);
+    for (shown, previous_height) in windows {
+        add_bar(run, shown);
+        let bar_height = height(run, shown.number);
+        if let Some((width, height)) = shown.asked_size.or(shown.size) {
+            if bar_height != previous_height && width > 0 && height > 0 {
+                // SAFETY: the GTK window is live and the registry is unborrowed. The size of its page
+                // was captured before removing the old bar.
+                unsafe { (run.api.window_resize)(shown.window, width, height.saturating_add(bar_height)) };
+            }
+        }
+    }
+}
+
+/// Packs the current shared menu above a new window's view.
+pub(super) fn add_bar(run: &Running, shown: Shown) {
+    let api = run.api;
+    let model = run.menus.borrow().model.clone();
+    if model.is_empty() {
+        return;
+    }
+    // SAFETY: GTK is initialized. The new bar is floating. Sink one reference for Native,
+    // and let the live GtkBox retain its own reference when packing the bar.
+    let ptr = unsafe { (api.ref_sink)((api.menu_bar)()) };
+    let mut bar = Native { root: Object { ptr, api }, items: Items::default(), deactivate: 0 };
+    for menu in model.iter() {
+        let title = CString::new(menu.title.as_str()).unwrap_or_default();
+        // SAFETY: the label is copied. Both menu widgets below have floating references sunk by GTK.
+        unsafe {
+            let top = (api.menu_item)(title.as_ptr());
+            let inner = make(api, shown, menu, &mut bar.items);
+            (api.menu_submenu)(top, inner);
+            (api.menu_append)(ptr, top);
+            (api.show)(top);
+        }
+    }
+    // SAFETY: the bar and box are live, with no state borrow across GTK calls.
+    unsafe {
+        (api.box_pack)(shown.layout, ptr, 0, 0, 0);
+        (api.box_reorder)(shown.layout, ptr, 0);
+        (api.show)(ptr);
+    }
+    run.menus.borrow_mut().bars.push((shown.number, bar));
+}
+
+/// Reads the natural menu bar height to include in a window size.
+pub(super) fn height(run: &Running, number: u64) -> c_int {
+    let bar = run.menus.borrow().bars.iter().find(|(owner, _)| *owner == number).map(|(_, bar)| bar.root.ptr);
+    let mut height = 0;
+    if let Some(bar) = bar {
+        // SAFETY: the owner keeps the bar live. GTK writes the natural height to the out parameter.
+        unsafe { (run.api.preferred_height)(bar, null_mut(), &mut height) };
+    }
+    height
+}
+
+/// Shows the menu at the trigger event or anchors it to the requesting view.
+pub(super) fn popup(run: &Running, shown: Shown, entries: &Menu) {
+    let prior = run.menus.borrow_mut().popup.take();
+    drop(prior);
+    let api = run.api;
+    let mut items = Items::default();
+    // SAFETY: make returns a floating menu. Take ownership until the popup deactivates.
+    let ptr = unsafe { (api.ref_sink)(make(api, shown, entries, &mut items)) };
+    // SAFETY: the signal is attached to the live, owned popup root.
+    let deactivate = unsafe {
+        (api.connect)(ptr, c"deactivate".as_ptr(),
+            transmute::<unsafe extern "C" fn(Ptr, Ptr), Callback>(deactivated), null_mut(), None, 0)
+    };
+    let mut state = run.menus.borrow_mut();
+    state.popup = Some(Popup {
+        window: shown.number, menu: Native { root: Object { ptr, api }, items, deactivate }, closed: false,
+    });
+    let event = state.input.as_ref().filter(|input| input.window == shown.number).map(|input| {
+        // SAFETY: input owns a valid GdkEvent. Keep a private copy across popup dispatch.
+        Input { window: input.window, event: unsafe { (api.event_copy)(input.event) }, api }
+    });
+    drop(state);
+    // SAFETY: the menu is live. The copied GdkEvent, if present, belongs to the requesting view.
+    unsafe {
+        if let Some(input) = event.as_ref().filter(|input| !(api.event_window)(input.event).is_null()) {
+            (api.menu_popup)(ptr, input.event);
+        } else {
+            let window = (api.widget_window)(shown.window);
+            let mut rect = Rectangle {
+                x: 0, y: 0, width: (api.widget_width)(shown.view), height: (api.widget_height)(shown.view),
+            };
+            if !window.is_null() && (api.translate)(shown.view, shown.window, 0, 0, &mut rect.x, &mut rect.y) != 0 {
+                const NORTH_WEST: c_int = 1; // GDK_GRAVITY_NORTH_WEST.
+                (api.menu_popup_at_rect)(ptr, window, &rect, NORTH_WEST, NORTH_WEST, null_mut());
+            } else {
+                let unused = run.menus.borrow_mut().popup.take();
+                drop(unused);
+            }
+        }
+    }
+}
+
+/// Destroys a deactivated popup after GTK finishes dispatching its signal.
+pub(super) fn discard_popup(run: &Running) {
+    let popup = run.menus.borrow_mut().popup.take_if(|popup| popup.closed);
+    drop(popup);
+}
+
+/// Releases the bar, popup and saved input that belonged to a closing window.
+pub(super) fn closed(run: &Running, number: u64) {
+    let (bar, popup, input) = {
+        let mut state = run.menus.borrow_mut();
+        let bar = state.bars.iter().position(|(owner, _)| *owner == number).map(|index| state.bars.remove(index));
+        let popup = state.popup.take_if(|popup| popup.window == number);
+        let input = state.input.take_if(|input| input.window == number);
+        (bar, popup, input)
+    };
+    drop(bar);
+    drop(popup);
+    drop(input);
+}
+
+/// Activates an enabled item by program ID in the requested window or a surviving bar.
+pub(super) fn choose(run: &Running, window: u64, number: u64) {
+    let item = {
+        let state = run.menus.borrow();
+        state.bars.iter().find(|(owner, _)| *owner == window)
+            .or_else(|| state.bars.first())
+            .and_then(|(_, bar)| bar.items.by_number.iter().find(|(item, _)| *item == number).map(|(_, ptr)| *ptr))
+    };
+    if let Some(item) = item {
+        // SAFETY: the native bar retains this enabled GtkMenuItem. No state borrow spans activation.
+        unsafe { (run.api.menu_activate)(item) };
+    }
+}
+
+/// Builds a floating menu, with child references owned by its GTK shell.
+///
+/// SAFETY: called on the GTK thread while shown and its accelerator group are live.
+unsafe fn make(api: &'static Api, shown: Shown, menu: &Menu, items: &mut Items) -> Ptr {
+    // SAFETY: GTK is initialized. Shells sink appended items, and menu items sink their submenus.
+    unsafe {
+        let shell = (api.menu_new)();
+        for entry in &menu.entries {
+            let child = match entry {
+                Entry::Separator => (api.menu_separator)(),
+                Entry::Menu(inner) => {
+                    let title = CString::new(inner.title.as_str()).unwrap_or_default();
+                    let holder = (api.menu_item)(title.as_ptr());
+                    (api.menu_submenu)(holder, make(api, shown, inner, items));
+                    holder
+                }
+                Entry::Item(item) => {
+                    let child = action_item(api, shown, &item.label, Command::Item(item.number), item.checked, item.enabled, &item.key, item.held, items);
+                    if item.enabled {
+                        items.by_number.push((item.number, child));
+                    }
+                    child
+                }
+                Entry::System { label, action, key } => {
+                    let command = system(action);
+                    let held = Held { control: true, shift: *key == "Z", ..Held::default() };
+                    action_item(api, shown, label, command.unwrap_or(Command::Item(0)), false, command.is_some(), key, held, items)
+                }
+            };
+            (api.menu_append)(shell, child);
+            (api.show)(child);
+        }
+        shell
+    }
+}
+
+/// Creates a GTK item and wires its command and any accelerator into activation.
+unsafe fn action_item(api: &'static Api, shown: Shown, label: &str, command: Command, checked: bool, enabled: bool, key: &str, held: Held, items: &mut Items) -> Ptr {
+    let label = CString::new(label).unwrap_or_default();
+    // SAFETY: GTK copies the label. The item is floating, its group is live, and the activation
+    // record is exclusive to this signal closure until GTK calls free_action.
+    unsafe {
+        let item = if checked {
+            let item = (api.menu_check)(label.as_ptr());
+            (api.check_set)(item, 1);
+            item
+        } else {
+            (api.menu_item)(label.as_ptr())
+        };
+        (api.menu_sensitive)(item, enabled as c_int);
+        if enabled {
+            let data = Box::into_raw(Box::new(Activation { window: shown.number, command, checked, handler: Cell::new(0) }));
+            let handler = (api.connect)(item, c"activate".as_ptr(),
+                transmute::<unsafe extern "C" fn(Ptr, Ptr), Callback>(activated), data.cast(), Some(free_action), 0);
+            (*data).handler.set(handler);
+            let ptr = (api.ref_sink)(item);
+            items.signals.push(ItemSignal { item: Object { ptr, api }, handler });
+            if let Some(key) = key.chars().next() {
+                let key = keyval(api, key);
+                (api.accelerator)(item, c"activate".as_ptr(), shown.accelerators, key, mask(held), 1);
+            }
+        }
+        item
+    }
+}
+
+/// Converts shared shortcut modifiers to the GDK mask used by an accelerator.
+pub(super) fn mask(held: Held) -> c_int {
+    (held.shift as c_int) | ((held.control as c_int) << 2) | ((held.option as c_int) << 3) | ((held.command as c_int) << 26)
+}
+
+/// Maps a shared shortcut character or named key to a GDK symbol.
+pub(super) fn keyval(api: &Api, key: char) -> c_uint {
+    match key {
+        '\u{8}' => 0xff08, '\t' => 0xff09, '\r' => 0xff0d, '\u{1b}' => 0xff1b,
+        '\u{7f}' | '\u{f728}' => 0xffff,
+        '\u{f700}' => 0xff52, '\u{f701}' => 0xff54, '\u{f702}' => 0xff51, '\u{f703}' => 0xff53,
+        '\u{f729}' => 0xff50, '\u{f72b}' => 0xff57, '\u{f72c}' => 0xff55, '\u{f72d}' => 0xff56,
+        '\u{f704}'..='\u{f717}' => 0xffbe + key as u32 - 0xf704,
+        // SAFETY: this pure GDK function converts the given Unicode scalar to a key symbol.
+        _ => unsafe { (api.unicode_key)(key.to_ascii_lowercase() as u32) },
+    }
+}
+
+/// Maps a stock menu action to the corresponding WebKit or GTK operation.
+fn system(action: &CStr) -> Option<Command> {
+    Some(match action.to_bytes() {
+        b"undo:" => Command::Edit(c"Undo"),
+        b"redo:" => Command::Edit(c"Redo"),
+        b"cut:" => Command::Edit(c"Cut"),
+        b"copy:" => Command::Edit(c"Copy"),
+        b"paste:" => Command::Edit(c"Paste"),
+        b"selectAll:" => Command::Edit(c"SelectAll"),
+        b"performMiniaturize:" => Command::Minimize,
+        b"performClose:" => Command::Close,
+        _ => return None,
+    })
+}
+
+/// GTK calls this to dispatch the selected item's command to its live window.
+unsafe extern "C" fn activated(item: Ptr, data: Ptr) {
+    let Some(run) = active() else { return };
+    if run.stopping.get() {
+        return;
+    }
+    // SAFETY: while the signal runs, GTK lends the item and the live record registered for it.
+    let activation = unsafe { &*data.cast::<Activation>() };
+    let Some(shown) = run.shown(activation.window) else { return };
+    let command = activation.command;
+    if activation.checked {
+        let handler = activation.handler.get();
+        // SAFETY: this is a live GtkCheckMenuItem. Block our handler while restoring its app-owned mark.
+        unsafe {
+            (run.api.signal_block)(item, handler);
+            (run.api.check_set)(item, 1);
+            (run.api.signal_unblock)(item, handler);
+        }
+    }
+    callback(&run, (), || match command {
+        Command::Item(number) => run.program.borrow_mut().chosen(number),
+        Command::Close => run.program.borrow_mut().happened(shown.number, Happened::CloseAsked),
+        // SAFETY: the child WebKitWebView is live and the editing command is a static C string.
+        Command::Edit(command) => unsafe { (run.api.edit)(shown.view, command.as_ptr()) },
+        // SAFETY: this is the live native GtkWindow associated with the menu.
+        Command::Minimize => unsafe { (run.api.window_iconify)(shown.window) },
+    });
+    wake();
+}
+
+/// GTK calls this when it releases the activation signal data.
+unsafe extern "C" fn free_action(data: Ptr, _: Ptr) {
+    // SAFETY: this is the record handed to the signal closure, released once.
+    drop(unsafe { Box::from_raw(data.cast::<Activation>()) });
+}
+
+/// GTK calls this to schedule teardown of a dismissed popup.
+unsafe extern "C" fn deactivated(widget: Ptr, _: Ptr) {
+    if let Some(run) = active() {
+        if let Some(popup) = run.menus.borrow_mut().popup.as_mut().filter(|popup| popup.menu.root.ptr == widget) {
+            popup.closed = true;
+            wake();
+        }
+    }
+}
+
+/// Hooks the page widget's event signal so popup requests can use the input location.
+pub(super) unsafe fn connect_input(api: &Api, view: Ptr) {
+    // SAFETY: view is a live GtkWidget, and input has the signature of Widget::event.
+    unsafe {
+        (api.connect)(view, c"event".as_ptr(),
+            transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr) -> c_int, Callback>(input), null_mut(), None, 0);
+    }
+}
+
+/// Copies pointer and keyboard events that can anchor a later popup request.
+unsafe extern "C" fn input(view: Ptr, event: Ptr, _: Ptr) -> c_int {
+    if let Some(run) = active() {
+        // SAFETY: GTK lends a GdkEvent during the call. Retain button presses, releases and key presses.
+        if matches!(unsafe { (run.api.event_type)(event) }, 4 | 7 | 8) {
+            if let Some(window) = run.number_for_view(view) {
+                // SAFETY: GTK still lends the event. This copy lives until replacement or window close.
+                let event = unsafe { (run.api.event_copy)(event) };
+                let prior = run.menus.borrow_mut().input.replace(Input { window, event, api: run.api });
+                drop(prior);
+            }
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+    use super::super::tests::{shown, test_run, Idle};
+    use super::super::{Act, ACTIVE, resized};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DISCONNECTED: RefCell<Vec<(usize, c_ulong)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records each disconnection against its original menu widget.
+    unsafe extern "C" fn disconnect(widget: Ptr, handler: c_ulong) {
+        DISCONNECTED.with_borrow_mut(|calls| calls.push((widget as usize, handler)));
+    }
+
+    /// Returns a stand-in for an owned menu root.
+    unsafe extern "C" fn menu() -> Ptr { 42usize as Ptr }
+
+    /// Returns the same menu widget as an owned reference.
+    unsafe extern "C" fn sink(widget: Ptr) -> Ptr { widget }
+
+    /// Records an item or menu destroy request.
+    unsafe extern "C" fn destroy(widget: Ptr) { unsafe { disconnect(widget, 0) } }
+
+    /// Reserves a handler ID that native teardown must disconnect.
+    unsafe extern "C" fn connect(_: Ptr, _: *const std::ffi::c_char, _: Callback, _: Ptr,
+        _: Option<unsafe extern "C" fn(Ptr, Ptr)>, _: c_int) -> c_ulong { 7 }
+
+    /// Checks that menus disconnect both popup and item handlers before destroying the root.
+    pub(crate) fn check_retired_menu() {
+        let mut api = Api::stub();
+        api.disconnect = disconnect;
+        api.destroy = destroy;
+        let api = Box::leak(Box::new(api));
+        let item = ItemSignal { item: Object { ptr: 10usize as Ptr, api }, handler: 3 };
+        DISCONNECTED.with_borrow_mut(Vec::clear);
+        drop(Native {
+            root: Object { ptr: 42usize as Ptr, api },
+            items: Items { by_number: Vec::new(), signals: vec![item] },
+            deactivate: 7,
+        });
+        DISCONNECTED.with_borrow(|calls| assert_eq!(calls.as_slice(), &[(10, 3), (42, 7), (42, 0)]));
+    }
+
+    /// Checks that an unrealized owner does not keep an orphaned popup or its handler.
+    pub(crate) fn check_unanchored_popup() {
+        let mut api = Api::stub();
+        api.menu_new = menu;
+        api.ref_sink = sink;
+        api.connect = connect;
+        api.disconnect = disconnect;
+        api.destroy = destroy;
+        let owner = shown(1, 3);
+        let run = test_run(api, vec![owner], Idle::default());
+        DISCONNECTED.with_borrow_mut(Vec::clear);
+        popup(&run, owner, &Menu { title: "test".to_owned(), entries: Vec::new() });
+        assert!(run.menus.borrow().popup.is_none());
+        DISCONNECTED.with_borrow(|calls| assert_eq!(calls.as_slice(), &[(42, 7), (42, 0)]));
+    }
+
+    thread_local! {
+        static RESIZED: RefCell<Vec<(c_int, c_int)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records the size that a GTK window would get.
+    unsafe extern "C" fn resize(_: Ptr, width: c_int, height: c_int) {
+        RESIZED.with_borrow_mut(|sizes| sizes.push((width, height)));
+    }
+
+    /// Reports a bar that is 27 pixels high.
+    unsafe extern "C" fn bar_height(_: Ptr, _: *mut c_int, height: *mut c_int) {
+        // SAFETY: `height` passes a writable integer.
+        unsafe { *height = 27 }
+    }
+
+    /// Reports the width of a page that GTK has laid out.
+    unsafe extern "C" fn width(_: Ptr) -> c_int { 640 }
+
+    /// Reports the height of a page that GTK has laid out.
+    unsafe extern "C" fn page_height(_: Ptr) -> c_int { 480 }
+
+    /// Checks which page size a window keeps when its bar goes: the one it asked for, until GTK has given it one.
+    pub(crate) fn check_bar_keeps_requested_size() {
+        let mut api = Api::stub();
+        api.preferred_height = bar_height;
+        api.window_resize = resize;
+        api.widget_width = width;
+        api.widget_height = page_height;
+        let mut owner = shown(1, 3);
+        owner.size = Some((800, 600));
+        let run = Rc::new(test_run(api, vec![owner], Idle::default()));
+        let without_bar = || {
+            run.menus.borrow_mut().bars = vec![(1, Native {
+                root: Object { ptr: null_mut(), api: run.api },
+                items: Items { by_number: Vec::new(), signals: Vec::new() },
+                deactivate: 0,
+            })];
+            RESIZED.with_borrow_mut(Vec::clear);
+            set_bar(&run, Vec::new());
+            RESIZED.take()
+        };
+        assert_eq!(without_bar(), [(800, 600)]);
+        run.change(owner, &Act::Size(900.0, 700.0));
+        assert_eq!(without_bar(), [(900, 700)]);
+        ACTIVE.set(Some(run.clone()));
+        // SAFETY: the stand-ins read no widget, and a null view is the one of this window.
+        unsafe { resized(null_mut(), null_mut(), null_mut()) };
+        ACTIVE.set(None);
+        assert_eq!(without_bar(), [(640, 480)]);
+    }
+}

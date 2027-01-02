@@ -32,7 +32,7 @@ orm::update(notes::table.find(1)).set((notes::body.eq("coffee"), notes::folder.s
 orm::delete(notes::table.find(1)).execute(&mut db)?;
 ```
 
-The compiler catches common mistakes: comparing a column with a value of the wrong type, using a column of another table, or calling `update` or `delete` without a filter. Values are always sent separately from the SQL, so they can't inject anything. The code that writes the SQL is [proved correct](#what-is-proved). For a whole app that uses it, see [`notes/src/store.rs`](../notes/src/store.rs).
+The compiler catches common mistakes: comparing a column with a value of the wrong type, using a column of another table, or calling `update` or `delete` without a filter. Values are always sent separately from the SQL, so they can't inject anything. The code that writes the SQL is [proved correct](#what-is-proved). For a whole app that uses it, see [`notes/src/store.rt`](../notes/src/store.rt).
 
 | Part | What it does |
 |---|---|
@@ -111,7 +111,7 @@ What is not proved:
 - **That `write` always finishes.**
 - **The databases and the compilers.**
 
-The proved code is [`src/sql.rt`](src/sql.rt). rustc can't read contracts, so [`src/statement.rs`](src/statement.rs) holds the same code without them, as in [`http`](../http/README.md). A test fails if the two differ, so change both together. To check the proof, with a compiler in `rattle/build/rattle`:
+The proved code is [`src/sql.rt`](src/sql.rt). rustc can't read contracts, so [`src/statement.rt`](src/statement.rt) holds the same code without them, as in [`http`](../http/README.md). A test fails if the two differ, so change both together. To check the proof, with a compiler in `rattle/build/rattle`:
 
 ```sh
 cd stack/orm && bazel build //:sql
@@ -130,4 +130,4 @@ The theorem is the contract of `write` in that file. CI checks it on every chang
 
 ## Tests
 
-`stack/test.sh orm`. The same suite, `src/tests/suite.rs`, runs on both databases. The PostgreSQL part needs a server: set `ORM_POSTGRES=host:port:user:password:database` to a scratch database (the tests create and drop the schemas `orm_suite`, `orm_unfinished` and `orm_dies` there). Without it those tests do nothing. CI sets no server, so there `src/tests/server.rs` plays one, giving the answers a real server would, and some wrong ones.
+`stack/test.sh orm`. The same suite, `src/tests/suite.rt`, runs on both databases. The PostgreSQL part needs a server: set `ORM_POSTGRES=host:port:user:password:database` to a scratch database (the tests create and drop the schemas `orm_suite`, `orm_unfinished` and `orm_dies` there). Without it those tests do nothing. CI sets no server, so there `src/tests/server.rt` plays one, giving the answers a real server would, and some wrong ones.

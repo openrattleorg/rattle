@@ -1,0 +1,163 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Primes too large for trial division, by the Lucas test: the powers are computed, by squaring, on native numbers.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Data.Nat.Prime.Defs.Nat use Prime
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.NumberTheory.LucasPrimality use lucas_primality
+from mathlib.Prelude.Base use or_elim, 𝟙, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∣◌, ◌≡◌
+from mathlib.Solve.Omega use nat_arith
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+mod Nat where
+  pub from mathlib.Algebra.Arithmetic.NatDiv use mod-eq_of_lt
+  pub from mathlib.Algebra.Arithmetic.NatDvd use dvd-one
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-one
+  pub from mathlib.Algebra.Arithmetic.NatLemmas use mod-mul-mod, pow-mod, pow-mul, pow-two
+  pub from mathlib.Algebra.Arithmetic.Nat use mul-one, pow-succ, pow-zero
+  pub from mathlib.Data.Nat.Cast.Basic.Nat use cast-pow
+  pub from mathlib.Data.Nat.Prime.Defs.Nat.Prime use dvd-Prime_iff_eq, dvd-mul, one-lt
+mod N-Nat where
+  pub from native.Nat use div-le_self
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-eq-nat_cast_iff'
+
+-- b ^ e modulo m, by squaring; the first number bounds the steps.
+abbrev pub power : ℕ → ℕ → ℕ → ℕ → ℕ
+power zero b e m = N.◌%◌ 1 m
+power (suc f) b e m =
+    N.◌%◌ (N.◌*◌ (power f (N.◌%◌ (N.◌*◌ b b) m) (N.◌/◌ e 2) m) (cond (eqb (N.◌%◌ e 2) 0) 1 b)) m
+
+pub below_one : (e : ℕ) → N.◌<◌ e 1 → e ≡ 0
+below_one e h = omega
+
+pub same_mod : (a m : ℕ) → N.◌%◌ a m ≡ a % m
+same_mod a m = simp nat_arith
+
+same_sub : (p : ℕ) → p - 1 ≡ N.◌-◌ p 1
+same_sub p = omega nat_arith
+
+pub halves : (f e : ℕ) → N.◌<◌ e (N.◌^◌ 2 (suc f)) → N.◌<◌ (N.◌/◌ e 2) (N.◌^◌ 2 f)
+halves f e h = omega
+
+pub power-is : (f b e m : ℕ) → N.◌<◌ e (N.◌^◌ 2 f) → power f b e m ≡ b ^ e % m
+power-is zero b e m h =
+    same_mod 1 m
+    ∙ ap {A = ℕ} (λ t. t % m) (sym (Nat.pow-zero b))
+    ∙ ap {A = ℕ} (λ t. b ^ t % m) (sym (below_one e h))
+power-is (suc f) b e m h =
+    let square : ℕ = N.◌%◌ (N.◌*◌ b b) m in
+    let half : power f square (e / 2) m ≡ b ^ (2 * (e / 2)) % m =
+      power-is f square (e / 2) m (halves f e h)
+      ∙ ap {A = ℕ} (λ t. t ^ (e / 2) % m) (same_mod (N.◌*◌ b b) m)
+      ∙ sym (Nat.pow-mod (b * b) (e / 2) m)
+      ∙ ap (λ t. t ^ (e / 2) % m) (sym (Nat.pow-two b))
+      ∙ ap (◌% m) (sym (Nat.pow-mul b 2 (e / 2))) in
+    same_mod (N.◌*◌ (power f square (e / 2) m) (cond (eqb (N.◌%◌ e 2) 0) 1 b)) m
+    ∙ ap (λ t. t * cond (eqb (N.◌%◌ e 2) 0) 1 b % m) half
+    ∙ Nat.mod-mul-mod (b ^ (2 * (e / 2))) (cond (eqb (N.◌%◌ e 2) 0) 1 b) m
+    ∙ ap (◌% m) (last (N.◌%◌ e 2) refl)
+  where
+    last : (r : ℕ) → N.◌%◌ e 2 ≡ r → b ^ (2 * (e / 2)) * cond (eqb r 0) 1 b ≡ b ^ e
+    last zero z = Nat.mul-one (b ^ (2 * (e / 2))) ∙ ap {A = ℕ} (λ t. b ^ t) (omega nat_arith)
+    last (suc zero) z =
+        sym (Nat.pow-succ b (2 * (e / 2))) ∙ ap {A = ℕ} (λ t. b ^ t) (omega nat_arith)
+    last (suc (suc r)) z = absurd (omega nat_arith)
+
+abbrev pub product : List ℕ → ℕ
+product [] = 1
+product (q ∷ qs) = N.◌*◌ q (product qs)
+
+abbrev pub AllPrime : List ℕ → Type 0
+AllPrime [] = N.◌≤◌ 0 0
+AllPrime (q ∷ qs) = Prime q × AllPrime qs
+
+abbrev pub each : (ℕ → Bool) → List ℕ → Bool
+each t [] = true
+each t (q ∷ qs) = t q && each t qs
+
+-- a has the order p - 1: its power p - 1 is 1, and no power (p - 1) / q is.
+abbrev pub passes : ℕ → ℕ → List ℕ → Bool
+passes p a qs =
+    ltb 1 p
+    && (ltb p (N.◌^◌ 2 256)
+        && (eqb (product qs) (N.◌-◌ p 1)
+            && (eqb (power 256 a (N.◌-◌ p 1) p) 1
+                && each (λ q. not (eqb (power 256 a (N.◌/◌ (N.◌-◌ p 1) q) p) 1)) qs)))
+
+one_is_no_prime : (q : ℕ) → q ≡ 1 → 1 < q → ⊥
+one_is_no_prime q e h = omega nat_arith
+
+both_left : (x y : Bool) → x && y ≡ true → x ≡ true
+both_left x y h = grind_qf
+
+both_right : (x y : Bool) → x && y ≡ true → y ≡ true
+both_right x y h = grind_qf
+
+pub found : (t : ℕ → Bool) (qs : List ℕ)
+    → AllPrime qs
+    → each t qs ≡ true
+    → (q : ℕ) → Prime q
+    → q ∣ product qs
+    → t q ≡ true
+found t [] _ _ q hq d = absurd (one_is_no_prime q (Nat.dvd-one.0 d) (Nat.one-lt hq))
+found t (x ∷ qs) (hx, rest) e q hq d =
+    or_elim ((Nat.dvd-mul hq).0 d)
+      (λ l. rw ((Nat.dvd-Prime_iff_eq hq hx).0 l) (both_left (t x) _ e))
+      λ r. found t qs rest (both_right (t x) _ e) q hq r
+
+is_equal : (x y : ℕ) → eqb x y ≡ true → x ≡ y
+is_equal x y h = grind
+
+is_not : (x y : ℕ) → not (eqb x y) ≡ true → x ≡ y → ⊥
+is_not x y h k = grind
+
+is_less : (x y : ℕ) → ltb x y ≡ true → x < y
+is_less x y h = let k : N.◌<◌ x y = grind in omega (nat_arith, k)
+
+cast_power : (p a n : ℕ) → ℕ↑ {R = ZMod p} (a ^ n) ≡ ℕ↑ a ^ n
+cast_power p a n = Nat.cast-pow a n
+
+below_power : (p n : ℕ) → ltb p (N.◌^◌ 2 256) ≡ true → N.◌≤◌ n (N.◌-◌ p 1) → N.◌<◌ n (N.◌^◌ 2 256)
+below_power p n h k = let l : N.◌<◌ p (N.◌^◌ 2 256) = grind in omega
+
+small_quotient : (d q : ℕ) → N.◌≤◌ (N.◌/◌ d q) d
+small_quotient d q = omega (N-Nat.div-le_self d q)
+
+pub lucas : (p a : ℕ) (qs : List ℕ) → AllPrime qs → passes p a qs ≡ true → Prime p
+lucas p a qs all e =
+    let d : ℕ = N.◌-◌ p 1 in
+    let big : ltb 1 p ≡ true = both_left _ _ e in
+    let e1 = both_right (ltb 1 p) _ e in
+    let fits : ltb p (N.◌^◌ 2 256) ≡ true = both_left _ _ e1 in
+    let e2 = both_right (ltb p (N.◌^◌ 2 256)) _ e1 in
+    let whole : eqb (product qs) d ≡ true = both_left _ _ e2 in
+    let e3 = both_right (eqb (product qs) d) _ e2 in
+    let first : eqb (power 256 a d p) 1 ≡ true = both_left _ _ e3 in
+    let others : each (λ q. not (eqb (power 256 a (N.◌/◌ d q) p) 1)) qs ≡ true =
+      both_right (eqb (power 256 a d p) 1) _ e3 in
+    let one_mod : 1 % p ≡ 1 = Nat.mod-eq_of_lt (is_less 1 p big) in
+    let is_one : ℕ↑ {R = ZMod p} a ^ d ≡ 𝟙 =
+      sym (cast_power p a d)
+      ∙ (ZMod.nat_cast-eq-nat_cast_iff' (a ^ d) 1 p).1
+          (sym (power-is 256 a d p (below_power p d fits omega)) ∙ is_equal _ _ first ∙ sym one_mod)
+      ∙ Nat.cast-one in
+    lucas_primality p (ℕ↑ a) (subst (λ n. ℕ↑ {R = ZMod p} a ^ n ≡ 𝟙) (sym (same_sub p)) is_one)
+      λ q hq v h.
+        let n : ℕ = N.◌/◌ d q in
+        let t =
+          found (λ q. not (eqb (power 256 a (N.◌/◌ d q) p) 1)) qs all others q hq
+            (subst (λ n. q ∣ n) (same_sub p ∙ sym (is_equal _ _ whole)) v) in
+        let h' : ℕ↑ {R = ZMod p} a ^ n ≡ 𝟙 =
+          subst (λ m. ℕ↑ {R = ZMod p} a ^ (m / q) ≡ 𝟙) (same_sub p) h in
+        let back =
+          (ZMod.nat_cast-eq-nat_cast_iff' (a ^ n) 1 p).0
+            (cast_power p a n ∙ h' ∙ sym Nat.cast-one) in
+        is_not _ _ t
+          (power-is 256 a n p (below_power p n fits (small_quotient d q)) ∙ back ∙ one_mod)

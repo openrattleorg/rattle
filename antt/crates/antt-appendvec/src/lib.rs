@@ -85,11 +85,33 @@ pub enum Full {
 impl<T: Copy> AppendVec<T> {
     /// Reserve `cap` slots (address space only: memory is committed as slots are written) and
     /// return the vector, shareable, with its one writer.
+    ///
+    /// `T` is not zero-sized, and it is aligned to no more than 4096 bytes, the smallest page that
+    /// any system antt runs on maps: a reservation starts on a page, so every slot is aligned. A
+    /// program that asks for another `T` is refused when it is compiled, not when it runs, so no
+    /// call fails for its type alone. Neither of these compiles:
+    ///
+    /// ```compile_fail,E0080
+    /// let made = antt_appendvec::AppendVec::<()>::with_capacity(4);
+    /// ```
+    ///
+    /// ```compile_fail,E0080
+    /// #[derive(Clone, Copy)]
+    /// #[repr(align(8192))]
+    /// struct Wide(u8);
+    /// let made = antt_appendvec::AppendVec::<Wide>::with_capacity(4);
+    /// ```
     pub fn with_capacity(cap: usize) -> Result<(Arc<AppendVec<T>>, Writer<T>), ReserveError> {
-        assert!(
-            std::mem::size_of::<T>() > 0,
-            "AppendVec of a zero-sized type"
-        );
+        const {
+            assert!(
+                std::mem::size_of::<T>() > 0,
+                "AppendVec of a zero-sized type"
+            );
+            assert!(
+                std::mem::align_of::<T>() <= reserve::SMALLEST_PAGE,
+                "AppendVec of a type aligned to more than the smallest page"
+            );
+        }
         let bytes = cap
             .checked_mul(std::mem::size_of::<T>())
             .ok_or(ReserveError::TooLarge)?;

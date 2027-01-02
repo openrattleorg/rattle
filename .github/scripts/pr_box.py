@@ -40,6 +40,10 @@ on it or approves it. Their own pull requests start at once.
 Usage: GH_REPO=OWNER/NAME pr_box.py [--line] NUMBER    (needs gh and GH_TOKEN)
        --line judges the description alone, for trusted-base, which starts nothing
 """
+import sys
+if __name__ == "__main__":  # no file beside this one can stand in for a standard module, with python3 -I or without
+    HERE = __file__.rpartition("/")[0] or "."
+    sys.path = [p for p in sys.path if p != HERE] + [HERE]
 import json
 import os
 import re
@@ -137,21 +141,21 @@ def applies(pr):
     return (pr.get("user") or {}).get("type") != "Bot" and pr["created_at"] >= SINCE
 
 
-def protected(files):
+def protected(files, codeowners=None):
     """The files a maintainer must look at before CI spends a runner on them."""
-    pats = trusted_base.patterns()
-    alone = set(trusted_base.owner_only(files))
+    pats = trusted_base.patterns(codeowners)
+    alone = set(trusted_base.owner_only(files, codeowners))
     return [f for f in files if f in alone or trusted_base.trusted(f, pats)]
 
 
-def waits(pr):
+def waits(pr, maintainers=None, codeowners=None):
     """Why a pull request that changes protected files must wait for a person, or None."""
     if not applies(pr):
         return None
-    may = trusted_base.core_maintainers() | {OWNER}
+    may = (trusted_base.core_maintainers() if maintainers is None else maintainers) | {OWNER}
     if {who.lower() for who in [pr["user"]["login"], *pr["started_by"]]} & may:
         return None
-    found = protected(pr["files"])
+    found = protected(pr["files"], codeowners)
     if not found and len(pr["files"]) < LISTED:
         return None
     what = ", ".join(f"`{f}`" for f in found[:3]) + (" and more" if len(found) > 3 else "")

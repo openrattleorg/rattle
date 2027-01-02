@@ -5,7 +5,7 @@
 //! pipe (which `exchange` checks one byte at a time and all at once) and to a server of this mode, and the two
 //! answers must be the same bytes.
 
-use super::{answers, asks_for_an_interim_status_then_hi, dechunk, exchange_to_its_end, interim, interim_exchanges, own_listener, read_answer, router, sized, status, streams};
+use super::{date, answers, asks_for_an_interim_status_then_hi, dechunk, exchange_to_its_end, interim, interim_exchanges, own_listener, read_answer, router, sayer, sayer_exchanges, sized, status, streams, undated};
 use crate::{AsyncConfig, Call, Handler, Report, Server, Stopper, MAX_BODY, MAX_REQUESTS, MAX_UPGRADED};
 use http::response::Response;
 use http::router::Router;
@@ -75,7 +75,7 @@ fn connect(address: SocketAddr) -> TcpStream {
 }
 
 /// Reads to the end of the connection. A reset (Windows says `ConnectionAborted`) ends the read as well: a connection
-/// that is cut at a deadline may end so. An answer that it cut off shows as a wrong text, and the tests of `drain.rs`
+/// that is cut at a deadline may end so. An answer that it cut off shows as a wrong text, and the tests of `drain.rt`
 /// ask for a clean end after every last answer.
 fn read_all(stream: &mut TcpStream) -> String {
     let mut out = Vec::new();
@@ -89,7 +89,7 @@ fn read_all(stream: &mut TcpStream) -> String {
             Err(e) => panic!("{e}"),
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    undated(&String::from_utf8_lossy(&out))
 }
 
 /// Sends `request`, closes the sending side, and reads what comes back until the server closes.
@@ -105,6 +105,17 @@ fn ask(address: SocketAddr, request: &[u8]) -> String {
 fn lossy(request: &[u8]) -> String {
     let text = String::from_utf8_lossy(request);
     text.chars().take(300).collect()
+}
+
+#[test]
+fn the_async_mode_dates_its_answers() {
+    let server = up(date::router(), config(LONG));
+    let mut stream = connect(server.address);
+    stream.write_all(b"GET /none HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();
+    // (`read_all` would take the date out.)
+    let mut out = String::new();
+    stream.read_to_string(&mut out).unwrap();
+    assert!(matches!(date::dates(&out)[..], [value] if date::is_now(value)), "{out}");
 }
 
 /// Every request must get the answer, byte for byte, that the thread mode gives.
@@ -206,6 +217,10 @@ fn a_request_gets_the_answer_of_the_thread_mode_for_every_kind_of_request_and_re
     ] {
         requests.push(format!("{head}{te}\r\n{body}{next}").into_bytes());
     }
+    // The client stops before the end: in a size, in the data, and before the last line feed.
+    for body in ["", "5", "5\r\nhel", "5\r\nhello\r\n", "5\r\nhello\r\n0\r\n\r"] {
+        requests.push(format!("{head}{te}\r\n{body}").into_bytes());
+    }
     requests.push(format!("{head}{te}Content-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n{next}").into_bytes());
     requests.push(format!("{head}Transfer-Encoding: chunked, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n{next}").into_bytes());
     // Exactly the limit is taken, in two chunks.
@@ -250,6 +265,16 @@ fn a_status_under_200_that_hands_nothing_over_is_answered_501() {
     }
     assert_eq!(pulled.load(Ordering::SeqCst), 0, "no piece is read");
     asks_for_an_interim_status_then_hi(server.address);
+}
+
+#[test]
+fn a_handler_that_says_close_has_the_last_word_and_says_it_once() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = up(sayer(Arc::clone(&calls)), config(LONG));
+    for (request, runs, want) in sayer_exchanges() {
+        assert_eq!(ask(server.address, request.as_bytes()), want, "{request}");
+        assert_eq!(calls.swap(0, Ordering::SeqCst), runs, "{request}");
+    }
 }
 
 /// No panic is involved.
@@ -455,15 +480,21 @@ fn a_client_that_takes_a_response_too_slowly_is_cut_at_the_timeout() {
     for path in ["big", "stream"] {
         let mut stream = connect(server.address);
         stream.write_all(format!("GET /{path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
-        // The client reads nothing for three timeouts; the socket's buffers take some of the answer, never all of it.
-        std::thread::sleep(SHORT * 3);
+        // Wait until the server has begun to answer: on a busy machine the handler may not have run yet, and the
+        // client must not start reading before the server has started its timed write.
+        let mut first = [0u8; 1];
+        assert_eq!(stream.peek(&mut first).unwrap(), 1, "{path}: the answer never started");
+        // The client reads nothing for two more timeouts; the socket's buffers take some of the answer, never all of it.
+        std::thread::sleep(SHORT * 2);
         let mut taken = 0;
         let mut chunk = vec![0u8; 1 << 16];
         loop {
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => taken += n,
-                Err(_) => break,
+                // (A cut at a deadline may end with a reset on some systems.)
+                Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => break,
+                Err(e) => panic!("{path}: the answer ended without a cut: {e}"),
             }
         }
         assert!(taken > 0 && taken < size, "{path}: {taken} of {size} bytes");
@@ -569,7 +600,7 @@ fn a_101_hands_the_socket_over_and_a_switch_that_cannot_be_served_is_refused() {
     let server = up(switching(), config(LONG));
     let mut stream = connect(server.address);
     stream.write_all(b"GET /up HTTP/1.1\r\nHost: h\r\n\r\nearly ").unwrap();
-    assert_eq!(read_head(&mut stream), "HTTP/1.1 101 \r\nUpgrade: upper\r\n\r\n");
+    assert_eq!(read_head(&mut stream), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: upper\r\n\r\n");
     let mut early = [0u8; 6];
     stream.read_exact(&mut early).unwrap();
     assert_eq!(&early, b"EARLY ");

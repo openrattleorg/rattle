@@ -23,6 +23,34 @@ class Declarations(unittest.TestCase):
                      "OpenCode (beam-contributor)", "OpenCode Go (beam contributor)"):
             self.assertIsNone(M.declaration_problem(good), good)
 
+    def test_a_clause_after_the_declaration_is_not_read_as_a_model(self):
+        ticked = "- [x] An LLM helped. Model(s): {}\n"
+        for good in ("DeepSeekRuntime (deepseek-v4.1-flash), which wrote the code, tests and the draft description.",
+                     "Claude Code (claude-opus-5-5), that wrote the tests and ran them",
+                     "Codex (gpt-5.2), which wrote tests and the draft (see below), and Cursor (gpt-5.2)",
+                     "Codex (gpt-5.2) wrote tests and Cursor settings (optional)",
+                     "Codex (gpt-5.2) compared Claude and Cursor.",
+                     "Codex (gpt-5.2), which compared Claude Code and Cursor",
+                     "Codex (gpt-5.2), which wrote tests; Cursor (gpt-5.2)",
+                     "Codex (gpt-5.2), which wrote tests, and GitHub Copilot CLI (claude-opus-5-5)"):
+            self.assertEqual(M.body_problems(ticked.format(good)), [], good)
+        for bad in ("Codex (gpt-5.2), auto", "Cursor (auto), which wrote the code", "Codex (gpt-5.2), whichever was free",
+                    "Codex (gpt-5.2), which wrote tests, and Cursor (auto)",
+                    "Codex (gpt-5.2), which wrote tests, and GitHub Copilot (auto)",
+                    "Codex (gpt-5.2), which wrote tests, and OpenCode (auto)",
+                    "Codex (gpt-5.2), which wrote tests; Cursor (auto)", "Codex (gpt-5.2), which wrote tests, Cursor (auto)",
+                    "Codex (gpt-5.2), which wrote tests + Cursor (auto)", "Codex (gpt-5.2), which wrote tests plus Cursor (auto)",
+                    "Codex (gpt-5.2), which wrote tests and also Cursor (auto)", "Codex (gpt-5.2), which wrote tests. Cursor (auto)",
+                    "Codex (gpt-5.2), which wrote tests, and Cursor", "Codex (gpt-5.2), which wrote tests, and Claude Code."):
+            self.assertTrue(M.body_problems(ticked.format(bad)), bad)
+
+    def test_the_same_tool_written_twice_is_one_declaration(self):
+        for good in ("OpenCode (OpenCode (DeepSeek V4.1 Flash 1214))", "Claude Code (claude code (claude-opus-5-5))"):
+            self.assertIsNone(M.declaration_problem(good), good)
+        for bad in ("OpenCode (Cursor (gpt-5.2))", "OpenCode (OpenCode (deepseek))", "OpenCode (OpenCode)",
+                    "OpenCode (OpenCode (OpenCode (gpt-5.2)))"):
+            self.assertIsNotNone(M.declaration_problem(bad), bad)
+
     def test_a_bare_tool_or_a_bare_model_fails(self):
         for bad in ("Antigravity", "anti gravity", "Claude", "Claude Opus 5.5", "ChatGPT", "an LLM",
                     "Antigravity (gemini)", "Cursor (auto)", "Claude Code (opus)", "Antigravity (4.0)",
@@ -41,8 +69,16 @@ class Body(unittest.TestCase):
         self.assertEqual(M.body_problems(TICKED.format("Claude Code (claude-opus-5-5)")), [])
         self.assertEqual(M.body_problems(TICKED.format("Claude Code (claude-opus-5-5), Antigravity (gemini-4-neon)")), [])
         self.assertTrue(M.body_problems(TICKED.format("Antigravity")))
+        self.assertTrue(M.body_problems(TICKED.format("Claude Code (claude-opus-5-5) with Antigravity")))
         self.assertTrue(M.body_problems(TICKED.format("Claude Code (claude-opus-5-5) and Antigravity")))
         self.assertTrue(M.body_problems(TICKED.format("<!-- e.g. Claude Opus 5.5 -->")))
+
+
+    def test_what_it_did_may_follow_without_the_words_between(self):
+        line = "- [x] An LLM helped. Model(s): {} wrote the text, read the code and ran the checks. Each commit says so.\n"
+        self.assertEqual(M.body_problems(line.format("ChatGPT Dot (gpt-6.2-sol)")), [])
+        self.assertTrue(M.body_problems(line.format("ChatGPT Dot (gpt)")))
+        self.assertTrue(M.body_problems(line.format("ChatGPT")))
 
 
 class Commits(unittest.TestCase):
@@ -120,6 +156,29 @@ class MergeCommits(unittest.TestCase):
         log = list(M.commits(self.base, "HEAD", cwd=self.dir))
         self.assertTrue(any("Antigravity" in message for _, _, message in log), log)
         self.assertTrue(M.problems(UNTICKED, log))
+
+
+class Verdict(unittest.TestCase):
+    """main() itself: what problems() finds is what the check ends with."""
+    def ended(self, argv, found=()):
+        from unittest import mock
+        import contextlib
+        import io
+        said = io.StringIO()
+        with mock.patch.object(M, "commits", lambda *args: []), mock.patch.object(M, "problems", lambda *args: list(found)), \
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(io.StringIO()):
+            return M.main(argv), said.getvalue()
+
+    def test_a_problem_fails_the_check_and_is_said_as_an_error(self):
+        self.assertEqual(self.ended(["a", "b"], ["no model"]), (1, "::error::no model\n"))
+
+    def test_no_problem_passes_and_says_so(self):
+        ended, said = self.ended(["a", "b"])
+        self.assertEqual(ended, 0)
+        self.assertIn("every AI disclosure names", said)
+
+    def test_a_call_without_both_commits_is_not_a_pass(self):
+        self.assertEqual(self.ended(["a"])[0], 2)
 
 
 if __name__ == "__main__":

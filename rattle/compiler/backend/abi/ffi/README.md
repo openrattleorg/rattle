@@ -135,6 +135,8 @@ cc imports.o helpers.c -o image
 rattle link --unproved --crate-name app --output app --image image OBJECTS..
 ```
 
+If other crates of the program export every function that it imports, it needs no image: leave out `rattle imports` and `--image`, and under Bazel the libraries' names.
+
 The objects may be [specialized or at O3](../../README.md#o3). For Rust, link the image with rustc, from a `#![no_main]` root that has each crate's shims. To strip a program, strip its image, since `strip` breaks the joined file. That file keeps the image's build id, so programs that share an image share an id.
 
 libc starts the process, and each Rattle thread is a pthread. A program ends by libc's `exit`, which runs C's handlers and destructors while other threads go on and may still call foreign code. Nothing keeps two threads from calling it at once.

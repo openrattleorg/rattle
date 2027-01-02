@@ -144,6 +144,30 @@ class ClaimLimit(unittest.TestCase):
         ])
         self.assertEqual(fake.open_claims("ada"), 1)
 
+    def test_documentation_issues_have_a_larger_limit_and_are_counted_apart(self):
+        docs, full = [claim.DOCS, "claimed"], claim.DOCS_LIMIT
+        self.assertGreater(full, claim.LIMIT)
+        fake = FakeGitHub([seed(n, "ada", docs) for n in range(1, full)] + [seed(n, "ada", ["claimed"]) for n in range(1001, 1010)]
+                          + [seed(2001, labels=[claim.DOCS]), seed(2002, labels=[claim.DOCS]), seed(2003), seed(2004)])
+        results = [claim.claim(n, "ada", REPO, call=fake.call, read=fake.read) for n in (2001, 2002, 2003, 2004)]
+        self.assertEqual(results, ["claimed", "limit", "claimed", "limit"])
+        self.assertIn("already have %d open" % full, fake.issue(2002)["comments"][0])
+        self.assertTrue(all("per_page=100" in path for path in fake.reads))
+        # A second claim at the same moment is given back at the same limit.
+        counts = iter([full - 1, full + 1])
+        self.assertEqual(claim.claim(2002, "ada", REPO, call=fake.call, read=fake.read, count=lambda who, repo: next(counts)), "over-limit")
+        self.assertIn("the limit of %d" % full, fake.issue(2002)["comments"][-1])
+
+    def test_the_documents_name_the_limits_that_hold(self):
+        """A reader of AGENTS.md and one of CONTRIBUTING.yaml are told the same numbers."""
+        root = SCRIPT.parents[2]
+        agents, contributing = [(root / name).read_text(encoding="utf-8") for name in ("AGENTS.md", "CONTRIBUTING.yaml")]
+        pulls = [re.findall(r"up to (\d+) (?:pull requests open|open pull requests)", text) for text in (agents, contributing)]
+        self.assertEqual(pulls, [["15"], ["15"]])
+        for text in (agents, contributing):
+            self.assertEqual(re.findall(r"(\d+) claimed issues at a\s+time, and besides them (\d+) with the label", text),
+                             [(str(claim.LIMIT), str(claim.DOCS_LIMIT))])
+
     def test_open_claims_propagates_a_read_error(self):
         fake = FakeGitHub([seed(1, "ada", ["claimed"])])
         fake.fail_read = lambda path: True
@@ -427,6 +451,15 @@ class Wired(unittest.TestCase):
         self.assertNotIn("Never checks out code", text)
         self.assertLess(text.index("actions/checkout"), text.index("python3 -B .github/scripts/claim.py"))
         self.assertTrue(SCRIPT.is_file())
+
+
+class Commands(unittest.TestCase):
+    def test_each_command_does_its_own_work_and_other_text_does_none(self):
+        from unittest import mock
+        with mock.patch.object(claim, "claim", lambda *a, **k: "claimed-it"), mock.patch.object(claim, "release", lambda *a, **k: "released-it"):
+            done = [claim.handle({}, "someone", "o/r", body) for body in
+                    ("/claim", "/claim please\nmore", "/release", "C:/Program Files/Git/release", "I would /claim this", "", None)]
+        self.assertEqual(done, ["claimed-it", "claimed-it", "released-it", "released-it", "ignored", "ignored", "ignored"])
 
 
 if __name__ == "__main__":

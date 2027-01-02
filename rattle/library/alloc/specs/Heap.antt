@@ -6,7 +6,8 @@ from Prim.Native.Nat use ℕ, ◌*◌, ◌<◌
 use Rattle.alloc.types as types
 from Rattle.core.specs.Unsafe.Allocator.Receipt use Id, of_static
 from Rattle.core.specs.Unsafe.Allocator.Static use Backing, ledger_type, static_heap
-from Rattle.core.specs.Unsafe.Allocator.Words use HeapModel, may_free
+from Rattle.core.specs.Unsafe.Allocator.Words use
+    HeapModel, lent_bytes, may_free, outlives
 from Rattle.core.specs.Unsafe.Memory use align_of, size_of
 pub from Rattle.core.specs.Unsafe.Span use IsSpan
 from Rattle.global.specs use held
@@ -16,7 +17,8 @@ from RattleLanguage.Types use Declarations
 from RattleLanguage.Value use Pointer
 from RattleOwnership.Formula use Definition, Formula, feither
 from RattleOwnership.Formula.Binders use fgiven, ftruth
-from RattleOwnership.Name use Name
+from RattleOwnership.Name use Name, concrete_of
+from RattleOwnership.Values use IsPlace
 from std.List use List, [], ◌∷◌
 from std.Path use ◌≡◌
 
@@ -44,6 +46,19 @@ abbrev pub allocator_stage {𝓁} : ℕ
 allocator_stage = extern-Held-stage {𝓁}
 
 mod _ {𝓁} ⦃D : Declarations⦄ where
+  -- The right to give back a block that holds one T.
+  abbrev pub one_may_free : HeapModel → (Extra T : Name {𝓁}) → Pointer → Formula {𝓁}
+  one_may_free h Extra T p = may_free Extra h p (size_of T) (align_of T)
+
+  -- What `try_allocate_one_in` gives. `deallocate_one_in` takes the last two back.
+  abbrev pub lent_room : HeapModel → (Handle Extra T : Name {𝓁}) → Pointer → List (Formula {𝓁})
+  lent_room h Handle Extra T p = [
+    ftruth (IsPlace (concrete_of T) p),
+    outlives h Handle,
+    lent_bytes h p (size_of T),
+    one_may_free h Extra T p,
+  ]
+
   abbrev pub taken : (bytes : Pointer → ℕ → Formula {𝓁}) (size align : ℕ) → Pointer → List (Formula {𝓁})
   taken bytes size align p = [ ftruth (IsSpan p size align), bytes p size, backing p size align ]
 

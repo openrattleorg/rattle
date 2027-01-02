@@ -13,6 +13,7 @@ use crate::raw::words_as;
 use crate::reads::{ELIMINATED, LITERAL};
 use crate::term::tag::*;
 use crate::term::*;
+use std::cell::{Cell, RefCell};
 
 pub struct Reader<'a>(pub &'a [u8]);
 
@@ -110,6 +111,8 @@ struct Raw {
 
 /// Tag 51 is a blank.
 const WRITTEN_BLANK: u8 = NAT;
+const FEW_DIMENSIONS: u32 = 16;
+const MOST_LISTED_DIMENSIONS: u64 = 1 << 21;
 const LEFT_OUT: u8 = u8::MAX;
 
 #[derive(Default)]
@@ -126,6 +129,34 @@ pub struct Nodes {
     bytes: Vec<u8>,
     /// further terms that a node was found to be
     met: Set<(u32, Tm)>,
+    /// the long extension types that are to be built
+    long: LongExts,
+}
+
+/// Each extension type that is built keeps a list of its names. A part may ask for every prefix of a long one, and the
+/// lists then grow with the square of the length.
+#[derive(Default)]
+struct LongExts {
+    /// those longer than any written by hand that something asks for
+    asked: RefCell<Set<u32>>,
+    /// their dimensions, over all of them
+    listed: Cell<u64>,
+}
+
+impl LongExts {
+    /// Node `k` is to be built: by a node that is no longer extension type of it, or as a root.
+    fn ask(&self, all: &[Raw], k: u32) -> Res {
+        let Some(it) = all.get(k as usize) else {
+            return Ok(());
+        };
+        if it.tag == EXT && it.id > FEW_DIMENSIONS && self.asked.borrow_mut().insert(k) {
+            self.listed.set(self.listed.get() + u64::from(it.id));
+        }
+        match self.listed.get() <= MOST_LISTED_DIMENSIONS {
+            true => Ok(()),
+            false => Err(No("extension types of too many dimensions")),
+        }
+    }
 }
 
 impl Nodes {
@@ -143,8 +174,11 @@ impl Nodes {
             ops,
             bytes,
             met,
+            long,
             ..
         } = self;
+        long.asked.get_mut().clear();
+        long.listed.set(0);
         all.clear();
         bytes.clear();
         kids.clear();
@@ -177,6 +211,8 @@ impl Nodes {
             let count = match tag {
                 APP => {
                     (it.at, it.len) = (r.back(i)?, r.back(i)?);
+                    long.ask(all, it.at)?;
+                    long.ask(all, it.len)?;
                     all.push(it);
                     continue;
                 }
@@ -253,6 +289,15 @@ impl Nodes {
                 kids.push(r.back(i)?);
             }
             it.len = kids.len() as u32 - at;
+            // (of an extension type, its length: what is under it is built as a part of it, and not for itself)
+            if tag == EXT {
+                let below = all[kids[at as usize] as usize];
+                it.id = 1 + if below.tag == EXT { below.id } else { 0 };
+            } else {
+                for &k in &kids[at as usize..] {
+                    long.ask(all, k)?;
+                }
+            }
             all.push(it);
         }
         Ok(())
@@ -578,7 +623,13 @@ impl Nodes {
 
     pub fn root(&self, r: &mut Reader) -> Res<u32> {
         let k = r.u32()?;
-        want((k as usize) < self.all.len(), CUT.0).map(|()| k)
+        want((k as usize) < self.all.len(), CUT.0)?;
+        self.long.ask(&self.all, k).map(|()| k)
+    }
+
+    /// Roots that were not read by [`Nodes::root`].
+    pub fn ask(&self, roots: &[u32]) -> Res {
+        roots.iter().try_for_each(|&k| self.long.ask(&self.all, k))
     }
 }
 

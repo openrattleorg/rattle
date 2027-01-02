@@ -1,0 +1,35 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Produce the native editor's last patch after replaying browser events.
+
+use json::Value;
+use ui_primitives::rich_text::{RichText, browser};
+
+fn main() {
+    let mut editor = RichText::default();
+    let mut patch = Some(browser::Patch::repaint(&editor));
+    for message in std::env::args().skip(1) {
+        patch = browser::receive(&mut editor, &message).unwrap();
+    }
+    let value = patch.map_or(Value::Null, |patch: browser::Patch| {
+        let selection = editor.selection();
+        let range = [selection.anchor.block, selection.anchor.offset, selection.focus.block, selection.focus.offset];
+        let blocks = editor.document().blocks()[patch.first..patch.first + patch.added].iter()
+            .map(|block| Value::String(browser::block_html(block))).collect();
+        let number = |value: usize| Value::Number(value as f64);
+        let fields = [
+            ("id", Value::String("editor".to_string())),
+            ("first", number(patch.first)),
+            ("removed", patch.removed.map_or(Value::Null, number)),
+            ("blocks", Value::Array(blocks)),
+            ("selection", Value::Array(range.into_iter().map(number).collect())),
+            ("undo", Value::Bool(editor.can_undo())),
+            ("redo", Value::Bool(editor.can_redo())),
+        ];
+        Value::Object(fields.into_iter().map(|(name, value)| (name.to_string(), value)).collect())
+    });
+    println!("{}", json::encode(&value));
+}

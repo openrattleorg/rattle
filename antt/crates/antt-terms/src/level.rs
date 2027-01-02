@@ -74,17 +74,21 @@ impl Level {
         if n > Level::LIMIT || params.iter().any(|&(_, k)| k > Level::LIMIT) {
             return None;
         }
-        let mut out = Level {
-            constant: n,
-            params: Params::new(NO_PARAM),
-        };
-        for &(a, k) in params {
-            out.raise_to(&Level {
-                constant: k,
-                params: Params::with_first((a, k)),
-            });
+        // (sorted once: joined one at a time, a list in falling order is built again at each summand)
+        let mut all: Vec<(LevelParam, u64)> = params.to_vec();
+        all.sort_unstable();
+        let (mut constant, mut kept) = (n, Params::new(NO_PARAM));
+        for (at, &(a, k)) in all.iter().enumerate() {
+            constant = constant.max(k);
+            // (of one parameter's offsets the last is the greatest)
+            if all.get(at + 1).is_none_or(|next| next.0 != a) {
+                kept.push((a, k));
+            }
         }
-        Some(out)
+        Some(Level {
+            constant,
+            params: kept,
+        })
     }
 
     /// The level whose NORMAL-FORM summands are `(n, params)` — the inverse of
@@ -390,6 +394,18 @@ mod tests {
         assert_eq!(l, a(0, 1).max(&a(1, 2)));
         assert_eq!(l.summands().0, 2);
         assert!(Level::from_summands(Level::LIMIT + 1, &[]).is_none());
+    }
+
+    /// A long list in falling order costs a sort, not a rebuild at each summand (which would take minutes here).
+    #[test]
+    fn many_summands_in_falling_order_are_quick() {
+        let n = 1_000_000u32;
+        let falling: Vec<_> = (0..n).rev().map(|i| (LevelParam(i), 1)).collect();
+        let twice = [falling.clone(), falling].concat();
+        let l = Level::from_summands(0, &twice).unwrap();
+        assert_eq!(l.summands().0, 1);
+        assert_eq!(l.summands().1.len(), n as usize);
+        assert!(l.invariant_ok());
     }
 
     #[test]

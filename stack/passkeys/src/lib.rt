@@ -1,0 +1,304 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! `passkeys`: signs people in with a passkey, from the button to a checked answer. See issue #1415.
+//!
+//! Owns: the four routes around the two ceremonies of WebAuthn Level 3 (a challenge and an answer, for a new passkey
+//! and for a sign-in), the challenges that wait for their answer (`waiting`), the cookie that ties each to one
+//! browser, and what is kept of a passkey (`Store`, and `Table`, which keeps it in a `db` file).
+//! Never absorbs: the checks of an answer, which are pure and in `auth::passkey`, the page's side, which is
+//! `ui_web::passkey`, the accounts and the app's own session, and the clock: `now`, in seconds since 1970, is an
+//! argument.
+//!
+//! ```text
+//!   let passkeys = Passkeys::new(site, store)?;                              // once, at start
+//!   POST /passkey/start    passkeys.register_start(request, &account, now)   // somebody who is signed in
+//!   POST /passkey/finish   passkeys.register_finish(request, body, handle, now)
+//!   POST /sign-in/start    passkeys.sign_in_start(request, now)              // anybody
+//!   POST /sign-in/finish   passkeys.sign_in_finish(request, body, now)       // the account's handle, or why not
+//! ```
+//!
+//! The properties it keeps, tested in `tests.rt` with a device of the test's own:
+//!
+//! - A challenge is 32 bytes from the OS, stays on the server, and is forgotten at the first answer that names it,
+//!   right or wrong. It is good for `LIFETIME` seconds, for the browser that asked, for the ceremony it was made for
+//!   and, when a passkey is added, for the account that was signed in. At most `MAX_WAITING` wait; past that the oldest
+//!   is dropped, so the memory used is bounded.
+//! - The origins and the RP ID are the `Site`'s, checked once at the start. Nothing in a request can change them.
+//! - A sign-in asks for no name, so its challenge says nothing about who has an account. Every refusal has the same
+//!   answer, `Error::answer`, whether the passkey is unknown, the account is gone or the signature is wrong; and an
+//!   unknown passkey costs a signature check too.
+//! - A passkey belongs to one account: one that is stored already is not stored again, for anybody.
+//! - The stored sign count never goes down, so a copied passkey stays noticed (`SignedIn::counter_stuck`).
+
+use auth::passkey::{self, Credential};
+use http::request::Request;
+use http::response::Response;
+use json::Value;
+use session::base64url;
+use session::cookie::{Cookies, SetCookie};
+use waiting::{Pending, Purpose, Waiting};
+
+mod answer;
+mod site;
+mod table;
+mod waiting;
+
+pub use site::Site;
+pub use table::Table;
+pub use waiting::{LIFETIME, MAX_WAITING};
+
+/// The cookie that names the browser. It holds a random value and nothing else.
+pub const COOKIE: &str = "__Host-passkeys";
+/// The longest answer read, in bytes: more than the longest that `auth::passkey` takes, in base64url.
+pub const MAX_ANSWER: usize = 128 * 1024;
+/// The longest account handle (WebAuthn, section 5.4.3).
+pub const MAX_HANDLE: usize = 64;
+/// How many random bytes a challenge, a browser's name and a new handle have.
+const RANDOM: usize = 32;
+
+/// Why a step was refused. For the server's log; the browser gets `answer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The `Site` cannot work, or the account's handle is empty or too long.
+    Settings(&'static str),
+    /// The OS gave no random bytes.
+    Random(crypto::random::Error),
+    /// The store failed, with its reason.
+    Store(String),
+    /// Not the JSON that a browser's passkey functions give, or not sent as JSON.
+    Malformed,
+    /// No such challenge waits for this browser: never made, made for another browser, too old, or answered already.
+    NotStarted,
+    /// The challenge was made for the other ceremony, or for another account.
+    Purpose,
+    /// The passkey is stored already, for this account or another one.
+    Taken,
+    /// No account has this passkey, or not the account that the answer names.
+    Unknown,
+    /// The answer failed a check.
+    Refused(passkey::Refused),
+}
+
+impl Error {
+    /// What to send to the browser: 500 when the fault is the server's, and else a 403 that is always the same, so
+    /// it tells nobody which passkeys or accounts exist.
+    pub fn answer(&self) -> Response {
+        match self {
+            Error::Settings(_) | Error::Random(_) | Error::Store(_) => Response::text(500, "It did not work. Try again later."),
+            _ => Response::text(403, "It did not work. Try again."),
+        }
+    }
+}
+
+/// Who a new passkey is for.
+#[derive(Clone, Copy, Debug)]
+pub struct Account<'a> {
+    /// Names the account to the device, which gives it back at each sign-in: 1 to `MAX_HANDLE` bytes that say nothing
+    /// about the person and never change. Make it with `new_handle` and store it with the account.
+    pub handle: &'a [u8],
+    /// What the person signs in as, shown by the device: an email address or a user name.
+    pub name: &'a str,
+    /// The person's name, shown by some devices.
+    pub display_name: &'a str,
+}
+
+/// A stored passkey: the account's handle and what `auth::passkey` needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Passkey {
+    pub handle: Vec<u8>,
+    pub credential: Credential,
+}
+
+/// Where the passkeys are kept. `Table` is one; write another for your own database. The text of an error goes into
+/// `Error::Store`.
+pub trait Store: Send + Sync {
+    /// The passkeys of one account.
+    fn of(&self, handle: &[u8]) -> Result<Vec<Passkey>, String>;
+    /// The passkey with this id, whoever has it.
+    fn find(&self, id: &[u8]) -> Result<Option<Passkey>, String>;
+    /// Adds one, unless its id is there already, for any account: then `false`. Look and add in one step.
+    fn add(&self, passkey: &Passkey) -> Result<bool, String>;
+    /// Keeps the backup state and the larger of the two sign counts. `false` when this account has the passkey no more.
+    fn signed_in(&self, handle: &[u8], id: &[u8], sign_count: u32, backed_up: bool) -> Result<bool, String>;
+    /// Forgets a passkey of this account. `false` when the account has no such one.
+    fn remove(&self, handle: &[u8], id: &[u8]) -> Result<bool, String>;
+}
+
+/// Somebody who signed in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedIn {
+    /// Whose passkey it is. Find the account by it and start the app's own session, with a new session id.
+    pub handle: Vec<u8>,
+    /// Which passkey.
+    pub id: Vec<u8>,
+    /// The device's counter did not go up from the one that was stored when this sign-in began: the passkey may have
+    /// been copied. A sign, not a proof. Of two sign-ins at the same moment with the same count, neither sees the other.
+    pub counter_stuck: bool,
+}
+
+/// A handle for a new account: 32 random bytes.
+pub fn new_handle() -> Result<Vec<u8>, Error> {
+    random().map(|bytes| bytes.to_vec())
+}
+
+/// The passkeys of one site. Make one at start and share it between the threads.
+pub struct Passkeys<S> {
+    site: Site,
+    store: S,
+    waiting: Waiting,
+}
+
+impl<S: Store> Passkeys<S> {
+    /// Refuses a `site` that no browser would take.
+    pub fn new(site: Site, store: S) -> Result<Passkeys<S>, Error> {
+        site.check().map_err(Error::Settings)?;
+        Ok(Passkeys { site, store, waiting: Waiting::new(MAX_WAITING) })
+    }
+
+    /// The store, to list an account's passkeys or remove one.
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// The challenge for a new passkey. Call it only for the account that is signed in.
+    pub fn register_start(&self, request: &Request, account: &Account, now: u64) -> Result<Response, Error> {
+        if account.handle.is_empty() || account.handle.len() > MAX_HANDLE {
+            return Err(Error::Settings("the account's handle has to have 1 to 64 bytes"));
+        }
+        // Named, so that a device that has one already says so and makes no second one.
+        let stored = self.store.of(account.handle).map_err(Error::Store)?;
+        let exclude: Vec<Value> = stored.iter().map(|passkey| object([("type", string("public-key")), ("id", bytes(&passkey.credential.id))])).collect();
+        let algorithms: Vec<Value> = passkey::ALGORITHMS.iter().map(|alg| object([("type", string("public-key")), ("alg", Value::Number(f64::from(*alg)))])).collect();
+        let user = [("id", bytes(account.handle)), ("name", string(account.name)), ("displayName", string(account.display_name))];
+        // The device keeps the passkey with the account's handle, so the sign-in needs no name.
+        let selection = [
+            ("residentKey", string("required")),
+            ("requireResidentKey", Value::Bool(true)),
+            ("userVerification", string("required")),
+        ];
+        self.start(request, Purpose::Register(account.handle.to_vec()), now, vec![
+            ("rp", object([("id", string(&self.site.rp_id)), ("name", string(&self.site.name))])),
+            ("user", object(user)),
+            ("pubKeyCredParams", Value::Array(algorithms)),
+            ("excludeCredentials", Value::Array(exclude)),
+            ("authenticatorSelection", object(selection)),
+            ("attestation", string("none")),
+        ])
+    }
+
+    /// Checks and stores the new passkey. `handle` is again that of the account that is signed in, and `body` what the
+    /// page sent.
+    pub fn register_finish(&self, request: &Request, body: &[u8], handle: &[u8], now: u64) -> Result<Passkey, Error> {
+        let answer = answer::read(request, body)?;
+        let pending = self.take(request, &answer, now)?;
+        if pending.purpose != Purpose::Register(handle.to_vec()) {
+            return Err(Error::Purpose);
+        }
+        let object = answer.member("attestationObject")?;
+        let credential = self.site.expecting(&pending.challenge, |expected| passkey::register(&answer.client_data, &object, expected)).map_err(Error::Refused)?;
+        let passkey = Passkey { handle: handle.to_vec(), credential };
+        match self.store.add(&passkey).map_err(Error::Store)? {
+            true => Ok(passkey),
+            false => Err(Error::Taken),
+        }
+    }
+
+    /// The challenge for a sign-in. It is the same for everybody: the device offers the passkeys it has.
+    pub fn sign_in_start(&self, request: &Request, now: u64) -> Result<Response, Error> {
+        self.start(request, Purpose::SignIn, now, vec![("rpId", string(&self.site.rp_id)), ("userVerification", string("required"))])
+    }
+
+    /// Checks a sign-in. `body` is what the page sent.
+    pub fn sign_in_finish(&self, request: &Request, body: &[u8], now: u64) -> Result<SignedIn, Error> {
+        let answer = answer::read(request, body)?;
+        let pending = self.take(request, &answer, now)?;
+        if pending.purpose != Purpose::SignIn {
+            return Err(Error::Purpose);
+        }
+        // Nobody was named before, so the answer has to name the account (section 7.2).
+        let (data, signature, handle) = (answer.member("authenticatorData")?, answer.member("signature")?, answer.member("userHandle")?);
+        let found = self.store.find(&answer.id).map_err(Error::Store)?.filter(|passkey| passkey.handle == handle);
+        // An unknown passkey is checked all the same, with a key that nobody asked for, so that it takes as long.
+        let credential = found.as_ref().map_or_else(|| decoy(&data), |passkey| passkey.credential.clone());
+        let checked = self.site.expecting(&pending.challenge, |expected| passkey::sign_in(&credential, &answer.client_data, &data, &signature, expected));
+        let passkey = found.ok_or(Error::Unknown)?;
+        let signed = checked.map_err(Error::Refused)?;
+        // Removed while it was being checked: it signs nobody in any more.
+        if !self.store.signed_in(&passkey.handle, &answer.id, signed.sign_count, signed.backed_up).map_err(Error::Store)? {
+            return Err(Error::Unknown);
+        }
+        Ok(SignedIn { handle: passkey.handle, id: answer.id, counter_stuck: signed.counter_stuck })
+    }
+
+    /// Keeps a new challenge and writes the answer that carries it, with the other `options`.
+    fn start(&self, request: &Request, purpose: Purpose, now: u64, options: Vec<(&'static str, Value)>) -> Result<Response, Error> {
+        // One name for each browser, so ceremonies in two tabs do not disturb each other.
+        let browser = match browser_of(request) {
+            Some(browser) => browser,
+            None => base64url::encode(&random()?),
+        };
+        let challenge = random()?;
+        let cookie = SetCookie::new(COOKIE, &browser).max_age(LIFETIME);
+        let all = [("challenge", bytes(&challenge)), ("timeout", Value::Number(LIFETIME as f64 * 1000.0))].into_iter().chain(options);
+        self.waiting.put(Pending { browser, challenge, purpose, started: now }, now);
+        let mut answer = Response::new(200)
+            .header("Content-Type", "application/json")
+            .and_then(|answer| answer.header("Cache-Control", "no-store"))
+            .map_err(|_| Error::Settings("a field could not be written"))?;
+        answer.body = json::encode(&object(all)).into_bytes();
+        cookie.add_to(answer).map_err(|_| Error::Settings("the cookie could not be written"))
+    }
+
+    /// Takes out the challenge that `answer` names. From here on it is used up.
+    fn take(&self, request: &Request, answer: &answer::Answer, now: u64) -> Result<Pending, Error> {
+        let challenge = answer.challenge()?;
+        browser_of(request).and_then(|browser| self.waiting.take(&browser, &challenge, now)).ok_or(Error::NotStarted)
+    }
+}
+
+/// A passkey that nobody has, for an answer from an unknown one. Its key is the curve's base point, whose private key
+/// everybody knows: it only makes work, and `sign_in_finish` refuses whatever the check says.
+fn decoy(authenticator_data: &[u8]) -> Credential {
+    const KEY: [u8; 77] = *b"\xa5\x01\x02\x03\x26\x20\x01\x21\x58\x20\
+        \x6b\x17\xd1\xf2\xe1\x2c\x42\x47\xf8\xbc\xe6\xe5\x63\xa4\x40\xf2\x77\x03\x7d\x81\x2d\xeb\x33\xa0\xf4\xa1\x39\x45\xd8\x98\xc2\x96\
+        \x22\x58\x20\
+        \x4f\xe3\x42\xe2\xfe\x1a\x7f\x9b\x8e\xe7\xeb\x4a\x7c\x0f\x9e\x16\x2b\xce\x33\x57\x6b\x31\x5e\xce\xcb\xb6\x40\x68\x37\xbf\x51\xf5";
+    // The flag that has to fit the stored passkey is taken from the answer, or the check would end there.
+    let backup_eligible = authenticator_data.get(32).is_some_and(|flags| flags & 8 != 0);
+    Credential { id: Vec::new(), public_key: KEY.to_vec(), sign_count: 0, user_verified: true, backup_eligible, backed_up: false, aaguid: [0; 16] }
+}
+
+/// 256 bits from the OS.
+fn random() -> Result<[u8; RANDOM], Error> {
+    crypto::random::array().map_err(Error::Random)
+}
+
+/// The name of the browser, when it sent exactly one that could be ours.
+fn browser_of(request: &Request) -> Option<String> {
+    let cookies = Cookies::from_request(request);
+    match cookies.all(COOKIE).as_slice() {
+        [one] if base64url::decode(one).is_ok_and(|bytes| bytes.len() == RANDOM) => Some(one.to_string()),
+        _ => None,
+    }
+}
+
+/// A JSON object.
+fn object(members: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+    Value::Object(members.into_iter().map(|(name, value)| (name.to_owned(), value)).collect())
+}
+
+/// A JSON string.
+fn string(text: &str) -> Value {
+    Value::String(text.to_owned())
+}
+
+/// Bytes as WebAuthn writes them in JSON.
+fn bytes(bytes: &[u8]) -> Value {
+    Value::String(base64url::encode(bytes))
+}
+
+#[cfg(test)]
+mod tests;

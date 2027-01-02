@@ -61,6 +61,7 @@ except ModuleNotFoundError:  # before Python 3.11: the tests that read no Cargo.
     tomllib = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import subjects  # noqa: E402
 from automerge_gate import owned, owner_rules  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -249,6 +250,7 @@ def main(argv):
         return 2
     files, manifests, read = tree()
     rows = judged(files, manifests, read, owner_rules(read(".github/CODEOWNERS")))
+    subjects.some("unsafe-owners", "Cargo packages", [r for r in rows if r[1] != "UNREAD"])
     bad = [r for r in rows if r[1] in ("UNOWNED", "UNREAD")]
     for folder, verdict, why in rows if argv else bad:
         print(f"{verdict:8} {folder}: {why}")

@@ -10,7 +10,7 @@ let router = Router::new()
 
 | Request | Answer |
 |---|---|
-| A path a route matches | 200 and the route's page |
+| A path a route matches, also with one `/` after it | 200 and the route's page |
 | A path no route matches (or a parameter it cannot read) | 404 and `Route::not_found` with the path |
 | A route whose `render` returns `PageError` | The error's status (400 to 599; anything else is 500) and the route's `error_view` |
 | A route whose `Route::redirect` returns another | 302 with `Location` where the redirects end; a loop is 500 |

@@ -289,6 +289,7 @@ impl<'a> Known<'a> {
 
     // The next four read the entry itself, so they are for a type that `resolve` gave.
 
+    /// The head of the entry, for a type `resolve` gave.
     #[inline(always)]
     pub fn head_at(&self, found: Ty) -> Head
         requires { HasTy self.now found }
@@ -297,6 +298,7 @@ impl<'a> Known<'a> {
         self.inference.table().head_at(found)
     }
 
+    /// The children of the entry, for a type `resolve` gave.
     #[inline(always)]
     pub fn children_at(&self, found: Ty) -> &[Ty]
         requires { HasTy self.now found }
@@ -305,6 +307,7 @@ impl<'a> Known<'a> {
         self.inference.table().children_at(found)
     }
 
+    /// The lifetimes the entry records, for a type `resolve` gave.
     #[inline(always)]
     pub fn lifetimes_at(&self, found: Ty) -> &[Lifetime]
         requires { HasTy self.now found }
@@ -312,11 +315,13 @@ impl<'a> Known<'a> {
         self.inference.table().lifetimes_at(found)
     }
 
+    /// The levels of the item the head names, for a type `resolve` gave.
     #[inline(always)]
     pub fn levels_at(&self, found: Ty) -> &[Option<Level>] {
         self.inference.table().levels(found)
     }
 
+    /// The child at that index. Where there is none it is a flaw, and the first type stands in so a walk ends.
     #[inline(always)]
     pub fn child(&self, ty: Ty, index: usize) -> Ty
         requires { HasTy self.now ty }
@@ -325,6 +330,7 @@ impl<'a> Known<'a> {
         self.inference.child(ty, index)
     }
 
+    /// What a reference points to, if it is a reference.
     #[inline(always)]
     pub fn pointee(&self, reference: Ty) -> Option<Ty>
         requires { HasTy self.now reference }
@@ -377,6 +383,7 @@ impl<'a> Known<'a> {
         }
     }
 
+    /// The lifetimes it mentions, looking through an unknown that has been found.
     #[inline(always)]
     pub fn lifetimes(&self, ty: Ty) -> &[Lifetime]
         requires { HasTy self.now ty }
@@ -384,6 +391,7 @@ impl<'a> Known<'a> {
         self.inference.lifetimes(ty)
     }
 
+    /// The levels of the item the head names, or the one level of a function pointer. There may be none.
     #[inline(always)]
     pub fn levels(&self, ty: Ty) -> &[Option<Level>]
         requires { HasTy self.now ty }
@@ -391,6 +399,7 @@ impl<'a> Known<'a> {
         self.inference.levels(ty)
     }
 
+    /// This type, seen through any unknown that has been found.
     #[inline(always)]
     pub fn resolve(&self, ty: Ty) -> Ty
         requires { HasTy self.now ty }
@@ -399,6 +408,7 @@ impl<'a> Known<'a> {
         self.inference.resolve(ty)
     }
 
+    /// Whether this is an unknown standing for something like the `T::Item<'a>` of a `for<'a>`, which a binder reaches behind.
     pub fn is_under_binder(&self, ty: Ty) -> bool
         requires { HasTy self.now ty }
     {
@@ -410,6 +420,9 @@ impl<'a> Known<'a> {
         self.inference.give_up();
     }
 
+    /// The first effort limit that a search has stopped at while elaborating this item, if any.
+    /// When this is `Some`, the pass has to refuse the item, or its output would depend on the
+    /// limit.
     pub fn limit_reached(&self) -> Option<limits::Limit> {
         self.inference.limit_reached()
     }
@@ -421,6 +434,9 @@ impl<'a> Known<'a> {
         self.inference.is_too_large(ty, self.limits())
     }
 
+    /// Makes a type with this head, these lifetimes and these children, and returns it. Every
+    /// child must already be known to the context, and the head must be one the item being
+    /// elaborated knows, given at least the arguments it takes.
     pub fn make(&mut self, head: Head, lifetimes: &[Lifetime], children: &[Ty]) -> Ty
         requires { CanMake self.old head (length children.now) × HasTys self.old children.now }
         ensures { Extends self.old self.new × HasTy self.new result }
@@ -428,6 +444,9 @@ impl<'a> Known<'a> {
         self.inference.make(head, lifetimes, children)
     }
 
+    /// The same as [`Self::make`], but each child can carry a level of its own, as when a type
+    /// with levels is copied. If every level is the bare level, none is stored, and it is the
+    /// same as [`Self::make`].
     pub fn make_with_levels(
         &mut self,
         head: Head,
@@ -442,6 +461,9 @@ impl<'a> Known<'a> {
             .make_with_levels(head, lifetimes, levels, children)
     }
 
+    /// Makes the tuple type of these fields, and `()` when there are none. A tuple with more
+    /// fields than one row holds the first row and then a tuple of the rest, which
+    /// [`Self::tuple_rows`] walks.
     pub fn tuple(&mut self, fields: &[Ty]) -> Ty
         requires { HasTys self.old fields.now }
         ensures { Extends self.old self.new × HasTy self.new result }
@@ -449,6 +471,8 @@ impl<'a> Known<'a> {
         self.inference.tuple(fields)
     }
 
+    /// The rows of a tuple type: the tuple itself, then the tuple that holds its fields past the
+    /// first row, and then the rest of that. A tuple that fits in one row has only itself.
     pub fn tuple_rows(&self, ty: Ty) -> SmallVec<Ty>
         requires { HasTy self.now ty }
         ensures { HasTys self.now result }
@@ -456,6 +480,8 @@ impl<'a> Known<'a> {
         self.inference.tuple_rows(ty)
     }
 
+    /// The tuple that holds a function pointer's arguments past its first row, or `None` when it
+    /// has none: an item's or a closure's signature never does.
     pub fn rest_of_pointer(&self, pointer: Ty) -> Option<Ty>
         requires { HasTy self.now pointer }
         ensures { IfSome result (HasTy self.now) }
@@ -463,6 +489,9 @@ impl<'a> Known<'a> {
         self.inference.rest_of_pointer(pointer)
     }
 
+    /// The tuple that holds a long tuple's fields past its first row, or `None` when the tuple
+    /// fits in one row. In a `#[long_tuples]` impl the rest is a type parameter, which counts as
+    /// one more field.
     pub fn rest_of_tuple(&self, ty: Ty) -> Option<Ty>
         requires { HasTy self.now ty }
         ensures { IfSome result (HasTy self.now) }
@@ -470,6 +499,9 @@ impl<'a> Known<'a> {
         self.inference.rest_of_tuple(ty)
     }
 
+    /// Makes the type that is just this head, with no children: a scalar, a parameter, a number,
+    /// `Never` or `Error`. Scalars, parameters and `Error` are kept, so the same head gives the
+    /// same type back.
     pub fn leaf(&mut self, head: Head) -> Ty
         requires { CanMake self.old head 0 }
         ensures { Extends self.old self.new × HasTy self.new result }
@@ -477,6 +509,8 @@ impl<'a> Known<'a> {
         self.inference.leaf(head)
     }
 
+    /// Makes a reference to a value of type `pointee`, with this access and a lifetime left to
+    /// inference.
     pub fn reference(&mut self, access: Access, pointee: Ty) -> Ty
         requires { HasTy self.old pointee }
         ensures { Extends self.old self.new × HasTy self.new result }
@@ -484,18 +518,26 @@ impl<'a> Known<'a> {
         self.inference.reference(access, pointee)
     }
 
+    /// Makes a new unknown type of this kind — any type, an integer or a float — that unification
+    /// can later bind to a concrete type.
     pub fn fresh(&mut self, kind: UnknownKind) -> Ty
         ensures { Extends self.old self.new × HasTy self.new result }
     {
         self.inference.fresh(kind)
     }
 
+    /// Reports whether `left` and `right` might be made equal.
+    /// This is a conservative check: it can return `true` when `unify` would fail,
+    /// but `false` means the two types cannot unify.
     pub fn may_unify(&self, left: Ty, right: Ty) -> bool
         requires { HasTy self.now left × HasTy self.now right }
     {
         self.inference.may_unify(left, right)
     }
 
+    /// Makes `left` and `right` equal.
+    /// Returns `false` if they cannot be unified; some unknowns may still be bound
+    /// even when unification fails.
     pub fn unify(&mut self, left: Ty, right: Ty) -> bool
         requires { HasTy self.old left × HasTy self.old right }
         ensures { Extends self.old self.new }
@@ -503,6 +545,10 @@ impl<'a> Known<'a> {
         self.inference.unify(left, right)
     }
 
+    /// Copies `ty` from `item`'s table into this context, substituting `arguments`
+    /// for the item's parameters and erasing free lifetimes.
+    /// Any associated type becomes a fresh unknown and a goal in `goals`.
+    /// The caller must provide enough arguments for `item`.
     pub fn instantiate(
         &mut self,
         item: &Item,
@@ -547,6 +593,8 @@ impl<'a> Known<'a> {
             .instantiate_counting(item, ty, arguments, goals)
     }
 
+    /// Adds a goal for each bound of `item`, instantiated with `arguments`.
+    /// The caller must provide enough arguments for `item`.
     pub fn require_bounds(&mut self, item: &Item, arguments: &[Ty], goals: &mut Vec<Goal>)
         requires {
             HasItem self.old item.now
@@ -561,6 +609,9 @@ impl<'a> Known<'a> {
 
     // Traits
 
+    /// Solves `goal` and those that it leads to.
+    /// Any of the latter that are stuck go in `more`; if `goal` itself is `Stuck`,
+    /// the caller has to try it again.
     pub fn solve(&mut self, goal: Goal, more: &mut Vec<Goal>) -> Progress
         requires { HasGoal self.old goal × HasGoals self.old more.old }
         ensures { Extends self.old self.new × HasGoals self.new more.new }
@@ -568,6 +619,10 @@ impl<'a> Known<'a> {
         self.solver.solve(&mut self.inference, goal, more)
     }
 
+    /// Finds a witness that `ty` implements the trait `trait_id`.
+    /// This is for a type with no unknowns and a trait with no other arguments.
+    /// Returns a solved witness when one is found; if the search does not yield a
+    /// solved witness and `ty` already holds an error, it returns the error type.
     pub fn witness(&mut self, trait_id: ItemId, ty: Ty) -> Option<Ty>
         requires { HasTrait self.old trait_id × HasTy self.old ty }
         ensures { Extends self.old self.new × HasAnyTy self.new result }
@@ -575,6 +630,9 @@ impl<'a> Known<'a> {
         self.solver.witness(&mut self.inference, trait_id, ty)
     }
 
+    /// For a built-in `Drop` witness, returns the library impl witness that carries
+    /// its proof.
+    /// Returns `None` when `witness` is not a built-in `Drop` shape with such an impl.
     pub fn library_drop(&mut self, witness: Ty) -> Option<Ty>
         requires { HasTy self.old witness }
         ensures { Extends self.old self.new × HasAnyTy self.new result }
@@ -582,6 +640,9 @@ impl<'a> Known<'a> {
         self.solver.library_drop(&mut self.inference, witness)
     }
 
+    /// Returns the bound by which the `dyn` object `object` exposes methods of
+    /// `trait_id`.
+    /// Returns `None` unless there is exactly one such bound.
     pub fn dyn_bound(&mut self, object: Ty, trait_id: ItemId) -> Option<Ty>
         requires { HasTy self.old object }
         ensures { Extends self.old self.new }
@@ -589,6 +650,9 @@ impl<'a> Known<'a> {
         self.solver.dyn_bound(&mut self.inference, object, trait_id)
     }
 
+    /// Whether working out the associated types of the impl behind `witness` comes
+    /// to an end.
+    /// It is `false` only if the solver gave up on one.
     pub fn has_finite_types(&mut self, witness: Ty) -> bool
         requires { HasTy self.old witness }
         ensures { Extends self.old self.new }
@@ -596,6 +660,9 @@ impl<'a> Known<'a> {
         self.solver.has_finite_types(&mut self.inference, witness)
     }
 
+    /// What is wrong with the named impls that the impl behind `witness` is used
+    /// with, if anything.
+    /// It leaves out the witnesses that this one is built on.
     pub fn mixing_in(&mut self, witness: Ty) -> Option<Mixing>
         requires { HasTy self.old witness }
         ensures { Extends self.old self.new }
@@ -606,32 +673,43 @@ impl<'a> Known<'a> {
         self.solver.mixing_in_impl(&mut self.inference, witness)
     }
 
+    /// Whether a witness may hold at only some lifetimes. It doesn't look inside a closure's
+    /// captures, so a caller with closures must check those itself.
     pub fn depends_on_lifetimes(&self, witness: Ty) -> bool
         requires { HasTy self.now witness }
     {
         self.solver.depends_on_lifetimes(&self.inference, witness)
     }
 
+    /// Whether the trait could be implemented for this type. A cheap possibility check, not a
+    /// proof that it is.
     pub fn has_candidate(&self, trait_id: ItemId, ty: Ty) -> bool
         requires { HasTy self.now ty }
     {
         self.solver.has_candidate(&self.inference, trait_id, ty)
     }
 
+    /// Whether the item assumes the trait of a type that is not a parameter, as a bound on a
+    /// concrete type is.
     pub fn assumes_of_compound(&self, trait_id: ItemId) -> bool {
         self.solver.assumes_of_compound(trait_id)
     }
 
+    /// Whether an imported impl may override this type's default impl of the trait.
     pub fn is_overridden(&self, trait_id: ItemId, ty: Ty) -> bool
         requires { HasTy self.now ty }
     {
         self.solver.is_overridden(&self.inference, trait_id, ty)
     }
 
+    /// Whether the item's module imports any named impls. When it has none, no import can override
+    /// a default.
     pub fn has_imports(&self) -> bool {
         !self.solver.imported().is_empty()
     }
 
+    /// Whether any part of the type or witness is a named impl, one that can be imported and
+    /// override a default.
     pub fn has_named_impl(&self, witness: Ty) -> bool
         requires { HasTy self.now witness }
     {
@@ -640,10 +718,14 @@ impl<'a> Known<'a> {
 
     // Closures
 
+    /// The number of closures in the item, drafted or not. Their paths are numbered from 1 up to
+    /// this, and the impls written for pointers to a `dyn Fn` come after them.
     pub fn closure_count(&self) -> usize {
         self.closures.len()
     }
 
+    /// Whether the item has any closures. When it has none, code that looks into closure captures
+    /// can be skipped.
     pub fn has_closures(&self) -> bool {
         !self.closures.is_empty()
     }
@@ -687,10 +769,14 @@ impl<'a> Known<'a> {
         Some(id)
     }
 
+    /// The statics made for constants that some body reads in place. They are added to the
+    /// elaborated output.
     pub fn statics(&self) -> &[Item] {
         &self.statics
     }
 
+    /// Takes the closures drafted since the last call and empties the list, so the caller elaborates
+    /// each one exactly once.
     pub fn take_drafted(&mut self) -> Vec<Drafted>
         ensures { Extends self.old self.new × HasDrafted self.new result }
     {
@@ -707,6 +793,8 @@ impl<'a> Known<'a> {
         }
     }
 
+    /// The closure and lang item at `position` in the queue that `want` builds, or `None` past its
+    /// end. Callers walk it from 0 upward, because writing one impl may add more to the queue.
     pub fn wanted(&self, position: usize) -> Option<(Arc<Captures>, LangItem)>
         ensures {
             IfSome result (λ it. HasCaptures self.now (it.0) × (position < 2 ^ usize_bits - 1))
@@ -725,6 +813,8 @@ impl<'a> Known<'a> {
     }
 }
 
+/// One empty capture slot for each of `count` closures. A closure's slot stays empty until its
+/// body is drafted, when `add_closure` fills it.
 fn undrafted(count: usize) -> Vec<Option<Arc<Captures>>>
     ensures { (bound result any_captures_terms ≡ 0) × (vec_len result ≡ count) }
 {

@@ -2,6 +2,7 @@
 import ast
 import contextlib
 import datetime as dt
+import hashlib
 import io
 import re
 import subprocess
@@ -12,6 +13,7 @@ from unittest import mock
 
 import landing_proofs as L
 import prove_crates
+from test_ci_queue import fill, group_of, jobs
 
 HEAD, OLD, MAIN, OTHER, MERGED = "a" * 40, "b" * 40, "c" * 40, "d" * 40, "e" * 40
 LIBRARY = 'rattle_library(name = "x")\n'
@@ -78,7 +80,7 @@ class Needed(unittest.TestCase):
 
     def test_what_no_proof_reads_needs_none(self):
         self.assertEqual(self.needs(
-            "antt/crates/antt-values/tests/read.rs", "antt/docs/lib/a.md", "antt/port/cubical/src/A.antt", "stack/ui/src/lib.rs",
+            "antt/crates/antt-values/tests/read.rs", "antt/docs/lib/a.md", "antt/port/cubical/src/A.antt", "stack/ui/src/lib.rt",
             "rattle/library/std/README.md", "rattle/library/std/tests/fs/src/main.rt", "rattle/library/std/tests/a.rt",
             "rattle/compiler/cli/listing/src/main.rt", "rattle/docs/a.rt", "rattle/logic/sep/tests/src/A.antt",
             "win-model/win-user/antt/A.antt", "x86-model/x86/C.antt"), [])
@@ -294,11 +296,13 @@ class RealTree(unittest.TestCase):
 
     def test_the_reference_says_which_platforms_have_files_of_their_own_and_that_no_proof_reads_them(self):
         others = {L.OTHER_PLATFORM.search(it)[0] for it in self.paths if L.OTHER_PLATFORM.search(it)}
-        self.assertEqual(others, {".wasm.rt", ".windows.rt"})
+        self.assertEqual(others, {".unwind.rt", ".wasm.rt", ".windows.rt"})
         said = text_of("rattle/docs/REFERENCE.md")
         self.assertIn("For Linux a `.windows.rt` file is never read. For WebAssembly the same holds of `NAME.wasm.rt`, and each target "
                       "reads only its own files.", said)
         self.assertIn("A step that makes or checks a proof refuses both targets", said)
+        self.assertIn("In a build with `--panic unwind`, a file `NAME.unwind.rt` takes the place of `NAME.rt` in the same way.", said)
+        self.assertIn("A step that makes or checks a proof refuses `--panic unwind`.", said)
 
     def test_prove_crates_can_take_every_crate(self):
         self.assertLess({"library/std", "library/core", "compiler/cli", "compiler/cli/rattle", "compiler/typeck"},
@@ -313,6 +317,31 @@ class RealTree(unittest.TestCase):
         name = re.search(r"^run-name: (.*)$", text, re.M)[1]
         title = name.replace("${{ inputs.crates }}", "a/b c, d").replace("${{ inputs.commit }}", HEAD)
         self.assertEqual(L.TITLE.fullmatch(title).groups(), ("a/b c, d", HEAD))
+
+
+class Comments(unittest.TestCase):
+    CODE = "fn a() {\n    b(1);\n}\n"
+
+    def test_lines_with_only_a_comment_or_nothing_are_no_code(self):
+        for text in ("/// Says b.\n" + self.CODE, "fn a() {\n    // Once.\n\n    b(1);\n}\n", self.CODE + "// The end.",
+                     "// It isn't \"open.\n" + self.CODE):
+            self.assertEqual(L.code_of(text), self.CODE, text)
+
+    def test_what_only_looks_like_a_comment_is_code(self):
+        for text in ('let a = "\n// in a string\n";\n', 'let a = r#"\n" //\n// raw\n"#;\n', 'let a = "\\"\n// after a quote\n";\n',
+                     "let a = '\"';\nlet b = \"\n// in a string\n\";\n", 'let a = "\n\n";\n', "b(1); // said \"behind\n",
+                     "/*\n// in a block\n*/\n", 'let a = "\n// no end\n'):
+            self.assertEqual(L.code_of(text), text)
+
+    def test_a_lifetime_opens_no_character(self):
+        self.assertEqual(L.code_of("fn a<'x>(it: &'x str)\n// It's here.\n{ b('\\'', '\\u{41}') }\n"),
+                         "fn a<'x>(it: &'x str)\n{ b('\\'', '\\u{41}') }\n")
+
+    def test_only_the_sources_of_crates_are_looked_into(self):
+        paths = [f"rattle/library/std/{it}" for it in ("src/a.rt", "src/new.rt", "specs/A.antt", "proofs/A.antt", "BUILD.bazel")]
+        old = {**FILES, **dict.fromkeys(paths[:1] + paths[2:], library())}
+        new = {**old, **dict.fromkeys(paths, "// more\n" + library())}
+        self.assertEqual(L.with_code(paths, tree(old), tree(new)), paths[1:])
 
 
 class Runs(unittest.TestCase):
@@ -393,11 +422,11 @@ class Verdict(unittest.TestCase):
     FILES = ["rattle/library/std/src/fs.rt", "rattle/compiler/cli/src/lib.rt"]
 
     def judged(self, runs, files=None, ask=None, own=None, fork=False, tree=None, jobs=(), old=None, soundness=""):
-        """own: what the one commit since OLD changed, or None when there is none. old: the tree of main, if another."""
+        """own: what the one commit since OLD changed, or None when there is none. old: the tree of main and OLD, if another."""
         tree = tree or FILES
 
         def git(*args):
-            text = (old or tree if args[1].startswith(MAIN) else tree).get(args[1].partition(":")[2]) if args[0] == "show" else ""
+            text = (old or tree if args[1].startswith((MAIN, OLD)) else tree).get(args[1].partition(":")[2]) if args[0] == "show" else ""
             if args[0] == "ls-tree":
                 text = "\0".join(tree)
             if args[0] == "diff":
@@ -423,11 +452,39 @@ class Verdict(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn(f'%0A  gh workflow run prove-crates.yml -R o/r -f commit={HEAD} -f crates="library/std"\n', out)
 
+    def test_no_command_starts_a_crate_whose_run_still_goes_on(self):
+        # The run that goes on names other crates than the two that are needed: another list, the same proof.
+        code, out = self.judged([run("compiler/cli, compiler/types", conclusion=None)])
+        self.assertEqual(code, 1)
+        self.assertIn(f'The commands:%0A  gh workflow run prove-crates.yml -R o/r -f commit={HEAD} -f crates="library/std"%0A', out)
+        self.assertIn("%0A  going: compiler/cli (", out)
+        self.assertEqual(out.count("gh workflow run"), 1)
+        code, out = self.judged([run("library/std", conclusion=None), run("compiler/cli", conclusion=None)])
+        self.assertEqual(code, 1)
+        self.assertNotIn("gh ", out)
+        self.assertNotIn("The commands:", out)
+        self.assertIn("%0A  going: compiler/cli, library/std (", out)
+
+    def test_the_newest_run_of_a_crate_at_the_commit_says_how_it_stands(self):
+        asked = [({"conclusion": None}, HEAD, {"library/std"}), ({"conclusion": "failure"}, HEAD, {"library/std", "compiler/cli"}),
+                 ({"conclusion": "success"}, HEAD, {"compiler/cli", "compiler/types"}), ({"conclusion": None}, OLD, {"library/os"})]
+        self.assertEqual(L.newest(asked, HEAD, {"library/std", "compiler/cli", "compiler/types", "library/os"}),
+                         {"library/std": "going", "compiler/cli": "failed", "compiler/types": "passed"})
+        dated = [({"conclusion": "failure", "created_at": "2026-12-01T00:00:00Z"}, HEAD, {"library/std"}),
+                 ({"conclusion": None, "created_at": "2026-12-02T00:00:00Z"}, HEAD, {"library/std"})]
+        self.assertEqual(L.newest(dated, HEAD, {"library/std"}), {"library/std": "going"})
+
+    def test_a_run_that_failed_or_does_not_count_gets_no_command_either(self):
+        code, out = self.judged([run("compiler/cli", conclusion="failure")], files=self.FILES[1:])
+        self.assertEqual(code, 1)
+        self.assertIn("%0A  failed: compiler/cli (", out)
+        self.assertNotIn("gh ", out)
+
     def test_a_crate_without_a_theorem_lands_only_if_it_says_so(self):
         code = "rattle/compiler/new/src/lib.rt"
 
         def judged(build):
-            return self.judged([], files=[code], tree={**FILES, "rattle/compiler/new/BUILD.bazel": build, code: ""})
+            return self.judged([], files=[code], tree={**FILES, "rattle/compiler/new/BUILD.bazel": build, code: ""}, old=FILES)
         self.assertEqual(judged('rattle_library(name = "new", proved = False)\n'), (0, ""))
         for build, crate in ((LIBRARY, "This changes what compiler/new proves"), ("", "rattle/compiler/new has code")):
             status, out = judged(build)
@@ -463,10 +520,25 @@ class Verdict(unittest.TestCase):
         for path in ("rattle/library/std/proofs/A.antt", "rattle/logic/sep/src/A.antt", "antt/lib/A.antt", "x86-model/x86/B.antt"):
             self.assertEqual(self.judged(runs, own=["README.md", path])[0], 1, path)
 
+    def test_a_change_of_comments_alone_asks_for_no_proof(self):
+        def ask(path):
+            raise AssertionError(path)
+        path = "rattle/library/std/src/fs.rt"
+        old, new = {**FILES, path: "fn a() {}\n"}, {**FILES, path: "/// It does nothing.\nfn a() {}\n"}
+        self.assertEqual(self.judged([], [path], ask=ask, tree=new, old=old)[0], 0)
+        self.assertEqual(self.judged([], [path], tree={**new, path: "/// It does nothing.\nfn b() {}\n"}, old=old)[0], 1)
+
+    def test_a_proof_from_before_a_commit_of_comments_alone_counts(self):
+        runs, path = [run("library/std", OLD)], "rattle/library/std/src/fs.rt"
+        old = {**FILES, path: "fn a() {}\n"}
+        for text, code in (("// It does nothing.\nfn a() {}\n", 0), ("fn b() {}\n", 1)):
+            files = ["rattle/library/std/src/io.rt"]
+            self.assertEqual(self.judged(runs, files, own=[path], tree={**FILES, path: text}, old=old)[0], code, text)
+
     def test_a_change_without_proofs_asks_github_nothing(self):
         def ask(path):
             raise AssertionError(path)
-        self.assertEqual(self.judged([], ["stack/ui/src/lib.rs"], ask=ask)[0], 0)
+        self.assertEqual(self.judged([], ["stack/ui/src/lib.rt"], ask=ask)[0], 0)
 
     def test_runs_that_cannot_be_read_hold_the_landing(self):
         def ask(path):
@@ -489,13 +561,12 @@ class Verdict(unittest.TestCase):
     def test_crates_too_long_for_one_run_are_split_between_runs(self):
         crates = [f"compiler/backend/passes/number-{i}/executable" for i in range(25)]
         text = (L.ROOT / ".github/workflows/prove-crates.yml").read_text()
-        group = re.search(r"^concurrency:\n  group: (.*)$", text, re.M)[1]
         found = []
         for command in L.commands(crates, HEAD, MAIN, "o/r", False):
             asked = re.search(r'crates="(.*)"', command)[1]
-            name = group.replace("${{ inputs.commit }}", HEAD).replace("${{ inputs.crates }}", asked)
-            self.assertNotIn("${{", name)
-            self.assertLessEqual(len(name), 400)  # GitHub's limit
+            name = group_of(text, {"inputs": {"commit": HEAD, "crates": asked}})[0]
+            self.assertEqual(name, f"prove-crates-{HEAD}-{asked}")
+            self.assertLess(len(name), 400)  # GitHub's limit
             found += [it for machine in prove_crates.machines(asked) for it in machine]
         self.assertEqual(sorted(found), sorted(crates))
 
@@ -565,6 +636,42 @@ class Night(unittest.TestCase):
         groups = prove_crates.machines(L.machines([f"compiler/c{i}" for i in range(L.NIGHTLY * L.IN_A_GROUP)], L.NIGHTLY))
         self.assertEqual({len(it) for it in groups}, {L.IN_A_GROUP})
         self.assertEqual(L.machines([], L.NIGHTLY), "")
+
+    def test_github_starts_a_full_night(self):
+        # Every night was red before its first machine (#1973): the crates of a full night named the concurrency group.
+        crates = L.machines([f"compiler/backend/passes/number-{i}/executable" for i in range(L.NIGHTLY * L.IN_A_GROUP)], L.NIGHTLY)
+        night, called = ((L.ROOT / f".github/workflows/{it}.yml").read_text() for it in ("prove-main", "prove-crates"))
+        given = re.findall(r"^      (\w+): (.*)$", jobs(night)["prove"].partition("    with:\n")[2], re.M)
+        context = {"github": {"sha": HEAD}, "needs": {"due": {"outputs": {"crates": crates}}}}
+        inputs = {name: fill(value, context) for name, value in given}
+        self.assertEqual((inputs["commit"], inputs["crates"]), (HEAD, crates))
+        name = group_of(called, {"inputs": inputs})[0]
+        self.assertLess(len(name), 400)  # GitHub's limit
+        self.assertIn(HEAD, name)
+
+
+class ModelLocks(unittest.TestCase):
+    """The two lists that say which files of the model of x86 the compiler reads, each with its sum."""
+
+    @staticmethod
+    def body(text):
+        """A file without its licence header, as model_body in rattle/bootstrap/steps.sh gives it."""
+        lines = text.split(b"\n")
+        if lines[0].startswith(b"-- Copyright "):
+            for i, line in enumerate(lines):
+                if not re.fullmatch(rb"--( [^\r]*)?", line):
+                    break
+                if re.match(rb"-- (SPDX-License-Identifier: |Modified by )", line):
+                    return b"\n".join(lines[i + 1:])
+        return text
+
+    def test_the_locks_are_those_of_the_model(self):
+        # Stage 0 of the compiler stops at a sum that differs, and no check of a pull request builds it.
+        for lock in L.MODEL_LOCKS:
+            for line in (L.ROOT / lock).read_text().splitlines():
+                found, file = line.split(None, 1)
+                text = (L.ROOT / "x86-model" / file).read_bytes()
+                self.assertEqual(hashlib.sha256(self.body(text)).hexdigest(), found, f"{lock} has an old sum of {file}")
 
 
 if __name__ == "__main__":

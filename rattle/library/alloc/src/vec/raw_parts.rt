@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! A `Vec`'s buffer and length, set by the caller.
 
@@ -15,6 +16,21 @@ impl<T> Vec<T> {
         ensures* { specs.fact (result-model ≡ specs.vec.listed models) }
     {
         Vec { header: Header { buffer: unsafe { intrinsics::retype(buffer) }, capacity, len }, alloc: Global }
+    }
+
+    /// Its buffer, length and capacity, which `from_raw_parts` takes back. It says nothing of who
+    /// owns the elements, so a proof that goes on to use them calls `into_parts`.
+    #[inline]
+    pub fn into_raw_parts(self) -> (*mut T, usize, usize)
+    where
+        T: Drop,
+        ensures { (result.1 ≡ length self) × (result.1 ≤ result.2) }
+    {
+        let len = self.len();
+        let capacity = self.capacity();
+        // SAFETY: no element is linear, so none is lost by mistake if the buffer is never taken back.
+        let (buffer, _, _) = unsafe { self.into_parts() };
+        (buffer.as_ptr(), len, capacity)
     }
 }
 

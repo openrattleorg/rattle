@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import reader
 from reader import Refused
@@ -284,12 +285,32 @@ class RefusedInputTest(unittest.TestCase):
             b'{"verdict": "accepted", "verdict": "rejected:user"}': "'verdict' appears twice",
             b'{"x": NaN}': "NaN is not JSON",
             b"\xff\xfe{}": "not UTF-8",
-            b"[" * 100000 + b"]" * 100000: "nested too deeply|not valid JSON",
+            # a Python whose JSON reader has no depth limit takes the array, and the reader then refuses it as an array
+            b"[" * 100000 + b"]" * 100000: "nested too deeply|not valid JSON|the saved report should be an object, not an array",
+            # the same inside an object: without a limit the document parses and lacks what a report has
+            b'{"x": ' + b"[" * 100000 + b"]" * 100000 + b"}": "nested too deeply|not valid JSON|the saved report has no ",
+            b'{"x": ' + b"[" * 100000: "nested too deeply|not valid JSON",
             b"[]": "the saved report should be an object, not an array",
         }
         for data, words in cases.items():
             with self.subTest(data=data[:40]), self.assertRaisesRegex(Refused, words):
                 reader.load(data, 0)
+
+    def test_a_document_that_is_deep_inside_an_object_is_never_a_crash_even_where_the_parser_takes_it(self):
+        # A parser with no depth limit hands over a value 100,000 deep: the reader must refuse or accept it in a sentence, not fail.
+        deep = []
+        for _ in range(100000):
+            deep = [deep]
+        for key in ("x", "antt", "limits", "verdict", "modules"):
+            report = json.loads(raw("primer"))
+            report[key] = deep
+            with self.subTest(key=key), mock.patch.object(reader.json, "loads", return_value=report):
+                try:
+                    snap = reader.load(b"{}", 0)
+                except Refused as refusal:
+                    self.assertNotIn("Traceback", str(refusal))
+                else:
+                    snap.summary()
 
     def test_missing_reports(self):
         for data in (b"", b" \n"):

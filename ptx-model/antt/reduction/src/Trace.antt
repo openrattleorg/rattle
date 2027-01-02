@@ -1,0 +1,167 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXReduction.Model use
+    Access, Cells, Move, Phase, State, log-access, move-access, next-local, path, replace, run,
+    run-phase, turn, visible
+from PTXReduction.Model.Move use add-values, arrive, read-own, read-partner, write-own, write-result
+from PTXReduction.Model.Phase use combine, initialize, missing-initial-barrier, publish
+from PTXReduction.Statement use PrefixRaceTheorem, RaceFree
+from Prim.Native.Nat use zero, ℕ, ◌+◌, ◌<◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, Memᴰ, [], ◌∷◌
+from std.List.Memᴰ use cases_cons, not-nil
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev fits : Phase → Access → Type 0
+fits initialize event = event.word ≡ event.lane
+fits (combine stride) event =
+    (event.lane < stride)
+    × ((event.word ≡ event.lane) ⊎ ((event.word ≡ event.lane + stride) × (event.write ≡ false)))
+fits publish event = event.lane ≡ zero
+fits (missing-initial-barrier _) event = Unit
+
+abbrev option-fits : Phase → Option Access → Type 0
+option-fits phase none = Unit
+option-fits phase (some event) = fits phase event
+
+abbrev move-fits : Phase → ℕ → Move → Type 0
+move-fits phase lane move = option-fits phase (move-access lane move)
+
+abbrev moves-fit : Phase → ℕ → List Move → Type 0
+moves-fit phase lane [] = Unit
+moves-fit phase lane (move ∷ tail) = move-fits phase lane move × moves-fit phase lane tail
+
+combine-fits : (stride lane : ℕ) (active : Bool)
+    → ltb lane stride ≡ active
+    → moves-fit
+        (combine stride)
+        lane
+        (cond active [ read-own, read-partner stride, add-values, write-own, arrive ] [ arrive ])
+combine-fits stride lane false _ = (tt, tt)
+combine-fits stride lane true test =
+    let small = (ltb-eq-true_iff lane stride).0 test in
+    ((small, inl refl), ((small, inr (refl, refl)), (tt, ((small, inl refl), (tt, tt)))))
+
+publish-fits : (lane : ℕ) (active : Bool)
+    → eqb lane zero ≡ active
+    → moves-fit publish lane (cond active [ read-own, write-result, arrive ] [ arrive ])
+publish-fits lane false _ = (tt, tt)
+publish-fits lane true test =
+    let first = (eqb-eq-true_iff lane zero).0 test in (first, (first, (tt, tt)))
+
+init-fits : (phase : Phase) (lane : ℕ) → moves-fit phase lane (path phase lane)
+init-fits initialize lane = (refl, (refl, (tt, tt)))
+init-fits (combine stride) lane = combine-fits stride lane (ltb lane stride) refl
+init-fits publish lane = publish-fits lane (eqb lane zero) refl
+init-fits (missing-initial-barrier stride) lane = (tt, (tt, tail-fits (ltb lane stride)))
+  where
+    tail-fits : (active : Bool)
+        → moves-fit (missing-initial-barrier stride) lane (
+            cond active [ read-own, read-partner stride, add-values, write-own, arrive ] [ arrive ])
+    tail-fits false = (tt, tt)
+    tail-fits true = (tt, (tt, (tt, (tt, (tt, tt)))))
+
+abbrev trace-fits : Phase → List Access → Type 0
+trace-fits phase [] = Unit
+trace-fits phase (event ∷ rest) = fits phase event × trace-fits phase rest
+
+log-fits : (phase : Phase) (event : Option Access) (events : List Access)
+    → option-fits phase event
+    → trace-fits phase events
+    → trace-fits phase (log-access event events)
+log-fits phase none events fresh old = old
+log-fits phase (some event) events fresh old = (fresh, old)
+
+origin : (phase : Phase) (events : List Access) (event : Access)
+    → trace-fits phase events
+    → Memᴰ event events
+    → fits phase event
+origin phase [] event ok member = absurd (not-nil member)
+origin phase (first ∷ rest) event ok member = elim (cases_cons member) [
+  | inl same ↦ subst (fits phase) (sym same) ok.0
+  | inr later ↦ origin phase rest event ok.1 later
+]
+
+pub replace-keeps : {A : Type 0} (P : ℕ → A → Type 0) (old : ℕ → A) (picked : ℕ) (value : A)
+    → ((i : ℕ) → P i (old i))
+    → P picked value
+    → (i : ℕ) → P i (replace picked value old i)
+replace-keeps P old picked value kept new i = elim (ℕ_discrete i picked) [
+  | yes same ↦
+      subst (λ j. P j (replace picked value old j)) (sym same)
+        (rw ((eqb-eq-true_iff picked picked).1 refl) new)
+  | no apart ↦ rw ((eqb-eq-false_iff i picked).1 apart) (kept i)
+]
+
+abbrev TraceInvariant : {F : Type 0} → Phase → State F → Type 0
+TraceInvariant phase state =
+    ((i : ℕ) → moves-fit phase i (state.locals i).todo) × trace-fits phase state.trace
+
+mod _ {F : Type 0} (add : F → F → F) (input initial : Cells F) (phase : Phase) where
+  next-trace : (lane : ℕ) (state : State F) (todo : List Move)
+      → (state.locals lane).todo ≡ todo
+      → TraceInvariant phase state
+      → TraceInvariant phase (turn add input initial lane state)
+  next-trace lane state [] chosen good = rw chosen good
+  next-trace lane state (move ∷ rest) chosen good =
+      let planned = subst (moves-fit phase lane) chosen (good.0 lane) in
+      let next = next-local add input (visible initial state) lane (state.locals lane) move rest in
+      rw chosen
+        (replace-keeps (λ i thread. moves-fit phase i thread.todo) state.locals lane next good.0
+            planned.1,
+          log-fits phase (move-access lane move) state.trace planned.0 good.1)
+
+  run-trace : (order : List ℕ) (state : State F)
+      → TraceInvariant phase state
+      → TraceInvariant phase (run add input initial order state)
+  run-trace [] state good = good
+  run-trace (lane ∷ rest) state good =
+      run-trace rest (turn add input initial lane state)
+        (next-trace lane state (state.locals lane).todo refl good)
+
+  trace-phase : (order : List ℕ) → trace-fits phase (run-phase add input initial phase order).trace
+  trace-phase order = (run-trace order _ (init-fits phase, tt)).1
+
+round-writer : (stride : ℕ) (a b : Access)
+    → fits (combine stride) a
+    → fits (combine stride) b
+    → a.lane ≢ b.lane
+    → a.word ≡ b.word
+    → a.write ≡ true
+    → ⊥
+round-writer stride a b left right apart same write = elim left.1 [
+  | inr (_, read) ↦ false≢true (sym read ∙ write)
+  | inl own ↦ elim right.1 [
+    | inl other ↦ apart (sym own ∙ same ∙ other)
+    | inr (partner, _) ↦ omega (left.0, own, same, partner)
+  ]
+]
+
+pub init-safe : (events : List Access) → trace-fits initialize events → RaceFree events
+init-safe events log a b one two apart _ same _ =
+    apart (sym (origin initialize events a log one) ∙ same ∙ origin initialize events b log two)
+
+pub finish-safe : (events : List Access) → trace-fits publish events → RaceFree events
+finish-safe events log a b one two apart _ _ _ =
+    apart (origin publish events a log one ∙ sym (origin publish events b log two))
+
+pub round-safe :
+    (stride : ℕ) (events : List Access) → trace-fits (combine stride) events → RaceFree events
+round-safe stride events log a b one two apart _ same writes =
+    let left = origin (combine stride) events a log one in
+    let right = origin (combine stride) events b log two in
+    elim writes [
+      | inl write ↦ round-writer stride a b left right apart same write
+      | inr write ↦ round-writer stride b a right left (λ equal. apart (sym equal)) (sym same) write
+    ]
+
+pub prefix-race-free : PrefixRaceTheorem
+prefix-race-free F add input initial lanes order grid =
+    (init-safe _ (trace-phase add input initial initialize order),
+      finish-safe _ (trace-phase add input initial publish order),
+      λ stride. round-safe stride _ (trace-phase add input initial (combine stride) order))

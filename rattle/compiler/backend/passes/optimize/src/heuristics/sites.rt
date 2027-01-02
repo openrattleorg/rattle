@@ -17,12 +17,14 @@ use super::cost::{call_cost, own_cost};
 use super::endings::{Ending, aborts_at_once, early_ending, ending_of, is_lesser_part, may_go_on};
 use super::told::{Moment, START, Tellings, Told};
 use super::turns::Turns;
+use super::unwinding::{Seen, Watch};
 use crate::table::Table;
 use crate::walk::holds_bodies;
 use base::ItemId;
 use mir::{Body, BodyList, FunctionRef, List, Local, Operand, Rvalue, Statement};
 use mir_library::Hint;
 use std::collections::HashSet;
+use std::mem::take;
 
 /// What inlining may add at any call that isn't cold.
 const ADDED_COST: u32 = 28;
@@ -328,6 +330,8 @@ pub fn sites_in(body: Body<'_>, locals: u32) -> (Vec<Site>, Turns, usize)
         sites: Vec::new(),
         turns: Turns::new(),
         statements: 0,
+        watch: Watch::NOTHING,
+        unwinds_next: false,
     };
     survey.function(body);
 
@@ -365,6 +369,9 @@ struct Survey {
     sites: Vec<Site>,
     turns: Turns,
     statements: usize,
+    watch: Watch,
+    /// The next body is the arm for a panic that unwinds.
+    unwinds_next: bool,
 }
 
 /// What lies around a body.
@@ -516,7 +523,9 @@ impl Survey {
         let (whole, mut half) = (body.clone(), None);
         later.push(body, top);
         while let Some((next, around)) = later.pop() {
-            let ending = if around.is_arm {
+            let ending = if take(&mut self.unwinds_next) {
+                Ending::Aborts
+            } else if around.is_arm {
                 ending_of(next.clone())
             } else {
                 Ending::GoesOn
@@ -549,13 +558,19 @@ impl Survey {
         }
     {
         while let Some(statement) = &body.next() {
-            self.weigh(statement, around);
+            let seen = self.watch.see(statement);
+            self.weigh(statement, around, seen);
             self.statement(statement, around);
             if holds_bodies(statement) {
                 let ending = around.ending_after(statement, body.clone());
                 let after = around.after(statement, body.clone(), ending);
                 later.push(body, after);
-                let inside = self.inside(statement, around, around.is_left_by(ending));
+                self.unwinds_next = seen == Seen::Test;
+                let mut inside = self.inside(statement, around, around.is_left_by(ending));
+                if self.unwinds_next {
+                    // The other arm is as usual as what comes before.
+                    inside.rarity = around.rarity;
+                }
                 return later.enter(statement, inside);
             }
         }
@@ -571,9 +586,12 @@ impl Survey {
         inside
     }
 
-    fn weigh(&mut self, statement: &Statement<'_>, around: Around)
+    fn weigh(&mut self, statement: &Statement<'_>, around: Around, seen: Seen)
         ensures { self.new.origins ≡ self.old.origins }
     {
+        if seen == Seen::Step {
+            return;
+        }
         self.statements = self.statements.saturating_add(1);
         if around.home > 0 && !around.is_cold {
             self.turns
@@ -607,7 +625,7 @@ impl Survey {
                 self.loops = self.loops.wrapping_add(1);
                 self.told.enter_loop();
             }
-            Statement::Return(_) => self.has_returned |= !around.is_parting,
+            Statement::Return(_) => self.has_returned |= !(around.is_parting || around.is_cold),
             _ => {}
         }
     }

@@ -1,0 +1,56 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// `Take` and `Enumerate` have no `nth` of their own here, and `Skip`'s asks the source twice. So the source's methods
+// are called otherwise than in Rust, and after a source that goes on past its first `None`, other items come out.
+// Nothing warns of it. Where rustc 1.97.1 prints another line, it is in a comment.
+
+struct Traced(u32);
+
+impl Iterator for Traced {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        println!("next");
+        self.0 += 1;
+        Some(self.0)
+    }
+
+    fn nth(&mut self, n: usize) -> Option<u32> {
+        println!("nth({n})");
+        self.0 += n as u32 + 1;
+        Some(self.0)
+    }
+}
+
+/// 1, 2, `None`, 4, 5 and so on.
+fn gap() -> impl Iterator<Item = u32> {
+    let mut n = 0;
+    std::iter::from_fn(move || {
+        n += 1;
+        if n == 3 { None } else { Some(n) }
+    })
+}
+
+fn main() {
+    // rustc: nth(2), None
+    println!("{:?}", Traced(0).take(3).nth(5));
+
+    // rustc: nth(2), Some((2, 3))
+    println!("{:?}", Traced(0).enumerate().nth(2));
+
+    // rustc: nth(5), Some(6)
+    println!("{:?}", Traced(0).skip(3).nth(2));
+
+    let mut taken = gap().take(4);
+    println!("{:?}", taken.nth(4));
+    // rustc: None
+    println!("{:?}", taken.next());
+
+    let mut counted = gap().enumerate();
+    println!("{:?}", counted.nth(4));
+    // rustc: Some((0, 4))
+    println!("{:?}", counted.next());
+}

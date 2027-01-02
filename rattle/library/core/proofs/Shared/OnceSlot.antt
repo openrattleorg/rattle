@@ -1,4 +1,5 @@
 -- Copyright 2026 Anthropic PBC
+-- Modified by the Open Rattle contributors, 2026.
 -- SPDX-License-Identifier: Apache-2.0
 
 -- Reading the tag of a `OnceCell`'s slot, whether or not it is shared yet.
@@ -135,9 +136,10 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (d : Datatype) (β : Lifetime) (slot
       have [ "tag" ] [ "opened", "tag" ] itself
       finish [ "tag", "opened", "frozen" ] (choosing _ (r, false) itself)
 
+    -- Keep a view with the caller's model before `frozen` hides the fields.
     pub freeze : (fields : Model)
         → opened β (any_place d.name slot) σ ∗ place d.name (pair (number 1) fields) slot
-          ⇛ found false
+          ⇛ shared d.name β (pair (number 1) fields) slot ∗ found false
     freeze fields = by do
       begin [ "opened", "place" ]
       let m = pair (number 1) fields
@@ -152,9 +154,10 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (d : Datatype) (β : Lifetime) (slot
       update [ "view", "alive" ] [ "view", "alive" ]
           (look_data d.variants σ m slot declared.has_variants lasts)
       have [ "view" ] [ "tag" ] (first _)
+      have [ "shared" ] [ "shared", "held" ] (shared_twice d.name β m slot)
       have [ "tag", "shared" ] [ "frozen" ]
           (mono itself (choosing _ fields itself) ⨾ same (mean (frozen d.name β slot)))
-      finish [ "frozen", "alive" ] itself
+      finish [ "held", "frozen", "alive" ] itself
 
     -- The first look at a full slot shares it.
     peek_open : (m : Model) (k : ℕ)
@@ -189,7 +192,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (d : Datatype) (β : Lifetime) (slot
       let is_some : m ≡ pair (number 1) (right_of m) =
           sym is_whole ∙ ap (λ n. pair (number n) (right_of m)) is_one
       have [ "place" ] [ "place" ] (along (λ it. place d.name it slot) is_some)
-      update [ "opened", "place" ] [ "frozen", "alive" ] (freeze (right_of m))
+      update [ "opened", "place" ] [ "_", "frozen", "alive" ] (freeze (right_of m))
       update [ "frozen", "alive" ] [ "all" ] peek_frozen
       finish [ "all" ] itself
 

@@ -13,6 +13,11 @@ lake build
 python3 cosim/run.py --lean-only
 ```
 
+`lake build` runs the race guards for a 33-word integer vector add across two
+workgroups. They accept the clean dispatch and identify both writers when the
+store uses the local invocation index. The checker plants that wrong index in
+the embedded model. These guards take no SPIR-V file as input.
+
 For a driver comparison, install [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools)
 (`spirv-as` and `spirv-val`), a Vulkan loader and a Vulkan 1.1 or newer compute driver.
 The test uses host-visible, coherent storage buffer memory. On macOS the loader needs

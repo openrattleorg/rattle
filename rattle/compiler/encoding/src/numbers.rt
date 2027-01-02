@@ -75,7 +75,14 @@ impl Numbers {
 
     /// Whether none is less than the one before it.
     pub fn never_fall(&self) -> bool {
-        let whole = if self.are_wide { 0 } else { self.count / 4 };
+        let whole = if self.are_wide {
+            if self.count >= 8 {
+                return self.wide_never_fall();
+            }
+            0
+        } else {
+            self.count / 4
+        };
         let (rows, mut last) = (self.words.rows(), 0);
         'words: for index in 0..whole {
             let word = word_in(rows, index);
@@ -94,6 +101,24 @@ impl Numbers {
             last = number;
         }
         true
+    }
+
+    /// [`Self::never_fall`] for numbers of four bytes, two at a time.
+    #[inline(never)]
+    fn wide_never_fall(&self) -> bool
+        requires { self.now.are_wide ≡ true }
+    {
+        let (rows, mut last) = (self.words.rows(), 0);
+        for row in &rows[..self.count / 2] {
+            let word = u64::from_le_bytes(*row);
+            let low = word & 0xffff_ffff;
+            let high = word >> 32;
+            if (low < last) | (high < low) {
+                return false;
+            }
+            last = high;
+        }
+        self.count % 2 == 0 || self.get(self.count - 1) as u64 >= last
     }
 
     fn each_is_below(&self, limit: usize) -> bool

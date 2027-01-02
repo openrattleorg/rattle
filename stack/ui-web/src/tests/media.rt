@@ -1,0 +1,84 @@
+#![dialect(Rust)]
+
+use crate::media::{Camera, Devices, Photo, Update, close, finish, limit, open, open_snippet, photo, record};
+use crate::script::ScriptError;
+use json::Value;
+
+fn line(devices: &Devices<'_>, start: &str) -> Value {
+    let code = open_snippet(devices);
+    let line = code.lines().find_map(|line| line.strip_prefix(start)).unwrap().strip_suffix(';').unwrap();
+    json::decode(line).unwrap_or_else(|_| panic!("{line}"))
+}
+
+#[test]
+fn no_element_id_can_add_code() {
+    let hostile = "\"; alert(1); \"\n</script>\u{2028}`${x}`\\";
+    let devices = Devices { element: hostile, camera: None, microphone: true };
+    assert_eq!(line(&devices, "const id = "), Value::String(hostile.into()));
+}
+
+#[test]
+fn only_the_wanted_devices_are_asked_for() {
+    for (camera, microphone, wanted) in [
+        (None, true, r#"{"video":false,"audio":true}"#),
+        (Some(Camera::Any), false, r#"{"video":true,"audio":false}"#),
+        (Some(Camera::Front), true, r#"{"video":{"facingMode":"user"},"audio":true}"#),
+        (Some(Camera::Back), false, r#"{"video":{"facingMode":"environment"},"audio":false}"#),
+    ] {
+        let devices = Devices { element: "view", camera, microphone };
+        assert_eq!(line(&devices, "const wanted = "), json::decode(wanted).unwrap_or(Value::Null), "{wanted}");
+    }
+}
+
+#[test]
+fn each_answer_of_the_devices_reads_as_one_update() {
+    let photo = Photo { url: "data:image/jpeg;base64,AA==".into(), width: 640, height: 480 };
+    for (detail, update) in [
+        (r#"{"message":{"camera":true,"microphone":false}}"#, Update::Open { camera: true, microphone: false }),
+        (r#"{"message":{"photo":"data:image/jpeg;base64,AA==","width":640,"height":480}}"#, Update::Photo(photo)),
+        (r#"{"message":{"recording":"data:audio/webm;base64,AA=="}}"#, Update::Recording("data:audio/webm;base64,AA==".into())),
+        (r#"{"message":{"recording":"data:video/mp4;base64,AA=="}}"#, Update::Recording("data:video/mp4;base64,AA==".into())),
+        (r#"{"message":"not now"}"#, Update::NotNow),
+        (r#"{"result":"denied"}"#, Update::Denied),
+        (r#"{"result":"no device"}"#, Update::NoDevice),
+        (r#"{"result":"busy"}"#, Update::Busy),
+        (r#"{"result":"unsupported"}"#, Update::Unsupported),
+        (r#"{"result":"taken back"}"#, Update::TakenBack),
+        (r#"{"result":"closed"}"#, Update::Closed),
+        (r#"{"error":"why"}"#, Update::Failed("why".into())),
+    ] {
+        assert_eq!(Update::read(detail), Some(update), "{detail}");
+    }
+}
+
+#[test]
+fn an_address_that_is_no_picture_or_sound_is_not_read() {
+    for detail in [
+        "",
+        r#"{"message":"denied"}"#,
+        r#"{"result":"open"}"#,
+        r#"{"result":null}"#,
+        r#"{"message":{"camera":true}}"#,
+        r#"{"message":{"photo":"https://example.com/a.jpg","width":1,"height":1}}"#,
+        r#"{"message":{"photo":"data:image/jpeg;base64,AA==","width":0,"height":1}}"#,
+        r#"{"message":{"photo":"data:image/jpeg;base64,AA==","width":1}}"#,
+        r#"{"message":{"photo":"data:image/jpeg;base64,AA==","width":1,"height":70000}}"#,
+        r#"{"message":{"recording":"data:text/html,<p>"}}"#,
+    ] {
+        assert_eq!(Update::read(detail), None, "{detail}");
+    }
+}
+
+#[test]
+fn the_longest_recording_fits_the_timer_of_a_browser() {
+    assert_eq!(limit(5000), Value::Number(5000u32.into()));
+    assert_eq!(limit(u32::MAX), Value::Number(2_147_483_647u32.into()));
+}
+
+#[test]
+fn only_a_browser_has_devices() {
+    let devices = Devices { element: "view", camera: Some(Camera::Any), microphone: true };
+    for queued in [open("media", &devices), photo("media"), record("media", 1), finish("media"), close("media")] {
+        assert_eq!(queued, Err(ScriptError::NoPage));
+    }
+}

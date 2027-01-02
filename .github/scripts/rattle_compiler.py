@@ -135,7 +135,9 @@ def compiler_for(data, system, machine):
             return row
     have = ", ".join(f"{row['system']} {row['machine']}" for row in data["compilers"])
     raise Refused(f"there is no Rattle compiler for {system} {machine} yet (there is one for: {have}). "
-                  "No other compiler stands in: add the system to .github/rattle-compiler.json once bootstrap.yml builds its compiler.")
+                  "No other compiler stands in: `stack/in-linux.sh COMMAND` runs a command of this checkout in an "
+                  "x86-64 Linux container. A system is added to .github/rattle-compiler.json once bootstrap.yml "
+                  "builds its compiler.")
 
 
 def choose(artifacts, name):

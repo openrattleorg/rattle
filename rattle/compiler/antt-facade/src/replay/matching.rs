@@ -44,7 +44,20 @@ impl<'t> Replay<'_, '_, '_, 't> {
 fn reads_as_a_value(name: &str) -> bool {
     let positive = name.strip_prefix('-').unwrap_or(name);
     let is_quoted = name.len() > 2 && name.starts_with('\'') && name.ends_with('\'');
-    is_in_capitals(positive) || is_a_number(positive) || is_quoted || name.contains("::")
+    is_in_capitals(positive)
+        || is_a_number(positive)
+        || is_a_signed_literal(name)
+        || is_quoted
+        || name.contains("::")
+}
+
+/// `-0x80`, `-0b101`, `-0o17` and `-b'a'` are literals with a sign, which antt takes for one name. So is every name
+/// that starts with `-` and then a digit or `b'`.
+fn is_a_signed_literal(name: &str) -> bool {
+    match name.strip_prefix('-') {
+        Some(rest) => rest.starts_with(|it: char| it.is_ascii_digit()) || rest.starts_with("b'"),
+        None => false,
+    }
 }
 
 /// A single capital is as likely a variable.

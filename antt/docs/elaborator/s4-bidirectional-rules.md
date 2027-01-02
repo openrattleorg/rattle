@@ -237,7 +237,7 @@ Cubical structure is written, never inferred.
   All else goes to the compiler of matches (`matches/`).
 - R4.9.4 Directly, each pattern takes a binder of the goal: implicit places that are not written and each `[φ]` before a pattern are entered unseen; an extension type takes all its dimensions at once, as in R4.4.6.
 - R4.9.5 Then the `where` block, then the body against what is left of goal and skeleton.
-- R4.9.6 An `axiom` is its signature alone, in a universe.
+- R4.9.6 An `axiom` is its signature alone, in a universe. Its signature and any leading `mod _` block parameters refuse tactic calls (except `cap`) and synthesized instance lookups (`tactic-in-axiom-statement`, `instance-search-in-axiom-statement`); its signature refuses `unfold … in` (`unfold-in-axiom-statement`), and leading `mod _` block parameters already refuse it in `opened_by` (`unfold-in-outside-a-definition`).
 - R4.9.7 Items go to the kernel as they are made, each after what it names, all or none: constants of `unfold … in`, `where` functions, shared parts (`f.@k`, `f.@call-k`), then the function (R4.14.5).
 - R4.9.8 **`data` and `record`.**
   Parameters (Γ leads) are named and Kan.
@@ -506,7 +506,8 @@ A plug-in's tactic has `steps` if it lists `tactic::STEPS`, and is then handed t
   A call is made once for each place where its text is read: each branch of a face, each leaf.
   Inside that one call a tactic may go over its goal again; where `simp` begins anew (below), the steps before are given back, so it may take two fifths more than its ceiling, at worst a whole ceiling more.
   In a type, a call gives one term each time it is read, unless each reading went by a closed goal alone ✗ `call-in-a-type-gives-two-terms` (not held yet in a constructor's target and faces, nor of a choice at what is no plain data).
-  A variable that the text does not name is one with another if both stand at one place in the patterns: the match, the column, and each constructor with its field on the way.
+  A variable that the text does not name is one with another if both stand at one place in the patterns: the match, the column, and each constructor with its field on the way (under a written motive the column is the matched value).
+  Where the copies of a clause split an argument, named or not, the readings are one term if one term over the names and those places gives each of them.
   A no may be asked again for advice, and beside a hole with the `let`s that hold it hidden or shown.
   The check of clauses takes the term that was made; one of 128 nodes or more becomes `f.@call-k`, but in a type.
 - R4.13.11 **A call's ceiling**: its work may nest 306,000 computations one inside the other (what a native operation's argument opens counts two thirds; in a call of `grind` or `grind_qf` a comparison inside another counts too), and take 10,000,000 steps unless the tactic always ends (`hlevel`, `assumption`); no `--step-limit` moves that, so it is a refusal (`TacticRefused`).

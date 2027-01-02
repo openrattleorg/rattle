@@ -14,6 +14,8 @@ import pathlib
 import re
 import sys
 
+import subjects
+
 SITE = pathlib.Path(__file__).resolve().parents[2] / "site"
 LINK = re.compile(r'((?:href|src)=")/([\w.-]+\.(?:css|js))(?:\?v=[0-9a-f]*)?(")')
 
@@ -27,7 +29,7 @@ def versioned(text):
 
 def main(check):
     stale = []
-    for page in sorted(SITE.glob("*.html")):
+    for page in subjects.some("site-assets", "pages (site/*.html)", sorted(SITE.glob("*.html"))):
         old = page.read_text(encoding="utf-8")
         new = versioned(old)
         if new != old:

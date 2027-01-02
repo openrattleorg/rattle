@@ -1,4 +1,5 @@
 -- Copyright 2026 Anthropic PBC
+-- Modified by the Rattle Foundation contributors, 2026.
 -- SPDX-License-Identifier: Apache-2.0
 
 -- What the tactic leaves of the code that edits a vector's slots.
@@ -12,9 +13,9 @@ from Rattle.alloc.crate.invariants.Vec {𝓁} use run_count
 use Rattle.alloc.crate.needs {𝓁} as needs
 from Rattle.alloc.crate.proofs.Vec.Slots use
     are_full, contents_filled, full_at, is_filled, run_after, run_append, run_around, run_empty,
-    run_first, run_is, run_moved, run_same, run_set, run_split, runs
+    run_first, run_is, run_last, run_moved, run_put, run_same, run_set, run_split, runs, set_halves
 from Rattle.alloc.specs.Lemmas.Clearing use clears_next, find_next
-from Rattle.alloc.specs.Retaining {𝓁} use RetainsChanged
+from Rattle.alloc.specs.Retaining {𝓁} use Dedups, DedupsOnto, RetainsChanged
 from Rattle.alloc.specs.Runs use HasRuns, run
 from Rattle.alloc.specs.Vec use Retains
 from RattleOwnership.References use MutValue, RefValue
@@ -73,6 +74,35 @@ vec-gap-impl-Gap-T-A-first_mut-returns-clause-writes_back _ known =
     grind (run_first it.slots it.start it.end lent.old grind grind,
       run_first (set it.slots it.start new) it.start it.end lent.new (at_set_same it.slots it.start new grind) grind,
       run_set it.slots it.start new (it.start + 1) it.end)
+
+-- The two neighbors are the last slot of the front and the first of the middle. Writing through them
+-- changes those two slots of the vector, and nothing else.
+pub vec-gap-impl-Gap-T-A-neighbors_mut-returns-clause-writes_back :
+    needs.vec-gap-impl-Gap-T-A-neighbors_mut-returns-clause-writes_back-goal
+vec-gap-impl-Gap-T-A-neighbors_mut-returns-clause-writes_back _ known =
+    let it = known.fields_of-self in
+    let first = known.get_mut.result in
+    let last = known.get_mut-2.result in
+    let x = some last.new in
+    let y = some first.new in
+    let low = set it.slots (it.kept - 1) x in
+    let whole : known.borrow-deref_mut.new ≡ set low it.start y =
+      grind (set_halves it.slots it.start (it.kept - 1) x y grind grind) in
+    let n = it.kept - 1 in
+    let old_front : run it.slots 0 it.kept ≡ run it.slots 0 n ++ [ last.old ] =
+      run_last it.slots 0 n it.kept last.old (grind runs) grind grind in
+    let new_front : run (set low it.start y) 0 it.kept ≡ run it.slots 0 n ++ [ last.new ] =
+      run_set low it.start y 0 it.kept grind grind
+      ∙ run_put it.slots n last.new 0 it.kept (grind lengths) grind grind in
+    let short : length (run it.slots 0 n) ≡ n = grind (old_front, lengths) in
+    ( grind (whole, run_first it.slots it.start it.end first.old (grind runs) grind,
+        run_first (set low it.start y) it.start it.end first.new
+          (at_set_same low it.start y (grind lengths)) (grind lengths),
+        run_set low it.start y (it.start + 1) it.end grind grind,
+        run_set it.slots n x (it.start + 1) it.end grind grind),
+      grind (whole, old_front, new_front, short, take_left, lengths),
+      grind (whole, run_set low it.start y it.tail (length it.slots) grind grind,
+        run_set it.slots n x it.tail (length it.slots) grind grind) )
 
 pub vec-gap-run-values-requires : needs.vec-gap-run-values-requires-goal
 vec-gap-run-values-requires _ known =
@@ -502,6 +532,70 @@ vec-removing-retained_mut-returns-clause-retains g known =
     subst (RetainsChanged g.F-FnMut.post known.args.keep known.args.elements) same
       (it.invariant.1 []
         (subst (λ list. RetainsChanged g.F-FnMut.post it.keep list []) (sym none_left) (record { lower = refl })))
+
+-- At any point a run on the rest, starting at the current front, completes the original run.
+mod _ {State A : Type 0} (gives : State → MutValue A × MutValue A → Bool → State → Type 𝓁)
+    (start : State) (elements : List A) where
+  abbrev LeadsCompared : State → (front rest : List A) → Type 𝓁
+  LeadsCompared state front rest =
+      (kept : List A) → DedupsOnto gives state front rest kept → Dedups gives start elements kept
+
+  compared : {state next : State} {front middle : List A} (pair : MutValue A × MutValue A)
+      (same : Bool) (new_front rest : List A)
+      → LeadsCompared state front middle
+      → gives state pair same next
+      → pair.0.old ∷ rest ≡ middle
+      → get_elem? front (length front - 1) ≡ some pair.1.old
+      → (let written = take (length front - 1) front ++ [ pair.1.new ] in
+         new_front ≡ cond same written (written ++ [ pair.0.new ]))
+      → LeadsCompared next new_front rest
+  compared {state} {next} {front} pair same new_front rest leads gave ahead last written kept later =
+      leads kept (subst (λ xs. DedupsOnto gives state front xs kept) ahead
+        (pair.1.old, pair.0.new, pair.1.new, same, next, last, gave,
+          subst (λ xs. DedupsOnto gives next xs rest kept) written later))
+
+pub vec-removing-deduped_by-tight-init : needs.vec-removing-deduped_by-tight-init-goal
+vec-removing-deduped_by-tight-init _ known =
+    let elements = known.args.elements in
+    let (first, found) = has_some elements 0 grind in
+    let head = drop_at elements 0 found in
+    (grind lengths, λ kept later. grind (lengths, head))
+
+pub vec-removing-deduped_by-tight-preserved : needs.vec-removing-deduped_by-tight-preserved-goal
+vec-removing-deduped_by-tight-preserved g known =
+    let next = known.borrow-pass_first-2.new in
+    (grind lengths,
+      compared g.F-FnMut.post _ _ known.neighbors_mut-next.result known.is_same.result next.front next.middle
+        known.tight.invariant.1 known.is_same.ensures.value grind grind grind)
+
+pub vec-removing-deduped_by-loose-init : needs.vec-removing-deduped_by-loose-init-goal
+vec-removing-deduped_by-loose-init g known =
+    let it = known.tight in
+    let next = known.after-tight.gap in
+    elim known.after-tight.branch [
+      | inl way ↦ (grind lengths,
+          rw way.is_same-is (
+            compared g.F-FnMut.post _ _ way.neighbors_mut-next.result way.is_same.result next.front next.middle
+              it.invariant.1 way.is_same.ensures.value grind grind grind))
+      | inr way ↦ (grind lengths, rw (way.is_same-is, way.gap-is) it.invariant.1)
+    ]
+
+pub vec-removing-deduped_by-loose-preserved : needs.vec-removing-deduped_by-loose-preserved-goal
+vec-removing-deduped_by-loose-preserved g known =
+    let next = known.if-is_same-2.gap in
+    (grind lengths,
+      compared g.F-FnMut.post _ _ known.neighbors_mut-next-2.result known.is_same-2.result next.front next.middle
+        known.loose.invariant.1 known.is_same-2.ensures.value grind grind grind)
+
+pub vec-removing-deduped_by-returns-clause-compares :
+    needs.vec-removing-deduped_by-returns-clause-compares-goal
+vec-removing-deduped_by-returns-clause-compares g known =
+    let it = known.loose in
+    let none_left : it.gap.middle ≡ [] = (length-eq-zero_iff it.gap.middle).0 grind in
+    let same : known.close.result ≡ it.gap.front = grind append-nil in
+    it.invariant.1 known.close.result
+      (subst (λ xs. DedupsOnto g.F-FnMut.post it.is_same it.gap.front xs known.close.result)
+        (sym none_left) (record { lower = same }))
 
 pub vec-removing-deduped-tight-init : needs.vec-removing-deduped-tight-init-goal
 vec-removing-deduped-tight-init _ known =

@@ -12,6 +12,7 @@ Environment: GH_REPO (owner/name), AUTOMERGE (`on` to act), DRY_RUN (`true`
 to only report), GITHUB_STEP_SUMMARY (optional).
 """
 import datetime as dt
+import functools
 import json
 import os
 import subprocess
@@ -20,11 +21,13 @@ import time
 from pathlib import Path
 
 import automerge_gate as G
+import holds
 import merge_queue
 import pr_box
 import review_hold
 import tree_checks
 import trusted_base
+from red_runs import needs_landing
 
 ROOT = G.ROOT
 REPO = os.environ.get("GH_REPO", "")
@@ -203,11 +206,12 @@ def head_checks(sha):
 
 def main_red():
     """True unless the newest finished run of antt.yml on main with a verdict passed ci-ok."""
+    jobs_of = functools.cache(lambda run_id: (gh(
+        f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100") or {}).get("jobs", []))
     runs = G.main_runs(lambda page: (gh(
         f"repos/{REPO}/actions/workflows/antt.yml/runs?branch=main&status=completed"
-        f"&per_page=100&page={page}") or {}).get("workflow_runs", []), REPO)
-    return G.main_red(runs, REPO,
-                      lambda run_id: (gh(f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100") or {}).get("jobs", []))
+        f"&per_page=100&page={page}") or {}).get("workflow_runs", []), REPO, jobs_of)
+    return G.main_red(runs, REPO, jobs_of)
 
 
 class SearchIncomplete(Exception):
@@ -355,8 +359,10 @@ def own_branch(raw):
 def approve_ci():
     ctx = base_context()
     waiting = gh_pages(f"repos/{REPO}/actions/runs?status=action_required&per_page=100")
+    # A review can start a run on the same head. Only pull_request runs are ours to approve.
+    waiting = [run for run in waiting if run.get("event") == "pull_request"]
     if not waiting:
-        log("approve-ci: no runs wait for approval")
+        log("approve-ci: no pull_request runs wait for approval")
         return 0
     by_head = {p["head"]["sha"]: p for p in open_prs()}
     approved = {}
@@ -397,14 +403,21 @@ def approve_ci():
                 + "\n\nA maintainer will start it soon. You don't need to do anything.",
                 mark="<!-- automerge-ci-hold -->")
             continue
-        log(f"approve-ci: #{number} run {run['id']} approved")
         if acting():
-            gh(f"repos/{REPO}/actions/runs/{run['id']}/approve", "-X", "POST")
+            try:
+                gh(f"repos/{REPO}/actions/runs/{run['id']}/approve", "-X", "POST")
+            except subprocess.CalledProcessError as e:
+                reason = " ".join((e.stderr or e.stdout or str(e)).split())[:300]
+                log(f"approve-ci: #{number} run {run['id']} refused by GitHub: {reason}")
+                continue
+            log(f"approve-ci: #{number} run {run['id']} approved")
             if run["head_sha"] not in done:
                 gh(f"repos/{REPO}/issues/{number}/comments", "-X", "POST", "--input", "-",
                    data={"body": f"{CI_MARK} {uid} {run['head_sha']} -->\nCI started for {run['head_sha'][:7]}."})
                 approved[uid] = approved.get(uid, 0) + 1
                 total += 1
+        else:
+            log(f"approve-ci: #{number} run {run['id']} would be approved")
         done.add(run["head_sha"])
     return 0
 
@@ -449,11 +462,17 @@ def boxes():
                 say(number, "Thanks for this PR! CI has not started and the PR can't merge yet.\n\n" + why[number],
                     mark=BOX_MARK)
         # Editing the description starts trusted-base by itself, and the pump
-        # starts the tests once a slot is free (ci_slots.py).
+        # starts the tests once a slot is free (ci_slots.py). It starts the
+        # others too, minutes after the edit; this pass may come hours later,
+        # but its list of failed runs goes back further.
         if why[number] is None and run["name"] not in ("trusted-base", "antt"):
             log(f"boxes: #{number} run {run['id']} ({run['name']}) started again")
             if acting():
-                gh(f"repos/{REPO}/actions/runs/{run['id']}/rerun-failed-jobs", "-X", "POST")
+                try:
+                    gh(f"repos/{REPO}/actions/runs/{run['id']}/rerun-failed-jobs", "-X", "POST")
+                except subprocess.CalledProcessError as e:  # the pump or a person was first
+                    why_not = " ".join((e.stderr or e.stdout or str(e)).split())[:300]
+                    log(f"boxes: #{number} run {run['id']} refused by GitHub: {why_not}")
     log(f"boxes: {len(why)} PR(s) had runs that waited")
     return 0
 
@@ -558,7 +577,9 @@ def dispatch_main_gates(paths):
     """A merge by GITHUB_TOKEN starts no push runs; start main's gates by hand."""
     wanted = ["antt.yml"]
     if any(p.startswith("antt/") for p in paths):
-        wanted += ["platforms.yml", "landing.yml"]
+        wanted.append("platforms.yml")
+    if needs_landing(paths):
+        wanted.append("landing.yml")
     if any(p.startswith("stack/") for p in paths):
         wanted.append("stack-cloud.yml")
     for wf in wanted:
@@ -617,8 +638,9 @@ def finish(owed):
     be started is tried again on the next run.
     """
     if owed:
-        dispatch_main_gates([f["filename"] for item in owed
-                             for f in gh_pages(f"repos/{REPO}/pulls/{item['number']}/files?per_page=100")])
+        dispatch_main_gates([path for item in owed
+                             for f in gh_pages(f"repos/{REPO}/pulls/{item['number']}/files?per_page=100")
+                             for path in (f.get("filename"), f.get("previous_filename")) if path])
     for item in owed:
         number = item["number"]
         thank(number, gh(f"repos/{REPO}/pulls/{number}")["head"]["sha"], item["user"]["login"])
@@ -657,6 +679,29 @@ def hold():
     return 0
 
 
+def tell_holds():
+    """Ask for the reason of each `hold` label that has none, and tell the owner of one without news (holds.py)."""
+    owner, name = REPO.split("/")
+    after = None
+    while True:
+        more = ["-f", f"after={after}"] if after else []
+        read = gh("graphql", "-f", f"query={holds.QUERY}", "-f", f"owner={owner}", "-f", f"name={name}",
+                  *more)["data"]["repository"]
+        for number in [] if after else holds.left(read["fresh"]["nodes"]):
+            clear(number, holds.MARK, holds.GONE)
+        page = read["held"]
+        for pr in page["nodes"]:
+            holds.in_full(pr, lambda path: gh_pages(f"repos/{REPO}/{path}"))
+            text, before = holds.note(pr, now()), holds.said(pr)
+            if text and text != before:
+                say(pr["number"], text, mark=holds.MARK)
+            elif not text and before not in (None, holds.GONE):
+                clear(pr["number"], holds.MARK, holds.GONE)
+        if not page["pageInfo"]["hasNextPage"]:
+            return
+        after = page["pageInfo"]["endCursor"]
+
+
 def checklist_stale():
     git("fetch", "--quiet", "origin", "main")
     fresh = regenerate()
@@ -679,6 +724,10 @@ def merge():
         return 0
     prs = open_prs()
     entries = held_back(prs, entries)
+    try:
+        tell_holds()
+    except (subprocess.CalledProcessError, KeyError, TypeError) as e:  # a note is worth no merge: the next pass tells
+        log(f"holds: not told this time ({e})")
     start_queued(entries)
     # Last, since it stops the pass if a gate of main can't be started.
     if acting():

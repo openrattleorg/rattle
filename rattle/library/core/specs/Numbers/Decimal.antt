@@ -3,10 +3,11 @@
 
 -- Integers as decimal text, in bytes.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use Ok, Result
 from RattleIntegers.Integer use negsuc, pos, ℤ, ◌+ℤ◌
-from native.Bool use ltb
+from Rattle.core.specs.Numbers.Digits use leading_value
+from native.Bool use eqb, ltb
 from std.Bool use cond
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌
@@ -56,6 +57,27 @@ ReadsAs text n = IsNumeral text n ⊎ IsSigned plus text n
 -- Neither of these says which error it is.
 abbrev pub ParsesNatural : {Error : Type 0} (max : ℕ) → List ℕ → Result ℕ Error → Type 0
 ParsesNatural max text result = (n : ℕ) → result ≡ Ok n ↔ (ReadsAs text n × n ≤ max)
+
+-- A number's text without the `+` that may lead it.
+abbrev pub unsigned_digits : List ℕ → List ℕ
+unsigned_digits [] = []
+unsigned_digits (byte ∷ rest) = cond (eqb byte plus) rest (byte ∷ rest)
+
+-- Which kind of error reading gives, as a function of the text. A text whose leading digits are too large and that also
+-- has a byte that is no digit is too large: the first of the two faults from the left decides.
+abbrev pub RejectsNatural :
+    {Kind : Type 0} (radix max : ℕ) (text : List ℕ) (empty invalid too_large kind : Kind) → Type 0
+RejectsNatural radix max text empty invalid too_large kind =
+    (text ≡ [] → kind ≡ empty)
+    × (text ≢ [] → kind ≡ cond (ltb max (leading_value radix 0 (unsigned_digits text))) too_large invalid)
+
+-- The same for a signed type: after a `-` the digits may reach one more, and `below` says that they are too large.
+abbrev pub RejectsInteger :
+    {Kind : Type 0} (radix max : ℕ) (text : List ℕ) (empty invalid above below kind : Kind) → Type 0
+RejectsInteger _ _ [] empty _ _ _ kind = kind ≡ empty
+RejectsInteger radix max (byte ∷ rest) _ invalid above below kind =
+    (byte ≡ minus → kind ≡ cond (ltb (max + 1) (leading_value radix 0 rest)) below invalid)
+    × (byte ≢ minus → kind ≡ cond (ltb max (leading_value radix 0 (unsigned_digits (byte ∷ rest)))) above invalid)
 
 abbrev pub ReadsAsInteger : (max : ℕ) → List ℕ → ℤ → Type 0
 ReadsAsInteger max text value =

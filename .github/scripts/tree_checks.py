@@ -60,8 +60,10 @@ CHECKS = (
     Check("test ports", script("free_ports.py")),
     Check("tight clocks and shared folders in tests", script("flaky_tests.py")),
     Check("reference copy of the compiler's types", ("bash", "rattle/reference/mounts/generate.sh", "--check")),
+    Check("shell syntax", (*PY, "tools/check.py", "--shell-syntax")),
     Check("names in Rattle's build files", script("rattle_refs.py")),
     Check("the Windows model's functions", (*PY, "win-model/win-user/docs/check_lists.py")),
+    Check("every statement of the language reference has a test", script("language_reference.py")),
     Check("the standard library's Windows twins",
           (*PY, "rattle/tests/unproved/std_windows/twins/check.py", "rattle/library/std/src")),
     Check("CODEOWNERS matches MAINTAINERS", script("codeowners.py", "--check")),
@@ -86,6 +88,7 @@ CHECKS = (
     Check("language of each source file", script("source_language.py"), ("--base", "{base}", "--upstream={upstream}")),
     Check("calls of rustc and cargo", script("rustc_uses.py")),
     Check("shipped text of the proved files", script("proved_text.py")),
+    Check("planted bugs of the stack", script("ci_controls.py", "--stack")),  # MISTAKES.yaml planted-bug-named-no-test
     Check("REDTEST-CHECKLIST.yaml", script("redtest_checklist.py", "--check"), warns=True),
 )
 
@@ -189,7 +192,9 @@ def on_merge(base, head, root=ROOT, reviewed=False, upstream=None):
                     "commit-tree", tree, "-p", base, "-p", head, "-m", "The merge that is checked", cwd=root)
         git("init", "--quiet", str(folder), cwd=root)
         objects = (Path(root) / git("rev-parse", "--git-path", "objects", cwd=root)).resolve()
-        (folder / ".git/objects/info/alternates").write_text(f"{objects}\n", encoding="utf-8")
+        # Bytes, not text: on Windows write_text turns the "\n" into "\r\n", and git
+        # reads the "\r" as part of the object directory's name.
+        (folder / ".git/objects/info/alternates").write_bytes(f"{objects}\n".encode("utf-8"))
         git("update-ref", "HEAD", merge, cwd=folder)
         shutil.copy2(index, folder / ".git/index")
         cmd = [*PY, f"{SCRIPTS}/{Path(__file__).name}"]

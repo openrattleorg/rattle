@@ -869,6 +869,21 @@ impl ModuleExports {
         (self.modules.3.iter()).map(|it| (&it.0[usize::from(self.whole)], it.1))
     }
 
+    /// The whole names of the modules (and blocks) that its public rows denote, in this table and in the blocks to which it leads, sorted, each once: what it passes on whole.
+    #[expect(
+        clippy::disallowed_fields,
+        reason = "what a module passes on is told to those who list what its users meet, not read to decide a scope check"
+    )]
+    pub(crate) fn modules_passed_on_whole(&self) -> Vec<String> {
+        let rows = self.and_its_blocks().flat_map(|it| it.modules.iter());
+        let mut all: Vec<String> = (rows.filter(|row| row.public))
+            .map(|row| row.table.module.clone())
+            .collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
     /// This table, and those of the blocks to which it leads.
     pub(crate) fn and_its_blocks(&self) -> impl Iterator<Item = &ModuleExports> {
         let in_view = self.blocks().filter(|it| self.whole || it.1);

@@ -1,0 +1,127 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an array after the transform stands for in the ring of ML-KEM: what it comes back to. Algorithm 11 is then the
+-- product for any two arrays, also for those that no transform made, such as the matrix A of FIPS 203.
+use Prim.Native.Nat as N
+from mathlib.Algebra.Group.Hom.Defs use map-add
+from mathlib.Algebra.Polynomial.Basic.Polynomial use X
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use 𝟙, ◌*◌, ◌+◌, ◌≡◌
+from mathlib.RingTheory.AdjoinRoot.AdjoinRoot use mk
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from package.mlkem.Fips203 use Array, multiply_ntts, ntt, ntt_inverse, up_layers
+from package.mlkem.Inverse use
+    back_after_there, backward_adds, forward_scaled, once, past_a_sum, scaled, there_after_back,
+    twice_scaled
+from package.mlkem.Loops use block, block_both, multiply_ntts_is, ntt_inverse_is, ntt_is
+from package.mlkem.Product use
+    R_q, coefficient, in_ring, keeps, modulus, polynomial, the_loops_multiply, whole
+from package.mlkem.Tables use
+    Z_q, back, backs, constants, gamma, gamma_is, scale, scale_undoes, square, zeta
+from package.mlkem.Transform use backward, both, doubled, forward, products, sum_value, value
+from std.List use [], ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌
+
+come_back : Array Z_q → Array Z_q
+come_back p = ntt_inverse zeta scale p
+
+turned : (a : Z_q) → a * scale ≡ scale * a
+turned a = by_ring (reify terms) tt
+
+block_back :
+    (p : Array Z_q) → block 7 0 (come_back p) ≡ scaled scale 7 (backward back 7 1 (block 7 0 p))
+unfolding come_back
+block_back p =
+    block_both (λ a _. scale * a) 7 0 0 0 (up_layers zeta [ 2, 4, 8, 16, 32, 64, 128 ] 127 p)
+      (come_back p)
+      (λ r k q v _ ek _ ev.
+        turned (up_layers zeta [ 2, 4, 8, 16, 32, 64, 128 ] 127 p v)
+        ∙ ap (λ m. scale * up_layers zeta [ 2, 4, 8, 16, 32, 64, 128 ] 127 p m)
+            (omega only (ek, ev)))
+    ∙ ap (scaled scale 7) (ntt_inverse_is zeta back backs p)
+
+same_whole : (p q : Array Z_q) → block 7 0 p ≡ block 7 0 q → polynomial p ≡ polynomial q
+same_whole p q e = sym (whole p) ∙ ap (value coefficient keeps X 7) e ∙ whole q
+
+back_of_ntt : (f : Array Z_q) → polynomial (come_back (ntt zeta f)) ≡ polynomial f
+back_of_ntt f = same_whole (come_back (ntt zeta f)) f (
+    block_back (ntt zeta f)
+    ∙ ap (λ b. scaled scale 7 (backward back 7 1 b)) (ntt_is zeta f)
+    ∙ ap (scaled scale 7) (back_after_there zeta back square 7 1 constants (block 7 0 f))
+    ∙ twice_scaled scale (doubled 7) 𝟙 flipped 7 (block 7 0 f)
+    ∙ sym (once 7 (block 7 0 f)))
+  where
+    flipped : scale * doubled 7 ≡ 𝟙
+    flipped =
+        (let e : scale * doubled 7 ≡ doubled 7 * scale = by_ring (reify terms) tt in e)
+        ∙ scale_undoes
+
+ntt_of_back : (p : Array Z_q) → block 7 0 (ntt zeta (come_back p)) ≡ block 7 0 p
+ntt_of_back p =
+    ntt_is zeta (come_back p)
+    ∙ ap (forward zeta 7 1) (block_back p)
+    ∙ forward_scaled zeta scale 7 1 (backward back 7 1 (block 7 0 p))
+    ∙ ap (scaled scale 7) (there_after_back zeta back square 7 1 constants (block 7 0 p))
+    ∙ twice_scaled scale (doubled 7) 𝟙
+        ((let e : scale * doubled 7 ≡ doubled 7 * scale = by_ring (reify terms) tt in e)
+          ∙ scale_undoes)
+        7 (block 7 0 p)
+    ∙ sym (once 7 (block 7 0 p))
+
+-- The element of the ring that an array stands for, before the transform and after it.
+abbrev pub plain : Array Z_q → R_q
+plain f = in_ring (polynomial f)
+
+abbrev pub hat : Array Z_q → R_q
+hat p = in_ring (polynomial (ntt_inverse zeta scale p))
+
+pub hat_of_ntt : (f : Array Z_q) → hat (ntt zeta f) ≡ plain f
+unfolding come_back
+hat_of_ntt f = ap in_ring (back_of_ntt f)
+
+pub hat_multiplies : (p q : Array Z_q) → hat (multiply_ntts gamma p q) ≡ hat p * hat q
+unfolding come_back
+hat_multiplies p q =
+    let same : block 7 0 (multiply_ntts gamma p q)
+        ≡ block 7 0 (multiply_ntts gamma (ntt zeta (come_back p)) (ntt zeta (come_back q))) =
+      multiply_ntts_is gamma square gamma_is p q
+      ∙ ap₂ (products square 7 1) (sym (ntt_of_back p)) (sym (ntt_of_back q))
+      ∙ sym (
+          multiply_ntts_is gamma square gamma_is (ntt zeta (come_back p))
+            (ntt zeta (come_back q))) in
+    ap in_ring (
+      same_whole (come_back (multiply_ntts gamma p q))
+        (come_back (multiply_ntts gamma (ntt zeta (come_back p)) (ntt zeta (come_back q))))
+        (block_back (multiply_ntts gamma p q)
+          ∙ ap (λ b. scaled scale 7 (backward back 7 1 b)) same
+          ∙ sym (block_back
+              (multiply_ntts gamma (ntt zeta (come_back p)) (ntt zeta (come_back q))))))
+    ∙ the_loops_multiply (come_back p) (come_back q)
+
+block_sum : (f g : Array Z_q) → block 7 0 (λ j. f j + g j) ≡ both ◌+◌ 7 (block 7 0 f) (block 7 0 g)
+block_sum f g = refl
+
+pub plain_adds : (f g : Array Z_q) → plain (λ j. f j + g j) ≡ plain f + plain g
+plain_adds f g =
+    ap in_ring (
+      sym (whole λ j. f j + g j)
+      ∙ ap (value coefficient keeps X 7) (block_sum f g)
+      ∙ sum_value coefficient keeps X 7 (block 7 0 f) (block 7 0 g)
+      ∙ ap₂ ◌+◌ (whole f) (whole g))
+    ∙ map-add (mk modulus) (polynomial f) (polynomial g)
+
+pub hat_adds : (p q : Array Z_q) → hat (λ j. p j + q j) ≡ hat p + hat q
+unfolding come_back
+hat_adds p q =
+    ap in_ring (
+      same_whole (come_back λ j. p j + q j) (λ j. come_back p j + come_back q j)
+        (block_back (λ j. p j + q j)
+          ∙ ap (λ b. scaled scale 7 (backward back 7 1 b)) (block_sum p q)
+          ∙ ap (scaled scale 7) (backward_adds back 7 1 (block 7 0 p) (block 7 0 q))
+          ∙ past_a_sum (λ a _. scale * a) (λ a b a' b'. by_ring (reify terms) tt) 7
+              (backward back 7 1 (block 7 0 p)) (backward back 7 1 (block 7 0 p))
+              (backward back 7 1 (block 7 0 q)) (backward back 7 1 (block 7 0 q))
+          ∙ ap₂ (both ◌+◌ 7) (sym (block_back p)) (sym (block_back q))
+          ∙ sym (block_sum (come_back p) (come_back q))))
+    ∙ plain_adds (come_back p) (come_back q)

@@ -1,0 +1,105 @@
+// An app with two kinds of page that opens at the one its address names. #page
+// says which one it is, and #answer what came of the last link.
+
+#![dialect(Rust)]
+
+use ui::element::{Element, Node};
+use ui_state::app_links::AppLinks;
+use ui_state::events::{Control, Event};
+use ui_state::router::{History, Route};
+use ui_state::runtime::{App, Outbox};
+use ui_web::opened;
+
+const LINKS: AppLinks<'static> = AppLinks { hosts: &["notes.example.org"], schemes: &["web+notes"] };
+
+/// A page of the app.
+#[derive(PartialEq, Eq)]
+enum Page {
+    Home,
+    Note(u32),
+}
+
+impl Route for Page {
+    fn from_segments(segments: &[&str]) -> Option<Self> {
+        match segments {
+            [] => Some(Page::Home),
+            ["note", id] => id.parse().ok().map(Page::Note),
+            _ => None,
+        }
+    }
+
+    fn segments(&self) -> Vec<String> {
+        match self {
+            Page::Home => vec![],
+            Page::Note(id) => vec!["note".to_owned(), id.to_string()],
+        }
+    }
+
+    fn view(&self) -> Element {
+        match self {
+            Page::Home => Element::text("Home"),
+            Page::Note(id) => Element::text(&format!("Note {id}")),
+        }
+    }
+
+    fn not_found(_: &str) -> Element {
+        Element::text("Missing")
+    }
+}
+
+/// The app's routes.
+struct Notes;
+
+/// What the page shows.
+struct Shown {
+    history: History<Page>,
+    /// What became of the last address, and how many came.
+    answer: String,
+    count: u32,
+}
+
+impl App for Notes {
+    type State = Shown;
+    type Msg = ();
+
+    fn update(_: &mut Shown, _: (), _: &mut Outbox<()>) {}
+
+    fn on_event(shown: &mut Shown, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        match (name, event) {
+            ("start", _) => {
+                if let Err(error) = opened::listen("opened") {
+                    shown.answer = format!("{error:?}");
+                }
+            }
+            ("back", _) => {
+                shown.history.back();
+            }
+            ("opened", Event::Custom { detail, .. }) => {
+                if let Some(address) = opened::read(detail) {
+                    shown.count += 1;
+                    shown.answer = format!("{} {address} {:?}", shown.count, shown.history.open(&LINKS, &address));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn view(shown: &Shown) -> Element {
+        let node = |tag: &str, id: &str| Node::new(tag).unwrap().attr("id", id).unwrap();
+        let button = |name: &str| Element::node(node("button", name).attr("data-on-click", name).unwrap().child(Element::text(name)).unwrap());
+        let page = Element::node(node("p", "page").child(shown.history.current().view()).unwrap());
+        let answer = Element::node(node("output", "answer").child(Element::text(&shown.answer)).unwrap());
+        let root = Node::new("div").unwrap().attr("data-on-opened", "opened").unwrap();
+        Element::node(root.with_children([page, answer, button("start"), button("back")]).unwrap())
+    }
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+}
+
+/// Starts the app in the page.
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_start() -> usize {
+    ui_web::start::<Notes>(Shown { history: History::new("/"), answer: "none".to_owned(), count: 0 })
+}

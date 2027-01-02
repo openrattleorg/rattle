@@ -48,10 +48,16 @@ rebuild() {
     expect "$1"
 }
 
+session() {
+    coproc {
+        exec "$rattle" build --unproved $level --incremental --crate-name app --output app "${crates[@]}" 2>> errors
+    }
+    expect "$1"
+}
+
 start() {
     echo 'fn main() -> u8 { 1 }' > app.rt
-    coproc "$rattle" build --unproved $level --incremental --crate-name app --output app "${crates[@]}" 2>> errors
-    expect 1
+    session 1
 }
 
 stop() {
@@ -225,6 +231,37 @@ touch -r inner/deeper.rt time
 echo 'pub fn get() -> u8 { 53 }' 1<> inner/deeper.rt
 touch -r time inner/deeper.rt
 rebuild 53
+
+# At the same size and time, the module asks for another child, which is missing at first.
+cp -p inner.rt original
+sed 's/deeper/second/g' original 1<> inner.rt
+touch -r original inner.rt
+rebuild none
+echo 'pub fn get() -> u8 { 54 }' > inner/second.rt
+rebuild 54
+
+# Its original text comes back with an earlier modification time.
+cat original 1<> inner.rt
+touch -r original -d '1 day ago' inner.rt
+rebuild 53
+
+# The pipe opens for writing only when the rebuild reads the new child. Kill it before giving it any
+# text, then retry with the same sources and output path. The old program mustn't pass for the new one.
+mkfifo inner/next.rt
+echo 'mod next; pub use next::get;' > inner.rt
+server=$COPROC_PID
+echo >&"${COPROC[1]}"
+timeout 10 sh -c "kill -KILL $server > inner/next.rt" || {
+    echo "the rebuild didn't open inner/next.rt"
+    cat errors
+    kill -KILL "$server"
+    exit 1
+}
+code=0
+wait "$server" 2>/dev/null || code=$?
+[[ $code == 137 && ! -e app ]]
+save inner/next.rt 'pub fn get() -> u8 { 55 }'
+session 55
 
 # An included file changes, long after the file that includes it.
 printf 4 > digit

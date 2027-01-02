@@ -7,6 +7,7 @@ use super::error::ElabError;
 use super::{Cx, Elab, KernelRef};
 use crate::ast::{GlobalId, Tm, TmRef};
 use crate::elab::shows::kcx::*;
+use crate::elab::what_the_set_stands_for;
 use crate::report::Note;
 use crate::span::Span;
 use crate::tactic::{Shape, Tactic};
@@ -80,21 +81,6 @@ impl Idle {
             }
         }
     }
-}
-
-/// The remark on what the set `set` stands for in a list of a tactic's call ([`crate::matter::Added::WhatTheSetStandsFor`]): `members`, and more if `and_more`.
-pub(crate) fn what_the_set_stands_for(
-    set: &str,
-    mut members: Vec<String>,
-    and_more: bool,
-) -> String {
-    if and_more {
-        members.push("…".to_string());
-    }
-    format!(
-        ". (`{set}` is a set: it stands here for `{}`.)",
-        members.join(", ")
-    )
 }
 
 impl<'a> Elab<'a> {
@@ -234,7 +220,11 @@ impl<'a> Elab<'a> {
                         })
                     },
                     |message| {
-                        message.append(what_the_set_stands_for(&set, names.clone(), and_more))
+                        message.append(what_the_set_stands_for(
+                            &set,
+                            names.iter().map(String::as_str),
+                            and_more,
+                        ))
                     },
                 );
                 break;

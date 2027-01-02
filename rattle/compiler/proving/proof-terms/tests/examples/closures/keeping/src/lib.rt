@@ -99,3 +99,47 @@ pub fn beside_a_longer_name(n: u8) -> u8
     step();
     step()
 }
+
+/// Nothing calls the closure. Its drop ends both mutable borrows.
+pub fn not_called(first: &mut u8, second: &mut u8, fallback: u8)
+    ensures first { first.new ≡ first.old }
+    ensures second { second.new ≡ second.old }
+{
+    let _ = None::<u8>.and_then(|n| {
+        *first = n;
+        *second = fallback;
+        Some(n)
+    });
+}
+
+/// A drop only preserves what the last call left behind.
+pub fn called_once(x: &mut u8)
+    ensures { x.new ≡ 12 }
+{
+    let mut set = || *x = 12;
+    set();
+    drop(set);
+}
+
+/// The bound belongs to the function. The closure still ends its borrow.
+pub fn not_called_beside_a_copy<T: Copy>(x: &mut T, value: T)
+    ensures { x.new ≡ x.old }
+{
+    let set = move || *x = value;
+    drop(set);
+}
+
+/// A second call replaces the first write. The two mutable captures straddle a copied value.
+pub fn called_twice(first: &mut u8, second: &mut u8, value: u8)
+    ensures first { first.new ≡ 9 }
+    ensures second { second.new ≡ value }
+{
+    let mut write = move |n: u8| {
+        *first = n;
+        let saved = value;
+        *second = saved;
+    };
+    write(4);
+    write(9);
+    drop(write);
+}

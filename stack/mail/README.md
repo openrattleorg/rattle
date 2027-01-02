@@ -98,6 +98,7 @@ The boundary between the parts of a message has 16 bytes from the operating syst
 - Message headers longer than **78 characters**, or **76** with encoded-words, are folded at their white space (RFC 5322 §2.2.3, RFC 2047 §2), address lists after a comma where possible. The headers of an attachment are not folded.
 - Encoded-words are at most **67 characters** (RFC 2047 allows 75), so that the first one fits beside the header name; longer text is split into several encoded-words.
 - SMTP reply lines are at most **512 bytes**.
+- The text of an `Error::Server` is that of the lines of the refusal, joined by a space (after `AUTH PLAIN` it is our own). No further line is added once it has **4096 bytes**.
 
 ## Example
 
@@ -135,6 +136,10 @@ if let Err(error) = client.quit() {
 ## When `send` fails
 
 `Error::Server`, `Error::BadRequest` and `Error::Address` say that the server has not taken the message. After any other error (`Timeout`, `Io`, `Tls`, `Protocol`) nobody can tell: when the connection is cut or the time runs out after the end of the message was sent, the server may have taken it, and only its answer is missing. **Sending again can then deliver the message twice.** Set `Message::message_id` yourself and keep it for the second try, so that the copies can be told to be the same message.
+
+A reply that is cut off, longer than 512 bytes or not a reply makes the `Client` refuse every later `send` (the answers would be out of step), and `AUTH PLAIN` counts as done only on a `235`.
+
+After an `Error::Server` the transaction is reset and the client can send again. When the reset fails, and after `Timeout`, `Io`, `Tls` or `Protocol`, each later `send` is an `Error::Protocol`: connect again.
 
 ## What it does not do
 

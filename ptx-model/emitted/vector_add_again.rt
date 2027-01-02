@@ -1,0 +1,27 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+unsafe extern "C" {
+    safe fn rattle_gpu_block_index_x() -> u32;
+    safe fn rattle_gpu_block_dim_x() -> u32;
+    safe fn rattle_gpu_thread_index_x() -> u32;
+}
+
+/// # Safety
+/// The pointers address `count` valid device cells, with output disjoint from both inputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vector_add_again(left: *const f32, right: *const f32, output: *mut f32, count: u32) {
+    let block = rattle_gpu_block_index_x().wrapping_mul(rattle_gpu_block_dim_x());
+    let index = block.wrapping_add(rattle_gpu_thread_index_x());
+    if index < count {
+        let cell = index as usize;
+        unsafe {
+            let a = *left.add(cell);
+            let b = *right.add(cell);
+            *output.add(cell) = (a + b) + a;
+        }
+    }
+}

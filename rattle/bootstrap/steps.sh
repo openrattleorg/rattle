@@ -25,34 +25,68 @@ root() {
   ls "${1%:*}"/src/{lib,main}.rt "build/${1%:*}/src/lib.rt" 2> /dev/null || true
 }
 
+# Prefix shared by the single-file reader and the graph walker.
+crate_dep_prefix='^ *(deps = \[)?"//'
+
 # TARGET=x86_64-windows (windows.sh) adds what a crate lists in `windows.deps` beside its BUILD.bazel: one crate a line.
 # TARGET=wasm32-unknown-unknown (../tests/wasm/run.sh) adds `wasm.deps` in the same way.
 # Bazel does not read the files, and a Linux build never sets TARGET.
+target_list() {
+  case "${TARGET:-}" in
+    x86_64-windows) echo windows.deps ;;
+    wasm32-unknown-unknown) echo wasm.deps ;;
+  esac
+}
+
 dependencies() {
   local list
+  list=$(target_list)
   [ "$1" = library/core ] || echo library/core
-  sed -En 's|^ *(deps = \[)?"//([^"]*).*|\2|p' "${1%:*}/BUILD.bazel"
-  case "${TARGET:-}" in
-    x86_64-windows) list=windows.deps ;;
-    wasm32-unknown-unknown) list=wasm.deps ;;
-    *) return 0 ;;
-  esac
-  if [ -f "${1%:*}/$list" ]; then cat "${1%:*}/$list"; fi
+  sed -En "s|${crate_dep_prefix}([^\"]*).*|\\2|p" "${1%:*}/BUILD.bazel"
+  if [ -n "$list" ] && [ -f "${1%:*}/$list" ]; then cat "${1%:*}/$list"; fi
 }
 
 # Lists a crate and all those below it, each after its dependencies.
-crates() (
-  declare -A seen
-  visit() {
-    local dependency
-    seen[$1]=yes
-    for dependency in $(dependencies "$1"); do
-      [ "${seen[$dependency]:-}" ] || visit "$dependency"
-    done
-    echo "$1"
-  }
-  visit "$1"
-)
+# Read the build files within one awk process instead of forking once per edge list.
+crates() {
+  CRATE_DEP_PREFIX=$crate_dep_prefix CRATE_LIST=$(target_list) awk -v root="$1" '
+    # The same list as the shell function of this name.
+    function dependencies(crate, edges,    folder, file, n, rc, line) {
+      folder = crate
+      sub(/:[^:]*$/, "", folder)
+      file = folder "/BUILD.bazel"
+      n = 0
+      if (crate != "library/core") edges[++n] = "library/core"
+      while ((rc = getline line < file) > 0) {
+        if (sub(prefix, "", line)) {
+          sub(/".*$/, "", line)
+          if (line != "") edges[++n] = line
+        }
+      }
+      close(file)
+      if (rc < 0) print "cannot read " file > "/dev/stderr"
+      if (list != "") {
+        file = folder "/" list
+        while ((getline line < file) > 0) if (line != "") edges[++n] = line
+        close(file)
+      }
+      return n
+    }
+    BEGIN {
+      prefix = ENVIRON["CRATE_DEP_PREFIX"]
+      list = ENVIRON["CRATE_LIST"]
+      stack[top = 1] = root
+      while (top) {
+        node = stack[top]
+        if (done[top--]) { print node; continue }
+        if (node in seen) continue
+        seen[node] = 1
+        stack[++top] = node; done[top] = 1
+        n = dependencies(node, edges)
+        for (i = n; i; --i) { stack[++top] = edges[i]; done[top] = 0 }
+      }
+    }'
+}
 
 # Fails if Cargo has put into this lock file a crate from outside that antt's lacks.
 require_same_crates() {
@@ -237,9 +271,9 @@ optimize() {
 
 # optimize_crate COMPILER FOLDER CRATE [-O3]. A crate may inline any function below it.
 optimize_crate() {
-  local below inputs=() own=$2/$(name "$3")
+  local below inputs=() own=$2/${3##*[/:]}
   for below in $(crates "$3" | sed '$d'); do
-    inputs+=("$2/$(name "$below").bodies")
+    inputs+=("$2/${below##*[/:]}.bodies")
   done
   step "$1" "$2" "$3" object "${@:4}" "$own.bodies" "${inputs[@]}" 2>&1 | sed '/no theorem covers it/d' >&2
 }

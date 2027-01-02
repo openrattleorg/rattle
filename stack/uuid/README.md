@@ -1,6 +1,6 @@
 # uuid
 
-Universally Unique Identifiers (RFC 9562) in plain Rust: parse and format the canonical, braced and URN text forms, the nil and max UUIDs, version and variant, version 4 from the operating system's random source, and version 7 from a Unix time and random bytes, with a generator that stays strictly increasing.
+Universally Unique Identifiers (RFC 9562) in plain Rust: parse and format the canonical, braced and URN text forms, the nil and max UUIDs, version and variant, version 4 from the operating system's random source, version 5 from a namespace and a name, version 6 from a timestamp, clock sequence and node, version 7 from a Unix time and random bytes, with a generator that stays strictly increasing, and version 8 from bytes of your own layout.
 
 | Item | What | Notes |
 |---|---|---|
@@ -9,6 +9,8 @@ Universally Unique Identifiers (RFC 9562) in plain Rust: parse and format the ca
 | `Uuid::variant` | The variant | From the high bits of octet 8: `Ncs`, `Rfc9562`, `Microsoft`, `Future` |
 | `Uuid::new_v4` | Version 4 (random) | From `crypto::random`, the OS source. An `Error` when there is none, never a predictable value. `new_v4_from_random` takes the bytes directly, for tests |
 | `Uuid::new_v5` | Version 5 (name-based, SHA-1) | From a namespace UUID and the name's bytes; the same inputs always give the same UUID. `NAMESPACE_DNS`, `NAMESPACE_URL`, `NAMESPACE_OID` and `NAMESPACE_X500` are the RFC 9562 namespaces |
+| `Uuid::new_v6` | Version 6 (time of version 1, sorts by time) | From a 60-bit timestamp (100 ns steps since 1582-10-15), a 14-bit clock sequence and a 6-byte node, all given by the caller; higher bits are dropped |
+| `Uuid::new_v8` | Version 8 (your own layout) | From 16 bytes; only the four version bits and two variant bits are replaced |
 | `Uuid::new_v7` | Version 7 (Unix time plus random) | From a Unix time in milliseconds (truncated to 48 bits) and 10 random bytes: `rand_a` (12 bits) and `rand_b` (62 bits), in the layout of RFC 9562 |
 | `GeneratorV7` | A monotonic version 7 generator | Each call takes the current Unix time in milliseconds and returns a UUID strictly greater than every one before it: within one millisecond, and when the clock goes back |
 
@@ -51,10 +53,10 @@ The derived `Ord` compares the 16 bytes as a big-endian integer, which is byte o
 
 ## What it does not do
 
-- **Versions 1, 2, 3, 6 and 8.** Version 4 (random), version 5 (name-based, SHA-1) and version 7 (Unix time plus random) are made here. The other versions need a clock, a node identifier or a caller-supplied layout, none of which this crate owns. Version 5 takes a namespace UUID and the name's bytes and uses `crypto::sha1`.
+- **Versions 1, 2 and 3.** Versions 4 to 8 are made here. Version 3 hashes a name with MD5; versions 1 and 2 are older time-based layouts, and version 6 holds the time of version 1. Version 5 takes a namespace UUID and the name's bytes and uses `crypto::sha1`.
 - **Reading the clock.** A Unix time in milliseconds is always an argument. The caller decides where it comes from.
 - **Other text forms.** The 32-digit simple form, Microsoft's mixed-endian GUID layout, base64 and other encodings are not read or written.
 
 ## Tests
 
-`stack/test.sh uuid`. They check the nil and max UUIDs, both cases on input and lower case on output, round trips of sample byte patterns, the vectors of RFC 9562 appendix A, malformed text (wrong length, misplaced dashes, non-hexadecimal characters, braces and a URN prefix refused by the strict parser), the braced and URN forms read by `parse_any` and written by `to_braced` and `to_urn`, mixed case, missing and extra braces, malformed wrapped text, version and variant at every boundary of octet 8, version 4 and version 7 from known inputs against the RFC 9562 layout, byte-order comparison, and the monotonicity of `GeneratorV7` within one millisecond and when the clock goes back. The tests that need the OS random source run on Unix and Windows. The error paths (a random source that fails, an exhausted generator) are tested on every platform by passing a source to the private step of `new_v4` and `GeneratorV7::next`.
+`stack/test.sh uuid`. They check the nil and max UUIDs, both cases on input and lower case on output, round trips of sample byte patterns, the vectors of RFC 9562 appendix A, malformed text (wrong length, misplaced dashes, non-hexadecimal characters, braces and a URN prefix refused by the strict parser), the braced and URN forms read by `parse_any` and written by `to_braced` and `to_urn`, mixed case, missing and extra braces, malformed wrapped text, version and variant at every boundary of octet 8, versions 4, 6, 7 and 8 from known inputs against the RFC 9562 layout, the order of version 6 across its timestamp fields, byte-order comparison, and the monotonicity of `GeneratorV7` within one millisecond and when the clock goes back. The tests that need the OS random source run on Unix and Windows. The error paths (a random source that fails, an exhausted generator) are tested on every platform by passing a source to the private step of `new_v4` and `GeneratorV7::next`.

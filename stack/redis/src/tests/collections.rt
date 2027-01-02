@@ -1,0 +1,210 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn scan_skips_empty_pages_and_keeps_every_key_of_the_last_page() {
+    over_sockets(|socket| {
+        let fake = socket.start(|p| {
+            assert_eq!(p.read_command(), args(&[b"SCAN", b"0"]));
+            p.send(&array(&[bulk(b"18446744073709551615"), array(&[bulk(b"a")])]));
+            assert_eq!(p.read_command(), args(&[b"SCAN", b"18446744073709551615"]));
+            p.send(&array(&[bulk(b"7"), array(&[])]));
+            assert_eq!(p.read_command(), args(&[b"SCAN", b"7"]));
+            p.send(&array(&[bulk(b"0"), array(&[bulk(b""), bulk(b"\xff\0"), bulk(b"a")])]));
+            assert!(p.closed());
+        });
+        let mut conn = connect(&fake);
+        let mut keys = conn.scan();
+        assert_eq!(keys.next(), Some(Ok(b"a".to_vec())));
+        assert_eq!(keys.next(), Some(Ok(Vec::new())));
+        assert_eq!(keys.next(), Some(Ok(b"\xff\0".to_vec())));
+        // Redis can return the same key more than once.
+        assert_eq!(keys.next(), Some(Ok(b"a".to_vec())));
+        assert_eq!(keys.next(), None);
+        assert_eq!(keys.next(), None);
+        drop(conn);
+        fake.finish();
+    });
+}
+
+#[test]
+fn dropping_a_scan_sends_no_more_commands() {
+    over_sockets(|socket| {
+        let fake = socket.start(|p| {
+            assert_eq!(p.read_command(), args(&[b"SCAN", b"0"]));
+            p.send(&array(&[bulk(b"8"), array(&[bulk(b"a"), bulk(b"b")])]));
+            assert_eq!(p.read_command(), args(&[b"SCAN", b"0"]));
+            p.send(&array(&[bulk(b"0"), array(&[])]));
+            assert!(p.closed());
+        });
+        let mut conn = connect(&fake);
+        drop(conn.scan());
+        assert_eq!(conn.scan().next(), Some(Ok(b"a".to_vec())));
+        assert_eq!(conn.scan().next(), None);
+        drop(conn);
+        fake.finish();
+    });
+}
+
+#[test]
+fn empty_pages_share_the_deadline_of_one_call_to_next() {
+    // Each page alone is in time. The two together take longer than the
+    // timeout, so giving the second request a fresh deadline would return None.
+    let fake = Fake::start(|p| {
+        for (cursor, next) in [("0", "1"), ("1", "0")] {
+            let request = command(&[b"SCAN", cursor.as_bytes()]);
+            let mut bytes = vec![0; request.len()];
+            if p.stream.read_exact(&mut bytes).is_err() {
+                return; // the client already timed out
+            }
+            assert_eq!(bytes, request);
+            std::thread::sleep(Duration::from_millis(150));
+            if p.stream.write_all(&array(&[bulk(next.as_bytes()), array(&[])])).is_err() {
+                return;
+            }
+        }
+    });
+    let opts = Options { timeout: Duration::from_millis(200), ..options() };
+    let mut conn = fake.connect(&fake.config(), &opts).unwrap();
+    let mut keys = conn.scan();
+    assert_eq!(keys.next(), Some(Err(Error::Timeout)));
+    assert_eq!(keys.next(), None);
+    assert!(!conn.is_usable());
+    fake.finish();
+}
+
+#[test]
+fn a_server_error_ends_only_the_scan() {
+    over_sockets(|socket| {
+        let fake = socket.start(|p| {
+            assert_eq!(p.read_command(), args(&[b"SCAN", b"0"]));
+            p.send(&array(&[bulk(b"4"), array(&[bulk(b"k")])]));
+            assert_eq!(p.read_command(), args(&[b"SCAN", b"4"]));
+            p.send(&err("ERR refused"));
+            assert_eq!(p.read_command(), args(&[b"GET", b"k"]));
+            p.send(&bulk(b"v"));
+        });
+        let mut conn = connect(&fake);
+        let mut keys = conn.scan();
+        assert_eq!(keys.next(), Some(Ok(b"k".to_vec())));
+        assert_eq!(keys.next(), Some(Err(Error::Server("ERR refused".to_string()))));
+        assert_eq!(keys.next(), None);
+        assert_eq!(conn.get("k").unwrap(), Some(b"v".to_vec()));
+        fake.finish();
+    });
+}
+
+#[test]
+fn scan_refuses_a_bad_page_before_giving_out_any_of_its_keys() {
+    over_sockets(|socket| {
+        for reply in [
+            simple("OK"),
+            array(&[bulk(b"0")]),
+            array(&[bulk(b"0"), array(&[]), integer(1)]),
+            array(&[integer(0), array(&[])]),
+            array(&[bulk(b""), array(&[])]),
+            array(&[bulk(b"+1"), array(&[])]),
+            array(&[bulk(b"18446744073709551616"), array(&[])]),
+            array(&[bulk(b"0"), null_array()]),
+            array(&[bulk(b"0"), array(&[bulk(b"first"), null_bulk()])]),
+        ] {
+            let fake = socket.start(move |p| {
+                assert_eq!(p.read_command(), args(&[b"SCAN", b"0"]));
+                p.send(&reply);
+                assert!(p.closed());
+            });
+            let mut conn = connect(&fake);
+            let mut keys = conn.scan();
+            assert!(matches!(keys.next(), Some(Err(Error::Protocol(_)))));
+            assert_eq!(keys.next(), None);
+            assert_eq!(conn.get("key"), Err(Error::Unusable));
+            fake.finish();
+        }
+    });
+}
+
+#[test]
+fn hashes_lists_and_sets_keep_binary_values_and_distinguish_missing_ones() {
+    over_sockets(|socket| {
+        let fake = socket.start(|p| {
+            for n in [1, 0] {
+                assert_eq!(p.read_command(), args(&[b"HSET", b"h", b"f", b"\xff\0"]));
+                p.send(&integer(n));
+                assert_eq!(p.read_command(), args(&[b"SADD", b"s", b"\r\n"]));
+                p.send(&integer(n));
+            }
+            assert_eq!(p.read_command(), args(&[b"HGET", b"h", b"f"]));
+            p.send(&bulk(b"\xff\0"));
+            assert_eq!(p.read_command(), args(&[b"HGET", b"h", b"other"]));
+            p.send(&null_bulk());
+            assert_eq!(p.read_command(), args(&[b"RPUSH", b"l", b""]));
+            p.send(&integer(2));
+            assert_eq!(p.read_command(), args(&[b"LPOP", b"l"]));
+            p.send(&bulk(b""));
+            assert_eq!(p.read_command(), args(&[b"LPOP", b"missing"]));
+            p.send(&null_bulk());
+            assert_eq!(p.read_command(), args(&[b"SMEMBERS", b"s"]));
+            p.send(&array(&[bulk(b"\r\n"), bulk(b"\xff")]));
+            assert!(p.closed());
+        });
+        let mut conn = connect(&fake);
+        for added in [true, false] {
+            assert_eq!(conn.hset("h", "f", b"\xff\0").unwrap(), added);
+            assert_eq!(conn.sadd("s", b"\r\n").unwrap(), added);
+        }
+        assert_eq!(conn.hget("h", "f").unwrap(), Some(b"\xff\0".to_vec()));
+        assert_eq!(conn.hget("h", "other").unwrap(), None);
+        assert_eq!(conn.rpush("l", b"").unwrap(), 2);
+        assert_eq!(conn.lpop("l").unwrap(), Some(Vec::new()));
+        assert_eq!(conn.lpop("missing").unwrap(), None);
+        assert_eq!(conn.smembers("s").unwrap(), args(&[b"\r\n", b"\xff"]));
+        drop(conn);
+        fake.finish();
+    });
+}
+
+#[test]
+fn collections_read_resp3_sets_and_nulls() {
+    over_sockets(|socket| {
+        let fake = socket.start(|p| {
+            assert_eq!(p.read_command(), args(&[b"HELLO", b"3"]));
+            p.send(b"%0\r\n");
+            assert_eq!(p.read_command(), args(&[b"SMEMBERS", b"s"]));
+            p.send(b"~1\r\n$1\r\na\r\n");
+            assert_eq!(p.read_command(), args(&[b"HGET", b"h", b"f"]));
+            p.send(b"_\r\n");
+            assert_eq!(p.read_command(), args(&[b"LPOP", b"l"]));
+            p.send(b"_\r\n");
+        });
+        let mut conn = fake.connect(&fake.config().resp3(), &options()).unwrap();
+        assert_eq!(conn.smembers("s").unwrap(), args(&[b"a"]));
+        assert_eq!(conn.hget("h", "f").unwrap(), None);
+        assert_eq!(conn.lpop("l").unwrap(), None);
+        fake.finish();
+    });
+}
+
+fn refused<T>(socket: SocketKind, reply: Vec<u8>, call: impl FnOnce(&mut Connection) -> Result<T, Error>) {
+    let fake = socket.start(move |p| {
+        let _ = p.read_command();
+        p.send(&reply);
+        assert!(p.closed());
+    });
+    let mut conn = connect(&fake);
+    assert!(matches!(call(&mut conn), Err(Error::Protocol(_))));
+    assert!(!conn.is_usable());
+    fake.finish();
+}
+
+#[test]
+fn collection_helpers_refuse_unexpected_replies() {
+    over_sockets(|socket| {
+        refused(socket, integer(2), |c| c.hset("h", "f", b"v"));
+        refused(socket, simple("OK"), |c| c.hget("h", "f"));
+        refused(socket, integer(0), |c| c.rpush("l", b"v"));
+        refused(socket, array(&[]), |c| c.lpop("l"));
+        refused(socket, integer(-1), |c| c.sadd("s", b"v"));
+        refused(socket, array(&[integer(1)]), |c| c.smembers("s"));
+    });
+}

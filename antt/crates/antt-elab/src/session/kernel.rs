@@ -154,11 +154,14 @@ fn unknown(natives: NativeSet) -> Option<&'static str> {
         ("char", "Prim.Native.Char.Char"),
         ("string", "Prim.Native.String.String"),
     ];
-    // (the judge binds operations by their numbers)
-    let knows = |(name, its): (_, &dyn ScalarLiterals)| {
-        known.contains(&(name, its.sort())) && antt_judge::operations(name).starts_with(its.ops())
+    // (the judge binds operations by their numbers and reads literals its own way, so that only antt's own extension is meant by a name)
+    let knows = |(name, its, antts): (_, &dyn ScalarLiterals, bool)| {
+        antts
+            && known.contains(&(name, its.sort()))
+            && antt_judge::operations(name).starts_with(its.ops())
     };
-    let mut with_literals = (natives.iter()).filter_map(|(_, it)| Some((it.name(), it.scalar()?)));
+    let mut with_literals = (natives.iter())
+        .filter_map(|(_, it)| Some((it.name(), it.scalar()?, it.comes_with_antt())));
     Some(with_literals.find(|&it| !knows(it))?.0)
 }
 

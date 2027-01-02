@@ -65,7 +65,7 @@ class Order(unittest.TestCase):
     def test_the_page_builds_imported_scripts_are_listed(self):
         """Every script the page build imports must be in both path lists."""
         build = (ROOT / ".github/scripts/build_site.sh").read_text(encoding="utf-8")
-        pending = set(re.findall(r"\.github/scripts/(\w+\.py)", build))
+        pending = set(re.findall(r"(?:\.github/scripts|\$here)/(\w+\.py)", build))
         required = set()
         while pending:
             name = pending.pop()
@@ -153,6 +153,25 @@ class Verdict(unittest.TestCase):
         self.assertEqual(ci_ok.main(["a" * 40, "--wait"], lambda *_: [check("failure")], rerun=again.append), 1)
         self.assertEqual(len(again), 1)
 
+    def test_a_run_that_the_landing_started_is_asked_about_sooner(self):
+        """Asked once a minute, a landing waited two minutes for two runs of half a minute each (30 Dec 2026)."""
+        red = check("failure", number=5, name="trusted-base")
+        answers = [[red], [red, check(None, "queued", 6, name="trusted-base")], [red, check("success", number=6, name="trusted-base")]]
+        waits, now = [], [0]
+        def pass_time(seconds):
+            waits.append(seconds)
+            now[0] += seconds
+        got = ci_ok.main(["a" * 40, "--check", "trusted-base", "--rerun", "--wait"], lambda *_: answers.pop(0), pass_time,
+                         lambda: now[0], rerun=lambda _: None)
+        self.assertEqual((got, waits), (0, [ci_ok.SOON, ci_ok.SOON]))
+        self.assertLessEqual(ci_ok.SOON, 15)
+        self.assertLess(ci_ok.SOON, ci_ok.EVERY)
+        # A run that nobody here started, and one that takes long, are asked about as before: GitHub limits the questions.
+        answers, waits[:] = [[check(None, "queued")], [check("success")]], []
+        self.assertEqual(ci_ok.main(["a" * 40, "--wait"], lambda *_: answers.pop(0), pass_time, lambda: now[0]), 0)
+        self.assertEqual(waits, [ci_ok.EVERY])
+        self.assertEqual(ci_ok.pause(red, ci_ok.SOON_FOR), ci_ok.EVERY)
+
     def test_an_old_red_run_beside_a_green_one_judges_again(self):
         """GitHub counts the last run of every check suite, so one from before the approval refused the merge (HTTP 405)."""
         def of(suite, conclusion, number, status="completed"):
@@ -210,6 +229,21 @@ class Verdict(unittest.TestCase):
             ci_ok.rerun_whole(old)
         self.assertIn("/actions/runs/71/rerun", gh.call_args[0][2])
 
+    def test_an_older_run_that_github_lost_holds_nothing(self):
+        """On 1 Jan 2027 GitHub took the request and left the run queued with no job. It could be neither cancelled nor started."""
+        def of(suite, conclusion, number):
+            return {**check(conclusion, number=number, name="trusted-base"), "check_suite": {"id": suite}}
+        ask = ["a" * 40, "--check", "trusted-base", "--rerun", "--wait"]
+        def refused(_):
+            raise OSError("HTTP 403")
+        for left, code in (([of(2, "success", 2)], 0), ([], 2), ([of(1, "failure", 1), of(2, "success", 2)], 2)):
+            asked, now = [], [0]
+            def pass_time(seconds):
+                now[0] += seconds
+            got = ci_ok.main(ask, lambda *_: left if asked else [of(1, "failure", 1), of(2, "success", 2)], pass_time,
+                             lambda: now[0], rerun=asked.append, rerun_whole=refused)
+            self.assertEqual((got, now[0] < 1000), (code, code == 0), left)
+
     def test_an_answer_github_did_not_give_is_no_pass(self):
         def down(*_):
             raise OSError("no network")
@@ -265,9 +299,13 @@ class Landing(unittest.TestCase):
         for name in re.findall(r"\.github/scripts/(\w+\.py)", LAND.read_text()):
             self.put(f".github/scripts/{name}", "")
         self.put("tools/maintainer/land-pr.sh", LAND.read_text())
-        for name in ("ci_ok.py", "why_red.py"):
+        for name in ("ci_ok.py", "why_red.py", "landing_guard.py"):
             shutil.copy2(MAINTAINER / name, self.work / "tools/maintainer" / name)
-        for name in ("keep_both.py", "review_hold.py", "red_runs.py"):
+        # The real box is tested in test_sandboxed.py and is macOS only. This one has no walls.
+        self.put("tools/maintainer/sandboxed.sh", '#!/bin/bash\nexec "$@"\n')
+        (self.work / "tools/maintainer/sandboxed.sh").chmod(0o755)
+        self.put(".github/CODEOWNERS", "* @o @openrattleorg/core-maintainers\n/tools/maintainer/ @o\n")
+        for name in ("keep_both.py", "review_hold.py", "red_runs.py", "trusted_base.py", "landing_proofs.py"):
             shutil.copy2(MAINTAINER.parents[1] / ".github/scripts" / name, self.work / ".github/scripts" / name)
         self.put("MAINTAINERS", "Core maintainers: @Ann @Bo\n")
         for name in ("FUNCTIONALITY-CHECKLIST.yaml", "REDTEST-CHECKLIST.yaml", "a"):
@@ -401,6 +439,34 @@ class Landing(unittest.TestCase):
         self.assertEqual(len(merges), 1)
         self.assertIn(f"pulls/7/merge -f sha={self.reviewed}", merges[0])
 
+    def test_the_page_is_published_at_once_or_left_to_the_caller(self):
+        """Other landings waited eight minutes while the page asked GitHub about every fork."""
+        self.git("switch", "-q", "topic")
+        self.put("site/index.html", "1\n")
+        self.put("tools/maintainer/deploy-site.sh", '#!/bin/sh\necho "the page goes out"\n')
+        (self.work / "tools/maintainer/deploy-site.sh").chmod(0o755)
+        self.reviewed = self.commit("page")
+        self.git("push", "-q", "origin", "topic")
+        self.git("switch", "-q", "main")
+        first = self.git("rev-parse", "main")
+        merged = "git push -q origin origin/topic:main"  # what GitHub does at the merge
+        later = self.top / "later"
+        out, _ = self.land(green="all", MEANWHILE=merged, LAND_SITE_LATER=str(later))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("the page goes out", out.stdout)
+        self.assertEqual(later.read_text(), "7\n")
+        self.git("reset", "-q", "--hard", first)
+        self.git("push", "-q", "-f", "origin", "main")
+        out, _ = self.land(green="all", MEANWHILE=merged)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("the page goes out", out.stdout)
+
+    def test_a_stack_only_pr_ignores_a_dispatched_landing_run(self):
+        landing = ('[{"id": 9, "event": "workflow_dispatch", "path": ".github/workflows/landing.yml",'
+                   ' "status": "completed", "conclusion": "skipped", "run_started_at": "2026-12-24T08:00:00Z"}]')
+        out, merges = self.land(green="all", RUNS=landing)
+        self.assertEqual((out.returncode, len(merges)), (0, 1), out.stderr)
+
     def test_a_green_reviewed_commit_lands_without_a_new_push(self):
         self.move_main()
         out, merges = self.land(green=self.reviewed)
@@ -463,6 +529,26 @@ class Landing(unittest.TestCase):
         self.assertEqual((merges, out.returncode), ([], 1), out.stderr)
         self.assertIn("FAILED   not both", out.stderr)
         self.assertIn("main moved", out.stderr)
+        self.assertEqual(self.git("branch", "--list", "land-*"), "")
+
+    def test_main_that_renames_a_path_into_scope_holds_the_merge(self):
+        self.git("switch", "-q", "main")
+        self.put("docs/x.rs", "base\n")
+        self.commit("docs file")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "topic")
+        self.git("merge", "-q", "main", "-m", "main")
+        self.put("docs/x.rs", "mine\n")
+        self.reviewed = self.commit("edit docs")
+        self.git("push", "-q", "origin", "topic")
+        self.git("switch", "-q", "main")
+        other = self.top / "other"
+        self.git("clone", "-q", "https://github.com/openrattleorg/rattle.git", str(other), cwd=self.top)
+        rename = ("cd '%s' && git pull -q && mkdir -p antt && git mv docs/x.rs antt/x.rs && "
+                  "git commit -qm rename && git push -q origin main") % other
+        out, merges = self.land(green="all", MEANWHILE=rename)
+        self.assertEqual((merges, out.returncode), ([], 1), out.stderr)
+        self.assertIn("landing hold is not satisfied", out.stderr)
         self.assertEqual(self.git("branch", "--list", "land-*"), "")
 
     def test_no_landing_merges_with_administrator_rights(self):

@@ -60,6 +60,9 @@ What you may look for, coming from Lean, Agda or Rocq, and what AnTT has:
 
 - `sorry`, `admit`: write a hole, `?`, and check with `--allow-holes` (§2.2).
 - `postulate`: write `axiom f : A`, a name with a type and no definition. It is not proved.
+  An axiom statement, and the parameters of a `mod _` block that leads it, refuse two things:
+  tactic calls other than `cap` (`tactic-in-axiom-statement`), and omitted instance lookups (`instance-search-in-axiom-statement`).
+  The statement itself also refuses `unfold … in` (`unfold-in-axiom-statement`).
   A check refuses it until its whole name is in the list `"axioms"` of `antt-project.json`, or behind `--allow-axioms`; the verdict is then `accepted:with-axioms`.
   What a few declarations assume is better a section's parameter (§4.7); excluded middle and choice are axioms of `Prim.Axiom` (§4.8).
   A signature with no definition is refused.
@@ -907,7 +910,7 @@ A definition's clauses are shut to everything, the rest of its own file too.
   Its body is then read with `f` unfolded.
   Its signature is not, ever.
   One line serves several declarations if it stands first in a `mod _ where` block around them.
-- `unfold f g in e` opens them for the one expression `e`, in a signature too.
+- `unfold f g in e` opens them for the one expression `e`, in a signature too, except in an `axiom` statement.
   Not in a section's parameters, nor round a recursive call that names a variable bound inside it (`NotYetSupported`).
   A body that must see into an `unfold f g in e` of its own signature needs `unfolding f g` as well.
 - `abbrev f : A` is the exception: such an `f` unfolds everywhere.

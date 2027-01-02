@@ -21,6 +21,7 @@ use types::{BoundRef, FamilyRef, Head, Lifetime, PartRef, TypeRef};
 pub(super) struct PassingOver {
     binders: usize,
     unconditional: usize,
+    wholes: usize,
     lists: ListLengths,
     prefix: &'static str,
 }
@@ -94,6 +95,15 @@ impl<'a> Generics<'a> {
         }
     }
 
+    /// What a type that takes lifetimes is given in its own bounds.
+    pub(crate) fn taken_by(&self, ty: &Value<'a>) -> Vec<Region> {
+        let count = match ty.as_added() {
+            Node::Type(name) => self.lifetimes_of_type(name),
+            _ => 0,
+        };
+        Arguments::none().with_arguments(count).regions
+    }
+
     fn lifetimes_of_type(&self, name: &String) -> usize {
         match self.binders.iter().find(|it| it.0 == *name) {
             Some((_, Binder::ByLifetimes(count))) => *count,
@@ -114,6 +124,7 @@ impl<'a> Generics<'a> {
         let before = PassingOver {
             binders: self.binders.len(),
             unconditional: self.unconditional.len(),
+            wholes: self.values.wholes.len(),
             lists: self.start_lists(),
             prefix: std::mem::replace(&mut self.prefix, "this-"),
         };
@@ -128,6 +139,7 @@ impl<'a> Generics<'a> {
         self.prefix = before.prefix;
         self.truncate_lists(before.lists);
         self.unconditional.truncate(before.unconditional);
+        self.values.wholes.truncate(before.wholes);
         for index in before.binders..self.binders.len() {
             self.passed_over.push(index);
         }
@@ -193,7 +205,7 @@ impl<'a> Generics<'a> {
 
 /// `for<'a> T::Item<'a>: Bound` is described as if the type declared it, so what it binds are arguments.
 /// They also are if the bound leaves an associated type open, which is then a function of them.
-pub(super) fn lifetimes_taken(bound: BoundRef<'_>) -> Vec<Region> {
+pub fn lifetimes_taken(bound: BoundRef<'_>) -> Vec<Region> {
     let mut taken = Vec::new();
     if bound.has_types_by_lifetimes() || is_family_under_binder(bound.subject) {
         for index in 0..bound.binds as usize {

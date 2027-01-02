@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use super::{attr, node, nodes, text, with_role};
+use super::{attr, node, nodes, text, told, with_role};
 use crate::sheet::{Edge, Sheet};
 use crate::Key;
 use ui::a11y::{focus_order, Role};
@@ -15,7 +15,7 @@ fn body() -> Vec<Element> {
 
 /// A page: the button that opens the sheet at [0], the sheet at [1].
 fn page(sheet: &Sheet) -> Element {
-    node("div", &[], vec![node("button", &[], vec![text("Edit")]), sheet.view("Edit name", body()).unwrap()])
+    node("div", &[], vec![node("button", &[], vec![text("Edit")]), sheet.view("Edit name", "Close", body()).unwrap()])
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn the_edge_is_a_setting_and_it_can_be_dragged_closed() {
     for edge in [Edge::Top, Edge::Right, Edge::Bottom, Edge::Left] {
         let mut sheet = Sheet::new("e", edge);
         sheet.open(&page(&sheet), &vec![1], vec![0]);
-        let view = sheet.view("Title", body()).unwrap();
+        let view = sheet.view("Title", "Close", body()).unwrap();
         assert_eq!(attr(&view, &vec![], "data-edge").as_deref(), Some(match edge {
             Edge::Top => "top",
             Edge::Right => "right",
@@ -89,7 +89,7 @@ fn the_edge_is_a_setting_and_it_can_be_dragged_closed() {
 fn it_always_has_a_close_button_that_closes_it() {
     let mut sheet = Sheet::new("edit", Edge::Left);
     sheet.open(&page(&sheet), &vec![1], vec![0]);
-    let open = sheet.view("Edit name", body()).unwrap();
+    let open = sheet.view("Edit name", "Close", body()).unwrap();
     let buttons = with_role(&open, Role::Button);
     assert!(buttons.iter().any(|button| button.name == "Close"), "a close button is always there");
     let close = buttons.iter().find(|button| button.name == "Close").unwrap();
@@ -120,11 +120,11 @@ fn an_open_sheet_is_a_named_modal_in_the_tree() {
 fn reduced_motion_is_marked_and_turns_off_movement() {
     let mut sheet = Sheet::new("edit", Edge::Bottom);
     assert!(!sheet.reduced_motion());
-    let view = sheet.view("Edit name", body()).unwrap();
+    let view = sheet.view("Edit name", "Close", body()).unwrap();
     assert_eq!(attr(&view, &vec![], "data-reduced-motion").as_deref(), Some("false"));
     sheet.less_motion();
     assert!(sheet.reduced_motion());
-    let reduced = sheet.view("Edit name", body()).unwrap();
+    let reduced = sheet.view("Edit name", "Close", body()).unwrap();
     assert_eq!(attr(&reduced, &vec![], "data-reduced-motion").as_deref(), Some("true"));
     // The sheet still opens and closes; only movement is off.
     let opener = vec![0];
@@ -132,4 +132,11 @@ fn reduced_motion_is_marked_and_turns_off_movement() {
     sheet.open(&page(&sheet), &at, opener.clone());
     assert!(sheet.is_open());
     assert_eq!(sheet.close(), Some(opener));
+}
+
+#[test]
+fn the_words_are_the_callers() {
+    let sheet = Sheet::new("edit", Edge::Right);
+    let view = sheet.view("Editar nombre", "Cerrar", Vec::new()).unwrap();
+    assert_eq!(told(&view), ["Editar nombre", "Cerrar", "Cerrar"], "the title, and the button's name and text");
 }

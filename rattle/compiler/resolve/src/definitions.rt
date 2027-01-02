@@ -69,6 +69,8 @@ pub struct Definitions {
     pub(crate) uncertain_macros: UncertainMacros,
     /// The sources that had a `line!` expanded while the crate resolved. Any edit of one may move it.
     pub(crate) with_lines: HashSet<ItemId>,
+    /// The methods that only call the same one on what a pointer holds. No interface keeps this.
+    pub(crate) passing_on: HashSet<ItemId>,
     /// Where each item is. It is empty unless one macro hides another, and then any edit resolves the crate.
     pub(crate) places: HashMap<ItemId, Position>,
     pub(crate) outer_variables: Vec<OuterVariable>,
@@ -79,7 +81,8 @@ pub struct Definitions {
     pub(crate) impl_names: ImplNames,
     pub(crate) forms: Forms,
     homes: Shards<HashMap<ItemId, Home>>,
-    /// Each module with each trait that it names, or that a glob brings into it.
+    /// Each module with each trait that it names, or that a glob brings into it. With more than
+    /// `MAX_LISTED_GLOBS` globs, glob-imported traits are left out and kept in `glob_traits` instead.
     named_traits: HashSet<(ItemId, ItemId)>,
     pub(crate) crowded: Crowded,
     pub(crate) crowds: Crowds,
@@ -203,6 +206,7 @@ impl Definitions {
             writers: expansion::Writers::new(),
             uncertain_macros: UncertainMacros::of(&[]),
             with_lines: HashSet::new(),
+            passing_on: HashSet::new(),
             places: HashMap::new(),
             outer_variables: Vec::new(),
             depends_on_reach: false,
@@ -391,10 +395,12 @@ impl Definitions {
         false
     }
 
+    /// Whether inferred marker impls are hidden while a file's types are being resolved again.
     pub(crate) fn hides_markers(&self) -> bool {
         self.hides_markers
     }
 
+    /// Allows later resolution to fall back to the impls that every `Copy` type has.
     pub(crate) fn allow_impls_for_copy(&mut self)
         ensures { self.new.items ≡ self.old.items }
     {
@@ -411,12 +417,14 @@ impl Definitions {
         self.allows_impls_for_copy || !matches!(head, Head::Named(id) if self.is_local(id))
     }
 
+    /// Stores the computed values for unresolved header numbers, or clears them when `None`.
     pub(crate) fn set_computed(&mut self, computed: Option<HashMap<Head, u64>>)
         ensures { self.new.items ≡ self.old.items }
     {
         self.computed.values = computed;
     }
 
+    /// Marks a trait as finished or still unfinished for bound resolution.
     pub(crate) fn set_finished(&mut self, trait_id: ItemId, is_finished: bool)
         ensures { self.new.items ≡ self.old.items }
     {
@@ -458,6 +466,7 @@ impl Definitions {
         matches!(self.names.prelude(), Some(module) if self.names.parent(module).is_some())
     }
 
+    /// Whether this crate is one of the named standard library crates (`core`, `alloc`, `os`, or `std`).
     pub(crate) fn is_library(&self) -> bool {
         self.is_core() || matches!(self.krate(), "alloc" | "os" | "std")
     }
@@ -473,23 +482,28 @@ impl Definitions {
         self.is_library() || self.krate() == "linux_calls"
     }
 
+    /// Returns the crate's name tables.
     pub(crate) fn names(&self) -> &Names {
         &self.names
     }
 
+    /// Returns the crate's name tables for mutation.
     pub(crate) fn names_mut(&mut self) -> &mut Names {
         &mut self.names
     }
 
+    /// Returns the crate's index of impls and their members.
     pub(crate) fn index(&self) -> &Index {
         &self.index
     }
 
+    /// Returns where this crate's own item is recorded, if known.
     #[inline(always)]
     pub(crate) fn home(&self, id: ItemId) -> Option<Home> {
         self.homes.of(id).get(&id).copied()
     }
 
+    /// Reports whether the item's recorded owner is still present, or whether it has no owner.
     pub(crate) fn has_owner(&self, home: &Home) -> bool
         ensures { IsTrue result → IfSome home.now.owner (HasItem self.now.items) }
     {
@@ -499,10 +513,15 @@ impl Definitions {
         }
     }
 
+    /// Each module with each trait that it names itself, or that a glob brings into it when there
+    /// are at most `MAX_LISTED_GLOBS` globs. With more, the glob-imported traits are only in
+    /// `glob_traits`.
     pub(crate) fn named_traits(&self) -> &HashSet<(ItemId, ItemId)> {
         &self.named_traits
     }
 
+    /// Removes a function and, if it is one of the crate's own and not a trait or impl member,
+    /// unbinds its name from its module's value namespace.
     pub(crate) fn remove_function(&mut self, id: ItemId) {
         if let Some((item, Some(home))) = self.remove(id)
             && home.owner.is_none()
@@ -523,6 +542,9 @@ impl Definitions {
         self.items.insert(item);
     }
 
+    /// Removes an item from the items, the index and its home, and gives it and that home back.
+    /// `crowded` may keep a removed inherent impl's id, and lookups pass over it. `crowds` holds
+    /// positions rather than ids and is not updated here.
     pub(crate) fn remove(&mut self, id: ItemId) -> Option<(Item, Option<Home>)> {
         let item = self.items.find(id)?.clone();
         self.index.remove(&item);
@@ -567,6 +589,11 @@ impl Definitions {
             .is_some_and(|it| self.is_checked_version(it))
     }
 
+    /// Whether this impl is one of the library's checked versions: an impl in `lang::rust` whose
+    /// self head is not a `lang::rust` named item (which includes trait impls for a type parameter
+    /// or an external head), or the lang impl of `f64` or a slice reference. Inherent-member lookup
+    /// (`is_in_use`) uses this to choose a version according to a module's `checked_operations`
+    /// setting, rather than the trait solver, which considers blanket impls either way.
     pub(crate) fn is_checked_version(&self, item: &Item) -> bool {
         // So does an inherent impl in `lang::rust` for a type from outside it.
         if is_loose_item(item)
@@ -609,6 +636,10 @@ impl Definitions {
         found
     }
 
+    /// Rebuilds `crowded`, which indexes inherent impls by head and member name, and `crowds`,
+    /// which indexes candidate traits for method lookup, including the traits that must always be
+    /// tried. When the index records what was asked (an incremental build), it leaves `crowds`
+    /// alone so that an incremental build reads every trait a call depends on.
     pub(crate) fn index_members(&mut self)
         ensures { self.new.items ≡ self.old.items }
     {
@@ -633,6 +664,8 @@ impl Definitions {
         }
     }
 
+    /// Whether `id` is an impl for the trait, or an inherent impl when `trait_id` is `None`,
+    /// listed under `head`.
     pub(crate) fn is_impl_for(&self, id: ItemId, trait_id: Option<ItemId>, head: Head) -> bool
         ensures { IsTrue result → HasImpl self.now.items id }
     {
@@ -644,6 +677,7 @@ impl Definitions {
     }
 }
 
+/// The needs of every loaded interface, so closing the items can skip each library whose needs are met.
 pub(crate) fn needs_of(interfaces: &[Interface]) -> Vec<&types::Needs> {
     let mut needs = Vec::new();
     for interface in interfaces {
@@ -652,6 +686,8 @@ pub(crate) fn needs_of(interfaces: &[Interface]) -> Vec<&types::Needs> {
     needs
 }
 
+/// Whether `item` is an impl filed under the trait, or an inherent impl when `trait_id` is `None`,
+/// and under `head`. An impl of a bare parameter is filed under [`index::ANY_TYPE`], not its own head.
 pub(crate) fn is_filed_at(item: &Item, trait_id: Option<ItemId>, head: Head) -> bool {
     match filing_of(item) {
         Some((own_trait, own_head)) => own_trait == trait_id && own_head == head,
@@ -659,6 +695,8 @@ pub(crate) fn is_filed_at(item: &Item, trait_id: Option<ItemId>, head: Head) -> 
     }
 }
 
+/// The bound if this part is a witness bound on the trait's `Self` (parameter 0 of `table`),
+/// otherwise `None`.
 fn bound_on_self(table: &Table, part: &Part) -> Option<Ty>
     requires { HasAny table.now (witness_of part.now) }
     ensures { HasAny table.now result }

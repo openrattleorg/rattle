@@ -324,7 +324,13 @@ impl<'a, 't> Scoper<'a, 't> {
             // (a child covers an item of its name: [`takes_the_name`])
             match named.items.contains(spelling) || named.children.contains(&Unmarked::of(spelling))
             {
-                true => self.joins_the_named_item(glob, &table, same),
+                true => {
+                    self.joins_the_named_item(glob, &table, same);
+                    // (a child of the name is there from the first line on)
+                    if named.items.contains(spelling) {
+                        (self.hidden).not_yet(spelling, same, &mut self.ops);
+                    }
+                }
                 false => self.brings_an_item(glob, &table, same, &mut came_by.items)?,
             }
         }

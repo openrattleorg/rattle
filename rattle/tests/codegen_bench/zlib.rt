@@ -1,0 +1,50 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A zlib round trip with the codec of `examples/zlib`, on text that a small generator makes. One
+//! operation is one byte, compressed at level 6 and decompressed. The checksum is of the decompressed
+//! bytes and not of the stream, so a change of the codec's choices does not change it.
+
+mod timed;
+
+use std::hint::black_box;
+
+const LENGTH: usize = 65536;
+
+/// Words of few letters, so that the text has both matches and literals.
+fn text() -> Vec<u8> {
+    let mut state = 1u32;
+    let mut bytes = Vec::with_capacity(LENGTH);
+    while bytes.len() < LENGTH {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        let draw = state >> 16;
+        bytes.push(if draw % 6 == 0 { b' ' } else { b'a' + (draw / 6 % 12) as u8 });
+    }
+    bytes
+}
+
+fn work(turns: u64) -> u64 {
+    let mut input = text();
+    let mut stream = vec![0; zip::compress_bound(LENGTH)];
+    let mut output = vec![0; LENGTH];
+    let mut sum = 0u64;
+    for turn in 0..turns {
+        input[turn as usize * 101 % LENGTH] = b'A' + (turn % 26) as u8;
+        let length = zip::compress(black_box(&input), 6, &mut stream);
+        let written = match zip::decompress(black_box(&stream[..length]), &mut output) {
+            Ok(written) => written,
+            Err(_) => panic!("the stream is not valid"),
+        };
+        assert!(written == LENGTH && output == input);
+        for i in 0..64 {
+            sum = sum.wrapping_mul(31).wrapping_add(output[(turn as usize + i * 1021) % LENGTH] as u64);
+        }
+    }
+    sum
+}
+
+fn main() {
+    timed::run(work);
+}

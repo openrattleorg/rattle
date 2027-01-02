@@ -362,6 +362,8 @@ pub struct Scope<'g> {
     provisional_cons: Option<&'g ProvisionalCons>,
     /// How many terms the finished second and later readings of groups' types have resolved ([`Self::group_domains`]).
     read_again: usize,
+    /// Nodes that a loop over a list of binders made, which `spans` does not count.
+    listed: usize,
     /// The outermost such reading in progress: how many terms were resolved before it, and the place of the type that it reads.
     again_from: Option<(usize, Span)>,
 }
@@ -378,6 +380,7 @@ impl<'g> Scope<'g> {
             sort_markers: Vec::new(),
             provisional_cons: None,
             read_again: 0,
+            listed: 0,
             again_from: None,
             refs: None,
         }
@@ -406,6 +409,7 @@ impl<'g> Scope<'g> {
             sort_markers: Vec::new(),
             provisional_cons: None,
             read_again: 0,
+            listed: 0,
             again_from: None,
             refs: None,
         }
@@ -748,6 +752,7 @@ impl<'g> Scope<'g> {
             Raw::Pis(xs, a, b, _) => {
                 let doms = self.group_domains(xs.len(), a)?;
                 let mut t = self.under_all(xs.iter().map(|(x, _)| x), |s| s.term(b))?;
+                self.listed += xs.len();
                 for ((x, _), dom) in xs.iter().zip(doms).rev() {
                     t = ts.add(Tm::Pi(ts.name(x), dom, t));
                 }
@@ -814,6 +819,7 @@ impl<'g> Scope<'g> {
                     Ok((a, sys))
                 })?;
                 let body = ts.add(Tm::ExtBody(a, sys));
+                self.listed += xs.len();
                 xs.iter()
                     .rev()
                     .fold(body, |b, x| ts.add(Tm::Ext(ts.name(x), b)))
@@ -1319,12 +1325,12 @@ impl<'g> Scope<'g> {
         let resolved = (|| {
             for k in 0..n {
                 if outermost && k == 1 {
-                    self.again_from = Some((self.spans.len(), a.span()));
+                    self.again_from = Some((self.spans.len() + self.listed, a.span()));
                 }
                 doms.push(self.term(a)?);
                 self.locals.push("_"); // anonymous: matches no name
                 if let Some((from, at)) = self.again_from
-                    && (self.read_again + self.spans.len() - from) as u64
+                    && (self.read_again + self.spans.len() + self.listed - from) as u64
                         > self.env.globals.limits().max_steps
                 {
                     return Err(self.read_too_often(at));
@@ -1333,7 +1339,7 @@ impl<'g> Scope<'g> {
             Ok(())
         })();
         if outermost && let Some((from, _)) = self.again_from.take() {
-            self.read_again += self.spans.len() - from;
+            self.read_again += self.spans.len() + self.listed - from;
         }
         self.locals.truncate(depth);
         resolved.map(|()| doms)

@@ -31,14 +31,16 @@ def settings(terminal):
 
 
 class Program:
-    def __init__(self, path, lines=24, columns=60):
+    def __init__(self, command, lines=24, columns=60, new_session=True):
+        argv = [command] if isinstance(command, str) else command
         self.ours, self.theirs = pty.openpty()
         self.resize(lines, columns)
         self.before = settings(self.theirs)
         self.sent = b""
         env = dict(os.environ, TERM="xterm-256color", NO_COLOR="1")
+        popen = dict(start_new_session=True) if new_session else dict(preexec_fn=os.setpgrp)
         self.child = subprocess.Popen(
-            [path], stdin=self.theirs, stdout=self.theirs, stderr=self.theirs, env=env, start_new_session=True)
+            argv, stdin=self.theirs, stdout=self.theirs, stderr=self.theirs, env=env, **popen)
 
     def resize(self, lines, columns):
         fcntl.ioctl(self.theirs, termios.TIOCSWINSZ, struct.pack("HHHH", lines, columns, 0, 0))
@@ -85,6 +87,51 @@ def main(path):
     program.type(b"\x03")
     program.until(rb"\x1b\[\?1049l")
     program.end(0)
+
+    # Ctrl+Z suspends it and gives the terminal back; continuing draws again.
+    suspended = Program(path, new_session=False)
+    suspended.until(rb"0 left")
+    suspended.type(b"\x1a")
+    end = time.monotonic() + 10
+    pid, status = 0, 0
+    while time.monotonic() < end:
+        pid, status = os.waitpid(suspended.child.pid, os.WUNTRACED | os.WNOHANG)
+        if pid != 0:
+            break
+        time.sleep(0.05)
+    if pid == 0 or not os.WIFSTOPPED(status):
+        suspended.child.kill()
+        suspended.child.wait(20)
+        raise AssertionError("the program did not stop on Ctrl+Z")
+    assert settings(suspended.theirs) == suspended.before, "the terminal's settings were not put back on suspend"
+    os.killpg(suspended.child.pid, signal.SIGCONT)
+    time.sleep(0.1)
+    suspended.until(rb"0 left")
+    suspended.type(b"\x03")
+    suspended.until(rb"\x1b\[\?1049l")
+    suspended.end(0)
+
+    # The whole job stops, not only the app.
+    wrapped = Program(["sh", "-c", '"$1"; echo WRAPPER_DONE', "sh", path], new_session=False)
+    wrapped.until(rb"0 left")
+    wrapped.type(b"\x1a")
+    end = time.monotonic() + 10
+    pid, status = 0, 0
+    while time.monotonic() < end:
+        pid, status = os.waitpid(wrapped.child.pid, os.WUNTRACED | os.WNOHANG)
+        if pid != 0:
+            break
+        time.sleep(0.05)
+    if pid == 0 or not os.WIFSTOPPED(status):
+        wrapped.child.kill()
+        wrapped.child.wait(20)
+        raise AssertionError("the wrapper job did not stop on Ctrl+Z")
+    os.killpg(wrapped.child.pid, signal.SIGCONT)
+    time.sleep(0.1)
+    wrapped.until(rb"0 left")
+    wrapped.type(b"\x03")
+    wrapped.until(rb"\x1b\[\?1049l")
+    wrapped.end(0)
 
     # Without a terminal it says so and changes nothing.
     alone = subprocess.run([path], stdin=subprocess.DEVNULL, capture_output=True, text=True)

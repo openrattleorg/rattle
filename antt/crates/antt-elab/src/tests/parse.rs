@@ -469,8 +469,8 @@ fn instance_brackets() {
         "(λ (instance x) (instance y = z) . e)"
     );
     // each pairs only with the other, and two braces are two braces
-    assert!(perr("x = f ⦃o = e}").contains("expected `⦄` here, found `}`"));
-    assert!(perr("x = f {o = e⦄").contains("expected `}` here, found `⦄`"));
+    assert!(perr("x = f ⦃o = e}").contains("expected `⦄` to close the `⦃` at 1:7, found `}`"));
+    assert!(perr("x = f {o = e⦄").contains("expected `}` to close the `{` at 1:7, found `⦄`"));
     assert!(perr("x = {{o : A}} → B").contains("stands in `⦃ ⦄`"));
     assert!(!perr("instance t : A = a").contains("marks one definition"));
     // no `_`, no levels, no record's fields, no `use` list
@@ -732,7 +732,7 @@ fn declaration_errors() {
         perr("f : A\n= x")
     );
     assert!(perr("f = (a b").contains("is never closed"));
-    assert!(perr("f = (a ]").contains("expected `)` here"));
+    assert!(perr("f = (a ]").contains("expected `)` to close the `(` at 1:5, found `]`"));
     assert!(perr("module M where\n  f : A").contains("A block is `mod _"));
     assert!(perr("infixl x ◌+◌").contains("precedence level"));
     assert!(perr("data X : T where\n  : X").contains("constructor name"));

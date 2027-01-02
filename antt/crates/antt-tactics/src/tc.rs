@@ -464,12 +464,6 @@ impl<'a, 'h> Tc<'a, 'h> {
         self.m.meter.tick(steps * UNITS);
     }
 
-    /// Adds so many to [`Tc::steps`].
-    pub fn spend_as_measured(&mut self, steps: u64) {
-        let units = self.more(steps).saturating_mul(UNITS);
-        self.m.meter.tick(units);
-    }
-
     /// What [`Tc::spend`] adds to [`Tc::steps`], rounded down.
     pub fn as_measured(&self, steps: u64) -> u64 {
         (self.stretch).map_or(steps, |[asked, usual]| steps.saturating_mul(usual) / asked)

@@ -1,4 +1,5 @@
 // Modified by Anthropic, 2026-12-14
+// Modified by the Rattle Foundation contributors, 2026.
 
 //! Comparisons. Each impl owes the function that its method computes, and that function's laws.
 //! `specs/Impls/` and `proofs/Impls/` have this crate's.
@@ -17,6 +18,7 @@ mod extremes;
 mod pointers;
 mod unique;
 
+ghost { from native.List use get_elem? };
 use crate::hash::{Hash, Hasher};
 use crate::marker::{Model, Unconditional};
 pub use extremes::{max_by, max_by_key, min_by, min_by_key};
@@ -110,6 +112,7 @@ impl Ordering {
     pub fn then_with<F: FnOnce() -> Ordering + Unconditional + Drop>(self, other: F) -> Ordering
         ensures tied { self ≡ specs.cmp.Equal → F-FnOnce.post other tt result }
         ensures decided { self ≢ specs.cmp.Equal → result ≡ self }
+        ensures drops_unused { self ≢ specs.cmp.Equal → F-Drop.dropped other }
     {
         if self.is_eq() {
             return other();
@@ -243,6 +246,7 @@ pub trait Ord: Eq + PartialOrd {
     where
         Self: Drop,
         ensures { result ≡ specs.cmp.least Self-Ord.cmp self other }
+        ensures discarded { Self-Drop.dropped (specs.cmp.greatest Self-Ord.cmp self other) }
     {
         min(self, other)
     }
@@ -251,6 +255,7 @@ pub trait Ord: Eq + PartialOrd {
     where
         Self: Drop,
         ensures { result ≡ specs.cmp.greatest Self-Ord.cmp self other }
+        ensures discarded { Self-Drop.dropped (specs.cmp.least Self-Ord.cmp self other) }
     {
         max(self, other)
     }
@@ -260,6 +265,12 @@ pub trait Ord: Eq + PartialOrd {
         Self: Drop,
         ensures value { result ≡ specs.cmp.clamped (λ x y. Some (Self-Ord.cmp x y)) self least greatest }
         ensures ordered { ¬ (Self-Ord.cmp least greatest ≡ specs.cmp.Greater) }
+        ensures discarded {
+            cond (specs.cmp.is_lt (Some (Self-Ord.cmp self least)))
+                (Self-Drop.dropped self × Self-Drop.dropped greatest)
+                (Self-Drop.dropped least × Self-Drop.dropped
+                    (cond (specs.cmp.is_gt (Some (Self-Ord.cmp self greatest))) self greatest))
+        }
         panics_only_if {
             (Self-Ord.cmp least greatest ≡ specs.cmp.Greater)
             ⊎ ((x : Self) × (y : Self) × Self-Ord.cmp-allows this-call (record { now = x }) (record { now = y }) panic)
@@ -282,6 +293,7 @@ pub trait Ord: Eq + PartialOrd {
 /// Gives the first if they are equal.
 pub fn min<T: Ord + Drop>(first: T, second: T) -> T
     ensures { result ≡ specs.cmp.least T-Ord.cmp first second }
+    ensures discarded { T-Drop.dropped (specs.cmp.greatest T-Ord.cmp first second) }
 {
     if second < first { second } else { first }
 }
@@ -289,6 +301,7 @@ pub fn min<T: Ord + Drop>(first: T, second: T) -> T
 /// Gives the second if they are equal.
 pub fn max<T: Ord + Drop>(first: T, second: T) -> T
     ensures { result ≡ specs.cmp.greatest T-Ord.cmp first second }
+    ensures discarded { T-Drop.dropped (specs.cmp.least T-Ord.cmp first second) }
 {
     if second < first { first } else { second }
 }
@@ -392,6 +405,11 @@ impl<A: Ord> Ord for &A {
 #[inline(always)]
 pub(crate) fn are_equal<A: PartialEq>(left: &[A], right: &[A]) -> bool
     ensures { result ≡ specs.cmp.list_eq A-PartialEq.eq left.now right.now }
+    total_if {
+        length left.now ≡ length right.now →
+        (i : ℕ) (x y : A) → get_elem? left.now i ≡ Some x → get_elem? right.now i ≡ Some y →
+        A-PartialEq.eq-total_if this-call (record { now = x }) (record { now = y })
+    }
 {
     if let Ok(answer) = A::eq_in_bulk(left, right) {
         return answer;
@@ -451,13 +469,37 @@ fn order<A: Ord>(left: &[A], right: &[A]) -> Ordering
 }
 
 impl<A: PartialEq> PartialEq for &[A] {
-    fn eq(&self, other: &Self) -> bool {
+    fn eq(&self, other: &Self) -> bool
+        total_if {
+            length self.now.now ≡ length other.now.now →
+            (i : ℕ) (x y : A) → get_elem? self.now.now i ≡ Some x → get_elem? other.now.now i ≡ Some y →
+            A-PartialEq.eq-total_if this-call (record { now = x }) (record { now = y })
+        }
+        spec defaults {
+            record {
+                ends = λ bounds _ _ x y _ _. (bounds.0).0 (record { now = x }) (record { now = y });
+                panics = λ cause. cause;
+            }
+        }
+    {
         are_equal::<A>(self, other)
     }
 }
 
 impl<A: PartialEq, const N: usize> PartialEq for [A; N] {
-    fn eq(&self, other: &Self) -> bool {
+    fn eq(&self, other: &Self) -> bool
+        total_if {
+            length self.now ≡ length other.now →
+            (i : ℕ) (x y : A) → get_elem? self.now i ≡ Some x → get_elem? other.now i ≡ Some y →
+            A-PartialEq.eq-total_if this-call (record { now = x }) (record { now = y })
+        }
+        spec defaults {
+            record {
+                ends = λ bounds _ _ x y _ _. (bounds.0).0 (record { now = x }) (record { now = y });
+                panics = λ cause. cause;
+            }
+        }
+    {
         are_equal::<A>(self, other)
     }
 }

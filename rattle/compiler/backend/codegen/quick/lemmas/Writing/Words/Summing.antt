@@ -1,0 +1,213 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unsigned sums whose carry stays in the flags.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Writing.Calculated use AddsUp, CanSum, IsWord
+from Rattle.flat.specs.Internal.Writing.Effects use Computes, operand_for, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use
+    IsSize, IsSmall, imm_of, instruction, rm_of, width_of
+from Rattle.flat.specs.Internal.Writing.Moving use FetchesLow, Offers, offered
+from Rattle.flat.specs.Lemmas.Writing.Lines.Performing use adds, adds_constant
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    gpr_kept, reaches_less, reaches_then, spares_less, spares_then, still_readable, word_kept,
+    word_register
+from Rattle.flat.specs.Lemmas.Writing.Words.Combining use computes_binary, is_sum
+from Rattle.flat.specs.Lemmas.Writing.Words.Offered use
+    after_offer, by_size, constant_is, held_is_apart, is_moved
+from Rattle.flat.specs.Lemmas.Writing.Words.Steps use agrees, agrees_with, width_fits
+from Rattle.flat.types use emit-Place as Place
+use Rattle.flat_ir.specs.Operators
+from Rattle.flat_ir.specs.Program use Program
+from Rattle.flat_ir.types use Kind, Op as Flat-Op
+from Rattle.flat_machine.specs.Internal.Selected use register
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.machine.specs.Sizes use width
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64.specs.Places use imm_width
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x64.types use AluOp, Cond, Op-Type as Op, Rm
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_flags_is
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from RattleLemmas.Widths use Width, bits, w32, w64
+from RattleLemmas.Words use low_part
+from RattleLists.Cases use by_test
+from native.Bool use eqb, leb, ltb
+from native.Nat use add_comm, mod-eq_of_lt
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers
+
+sum_is : (a b bytes : ℕ)
+    → IsSize bytes
+    → bin BinOp.Add (Operators.width_of bytes) a b ≡ (a + b) % 256 ^ bytes
+unfolding bin
+sum_is a b =
+    by_size (λ bytes. bin BinOp.Add (Operators.width_of bytes) a b ≡ (a + b) % 256 ^ bytes) refl
+      refl
+
+carries : (w : Width) (a b : ℕ)
+    → a < 2 ^ bits w
+    → b < 2 ^ bits w
+    → holds Cond.B (alu_flags AluOp.Add 0 w a b) ≡ some (leb (2 ^ bits w) (a + b))
+carries w a b one other = rw (holds_is, alu_flags_is AluOp.Add false w a b one other) refl
+
+carry_is : (a b bytes : ℕ)
+    → IsSize bytes
+    → (a < 2 ^ 64) × (b < 2 ^ 64)
+    → let w = width (width_of bytes) in
+      holds Cond.B (alu_flags AluOp.Add 0 w (low_part w a) (low_part w b))
+      ≡ some (leb (256 ^ bytes) (a % 256 ^ bytes + b % 256 ^ bytes))
+carry_is a b bytes is_size (one, other) =
+    by_size
+      (λ bytes.
+        let w = width (width_of bytes) in
+        holds Cond.B (alu_flags AluOp.Add 0 w (low_part w a) (low_part w b))
+        ≡ some (leb (256 ^ bytes) (a % 256 ^ bytes + b % 256 ^ bytes)))
+      (carries w32 _ _ (omega only) (omega only))
+      (rw (mod-eq_of_lt one, mod-eq_of_lt other) (carries w64 a b one other)) bytes is_size
+
+constant_carry_is : (a word own bytes : ℕ)
+    → IsSize bytes
+    → a < 2 ^ 64
+    → let w = imm_width (imm_of bytes word) in
+      holds Cond.B (alu_flags AluOp.Add 0 w (low_part w a) (own % 256 ^ bytes))
+      ≡ some (leb (256 ^ bytes) (a % 256 ^ bytes + own % 256 ^ bytes))
+constant_carry_is a word own bytes is_size small =
+    by_size
+      (λ bytes.
+        let w = imm_width (imm_of bytes word) in
+        holds Cond.B (alu_flags AluOp.Add 0 w (low_part w a) (own % 256 ^ bytes))
+        ≡ some (leb (256 ^ bytes) (a % 256 ^ bytes + own % 256 ^ bytes)))
+      (carries w32 _ _ (omega only) (omega only))
+      (rw (mod-eq_of_lt small) (carries w64 a _ small (omega only))) bytes is_size
+
+-- A sum is below either operand just if it went past the width.
+pub is_below : (x y bytes : ℕ)
+    → IsSize bytes
+    → (x < 256 ^ bytes) × (y < 256 ^ bytes)
+    → (leb (256 ^ bytes) (x + y) ≡ ltb ((x + y) % 256 ^ bytes) x)
+      × (leb (256 ^ bytes) (x + y) ≡ ltb ((x + y) % 256 ^ bytes) y)
+is_below x y _ (inl four) small =
+    rw four (grind_qf only (rw four at small), grind_qf only (rw four at small))
+is_below x y _ (inr eight) small =
+    rw eight (grind_qf only (rw eight at small), grind_qf only (rw eight at small))
+
+-- ## Into a register that has the left operand
+
+mod _ (bytes to : ℕ) (is_size : IsSize bytes) (is_word : to < 16) where
+  pub sums_constant : (word own : ℕ)
+      → IsSmall word × (word % 256 ^ min bytes 8 ≡ own % 256 ^ min bytes 8)
+      → AddsUp bytes (Place.Register to) (Place.Constant own) [ to, 11 ] to
+          [ instruction (Op.AluImm AluOp.Add (Rm.Reg (register to)) (imm_of bytes word)) ]
+  sums_constant word own small place core _ fits _ =
+      let constant = constant_is bytes word own (inr is_size) small in
+      reaches_less (adds_constant place core fits to is_word (imm_of bytes word))
+        λ _ (sets, flags).
+          (spares_less [ to, 11 ] sets.spares λ _ is. omega only is,
+            sets.has
+              ∙ rw (constant, word_register core to is_word)
+                  (agrees_with 0 word (core.gpr to) own bytes is_size BinOp.Add refl)
+              ∙ sum_is _ _ bytes is_size,
+            rw (flags, constant, word_register core to is_word)
+              (constant_carry_is (core.gpr to) word own bytes is_size (fits.0 to)))
+
+  pub sums_offer : (from : Place) (first : List Line)
+      → ¬ (to ≡ 11) × IsWord from
+      → Offers from 11 first
+      → AddsUp bytes (Place.Register to) from [ to, 11 ] to (
+          first
+          ++ [ instruction
+                (Op.Alu AluOp.Add
+                  (width_of bytes)
+                  (register to)
+                  (rm_of (operand_for (offered from 11)))) ])
+  sums_offer from _ (other, word) offers place core are_low fits (_, reads) =
+      after_offer 11 (omega only) from offers word (are_low, fits, reads) λ middle got.
+        let kept = gpr_kept got.spares.0 to is_word λ is. omega only (is, other) in
+        reaches_less
+          (adds place middle got.spares.0.fits to is_word (width_of bytes) _
+            (got.finds _ (width_fits bytes is_size)))
+          λ _ (sets, flags).
+            (spares_then (spares_less [ to, 11 ] got.spares λ _ is. omega only is) sets.spares
+                λ _ is. omega only is,
+              sets.has
+                ∙ rw (kept, word_register core to is_word)
+                    (agrees 0 (core.gpr to) _ bytes is_size BinOp.Add refl)
+                ∙ sum_is _ _ bytes is_size,
+              rw (flags, kept, word_register core to is_word)
+                (carry_is (core.gpr to) _ bytes is_size (fits.0 to, got.fits)))
+
+-- ## Into any register
+
+mod _ (bytes : ℕ) (left right : Place) (to : ℕ) where
+  -- Fetching the left operand leaves the right one.
+  abbrev pub MayFetch : Type 0
+  MayFetch =
+      ¬ (right ≡ Place.Register to)
+      ⊎ (right ≡ Place.Register to) × (left ≡ Place.Register to)
+
+  pub may_fetch : left ≡ Place.Register to → MayFetch
+  may_fetch here = by_place right refl
+    where
+      by_place : (place : Place) → right ≡ place → MayFetch
+      by_place (Place.Register own) same =
+          by_test (eqb own to)
+            (λ is.
+              let there : own ≡ to = grind_qf only is in
+              inr (same ∙ ap Place.Register there, here))
+            λ other. inl λ is. let there = sym same ∙ is in grind_qf only (there, other)
+      by_place _ same = inl λ is. cc only (same, is)
+
+  pub sums_in_place : (first second : List Line)
+      → CanSum bytes left right to
+      → MayFetch
+      → FetchesLow to left bytes first
+      → AddsUp bytes (Place.Register to) right [ to, 11 ] to second
+      → AddsUp bytes left right [ to, 0, 11 ] to (first ++ second)
+  sums_in_place _ _ can free fetches sums place core are_low fits may =
+      let (is_word, apart, _) = can.is_target in
+      reaches_then (fetches place core are_low fits may.0) λ middle (spares, low_bytes).
+        let fetched = low_bytes (is_moved to is_word left) in
+        let stays : word_at middle right % 256 ^ bytes ≡ word_at core right % 256 ^ bytes =
+          elim free [
+            | inl other ↦
+                ap (λ n. n % 256 ^ bytes)
+                  (word_kept spares right
+                    (held_is_apart right to can.are_held.1 (inr (inr (apart, other)))))
+            | inr (one, other) ↦ rw one (rw other at fetched)
+          ] in
+        let still = still_readable spares.0 (λ is. omega only (is, apart)) right may.1 in
+        reaches_less (sums place middle are_low spares.0.fits (tt, still)) λ _ (more, sum, carry).
+          (spares_then (spares_less [ to, 0, 11 ] spares λ _ is. omega only is) more
+              λ _ is. omega only is,
+            sum ∙ rw (fetched, stays) refl, carry ∙ rw (fetched, stays) refl)
+
+  pub sums_swapped : (changed : List ℕ) (lines : List Line)
+      → AddsUp bytes right left changed to lines
+      → AddsUp bytes left right changed to lines
+  sums_swapped _ _ sums place core are_low fits may =
+      let swaps =
+        add_comm (word_at core right % 256 ^ bytes) (word_at core left % 256 ^ bytes) in
+      reaches_less (sums place core are_low fits (may.1, may.0)) λ _ (spares, sum, carry).
+        (spares, sum ∙ ap (λ n. n % 256 ^ bytes) swaps,
+          carry ∙ ap (λ n. some (leb (256 ^ bytes) n)) swaps)
+
+pub computes_sum : (program : Program) (op : Flat-Op) (left right : Place) (to : ℕ)
+    (lines : List Line)
+    → (op.kind ≡ Kind.Alu) × (op.x ≡ 0)
+    → IsSize op.width × (to < 16)
+    → AddsUp op.width left right [ to, 0, 11 ] to lines
+    → Computes program op left right to to lines
+computes_sum program op left right to lines (kind, adds) (is_size, is_word) sums =
+    computes_binary program op left right to (inl kind) to lines (is_word, is_word)
+      λ place core are_low fits may.
+        reaches_less (sums place core are_low fits (may.0, may.1)) λ _ (spares, sum, _). (spares,
+          λ it is. rw (is_sum op kind adds it is) (sum ∙ sym (sum_is _ _ op.width is_size)))

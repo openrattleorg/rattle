@@ -212,6 +212,76 @@ impl<'src> Checker<'src> {
                 .any_part(self.cx.children(ty), |part| self.points_to_unsized(part))
     }
 
+    /// The impls of the program with a `?Sized` parameter that would give one of these methods to this
+    /// receiver, or to what it refers to, if a type could have no size. As `impl<T: ?Sized> A for Box<T>`
+    /// does for `Box<str>`, and `for &T` for `&&str`.
+    pub(super) fn passed_over(
+        &self,
+        receiver: Ty,
+        name: &str,
+        in_scope: &[Method<'src>],
+    ) -> Passed
+        requires { HasTy self.now.cx receiver × All (HasMethod self.now.cx) in_scope.now }
+    {
+        let pointee = self.cx.as_reference(receiver);
+        // A `&str` by itself is a `str` to rustc first, and the search goes on to that.
+        let is_reference_form = matches!(
+            self.cx.head(receiver),
+            Head::Named(id) if self.cx.scope().is_reference_form(id)
+        );
+        let mut passed = Passed::Nothing;
+        for &declared in in_scope {
+            let Some(trait_id) = declared.signature.owner().enclosing_trait() else {
+                continue;
+            };
+            if !is_reference_form {
+                passed = self.add_passed(passed, trait_id, receiver, name);
+            }
+            if let Some((_, target)) = pointee {
+                passed = self.add_passed(passed, trait_id, target, name);
+            }
+        }
+        passed
+    }
+
+    /// Adds what the impls of this trait for `ty` do that a type with no size would have.
+    fn add_passed(&self, mut passed: Passed, trait_id: ItemId, ty: Ty, name: &str) -> Passed
+        requires { HasTy self.now.cx ty }
+    {
+        let impls = self.cx.own_unsized_impls(trait_id, ty);
+        for &id in impls.as_slice() {
+            passed = passed.and(if self.cx.scope().passes_on(id, name) {
+                Passed::Forwarding(trait_id)
+            } else {
+                Passed::Other
+            });
+        }
+        passed
+    }
+
+    /// The same for a box, as `impl<T: ?Sized + A> B for Box<T>` is for a `Box<dyn A>`: rustc takes that
+    /// impl before it looks at what the box holds.
+    ///
+    /// A method that takes `self: Box<Self>` counts too. For a `Box<dyn A>` rustc would not take the
+    /// impl's, but for a `Box<Box<dyn A>>` it does, and the search has no such impl to take there, so
+    /// it comes here. So both are refused.
+    pub(super) fn passed_over_box(
+        &self,
+        receiver: Ty,
+        name: &str,
+        in_scope: &[Method<'src>],
+    ) -> Passed
+        requires { HasTy self.now.cx receiver × All (HasMethod self.now.cx) in_scope.now }
+    {
+        match self.cx.head(receiver) {
+            Head::Named(id)
+                if self.cx.scope().origin_of(id) != id
+                    && !self.cx.scope().is_reference_form(id) =>
+                self.passed_over(receiver, name, in_scope),
+            _ => Passed::Nothing,
+        }
+    }
+
     /// Whether it is known not to be a `&named` already.
     fn needs_coercion(&self, given: Ty, named: Ty) -> bool
         requires { HasTy self.now.cx given × HasTy self.now.cx named }
@@ -360,6 +430,26 @@ impl<'src> Checker<'src> {
         match self.cx.as_pointer(ty) {
             Some((_, pointee)) => Some(pointee),
             None => self.cx.only_argument(LangItem::NonNull, ty),
+        }
+    }
+}
+
+/// What a step of method search goes past, that rustc would have taken.
+#[derive(Clone, Copy)]
+pub(super) enum Passed {
+    Nothing,
+    /// Only impls that call this trait's method on what the pointer holds.
+    Forwarding(ItemId),
+    Other,
+}
+
+impl Passed {
+    /// What two steps go past together. Two traits, or any impl that does more, count as another method.
+    pub(super) fn and(self, next: Passed) -> Passed {
+        match (self, next) {
+            (Passed::Nothing, other) | (other, Passed::Nothing) => other,
+            (Passed::Forwarding(first), Passed::Forwarding(second)) if first == second => self,
+            _ => Passed::Other,
         }
     }
 }

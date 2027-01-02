@@ -1,0 +1,175 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Cells : Type 0 → Type 0
+Cells F = ℕ → F
+
+pub data Space : Type 0 where
+  input-space : Space
+  shared-space : Space
+  output-space : Space
+
+pub record Access : Type 0 where
+  pub lane : ℕ
+  pub space : Space
+  pub word : ℕ
+  pub write : Bool
+
+pub data Move : Type 0 where
+  read-input : Move
+  read-own : Move
+  read-partner : ℕ → Move
+  add-values : Move
+  write-own : Move
+  write-result : Move
+  arrive : Move
+
+pub data Phase : Type 0 where
+  initialize : Phase
+  combine : ℕ → Phase
+  publish : Phase
+  missing-initial-barrier : ℕ → Phase
+
+abbrev pub combine-path : ℕ → ℕ → List Move
+combine-path stride lane =
+    cond (ltb lane stride) [ read-own, read-partner stride, add-values, write-own, arrive ]
+      [ arrive ]
+
+abbrev pub path : Phase → ℕ → List Move
+path initialize _ = [ read-input, write-own, arrive ]
+path (combine stride) lane = combine-path stride lane
+path publish lane = cond (eqb lane zero) [ read-own, write-result, arrive ] [ arrive ]
+path (missing-initial-barrier stride) lane = read-input ∷ write-own ∷ combine-path stride lane
+
+pub record Local (F : Type 0) : Type 0 where
+  pub todo : List Move
+  pub left : F
+  pub right : F
+  pub own : Option F
+  pub result : Option F
+
+pub record State (F : Type 0) : Type 0 where
+  pub locals : ℕ → Local F
+  pub trace : List Access
+
+abbrev pub start : {F : Type 0} → F → Phase → State F
+start seed phase = record {
+  locals = λ lane. record {
+    todo = path phase lane;
+    left = seed;
+    right = seed;
+    own = none;
+    result = none;
+  };
+  trace = [];
+}
+
+abbrev pub replace : {A : Type 0} → ℕ → A → (ℕ → A) → ℕ → A
+replace slot value old i = cond (eqb i slot) value (old i)
+
+abbrev pub value-or : {F : Type 0} → Option F → F → F
+value-or none initial = initial
+value-or (some value) _ = value
+
+-- Each path can store only its own shared word. Reading through this projection
+-- observes the latest store for that word, including before a barrier releases.
+abbrev pub visible : {F : Type 0} → Cells F → State F → Cells F
+visible initial state i = value-or (state.locals i).own (initial i)
+
+abbrev pub output : {F : Type 0} → F → State F → F
+output initial state = value-or (state.locals zero).result initial
+
+abbrev pub access : ℕ → Space → ℕ → Bool → Access
+access lane space word write = record { lane = lane; space = space; word = word; write = write }
+
+abbrev pub move-access : ℕ → Move → Option Access
+move-access lane read-input = some (access lane input-space lane false)
+move-access lane read-own = some (access lane shared-space lane false)
+move-access lane (read-partner stride) = some (access lane shared-space (lane + stride) false)
+move-access lane write-own = some (access lane shared-space lane true)
+move-access lane write-result = some (access lane output-space zero true)
+move-access _ _ = none
+
+abbrev pub log-access : Option Access → List Access → List Access
+log-access none events = events
+log-access (some event) events = event ∷ events
+
+abbrev pub next-local :
+    {F : Type 0} → (F → F → F) → Cells F → Cells F → ℕ → Local F → Move → List Move → Local F
+next-local add inputs shared lane current move rest = record {
+  todo = rest;
+  left = elim move [
+    | read-input ↦ inputs lane
+    | read-own ↦ shared lane
+    | add-values ↦ add current.left current.right
+    | _ ↦ current.left
+  ];
+  right = elim move [ read-partner stride ↦ shared (lane + stride) | _ ↦ current.right ];
+  own = elim move [ write-own ↦ some current.left | _ ↦ current.own ];
+  result = elim move [ write-result ↦ some current.left | _ ↦ current.result ];
+}
+
+abbrev pub turn : {F : Type 0} → (F → F → F) → Cells F → Cells F → ℕ → State F → State F
+turn add inputs initial lane state =
+    let local = state.locals lane in
+    elim local.todo [
+      | [] ↦ state
+      | move ∷ rest ↦ record {
+        locals =
+            replace lane (next-local add inputs (visible initial state) lane local move rest)
+              state.locals;
+        trace = log-access (move-access lane move) state.trace;
+      }
+    ]
+
+abbrev pub run : {F : Type 0} → (F → F → F) → Cells F → Cells F → List ℕ → State F → State F
+run add inputs initial [] state = state
+run add inputs initial (lane ∷ rest) state =
+    run add inputs initial rest (turn add inputs initial lane state)
+
+abbrev pub run-phase : {F : Type 0} → (F → F → F) → Cells F → Cells F → Phase → List ℕ → State F
+run-phase add inputs initial phase order = run add inputs initial order (start (initial zero) phase)
+
+abbrev pub width : ℕ → ℕ
+width zero = 1
+width (suc depth) = width depth + width depth
+
+pub data RoundOrders : ℕ → Type 0 where
+  done : RoundOrders zero
+  more : {depth : ℕ} → List ℕ → RoundOrders depth → RoundOrders (suc depth)
+
+pub record Orders (depth : ℕ) : Type 0 where
+  pub init : List ℕ
+  pub rounds : RoundOrders depth
+  pub last : List ℕ
+
+abbrev pub run-rounds : {F : Type 0}
+    → (F → F → F)
+    → Cells F
+    → (depth : ℕ) → RoundOrders depth
+    → Cells F
+    → Cells F × List (List Access)
+run-rounds add inputs zero done initial = (initial, [])
+run-rounds add inputs (suc depth) (more order rest) initial =
+    let phase = run-phase add inputs initial (combine (width depth)) order in
+    let tail = run-rounds add inputs depth rest (visible initial phase) in
+    (tail.0, phase.trace ∷ tail.1)
+
+abbrev pub run-reduction : {F : Type 0}
+    → (F → F → F)
+    → Cells F
+    → Cells F
+    → F
+    → (depth : ℕ) → Orders depth
+    → F × List (List Access)
+run-reduction add inputs initial old-output depth orders =
+    let copy = run-phase add inputs initial initialize orders.init in
+    let rounds = run-rounds add inputs depth orders.rounds (visible initial copy) in
+    let last = run-phase add inputs rounds.0 publish orders.last in
+    (output old-output last, copy.trace ∷ (rounds.1 ++ [ last.trace ]))

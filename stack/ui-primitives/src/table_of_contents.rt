@@ -1,0 +1,277 @@
+//! A table of contents: the links to the headings of a long page, nested
+//! by their level, with the section in view marked. The app tells it where
+//! the headings are and how far the page is scrolled, and it decides which
+//! one is current, also at the very end of the page.
+
+#![dialect(Rust)]
+
+use crate::part::Part;
+use ui::element::{BuildError, Element};
+
+/// One heading of the page: where its link leads, what it says and how
+/// deeply it is nested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heading {
+    /// The fragment the link points at, without the `#`.
+    pub id: String,
+    /// The text of the link and of the heading.
+    pub text: String,
+    /// The level of the heading, from 1 to 6.
+    pub level: u8,
+}
+
+impl Heading {
+    pub fn new(id: &str, text: &str, level: u8) -> Heading {
+        Heading { id: id.to_string(), text: text.to_string(), level: level.clamp(1, 6) }
+    }
+}
+
+impl From<&Heading> for Heading {
+    fn from(value: &Heading) -> Self {
+        value.clone()
+    }
+}
+
+impl From<(&str, &str, u8)> for Heading {
+    fn from(value: (&str, &str, u8)) -> Self {
+        Heading::new(value.0, value.1, value.2)
+    }
+}
+
+impl From<(&str, u8)> for Heading {
+    fn from(value: (&str, u8)) -> Self {
+        Heading::new(value.0, value.0, value.1)
+    }
+}
+
+impl From<(String, String, u8)> for Heading {
+    fn from(value: (String, String, u8)) -> Self {
+        Heading::new(&value.0, &value.1, value.2)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableOfContents {
+    id: String,
+    headings: Vec<Heading>,
+    /// Where each heading is on the page, in the same order as `headings`.
+    positions: Vec<u64>,
+    /// How far the page is scrolled, in pixels.
+    scroll: u64,
+    /// The full height of the page, in pixels.
+    page: u64,
+    /// The height of the window, in pixels.
+    view: u32,
+    /// The heading that is in view, if any.
+    current: Option<usize>,
+}
+
+impl TableOfContents {
+    /// A table of contents for `headings`, named by `id`.
+    pub fn new<I, H>(id: &str, headings: I) -> TableOfContents
+    where
+        I: IntoIterator<Item = H>,
+        H: Into<Heading>,
+    {
+        let headings: Vec<Heading> = headings.into_iter().map(Into::into).collect();
+        TableOfContents {
+            id: id.to_string(),
+            positions: vec![0; headings.len()],
+            scroll: 0,
+            page: 0,
+            view: 0,
+            current: if headings.is_empty() { None } else { Some(0) },
+            headings,
+        }
+    }
+
+    pub fn headings(&self) -> &[Heading] {
+        &self.headings
+    }
+
+    /// Replace the headings.
+    pub fn set_headings<I, H>(&mut self, headings: I)
+    where
+        I: IntoIterator<Item = H>,
+        H: Into<Heading>,
+    {
+        self.headings = headings.into_iter().map(Into::into).collect();
+        if self.positions.len() != self.headings.len() {
+            self.positions = vec![0; self.headings.len()];
+        }
+        self.recompute();
+    }
+
+    pub fn positions(&self) -> &[u64] {
+        &self.positions
+    }
+
+    /// The app passes the positions of the headings on the page. A negative
+    /// value is taken as 0.
+    pub fn set_positions<P, I>(&mut self, positions: I)
+    where
+        P: TryInto<i128>,
+        <P as TryInto<i128>>::Error: std::fmt::Debug,
+        I: IntoIterator<Item = P>,
+    {
+        let collected: Vec<u64> = positions
+            .into_iter()
+            .map(|value| {
+                let value = value.try_into().unwrap();
+                if value < 0 { 0 } else { u64::try_from(value).unwrap_or(u64::MAX) }
+            })
+            .collect();
+        if collected.len() == self.headings.len() {
+            self.positions = collected;
+        } else if !collected.is_empty() {
+            // Pad or trim to the number of headings.
+            let mut next = vec![0; self.headings.len()];
+            for (at, value) in collected.into_iter().enumerate() {
+                if at < next.len() {
+                    next[at] = value;
+                }
+            }
+            self.positions = next;
+        }
+        self.recompute();
+    }
+
+    /// Alias for `set_positions`.
+    pub fn positions_set<P, I>(&mut self, positions: I)
+    where
+        P: TryInto<i128>,
+        <P as TryInto<i128>>::Error: std::fmt::Debug,
+        I: IntoIterator<Item = P>,
+    {
+        self.set_positions(positions)
+    }
+
+    /// How far the page is scrolled.
+    pub fn scroll(&self) -> u64 {
+        self.scroll
+    }
+
+    /// The app passes how far the page is scrolled. A negative value is taken
+    /// as 0, as browsers report while the page bounces at the top.
+    pub fn set_scroll<P>(&mut self, scroll: P)
+    where
+        P: TryInto<i128>,
+        <P as TryInto<i128>>::Error: std::fmt::Debug,
+    {
+        let scroll = scroll.try_into().unwrap();
+        self.scroll = if scroll < 0 { 0 } else { u64::try_from(scroll).unwrap_or(u64::MAX) };
+        self.recompute();
+    }
+
+    /// Alias for `set_scroll`.
+    pub fn scroll_to<P>(&mut self, scroll: P)
+    where
+        P: TryInto<i128>,
+        <P as TryInto<i128>>::Error: std::fmt::Debug,
+    {
+        self.set_scroll(scroll)
+    }
+
+    /// The app passes the height of the page and of the window, so the last
+    /// section is current at the very end of the page.
+    pub fn set_extent<A, B>(&mut self, page: A, view: B)
+    where
+        A: TryInto<u64>,
+        <A as TryInto<u64>>::Error: std::fmt::Debug,
+        B: TryInto<u32>,
+        <B as TryInto<u32>>::Error: std::fmt::Debug,
+    {
+        self.page = page.try_into().unwrap();
+        self.view = view.try_into().unwrap();
+        self.recompute();
+    }
+
+    pub fn update<P, I>(&mut self, scroll: P, positions: I)
+    where
+        P: TryInto<i128>,
+        <P as TryInto<i128>>::Error: std::fmt::Debug,
+        I: IntoIterator<Item = P>,
+    {
+        self.set_scroll(scroll);
+        self.set_positions(positions);
+    }
+
+    pub fn current(&self) -> Option<usize> {
+        self.current
+    }
+
+    fn recompute(&mut self) {
+        if self.headings.is_empty() {
+            self.current = None;
+            return;
+        }
+        let max_scroll = self.page.saturating_sub(u64::from(self.view));
+        let at_end = self.page > u64::from(self.view) && self.scroll >= max_scroll;
+        if at_end {
+            self.current = Some(self.headings.len() - 1);
+            return;
+        }
+        let mut found = None;
+        for (at, &position) in self.positions.iter().enumerate() {
+            if position <= self.scroll {
+                found = Some(at);
+            } else {
+                break;
+            }
+        }
+        self.current = found.or(Some(0));
+    }
+
+    /// The table of contents, a navigation landmark named `label`.
+    pub fn view(&self, label: &str) -> Result<Element, BuildError> {
+        let current = self.current;
+        // Build child lists by level, under a virtual root at level 0.
+        let n = self.headings.len();
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        let mut stack: Vec<usize> = vec![n];
+        for i in 0..n {
+            let level = self.headings[i].level;
+            while stack.len() > 1 && self.headings[stack[stack.len() - 1]].level >= level {
+                stack.pop();
+            }
+            let parent = *stack.last().unwrap();
+            children[parent].push(i);
+            stack.push(i);
+        }
+
+        fn render(
+            indices: &[usize],
+            children: &[Vec<usize>],
+            headings: &[Heading],
+            current: Option<usize>,
+        ) -> Vec<Result<Element, BuildError>> {
+            indices
+                .iter()
+                .map(|&i| {
+                    let heading = &headings[i];
+                    let is_current = current == Some(i);
+                    let link = Part::new("a", "link")
+                        .attr("href", &format!("#{}", heading.id))
+                        .attr_if(is_current, "aria-current", "true")
+                        .attr("aria-level", heading.level.to_string())
+                        .text(&heading.text)
+                        .build();
+                    let mut item = Part::new("li", "item").child(link);
+                    if !children[i].is_empty() {
+                        let inside = render(&children[i], children, headings, current);
+                        item = item.child(
+                            Part::new("ul", "list").children(inside.into_iter()).build(),
+                        );
+                    }
+                    item.build()
+                })
+                .collect()
+        }
+
+        let top = render(&children[n], &children, &self.headings, current);
+        Part::new("nav", "root")
+            .attr("aria-label", label)
+            .child(Part::new("ul", "list").children(top.into_iter()).build())
+            .build()
+    }
+}

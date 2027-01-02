@@ -85,6 +85,12 @@ largest process had a resident set of 7.3 GiB in the first and 6.0 GiB
 in the second. So this commit does not need the 32 GiB that the
 [README](../README.md#building-from-source) asks for.
 
+Why two jobs: the day before, [a run](https://github.com/openrattleorg/rattle/actions/runs/50823111905)
+by [@liamlharris](https://github.com/liamlharris) had measured the whole
+script in one job of a free runner. Stage 0 took 17 minutes, stage 1
+4 h 40 min and stage 2 45 minutes. The job reached its limit of 350
+minutes in stage 3, and a job that is stopped saves nothing.
+
 Since then the weekly workflow
 [`bootstrap.yml`](../../.github/workflows/bootstrap.yml) builds each
 commit twice, on runners and in folders of their own. Its last job

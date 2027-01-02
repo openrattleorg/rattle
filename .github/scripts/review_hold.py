@@ -31,6 +31,10 @@ right before it merges, because a check that passed an hour ago knows no newer r
 
 Usage: review_hold.py REPO PR HEAD_SHA MAINTAINERS_FILE     (exit 0: free, 1: held, 2: GitHub did not answer)
 """
+import sys
+if __name__ == "__main__":  # no file beside this one can stand in for a standard module, with python3 -I or without
+    HERE = __file__.rpartition("/")[0] or "."
+    sys.path = [p for p in sys.path if p != HERE] + [HERE]
 import base64
 import datetime as dt
 import hashlib

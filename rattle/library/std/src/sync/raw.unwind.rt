@@ -1,0 +1,118 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What `Mutex` and `RwLock` are made of. Each lock also notes whether a panic made a thread give it back, after which
+//! the value may be half changed. The dialect's locks tell their users so.
+
+/// A reference to a `Mutex` or an `RwLock`.
+pub(crate) trait HasLock: Copy {
+    fn raw_lock(self) -> *const lock::RawLock;
+}
+
+pub(crate) mod lock {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::unwinding::is_panicking;
+    use os::lock;
+
+    #[derive(Drop)]
+    #[repr(C)]
+    pub(crate) struct RawLock {
+        pub(super) lock: lock::RawLock,
+
+        /// Whether its holder took it in a destructor that a panic runs. Only the holder uses it.
+        taken_in_panic: u32,
+        is_poisoned: AtomicU32,
+    }
+
+    pub(crate) const fn unlocked() -> RawLock {
+        RawLock { lock: lock::unlocked(), taken_in_panic: 0, is_poisoned: AtomicU32::new(0) }
+    }
+
+    pub(crate) unsafe fn acquire(lock: *mut RawLock) {
+        unsafe {
+            lock::acquire(&raw mut (*lock).lock);
+            note_taken(lock);
+        }
+    }
+
+    pub(crate) unsafe fn reacquire(lock: *mut RawLock) {
+        unsafe {
+            lock::reacquire(&raw mut (*lock).lock);
+            note_taken(lock);
+        }
+    }
+
+    pub(crate) unsafe fn try_acquire(lock: *mut RawLock) -> bool {
+        unsafe {
+            let is_taken = lock::try_acquire(&raw mut (*lock).lock);
+            if is_taken {
+                note_taken(lock);
+            }
+            is_taken
+        }
+    }
+
+    pub(crate) unsafe fn release(lock: *mut RawLock) {
+        unsafe {
+            note_given(lock);
+            lock::release(&raw mut (*lock).lock);
+        }
+    }
+
+    /// For a thread that now holds the lock alone.
+    pub(super) unsafe fn note_taken(lock: *mut RawLock) {
+        unsafe { (*lock).taken_in_panic = is_panicking() as u32 };
+    }
+
+    /// For the same thread, before it gives the lock back.
+    pub(super) unsafe fn note_given(lock: *mut RawLock) {
+        unsafe {
+            if is_panicking() && (*lock).taken_in_panic == 0 {
+                (*lock).is_poisoned.store(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) unsafe fn is_poisoned(lock: *const RawLock) -> bool {
+        unsafe { (*lock).is_poisoned.load(Ordering::Relaxed) != 0 }
+    }
+
+    pub(crate) unsafe fn clear_poison(lock: *const RawLock) {
+        unsafe { (*lock).is_poisoned.store(0, Ordering::Relaxed) }
+    }
+}
+
+pub(crate) mod semaphore {
+    use os::semaphore;
+    use super::lock::{RawLock, note_given, note_taken};
+
+    /// Nobody else is in once this thread has entered with room for no other. That is a writer.
+    pub(crate) unsafe fn acquire(lock: *mut RawLock, weight: u32, most: u32, enough: u32) {
+        unsafe {
+            semaphore::acquire(&raw mut (*lock).lock, weight, most, enough);
+            if most == 0 {
+                note_taken(lock);
+            }
+        }
+    }
+
+    pub(crate) unsafe fn try_acquire(lock: *mut RawLock, weight: u32, most: u32) -> bool {
+        unsafe {
+            let is_in = semaphore::try_acquire(&raw mut (*lock).lock, weight, most);
+            if is_in && most == 0 {
+                note_taken(lock);
+            }
+            is_in
+        }
+    }
+
+    /// A reader's weight is 1, and a writer's is more. A reader changes nothing, so its panic poisons nothing.
+    pub(crate) unsafe fn release(lock: *mut RawLock, negated: u32) {
+        unsafe {
+            if negated != !0 {
+                note_given(lock);
+            }
+            semaphore::release(&raw mut (*lock).lock, negated);
+        }
+    }
+}

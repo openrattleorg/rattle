@@ -1,12 +1,16 @@
 -- Copyright 2026 Anthropic PBC
+-- Modified by the Rattle Foundation contributors, 2026.
 -- SPDX-License-Identifier: Apache-2.0
 
--- What `retain_mut` keeps.
+-- What `retain_mut` and `dedup_by` keep.
 mod Retaining {𝓁} where
+from Prim.Native.Nat use ◌-◌
 from RattleOwnership.References use MutValue
+from native.List use get_elem?, length, take
 from std.Bool use Bool, cond
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use Lift
+from std.Option use some
 from std.Path use ◌≡◌
 
 mod _ {State A : Type 0} where
@@ -21,3 +25,21 @@ mod _ {State A : Type 0} where
       × gives state (record { old = x; new = changed }) is_kept next
       × RetainsChanged gives next rest later
       × (kept ≡ cond is_kept (changed ∷ later) later)
+
+  -- The comparison sees the next element first, the last one kept second. Both are lent.
+  -- A match discards the next element, not the change made to the last one kept.
+  mod _ (gives : State → MutValue A × MutValue A → Bool → State → Type 𝓁) where
+    abbrev pub DedupsOnto : State → (front rest kept : List A) → Type 𝓁
+    DedupsOnto _ front [] kept = Lift {0, 𝓁} (kept ≡ front)
+    DedupsOnto state front (x ∷ rest) kept =
+        let end = length front - 1 in
+        (last : A) × (changed : A) × (left : A) × (same : Bool) × (next : State)
+        × (get_elem? front end ≡ some last)
+        × gives state (record { old = x; new = changed }, record { old = last; new = left }) same next
+        × (let written = take end front ++ [ left ] in
+           DedupsOnto next (cond same written (written ++ [ changed ])) rest kept)
+
+    -- A nonempty vector keeps the first element without a comparison.
+    abbrev pub Dedups : State → (elements kept : List A) → Type 𝓁
+    Dedups _ [] kept = Lift {0, 𝓁} (kept ≡ [])
+    Dedups state (x ∷ rest) kept = DedupsOnto state [ x ] rest kept

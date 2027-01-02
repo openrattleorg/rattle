@@ -7,6 +7,7 @@ use crate::arm64::*;
 use crate::buf::*;
 use mir::{BinaryOp, Format, IntTy, Mode, Rounding, Ty, UnaryOp, WideOp};
 
+/// Selects the machine operand width, capping 128-bit integer types at one 64-bit limb.
 pub fn int_width(ity: IntTy) -> Width {
     match ity {
         IntTy::U8 | IntTy::I8 => Width::B8,
@@ -16,14 +17,17 @@ pub fn int_width(ity: IntTy) -> Width {
     }
 }
 
+/// Returns the MIR width, including 128, for shift and overflow limits.
 pub fn int_bits(ity: IntTy) -> u32 {
     ity.width()
 }
 
+/// Selects signed extension, comparison, and division from the MIR integer type.
 pub fn is_int_signed(ity: IntTy) -> bool {
     ity.is_signed()
 }
 
+/// Clears excess high bits for narrow integers or copies one full GPR.
 pub fn mask_int(b: &mut CodeBuf, rd: u32, rn: u32, ity: IntTy) {
     let w = int_width(ity);
     if !matches!(w, Width::B64) {
@@ -33,6 +37,7 @@ pub fn mask_int(b: &mut CodeBuf, rd: u32, rn: u32, ity: IntTy) {
     }
 }
 
+/// Fills high bits from the source sign for signed integers and with zero for unsigned integers.
 pub fn extend_int(b: &mut CodeBuf, rd: u32, rn: u32, ity: IntTy) {
     let w = int_width(ity);
     if ity.is_signed() {
@@ -46,6 +51,7 @@ pub fn extend_int(b: &mut CodeBuf, rd: u32, rn: u32, ity: IntTy) {
     }
 }
 
+/// Returns a sign-extended lower bound for a signed scalar integer up to 64 bits.
 fn signed_min(ity: IntTy) -> u64 {
     match ity {
         IntTy::I8 => 0xFFFF_FFFF_FFFF_FF80,
@@ -56,6 +62,7 @@ fn signed_min(ity: IntTy) -> u64 {
     }
 }
 
+/// Returns the upper clamp value for a signed scalar integer up to 64 bits.
 fn signed_max(ity: IntTy) -> u64 {
     match ity {
         IntTy::I8 => 0x7F,
@@ -66,6 +73,7 @@ fn signed_max(ity: IntTy) -> u64 {
     }
 }
 
+/// Returns the all-ones bound for the width of an unsigned scalar integer.
 fn unsigned_max(ity: IntTy) -> u64 {
     match ity {
         IntTy::U8 => 0xFF,
@@ -82,6 +90,7 @@ const CARRYLESS_MUL: &str = "carry-less multiplication";
 
 // ---- Scalar <= 64-bit Unary Ops (input in X0, output in X0; clobbers X1..X4, X9..X14)
 
+/// Dispatches a word unary operation in X0 by scalar type, with FP scratch V0 where needed.
 pub fn emit_unary_scalar(b: &mut CodeBuf, op: UnaryOp, ty: Ty) {
     match ty {
         Ty::Bool => match op {
@@ -100,6 +109,7 @@ pub fn emit_unary_scalar(b: &mut CodeBuf, op: UnaryOp, ty: Ty) {
     }
 }
 
+/// Rewrites X0 with an integer unary result at its declared width, using X9 and V0 on selected paths.
 fn emit_unary_int(b: &mut CodeBuf, op: UnaryOp, ity: IntTy) {
     let bits = int_bits(ity);
     match op {
@@ -188,6 +198,7 @@ fn emit_unary_int(b: &mut CodeBuf, op: UnaryOp, ity: IntTy) {
     }
 }
 
+/// Uses V0 to operate on FP bits in X0 and returns result bits or a boolean in X0.
 fn emit_unary_float(b: &mut CodeBuf, op: UnaryOp, fmt: Format) {
     let d = matches!(fmt, Format::Binary64);
     b.emit(fmov_from_gpr(d, 0, X0));
@@ -231,6 +242,7 @@ fn emit_unary_float(b: &mut CodeBuf, op: UnaryOp, fmt: Format) {
 
 // ---- Scalar <= 64-bit Binary Ops (inputs in X0, X1; output in X0; clobbers X2..X4, X9..X14)
 
+/// Dispatches word operations on X0 and X1 by scalar type and leaves the result in X0.
 pub fn emit_binary_scalar(b: &mut CodeBuf, op: BinaryOp, ty: Ty) {
     match ty {
         Ty::Bool => {
@@ -250,6 +262,7 @@ pub fn emit_binary_scalar(b: &mut CodeBuf, op: BinaryOp, ty: Ty) {
     }
 }
 
+/// Applies integer width and signedness to operands in X0 and X1, leaving the result in X0.
 fn emit_binary_int(b: &mut CodeBuf, op: BinaryOp, ity: IntTy) {
     let bits = int_bits(ity);
     let signed = is_int_signed(ity);
@@ -638,6 +651,7 @@ fn emit_float_remainder(b: &mut CodeBuf, d: bool) {
     b.emit(orr_reg(X0, X2, X4));
 }
 
+/// Uses FP scratch V0 and V1 for operands in X0 and X1, returning bits or a comparison result in X0.
 fn emit_binary_float(b: &mut CodeBuf, op: BinaryOp, fmt: Format) {
     let d = matches!(fmt, Format::Binary64);
     if matches!(op, BinaryOp::Rem(_)) {
@@ -732,6 +746,7 @@ fn emit_binary_float(b: &mut CodeBuf, op: BinaryOp, fmt: Format) {
 // ---- 128-bit Integer Ops
 // Convention: operand A in (X0=lo, X1=hi), operand B in (X2=lo, X3=hi); result in (X0=lo, X1=hi).
 
+/// Operates on low and high limbs in X0 and X1, using X2, X3, X9, and V0 on selected paths.
 pub fn emit_unary_128(b: &mut CodeBuf, op: UnaryOp, signed: bool) {
     match op {
         UnaryOp::Neg => {
@@ -914,6 +929,7 @@ pub fn emit_mul_256(b: &mut CodeBuf, signed: bool) {
     }
 }
 
+/// Takes low/high pairs in X0:X1 and X2:X3, or a shift count in X2, and returns a pair in X0:X1 or a comparison in X0.
 pub fn emit_binary_128(b: &mut CodeBuf, op: BinaryOp, signed: bool) {
     match op {
         BinaryOp::Add(Mode::Saturating) => {
@@ -1307,6 +1323,7 @@ pub fn emit_binary_128(b: &mut CodeBuf, op: BinaryOp, signed: bool) {
 // Scalar inputs: X0=a, X1=b, X3=carry/borrow (or addend c, 0 if unused), X4=addend d (0 if unused).
 // Outputs: primary in X0, secondary (bool or hi) in X2.
 
+/// Reads X0 and X1 plus carry or addends in X3 and X4 when used, returning the primary result in X0 and the second in X2.
 pub fn emit_wide_scalar(b: &mut CodeBuf, op: WideOp, ity: IntTy) {
     let bits = int_bits(ity);
     let signed = is_int_signed(ity);
@@ -1462,6 +1479,7 @@ pub fn emit_wide_scalar(b: &mut CodeBuf, op: WideOp, ity: IntTy) {
 
 // ---- Scalar Casts (input in X0, output in X0)
 
+/// Converts the bits in X0 between word-sized scalar types, using V0 or X9 when needed.
 pub fn emit_cast_scalar(b: &mut CodeBuf, from: Ty, to: Ty, saturating: bool) {
     let from_f = match from {
         Ty::Float(f) | Ty::MaybeNan(f) => Some(f),
@@ -1598,6 +1616,7 @@ pub fn emit_cast_scalar(b: &mut CodeBuf, from: Ty, to: Ty, saturating: bool) {
 // X9..X14, touch no memory and take no branch. A float to an integer clamps and gives 0 for a NaN, which is also
 // right where the language leaves such a cast undefined.
 
+/// Maps an integer-like cast type to the limb rules, treating bool as U8 and isize as I64.
 fn int_ty_of(ty: Ty) -> IntTy {
     match ty {
         Ty::Int(i) => i,
@@ -1607,10 +1626,12 @@ fn int_ty_of(ty: Ty) -> IntTy {
     }
 }
 
+/// Tells the cast emitter whether the type needs an X0:X1 register pair.
 fn is_128(ty: Ty) -> bool {
     matches!(ty, Ty::Int(IntTy::U128 | IntTy::I128))
 }
 
+/// Converts between scalar words and pairs using X0 for the low word and X1 for the high word of a 128-bit value.
 pub fn emit_cast_128(b: &mut CodeBuf, from: Ty, to: Ty, saturating: bool) {
     let from_f = match from {
         Ty::Float(f) | Ty::MaybeNan(f) => Some(f),
@@ -1794,14 +1815,17 @@ fn emit_128_to_float(b: &mut CodeBuf, signed: bool, double: bool) {
 
 // ---- Atomics (ARMv8.1 LSE or ARMv8.0-A LL/SC; addr in X1, value in X2, expected in X0 for CAS; result in X0)
 
+/// Emits an acquire load from X1 into X0 at the requested width.
 pub fn emit_atomic_load(b: &mut CodeBuf, w: Width) {
     b.emit(ldar(w, X0, X1));
 }
 
+/// Emits a release store of X2 through X1 at the requested width.
 pub fn emit_atomic_store(b: &mut CodeBuf, w: Width) {
     b.emit(stlr(w, X2, X1));
 }
 
+/// Stores X2 through X1 and returns the prior value in X0, using X5 for exclusive-store retries on ARMv8.0.
 pub fn emit_atomic_swap(b: &mut CodeBuf, w: Width, armv80: bool) {
     if armv80 {
         let retry = b.new_label();
@@ -1814,6 +1838,7 @@ pub fn emit_atomic_swap(b: &mut CodeBuf, w: Width, armv80: bool) {
     }
 }
 
+/// Compares memory at X1 with X0 and conditionally stores X2, returning the old value in X0 and using X3 and X5 for LL/SC.
 pub fn emit_atomic_cas(b: &mut CodeBuf, w: Width, armv80: bool) {
     if armv80 {
         // Strong ARMv8.0-A LL/SC CAS: compares [X1] with X0; if equal stores X2; returns old value in X0.
@@ -1837,6 +1862,7 @@ pub fn emit_atomic_cas(b: &mut CodeBuf, w: Width, armv80: bool) {
     }
 }
 
+/// Computes a replacement value in dst from old and rhs, using X9 and X10 for min/max comparisons.
 fn emit_atomic_alu(b: &mut CodeBuf, op: BinaryOp, ity: IntTy, dst: u32, old: u32, rhs: u32) {
     match op {
         BinaryOp::Sub(_) => b.emit(sub_reg(dst, old, rhs)),
@@ -1864,6 +1890,7 @@ fn emit_atomic_alu(b: &mut CodeBuf, op: BinaryOp, ity: IntTy, dst: u32, old: u32
     }
 }
 
+/// Updates memory at X1 with the operation and operand X2, returning the old value in X0 via LSE or a retry loop.
 pub fn emit_atomic_fetch(b: &mut CodeBuf, op: BinaryOp, ity: IntTy, armv80: bool) {
     let w = int_width(ity);
     if armv80 {

@@ -5,6 +5,7 @@
 
 use super::VecDeque;
 use super::ring::{self, position};
+use crate::alloc::{Allocator, Global};
 use crate::fmt::{self, Debug, Formatter};
 use core::iter::FusedIterator;
 use core::marker::Model;
@@ -49,29 +50,54 @@ unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T> Drop<m> for IterMut<'a, 
     fn drop(&mut self);
 }
 
-#[derive(Clone)]
-pub struct IntoIter<T> {
-    queue: VecDeque<T>,
+pub struct IntoIter<T, A: Allocator = Global> {
+    queue: VecDeque<T, A>,
 }
 
-impl<T> Model for IntoIter<T> {
+impl<T, A: Allocator> Model for IntoIter<T, A> {
     ghost Value = { List T };
     ghost IntoIter = { λ queue. queue };
 }
 
-unsafe impl<#[may_dangle] T: Drop> Drop for IntoIter<T> {
+unsafe impl<#[may_dangle] T: Drop, A: Allocator + Drop> Drop for IntoIter<T, A> {
     ghost dropped = { λ elements. specs.vec.All elements T-Drop.dropped };
 
     #[inline]
     fn drop(&mut self)
-        total_if { specs.vec.All self (T-Drop.drop-total_if this-call) }
-        panics_only_if { specs.vec.Any self (λ value. T-Drop.drop-allows this-call value panic) }
+        total_if {
+            specs.vec.All self (T-Drop.drop-total_if this-call)
+            × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+                (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
+            × ((alloc : A) → A-Drop.drop-total_if this-call alloc)
+        }
+        panics_only_if {
+            specs.vec.Any self (λ value. T-Drop.drop-allows this-call value panic)
+            ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+                (A-Allocator.deallocate-allows this-call)
+                (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
+            ⊎ ((alloc : A) × A-Drop.drop-allows this-call alloc panic)
+        }
         spec defaults {
-            record { ends = λ bounds _ x _. (bounds.0).0 x; panics = λ cause. inl (inl (cause.1, cause.3)) }
+            record {
+                ends = λ bounds. (λ _ x _. (bounds.0).0 x, bounds.1.0, (bounds.1.1.0).0);
+                panics = λ cause. elim cause [
+                    | inl it ↦ inl (inl (it.1, it.3))
+                    | inr more ↦ elim more [ inl it ↦ inr (inl it) | inr it ↦ inr (inr (inl (inl it))) ]
+                ];
+            }
         };
 }
 
-impl<T> VecDeque<T> {
+impl<T: Clone, A: Allocator + Copy> Clone for IntoIter<T, A> {
+    ghost is_clone = { specs.clone.AreClones T-Clone.is_clone };
+    ghost exact = { specs.clone.if_each T-Clone.is_clone T-Clone.exact };
+
+    fn clone(&self) -> IntoIter<T, A> {
+        IntoIter { queue: self.queue.clone() }
+    }
+}
+
+impl<T, A: Allocator> VecDeque<T, A> {
     #[inline]
     pub fn iter(&self) -> Iter<'_, T>
         ensures value { result ≡ self.now }
@@ -241,9 +267,9 @@ impl<T> ExactSizeIterator for IterMut<'_, T> {
 
 impl<T> FusedIterator for IterMut<'_, T> {}
 
-impl<T> IntoIter<T> {
+impl<T, A: Allocator> IntoIter<T, A> {
     #[inline]
-    pub(super) fn new(queue: VecDeque<T>) -> IntoIter<T>
+    pub(super) fn new(queue: VecDeque<T, A>) -> IntoIter<T, A>
         ensures { result ≡ queue }
     {
         IntoIter { queue }
@@ -257,7 +283,7 @@ impl<T: Debug> Debug for IterMut<'_, T> {
     }
 }
 
-impl<T> Iterator for IntoIter<T> {
+impl<T, A: Allocator> Iterator for IntoIter<T, A> {
     type Item = T;
 
     ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
@@ -281,7 +307,7 @@ impl<T> Iterator for IntoIter<T> {
     }
 }
 
-impl<T> DoubleEndedIterator for IntoIter<T> {
+impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
     ghost next_back_gives = { specs.iter.Lifted specs.iter.YieldsLast };
     ghost remaining_back = { specs.remaining.from_last λ it. it };
 
@@ -291,7 +317,7 @@ impl<T> DoubleEndedIterator for IntoIter<T> {
     }
 }
 
-impl<T> ExactSizeIterator for IntoIter<T> {
+impl<T, A: Allocator> ExactSizeIterator for IntoIter<T, A> {
     ghost len_gives = { λ it len. len ≡ length it };
 
     fn len(&self) -> usize {
@@ -299,9 +325,9 @@ impl<T> ExactSizeIterator for IntoIter<T> {
     }
 }
 
-impl<T> FusedIterator for IntoIter<T> {}
+impl<T, A: Allocator> FusedIterator for IntoIter<T, A> {}
 
-impl<T: Debug> Debug for IntoIter<T> {
+impl<T: Debug, A: Allocator> Debug for IntoIter<T, A> {
     #[partial]
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_tuple("IntoIter").field(&self.queue).finish()

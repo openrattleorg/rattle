@@ -1,0 +1,86 @@
+//! A checkbox: an on/off or mixed control. Space flips it unless it is
+//! disabled; a mixed box becomes checked. It is announced as a checkbox
+//! with its checked state.
+
+use crate::part::Part;
+use crate::Key;
+use ui::element::{BuildError, Element};
+
+/// The checked state of a [`Checkbox`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Check {
+    /// Not checked.
+    #[default]
+    Off,
+    /// Checked.
+    On,
+    /// Partly checked: Space makes it checked.
+    Mixed,
+}
+
+impl Check {
+    fn aria(self) -> &'static str {
+        match self {
+            Check::Off => "false",
+            Check::On => "true",
+            Check::Mixed => "mixed",
+        }
+    }
+
+    fn state(self) -> &'static str {
+        match self {
+            Check::Off => "unchecked",
+            Check::On => "checked",
+            Check::Mixed => "mixed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Checkbox {
+    checked: Check,
+    disabled: bool,
+}
+
+impl Checkbox {
+    pub fn new(checked: Check) -> Checkbox {
+        Checkbox { checked, disabled: false }
+    }
+
+    /// The same checkbox, disabled: it cannot be flipped.
+    pub fn disabled(mut self, disabled: bool) -> Checkbox {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn checked(&self) -> Check {
+        self.checked
+    }
+
+    /// The checkbox was clicked. Returns whether it flipped.
+    pub fn toggle(&mut self) -> bool {
+        if self.disabled {
+            return false;
+        }
+        self.checked = if self.checked == Check::On { Check::Off } else { Check::On };
+        true
+    }
+
+    /// A key on the checkbox. Returns whether it flipped.
+    pub fn key(&mut self, key: Key) -> bool {
+        matches!(key, Key::Space) && self.toggle()
+    }
+
+    /// The checkbox, named `label`.
+    pub fn view(&self, label: &str) -> Result<Element, BuildError> {
+        Part::new("button", "checkbox")
+            .attr("type", "button")
+            .attr("role", "checkbox")
+            .attr("aria-checked", self.checked.aria())
+            .attr("data-state", self.checked.state())
+            .attr_if(self.disabled, "disabled", "")
+            .attr_if(self.disabled, "aria-disabled", "true")
+            .text(label)
+            .build()
+    }
+}

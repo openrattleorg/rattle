@@ -19,14 +19,14 @@
 //! sign-in check before the body: the check's refusal is the answer, and
 //! the body never runs; its user reaches the body as `cx.user::<U>()`.
 //! A function declared with [`stream_fn!`] answers with a stream of
-//! events instead (`stream.rs`), read on the client as a `Subscription`
+//! events instead (`stream.rt`), read on the client as a `Subscription`
 //! that reconnects where it left off. One declared with [`form_fn!`]
-//! takes a posted form, with files (`form.rs`), from a page with or
+//! takes a posted form, with files (`form.rt`), from a page with or
 //! without a script. One declared with [`socket_fn!`] is a WebSocket
-//! (`socket.rs`) that both sides send typed messages over. One declared
+//! (`socket.rt`) that both sides send typed messages over. One declared
 //! with [`upload_fn!`] reads a body of any size as it arrives, a part at
 //! a time (`upload.rs`); one declared with [`download_fn!`] answers with
-//! bytes of any size, sent as they are made (`download.rs`).
+//! bytes of any size, sent as they are made (`download.rt`).
 //! Anything else (an unknown name, arguments of the wrong shape, a
 //! panic, a dead connection) is a transport problem, never one of the
 //! function's errors.
@@ -148,8 +148,8 @@ fn read_answer<T: Wire, E: Wire>(format: Format, body: &[u8]) -> Result<T, Error
         Value::Object(mut entries) if entries.len() == 1 => {
             let (key, value) = entries.pop().expect("one entry");
             match key.as_str() {
-                "ok" => T::from_value(&value).map_err(|m| Error::Malformed(m.0)),
-                "err" => Err(Error::Failed(E::from_value(&value).map_err(|m| Error::Malformed(m.0))?)),
+                "ok" => T::from_value(&value).map_err(|m| Error::Malformed(m.why)),
+                "err" => Err(Error::Failed(E::from_value(&value).map_err(|m| Error::Malformed(m.why))?)),
                 _ => Err(Error::Malformed("the answer is neither ok nor err")),
             }
         }
@@ -243,7 +243,7 @@ impl Route {
     }
 
     /// A form function: `run` gets the fields and files of a form posted
-    /// as URL-encoded or multipart data (see `form.rs` for its answers).
+    /// as URL-encoded or multipart data (see `form.rt` for its answers).
     pub fn form(name: &'static str, run: impl Fn(&mut Context<'_>, Form) -> Outcome + Send + Sync + 'static) -> Route {
         Route { name, format: Format::Json, kind: Kind::Form(Box::new(run)), checks: Vec::new(), layers: Vec::new(), state: Default::default() }
     }
@@ -318,7 +318,7 @@ impl Route {
             Ok(Answer::Done(Outcome::Err(e))) => ("err", e),
             Ok(Answer::Stream(events)) => return cx.apply(events.into_response()),
             Ok(Answer::Download(bytes)) => return cx.apply(bytes.into_response()),
-            Err(m) => return Response::text(400, &format!("bad arguments: {}", m.0)),
+            Err(m) => return Response::text(400, &format!("bad arguments: {}", m.why)),
         };
         let mut response = Response::new(200)
             .header("content-type", self.format.content_type())
@@ -437,7 +437,7 @@ macro_rules! server_fn {
                 $crate::Route::new(NAME, FORMAT, |context: &mut $crate::Context<'_>, args: &[$crate::Value]| {
                     let _ = &context;
                     let [$($arg),*] = args else {
-                        return Err($crate::Mismatch("wrong number of arguments"));
+                        return Err($crate::Mismatch::new("wrong number of arguments"));
                     };
                     $(let $arg: $ty = $crate::Wire::from_value($arg)?;)*
                     Ok($crate::Outcome::of(body($({ let $cx = &mut *context; $cx },)? $($arg),*)))
@@ -503,7 +503,7 @@ macro_rules! stream_fn {
                 $crate::Route::stream(NAME, |context: &mut $crate::Context<'_>, args: &[$crate::Value]| {
                     let _ = &context;
                     let [$($arg),*] = args else {
-                        return Err($crate::Mismatch("wrong number of arguments"));
+                        return Err($crate::Mismatch::new("wrong number of arguments"));
                     };
                     $(let $arg: $ty = $crate::Wire::from_value($arg)?;)*
                     Ok(match body($({ let $cx = &mut *context; $cx },)? $($arg),*) {
@@ -564,7 +564,7 @@ macro_rules! upload_fn {
             pub fn route() -> $crate::Route {
                 $crate::Route::upload(NAME, |args: &[$crate::Value]| {
                     let [$($arg),*] = args else {
-                        return Err($crate::Mismatch("wrong number of arguments"));
+                        return Err($crate::Mismatch::new("wrong number of arguments"));
                     };
                     $(let $arg: $ty = $crate::Wire::from_value($arg)?;)*
                     Ok(Box::new(move |upload: $crate::Upload| $crate::Outcome::of(body(upload, $($arg),*))))
@@ -635,7 +635,7 @@ macro_rules! download_fn {
                 $crate::Route::download(NAME, |context: &mut $crate::Context<'_>, args: &[$crate::Value]| {
                     let _ = &context;
                     let [$($arg),*] = args else {
-                        return Err($crate::Mismatch("wrong number of arguments"));
+                        return Err($crate::Mismatch::new("wrong number of arguments"));
                     };
                     $(let $arg: $ty = $crate::Wire::from_value($arg)?;)*
                     Ok(body($({ let $cx = &mut *context; $cx },)? $($arg),*).map_err(|e| $crate::Wire::to_value(&e)))

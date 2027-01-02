@@ -180,6 +180,11 @@ impl Context<'_> {
 
     // Runs
 
+    /// Returns the expressions stored at the positions covered by `run`, in order.
+    ///
+    /// The run must still be within the tree's expression list. It is a fixed range: if a later
+    /// fill moves its entries to the end, the old run still covers the old positions and does
+    /// not include the new additions.
     pub(crate) fn exprs(&self, run: Run) -> &[Expr]
         requires { HasRun self.now Column.exprs run }
         ensures { All (HasExpr self.now) result.now }
@@ -187,6 +192,10 @@ impl Context<'_> {
         &self.tree.exprs[run.start as usize..run.end as usize]
     }
 
+    /// Returns the types stored at the positions covered by `run`, in order.
+    ///
+    /// The run's `start` and `end` delimit the same positions in the tree's type list, so the
+    /// result always has `run.end - run.start` entries.
     pub(crate) fn types(&self, run: Run) -> &[Ty]
         requires { HasRun self.now Column.types run }
         ensures { HasTys self.now result.now × (run.start + length result.now ≡ run.end) }
@@ -194,6 +203,10 @@ impl Context<'_> {
         &self.tree.types[run.start as usize..run.end as usize]
     }
 
+    /// Returns the type at position `index` of `run`, where `index` is relative to `run.start`.
+    ///
+    /// The caller must pass an index within the run; unlike `types`, this avoids building the
+    /// slice when only one entry is needed.
     #[inline]
     pub(crate) fn type_in(&self, run: Run, index: usize) -> Ty
         requires { HasRun self.now Column.types run × (run.start + index < run.end) }
@@ -202,6 +215,10 @@ impl Context<'_> {
         self.tree.types[run.start as usize + index]
     }
 
+    /// Returns the struct fields stored at the positions covered by `run`, in order.
+    ///
+    /// Each entry pairs the field's index in the struct with the expression that supplies its
+    /// value.
     pub(crate) fn fields(&self, run: Run) -> &[(u32, Expr)]
         requires { HasRun self.now Column.fields run }
         ensures { All (HasField self.now) result.now }
@@ -209,6 +226,10 @@ impl Context<'_> {
         &self.tree.fields[run.start as usize..run.end as usize]
     }
 
+    /// Returns the statements stored at the positions covered by `run`, in order.
+    ///
+    /// The slice is in run order, not always source order: a destructuring assignment can add
+    /// a synthetic binding and assignments. Nested bodies are reached through their own runs.
     pub(crate) fn statements(&self, run: Run) -> &[Statement]
         requires { HasRun self.now Column.statements run }
         ensures { All (HasStatement self.now) result.now }
@@ -216,6 +237,11 @@ impl Context<'_> {
         &self.tree.statements[run.start as usize..run.end as usize]
     }
 
+    /// Returns the match arms stored at the positions covered by `run`, in order.
+    ///
+    /// The slice is in run order, not necessarily written order: the checker also adds
+    /// synthetic arms, for example when lowering a comparison. The patterns and bodies each
+    /// refer to other nodes by index.
     pub(crate) fn arms(&self, run: Run) -> &[Arm]
         requires { HasRun self.now Column.arms run }
         ensures { All (HasArm self.now) result.now }
@@ -223,6 +249,11 @@ impl Context<'_> {
         &self.tree.arms[run.start as usize..run.end as usize]
     }
 
+    /// Returns the named subpatterns stored at the positions covered by `run`, in order.
+    ///
+    /// Each entry pairs an index with a pattern. For a field or tuple pattern the index selects
+    /// a part of the value; for an `Or` pattern it identifies an alternative matching the whole
+    /// value. Closure parameter lists are stored in this column too.
     pub(crate) fn subpatterns(&self, run: Run) -> &[(u32, Pattern)]
         requires { HasRun self.now Column.subpatterns run }
         ensures { All (HasSubpattern self.now) result.now }
@@ -230,6 +261,11 @@ impl Context<'_> {
         &self.tree.subpatterns[run.start as usize..run.end as usize]
     }
 
+    /// Appends a slice of expressions to the tree and returns the run covering them.
+    ///
+    /// Each expression must already be valid in this context, since the run only records
+    /// positions in the tree's expression list. Use a `Filling` instead when expressions are
+    /// produced one at a time.
     pub(crate) fn add_exprs(&mut self, items: &[Expr]) -> Run
         requires { All (HasExpr self.old) items.now }
         ensures { Grows self.old self.new × HasRun self.new Column.exprs result }
@@ -237,6 +273,10 @@ impl Context<'_> {
         extend(&mut self.tree.exprs, items)
     }
 
+    /// Appends a slice of types to the tree and returns the run covering them.
+    ///
+    /// The run's `start` is the list length before appending, so its entries line up with
+    /// `items` by offset. Use a `Filling` instead when types are produced one at a time.
     pub(crate) fn add_types(&mut self, items: &[Ty]) -> Run
         requires { HasTys self.old items.now }
         ensures {
@@ -248,6 +288,10 @@ impl Context<'_> {
         extend(&mut self.tree.types, items)
     }
 
+    /// Appends a slice of struct fields to the tree and returns the run covering them.
+    ///
+    /// Each field pairs a struct field index with its value expression; both must already be
+    /// valid in this context. Use a `Filling` instead when fields are produced one at a time.
     pub(crate) fn add_fields(&mut self, items: &[(u32, Expr)]) -> Run
         requires { All (HasField self.old) items.now }
         ensures { Grows self.old self.new × HasRun self.new Column.fields result }
@@ -255,6 +299,11 @@ impl Context<'_> {
         extend(&mut self.tree.fields, items)
     }
 
+    /// Appends a slice of statements to the tree and returns the run covering them.
+    ///
+    /// Any nodes referenced by the statements must already be valid in this context; the
+    /// statements themselves may be newly constructed. Use a `Filling` instead when
+    /// statements are produced one at a time.
     pub(crate) fn add_statements(&mut self, items: &[Statement]) -> Run
         requires { All (HasStatement self.old) items.now }
         ensures { Grows self.old self.new × HasRun self.new Column.statements result }
@@ -262,6 +311,11 @@ impl Context<'_> {
         extend(&mut self.tree.statements, items)
     }
 
+    /// Appends a slice of match arms to the tree and returns the run covering them.
+    ///
+    /// Any nodes referenced by the arms must already be valid in this context; the arms
+    /// themselves may be newly constructed. Use a `Filling` instead when arms are produced
+    /// one at a time.
     pub(crate) fn add_arms(&mut self, items: &[Arm]) -> Run
         requires { All (HasArm self.old) items.now }
         ensures { Grows self.old self.new × HasRun self.new Column.arms result }
@@ -269,6 +323,11 @@ impl Context<'_> {
         extend(&mut self.tree.arms, items)
     }
 
+    /// Appends a slice of named subpatterns to the tree and returns the run covering them.
+    ///
+    /// Each item pairs a field/index with its pattern. The referenced patterns must already
+    /// be valid in this context; the pairs themselves may be newly constructed. Use a
+    /// `Filling` instead when subpatterns are produced one at a time.
     pub(crate) fn add_subpatterns(&mut self, items: &[(u32, Pattern)]) -> Run
         requires { All (HasSubpattern self.old) items.now }
         ensures { Grows self.old self.new × HasRun self.new Column.subpatterns result }
@@ -278,6 +337,11 @@ impl Context<'_> {
 
     // Runs whose items come one at a time
 
+    /// Appends one expression to an expression run that is being filled and returns the
+    /// updated filling.
+    ///
+    /// If the filling has no room left, its items are moved to the end of the list so the
+    /// run stays contiguous; callers must keep using the returned `Filling`.
     #[inline]
     pub(crate) fn fill_expr(&mut self, filling: Filling, item: Expr) -> Filling
         requires { HasFilling self.old Column.exprs filling × HasExpr self.old item }
@@ -286,6 +350,10 @@ impl Context<'_> {
         fill(&mut self.tree.exprs, filling, item)
     }
 
+    /// Appends one type to a type run that is being filled and returns the updated filling.
+    ///
+    /// If the filling has no room left, its items are moved to the end of the list so the
+    /// run stays contiguous; callers must keep using the returned `Filling`.
     #[inline]
     pub(crate) fn fill_type(&mut self, filling: Filling, item: Ty) -> Filling
         requires { HasFilling self.old Column.types filling × HasTy self.old item }
@@ -294,6 +362,11 @@ impl Context<'_> {
         fill(&mut self.tree.types, filling, item)
     }
 
+    /// Appends one struct field (index and value expression) to a field run that is being
+    /// filled and returns the updated filling.
+    ///
+    /// If the filling has no room left, its items are moved to the end of the list so the
+    /// run stays contiguous; callers must keep using the returned `Filling`.
     #[inline]
     pub(crate) fn fill_field(&mut self, filling: Filling, item: (u32, Expr)) -> Filling
         requires { HasFilling self.old Column.fields filling × HasField self.old item }
@@ -302,6 +375,11 @@ impl Context<'_> {
         fill(&mut self.tree.fields, filling, item)
     }
 
+    /// Appends one statement to a statement run that is being filled and returns the updated
+    /// filling.
+    ///
+    /// If the filling has no room left, its items are moved to the end of the list so the
+    /// run stays contiguous; callers must keep using the returned `Filling`.
     #[inline]
     pub(crate) fn fill_statement(&mut self, filling: Filling, item: Statement) -> Filling
         requires { HasFilling self.old Column.statements filling × HasStatement self.old item }
@@ -310,6 +388,11 @@ impl Context<'_> {
         fill(&mut self.tree.statements, filling, item)
     }
 
+    /// Appends one match arm to an arm run that is being filled and returns the updated
+    /// filling.
+    ///
+    /// If the filling has no room left, its items are moved to the end of the list so the
+    /// run stays contiguous; callers must keep using the returned `Filling`.
     #[inline]
     pub(crate) fn fill_arm(&mut self, filling: Filling, item: Arm) -> Filling
         requires { HasFilling self.old Column.arms filling × HasArm self.old item }
@@ -318,6 +401,11 @@ impl Context<'_> {
         fill(&mut self.tree.arms, filling, item)
     }
 
+    /// Appends one named subpattern (field/index and pattern) to a subpattern run that is
+    /// being filled and returns the updated filling.
+    ///
+    /// If the filling has no room left, its items are moved to the end of the list so the
+    /// run stays contiguous; callers must keep using the returned `Filling`.
     #[inline]
     pub(crate) fn fill_subpattern(&mut self, filling: Filling, item: (u32, Pattern)) -> Filling
         requires { HasFilling self.old Column.subpatterns filling × HasSubpattern self.old item }
@@ -328,10 +416,16 @@ impl Context<'_> {
 
     // Other bodies
 
+    /// Returns the closure bodies stored in the tree, in the order they were added.
+    ///
+    /// The slice index of a closure matches the index returned by [`Self::add_closure`].
     pub(crate) fn closures(&self) -> &[Closure] {
         &self.tree.closures
     }
 
+    /// Stores a closure body in the tree and returns its index.
+    ///
+    /// The returned index identifies the closure in later tree nodes such as `ExprKind::Closure`.
     pub(crate) fn add_closure(&mut self, closure: Closure) -> u32
         requires { HasClosure self.old closure }
         ensures { Grows self.old self.new × (result < size self.new.sizes Column.closures) }
@@ -350,6 +444,9 @@ impl Context<'_> {
         all
     }
 
+    /// Creates a promoted static initializer for `value` under `item` and records it in the tree.
+    ///
+    /// Returns the item id of the generated static.
     pub(crate) fn add_promoted(&mut self, item: ItemId, value: Expr) -> ItemId
         requires { HasExpr self.old value }
         ensures { self.new ≡ self.old }
@@ -383,12 +480,14 @@ impl Context<'_> {
 
     // What is kept for later
 
+    /// Returns the variables currently recorded as in scope, outermost first.
     pub(crate) fn names(&self) -> &[Variable]
         ensures { All (HasVariable self.now) result.now }
     {
         &self.kept.names
     }
 
+    /// Records a variable as in scope so it can be looked up later.
     pub(crate) fn keep_name(&mut self, variable: Variable)
         requires { HasVariable self.old variable }
         ensures { self.new ≡ self.old }
@@ -396,18 +495,21 @@ impl Context<'_> {
         self.kept.names.push(variable);
     }
 
+    /// Drops recorded names after `len`, restoring the name list to an earlier scope depth.
     pub(crate) fn truncate_names(&mut self, len: usize)
         ensures { self.new ≡ self.old }
     {
         self.kept.names.truncate(len);
     }
 
+    /// Returns numeric literals whose type was not known yet and may need later resolution.
     pub(crate) fn numbers(&self) -> &[Number]
         ensures { All (HasNumber self.now) result.now }
     {
         &self.kept.numbers
     }
 
+    /// Records a numeric literal whose type is still unresolved for later checking.
     pub(crate) fn keep_number(&mut self, number: Number)
         requires { HasNumber self.old number }
         ensures { self.new ≡ self.old }
@@ -415,12 +517,14 @@ impl Context<'_> {
         self.kept.numbers.push(number);
     }
 
+    /// Returns operator and cast expressions waiting for operand types before they can be checked.
     pub(crate) fn operators(&self) -> &[Expr]
         ensures { All (HasExpr self.now) result.now }
     {
         &self.kept.operators
     }
 
+    /// Records an operator or cast expression to be checked once its operand types are known.
     pub(crate) fn keep_operator(&mut self, expr: Expr)
         requires { HasExpr self.old expr }
         ensures { self.new ≡ self.old }
@@ -428,12 +532,15 @@ impl Context<'_> {
         self.kept.operators.push(expr);
     }
 
+    /// Returns constant expressions and shared borrows that may need promotion after type checking.
     pub(crate) fn constants(&self) -> &[Expr]
         ensures { All (HasExpr self.now) result.now }
     {
         &self.kept.constants
     }
 
+    /// Records a `const { .. }`, or a shared borrow that may be promoted to a static. What becomes
+    /// of each is settled after type checking.
     pub(crate) fn keep_constant(&mut self, expr: Expr)
         requires { HasExpr self.old expr }
         ensures { self.new ≡ self.old }
@@ -441,12 +548,16 @@ impl Context<'_> {
         self.kept.constants.push(expr);
     }
 
+    /// Calls whose method was found with a guessed type. Before the types that are still open get
+    /// their defaults, each is checked for a type argument that may contradict the guess.
     pub(crate) fn contested_calls(&self) -> &[Expr]
         ensures { All (HasExpr self.now) result.now }
     {
         &self.kept.contested_calls
     }
 
+    /// Notes a call whose method was found while a type was still a guess, for that check of
+    /// `contested_calls`. The method itself is not looked up again.
     pub(crate) fn keep_contested_call(&mut self, expr: Expr)
         requires { HasExpr self.old expr }
         ensures { self.new ≡ self.old }
@@ -456,38 +567,50 @@ impl Context<'_> {
 
     // About the whole body
 
+    /// Records a `const { .. }` block's expression, so code can later tell whether a span lies
+    /// inside one and may promote borrows or make raw pointers there.
     pub(crate) fn note_const_block(&mut self, expr: Expr)
         ensures { self.new ≡ self.old }
     {
         self.tree.const_blocks.push(expr.0);
     }
 
+    /// The source spans of all `const { .. }` blocks in the body, in the order they were noted.
     pub(crate) fn const_block_spans(&self) -> Vec<Span> {
         let node_at = |index: &u32| self.tree.nodes.get(*index as usize);
         let blocks = self.tree.const_blocks.iter().filter_map(node_at);
         blocks.map(|node| node.2).collect()
     }
 
+    /// Whether the expression names a constant, or is a `const { .. }`. Such a value may still be
+    /// made again at each use, when its type is not `Copy`.
     pub(crate) fn is_constant(&self, expr: Expr) -> bool {
         self.tree.is_constant(expr)
     }
 
+    /// Records what a constant's body forwards when it does nothing but return an initializer,
+    /// which lets the constant take the impl's or bound's own value instead of being computed.
     pub(crate) fn set_forwarded(&mut self, initializer: Initializer)
         ensures { self.new ≡ self.old }
     {
         self.tree.forwarded = Some(initializer);
     }
 
+    /// Where the result is written, if this body returns `impl Trait`; `None` for any other body.
     pub(crate) fn hidden_span(&self) -> Option<Span> {
         Some(self.tree.hidden?.0)
     }
 
+    /// Each impl of a returned hidden type, with the real type's witness that it stands for.
+    /// A caller that needs a bound on the hidden type reads these instead of searching again.
     pub(crate) fn real_witnesses(&self) -> &[(ItemId, Ty)]
         ensures { All (λ it. HasTy self.now it.1) result.now }
     {
         &self.tree.real_witnesses
     }
 
+    /// Adds one impl of a returned hidden type and the witness it stands for. An impl that has
+    /// associated types may come again with another witness, and that one has to agree on them.
     pub(crate) fn add_real_witness(&mut self, owner: ItemId, witness: Ty)
         requires { HasTy self.old witness }
         ensures { self.new ≡ self.old }
@@ -496,6 +619,8 @@ impl Context<'_> {
     }
 }
 
+/// Appends every item of `items` to the end of `list`. The run it returns covers exactly the
+/// new items: `start` is where the first one lands, `end` the list's new length.
 fn extend<T: Copy>(list: &mut Vec<T>, items: &[T]) -> Run
     ensures items { list.new ≡ list.old ++ items.now }
     ensures start { result.start ≡ length list.old }
@@ -512,6 +637,9 @@ fn extend<T: Copy>(list: &mut Vec<T>, items: &[T]) -> Run
     }
 }
 
+/// Puts `item` at the next free spot of the run being filled, and returns the filling with
+/// `next` moved past it. When the run is full it moves to the end of `list` first, so the
+/// run's items take new spots; see `fill_at_end`.
 #[inline]
 fn fill<level l, T: Copy>(list: &mut Vec<T>, filling: Filling, item: T) -> Filling
 where

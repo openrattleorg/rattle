@@ -18,10 +18,10 @@ from Rattle.mid.specs.Ops use bin
 from Rattle.mid.types use BinOp
 from Rattle.x64.specs.Flags use holds
 from Rattle.x64.specs.Values use alu_flags
-from Rattle.x64.types use AluOp
+from Rattle.x64.types use AluOp, Cond
 from RattleLemmas.Widths use of_bool
 from RattleTables.Table use IsIn
-from native.Bool use eqb
+from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌
@@ -131,6 +131,22 @@ IsCombined op x y n =
 abbrev pub Combines : Op → (left right : Place) (to result : ℕ) → List Line → Type 0
 Combines op left right to result =
     Calculates left right [ to, 0, 11 ] result (λ _ _. Unit) (IsCombined op)
+
+pub record CanSum (width : ℕ) (left right : Place) (to : ℕ) : Type 0 where
+  pub is_size : IsSize width
+  pub are_held : IsHeld left × IsHeld right
+  pub is_target : (to < 16) × ¬ (to ≡ 4) × ¬ (to ≡ 11)
+
+-- An unsigned sum, and its carry in the flags.
+abbrev pub AddsUp :
+    (width : ℕ) (left right : Place) (changed : List ℕ) (to : ℕ) → List Line → Type 0
+AddsUp width left right changed to =
+    Runs (λ _ core. CanRead core left × CanRead core right) λ _ old new.
+      let x = word_at old left % 256 ^ width in
+      let y = word_at old right % 256 ^ width in
+      Spares changed old new
+      × (register_word new to ≡ (x + y) % 256 ^ width)
+      × (holds Cond.B new.flags ≡ some (leb (256 ^ width) (x + y)))
 
 abbrev pub turn_of : ℕ → BinOp
 turn_of operator =

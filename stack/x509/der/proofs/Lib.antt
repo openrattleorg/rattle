@@ -1,0 +1,45 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Lengths
+pub mod Unique
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from native.Bits use bit_laws
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.der.crate.needs use der-impl-Reader-a-read-prove-goal, der-impl-Reader-a-read-returns-clause-sound-goal
+from Rattle.der.crate.proofs.Lengths use canonical
+from native.List use drop, drop-drop, lengths, take, take-add, take-append-drop
+from std.List use List, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+pub ruleset default_tactic = (auto, bit_laws)
+
+pub der-impl-Reader-a-read-prove {𝓁} : der-impl-Reader-a-read-prove-goal {𝓁}
+der-impl-Reader-a-read-prove k =
+    let ds = k.checked_subslice-digits.result.now in
+    let eq = canonical ds k.element-digits.value (grind lengths) k.element-digits.is
+        k.if-digits-eq0.is k.checked_subslice-digits.range-items (grind_qf) in
+    grind (eq, lengths)
+
+-- Take the header and the payload in one slice or separately.
+pieces : (tag first n len : ℕ) (tail : List ℕ) →
+    take (2 + n + len) (tag ∷ first ∷ tail)
+      ≡ tag ∷ first ∷ (take n tail ++ take len (drop n tail))
+pieces tag first n len tail =
+    let eq : 2 + n + len ≡ suc (suc (n + len)) = omega in
+    rw eq (grind_qf (take-add n len tail))
+
+pub der-impl-Reader-a-read-returns-clause-sound {𝓁} : der-impl-Reader-a-read-returns-clause-sound-goal {𝓁}
+der-impl-Reader-a-read-returns-clause-sound k x ok =
+    let start = k.args.self.old.pos in
+    let input = k.args.self.old.«data».now in
+    let n = k.if-first-lt128.value-field-1 in
+    let len = k.if-first-lt128.value-field-0 in
+    let p = pieces k.in-Some.field-0.0.now k.in-Some-split_first.field-0.0.now n len k.in-Some-split_first.field-0.1.now in
+    let all = take-append-drop (2 + n + len) (drop start input) in
+    let rest = drop-drop (2 + n + len) start input in
+    grind (auto, bit_laws, p, all, rest)

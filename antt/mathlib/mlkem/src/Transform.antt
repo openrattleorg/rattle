@@ -1,0 +1,261 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A number theoretic transform that stops before its last layer, as in ML-KEM, over any commutative ring. Each layer
+-- splits the remainders modulo Y² - z² into those modulo Y - z and Y + z, for a power Y of x. The pairs that it ends with
+-- are remainders, and what comes back after a product is the product modulo the first of these. The constants only have
+-- to meet the equations in `Constants`.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, 𝟘, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+-- 2 ^ (d + 1) coefficients, as two halves of halves, down to pairs.
+abbrev pub Block {ℓ} : Type ℓ → ℕ → Type ℓ
+Block A zero = A × A
+Block A (suc d) = Block A d × Block A d
+
+mod _ {ℓ} {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ where
+  -- Coefficient by coefficient.
+  abbrev pub both : (R → R → R) → (d : ℕ) → Block R d → Block R d → Block R d
+  both f zero (a, b) (a', b') = (f a a', f b b')
+  both f (suc d) (l, h) (l', h') = (both f d l l', both f d h h')
+
+  -- Node 1 is the whole, and node i splits into 2i and 2i + 1, which is the order of the table in FIPS 203.
+  abbrev pub forward : (root : ℕ → R) (d i : ℕ) → Block R d → Block R d
+  forward root zero i f = f
+  forward root (suc d) i (l, h) = (forward root d (N.◌*◌ 2 i) (both (λ a b. a + root i * b) d l h),
+      forward root d (N.◌+◌ (N.◌*◌ 2 i) 1) (both (λ a b. a - root i * b) d l h))
+
+  -- It doesn't halve, so each layer leaves a factor 2.
+  abbrev pub backward : (back : (d i : ℕ) → R) (d i : ℕ) → Block R d → Block R d
+  backward back zero i f = f
+  backward back (suc d) i (l, h) =
+      let l' = backward back d (N.◌*◌ 2 i) l in
+      let h' = backward back d (N.◌+◌ (N.◌*◌ 2 i) 1) h in
+      (both ◌+◌ d l' h', both (λ a b. back d i * (b - a)) d l' h')
+
+  -- The products of pairs, each modulo x² - square i.
+  abbrev pub products : (square : ℕ → R) (d i : ℕ) → Block R d → Block R d → Block R d
+  products square zero i (a, b) (a', b') = (a * a' + b * b' * square i, a * b' + b * a')
+  products square (suc d) i (l, h) (l', h') =
+      (products square d (N.◌*◌ 2 i) l l', products square d (N.◌+◌ (N.◌*◌ 2 i) 1) h h')
+
+  -- What is needed of the constants at node i and below: `square` is the square of the root, and of the two nodes
+  -- below, one has the root as its square and the other its opposite.
+  pub data Constants (root : ℕ → R) (back : (d i : ℕ) → R) (square : ℕ → R)
+      : (d i : ℕ) → Type ℓ where
+    leaf : (i : ℕ) → Constants root back square zero i
+    node : (d i : ℕ)
+        → root i * root i ≡ square i
+        → square (N.◌*◌ 2 i) ≡ root i
+        → square (N.◌+◌ (N.◌*◌ 2 i) 1) ≡ - root i
+        → back d i * root i + 𝟙 ≡ 𝟘
+        → Constants root back square d (N.◌*◌ 2 i)
+        → Constants root back square d (N.◌+◌ (N.◌*◌ 2 i) 1)
+        → Constants root back square (suc d) i
+
+mod _ {ℓ} {A : Type ℓ} ⦃cA : Coded A⦄ ⦃rA : CommRing A⦄ where
+  -- x ^ 2 ^ (d + 1)
+  abbrev pub power : A → ℕ → A
+  power x zero = x * x
+  power x (suc d) = power x d * power x d
+
+  -- 2 ^ d
+  abbrev pub doubled : ℕ → A
+  doubled zero = 𝟙
+  doubled (suc d) = doubled d + doubled d
+
+  -- One layer. The values are a + yb and c + ye, r and s come back from the halves, and u and v are their quotients.
+  layer : (a b c e k y z n u v r s : A)
+      → n * z + 𝟙 ≡ 𝟘
+      → k * ((a + z * b) * (c + z * e)) - r ≡ (y - z) * u
+      → k * ((a - z * b) * (c - z * e)) - s ≡ (y - - z) * v
+      → (k + k) * ((a + y * b) * (c + y * e)) - (r + s + y * (n * (s - r)))
+        ≡ (y * y - z * z) * ((k + k) * (b * e) - n * (u - v))
+  layer a b c e k y z n u v r s one left right =
+      let rest : A = (k + k) * (a * c + z * z * (b * e) + y * (a * e + b * c)) - r - s in
+      let split : (k + k) * ((a + y * b) * (c + y * e)) - (r + s + y * (n * (s - r)))
+          ≡ (y * y - z * z) * ((k + k) * (b * e))
+            - n * (y + z) * (k * ((a + z * b) * (c + z * e)) - r)
+            + n * (y - z) * (k * ((a - z * b) * (c - z * e)) - s)
+            + (n * z + 𝟙) * rest =
+        by_ring (reify terms) tt in
+      split
+      ∙ ap₂
+          (λ p q.
+            (y * y - z * z) * ((k + k) * (b * e))
+            - n * (y + z) * p
+            + n * (y - z) * q
+            + (n * z + 𝟙) * rest)
+          left right
+      ∙ ap
+          (λ t.
+            (y * y - z * z) * ((k + k) * (b * e))
+            - n * (y + z) * ((y - z) * u)
+            + n * (y - z) * ((y - - z) * v)
+            + t * rest)
+          one
+      ∙ by_ring (reify terms) tt
+
+-- A map of rings, which takes the coefficients to where the polynomials are.
+pub record Keeps {ℓ} {R A : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ ⦃cA : Coded A⦄
+    ⦃rA : CommRing A⦄ (c : R → A) : Type ℓ where
+  pub zero' : c 𝟘 ≡ 𝟘
+  pub one' : c 𝟙 ≡ 𝟙
+  pub plus : (a b : R) → c (a + b) ≡ c a + c b
+  pub times : (a b : R) → c (a * b) ≡ c a * c b
+  pub opposite : (a : R) → c (- a) ≡ - c a
+
+mod _ {ℓ} {R A : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ ⦃cA : Coded A⦄ ⦃rA : CommRing A⦄
+    (c : R → A) (keeps : Keeps c) (x : A) where
+  -- The polynomial with these coefficients, at x.
+  abbrev pub value : (d : ℕ) → Block R d → A
+  value zero (a, b) = c a + c b * x
+  value (suc d) (l, h) = value d l + power x d * value d h
+
+  minus : (a b : R) → c (a - b) ≡ c a - c b
+  minus a b =
+      let e : a - b ≡ a + - b = by_ring (reify terms) tt in
+      ap c e ∙ keeps.plus a (- b) ∙ ap (λ t. c a + t) (keeps.opposite b) ∙ by_ring (reify terms) tt
+
+  -- What is linear in each coefficient is linear in the value.
+  pub linear : (f : R → R → R) (p q : A)
+      → ((a b : R) → c (f a b) ≡ p * c a + q * c b)
+      → (d : ℕ) (g h : Block R d) → value d (both f d g h) ≡ p * value d g + q * value d h
+  linear f p q is zero (a, b) (a', b') =
+      ap₂ (λ s t. s + t * x) (is a a') (is b b') ∙ by_ring (reify terms) tt
+  linear f p q is (suc d) (l, h) (l', h') =
+      ap₂ (λ s t. s + power x d * t) (linear f p q is d l l') (linear f p q is d h h')
+      ∙ by_ring (reify terms) tt
+
+  pub sum_value : (d : ℕ) (f g : Block R d) → value d (both ◌+◌ d f g) ≡ value d f + value d g
+  sum_value d f g =
+      linear ◌+◌ 𝟙 𝟙 (λ a b. keeps.plus a b ∙ by_ring (reify terms) tt) d f g
+      ∙ by_ring (reify terms) tt
+
+  plus_value : (z : R) (d : ℕ) (f g : Block R d)
+      → value d (both (λ a b. a + z * b) d f g) ≡ value d f + c z * value d g
+  plus_value z d f g =
+      linear (λ a b. a + z * b) 𝟙 (c z)
+        (λ a b.
+          keeps.plus a (z * b) ∙ ap (λ t. c a + t) (keeps.times z b) ∙ by_ring (reify terms) tt)
+        d f g
+      ∙ by_ring (reify terms) tt
+
+  minus_value : (z : R) (d : ℕ) (f g : Block R d)
+      → value d (both (λ a b. a - z * b) d f g) ≡ value d f - c z * value d g
+  minus_value z d f g =
+      linear (λ a b. a - z * b) 𝟙 (- c z)
+        (λ a b. minus a (z * b) ∙ ap (λ t. c a - t) (keeps.times z b) ∙ by_ring (reify terms) tt) d
+        f g
+      ∙ by_ring (reify terms) tt
+
+  back_value : (n : R) (d : ℕ) (f g : Block R d)
+      → value d (both (λ a b. n * (b - a)) d f g) ≡ c n * (value d g - value d f)
+  back_value n d f g =
+      linear (λ a b. n * (b - a)) (- c n) (c n)
+        (λ a b. keeps.times n (b - a) ∙ ap (λ t. c n * t) (minus b a) ∙ by_ring (reify terms) tt) d
+        f g
+      ∙ by_ring (reify terms) tt
+
+  -- What comes back is 2 ^ d times the product, modulo x ^ 2 ^ (d + 1) - square i.
+  pub multiplies : (root : ℕ → R) (back : (d i : ℕ) → R) (square : ℕ → R) (d i : ℕ)
+      → Constants root back square d i
+      → (f g : Block R d)
+      → (u : A) × (doubled d * (value d f * value d g)
+            - value d
+                (backward back d i (products square d i (forward root d i f) (forward root d i g)))
+          ≡ (power x d - c (square i)) * u)
+  multiplies root back square zero i _ (a, b) (a', b') = (c b * c b',
+      ap₂ (λ s t. 𝟙 * ((c a + c b * x) * (c a' + c b' * x)) - (s + t * x))
+          (keeps.plus (a * a') (b * b' * square i)
+            ∙ ap₂ ◌+◌ (keeps.times a a')
+                (keeps.times (b * b') (square i) ∙ ap (λ t. t * c (square i)) (keeps.times b b')))
+          (keeps.plus (a * b') (b * a') ∙ ap₂ ◌+◌ (keeps.times a b') (keeps.times b a'))
+        ∙ by_ring (reify terms) tt)
+  multiplies root back square (suc d) i (node _ _ squared left right one below below') (l, h)
+        (l', h') =
+      let z = root i in
+      let n = back d i in
+      let even : ℕ = N.◌*◌ 2 i in
+      let odd : ℕ = N.◌+◌ (N.◌*◌ 2 i) 1 in
+      let f₀ = both (λ a b. a + z * b) d l h in
+      let g₀ = both (λ a b. a + z * b) d l' h' in
+      let f₁ = both (λ a b. a - z * b) d l h in
+      let g₁ = both (λ a b. a - z * b) d l' h' in
+      let first = multiplies root back square d even below f₀ g₀ in
+      let second = multiplies root back square d odd below' f₁ g₁ in
+      let k : A = doubled d in
+      let y : A = power x d in
+      let r =
+        backward back d even
+          (products square d even (forward root d even f₀) (forward root d even g₀)) in
+      let s =
+        backward back d odd
+          (products square d odd (forward root d odd f₁) (forward root d odd g₁)) in
+      let quotient : A = (k + k) * (value d h * value d h') - c n * (first.0 - second.0) in
+      let one_half =
+        ap₂ (λ p q. k * (p * q) - value d r) (sym (plus_value z d l h)) (sym (plus_value z d l' h'))
+        ∙ first.1
+        ∙ ap (λ t. (y - c t) * first.0) left in
+      let other_half =
+        ap₂ (λ p q. k * (p * q) - value d s) (sym (minus_value z d l h))
+          (sym (minus_value z d l' h'))
+        ∙ second.1
+        ∙ ap (λ t. (y - t) * second.0) (ap c right ∙ keeps.opposite z) in
+      let inverse : c n * c z + 𝟙 ≡ 𝟘 =
+        ap₂ ◌+◌ (sym (keeps.times n z)) (sym keeps.one')
+        ∙ sym (keeps.plus (n * z) 𝟙)
+        ∙ ap c one
+        ∙ keeps.zero' in
+      (quotient,
+        ap₂
+            (λ p q.
+              (k + k) * ((value d l + y * value d h) * (value d l' + y * value d h')) - (p + y * q))
+            (sum_value d r s) (back_value n d r s)
+          ∙ layer (value d l) (value d h) (value d l') (value d h') k y (c z) (c n) first.0 second.0
+              (value d r) (value d s) inverse one_half other_half
+          ∙ ap (λ t. (y * y - t) * quotient) (sym (keeps.times z z) ∙ ap c squared))
+
+  -- The pairs are the remainders of F modulo x² - square i, for the nodes i at the bottom.
+  abbrev pub Remainders : (square : ℕ → R) (F : A) (d i : ℕ) → Block R d → Type ℓ
+  Remainders square F zero i (a, b) = (u : A) × (F - (c a + c b * x) ≡ (x * x - c (square i)) * u)
+  Remainders square F (suc d) i (l, h) =
+      Remainders square F d (N.◌*◌ 2 i) l × Remainders square F d (N.◌+◌ (N.◌*◌ 2 i) 1) h
+
+  -- So are they after the transform, if F and the block agree modulo x ^ 2 ^ (d + 1) - square i.
+  pub forward_remainders : (root : ℕ → R) (back : (d i : ℕ) → R) (square : ℕ → R) (F : A) (d i : ℕ)
+      → Constants root back square d i
+      → (f : Block R d) (u : A) → F - value d f ≡ (power x d - c (square i)) * u
+      → Remainders square F d i (forward root d i f)
+  forward_remainders root back square F zero i _ (a, b) u e = (u, e)
+  forward_remainders root back square F (suc d) i (node _ _ squared left right _ below below')
+        (l, h) u e =
+      let z : A = c (root i) in
+      let y : A = power x d in
+      let vl = value d l in
+      let vh = value d h in
+      let e' : F - (vl + y * vh) ≡ (y * y - z * z) * u =
+        e ∙ ap (λ t. (y * y - t) * u) (ap c (sym squared) ∙ keeps.times (root i) (root i)) in
+      let first : F - (vl + z * vh) ≡ (y - z) * ((y + z) * u + vh) =
+        let split : F - (vl + z * vh) ≡ F - (vl + y * vh) + (y - z) * vh =
+          by_ring (reify terms) tt in
+        split ∙ ap (λ t. t + (y - z) * vh) e' ∙ by_ring (reify terms) tt in
+      let second : F - (vl - z * vh) ≡ (y - - z) * ((y - z) * u + vh) =
+        let split : F - (vl - z * vh) ≡ F - (vl + y * vh) + (y + z) * vh =
+          by_ring (reify terms) tt in
+        split ∙ ap (λ t. t + (y + z) * vh) e' ∙ by_ring (reify terms) tt in
+      (forward_remainders root back square F d (N.◌*◌ 2 i) below
+          (both (λ a b. a + root i * b) d l h) ((y + z) * u + vh)
+          (ap (λ t. F - t) (plus_value (root i) d l h)
+            ∙ first
+            ∙ ap (λ t. (y - t) * ((y + z) * u + vh)) (ap c (sym left))),
+        forward_remainders root back square F d (N.◌+◌ (N.◌*◌ 2 i) 1) below'
+          (both (λ a b. a - root i * b) d l h) ((y - z) * u + vh)
+          (ap (λ t. F - t) (minus_value (root i) d l h)
+            ∙ second
+            ∙ ap (λ t. (y - t) * ((y - z) * u + vh)) (sym (ap c right ∙ keeps.opposite (root i)))))

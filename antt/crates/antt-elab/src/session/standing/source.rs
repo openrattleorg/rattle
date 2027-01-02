@@ -280,9 +280,11 @@ impl Source {
             declarations,
             items,
             over_in_part,
+            unread,
             ..
         } = record.rest(k)?;
         let mut report = ModuleReport::new(name.to_string());
+        report.passes_whole = unread.map_or_else(Vec::new, super::passes_whole_of);
         report.asked_for = self.is_root[k as usize];
         report.library = library.map(str::to_string);
         // What was handed over, if anything was: where the mark had to be summed; and where the run has something to say of the module, whose places are places of its text. Of any other

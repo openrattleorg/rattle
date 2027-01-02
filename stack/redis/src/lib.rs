@@ -23,7 +23,7 @@
 //! nesting depth, element count, bulk size, line length and total size of
 //! a reply. The socket and deadlines stay here in `lib.rs`.
 //!
-//! The properties it keeps, tested in `tests.rs` and `tests/secure.rs`: the
+//! The properties it keeps, tested in `tests.rs` and `tests/secure.rt`: the
 //! same reply whether bytes arrive whole or one at a time; every length checked before it
 //! allocates; no panic on what a server sends; a server error reply is
 //! returned as an error that leaves the connection usable; a push message
@@ -33,17 +33,21 @@
 //! `Error::Unusable`; one deadline covers the whole reply, so a server that
 //! sends a byte now and then cannot hold the caller.
 //!
-//! Like `ui`, these files are Rattle's Rust dialect (`.rs`), so Rattle builds
+//! Like `ui`, these files are Rattle's Rust dialect, so Rattle builds
 //! them; contracts come when a file is renamed to `.rt`.
 
 mod collections;
 pub mod error;
+pub mod pool;
 pub mod resp;
+pub mod reuse;
 pub mod subscribe;
 
-pub use collections::Scan;
+pub use collections::{Scan, Ttl};
 pub use error::Error;
+pub use pool::{Pool, PoolError, PooledConnection, Stats};
 pub use resp::{Limits, Parser, Value};
+pub use reuse::PoolOptions;
 pub use subscribe::{Message, QueueLimits};
 pub use x509::trust::Roots;
 
@@ -211,6 +215,16 @@ fn refused_sign_in(error: Error) -> Error {
     Error::Server(format!("{} the server refused AUTH", code.unwrap_or("ERR")))
 }
 
+/// What setting a timeout came to. macOS refuses it with `InvalidInput` on a connection that has
+/// ended both ways, as a reset leaves it. A read or a write there returns at once, and only it says
+/// what happened, so the refusal is left out. (`left` never gives the other invalid input, zero.)
+fn unless_ended(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
+}
+
 /// Waits for a blocking system call, such as address lookup, until the
 /// deadline. If it takes longer, the thread finishes on its own.
 fn connect_before<T: Send + 'static>(
@@ -357,7 +371,7 @@ impl Wire {
             let left = Self::left(deadline)?;
             let slice = &bytes[..bytes.len().min(WRITE_SLICE)];
             let result = match &mut self.transport {
-                Transport::Plain(stream) => stream.set_write_timeout(Some(left)).and_then(|()| stream.write(slice)),
+                Transport::Plain(stream) => unless_ended(stream.set_write_timeout(Some(left))).and_then(|()| stream.write(slice)),
                 #[cfg(unix)]
                 Transport::Unix(stream) => unless_closed(stream.set_write_timeout(Some(left))).and_then(|()| stream.write(slice)),
                 Transport::Tls(stream) => stream.write(slice),
@@ -382,14 +396,15 @@ impl Wire {
 
     /// Reads one whole reply value, stopping at the deadline.
     fn read_value(&mut self, deadline: Instant) -> Result<Value, Error> {
-        let mut chunk = [0u8; 32 * 1024];
         loop {
             if let Some(value) = self.parser.next_value()? {
                 return Ok(value);
             }
+            // Zeroed only when a read is needed: most of a long answer is already decoded from the last one.
+            let mut chunk = [0u8; 32 * 1024];
             let left = Self::left(deadline)?;
             let result = match &mut self.transport {
-                Transport::Plain(stream) => stream.set_read_timeout(Some(left)).and_then(|()| stream.read(&mut chunk)),
+                Transport::Plain(stream) => unless_ended(stream.set_read_timeout(Some(left))).and_then(|()| stream.read(&mut chunk)),
                 #[cfg(unix)]
                 Transport::Unix(stream) => unless_closed(stream.set_read_timeout(Some(left))).and_then(|()| stream.read(&mut chunk)),
                 Transport::Tls(stream) => {
@@ -448,6 +463,10 @@ pub struct Connection {
     wire: Wire,
     options: Options,
     unusable: bool,
+    /// A command left session state behind (another database, a transaction,
+    /// another user, reply suppression or a subscription). The pool must not
+    /// hand such a connection to the next caller.
+    tainted: bool,
 }
 
 impl Connection {
@@ -508,6 +527,7 @@ impl Connection {
             // Until it has signed in: a start-up that fails ends at once, with
             // no wait past the deadline for a `close_notify`.
             unusable: true,
+            tainted: false,
         };
         // `AUTH` first: a server with a password answers `NOAUTH` to a
         // `HELLO` that comes before it.
@@ -542,6 +562,9 @@ impl Connection {
     }
 
     fn command_until(&mut self, args: &[&[u8]], deadline: Instant) -> Result<Value, Error> {
+        if Self::taints_state(args) {
+            self.tainted = true;
+        }
         let result = self.round_trip(args, deadline);
         if let Err(e) = &result {
             if !e.leaves_connection_usable() {
@@ -549,6 +572,27 @@ impl Connection {
             }
         }
         result
+    }
+
+    /// Commands that leave session state behind, or end the connection. A
+    /// connection that ran one is closed when it comes back to the pool, so the
+    /// next caller gets a clean session. Redis lists that state itself: it is
+    /// what `RESET` clears, the connection's name included.
+    fn taints_state(args: &[&[u8]]) -> bool {
+        let Some(cmd) = args.first() else { return false; };
+        let is = |name: &[u8]| cmd.len() == name.len() && cmd.iter().zip(name.iter()).all(|(a, b)| a.to_ascii_uppercase() == *b);
+        if is(b"SELECT") || is(b"MULTI") || is(b"WATCH") || is(b"AUTH") || is(b"HELLO") || is(b"RESET") || is(b"MONITOR") || is(b"SUBSCRIBE") || is(b"PSUBSCRIBE") || is(b"UNSUBSCRIBE") || is(b"PUNSUBSCRIBE") || is(b"SSUBSCRIBE") || is(b"SUNSUBSCRIBE") || is(b"DISCARD") || is(b"READONLY") || is(b"ASKING") || is(b"QUIT") {
+            return true;
+        }
+        if is(b"CLIENT") {
+            if let Some(sub) = args.get(1) {
+                let sub_is = |name: &[u8]| sub.len() == name.len() && sub.iter().zip(name.iter()).all(|(a, b)| a.to_ascii_uppercase() == *b);
+                if sub_is(b"REPLY") || sub_is(b"TRACKING") || sub_is(b"NO-EVICT") || sub_is(b"NO-TOUCH") || sub_is(b"SETNAME") {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Sends several commands in one write and reads all their replies, in
@@ -563,6 +607,9 @@ impl Connection {
         let deadline = self.command_deadline()?;
         let mut bytes = Vec::new();
         for args in commands {
+            if Self::taints_state(args) {
+                self.tainted = true;
+            }
             bytes.extend_from_slice(&command(args));
         }
         let result = (|| -> Result<Vec<Value>, Error> {
@@ -690,6 +737,21 @@ impl Connection {
     /// Whether the connection can run another command.
     pub fn is_usable(&self) -> bool {
         !self.unusable
+    }
+
+    /// Whether the connection still has the state the pool gave it. A command
+    /// that changes session state (`SELECT`, `MULTI`, `WATCH`, `AUTH`,
+    /// `SUBSCRIBE`/`PSUBSCRIBE`/`UNSUBSCRIBE`/`PUNSUBSCRIBE`, `CLIENT REPLY`,
+    /// `CLIENT TRACKING`, `QUIT` ...) marks it not reusable, so the pool closes
+    /// it instead of handing the changed session to the next caller.
+    pub fn is_reusable(&self) -> bool {
+        !self.unusable && !self.tainted
+    }
+
+    /// Whether a reply is only partly read: bytes are still pending in the
+    /// parser. Such a connection is not safe to hand to another caller.
+    pub fn has_pending(&self) -> bool {
+        self.wire.parser.has_pending()
     }
 
     /// Ends the connection.

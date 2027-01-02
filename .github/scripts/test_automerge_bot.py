@@ -10,7 +10,7 @@ import automerge_bot as B
 class Boxes(unittest.TestCase):
     """boxes(): a PR without the tools/check.py line is sent back; one that has it now gets its runs."""
 
-    def go(self, body, step="failure", minutes=5, files=(), started_by=(), **run):
+    def go(self, body, step="failure", minutes=5, files=(), started_by=(), runs=1, refused=(), **run):
         sha = "0123456789ab" + "c" * 28
         pr = {"number": 7, "head": {"sha": sha}, "body": body, "created_at": "2026-12-24T00:00:00Z",
               "user": {"type": "User", "login": "someone"}, "commits": [sha], "files": list(files),
@@ -21,11 +21,14 @@ class Boxes(unittest.TestCase):
 
         def gh(path, *args, data=None):
             if "-X" in args:
-                return posts.append(path)
+                posts.append(path)
+                if path.split("/")[-2] in refused:
+                    raise subprocess.CalledProcessError(1, "gh", stderr="This workflow is already running")
+                return None
             return {"jobs": [{"steps": [{"name": B.BOX_STEP, "conclusion": step}]}, {"steps": None}]}
         with mock.patch.object(B, "gh", gh), mock.patch.object(B, "acting", lambda: True), \
                 mock.patch.object(B, "open_prs", lambda: [pr]), mock.patch.object(B, "log"), \
-                mock.patch.object(B, "gh_pages", lambda path: [run]), \
+                mock.patch.object(B, "gh_pages", lambda path: [dict(run, id=n + 1) for n in range(runs)]), \
                 mock.patch.object(B.pr_box, "read", lambda repo, number: pr), \
                 mock.patch.object(B, "say", lambda number, text, mark: said.append(text)):
             B.boxes()
@@ -40,6 +43,13 @@ class Boxes(unittest.TestCase):
         posts, said = self.go(B.pr_box.receipt("0123456789ab") + "\n- [x] No LLM was used.")
         self.assertEqual([p.rsplit("/", 1)[1] for p in posts], ["rerun-failed-jobs"])
         self.assertEqual(said, [])
+
+    def test_a_held_run_that_was_started_already_holds_up_no_other(self):
+        try:
+            posts, _ = self.go(B.pr_box.receipt("0123456789ab") + "\n- [x] No LLM was used.", runs=2, refused=["1"])
+        except subprocess.CalledProcessError:
+            self.fail("one refused run ended the step")
+        self.assertEqual([p.split("/")[-2] for p in posts], ["1", "2"])
 
     def test_protected_files_wait_until_a_core_maintainer_starts_them(self):
         line, files = B.pr_box.receipt("0123456789ab") + "\n- [x] No LLM was used.", ["tools/x.sh"]
@@ -92,11 +102,11 @@ class ConflictNote(unittest.TestCase):
             return B.note_conflict(7, facts), wrote
 
     def test_a_conflict_is_said_once_with_its_files(self):
-        told, wrote = self.go(["stack/client/src/lib.rs"])
+        told, wrote = self.go(["stack/client/src/lib.rt"])
         self.assertTrue(told)
-        self.assertEqual(wrote, [("POST", "comments", B.CONFLICT_MARK + "\n" + B.G.conflict_text(["stack/client/src/lib.rs"]))])
+        self.assertEqual(wrote, [("POST", "comments", B.CONFLICT_MARK + "\n" + B.G.conflict_text(["stack/client/src/lib.rt"]))])
         # The same files on the next run: the comment that is there stays as it is.
-        self.assertEqual(self.go(["stack/client/src/lib.rs"], comments=[wrote[0][2]]), (True, []))
+        self.assertEqual(self.go(["stack/client/src/lib.rt"], comments=[wrote[0][2]]), (True, []))
         # Other files: the one comment is rewritten, no second one is added.
         told, again = self.go(["FORK-CHANGES.yaml"], comments=[wrote[0][2]])
         self.assertEqual([(how, where) for how, where, _ in again], [("PATCH", "5")])
@@ -123,7 +133,8 @@ class ConflictNote(unittest.TestCase):
         """What merge() says on a pull request the gate holds as `state, unreadable`."""
         said, cleared = [], []
         facts = {"head_sha": self.SHA, "author_id": 1}
-        with mock.patch.multiple(B, git=mock.DEFAULT, log=mock.DEFAULT, base_context=lambda: {"policy": {"merges_per_run": 5}},
+        with mock.patch.multiple(B, tell_holds=lambda: None,
+                                 git=mock.DEFAULT, log=mock.DEFAULT, base_context=lambda: {"policy": {"merges_per_run": 5}},
                                  main_red=lambda: False, merges_today=lambda owed: ({}, 0), open_prs=lambda: [{"number": 7}],
                                  checklist_stale=lambda: (False, b""), pr_facts=lambda raw: facts, gh=lambda path: [],
                                  read_files=lambda *a: None, head_checks=lambda sha: [],
@@ -148,7 +159,7 @@ class MergeCap(unittest.TestCase):
         facts = {"head_sha": "ab" * 20, "author_id": 1, "author_login": "someone"}
         read, noted = [], []
         with mock.patch.multiple(
-                B, git=mock.DEFAULT, log=mock.DEFAULT,
+                B, tell_holds=lambda: None, git=mock.DEFAULT, log=mock.DEFAULT,
                 base_context=lambda: {"policy": {"merges_per_run": 1}},
                 main_red=lambda: False, merges_today=lambda owed: ({}, 0),
                 open_prs=lambda: [{"number": n} for n in (7, 8, 9)],
@@ -223,7 +234,8 @@ class RefusedChecklist(unittest.TestCase):
         def reconcile():
             if refuse:
                 raise subprocess.CalledProcessError(1, "gh", stderr="HTTP 403")
-        with mock.patch.multiple(B, git=mock.DEFAULT, log=mock.DEFAULT, base_context=lambda: {"policy": {}}, gh=lambda path: [],
+        with mock.patch.multiple(B, tell_holds=lambda: None,
+                                 git=mock.DEFAULT, log=mock.DEFAULT, base_context=lambda: {"policy": {}}, gh=lambda path: [],
                                  main_red=lambda: False, merges_today=lambda owed: ({}, 0), open_prs=lambda: [],
                                  checklist_stale=lambda: (True, b""), reconcile=reconcile):
             return B.merge()
@@ -250,7 +262,7 @@ class MainGates(unittest.TestCase):
             if refuse:
                 raise subprocess.CalledProcessError(1, "gh", stderr="HTTP 403")
         with mock.patch.multiple(
-                B, git=mock.DEFAULT, log=logs.append, acting=lambda: True,
+                B, tell_holds=lambda: None, git=mock.DEFAULT, log=logs.append, acting=lambda: True,
                 base_context=lambda: {"policy": {"merges_per_run": 5}}, main_red=lambda: False,
                 merges_today=lambda owed: ({}, 0), open_prs=lambda: [{"number": 7}],
                 checklist_stale=lambda: (stale, b"fresh"), pr_facts=lambda raw: facts,
@@ -278,6 +290,37 @@ class MainGates(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(dispatched, [["antt/x.rs"]])
         self.assertTrue(any("refused" in line for line in logs), logs)
+
+
+class MainGateDispatch(unittest.TestCase):
+    """dispatch_main_gates(): a merge starts landing only when the change needs its gate."""
+
+    def dispatched(self, paths):
+        with mock.patch.object(B, "subprocess") as subprocess:
+            subprocess.run.return_value = mock.Mock(returncode=0)
+            B.dispatch_main_gates(paths)
+            return [call.args[0][3] for call in subprocess.run.call_args_list]
+
+    def test_landing_is_dispatched_only_for_antt_code(self):
+        self.assertEqual(self.dispatched(["antt/crates/a.rs"]), ["antt.yml", "platforms.yml", "landing.yml"])
+        self.assertEqual(self.dispatched(["antt/README.md", "antt/docs/a.rs"]), ["antt.yml", "platforms.yml"])
+        self.assertEqual(self.dispatched([".github/workflows/landing.yml"]), ["antt.yml", "landing.yml"])
+        self.assertEqual(self.dispatched(["stack/a.rs"]), ["antt.yml", "stack-cloud.yml"])
+
+    def test_the_old_path_of_a_rename_also_asks_for_landing(self):
+        self.assertEqual(self.dispatched(["antt/docs/a.rt", "antt/src/a.rt"]),
+                         ["antt.yml", "platforms.yml", "landing.yml"])
+
+
+class QueuedMainGates(unittest.TestCase):
+    def test_the_queued_handoff_reads_both_paths_of_a_rename(self):
+        dispatched = []
+        with mock.patch.multiple(
+                B, gh_pages=lambda path: [{"filename": "antt/docs/a.rt", "previous_filename": "antt/src/a.rt"}],
+                dispatch_main_gates=dispatched.append, thank=mock.Mock(),
+                gh=lambda *args, **kwargs: {"head": {"sha": "a" * 40}}):
+            B.finish([{"number": 7, "user": {"login": "someone"}}])
+        self.assertEqual(dispatched, [["antt/docs/a.rt", "antt/src/a.rt"]])
 
 
 class MergesToday(unittest.TestCase):
@@ -336,13 +379,119 @@ class IncompleteSearch(unittest.TestCase):
 
     def test_the_run_stops_before_any_pull_request_is_read_or_merged(self):
         opened = mock.Mock()
-        with mock.patch.multiple(B, git=mock.DEFAULT, log=mock.DEFAULT,
+        with mock.patch.multiple(B, tell_holds=lambda: None,
+                                 git=mock.DEFAULT, log=mock.DEFAULT,
                                  base_context=lambda: {"policy": {}}, main_red=lambda: False,
                                  gh=lambda path: [],  # main has no merge queue
                                  merges_today=mock.Mock(side_effect=B.SearchIncomplete("page 2")),
                                  open_prs=opened):
             self.assertEqual(B.merge(), 0)
         self.assertFalse(opened.called)
+
+
+class ApproveCi(unittest.TestCase):
+    def approve(self, runs, post):
+        pull = {"number": 7, "head": {"sha": "abc", "ref": "fix", "repo": {"full_name": "x/r"}},
+                "user": {"id": 5, "login": "someone", "type": "User"}}
+        counts, messages = [], []
+
+        def reasons(facts, files, ctx):
+            counts.append((ctx["author_ci_today"], ctx["repo_ci_today"]))
+            return set()
+
+        with mock.patch.multiple(
+                B, REPO="o/r", base_context=lambda: {"policy": {}}, open_prs=lambda: [pull],
+                gh_pages=lambda path: runs if "action_required" in path else [],
+                read_files=lambda *a: [], log=messages.append, acting=lambda: True, gh=post), \
+                mock.patch.object(B.G, "ci_reasons", reasons):
+            self.assertEqual(B.approve_ci(), 0)
+        return counts, messages
+
+    def test_a_review_on_the_same_head_is_left_alone(self):
+        post = mock.Mock()
+        counts, _ = self.approve([{"id": 1, "head_sha": "abc", "event": "pull_request_review"},
+                                  {"id": 2, "head_sha": "abc"}], post)
+        post.assert_not_called()
+        self.assertEqual(counts, [])
+
+    def test_a_refusal_takes_no_slot_and_the_next_run_starts(self):
+        runs = [{"id": i, "head_sha": "abc", "event": "pull_request"} for i in (1, 2, 3)]
+        refused = subprocess.CalledProcessError(1, "gh", stderr="gh: Forbidden (HTTP 403)\n")
+        post = mock.Mock(side_effect=[refused, None, None, None])
+        counts, messages = self.approve(runs, post)
+        self.assertEqual([c.args[0] for c in post.call_args_list],
+                         ["repos/o/r/actions/runs/1/approve", "repos/o/r/actions/runs/2/approve",
+                          "repos/o/r/issues/7/comments", "repos/o/r/actions/runs/3/approve"])
+        self.assertEqual(counts, [(0, 0), (0, 0)])
+        self.assertTrue(any("run 1" in m and "Forbidden (HTTP 403)" in m for m in messages))
+        self.assertFalse(any("run 1 approved" in m for m in messages))
+
+    def test_a_failure_to_record_a_start_still_stops_approvals(self):
+        runs = [{"id": i, "head_sha": "abc", "event": "pull_request"} for i in (1, 2)]
+        post = mock.Mock(side_effect=[None, subprocess.CalledProcessError(1, "gh")])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.approve(runs, post)
+
+
+class HeadAndCaps(unittest.TestCase):
+    def test_files_are_judged_only_at_the_commit_the_checks_ran_on(self):
+        # The checks and the merge are for one commit. A head pushed during the read is another, and its files were not checked.
+        fetched = mock.Mock(stdout="b" * 40 + "\n")
+        with mock.patch.object(B, "fetch_head", lambda number: "refs/pr/7"), mock.patch.object(B, "git", lambda *a, **k: fetched), \
+                mock.patch.object(B, "log"), mock.patch.object(B.G, "collect", lambda base, ref, max_files: ["a.rt"]):
+            self.assertIsNone(B.read_files(7, {"max_files": 9}, "a" * 40))
+            self.assertEqual(B.read_files(7, {"max_files": 9}, "b" * 40), ["a.rt"])
+            self.assertEqual(B.read_files(7, {"max_files": 9}), ["a.rt"])
+
+    def test_only_the_bots_own_comments_count_as_ci_starts_of_an_author(self):
+        # Anyone can write the mark into a comment. Counted, it would use up the starts of another author for a day.
+        pull = {"number": 2, "head": {"sha": "sha2", "ref": "fix", "repo": {"full_name": "x/r"}},
+                "user": {"id": 5, "login": "someone", "type": "User"}}
+        mark = f"{B.CI_MARK} 5 sha0 -->\nCI started."
+        comments = [{"user": {"login": "github-actions[bot]"}, "body": mark}, {"user": {"login": "another"}, "body": mark},
+                    {"user": None, "body": mark}, {"user": {"login": "github-actions[bot]"}, "body": "no mark"}]
+        seen = []
+
+        def reasons(facts, files, ctx):
+            seen.append((ctx["author_ci_today"], ctx["repo_ci_today"]))
+            return {"author"}
+        with mock.patch.multiple(
+                B, REPO="o/r", base_context=lambda: {"policy": {}}, open_prs=lambda: [pull],
+                gh_pages=lambda path: [{"id": 12, "head_sha": "sha2", "event": "pull_request"}]
+                if "action_required" in path else comments,
+                read_files=lambda *a: [], log=lambda msg: None, say=lambda number, body, mark=None: None), \
+                mock.patch.object(B.G, "ci_reasons", reasons):
+            self.assertEqual(B.approve_ci(), 0)
+        self.assertEqual(seen, [(1, 1)])
+
+    def test_a_run_that_github_refuses_to_start_holds_up_no_other(self):
+        # A review on a first contribution makes a run that waits too, and GitHub refused to start one (#2301).
+        # The step ended there, so on every pass the runs after it and all merges were skipped.
+        pulls = [{"number": n, "head": {"sha": f"sha{n}", "ref": "fix", "repo": {"full_name": "x/r"}},
+                  "user": {"id": n, "login": f"author{n}", "type": "User"}} for n in (2, 3)]
+        waiting = [{"id": i, "head_sha": s, "event": "pull_request"} for i, s in ((12, "sha2"), (13, "sha2"), (14, "sha3"))]
+        asked, comments, said = [], [], []
+
+        def gh(path, *args, data=None):
+            if path.endswith("/approve"):
+                asked.append(path.split("/")[-2])
+                if asked[-1] in ("12", "14"):
+                    raise subprocess.CalledProcessError(1, ["gh", "api", path], stderr="gh: not this one (HTTP 403)\n")
+            else:
+                comments.append(path)
+        with mock.patch.multiple(
+                B, REPO="o/r", base_context=lambda: {"policy": {}}, open_prs=lambda: pulls, acting=lambda: True, gh=gh,
+                gh_pages=lambda path: waiting if "action_required" in path else [],
+                read_files=lambda *a: [], log=said.append), \
+                mock.patch.object(B.G, "ci_reasons", lambda facts, files, ctx: set()):
+            try:
+                self.assertEqual(B.approve_ci(), 0)
+            except subprocess.CalledProcessError:
+                self.fail("one refused run ended the step")
+        self.assertEqual(asked, ["12", "13", "14"])
+        self.assertEqual(comments, ["repos/o/r/issues/2/comments"], "only a run that started is said to have")
+        self.assertEqual([line.split(" ")[3:5] for line in said], [["12", "refused"], ["13", "approved"], ["14", "refused"]])
+        self.assertIn("not this one (HTTP 403)", said[0])
 
 
 if __name__ == "__main__":

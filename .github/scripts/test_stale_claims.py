@@ -119,6 +119,19 @@ class Settle(unittest.TestCase):
         self.assertEqual((sent, lines), ([], ["#7 ada: remind"]))
 
 
+class Due(unittest.TestCase):
+    def test_only_an_issue_left_alone_is_read(self):
+        """One person may hold 300 claims, and each timeline is a request."""
+        now = datetime.datetime(2027, 1, 2, 7, 23, tzinfo=datetime.timezone.utc)
+        self.assertFalse(claims.may_be_due({"updated_at": "2027-01-01T20:00:00Z"}, now))
+        # Yesterday's reminder is the last change of an issue that is released today.
+        self.assertTrue(claims.may_be_due({"updated_at": "2027-01-01T07:40:00Z"}, now))
+
+    def test_what_others_write_holds_a_quiet_claim_for_a_week_at_most(self):
+        monday = datetime.datetime(2027, 1, 4, 7, 23, tzinfo=datetime.timezone.utc)
+        self.assertTrue(claims.may_be_due({"updated_at": "2027-01-04T07:00:00Z"}, monday))
+
+
 class Wired(unittest.TestCase):
     def test_the_workflow_runs_it_every_day(self):
         text = WORKFLOW.read_text()

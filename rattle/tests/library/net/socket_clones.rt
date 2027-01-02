@@ -1,0 +1,92 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+
+fn stream() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut peer = TcpStream::connect(listener.local_addr()?)?;
+    let (mut original, _) = listener.accept()?;
+    let mut copy = original.try_clone()?;
+
+    let mut byte = [0; 1];
+    original.set_nonblocking(true)?;
+    // The peer has sent nothing, and there is no read timeout.
+    assert_eq!(copy.read(&mut byte).unwrap_err().kind(), ErrorKind::WouldBlock);
+    copy.set_nonblocking(false)?;
+
+    original.write_all(b"a")?;
+    copy.write_all(b"b")?;
+    let mut pair = [0; 2];
+    peer.read_exact(&mut pair)?;
+    assert_eq!(&pair, b"ab");
+    peer.write_all(b"cd")?;
+    original.read_exact(&mut byte)?;
+    assert_eq!(&byte, b"c");
+    copy.read_exact(&mut byte)?;
+    assert_eq!(&byte, b"d");
+
+    copy.shutdown(Shutdown::Write)?;
+    assert_eq!(original.write(b"e").unwrap_err().kind(), ErrorKind::BrokenPipe);
+    assert_eq!(peer.read(&mut byte)?, 0);
+    drop(original);
+    peer.write_all(b"f")?;
+    copy.read_exact(&mut byte)?;
+    assert_eq!(&byte, b"f");
+    println!("TCP stream clone");
+    Ok(())
+}
+
+fn listener() -> io::Result<()> {
+    let original = TcpListener::bind("127.0.0.1:0")?;
+    let address = original.local_addr()?;
+    let copy = original.try_clone()?;
+    original.set_nonblocking(true)?;
+    assert_eq!(copy.accept().err().unwrap().kind(), ErrorKind::WouldBlock);
+    copy.set_nonblocking(false)?;
+
+    // Only one accept is outstanding at a time.
+    let first = TcpStream::connect(address)?;
+    assert_eq!(original.accept()?.1, first.local_addr()?);
+    drop(original);
+    let second = TcpStream::connect(address)?;
+    assert_eq!(copy.accept()?.1, second.local_addr()?);
+    println!("TCP listener clone");
+    Ok(())
+}
+
+fn datagram() -> io::Result<()> {
+    let original = UdpSocket::bind("127.0.0.1:0")?;
+    let peer = UdpSocket::bind("127.0.0.1:0")?;
+    original.connect(peer.local_addr()?)?;
+    peer.connect(original.local_addr()?)?;
+    let copy = original.try_clone()?;
+
+    let mut byte = [0; 1];
+    copy.set_nonblocking(true)?;
+    assert_eq!(original.recv(&mut byte).unwrap_err().kind(), ErrorKind::WouldBlock);
+    original.set_nonblocking(false)?;
+    for socket in [&original, &copy] {
+        assert_eq!(socket.send(b"a")?, 1);
+        assert_eq!(peer.recv(&mut byte)?, 1);
+        assert_eq!(&byte, b"a");
+        assert_eq!(peer.send(b"b")?, 1);
+        assert_eq!(socket.recv(&mut byte)?, 1);
+        assert_eq!(&byte, b"b");
+    }
+    drop(copy);
+    assert_eq!(peer.send(b"c")?, 1);
+    assert_eq!(original.recv(&mut byte)?, 1);
+    assert_eq!(&byte, b"c");
+    println!("UDP socket clone");
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    stream()?;
+    listener()?;
+    datagram()
+}

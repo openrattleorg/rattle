@@ -8,14 +8,15 @@ from Rattle.flat.specs.Adding use ideal
 from Rattle.flat.specs.Choices use Reaches, here, later
 from Rattle.flat.specs.Internal.Fine use
     AreCompared, AreFine, AreWords, IsConstant, IsSide, IsStorable, IsTest, IsThere, IsWide
-from Rattle.flat.specs.Internal.Operating.Overflow use IsAluOf, TellsOverflow
+from Rattle.flat.specs.Internal.Operating.Overflow use IsAluOf, TellsCarry, TellsOverflow
 from Rattle.flat.specs.Lemmas.Fine.Adding use
     any_side, are_live, fields_of, first_of, is_fine, second_of, sides_of
 from Rattle.flat.specs.Lemmas.Fine.Refining use any_is_live, made_of
 from Rattle.flat.specs.Parts use
     ComesFrom, IsPlainKey, as_asked, at_first, by_extend, by_shift, unmoved, unwrapped
 from Rattle.flat.specs.View use program_of
-from Rattle.flat.types use builder-Builder as Builder, fold-overflow-Difference as Difference
+from Rattle.flat.types use
+    builder-Builder as Builder, fold-overflow-Difference as Difference, fold-overflow-Sum as Sum
 from Rattle.flat_ir.specs.Lemmas.Positions use op_found
 from Rattle.flat_ir.specs.Program use has_right_sides, is_among, op_at
 from Rattle.flat_ir.types use Kind, Op
@@ -235,6 +236,43 @@ mod _ (b : Builder) (fine : AreFine b) where
       let fields = rw shape.widths.0 at (fields_of b fine back there _ shape.kinds.0 other) in
       compares_words it.width condition it.from it.by words (small, grind_qf only fields)
         λ byte. absurd (omega only (byte, shape.widths.2))
+
+  alu_is_no_float : (value : ℕ) → IsSide b true value → ¬ ((at value).kind ≡ Kind.Alu)
+  alu_is_no_float value it kind =
+      let own = (alu_is_word value it.is_there kind).0 in
+      by_test (eqb value 0)
+        (λ any.
+          let first : value ≡ 0 = grind_qf only any in
+          cc only (rw (first, op_found (program_of b) 0 _ fine.starts) at kind))
+        λ later. grind_qf only (rw later at own.side, rw later at it.side)
+
+  -- The words that the test for a carry adds.
+  pub adds_words : (condition width left right : ℕ) (it : Sum)
+      → AreCompared b condition width left right
+      → TellsCarry b condition width left right it
+      → AreWords b it.from it.by × (it.condition < 16) × IsWide width
+  adds_words condition width left right it are tells =
+      let wide : IsWide width =
+        grind_qf only (test_width condition width left right are, tells.is_wide) in
+      let words : AreWords b left right = elim are.sides [
+        | inl (words, _) ↦ words
+        | inr (first, second, _) ↦ absurd (elim tells.sides [
+          | inl (_, is, _) ↦ alu_is_no_float right second is.kind.0
+          | inr (_, is, _) ↦ alu_is_no_float left first is.kind.0
+        ])
+      ] in
+      elim tells.sides [
+        | inl (from, is, conditions) ↦
+            ((rw from words.0,
+                rw is.operand at (alu_is_word right words.1.is_there is.kind.0).1.0),
+              grind_qf only conditions,
+              wide)
+        | inr (from, is, conditions) ↦
+            ((rw from words.1,
+                rw is.operand at (alu_is_word left words.0.is_there is.kind.0).1.0),
+              grind_qf only conditions,
+              wide)
+      ]
 
   pub compares_again : (value condition : ℕ)
       → IsThere b value

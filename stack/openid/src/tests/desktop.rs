@@ -380,6 +380,7 @@ fn a_non_https_provider_never_reaches_the_opener() {
 }
 
 #[test]
+#[cfg(not(windows))]
 fn the_launcher_gets_one_https_argument() {
     use desktop::browser::command;
 
@@ -418,4 +419,95 @@ fn the_provider_rejects_a_bad_verifier_and_the_app_rejects_bad_id_tokens() {
             _ => Error::TokenStatus(400),
         });
     }
+}
+
+const GOOGLE_ISSUER: &str = "https://accounts.google.com";
+const GOOGLE_REDIRECT_ISSUER: &str = "https%3A%2F%2Faccounts.google.com";
+
+fn google_app(provider: &Provider) -> App {
+    let discovery_url = auth::discovery::url(&provider.inside.issuer).unwrap();
+    let response = send(&discovery_url).unwrap();
+    assert_eq!(response.status, 200);
+    let document = auth::discovery::read(std::str::from_utf8(&response.body).unwrap(), GOOGLE_ISSUER).unwrap();
+    assert!(document.pkce_s256 && document.iss_parameter);
+    let mut app = app(provider, true);
+    app.scope = "openid email profile".to_string();
+    app.provider = Registration {
+        issuer: document.issuer,
+        authorization_endpoint: document.authorization_endpoint,
+        token_endpoint: document.token_endpoint,
+        jwks_uri: document.jwks_uri,
+        issuer_in_response: document.iss_parameter,
+    };
+    app
+}
+
+fn google_callback(attempt: &Attempt) -> String {
+    let back = agree(&attempt.opened.recv_timeout(WAIT).unwrap());
+    let (address, _) = back.rsplit_once("&iss=").unwrap();
+    format!("{address}&iss={GOOGLE_REDIRECT_ISSUER}")
+}
+
+#[test]
+fn a_google_shaped_provider_uses_the_desktop_opener_and_configured_issuer() {
+    use auth::id_token::Failure;
+
+    let provider = provider();
+    // The endpoints and signing key are local fixtures. The published discovery fields are retained.
+    let document = super::known::GOOGLE
+        .replace(r#""issuer":"{at}""#, r#""issuer":"https://accounts.google.com""#)
+        .replace(r#""RS256""#, r#""RS256","ES256""#);
+    provider.set(|behaviour| {
+        behaviour.scope = "openid email profile";
+        behaviour.documents = Some((200, document));
+    });
+
+    const NONCE: &str = r#""nonce":""#;
+    const PRESENTER: &str = r#""azp":"the app","nonce":""#;
+    const AUDIENCE: &str = r#""aud":"the app""#;
+    for (issuer, claims, fault) in [
+        (GOOGLE_ISSUER, (NONCE, PRESENTER), None),
+        ("accounts.google.com", (NONCE, PRESENTER), Some(Failure::Issuer)),
+        (GOOGLE_ISSUER, (AUDIENCE, r#""aud":"another app","azp":"the app""#), Some(Failure::Audience)),
+        (GOOGLE_ISSUER, (NONCE, r#""azp":"another app","nonce":""#), Some(Failure::Audience)),
+        (GOOGLE_ISSUER, (NONCE, r#""azp":"the app","nonce":"wrong-"#), Some(Failure::Nonce)),
+    ] {
+        provider.set(|behaviour| {
+            behaviour.token_issuer = Some(issuer);
+            behaviour.claims = claims;
+        });
+        let count = provider.token_requests();
+        let attempt = start(google_app(&provider), Limits::default(), Ok(()));
+        let back = google_callback(&attempt);
+        let (uri, query, _) = callback_parts(&back);
+        if fault.is_none() {
+            let code = field(query, "code").unwrap();
+            let wrong = format!("{uri}?code={code}&state=wrong&iss={GOOGLE_REDIRECT_ISSUER}");
+            assert_eq!(send(&wrong).unwrap().status, 400);
+            assert_eq!(provider.token_requests(), count);
+        }
+        assert_eq!(send(&back).unwrap().status, 200);
+        let answer = attempt.worker.join().unwrap();
+        match fault {
+            Some(failure) => assert_eq!(answer.unwrap_err(), Error::IdToken(failure)),
+            None => assert_eq!(answer.unwrap().id.issuer(), GOOGLE_ISSUER),
+        }
+        assert!(send(&back).is_err());
+        assert_eq!(provider.token_requests(), count + 1);
+    }
+
+    let count = provider.token_requests();
+    let denied = start(google_app(&provider), Limits::default(), Ok(()));
+    let back = google_callback(&denied);
+    let (uri, query, _) = callback_parts(&back);
+    let (_, state_and_issuer) = query.split_once('&').unwrap();
+    assert_eq!(send(&format!("{uri}?error=access_denied&{state_and_issuer}")).unwrap().status, 200);
+    assert_eq!(denied.worker.join().unwrap().unwrap_err(), Error::Denied);
+
+    let cancelled = start(google_app(&provider), Limits::default(), Ok(()));
+    let late = google_callback(&cancelled);
+    cancelled.cancel.cancel();
+    assert_eq!(cancelled.worker.join().unwrap().unwrap_err(), Error::Cancelled);
+    assert!(send(&late).is_err());
+    assert_eq!(provider.token_requests(), count);
 }

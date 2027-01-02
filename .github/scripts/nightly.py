@@ -13,8 +13,8 @@ three times a day; one that runs once a day never does.
                 again while it stays red, closed when it is green. A run that
                 was only cancelled says nothing, and changes nothing.
   needed FILE   run by a long daily job before it takes a big machine: prints
-                `go=false` when the last run that passed was of this same
-                commit, else `go=true`. A red run is always repeated.
+                `go=false` only if the newest run with an answer passed on
+                this commit. A red run is always repeated.
 
 It owns those two answers. How an issue is kept, how a workflow file is read
 and how GitHub is asked belong to ci_slots.py.
@@ -31,7 +31,7 @@ import sys
 import ci_slots as S
 
 GREEN, RED = "green", "red"
-READ = 20  # the newest runs asked for; the issue counts no further back
+READ = 20  # both commands look back this many completed runs
 
 
 def by_the_clock(texts: dict[str, str]) -> dict[str, bool]:
@@ -91,22 +91,20 @@ def body(name: str, red: list[dict]) -> str:
     ])
 
 
-def scheduled(repo: str, name: str, more: str, api) -> list[dict] | None:
-    got = api(f"repos/{repo}/actions/workflows/{name}/runs?event=schedule&branch=main&{more}", check=False)
+def scheduled(repo: str, name: str, api) -> list[dict] | None:
+    """Completed scheduled runs on main, newest first."""
+    got = api(f"repos/{repo}/actions/workflows/{name}/runs"
+              f"?event=schedule&branch=main&status=completed&per_page={READ}", check=False)
     return None if got is None else got.get("workflow_runs", [])
 
 
 def watch(repo: str, name: str, dry_run: bool, api=S.gh) -> int:
     text = (S.WORKFLOWS / name).read_text(encoding="utf-8")
-
-    def jobs_of(run_id):
-        return (api(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", check=False) or {}).get("jobs", [])
-
-    runs = scheduled(repo, name, f"status=completed&per_page={READ}", api)
+    runs = scheduled(repo, name, api)
     if runs is None:
         S.log(f"{name}: GitHub gave no list of its runs, so its issue stays as it is")
         return 1
-    known, red = red_since(runs, text, jobs_of)
+    known, red = red_since(runs, text, S.jobs_reader(api, repo))
     if not known:
         S.log(f"{name}: no scheduled run has an answer yet")
         return 0
@@ -118,8 +116,25 @@ def watch(repo: str, name: str, dry_run: bool, api=S.gh) -> int:
 def needed(repo: str, name: str, commit: str, api=S.gh) -> bool:
     """Whether a scheduled run of this commit can tell anything new. If GitHub
     doesn't answer, it runs."""
-    passed = scheduled(repo, name, "status=success&per_page=1", api) or []
-    return not (passed and passed[0]["head_sha"] == commit)
+    missing_jobs = False
+
+    def read_jobs(path, *, check):
+        # jobs_reader turns a failed request into an empty list. A failed
+        # request cannot rule out a job that used its whole time limit.
+        nonlocal missing_jobs
+        reply = api(path, check=check)
+        missing_jobs = reply is None or reply.get("jobs") is None
+        return None if missing_jobs else reply
+
+    text = (S.WORKFLOWS / name).read_text(encoding="utf-8")
+    jobs_of = S.jobs_reader(read_jobs, repo)
+    for run in scheduled(repo, name, api) or []:
+        said = verdict(run, text, jobs_of)
+        if missing_jobs:
+            return True
+        if said is not None:
+            return said != GREEN or run["head_sha"] != commit
+    return True
 
 
 def main(argv: list[str]) -> int:

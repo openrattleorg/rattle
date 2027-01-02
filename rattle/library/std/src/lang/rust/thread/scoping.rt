@@ -1,0 +1,31 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The scope of threads that borrow. With `--panic unwind` another file stands in for this.
+
+use core::marker::{PhantomData, Unconditional};
+use crate::{intrinsics, thread};
+use super::Scope;
+
+/// Calls `work`, and then waits for every thread that was started in its scope.
+#[partial]
+pub fn scope<'env, F, T>(work: F) -> T
+where
+    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T + Unconditional,
+{
+    let mut count: u32 = 0;
+    let running = &raw mut count;
+    let threads = thread::Scope {
+        running,
+        env: PhantomData,
+    };
+
+    // Each is lent for `'scope`, which the wait ends. The borrow checker would make that last until their last use.
+    let scope = Scope::of(unsafe { &*&raw const threads });
+    let result = work(unsafe { &*&raw const scope });
+
+    unsafe { thread::wait_for_all(running) };
+    intrinsics::forget(scope);
+    intrinsics::forget(threads);
+    result
+}

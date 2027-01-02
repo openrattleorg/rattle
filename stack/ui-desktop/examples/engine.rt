@@ -1,0 +1,288 @@
+#![dialect(Rust)]
+
+//! A game that draws with the graphics card (Metal), and an app as a see-through panel over its picture.
+//!
+//! The game makes a surface and a texture of it. `Offscreen::render_to` draws the panel into the surface, and a program
+//! on the card puts the texture over the game's own colour. The pixels that this checks are the ones that the card wrote.
+//! No window, no person. No test runs it yet. A game has to call Metal itself, so this is the one example with `unsafe`.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::null_mut;
+use std::time::{Duration, Instant};
+use ui::element::{Element, Node};
+use ui_desktop::offscreen::Offscreen;
+use ui_desktop::{Config, Error};
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+
+const WIDTH: usize = 200;
+const HEIGHT: usize = 120;
+
+/// A button, a half dark strip, and a bar of 10 pixels for each click. The rest is a hole.
+struct Panel;
+
+impl App for Panel {
+    type State = usize;
+    type Msg = ();
+
+    fn update(_: &mut usize, _: (), _: &mut Outbox<()>) {}
+
+    fn on_event(clicks: &mut usize, name: &str, _: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        if name == "add" {
+            *clicks += 1;
+        }
+    }
+
+    fn view(clicks: &usize) -> Element {
+        let node = |tag, class| Node::new(tag).unwrap().attr("class", class).unwrap();
+        let button = node("button", "button").attr("data-on-click", "add").unwrap();
+        let bar = node("div", "clicks").attr("style", &format!("width: {}px", clicks * 10)).unwrap();
+        let all = [button, node("div", "strip"), bar].map(Element::node);
+        Element::node(all.into_iter().fold(node("main", "panel"), |main, child| main.child(child).unwrap()))
+    }
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+}
+
+const STYLE: &str = "<style>body { margin: 0 } .panel > * { position: absolute; left: 10px }
+    .button { top: 10px; width: 80px; height: 30px; border: 0; background: rgb(200, 40, 0) }
+    .strip { top: 50px; width: 100px; height: 20px; background: rgb(0 0 0 / 50%) }
+    .clicks { top: 80px; height: 10px; background: rgb(0, 0, 200) }</style>";
+const RED: [u8; 3] = [200, 40, 0];
+const BLUE: [u8; 3] = [0, 0, 200];
+const WHITE: [u8; 3] = [255; 3];
+
+/// What the card runs for each pixel: the panel over the game's colour.
+const OVER: &str = "#include <metal_stdlib>
+using namespace metal;
+kernel void over(texture2d<float> panel [[texture(0)]], constant float4 &game [[buffer(0)]],
+                 device uchar4 *screen [[buffer(1)]], uint2 at [[thread_position_in_grid]]) {
+    float4 top = panel.read(at);
+    float4 colour = top + game * (1 - top.a);
+    screen[at.y * panel.get_width() + at.x] = uchar4(round(colour * 255));
+}";
+
+type Id = *mut c_void;
+
+/// Metal's `MTLSize`: a width, a height and a depth.
+#[repr(C)]
+struct Size(usize, usize, usize);
+
+#[link(name = "Foundation", kind = "framework")]
+#[link(name = "objc")]
+#[allow(clashing_extern_declarations)]
+unsafe extern "C" {
+    /// The class with this name.
+    fn objc_getClass(name: *const c_char) -> Id;
+    /// The same, from the Objective-C runtime.
+    fn sel_registerName(name: *const c_char) -> *const c_void;
+    /// A message with nothing else.
+    #[link_name = "objc_msgSend"]
+    fn send(to: Id, sel: *const c_void) -> Id;
+    /// A message with an object.
+    #[link_name = "objc_msgSend"]
+    fn send_id(to: Id, sel: *const c_void, a: Id) -> Id;
+    /// A message with a number.
+    #[link_name = "objc_msgSend"]
+    fn send_int(to: Id, sel: *const c_void, a: usize) -> Id;
+    /// A message with a C string.
+    #[link_name = "objc_msgSend"]
+    fn send_text(to: Id, sel: *const c_void, a: *const c_char) -> Id;
+    /// A message with two objects.
+    #[link_name = "objc_msgSend"]
+    fn send_pair(to: Id, sel: *const c_void, a: Id, b: Id) -> Id;
+    /// A message with an object, which may answer an error.
+    #[link_name = "objc_msgSend"]
+    fn send_error(to: Id, sel: *const c_void, a: Id, error: *mut Id) -> Id;
+    /// Compiles a program for the card.
+    #[link_name = "objc_msgSend"]
+    fn send_source(to: Id, sel: *const c_void, a: Id, options: Id, error: *mut Id) -> Id;
+    /// Describes a texture.
+    #[link_name = "objc_msgSend"]
+    fn send_describe(to: Id, sel: *const c_void, format: usize, width: usize, height: usize, levels: bool) -> Id;
+    /// A texture of this kind over a surface.
+    #[link_name = "objc_msgSend"]
+    fn send_surface(to: Id, sel: *const c_void, a: Id, surface: Id, plane: usize) -> Id;
+    /// A message with two numbers.
+    #[link_name = "objc_msgSend"]
+    fn send_two(to: Id, sel: *const c_void, a: usize, b: usize) -> Id;
+    /// A message with an object and its index.
+    #[link_name = "objc_msgSend"]
+    fn send_at(to: Id, sel: *const c_void, a: Id, at: usize) -> Id;
+    /// A message with an object, an offset into it and its index.
+    #[link_name = "objc_msgSend"]
+    fn send_at_offset(to: Id, sel: *const c_void, a: Id, offset: usize, at: usize) -> Id;
+    /// A message with bytes, their number and their index.
+    #[link_name = "objc_msgSend"]
+    fn send_bytes(to: Id, sel: *const c_void, a: *const c_void, length: usize, at: usize) -> Id;
+    /// Starts the program on this many groups of this size.
+    #[link_name = "objc_msgSend"]
+    fn send_sizes(to: Id, sel: *const c_void, all: Size, group: Size) -> Id;
+    /// Asks for a number.
+    #[link_name = "objc_msgSend"]
+    fn get_int(to: Id, sel: *const c_void) -> usize;
+}
+
+#[link(name = "Metal", kind = "framework")]
+unsafe extern "C" {
+    /// The graphics card that Metal uses.
+    fn MTLCreateSystemDefaultDevice() -> Id;
+}
+
+#[link(name = "IOSurface", kind = "framework")]
+unsafe extern "C" {
+    /// Makes a surface with these properties.
+    fn IOSurfaceCreate(properties: Id) -> Id;
+    /// The number that other code finds the surface by.
+    fn IOSurfaceGetID(surface: Id) -> u32;
+}
+
+/// The number of a method's name.
+fn sel(name: &CStr) -> *const c_void {
+    // SAFETY: a C string, which is copied.
+    unsafe { sel_registerName(name.as_ptr()) }
+}
+
+/// An `NSString` with this text.
+fn string(text: &str) -> Id {
+    let text = std::ffi::CString::new(text).unwrap();
+    // SAFETY: the class is linked, and the text is copied.
+    unsafe { send_text(objc_getClass(c"NSString".as_ptr()), sel(c"stringWithUTF8String:"), text.as_ptr()) }
+}
+
+/// A surface of four bytes for each pixel, and its number.
+fn surface(width: usize, height: usize) -> (Id, u32) {
+    // SAFETY: the dictionary has the documented keys, each with an `NSNumber`.
+    unsafe {
+        let wanted = send(objc_getClass(c"NSMutableDictionary".as_ptr()), sel(c"dictionary"));
+        let bgra = u32::from_be_bytes(*b"BGRA") as usize;
+        for (key, value) in [("Width", width), ("Height", height), ("BytesPerElement", 4), ("PixelFormat", bgra)] {
+            let value = send_int(objc_getClass(c"NSNumber".as_ptr()), sel(c"numberWithUnsignedInteger:"), value);
+            send_pair(wanted, sel(c"setObject:forKey:"), value, string(&format!("IOSurface{key}")));
+        }
+        let made = IOSurfaceCreate(wanted);
+        assert!(!made.is_null());
+        (made, IOSurfaceGetID(made))
+    }
+}
+
+/// The game: the card, its program, the panel's texture and the picture for the player. All of it lives until the
+/// process ends.
+struct Game {
+    queue: Id,
+    over: Id,
+    texture: Id,
+    screen: Id,
+    panel: u32,
+}
+
+impl Game {
+    /// Sets up the card, its program and the textures.
+    fn new() -> Self {
+        const BGRA: usize = 80; // MTLPixelFormatBGRA8Unorm
+        const SHARED: usize = 0; // MTLResourceStorageModeShared
+        // SAFETY: each message has the types of its documented method, and each answer that can be null is checked.
+        unsafe {
+            let device = MTLCreateSystemDefaultDevice();
+            assert!(!device.is_null(), "this Mac has no graphics card for Metal");
+            let mut error = null_mut();
+            let library = sel(c"newLibraryWithSource:options:error:");
+            let library = send_source(device, library, string(OVER), null_mut(), &mut error);
+            assert!(!library.is_null(), "the program for the card");
+            let over = send_id(library, sel(c"newFunctionWithName:"), string("over"));
+            let over = send_error(device, sel(c"newComputePipelineStateWithFunction:error:"), over, &mut error);
+            assert!(!over.is_null());
+            let (surface, panel) = surface(WIDTH, HEIGHT);
+            let kind = sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+            let kind = send_describe(objc_getClass(c"MTLTextureDescriptor".as_ptr()), kind, BGRA, WIDTH, HEIGHT, false);
+            let texture = send_surface(device, sel(c"newTextureWithDescriptor:iosurface:plane:"), kind, surface, 0);
+            assert!(!texture.is_null());
+            let screen = send_two(device, sel(c"newBufferWithLength:options:"), WIDTH * HEIGHT * 4, SHARED);
+            Self { queue: send(device, sel(c"newCommandQueue")), over, texture, screen, panel }
+        }
+    }
+
+    /// The card draws the panel over a picture of one colour. The pixels are what it wrote.
+    fn draw(&self, [red, green, blue]: [u8; 3]) -> Vec<u8> {
+        const COMPLETED: usize = 4; // MTLCommandBufferStatusCompleted
+        let game = [red, green, blue, 255].map(|part| f32::from(part) / 255.0);
+        // SAFETY: as in `new`. The buffer has the length that is read, and the card is done with it by then.
+        unsafe {
+            let work = send(self.queue, sel(c"commandBuffer"));
+            let pass = send(work, sel(c"computeCommandEncoder"));
+            send_id(pass, sel(c"setComputePipelineState:"), self.over);
+            send_at(pass, sel(c"setTexture:atIndex:"), self.texture, 0);
+            send_bytes(pass, sel(c"setBytes:length:atIndex:"), (&raw const game).cast(), size_of_val(&game), 0);
+            send_at_offset(pass, sel(c"setBuffer:offset:atIndex:"), self.screen, 0, 1);
+            let sizes = sel(c"dispatchThreadgroups:threadsPerThreadgroup:");
+            send_sizes(pass, sizes, Size(WIDTH / 8, HEIGHT / 8, 1), Size(8, 8, 1));
+            send(pass, sel(c"endEncoding"));
+            send(work, sel(c"commit"));
+            send(work, sel(c"waitUntilCompleted"));
+            assert_eq!(get_int(work, sel(c"status")), COMPLETED);
+            std::slice::from_raw_parts(send(self.screen, sel(c"contents")).cast::<u8>(), WIDTH * HEIGHT * 4).to_vec()
+        }
+    }
+}
+
+/// Whether the opaque pixel at this place has this colour, give or take 3.
+fn is(pixels: &[u8], x: usize, y: usize, colour: [u8; 3]) -> bool {
+    let got = &pixels[(y * WIDTH + x) * 4..][..4];
+    got[3] == 255 && got.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 3)
+}
+
+fn main() {
+    assert!(WIDTH.is_multiple_of(8) && HEIGHT.is_multiple_of(8), "the card works in groups of 8 by 8");
+    let game = Game::new();
+    let config = Config::new("Panel").size(WIDTH as f64, HEIGHT as f64).head(STYLE);
+    let mut panel = Offscreen::open::<Panel>(&config.clone().see_through(true), || 0).unwrap();
+
+    // Not a surface of the panel's: nothing is drawn, and the right one works after it.
+    assert_eq!(panel.render_to(0), Err(Error::NoSurface));
+    assert_eq!(panel.render_to(surface(WIDTH, HEIGHT + 1).1), Err(Error::NoSurface));
+
+    let (grass, night) = ([100, 200, 50], [20, 30, 60]);
+    assert!(is(&game.draw(grass), 20, 20, grass), "an empty panel");
+    panel.render_to(game.panel).unwrap();
+    for (colour, half) in [(grass, [50, 100, 25]), (night, [10, 15, 30])] {
+        let seen = game.draw(colour);
+        assert!(is(&seen, 20, 20, RED), "the button");
+        assert!(is(&seen, 150, 20, colour) && is(&seen, 199, 119, colour), "the game shows through the holes");
+        assert!(is(&seen, 20, 60, half), "and half through the strip");
+        assert!(is(&seen, 12, 85, colour), "no click yet");
+    }
+    println!("the panel is over the game");
+
+    panel.click(20.0, 20.0);
+    panel.click(20.0, 20.0);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !is(&game.draw(grass), 25, 85, BLUE) {
+        assert!(Instant::now() < end, "the clicks do not show");
+        panel.render_to(game.panel).unwrap();
+    }
+    let seen = game.draw(grass);
+    assert!(is(&seen, 35, 85, grass) && is(&seen, 20, 60, [50, 100, 25]), "two clicks, and the strip is no darker");
+    println!("clicked 2 times");
+
+    // The same panel in memory: the holes are nothing, and the colours are multiplied by the opacity.
+    let mut pixels = vec![7; WIDTH * HEIGHT * 4];
+    panel.render(&mut pixels).unwrap();
+    let at = |x: usize, y: usize| &pixels[(y * WIDTH + x) * 4..][..4];
+    assert_eq!(at(150, 20), [0; 4]);
+    assert!(at(20, 60)[..3] == [0; 3] && at(20, 60)[3].abs_diff(128) <= 1, "{:?}", at(20, 60));
+    drop(panel);
+
+    // A picture has nothing behind it, so it is white where the page has no background.
+    let picture = ui_desktop::picture::<Panel>(&config.clone().see_through(true), || 0).unwrap();
+    assert_eq!(picture.rgba[(20 * WIDTH + 150) * 4..][..4], [255; 4]);
+
+    // So is a panel without `see_through`.
+    let mut panel = Offscreen::open::<Panel>(&config, || 0).unwrap();
+    panel.render_to(game.panel).unwrap();
+    let seen = game.draw(grass);
+    assert!(is(&seen, 150, 20, WHITE) && is(&seen, 20, 20, RED) && is(&seen, 12, 85, WHITE), "the opaque panel");
+    drop(panel);
+    println!("opaque");
+}

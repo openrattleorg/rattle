@@ -172,8 +172,11 @@ mod _ (it : Setup) (position : ℕ) where
       let (from, earlier, between, start) = it.is_shaped.words_come_first position kind in
       ready.is_fresh from (earlier, between) start reached
 
-  abbrev pub UsesRax : Type 0
-  UsesRax = IsIn op.kind [ Kind.Multiply, Kind.MultiplyHigh, Kind.Load, Kind.Store, Kind.Address ]
+  -- What takes or leaves something in `rax` or the flags.
+  abbrev pub MayHold : Type 0
+  MayHold =
+      IsIn op.kind
+        [ Kind.Multiply, Kind.MultiplyHigh, Kind.Load, Kind.Store, Kind.Address, Kind.Alu ]
 
   abbrev plain : Walk → Walk
   plain walk = walking walk.is_reached walk.call
@@ -205,7 +208,7 @@ mod _ (it : Setup) (position : ℕ) where
         still)
 
   pub passes_low_half : (old new : Emitter) (walk : Walk) (first second : ℕ)
-      → (0 < position) × UsesRax × ¬ (walk.left ≡ 0)
+      → (0 < position) × MayHold × ¬ (walk.left ≡ 0)
       → IsReady it position old walk
       → (SameTables old new × (new.oldest ≡ old.oldest)) × (new.moves.old ≡ old.moves.old)
       → Chose it position
@@ -381,7 +384,7 @@ mod _ (it : Setup) (position : ℕ) where
             })
 
     pub passes_high_half : (new : Emitter) (first second : ℕ)
-        → UsesRax × (left ≡ 0)
+        → MayHold × (left ≡ 0)
         → (SameTables middle new × (new.oldest ≡ middle.oldest))
           × (new.moves.old ≡ middle.moves.old)
         → Chose it position settled middle.out.old new.out.old (holding first second)
@@ -508,6 +511,28 @@ mod _ (it : Setup) (position : ℕ) where
                 rw own (marked.uses short).0;
           },
             still_ready new true (inl kind, is_home) (same, moves ∙ none_left))
+
+    -- Nothing waited but the flags.
+    pub passes_known : (new : Emitter)
+        → ((op.kind ≡ Kind.Branch) × (left ≡ 0)) × ¬ (walk.left ≡ 0) × ¬ IsMarked it position
+        → (SameTables middle new × (new.oldest ≡ middle.oldest))
+          × (new.moves.old ≡ middle.moves.old)
+        → Chose it position (holding walk.left walk.right) middle.out.old new.out.old settled
+        → TurnsTo old new walk (walking true 0)
+    passes_known new ((kind, is_home), is_set, unmarked) (same, moves) chose =
+        let (at_home, none_waits, _) = ready.holds_alone is_set in
+        let (still, out) = caught.is_idle at_home in
+        (record {
+          lines = chose.lines;
+          extends = rw out at chose.extends;
+          binds_own = λ label found. absurd (chose.binds_none label found);
+          marks = λ _ marked. absurd (unmarked marked);
+          binds = λ _ bound. absurd (grind_qf only (bound, kind));
+          falls = λ _ _ _. refl;
+          is_chosen = λ _. rw (at_home, moves, still, none_waits) chose.is_chosen;
+          uses = λ label _ is _. chose.uses label is;
+        },
+          still_ready new true (inl kind, is_home) (same, moves ∙ still ∙ none_waits))
 
     pub passes_turn : (new : Emitter)
         → (op.kind ≡ Kind.Jump) × (left ≡ 0)

@@ -198,7 +198,11 @@ impl El<'_, '_> {
         let skeleton = self.skeleton(&places.implicit);
         self.decls.skeletons.retain(|it| it.0 != d);
         self.decls.skeletons.push((d, skeleton));
-        let cx = self.with_ambient(cx, |it| it.declared_type = true);
+        let in_axiom = self.tree[d].sealing.axiom;
+        let cx = self.with_ambient(cx, |it| {
+            it.declared_type = true;
+            it.in_axiom_statement |= in_axiom;
+        });
         let (out, sort) = self.ty_declared(cx, ty)?;
         match binder_sort(sort) {
             Some(signature_is) => {

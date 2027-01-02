@@ -34,12 +34,18 @@ The file is read with a small parser for the one shape it uses (block rows of
 
 from __future__ import annotations
 
+import sys
+if __name__ == "__main__":  # no file beside this one can stand in for a standard module, with python3 -I or without
+    HERE = __file__.rpartition("/")[0] or "."
+    sys.path = [p for p in sys.path if p != HERE] + [HERE]
 import argparse
 import re
 import subprocess
 import sys
 from datetime import date
 from pathlib import Path
+
+import subjects
 
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "FUNCTIONALITY-CHECKLIST.yaml"
@@ -140,7 +146,7 @@ def contains_test(path: Path, test_name: object) -> bool:
     if not name:
         return False
     escaped = re.escape(name)
-    if path.suffix == ".rs":
+    if path.suffix == ".rs" or path.suffix == ".rt" and "#[test]" in path.read_text(encoding="utf-8"):
         decoration = (
             r"(?:\s|//[^\n]*|/\*(?:[^*]|\*(?!/))*\*/"
             r"|#\s*\[[^\]]*\])*"
@@ -299,6 +305,7 @@ def main(argv: list[str]) -> int:
         for state, n in totals(rows, meta["allowed_states"]).items():
             print(f"{state}: {n}")
         return 0
+    subjects.some(NAME, "rows", rows)
     found = problems(meta, rows, tracked()) + deleted(rows, args.base)
     for p in found:
         print(f"{NAME}: {p}", file=sys.stderr)

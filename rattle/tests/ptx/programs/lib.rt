@@ -1,0 +1,318 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whole programs as kernels. `programs.py` runs them on a GPU, and compares each with what Python computes.
+
+#![targets("x86_64-linux", "x86_64-windows")]
+
+unsafe extern "C" {
+    safe fn rattle_gpu_thread_index_x() -> u32;
+    safe fn rattle_gpu_thread_index_y() -> u32;
+    safe fn rattle_gpu_block_dim_x() -> u32;
+    safe fn rattle_gpu_block_dim_y() -> u32;
+    safe fn rattle_gpu_block_index_x() -> u32;
+    safe fn rattle_gpu_block_index_y() -> u32;
+    safe fn rattle_gpu_sync_threads();
+    safe fn rattle_gpu_shared_memory() -> *mut u8;
+}
+
+/// This thread's number among all of a launch along x.
+fn index_x() -> u32 {
+    rattle_gpu_block_index_x().wrapping_mul(rattle_gpu_block_dim_x()).wrapping_add(rattle_gpu_thread_index_x())
+}
+
+fn index_y() -> u32 {
+    rattle_gpu_block_index_y().wrapping_mul(rattle_gpu_block_dim_y()).wrapping_add(rattle_gpu_thread_index_y())
+}
+
+/// Where the element at a row and a column lies, in a matrix with `width` columns.
+fn at(row: u32, width: u32, column: u32) -> usize {
+    (row as usize).wrapping_mul(width as usize).wrapping_add(column as usize)
+}
+
+/// The SHA-256 hash of a message for each thread.
+///
+/// # Safety
+///
+/// `starts` leads to `n + 1` numbers: message `i` is the 64-byte chunks from `starts[i]` to `starts[i + 1]` of
+/// `bytes`, padded as the hash requires. `constants` leads to the hash's 64 round constants, which can't be an array
+/// here, since `emit_ptx` has no statics yet. `hashes` has room for `n` times 8 numbers.
+#[kernel]
+pub unsafe fn sha256(bytes: *const u8, starts: *const u32, constants: *const u32, hashes: *mut u32, n: u32) {
+    let message = index_x();
+    if message >= n {
+        return;
+    }
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut chunk = unsafe { *starts.add(message as usize) };
+    let end = unsafe { *starts.add(message.wrapping_add(1) as usize) };
+    while chunk < end {
+        // The last 16 words of the message schedule, each in the place of the one before it by 16.
+        let mut words = [0u32; 16];
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        let mut round = 0u32;
+        while round < 64 {
+            let place = (round % 16) as usize;
+            if round < 16 {
+                words[place] = unsafe { big_endian(bytes.add(at(chunk, 64, round.wrapping_mul(4)))) };
+            } else {
+                let old = words[(round.wrapping_sub(15) % 16) as usize];
+                let new = words[(round.wrapping_sub(2) % 16) as usize];
+                let low = old.rotate_right(7) ^ old.rotate_right(18) ^ (old >> 3);
+                let high = new.rotate_right(17) ^ new.rotate_right(19) ^ (new >> 10);
+                let sum = low.wrapping_add(high).wrapping_add(words[(round.wrapping_sub(7) % 16) as usize]);
+                words[place] = words[place].wrapping_add(sum);
+            }
+            let high = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choice = (e & f) ^ (!e & g);
+            let first = h.wrapping_add(high).wrapping_add(choice);
+            let first = first.wrapping_add(unsafe { *constants.add(round as usize) }).wrapping_add(words[place]);
+            let low = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            (h, g, f, e) = (g, f, e, d.wrapping_add(first));
+            (d, c, b, a) = (c, b, a, first.wrapping_add(low).wrapping_add(majority));
+            round = round.wrapping_add(1);
+        }
+        let mixed = [a, b, c, d, e, f, g, h];
+        let mut i = 0usize;
+        while i < 8 {
+            state[i] = state[i].wrapping_add(mixed[i]);
+            i = i.wrapping_add(1);
+        }
+        chunk = chunk.wrapping_add(1);
+    }
+    let mut i = 0u32;
+    while i < 8 {
+        unsafe { *hashes.add(at(message, 8, i)) = state[i as usize] };
+        i = i.wrapping_add(1);
+    }
+}
+
+unsafe fn big_endian(from: *const u8) -> u32 {
+    unsafe {
+        (*from as u32) << 24 | (*from.add(1) as u32) << 16 | (*from.add(2) as u32) << 8 | *from.add(3) as u32
+    }
+}
+
+/// One generation of the game of life, on a field whose edges meet. Each thread has a cell.
+///
+/// # Safety
+///
+/// `cells` and `next` lead to `width * height` bytes each, and those of `cells` are 0 or 1.
+#[kernel]
+pub unsafe fn life(cells: *const u8, next: *mut u8, width: u32, height: u32) {
+    let (x, y) = (index_x(), index_y());
+    if x >= width || y >= height {
+        return;
+    }
+    let mut neighbors = 0u8;
+    let mut down = 0u32;
+    while down < 3 {
+        let row = y.wrapping_add(height).wrapping_add(down).wrapping_sub(1) % height;
+        let mut right = 0u32;
+        while right < 3 {
+            if down != 1 || right != 1 {
+                let column = x.wrapping_add(width).wrapping_add(right).wrapping_sub(1) % width;
+                neighbors = neighbors.wrapping_add(unsafe { *cells.add(at(row, width, column)) });
+            }
+            right = right.wrapping_add(1);
+        }
+        down = down.wrapping_add(1);
+    }
+    let alive = unsafe { *cells.add(at(y, width, x)) } == 1;
+    unsafe {
+        *next.add(at(y, width, x)) = match (alive, neighbors) {
+            (true, 2) | (_, 3) => 1,
+            _ => 0,
+        };
+    }
+}
+
+/// One step of a bitonic sort. Each thread orders two numbers that are at most `2 * half` apart.
+///
+/// Launch it for `half` = 1, 2, 4 and so on while it is below `n`: once with `turned`, and then without, for
+/// `half / 2`, `half / 4` and down to 1. A number past the end counts as the greatest, so `n` can be any length.
+///
+/// # Safety
+///
+/// `values` leads to `n` numbers, and `half` is a power of two.
+#[kernel]
+pub unsafe fn sort_step(values: *mut i32, n: u32, half: u32, turned: bool) {
+    let (group, offset) = (index_x() / half, index_x() % half);
+    let start = group.wrapping_mul(half).wrapping_mul(2);
+    let low = start.wrapping_add(offset);
+    let high = if turned {
+        start.wrapping_add(half.wrapping_mul(2)).wrapping_sub(1).wrapping_sub(offset)
+    } else {
+        low.wrapping_add(half)
+    };
+    if high < n {
+        unsafe {
+            let (small, large) = (values.add(low as usize), values.add(high as usize));
+            if *small > *large {
+                (*small, *large) = (*large, *small);
+            }
+        }
+    }
+}
+
+/// The sum of each number and those before it in the same block, and the total of each block.
+///
+/// # Safety
+///
+/// `values` and `sums` lead to `n` numbers each, and `totals` to one for each block. A block has 8 bytes of shared
+/// memory for each of its threads, twice.
+#[kernel]
+pub unsafe fn sum_blocks(values: *const u64, sums: *mut u64, totals: *mut u64, n: u32) {
+    let (thread, threads) = (rattle_gpu_thread_index_x(), rattle_gpu_block_dim_x());
+    let index = index_x();
+    let mut from = rattle_gpu_shared_memory().cast::<u64>();
+    let mut to = unsafe { from.add(threads as usize) };
+    unsafe { *from.add(thread as usize) = if index < n { *values.add(index as usize) } else { 0 } };
+    let mut distance = 1u32;
+    while distance < threads {
+        rattle_gpu_sync_threads();
+        unsafe {
+            let own = *from.add(thread as usize);
+            let before = if thread >= distance { *from.add(thread.wrapping_sub(distance) as usize) } else { 0 };
+            *to.add(thread as usize) = own.wrapping_add(before);
+        }
+        (from, to) = (to, from);
+        distance = distance.wrapping_mul(2);
+    }
+    let sum = unsafe { *from.add(thread as usize) };
+    if index < n {
+        unsafe { *sums.add(index as usize) = sum };
+    }
+    if thread == threads.wrapping_sub(1) {
+        unsafe { *totals.add(rattle_gpu_block_index_x() as usize) = sum };
+    }
+}
+
+/// Adds to each block's sums the total of all blocks before it.
+///
+/// # Safety
+///
+/// `sums` leads to `n` numbers, and `before` to one for each block: the total up to it, and with it.
+#[kernel]
+pub unsafe fn add_totals(sums: *mut u64, before: *const u64, n: u32) {
+    let (index, block) = (index_x(), rattle_gpu_block_index_x());
+    if index < n && block > 0 {
+        unsafe {
+            let to = sums.add(index as usize);
+            *to = (*to).wrapping_add(*before.add(block.wrapping_sub(1) as usize));
+        }
+    }
+}
+
+/// A block of `matmul` has TILE by TILE threads, and computes WIDTH by WIDTH elements of the product, from DEPTH
+/// columns of `a` and rows of `b` at a time.
+const TILE: u32 = 16;
+const WIDTH: u32 = 64;
+const DEPTH: u32 = 16;
+
+/// Four numbers in registers. An array would do, but only as long as nothing indexes it by a variable.
+#[derive(Clone, Copy)]
+struct Four {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+}
+
+impl Four {
+    const ZERO: Four = Four { a: 0.0, b: 0.0, c: 0.0, d: 0.0 };
+
+    /// Reads four numbers that are `step` apart.
+    #[inline]
+    unsafe fn read(from: *const f32, step: usize) -> Four {
+        unsafe {
+            Four {
+                a: *from,
+                b: *from.add(step),
+                c: *from.add(step.wrapping_mul(2)),
+                d: *from.add(step.wrapping_mul(3)),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn write(self, to: *mut f32) {
+        unsafe {
+            *to = self.a;
+            *to.add(1) = self.b;
+            *to.add(2) = self.c;
+            *to.add(3) = self.d;
+        }
+    }
+
+    #[inline]
+    fn add_scaled(self, factor: f32, line: Four) -> Four {
+        Four {
+            a: factor.mul_add(line.a, self.a),
+            b: factor.mul_add(line.b, self.b),
+            c: factor.mul_add(line.c, self.c),
+            d: factor.mul_add(line.d, self.d),
+        }
+    }
+}
+
+/// Multiplies square matrices: C = A * B, row by row in memory. Each thread keeps 4 by 4 elements of C in
+/// registers, so what it reads serves four products and not one.
+///
+/// # Safety
+///
+/// Each pointer leads to `n * n` numbers in the device's memory, and nothing else uses those of `c`. `n` is a multiple
+/// of 64, and the launch has `n / 64` by `n / 64` blocks of 16 by 16 threads, with 8192 bytes of shared memory.
+#[kernel]
+pub unsafe fn matmul(a: *const f32, b: *const f32, c: *mut f32, n: u32) {
+    let (x, y) = (rattle_gpu_thread_index_x(), rattle_gpu_thread_index_y());
+    let top = rattle_gpu_block_index_y().wrapping_mul(WIDTH);
+    let side = rattle_gpu_block_index_x().wrapping_mul(WIDTH);
+    let thread = y.wrapping_mul(TILE).wrapping_add(x);
+    let left = rattle_gpu_shared_memory().cast::<f32>();
+    let right = unsafe { left.add(at(WIDTH, DEPTH, 0)) };
+    // The thread's first row and column in the block's part of C.
+    let (row, column) = (y.wrapping_mul(4), x.wrapping_mul(4));
+
+    let (mut one, mut two, mut three, mut four) = (Four::ZERO, Four::ZERO, Four::ZERO, Four::ZERO);
+    let mut first = 0u32;
+    while first < n {
+        // The 1024 elements of each tile, four to a thread.
+        let mut cell = thread;
+        while cell < WIDTH * DEPTH {
+            unsafe {
+                let from = at(top.wrapping_add(cell / DEPTH), n, first.wrapping_add(cell % DEPTH));
+                *left.add(cell as usize) = *a.add(from);
+                let from = at(first.wrapping_add(cell / WIDTH), n, side.wrapping_add(cell % WIDTH));
+                *right.add(cell as usize) = *b.add(from);
+            }
+            cell = cell.wrapping_add(TILE * TILE);
+        }
+        rattle_gpu_sync_threads();
+        let mut k = 0u32;
+        while k < DEPTH {
+            unsafe {
+                let factors = Four::read(left.add(at(row, DEPTH, k)), DEPTH as usize);
+                let line = Four::read(right.add(at(k, WIDTH, column)), 1);
+                one = one.add_scaled(factors.a, line);
+                two = two.add_scaled(factors.b, line);
+                three = three.add_scaled(factors.c, line);
+                four = four.add_scaled(factors.d, line);
+            }
+            k = k.wrapping_add(1);
+        }
+        rattle_gpu_sync_threads();
+        first = first.wrapping_add(DEPTH);
+    }
+    unsafe {
+        let to = c.add(at(top.wrapping_add(row), n, side.wrapping_add(column)));
+        let next = n as usize;
+        one.write(to);
+        two.write(to.add(next));
+        three.write(to.add(next.wrapping_mul(2)));
+        four.write(to.add(next.wrapping_mul(3)));
+    }
+}

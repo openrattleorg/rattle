@@ -392,6 +392,27 @@ class AddTests(unittest.TestCase):
                 cargo_rattle.file_url_path("file:///C:/Users/a%20b/p.zip"),
                 "C:\\Users\\a b\\p.zip")
 
+    def test_file_url_path_refuses_encoded_unc_paths(self):
+        with unittest.mock.patch.object(cargo_rattle.os, "name", "nt"), \
+             unittest.mock.patch.object(
+                 cargo_rattle.urllib.request, "url2pathname", nturl2path.url2pathname):
+            for url in (
+                "file:///%5Cserver/share/p.zip",
+                "file:///%5C%5Cserver/share/p.zip",
+                "file:///%2F%2Fserver/share/p.zip",
+            ):
+                with self.assertRaises(SystemExit) as caught:
+                    cargo_rattle.file_url_path(url)
+                self.assertIn("UNC", str(caught.exception))
+
+    def test_file_url_path_preserves_backslash_on_posix(self):
+        with unittest.mock.patch.object(cargo_rattle.os, "name", "posix"), \
+             unittest.mock.patch.object(
+                 cargo_rattle.urllib.request, "url2pathname", cargo_rattle.urllib.parse.unquote):
+            self.assertEqual(
+                cargo_rattle.file_url_path("file:///%5Cexample/pkg.zip"),
+                "/\\example/pkg.zip")
+
     def test_add_writes_the_program_manifest_with_unix_line_ends(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -636,6 +657,85 @@ class ProofStatusTests(unittest.TestCase):
                 cargo_rattle.sys.argv = old_argv
             self.assertEqual(raw.getvalue().decode("cp1252").split(), ["demo", "proved"])
 
+
+class AdvisoryTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.prog = self.dir / "prog"
+        self.prog.mkdir()
+        self.advisories = self.dir / "advisories.json"
+
+    def write_lock(self, *packages):
+        """A lock file of (name, version) pairs, as `lock` would write it."""
+        lock = {"format_version": 1, "requires": {},
+                "packages": [{"name": name, "version": version,
+                              "source": {"kind": "url",
+                                         "url": "https://example.org/%s-%s.zip"
+                                                % (name, version),
+                                         "sha256": "0" * 64},
+                              "requires": {}}
+                             for name, version in packages]}
+        (self.prog / "Rattle.lock.json").write_text(
+            json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+
+    def write_advisories(self, *entries):
+        self.advisories.write_text(
+            json.dumps({"format_version": 1, "advisories": list(entries)}, indent=2)
+            + "\n", encoding="utf-8")
+
+    def run_advisories(self):
+        with unittest.mock.patch.object(cargo_rattle, "_advisories_path",
+                               return_value=self.advisories), _cwd(self.prog):
+            return run_cargo_rattle("advisories")
+
+    def test_a_known_vulnerability_in_the_lock_exits_nonzero(self):
+        self.write_lock(("core", "1.2.0"), ("http", "0.9.0"))
+        self.write_advisories({"package": "core", "affected": ["1.0.0", "1.2.0"],
+                               "fixed": "1.2.3",
+                               "description": "the parser overflows on long input"})
+        code, out, err = self.run_advisories()
+        self.assertEqual(code, 1, err)
+        self.assertIn("core 1.2.0: the parser overflows on long input "
+                      "(fixed in 1.2.3)", out)
+        self.assertIn("1 of 2 package(s) in Rattle.lock.json has a known "
+                      "vulnerability", out)
+        self.assertNotIn("http 0.9.0", out)
+
+    def test_a_version_the_advisory_does_not_name_is_not_a_match(self):
+        self.write_lock(("core", "1.2.3"))
+        self.write_advisories({"package": "core", "affected": ["1.2.0"],
+                               "fixed": "1.2.3",
+                               "description": "the parser overflows on long input"})
+        code, out, err = self.run_advisories()
+        self.assertEqual(code, 0, err)
+        self.assertIn("no known vulnerabilities", out)
+
+    def test_no_match_says_so_and_exits_zero(self):
+        self.write_lock(("http", "0.9.0"))
+        self.write_advisories({"package": "core", "affected": ["1.2.0"],
+                               "fixed": "1.2.3",
+                               "description": "the parser overflows on long input"})
+        code, out, err = self.run_advisories()
+        self.assertEqual(code, 0, err)
+        self.assertIn("no known vulnerabilities in the 1 package(s) of "
+                      "Rattle.lock.json", out)
+
+    def test_no_lock_file_is_a_refusal_naming_the_command_to_run(self):
+        code, out, err = self.run_advisories()
+        self.assertEqual(code, 1)
+        self.assertIn("cargo rattle lock", err)
+
+    def test_a_malformed_advisory_entry_is_a_refusal(self):
+        self.write_lock(("core", "1.2.0"))
+        self.write_advisories({"package": "core", "affected": ["1.2"],
+                               "fixed": "1.2.3",
+                               "description": "the parser overflows on long input"})
+        code, out, err = self.run_advisories()
+        self.assertEqual(code, 1)
+        self.assertIn("core", err)
+        self.assertIn("affected", err)
 
 if __name__ == "__main__":
     unittest.main()

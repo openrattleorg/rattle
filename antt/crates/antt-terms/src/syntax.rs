@@ -2546,28 +2546,41 @@ impl Terms {
             Tm::Var(Ix(i)) => i < n,
             _ => false,
         };
-        let closed = |atom: TmId| match self.get(atom) {
-            Tm::CofTop | Tm::CofBot => Ok(()),
-            Tm::CofEq(a, b) if dim(a) && dim(b) => Ok(()),
-            _ => Err(()),
-        };
-        self.fold_cof(phi, closed, |_, (), ()| ()).is_ok()
+        // (each node once, as in [`Terms::symbols_alone`])
+        let mut todo = vec![phi];
+        let mut met = std::collections::HashSet::<TmId, crate::store::FixedState>::default();
+        while let Some(t) = todo.pop() {
+            if !met.insert(t) {
+                continue;
+            }
+            match self.get(t) {
+                Tm::CofAnd(a, b) | Tm::CofOr(a, b) => todo.extend([b, a]),
+                Tm::CofTop | Tm::CofBot => {}
+                Tm::CofEq(a, b) if dim(a) && dim(b) => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// The proposition symbols in the cofibration term `psi`, in the order written, if it is built
     /// from symbols, `⊤` and `∧` alone.
     pub fn symbols_alone(&self, psi: TmId) -> Option<Vec<DefId>> {
-        let mut out = Vec::new();
-        let atom = |t| match self.get(t) {
-            Tm::CofSym(d) => {
-                out.push(d);
-                Ok(true)
+        // (each node once: a chain of `∧` whose two sides are the node before would be walked twice as often at each step)
+        let (mut out, mut todo) = (Vec::new(), vec![psi]);
+        let mut met = std::collections::HashSet::<TmId, crate::store::FixedState>::default();
+        while let Some(t) = todo.pop() {
+            if !met.insert(t) {
+                continue;
             }
-            Tm::CofTop => Ok(true),
-            _ => Err(()),
-        };
-        let alone = self.fold_cof(psi, atom, |and, a, b| and && a && b) == Ok(true);
-        alone.then_some(out)
+            match self.get(t) {
+                Tm::CofSym(d) => out.push(d),
+                Tm::CofTop => {}
+                Tm::CofAnd(a, b) => todo.extend([b, a]),
+                _ => return None,
+            }
+        }
+        Some(out)
     }
 
     /// Computes a result for the cofibration TERM `phi` bottom-up over its `∧` and `∨`, in stack that

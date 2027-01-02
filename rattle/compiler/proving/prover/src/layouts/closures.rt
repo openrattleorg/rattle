@@ -1,7 +1,7 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The headers of the closures that an opaque type may hold.
+//! The headers of the closures and their impls that an opaque type may hold.
 //!
 //! They go with the layouts, as numbers, so that a crate's contracts don't depend on its bodies.
 
@@ -21,12 +21,15 @@ pub fn closure_headers(items: &Items, closures: &[Item]) -> Result<Vec<ClosureHe
     let (mut marks, mut listing) = (tested.marks(), Listing::new());
     let view = view_with(tested, &mut marks, &mut listing, closures).ok_or_else(ill_formed)?;
     for item in closures {
-        if !matches!(item.kind(), ItemKind::Type(_)) {
+        if !matches!(item.kind(), ItemKind::Type(_) | ItemKind::Impl(_))
+            || items.find(item.id()).is_some()
+        {
             continue;
         }
         let declared = view.local_item(item.id()).ok_or_else(ill_formed)?;
         let described = declared.described().ok_or_else(ill_formed)?;
-        if let Ok(Some(Header::Type(kinds))) = &Context::typing_header(described) {
+        let header = Context::typing_header(described);
+        if let Ok(Some(Header::Type(kinds) | Header::Impl(kinds))) = &header {
             headers.push(Named::new(item.id(), Name::new(""), IdVec::from_vec(to_numbers(kinds))));
         }
     }

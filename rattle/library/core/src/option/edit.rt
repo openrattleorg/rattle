@@ -1,4 +1,5 @@
 // Copyright 2026 Anthropic PBC
+// Modified by the Rattle Foundation contributors, 2026.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Filling and emptying an option in place.
@@ -7,6 +8,7 @@ impl<T: Drop> Option<T> {
     pub fn insert(&mut self, value: T) -> &mut T
         ensures found { result.old ≡ value }
         ensures updates { self.new ≡ Some result.new }
+        ensures drops_replaced { (old : T) → self.old ≡ Some old → T-Drop.dropped old }
     {
         *self = Some(value);
         self.as_mut().unwrap()
@@ -37,7 +39,17 @@ impl<T: Drop> Option<T> {
 }
 
 impl<T> Option<T> {
-    pub fn take_if<F: FnOnce(&mut T) -> bool + Unconditional + Drop>(&mut self, takes: F) -> Option<T> {
+    pub fn take_if<F: FnOnce(&mut T) -> bool + Unconditional + Drop>(&mut self, takes: F) -> Option<T>
+        ensures {
+            elim self.old [
+                | Some value ↦ (updated : T) × (is_taken : Bool)
+                    × F-FnOnce.post takes (record { old = value; new = updated }) is_taken
+                    × (result ≡ cond is_taken (Some updated) None)
+                    × (self.new ≡ cond is_taken None (Some updated))
+                | None ↦ (result ≡ None) × (self.new ≡ None) × F-Drop.dropped takes
+            ]
+        }
+    {
         if takes(self.as_mut()?) { self.take() } else { None }
     }
 }

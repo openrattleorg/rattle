@@ -1,0 +1,105 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap};
+
+#[derive(Clone, Eq, PartialEq)]
+struct Job {
+    priority: u8,
+    seq: u32,
+    category: &'static str,
+    title: &'static str,
+    minutes: u32,
+}
+
+impl Ord for Job {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for Job {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct Scheduler {
+    queue: BinaryHeap<Job>,
+    next_seq: u32,
+    elapsed: u32,
+    by_category: BTreeMap<&'static str, (usize, u32)>,
+}
+
+impl Scheduler {
+    fn new() -> Self {
+        Scheduler {
+            queue: BinaryHeap::new(),
+            next_seq: 1,
+            elapsed: 0,
+            by_category: BTreeMap::new(),
+        }
+    }
+
+    fn enqueue(&mut self, priority: u8, category: &'static str, title: &'static str, minutes: u32) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.queue.push(Job { priority, seq, category, title, minutes });
+    }
+
+    fn run_all(&mut self, budget: u32) {
+        let mut deferred = Vec::new();
+        while let Some(job) = self.queue.pop() {
+            if self.elapsed + job.minutes <= budget {
+                self.elapsed += job.minutes;
+                let entry = self.by_category.entry(job.category).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += job.minutes;
+                println!(
+                    "run  [p{} #{}] {:<8} {:<16} {}m (t={}m)",
+                    job.priority, job.seq, job.category, job.title, job.minutes, self.elapsed
+                );
+            } else {
+                println!(
+                    "skip [p{} #{}] {:<8} {:<16} {}m (over budget)",
+                    job.priority, job.seq, job.category, job.title, job.minutes
+                );
+                deferred.push(job);
+            }
+        }
+        for job in deferred {
+            self.queue.push(job);
+        }
+    }
+
+    fn summary(&self) {
+        println!("completed minutes: {}", self.elapsed);
+        for (category, (count, minutes)) in &self.by_category {
+            println!("  category {:<8}: {} job(s), {}m", category, count, minutes);
+        }
+        println!("remaining queued: {}", self.queue.len());
+    }
+}
+
+fn main() {
+    let mut sched = Scheduler::new();
+    sched.enqueue(2, "docs", "update readme", 15);
+    sched.enqueue(5, "ops", "rotate keys", 20);
+    sched.enqueue(5, "ops", "verify backups", 25);
+    sched.enqueue(3, "build", "tidy cache", 30);
+    sched.enqueue(4, "build", "release notes", 10);
+    sched.enqueue(1, "docs", "spell check", 10);
+
+    println!("first pass (budget 60m):");
+    sched.run_all(60);
+    sched.summary();
+
+    println!("second pass (budget 95m):");
+    sched.run_all(95);
+    sched.summary();
+}

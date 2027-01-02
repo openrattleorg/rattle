@@ -1,0 +1,138 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+
+struct Item {
+    name: String,
+    qty: i32,
+    reorder_at: i32,
+    tags: BTreeSet<String>,
+}
+
+enum Command {
+    Add { sku: String, name: String, qty: i32, reorder_at: i32, tags: Vec<String> },
+    Move { sku: String, delta: i32 },
+}
+
+impl FromStr for Command {
+    type Err = &'static str;
+
+    fn from_str(line: &str) -> Result<Self, Self::Err> {
+        let parts: Vec<&str> = line.split(';').collect();
+        match parts.as_slice() {
+            ["ADD", sku, name, qty, reorder, tags] => {
+                let qty = qty.parse::<i32>().map_err(|_| "bad qty")?;
+                let reorder_at = reorder.parse::<i32>().map_err(|_| "bad reorder")?;
+                let tags = tags
+                    .split(',')
+                    .filter(|t| !t.is_empty())
+                    .map(|t| t.to_string())
+                    .collect();
+                Ok(Command::Add {
+                    sku: sku.to_string(),
+                    name: name.to_string(),
+                    qty,
+                    reorder_at,
+                    tags,
+                })
+            }
+            ["MOVE", sku, delta] => {
+                let delta = delta.parse::<i32>().map_err(|_| "bad delta")?;
+                Ok(Command::Move { sku: sku.to_string(), delta })
+            }
+            _ => Err("unknown command"),
+        }
+    }
+}
+
+struct Warehouse {
+    items: BTreeMap<String, Item>,
+}
+
+impl Warehouse {
+    fn new() -> Self {
+        Warehouse { items: BTreeMap::new() }
+    }
+
+    fn apply(&mut self, line: &str) {
+        let command = match line.parse::<Command>() {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                println!("ignored '{line}': {err}");
+                return;
+            }
+        };
+        match command {
+            Command::Add { sku, name, qty, reorder_at, tags } => {
+                let tag_set: BTreeSet<String> = tags.into_iter().collect();
+                self.items.insert(sku, Item { name, qty, reorder_at, tags: tag_set });
+            }
+            Command::Move { sku, delta } => match self.items.get_mut(&sku) {
+                Some(item) if item.qty + delta >= 0 => item.qty += delta,
+                Some(item) => println!("rejected {sku}: stock {} cannot take {delta}", item.qty),
+                None => println!("rejected {sku}: not found"),
+            },
+        }
+    }
+
+    fn report(&self) {
+        println!("stock:");
+        let mut all_tags = BTreeSet::new();
+        let mut common_tags: Option<BTreeSet<String>> = None;
+        for (sku, item) in &self.items {
+            let status = if item.qty <= item.reorder_at { " LOW" } else { "" };
+            let tag_list: Vec<&str> = item.tags.iter().map(String::as_str).collect();
+            println!(
+                "  {sku} {:<12} {:>3} (min {:>2}) [{}]{status}",
+                item.name,
+                item.qty,
+                item.reorder_at,
+                tag_list.join(",")
+            );
+            for tag in &item.tags {
+                all_tags.insert(tag.clone());
+            }
+            common_tags = Some(match common_tags {
+                None => item.tags.clone(),
+                Some(set) => set.intersection(&item.tags).cloned().collect(),
+            });
+        }
+        let all: Vec<&str> = all_tags.iter().map(String::as_str).collect();
+        let common = common_tags.unwrap_or_default();
+        let shared: Vec<&str> = common.iter().map(String::as_str).collect();
+        println!("all tags: {}", all.join(", "));
+        println!("common tags: {}", shared.join(", "));
+    }
+
+    fn unique_tags(&self, left: &str, right: &str) {
+        let (Some(a), Some(b)) = (self.items.get(left), self.items.get(right)) else {
+            return;
+        };
+        let diff: Vec<&str> = a.tags.difference(&b.tags).map(String::as_str).collect();
+        println!("only on {left} vs {right}: {}", diff.join(", "));
+    }
+}
+
+fn main() {
+    let script = [
+        "ADD;A10;Bolt M6;40;15;metal,hardware,small",
+        "ADD;B20;Washer M6;18;20;metal,hardware,flat",
+        "ADD;C30;Cable Tie;100;25;plastic,hardware",
+        "MOVE;A10;-28",
+        "MOVE;B20;-3",
+        "MOVE;B20;-50",
+        "MOVE;Z99;5",
+        "BAD;LINE",
+    ];
+
+    let mut warehouse = Warehouse::new();
+    for line in script {
+        warehouse.apply(line);
+    }
+    warehouse.report();
+    warehouse.unique_tags("A10", "C30");
+}

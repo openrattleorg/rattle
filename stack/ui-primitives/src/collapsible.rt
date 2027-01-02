@@ -1,0 +1,60 @@
+//! A collapsible: a button that shows or hides one region. Enter or Space
+//! toggle it. A closed region is hidden from the accessibility tree.
+
+use crate::part::{bool_text, open_text, Part};
+use crate::{Key, Reply};
+use ui::element::{BuildError, Element};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Collapsible {
+    id: String,
+    label: String,
+    open: bool,
+}
+
+impl Collapsible {
+    /// A closed collapsible named `label`.
+    pub fn new(id: &str, label: &str) -> Collapsible {
+        Collapsible { id: id.to_string(), label: label.to_string(), open: false }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// The button was pressed.
+    pub fn toggle(&mut self) -> Reply {
+        self.open = !self.open;
+        Reply::default()
+    }
+
+    pub fn key(&mut self, key: Key) -> Reply {
+        match key {
+            Key::Enter | Key::Space => self.toggle(),
+            _ => Reply::default(),
+        }
+    }
+
+    /// The button, then the region it names. The region is hidden when closed.
+    pub fn view(&self, body: Element) -> Result<Element, BuildError> {
+        let button = format!("{}-trigger", self.id);
+        let section = format!("{}-section", self.id);
+        let trigger = Part::new("button", "trigger")
+            .attr("type", "button")
+            .attr("id", &button)
+            .attr("aria-expanded", bool_text(self.open))
+            .attr("aria-controls", &section)
+            .attr("data-state", open_text(self.open))
+            .text(&self.label)
+            .build();
+        let panel = Part::new("div", "section")
+            .attr("role", "region")
+            .attr("id", &section)
+            .attr("aria-labelledby", &button)
+            .attr("data-state", open_text(self.open))
+            .attr_if(!self.open, "hidden", "")
+            .child(Ok(body))
+            .build();
+        Part::new("div", "root").children([trigger, panel]).build()
+    }
+}

@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 STARTS = ("schedule", "workflow_dispatch")
 # How a run made its compiler, and the name of the artifact that has it. What is built from source
@@ -33,8 +34,17 @@ STARTS = ("schedule", "workflow_dispatch")
 MADE = {"from source": "rattle-{commit}", "by last-compiler.yml": "compiler"}
 
 
-def gh(path):
-    return json.loads(subprocess.run(["gh", "api", path], check=True, stdout=subprocess.PIPE, text=True).stdout)
+def gh(path, tries=4, wait=time.sleep):
+    """GitHub's answer. Many proofs may start at once, and GitHub lets a repository ask so much in an hour
+    and no more: then it waits, and asks again until that hour is over."""
+    for left in reversed(range(tries)):
+        run = subprocess.run(["gh", "api", path], capture_output=True, text=True)
+        if run.returncode == 0:
+            return json.loads(run.stdout)
+        print(run.stderr.strip()[:300], file=sys.stderr)
+        if not left or "rate limit" not in run.stderr.lower():
+            raise subprocess.CalledProcessError(run.returncode, run.args, run.stdout, run.stderr)
+        wait(20 * 60)
 
 
 def held(repo, run, api=gh):

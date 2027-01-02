@@ -1,0 +1,282 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What goes into a `.rpm`, the package of Fedora, openSUSE and the systems
+//! made from them. Pure: files in, the package's bytes out, the same bytes
+//! each time. Issue #355.
+//!
+//! The files lie where `deb` puts them. A package is four parts, one after
+//! the other, with every number big-endian:
+//!
+//! - the lead, 96 bytes that only say "this is a package" today;
+//! - the signature header, which here has sizes and a digest but no signature;
+//! - the header, which says what the package is and lists its files with
+//!   their digests, and has the digest of the last part;
+//! - the files, a `cpio` archive compressed with gzip.
+//!
+//! No script runs when a package is installed or removed.
+
+use crypto::sha256;
+
+use crate::deb::{Entry, File, TIME, Tree, architecture, layout};
+use crate::package::{Config, requirements};
+
+/// A finished package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rpm {
+    /// `com.example.shop-1.0-1.x86_64.rpm`
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// The package's own number among those of one version.
+const RELEASE: &str = "1";
+
+/// How a header compares versions, and that the need is one of `rpm` itself.
+const LESS: u32 = 1 << 1;
+const GREATER: u32 = 1 << 2;
+const EQUAL: u32 = 1 << 3;
+const RPMLIB: u32 = 1 << 24;
+
+/// What `rpm` must know to read this package: paths split into folder and
+/// name, file digests other than MD5, and archive paths that start with `./`.
+const FEATURES: [(&str, &str); 3] =
+    [("rpmlib(CompressedFileNames)", "3.0.4-1"), ("rpmlib(FileDigests)", "4.6.0-1"), ("rpmlib(PayloadFilesHavePrefix)", "4.0-1")];
+
+/// The number of SHA-256 in a header.
+const SHA256: u32 = 8;
+
+/// The package of the program `bytes`, whose file name is `program`.
+pub fn build(config: &Config, program: &str, bytes: &[u8], icon: Option<&[u8]>, resources: &[File]) -> Result<Rpm, String> {
+    let needed = |key: &str, value: &Option<String>| value.clone().ok_or_else(|| format!("{key}: missing, and a .rpm needs it"));
+    let description = needed("description", &config.description)?;
+    let license = needed("license", &config.license)?;
+    let (architecture, isa) = match architecture(bytes)? {
+        "amd64" => ("x86_64", "x86-64"),
+        "arm64" => ("aarch64", "aarch-64"),
+        "riscv64" => ("riscv64", "riscv-64"),
+        "i386" => ("i686", "x86-32"),
+        "armhf" => ("armv7hl", "armv7hl-32"),
+        other => return Err(format!("no name for the processor {other} in a .rpm")),
+    };
+    let (package, tree) = layout(config, &description, program, bytes, icon, resources)?;
+    let files = listed(&package, &tree);
+    let archive = cpio(&files)?;
+    let payload = compress::gzip::gzip(&archive);
+
+    let full = format!("{}-{RELEASE}", config.version);
+    let mut needs: Vec<(String, u32, String)> = FEATURES.iter().map(|(name, version)| (name.to_string(), RPMLIB | LESS | EQUAL, version.to_string())).collect();
+    for (name, sign, version) in config.rpm_requires.as_deref().map_or(Some(Vec::new()), requirements).ok_or("requires: not a list of packages")? {
+        let flags = match sign {
+            "" => 0,
+            "<" => LESS,
+            "<=" => LESS | EQUAL,
+            "=" => EQUAL,
+            ">=" => GREATER | EQUAL,
+            _ => GREATER,
+        };
+        needs.push((name.into(), flags, version.into()));
+    }
+    needs.sort();
+
+    let text = |value: &str| Value::Text(value.into());
+    let each = |value: fn(&Listed) -> u32| Value::Longs(files.iter().map(value).collect());
+    let shorts = |value: fn(&Listed) -> u16| Value::Shorts(files.iter().map(value).collect());
+    let words = |value: fn(&Listed) -> String| Value::Texts(files.iter().map(value).collect());
+    // The folders of the files, each once, in the order they are first met.
+    let mut folders: Vec<String> = Vec::new();
+    let mut folder_of = Vec::new();
+    for file in &files {
+        let folder = &file.path[..=file.path.rfind('/').unwrap_or(0)];
+        let at = folders.iter().position(|f| f == folder).unwrap_or_else(|| {
+            folders.push(folder.into());
+            folders.len() - 1
+        });
+        folder_of.push(at as u32);
+    }
+    // In the order of their numbers, which is how `rpm` looks one up.
+    let mut tags = vec![
+        (100, Value::Texts(vec!["C".into()])),
+        (1000, text(&package)),
+        (1001, text(&config.version)),
+        (1002, text(RELEASE)),
+        // The summary and the longer description, in the one language of tag 100.
+        (1004, Value::Translated(description.clone())),
+        (1005, Value::Translated(description)),
+        (1006, Value::Longs(vec![TIME as u32])),
+        // `cpio` has checked that all files together fit in 32 bits.
+        (1009, Value::Longs(vec![files.iter().filter(|f| f.mode & KIND == REGULAR).map(|f| f.bytes.len() as u32).sum()])),
+        (1014, text(&license)),
+    ];
+    if let Some(maintainer) = &config.maintainer {
+        tags.push((1015, text(maintainer)));
+    }
+    tags.extend([
+        (1016, Value::Translated("Unspecified".into())),
+        (1021, text("linux")),
+        (1022, text(architecture)),
+        (1028, each(|f| f.bytes.len() as u32)),
+        (1030, shorts(|f| f.mode)),
+        (1033, shorts(|_| 0)),
+        (1034, each(|_| TIME as u32)),
+        (1035, words(|f| if f.mode & KIND == REGULAR { hex(&f.bytes) } else { String::new() })),
+        (1036, words(|f| if f.mode & KIND == LINK { String::from_utf8_lossy(&f.bytes).into_owned() } else { String::new() })),
+        (1037, each(|_| 0)),
+        (1039, words(|_| "root".into())),
+        (1040, words(|_| "root".into())),
+        // Without the name of a source package, `rpm` takes this one for source.
+        (1044, text(&format!("{package}-{full}.src.rpm"))),
+        // `rpm --verify` looks at everything about each file.
+        (1045, each(|_| u32::MAX)),
+        (1047, Value::Texts(vec![package.clone(), format!("{package}({isa})")])),
+        (1048, Value::Longs(needs.iter().map(|n| n.1).collect())),
+        (1049, Value::Texts(needs.iter().map(|n| n.0.clone()).collect())),
+        (1050, Value::Texts(needs.iter().map(|n| n.2.clone()).collect())),
+        (1095, each(|_| 1)),
+        // Two files with one number would be one file under two names.
+        (1096, Value::Longs((1..=files.len() as u32).collect())),
+        (1097, words(|_| String::new())),
+        (1112, Value::Longs(vec![EQUAL; 2])),
+        (1113, Value::Texts(vec![full.clone(); 2])),
+        (1116, Value::Longs(folder_of)),
+        (1117, words(|f| f.path[f.path.rfind('/').map_or(0, |at| at + 1)..].into())),
+        (1118, Value::Texts(folders)),
+        (1124, text("cpio")),
+        (1125, text("gzip")),
+        (1126, text("9")),
+        (5011, Value::Longs(vec![SHA256])),
+        (5062, text("utf-8")),
+        (5092, Value::Texts(vec![hex(&payload)])),
+        (5093, Value::Longs(vec![SHA256])),
+    ]);
+    let about = header(63, &tags);
+    let size = u32::try_from(about.len() + payload.len()).map_err(|_| TOO_LARGE)?;
+    let signature = header(62, &[
+        (273, text(&hex(&about))),
+        (1000, Value::Longs(vec![size])),
+        (1007, Value::Longs(vec![archive.len() as u32])),
+    ]);
+
+    let mut out = lead(&format!("{package}-{full}"));
+    out.extend_from_slice(&signature);
+    // Only this header is filled up to a multiple of 8.
+    out.resize(out.len().next_multiple_of(8), 0);
+    out.extend_from_slice(&about);
+    out.extend_from_slice(&payload);
+    Ok(Rpm { name: format!("{package}-{full}.{architecture}.rpm"), bytes: out })
+}
+
+const TOO_LARGE: &str = "the files are larger than a .rpm can hold";
+
+/// The bits of a mode that say what a file is, and three of their values.
+const KIND: u16 = 0o170_000;
+const FOLDER: u16 = 0o040_000;
+const REGULAR: u16 = 0o100_000;
+const LINK: u16 = 0o120_000;
+
+/// A file as the header and the archive list it.
+struct Listed<'a> {
+    /// From the root: `/usr/bin/shop`.
+    path: String,
+    mode: u16,
+    /// A link's are its target.
+    bytes: &'a [u8],
+}
+
+/// The files of the package. Of the folders only the package's own: the others,
+/// such as `/usr/bin`, belong to the system, which would refuse a second owner
+/// with another mode.
+fn listed<'a>(package: &str, tree: &'a Tree) -> Vec<Listed<'a>> {
+    let own = [format!("usr/lib/{package}"), format!("usr/share/doc/{package}")];
+    let owned = |path: &str| own.iter().any(|o| path.strip_prefix(o.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+    tree.0
+        .iter()
+        .filter(|(path, entry)| !matches!(entry, Entry::Folder) || owned(path))
+        .map(|(path, entry)| {
+            let (mode, bytes): (u16, &[u8]) = match entry {
+                Entry::Folder => (FOLDER | 0o755, b""),
+                Entry::Link(to) => (LINK | 0o777, to.as_bytes()),
+                Entry::File { bytes, runs } => (REGULAR | if *runs { 0o755 } else { 0o644 }, bytes),
+            };
+            Listed { path: format!("/{path}"), mode, bytes }
+        })
+        .collect()
+}
+
+/// The archive of the files, in `cpio`'s "newc" form.
+fn cpio(files: &[Listed]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut entry = |number: usize, mode: u16, time: u64, path: &str, bytes: &[u8]| {
+        // Number, mode, owner, group, names, time, size, two devices of two parts, path's length, checksum.
+        let fields = [number, mode.into(), 0, 0, 1, time as usize, bytes.len(), 0, 0, 0, 0, path.len() + 1, 0];
+        out.extend_from_slice(b"070701");
+        out.extend(fields.iter().flat_map(|field| format!("{field:08x}").into_bytes()));
+        for part in [&[path.as_bytes(), b"\0"].concat()[..], bytes] {
+            out.extend_from_slice(part);
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+        // Every size in the header has 32 bits.
+        if u32::try_from(out.len()).is_ok() { Ok(()) } else { Err(TOO_LARGE) }
+    };
+    for (at, file) in files.iter().enumerate() {
+        entry(at + 1, file.mode, TIME, &format!(".{}", file.path), file.bytes)?;
+    }
+    entry(0, 0, 0, "TRAILER!!!", b"")?;
+    Ok(out)
+}
+
+/// The value of a tag.
+enum Value {
+    Shorts(Vec<u16>),
+    Longs(Vec<u32>),
+    Text(String),
+    Texts(Vec<String>),
+    /// A text for each language of tag 100, which here is one.
+    Translated(String),
+}
+
+/// A header: how many tags and how many bytes, then for each tag its number,
+/// the kind of its value, where that starts and how many there are, then the
+/// values. The first tag, `region`, spans all the others: its value, at the end
+/// of the values, says how far back they start.
+fn header(region: u32, tags: &[(u32, Value)]) -> Vec<u8> {
+    let index = |tag: u32, kind: u32, at: u32, count: usize| [tag, kind, at, count as u32].map(u32::to_be_bytes).concat();
+    let (mut list, mut store) = (Vec::new(), Vec::new());
+    for (tag, value) in tags {
+        let (kind, align, count, bytes) = match value {
+            Value::Shorts(all) => (3, 2, all.len(), all.iter().flat_map(|n| n.to_be_bytes()).collect()),
+            Value::Longs(all) => (4, 4, all.len(), all.iter().flat_map(|n| n.to_be_bytes()).collect()),
+            Value::Text(one) => (6, 1, 1, ended(one)),
+            Value::Texts(all) => (8, 1, all.len(), all.iter().flat_map(|one| ended(one)).collect::<Vec<u8>>()),
+            Value::Translated(one) => (9, 1, 1, ended(one)),
+        };
+        store.resize(store.len().next_multiple_of(align), 0);
+        list.extend(index(*tag, kind, store.len() as u32, count));
+        store.extend(bytes);
+    }
+    let count = tags.len() as u32 + 1;
+    let first = index(region, 7, store.len() as u32, 16);
+    store.extend(index(region, 7, (count * 16).wrapping_neg(), 16));
+    [&b"\x8e\xad\xe8\x01\0\0\0\0"[..], &count.to_be_bytes(), &(store.len() as u32).to_be_bytes(), &first, &list, &store].concat()
+}
+
+fn ended(text: &str) -> Vec<u8> {
+    [text.as_bytes(), b"\0"].concat()
+}
+
+/// The first 96 bytes. `rpm` reads what the package is from its header; `file`
+/// and other programs look here.
+fn lead(name: &str) -> Vec<u8> {
+    // Version 3.0, a binary package (0) for processor 1: the header has the real one.
+    let mut out = b"\xed\xab\xee\xdb\x03\0\0\0\0\x01".to_vec();
+    out.extend_from_slice(&name.as_bytes()[..name.len().min(65)]);
+    out.resize(76, 0);
+    // Linux, and a signature header after this.
+    out.extend_from_slice(&[0, 1, 0, 5]);
+    out.resize(96, 0);
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}

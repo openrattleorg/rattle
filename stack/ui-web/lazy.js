@@ -26,8 +26,18 @@ export function chunk(url) {
     return module;
 }
 
+// The rule of ui_web::lazy::chunk, checked again here: plain HTML can write
+// the element with any src. A chunk runs as part of the app, so it is named by
+// a relative path, never by another site, a data: URL, a query or `..`.
+function isSource(src) {
+    return src.endsWith(".wasm") && /^[A-Za-z0-9._~\/-]+$/.test(src)
+        && src.split("/").every(part => part !== "" && part !== "..");
+}
+
 define("ui-lazy", async element => {
+    const src = element.getAttribute("src") ?? "";
+    if (!isSource(src)) throw new Error(`ui-lazy: ${src}: not a relative path to a .wasm file`);
     // Resolved against the page, as a link would be.
-    const url = new URL(element.getAttribute("src") ?? "", element.ownerDocument.baseURI).href;
+    const url = new URL(src, element.ownerDocument.baseURI).href;
     return new WebAssembly.Instance(await chunk(url)).exports;
 });

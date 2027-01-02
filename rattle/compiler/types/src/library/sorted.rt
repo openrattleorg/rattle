@@ -12,6 +12,8 @@ use memo::{Memo, Suits};
 
 const IDS_IN_A_BUCKET: usize = 2;
 
+/// Ids that don't fall, with an index that finds the position of one. An id may come several times.
+/// Nothing checks the order, so in a forged file a search may miss one.
 #[derive(Drop)]
 pub struct Sorted {
     keys: Keys,
@@ -20,6 +22,7 @@ pub struct Sorted {
     ghost is_of_keys: { copy.value ≡ keys },
 }
 
+/// The ids as [`Sorted::ids`] keeps them, once it has copied them.
 #[derive(Drop)]
 struct Copied {
     ids: Vec<ItemId>,
@@ -36,22 +39,28 @@ impl Sorted {
         Keys::columns(&words, IDS_IN_A_BUCKET)
     }
 
+    /// Takes what [`Self::columns`] gives, which a file may hold. It doesn't check them: with other
+    /// columns, [`Self::position_of`] may miss an id that is there.
     pub(super) fn new(columns: keys::Columns) -> Self {
         let keys = Keys::new(columns);
         let copy = Memo::new(&Snapshot::of(&keys));
         Sorted { keys, copy }
     }
 
+    /// The ids with their index, for a search elsewhere. Both share their bytes with these, so nothing is
+    /// copied.
     pub(super) fn keys(&self) -> Keys
         ensures { result ≡ self.now.keys }
     {
         self.keys.share()
     }
 
+    /// The ids alone, as words that share their bytes with these.
     pub(super) fn words(&self) -> Words {
         self.keys.words()
     }
 
+    /// How many ids there are. One that comes several times counts each time.
     #[inline]
     pub(super) fn len(&self) -> usize
         ensures value { result ≡ length self.now.keys.keys }
@@ -60,6 +69,7 @@ impl Sorted {
         self.keys.len()
     }
 
+    /// The id at `position`, or `None` past the end.
     #[inline]
     pub(super) fn get(&self, position: usize) -> Option<ItemId>
         ensures { result ≡ slice_get self.now.keys.keys position }
@@ -97,6 +107,7 @@ impl Sorted {
         None
     }
 
+    /// Whether this id is at `position`. It is `false` past the end.
     #[inline]
     fn is_at(&self, id: ItemId, position: usize) -> bool
         ensures { result ≡ spec.is_at self.now id position }
@@ -108,6 +119,7 @@ impl Sorted {
     }
 }
 
+/// Copies all the ids out of `keys`, in the same order.
 fn ids_in(keys: &Keys) -> Vec<ItemId>
     ensures { result ≡ keys.now.keys }
 {

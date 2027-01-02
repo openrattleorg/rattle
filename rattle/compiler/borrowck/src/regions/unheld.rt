@@ -239,6 +239,7 @@ impl Relations {
         self.tables.regions_since(start)
     }
 
+    /// A copy of `found` in which no region is held, except the one at the offset `held`.
     #[cold]
     fn unheld_copy(&mut self, found: Regions, held: Option<u32>) -> Regions
         requires { found.end ≤ self.old.tables.regions }
@@ -259,6 +260,8 @@ struct Front {
     promised: Option<u32>,
 }
 
+/// For a closure's type or a returned type with a promise: how many of its first parts it doesn't hold, and which
+/// of its lifetimes it does. A closure's captures come after those parts. `None` for other types.
 #[cold]
 fn unheld_front(scope: &Scope<'_>, table: &Table, ty: Ty) -> Option<Front> {
     if table.has(ty)
@@ -280,6 +283,8 @@ fn unheld_front(scope: &Scope<'_>, table: &Table, ty: Ty) -> Option<Front> {
     None
 }
 
+/// Whether `ty` is none of the three kinds of type that the module comment names, whose values don't hold all of
+/// their lifetimes.
 #[cold]
 fn holds_all(scope: &Scope<'_>, ty: Ty) -> bool {
     unheld_front(scope, scope.table, ty).is_none()
@@ -314,6 +319,8 @@ pub fn is_uncaptured(scope: &Scope<'_>, table: &Table, ty: Ty, generic: Generic)
     }
 }
 
+/// Whether a capture of the `async` block that `function` makes may hold this generic. `None` if the function or
+/// its types aren't as expected, which counts as held.
 fn may_capture(scope: &Scope<'_>, function: &Item, generic: Generic) -> Option<bool> {
     let (table, parameters) = (function.table(), function.generics().parameters());
     let ItemKind::Function(signature) = function.kind() else {
@@ -359,6 +366,7 @@ fn may_hold(head: Head, parameters: &[Parameter], generic: Generic) -> bool {
         || matches!(parameters.get(named as usize), Some(Parameter::Witness(_)))
 }
 
+/// Whether `generic` is a lifetime that `lifetimes` names. `false` for a type parameter.
 fn is_among(generic: Generic, lifetimes: &[Lifetime]) -> bool {
     let Generic::Lifetime(index) = generic else {
         return false;
@@ -371,6 +379,7 @@ fn is_among(generic: Generic, lifetimes: &[Lifetime]) -> bool {
     false
 }
 
+/// The children of `ty`, or `None` if the table doesn't have it.
 fn parts_of(table: &Table, ty: Ty) -> Option<&[Ty]> {
     if table.has(ty) {
         Some(table.children_at(ty))

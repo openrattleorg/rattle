@@ -680,6 +680,8 @@ fn some_choice_serves<S: Sem>(
     candidates: &[Vec<Candidate<'_, S::T>>],
     calls: &[&Read<'_, S::T>],
 ) -> bool {
+    // (asked once for each call, of what is kept and of what is left: the steps go by the square of the calls)
+    s.takes_steps(4 * (candidates.len() + calls.len()));
     // (each call at both of its members)
     let mut at = vec![Vec::new(); candidates.len()];
     for call in calls {

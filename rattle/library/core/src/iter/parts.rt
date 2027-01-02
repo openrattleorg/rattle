@@ -53,24 +53,32 @@ parts! {
     zip(Zip<A, B>) -> (left: A, right: B);
 }
 
-pub fn ready<T>(it: &Ready<T>) -> &Option<T> {
+pub fn ready<T>(it: &Ready<T>) -> &Option<T>
+    ensures { result.now ≡ it.now.field-0 }
+{
     &it.0
 }
 
 // ---- Slices
 
-pub fn bytes<'a, 'b>(it: &'b Bytes<'a>) -> &'b Iter<'a, u8> {
+pub fn bytes<'a, 'b>(it: &'b Bytes<'a>) -> &'b Iter<'a, u8>
+    ensures { result.now ≡ it.now }
+{
     &it.rest
 }
 
-pub fn array_windows<'a, T, const N: usize>(it: &ArrayWindows<'a, T, N>) -> &'a [T] {
+pub fn array_windows<'a, T, const N: usize>(it: &ArrayWindows<'a, T, N>) -> &'a [T]
+    ensures { result.now ≡ it.now.rest }
+{
     it.windows.rest
 }
 
 macro_rules! cutting {
     ($($function:ident($Type:ident))*) => {$(
         /// What is left, and the size of a piece.
-        pub fn $function<'a, T>(it: &$Type<'a, T>) -> (&'a [T], usize) {
+        pub fn $function<'a, T>(it: &$Type<'a, T>) -> (&'a [T], usize)
+            ensures { (result.0.now ≡ it.now.rest) × (result.1 ≡ it.now.size) }
+        {
             (it.rest, it.size)
         }
     )*};
@@ -78,18 +86,24 @@ macro_rules! cutting {
 
 cutting! { chunks(Chunks) rchunks(RChunks) windows(Windows) }
 
-pub fn chunks_exact<'a, T>(it: &ChunksExact<'a, T>) -> (&'a [T], usize) {
+pub fn chunks_exact<'a, T>(it: &ChunksExact<'a, T>) -> (&'a [T], usize)
+    ensures { (result.0.now ≡ it.now.chunks.rest) × (result.1 ≡ it.now.chunks.size) }
+{
     (it.items.split_at(it.end).0, it.size)
 }
 
-pub fn rchunks_exact<'a, T>(it: &RChunksExact<'a, T>) -> (&'a [T], usize) {
+pub fn rchunks_exact<'a, T>(it: &RChunksExact<'a, T>) -> (&'a [T], usize)
+    ensures { (result.0.now ≡ it.now.chunks.rest) × (result.1 ≡ it.now.chunks.size) }
+{
     rchunks(&it.chunks)
 }
 
 macro_rules! splitting {
     ($($function:ident($Type:ident))*) => {$(
         /// What is left, unless it has given the last piece.
-        pub fn $function<'a, T, P>(it: &$Type<'a, T, P>) -> Option<&'a [T]> {
+        pub fn $function<'a, T, P>(it: &$Type<'a, T, P>) -> Option<&'a [T]>
+            ensures { result ≡ it.now.rest }
+        {
             it.rest
         }
     )*};

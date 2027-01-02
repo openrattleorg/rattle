@@ -1,0 +1,89 @@
+#![dialect(Rust)]
+
+//! One-shot hooks for a component tree. Mount, readiness and destruction
+//! each visit children before their parent. Only the renderer knows when
+//! the elements exist, so it calls after_apply once the view is in place.
+
+use std::collections::BTreeMap;
+
+type Hook = Box<dyn FnOnce()>;
+
+/// Keep this with the component across renders. Dropping the root removes
+/// the whole tree. Dropping a child before mount cancels all its hooks.
+pub struct Lifecycle {
+    children: BTreeMap<String, Lifecycle>,
+    on_mount: Option<Hook>,
+    on_ready: Option<Hook>,
+    on_destroy: Option<Hook>,
+}
+
+impl Lifecycle {
+    /// Register the three hooks. A hook that has no work can be `|| {}`.
+    pub fn new(
+        on_mount: impl FnOnce() + 'static,
+        on_ready: impl FnOnce() + 'static,
+        on_destroy: impl FnOnce() + 'static,
+    ) -> Self {
+        Self {
+            children: BTreeMap::new(),
+            on_mount: Some(Box::new(on_mount)),
+            on_ready: Some(Box::new(on_ready)),
+            on_destroy: Some(Box::new(on_destroy)),
+        }
+    }
+
+    /// A key names one child among its siblings. Build it only on first
+    /// use, so a rerender or reorder keeps the same hooks.
+    pub fn child(&mut self, key: &str, build: impl FnOnce() -> Self) -> &mut Self {
+        self.children.entry(key.to_owned()).or_insert_with(build)
+    }
+
+    /// The child named `key`, if it was built.
+    pub fn child_mut(&mut self, key: &str) -> Option<&mut Self> {
+        self.children.get_mut(key)
+    }
+
+    /// Remove this child and all its descendants. Their destroy hooks run
+    /// before this returns, even if they were still waiting for the view.
+    pub fn remove_child(&mut self, key: &str) -> bool {
+        self.children.remove(key).is_some()
+    }
+
+    /// Call on the root before applying a view. Walk through existing
+    /// components too, since they may have gained new children.
+    pub fn mount(&mut self) {
+        for child in self.children.values_mut() {
+            child.mount();
+        }
+        if let Some(mount) = self.on_mount.take() {
+            mount();
+        }
+    }
+
+    /// Call on the root after the renderer has applied the view. A failed
+    /// apply leaves readiness pending until a successful apply or removal.
+    pub fn after_apply(&mut self) {
+        if self.on_mount.is_some() {
+            return;
+        }
+        for child in self.children.values_mut() {
+            child.after_apply();
+        }
+        if let Some(ready) = self.on_ready.take() {
+            ready();
+        }
+    }
+}
+
+impl Drop for Lifecycle {
+    fn drop(&mut self) {
+        // Rust drops fields after this method, so explicitly drop children
+        // first. Every mount is paired with one destroy, even without ready.
+        self.children.clear();
+        if self.on_mount.is_none()
+            && let Some(destroy) = self.on_destroy.take()
+        {
+            destroy();
+        }
+    }
+}

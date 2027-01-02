@@ -1,0 +1,70 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A `while` loop with the literal condition `true` is better written as `loop`.
+
+use super::levels::{Lint, token_from};
+use super::page::start_of;
+use super::{Finding, span_of};
+use base::Span;
+use syntax::{AnyNode, Form};
+
+#[never_panics]
+pub fn add_while_true(
+    text: &str,
+    body_start: usize,
+    root: AnyNode<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        let form = node.form();
+        if matches!(
+            form,
+            Form::Macro | Form::MacroItem | Form::MacroPattern | Form::MacroType
+                | Form::MacroRules | Form::GhostMacro
+        ) {
+            continue;
+        }
+        if form == Form::While
+            && let Some(span) = literal_head(text, body_start.saturating_add(start_of(node.span())))
+        {
+            findings.push(Finding {
+                lint: Lint::WhileTrue,
+                span,
+                message: String::from("use `loop` instead of `while true`"),
+            });
+        }
+        let children = node.children();
+        for index in 0..children.len() {
+            if let Some(child) = children.get(index) {
+                pending.push(child);
+            }
+        }
+    }
+}
+
+/// Read the head of a parsed while expression, skipping any label.
+/// Require the literal to be immediately followed by the body, apart from trivia.
+#[never_panics]
+fn literal_head(text: &str, position: usize) -> Option<Span> {
+    let (at, word) = token_from(text, position);
+    let (at, word) = if word.starts_with('\'') {
+        let (colon, next) = token_from(text, at.saturating_add(word.len()));
+        if next != ":" {
+            return None;
+        }
+        token_from(text, colon.saturating_add(1))
+    } else {
+        (at, word)
+    };
+    if word != "while" {
+        return None;
+    }
+    let (condition, literal) = token_from(text, at.saturating_add(word.len()));
+    let end = condition.saturating_add(literal.len());
+    if literal != "true" || token_from(text, end).1 != "{" {
+        return None;
+    }
+    text.get(at..end).map(|head| span_of(at, head))
+}

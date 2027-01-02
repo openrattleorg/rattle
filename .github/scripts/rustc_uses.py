@@ -14,9 +14,12 @@ proof checker, which is Rust until Rattle builds it, and COMPARES, which only te
 
     python3 -B .github/scripts/rustc_uses.py [--left]    --left prints the counts as LEFT has to hold them
 """
+import collections
 import re
 import subprocess
 import sys
+
+import subjects
 
 EXEMPT = ("antt/",)
 COMPARES = ("MISTAKES.yaml", "FUNCTIONALITY-CHECKLIST.yaml", "NAMING.yaml", "OPTIMIZE.yaml", "reviews/", "rfcs/")
@@ -35,7 +38,6 @@ LEFT = {
     ".github/workflows/windows-compiler.yml": 3,
     ".github/workflows/windows-tests.yml": 4,
     "README.md": 1,
-    "REDTEST-CHECKLIST.yaml": 2,
     "arm64-model/test/hardware/README.md": 1,
     "rattle/.bazelrc": 1,
     "rattle/MODULE.bazel": 1,
@@ -54,14 +56,16 @@ LEFT = {
     "rattle/bootstrap/steps.sh": 3,
     "rattle/compiler/antt-facade/BUILD.bazel": 1,
     "rattle/examples/ptx-host/README.md": 10,
-    "rattle/tests/ffi/rust/BUILD.bazel": 1,
-    "rattle/tests/ffi/rust/handles/BUILD.bazel": 1,
-    "rattle/tests/ffi/rust/host/BUILD.bazel": 1,
     "site/index.html": 1,
+    "site/install/index.html": 1,
     "stack/cargo-rattle/tests/test_publish.py": 1,
     "tools/check.py": 4,
     "tools/hooks/pre-push": 2,
 }
+# A translated page shows the commands of its English page. A call line that is the same, letter for letter, as one of that
+# page is its copy and starts nothing new; any other line in a translation is refused like a line anywhere else.
+TRANSLATIONS = ((re.compile(r"docs/i18n/README\.[a-z]{2,3}(-[a-z]+)?\.md"), "README.md"),
+                (re.compile(r"site/[a-z]{2,3}(-[a-z]+)?/index\.html"), "site/index.html"))
 CARGO_COMMANDS = "add|bench|build|check|clippy|doc|fetch|fmt|install|metadata|miri|run|rustc|test|tree|update|vendor"
 TOOLS = (r"rustup(?=\s+(?:show|toolchain|target|component|default|update|install|run|override|which|self|set)\b)|rustup-init\b"
          r"|rustfmt(?=\s+(?:-|\S+\.r[st]\b))|clippy-driver\b|cargo-(?:miri|fuzz|nextest|clippy|fmt)\b")
@@ -112,7 +116,7 @@ def calls(path, text):
 
 
 def git(*args, ok=(0,), said=None):
-    done = subprocess.run(["git", *args], capture_output=True, input=said)
+    done = subprocess.run(["git", "-C", subjects.top("rustc_uses"), *args], capture_output=True, input=said)
     if done.returncode not in ok:
         raise SystemExit(f"rustc_uses: git {args[0]} failed: {done.stderr.decode(errors='replace').strip()[:300]}")
     return done.stdout
@@ -132,14 +136,28 @@ def tree(ref):
     """The calls of a commit, file by file; only the files that name one of the programs are read."""
     named = git("grep", "-lIzE", "rustc|cargo|rustup|rustfmt|clippy|rules_rust|dtolnay|actions-rs|actions-rust-lang|rust-cache|setup-rust",
                 ref, ok=(0, 1)).decode("utf-8", "replace").split("\0")
+    # antt/ is written in Rust, so a search that finds no file at all has searched nothing: it is no proof that
+    # nothing starts a Rust tool.
+    named = subjects.some("rustc_uses", "files of the commit that name a Rust tool, antt/ among them", [name for name in named if name])
     paths = [path for path in (name.partition(":")[2] for name in named) if path and not path.startswith(EXEMPT + COMPARES)]
     return {path: found for path, found in ((path, calls(path, text)) for path, text in texts(ref, paths)) if found}
+
+
+def copied(path, found):
+    """Whether every call of a translated page is a call line of its English page, and no more often than there."""
+    for names, source in TRANSLATIONS:
+        if names.fullmatch(path):
+            here, there = (collections.Counter(call.split(": ", 1)[1] for call in found.get(p, [])) for p in (path, source))
+            return not here - there
+    return False
 
 
 def problems(found):
     """What differs from LEFT."""
     out = []
     for path in sorted({*found, *LEFT}):
+        if path not in LEFT and copied(path, found):
+            continue
         here, left = found.get(path, []), LEFT.get(path, 0)
         if len(here) > left:
             out += [f"{path}: {len(here)} calls and LEFT allows {left}; one more came in:"] * bool(left) + here

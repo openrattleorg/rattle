@@ -1,0 +1,201 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The DWARF 5 line program Rattle's ELF linker writes: one sequence per function, one row at its entry.
+
+use crate::string::String;
+use crate::vec::Vec;
+
+/// The source location of a function's declaration.
+#[derive(Drop)]
+pub(super) struct Location {
+    pub(super) file: String,
+    pub(super) line: u32,
+}
+
+/// One row, at the linked address of the function's first instruction.
+#[derive(Clone, Copy, Drop)]
+struct Row {
+    start: u64,
+    file: usize,
+    line: u32,
+}
+
+/// Source files and rows borrowed from the executable's debug sections.
+#[derive(Drop)]
+pub(super) struct Lines<'a> {
+    directory: &'a str,
+    files: Vec<&'a str>,
+    rows: Vec<Row>,
+}
+
+/// The bytes still to read within a section, header or program.
+#[derive(Drop)]
+struct Cursor<'a> {
+    rest: &'a [u8],
+}
+
+/// Line parameters and standard opcode lengths from the compiler's ELF writer.
+const PARAMETERS: &[u8] = &[1, 1, 1, 0xfb, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1];
+const DW_FORM_STRING: u8 = 0x08;
+const DW_FORM_LINE_STRP: u8 = 0x1f;
+
+impl<'a> Cursor<'a> {
+    /// Take exactly this many bytes, or stop at a truncated field.
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let bytes = self.rest.get(..count)?;
+        self.rest = self.rest.get(count..)?;
+        Some(bytes)
+    }
+
+    /// Consume a fixed part of the header or an opcode with fixed operands.
+    fn expect(&mut self, bytes: &[u8]) -> Option<()> {
+        if self.take(bytes.len())? == bytes { Some(()) } else { None }
+    }
+
+    /// Read a little-endian word of the given width.
+    fn word(&mut self, count: usize) -> Option<u64> {
+        let mut value = 0u64;
+        for byte in self.take(count)?.iter().rev() {
+            value = value.checked_mul(256)?.checked_add(u64::from(*byte))?;
+        }
+        Some(value)
+    }
+
+    /// Read a DWARF32 length or string offset.
+    fn offset(&mut self) -> Option<usize> {
+        usize::try_from(self.word(4)?).ok()
+    }
+
+    /// Read an unsigned or, for a line delta, a nonnegative signed LEB128.
+    fn leb(&mut self, signed: bool) -> Option<u64> {
+        let mut value = 0u64;
+        let mut place = 1u64;
+        for _ in 0..10 {
+            let byte = self.word(1)?;
+            value = value.checked_add((byte & 0x7f).checked_mul(place)?)?;
+            if byte < 0x80 {
+                return if signed && byte >= 0x40 { None } else { Some(value) };
+            }
+            place = place.checked_mul(128)?;
+        }
+        None
+    }
+
+    /// Read a zero-terminated UTF-8 path, in place or in the line string section.
+    fn path(&mut self, form: u8, strings: &'a [u8]) -> Option<&'a str> {
+        match form {
+            DW_FORM_STRING => {
+                let end = self.rest.iter().position(|byte: &u8| *byte == 0)?;
+                let text = self.take(end)?;
+                self.expect(&[0])?;
+                crate::str::from_utf8(text).ok()
+            }
+            DW_FORM_LINE_STRP => {
+                let rest = strings.get(self.offset()?..)?;
+                let end = rest.iter().position(|byte: &u8| *byte == 0)?;
+                crate::str::from_utf8(rest.get(..end)?).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Read a path's form from a header entry descriptor.
+    fn path_form(&mut self) -> Option<u8> {
+        let form = u8::try_from(self.leb(false)?).ok()?;
+        if form == DW_FORM_STRING || form == DW_FORM_LINE_STRP { Some(form) } else { None }
+    }
+
+    /// Read one complete function sequence and its exclusive end address.
+    fn sequence(&mut self) -> Option<(Row, u64)> {
+        self.expect(&[0, 9, 2])?; // DW_LNE_set_address
+        let start = self.word(8)?;
+        self.expect(&[4])?; // DW_LNS_set_file
+        let file = usize::try_from(self.leb(false)?).ok()?;
+        self.expect(&[5])?; // DW_LNS_set_column
+        u32::try_from(self.leb(false)?).ok()?;
+        self.expect(&[3])?; // DW_LNS_advance_line
+        let line = u32::try_from(self.leb(true)?.checked_add(1)?).ok()?;
+        self.expect(&[1, 2])?; // DW_LNS_copy, DW_LNS_advance_pc
+        let size = self.leb(false)?;
+        if size == 0 {
+            return None;
+        }
+        self.expect(&[0, 1, 1])?; // DW_LNE_end_sequence
+        Some((Row { start, file, line }, start.checked_add(size)?))
+    }
+}
+
+impl<'a> Lines<'a> {
+    /// Read the complete unit. Unsupported or incomplete tables provide no locations.
+    pub(super) fn parse(bytes: &'a [u8], strings: &'a [u8]) -> Option<Lines<'a>> {
+        let mut program = Cursor { rest: bytes };
+        let length = program.offset()?;
+        if length != program.rest.len() || length >= 0xffff_fff0 {
+            return None;
+        }
+        program.expect(&[5, 0, 8, 0])?; // Version 5, 64-bit addresses, no segment selector.
+        let length = program.offset()?;
+        let mut header = Cursor { rest: program.take(length)? };
+        header.expect(PARAMETERS)?;
+        header.expect(&[1, 1])?; // One directory field, DW_LNCT_path.
+        let directory_form = header.path_form()?;
+        header.expect(&[1])?; // One directory.
+        let directory = header.path(directory_form, strings)?;
+
+        header.expect(&[2, 1])?; // Two file fields, starting with DW_LNCT_path.
+        let file_form = header.path_form()?;
+        header.expect(&[2, 0x0f])?; // DW_LNCT_directory_index, DW_FORM_udata.
+        let count = usize::try_from(header.leb(false)?).ok()?;
+        if count == 0 || count > header.rest.len() {
+            return None;
+        }
+        let mut files = Vec::new();
+        for _ in 0..count {
+            files.push(header.path(file_form, strings)?);
+            header.expect(&[0])?; // The only directory has index zero.
+        }
+        if !header.rest.is_empty() {
+            return None;
+        }
+
+        let mut rows = Vec::new();
+        let mut previous_end = 0;
+        for _ in 0..program.rest.len() {
+            if program.rest.is_empty() {
+                break;
+            }
+            let (row, end) = program.sequence()?;
+            if row.start < previous_end || files.as_slice().get(row.file)?.is_empty() {
+                return None;
+            }
+            previous_end = end;
+            rows.push(row);
+        }
+        if !program.rest.is_empty() {
+            return None;
+        }
+        Some(Lines { directory, files, rows })
+    }
+
+    /// Find a function's entry row, skipping addresses in gaps or inside another function.
+    pub(super) fn location(&self, start: u64) -> Option<Location> {
+        let rows = self.rows.as_slice();
+        let row = rows.get(rows.partition_point(|row: &Row| row.start < start))?;
+        if row.start != start {
+            return None;
+        }
+        let path = *self.files.as_slice().get(row.file)?;
+        let file = if self.directory.is_empty() || path.starts_with("/") {
+            String::from(path)
+        } else {
+            let mut file = String::from(self.directory);
+            if !self.directory.ends_with("/") {
+                file.push_str("/");
+            }
+            file.push_str(path);
+            file
+        };
+        Some(Location { file, line: row.line })
+    }
+}

@@ -1,0 +1,69 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Takes needless tests for a panic out of a crate that the optimizer has gone over once.
+
+use base::ItemId;
+use mir_library::{Bodies, Defined, Hint, Source, Visible};
+use pool::Pool;
+use rewrite::Rewrite;
+use std::collections::HashMap;
+
+/// More tests turn out to be needless once generic functions have been copied for their arguments. Without
+/// those, more functions are small enough to be inlined, so the optimizer goes over the result again.
+pub(crate) fn settle_copies(crates: &[Bodies], rewrite: &Rewrite, pool: &Pool) -> Option<Vec<Bodies>> {
+    let (own, below) = crates.split_first()?;
+    let mut all = vec![with_changes(own, rewrite)];
+    for bodies in below {
+        all.push(copy_of(bodies));
+    }
+    unwinding::settle(&all, pool)
+}
+
+/// The crate as the rewrite leaves it, with the copies that it still calls.
+fn with_changes(own: &Bodies, rewrite: &Rewrite) -> Bodies {
+    let mut changed = HashMap::new();
+    for named in rewrite.changed() {
+        changed.insert(named.id(), named);
+    }
+
+    let (mut functions, mut roots) = (Vec::new(), Vec::new());
+    for it in own.functions() {
+        let mut now = it.clone();
+        if let Some(named) = changed.remove(&it.id)
+            && let Some(source) = &it.source
+        {
+            now.source = Some(Source::new(named.item().clone(), source.summary.hint));
+        }
+        roots.push(it.id);
+        functions.push(now);
+    }
+    for named in rewrite.changed() {
+        if changed.contains_key(&named.id()) {
+            functions.push(Defined {
+                id: named.id(),
+                name: named.name().clone(),
+                header: None,
+                source: Some(Source::new(named.item().clone(), Hint::UNMARKED)),
+            });
+        }
+    }
+    keep_reached(own, functions, roots)
+}
+
+fn keep_reached(own: &Bodies, functions: Vec<Defined>, roots: Vec<ItemId>) -> Bodies {
+    let declarations = own.declarations().to_vec();
+    let all = Bodies::with_foreign(functions, declarations, own.roots().to_vec(), own.foreign().to_vec());
+    let reached = all.reached(roots, Visible::All);
+    let mut functions = all.functions().to_vec();
+    functions.retain(|it| reached.contains(&it.id));
+    let declarations = own.declarations().to_vec();
+    let kept = Bodies::with_foreign(functions, declarations, own.roots().to_vec(), own.foreign().to_vec());
+    kept.with_linked(own.linked().to_vec())
+}
+
+fn copy_of(bodies: &Bodies) -> Bodies {
+    let (functions, declarations) = (bodies.functions().to_vec(), bodies.declarations().to_vec());
+    let copy = Bodies::with_foreign(functions, declarations, bodies.roots().to_vec(), bodies.foreign().to_vec());
+    copy.with_linked(bodies.linked().to_vec())
+}

@@ -1,0 +1,210 @@
+#![dialect(Rust)]
+
+use crate::app_links::{AppLinks, Refused};
+use crate::router::{History, Location, ParamError, Params, Route};
+use ui::element::Element;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Page {
+    Home,
+    Post(u32),
+    Search(Option<String>, Option<String>),
+    /// An old path that moved to the first post.
+    Old,
+    /// Redirects to itself for ever.
+    Spin,
+}
+
+impl Route for Page {
+    fn from_segments(segments: &[&str]) -> Option<Self> {
+        match segments {
+            [] => Some(Page::Home),
+            ["blog", id] => id.parse().ok().map(Page::Post),
+            ["search"] => Some(Page::Search(None, None)),
+            ["old"] => Some(Page::Old),
+            ["spin"] => Some(Page::Spin),
+            _ => None,
+        }
+    }
+    fn segments(&self) -> Vec<String> {
+        match self {
+            Page::Home => vec![],
+            Page::Post(id) => vec!["blog".into(), id.to_string()],
+            Page::Search(..) => vec!["search".into()],
+            Page::Old => vec!["old".into()],
+            Page::Spin => vec!["spin".into()],
+        }
+    }
+    fn with_params(self, params: Params<'_>) -> Result<Self, ParamError> {
+        match self {
+            Page::Search(..) => Ok(Page::Search(params.query("q")?, params.fragment()?)),
+            _ => Ok(self),
+        }
+    }
+    fn query(&self) -> Vec<(&str, String)> {
+        match self {
+            Page::Search(Some(q), _) => vec![("q", q.clone())],
+            _ => vec![],
+        }
+    }
+    fn fragment(&self) -> Option<String> {
+        match self {
+            Page::Search(_, at) => at.clone(),
+            _ => None,
+        }
+    }
+    fn redirect(&self) -> Option<Self> {
+        match self {
+            Page::Old => Some(Page::Post(1)),
+            Page::Spin => Some(Page::Spin),
+            _ => None,
+        }
+    }
+    fn view(&self) -> Element {
+        Element::text("page")
+    }
+    fn not_found(_: &str) -> Element {
+        Element::text("missing")
+    }
+}
+
+const LINKS: AppLinks<'static> = AppLinks { hosts: &["example.org", "www.example.org"], schemes: &["notes"] };
+
+fn route(address: &str) -> Result<Page, Refused> {
+    LINKS.route(address)
+}
+
+#[test]
+fn a_link_to_the_apps_site_or_scheme_goes_to_its_route() {
+    let search = || Page::Search(Some("a b".into()), Some("c".into()));
+    for (address, page) in [
+        ("https://example.org", Page::Home),
+        ("https://example.org/", Page::Home),
+        ("https://example.org/blog/42", Page::Post(42)),
+        ("HTTPS://WWW.Example.ORG/blog/42", Page::Post(42)),
+        ("https://example.org/search?q=a+b#c", search()),
+        ("https://example.org?from=mail", Page::Home),
+        ("notes:/blog/42", Page::Post(42)),
+        ("notes://blog/42", Page::Post(42)),
+        ("notes:///blog/42", Page::Post(42)),
+        ("Notes://search?q=a%20b#c", search()),
+        ("notes://", Page::Home),
+        ("notes://?from=mail", Page::Home),
+        ("/blog/42", Page::Post(42)),
+        ("https://example.org/old", Page::Post(1)),
+    ] {
+        assert_eq!(route(address), Ok(page), "{address}");
+    }
+}
+
+#[test]
+fn a_link_the_browser_wrapped_goes_to_its_route() {
+    let search = Page::Search(Some("a b".into()), Some("c".into()));
+    for (address, page) in [
+        ("/open?link=notes%3A%2F%2Fblog%2F42", Page::Post(42)),
+        ("/open?link=notes://blog/42", Page::Post(42)),
+        ("https://example.org/open?link=Notes%3A%2F%2Fblog%2F42", Page::Post(42)),
+        ("/open?link=notes%3A%2F%2Fsearch%3Fq%3Da%2520b%23c", search),
+        ("/open?link=notes%3A%2F%2Fblog%2F42&from=mail", Page::Post(42)),
+        ("/open?link=notes%3A%2F%2Fblog%2F42#top", Page::Post(42)),
+        ("/open?link=notes%3A%2F%2Fblog%2F42#100%", Page::Post(42)),
+    ] {
+        assert_eq!(route(address), Ok(page), "{address}");
+    }
+}
+
+#[test]
+fn what_is_wrapped_is_checked_like_any_link() {
+    for (address, why) in [
+        ("https://evil.test/open?link=notes%3A%2F%2Fblog%2F42", Refused::Foreign),
+        ("/open?link=notes%3Ablog%2F42", Refused::Malformed),
+        // What does not decode is not taken for the page `/open`. An escape may
+        // not bring a control.
+        ("/open?link=notes%3A%2F%2Fblog%2F42%0A", Refused::Malformed),
+        ("/open?link=notes%3A%2F%2Fblog%2F4%zz", Refused::Malformed),
+        ("/open?link=notes%3A%2F%2Fnowhere", Refused::Unknown),
+        // Not one of the app's schemes, so the page is `/open`, which this
+        // app does not have.
+        ("/open?link=https%3A%2F%2Fexample.org%2Fblog%2F42", Refused::Unknown),
+        ("/open?link=%2Fblog%2F42", Refused::Unknown),
+        ("/open?link=other%3A%2F%2Fblog%2F42", Refused::Unknown),
+        // Only one wrapping is taken off.
+        ("/open?link=notes%3A%2F%2Fopen%3Flink%3Dnotes%253A%252F%252Fblog%252F42", Refused::Unknown),
+    ] {
+        assert_eq!(route(address), Err(why), "{address}");
+    }
+}
+
+#[test]
+fn another_site_or_scheme_is_refused() {
+    for address in [
+        "https://evil.test/blog/42",
+        "https://example.org.evil.test/blog/42",
+        "https://evil-example.org/blog/42",
+        "https://m.example.org/blog/42",
+        "https://example.org@evil.test/blog/42",
+        "https://evil.test\\@example.org/blog/42",
+        "https://me@example.org/blog/42",
+        "https://me:secret@example.org/blog/42",
+        "https://example.org:444/blog/42",
+        "https://example.org./blog/42",
+        "https:///blog/42",
+        "http://example.org/blog/42",
+        "javascript:alert(1)",
+        "file:///blog/42",
+        "notes2://blog/42",
+        ":/blog/42",
+    ] {
+        assert_eq!(route(address), Err(Refused::Foreign), "{address}");
+    }
+}
+
+#[test]
+fn what_is_no_address_is_refused() {
+    for address in [
+        "",
+        "blog/42",
+        "example.org/blog/42",
+        "https:example.org/blog/42",
+        "https:/example.org/blog/42",
+        "notes:",
+        "notes:blog/42",
+        " https://example.org/blog/42",
+        "https://exam\tple.org/blog/42",
+        "/\t/evil.test/",
+        "https://example.org/blog/42\n",
+        "https://example.org/blog/4\u{a0}2",
+    ] {
+        assert_eq!(route(address), Err(Refused::Malformed), "{address:?}");
+    }
+}
+
+#[test]
+fn a_link_no_route_knows_changes_nothing() {
+    let mut history = History::<Page>::new("/blog/7");
+    for address in [
+        "https://example.org/nowhere",
+        "https://example.org/blog/many",
+        "https://example.org//evil.test/",
+        "//evil.test/",
+        "notes:////blog/42",
+        "https://example.org\\evil.test",
+        "https://example.org/a/../blog/42",
+        "https://example.org/%2e%2e/blog/42",
+        "https://example.org/search?q=1&q=2",
+        "https://example.org/spin",
+    ] {
+        assert_eq!(history.open(&LINKS, address), Err(Refused::Unknown), "{address}");
+    }
+    assert_eq!(history.open(&LINKS, "https://evil.test/blog/42"), Err(Refused::Foreign));
+    assert_eq!(history.urls(), (vec!["/blog/7".to_owned()], 0));
+}
+
+#[test]
+fn going_back_from_a_link_returns_to_where_the_person_was() {
+    let mut history = History::<Page>::new("/blog/7");
+    history.open(&LINKS, "notes://old").unwrap();
+    assert_eq!(history.current(), &Location::Page(Page::Post(1)));
+    assert!(history.back());
+    assert_eq!(history.current(), &Location::Page(Page::Post(7)));
+}

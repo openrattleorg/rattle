@@ -1,0 +1,125 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The rows belong to the app. The browser sends measured pointer positions
+//! and keeps the focused handle in view.
+
+use json::Value;
+use ui::element::{Element, Node};
+use ui_primitives::sortable_list::{Reply, SortableList, Viewport, ENGLISH};
+use ui_primitives::{Key, Target};
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+
+struct Example;
+
+type Row = (&'static str, u32);
+struct State {
+    rows: Vec<Row>,
+    list: SortableList,
+    moves: usize,
+}
+
+fn names(rows: &[Row]) -> Vec<String> {
+    rows.iter().map(|(name, _)| name.to_string()).collect()
+}
+
+fn point(x: &str, y: &str) -> Option<(i64, i64)> {
+    Some((x.parse().ok()?, y.parse().ok()?))
+}
+
+impl State {
+    fn reply(&mut self, reply: Reply, control: &mut Control) {
+        if reply.handled {
+            control.prevent_default();
+        }
+        if let Some(moved) = reply.moved {
+            let row = self.rows.remove(moved.from);
+            self.rows.insert(moved.to, row);
+            self.list.set_names(names(&self.rows));
+            self.moves += 1;
+        }
+        if let Some(Target::Item(row)) = reply.focus {
+            ui_web::emit::emit("sort-focus", Value::Number(row as f64)).unwrap();
+        }
+    }
+
+    fn event(&mut self, fields: &[String], control: &mut Control) -> Option<()> {
+        let operation = fields.first()?.as_str();
+        match (operation, &fields[1..]) {
+            ("focus", [row]) => self.list.focus(row.parse().ok()?),
+            ("key", [key, shift]) => {
+                let reply = self.list.key(Key::from_name(key, shift == "true")?);
+                self.reply(reply, control);
+            }
+            ("press", [row, x, y]) => {
+                self.list.press(row.parse().ok()?, point(x, y)?);
+            }
+            ("drag", [x, y, top, heights @ ..]) => {
+                let heights: Option<Vec<u32>> = heights.iter().map(|height| height.parse().ok()).collect();
+                self.list.drag(point(x, y)?, top.parse().ok()?, &heights?).ok()?;
+            }
+            ("release", []) => {
+                let reply = self.list.release();
+                self.reply(reply, control);
+            }
+            ("cancel", []) => self.list.cancel(),
+            ("edge", [y, top, height, content]) => {
+                let view = Viewport { top: top.parse().ok()?, height: height.parse().ok()?, content: content.parse().ok()? };
+                let pixels = self.list.edge(y.parse().ok()?, view);
+                if pixels != 0 {
+                    ui_web::emit::emit("sort-scroll", Value::Number(pixels as f64)).unwrap();
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+impl App for Example {
+    type State = State;
+    type Msg = ();
+
+    fn update(_: &mut State, _: (), _: &mut Outbox<()>) {}
+
+    fn on_event(app: &mut State, name: &str, event: Event<'_>, control: &mut Control, _: &mut Outbox<()>) {
+        if let ("sort", Event::Custom { detail, .. }) = (name, event)
+            && let Ok(fields) = json::from_str::<Vec<String>>(detail)
+        {
+            app.event(&fields, control);
+        }
+    }
+
+    fn view(app: &State) -> Element {
+        let list = app.list.view("Tasks", &ENGLISH, |row| {
+            let (name, height) = app.rows[row];
+            Element::node(Node::new("span").unwrap()
+                .attr("class", "task-name").unwrap()
+                .attr("style", &format!("min-height:{height}px")).unwrap()
+                .child(Element::text(name)).unwrap())
+        }).unwrap();
+        let viewport = Node::new("div").unwrap().attr("id", "viewport").unwrap()
+            .attr("data-on-sort", "sort").unwrap().child(list).unwrap();
+        let moves = Node::new("p").unwrap().attr("id", "moves").unwrap()
+            .child(Element::text(&app.moves.to_string())).unwrap();
+        Element::node(Node::new("section").unwrap().child(Element::node(viewport)).unwrap()
+            .child(Element::node(moves)).unwrap())
+    }
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_start() -> usize {
+    let rows = vec![
+        ("Draft <notes>", 36), ("Review", 58), ("Schedule", 36), ("Budget", 54),
+        ("Supplies", 36), ("Travel", 48), ("Delivery", 36), ("Archive", 52),
+    ];
+    let list = SortableList::new(names(&rows));
+    ui_web::start::<Example>(State { rows, list, moves: 0 })
+}

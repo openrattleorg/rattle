@@ -1,0 +1,42 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The whole file that `pe::write` makes: the headers, and each section filled with zeros to its size in the file
+-- ("Optional Header Windows-Specific Fields": `FileAlignment`).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from native.List use length, replicate
+from std.List use List, ◌++◌
+from Rattle.pe.specs use
+    Sizes, debug_block, debug_file_offset, debug_offset, headers, raw_size, relocation_table, rva
+from Rattle.pe.specs.Imports use Dll, address_tables_at, directory_bytes, idata, table_bytes, thunk_bytes
+
+-- Zeros after `bytes`, up to `size` bytes.
+abbrev pub fill : ℕ → List ℕ → List ℕ
+fill size bytes = bytes ++ replicate (size - length bytes) 0
+
+-- The sizes of the sections, from what is in them. `bss` is the number of zeros that follow `data` in memory.
+abbrev pub sizes : List Dll → List ℕ → List ℕ → List ℕ → ℕ → List ℕ → Sizes
+sizes dlls text rodata variables bss places =
+  record
+    { text = length text
+    ; rodata = length rodata
+    ; imports = table_bytes dlls
+    ; variables = length variables
+    ; bss = bss
+    ; relocations = length (relocation_table places)
+    }
+
+-- `entry` is an offset in `text`, and `places` are the addresses that the loader has to move, in ascending order.
+-- `hash` is the build id, 32 bytes: the SHA-256 of the file with these bytes as zeros (`pe_hash`).
+abbrev pub image : List Dll → ℕ → List ℕ → List ℕ → List ℕ → ℕ → List ℕ → List ℕ → List ℕ
+image dlls entry text rodata variables bss places hash =
+  let s = sizes dlls text rodata variables bss places in
+  headers s entry (directory_bytes dlls) (address_tables_at dlls) (thunk_bytes dlls)
+  ++ fill (raw_size s 0) text
+  ++ fill (raw_size s 1)
+      (fill (debug_offset s) rodata
+        ++ debug_block (rva s 1 + debug_offset s + 28) (debug_file_offset s + 28) hash)
+  ++ fill (raw_size s 2) (idata (rva s 2) dlls)
+  ++ fill (raw_size s 3) variables
+  ++ fill (raw_size s 4) (relocation_table places)

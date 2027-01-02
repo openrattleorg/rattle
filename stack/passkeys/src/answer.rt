@@ -1,0 +1,57 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! What the page sends back: the JSON form of a browser's answer (WebAuthn, sections 5.1.8 and 5.5).
+//!
+//! Owns: reading that JSON to bytes. Never absorbs: whether any of it is true, which is `auth::passkey`'s to say.
+
+use crate::{Error, MAX_ANSWER};
+use http::request::Request;
+use json::Value;
+use session::base64url;
+
+/// What the page sent back, decoded from base64url.
+pub(crate) struct Answer {
+    /// The `rawId`: which passkey answers.
+    pub id: Vec<u8>,
+    pub client_data: Vec<u8>,
+    response: Value,
+}
+
+/// Only a body that is sent as JSON is read. Another site's form cannot send that, and its script only after the
+/// browser asked this server.
+pub(crate) fn read(request: &Request, body: &[u8]) -> Result<Answer, Error> {
+    let kind = request.header("Content-Type").and_then(|kind| kind.split(';').next()).unwrap_or_default();
+    if !kind.trim().eq_ignore_ascii_case("application/json") || body.len() > MAX_ANSWER {
+        return Err(Error::Malformed);
+    }
+    let text = std::str::from_utf8(body).map_err(|_| Error::Malformed)?;
+    let whole = json::decode(text).map_err(|_| Error::Malformed)?;
+    if whole.get("type").and_then(Value::as_str) != Some("public-key") {
+        return Err(Error::Malformed);
+    }
+    let response = whole.get("response").cloned().ok_or(Error::Malformed)?;
+    Ok(Answer { id: member(&whole, "rawId")?, client_data: member(&response, "clientDataJSON")?, response })
+}
+
+impl Answer {
+    /// One of the other members of `response`, as bytes.
+    pub fn member(&self, name: &str) -> Result<Vec<u8>, Error> {
+        member(&self.response, name)
+    }
+
+    /// The challenge that the browser says it answers, only to find the one kept here.
+    pub fn challenge(&self) -> Result<Vec<u8>, Error> {
+        let text = std::str::from_utf8(&self.client_data).map_err(|_| Error::Malformed)?;
+        // "Any leading byte order mark (BOM) must be stripped" (section 7.1). What is signed keeps it.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        member(&json::decode(text).map_err(|_| Error::Malformed)?, "challenge")
+    }
+}
+
+/// The bytes of the member `name` of `value`.
+fn member(value: &Value, name: &str) -> Result<Vec<u8>, Error> {
+    value.get(name).and_then(Value::as_str).and_then(|text| base64url::decode(text).ok()).ok_or(Error::Malformed)
+}

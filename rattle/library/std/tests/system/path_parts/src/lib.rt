@@ -1,15 +1,20 @@
 // Copyright 2026 Anthropic PBC
+// Modified by the Open Rattle contributors, 2026.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Callers that rely on what a path's methods promise.
 #![total]
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::ops::DerefUnsized;
+use std::path::{Path, PathBuf, is_separator};
+
+ghost { from Rattle.std.specs.System.Path.Parts use IsFilePrefix };
 
 pub fn joined_len() -> usize
     ensures { result ≡ 3 }
 {
-    Path::new("a").join("b").as_path().as_os_str().as_bytes().len()
+    Path::new("a").join("b").as_os_str().as_bytes().len()
 }
 
 pub fn replaced(base: &str) -> usize
@@ -17,7 +22,38 @@ pub fn replaced(base: &str) -> usize
 {
     let mut path = Path::new(base).to_path_buf();
     path.push("/x");
-    path.as_path().as_os_str().as_bytes().len()
+    path.as_os_str().as_bytes().len()
+}
+
+pub fn borrowed(path: &PathBuf) -> &OsStr
+    ensures { result.bytes.now ≡ path.now.bytes }
+{
+    path.as_os_str()
+}
+
+pub fn borrowed_again<'a>(path: &&'a Path) -> &'a Path
+    ensures { result ≡ path.now }
+{
+    DerefUnsized::deref(path)
+}
+
+pub fn prefix(path: &PathBuf) -> Option<&OsStr>
+    ensures { IsFilePrefix path.now.bytes (elim result [ Some it ↦ Some it.bytes.now | None ↦ None ]) }
+{
+    path.file_prefix()
+}
+
+// `.a.b.c` has prefix `.a`, not the stem `.a.b`.
+pub fn dotfile() -> Option<&'static OsStr>
+    ensures { elim result [ Some it ↦ it.bytes.now ≡ [ 46, 97 ] | None ↦ ⊥ ] }
+{
+    Path::new(".a.b.c").file_prefix()
+}
+
+pub fn separators() -> bool
+    ensures { result ≡ true }
+{
+    is_separator('/') && !is_separator('\\')
 }
 
 pub fn root_has_no_name() -> bool

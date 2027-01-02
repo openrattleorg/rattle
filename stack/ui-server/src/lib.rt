@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+
+//! `ui-server`: serves the pages of a `ui-state` app from the server,
+//! each with its own status. See issue #332.
+//!
+//! Owns: turning a request's path into a whole HTML page and a status:
+//! 200 for a page, 404 with the app's not-found page for a path no route
+//! matches, and a route's own error page with its `PageError` status.
+//! Never absorbs: matching paths to routes (`ui_state::router`), drawing
+//! pages (`ui`) and sockets (`server`).
+//!
+//! The properties it keeps, tested in `tests.rt`: an unknown path is 404
+//! with the not-found page naming that path; a page that fails answers its
+//! route's error page with the error's status, never 200; a method other
+//! than GET or HEAD is 405; routes of the program's own (an API) are
+//! answered before the pages; each page's own title and meta entries are
+//! in its document head (`ui::head`, issue #320); a route that redirects
+//! is answered 302 to where its redirects end, and a loop is 500
+//! (issue #330).
+
+use http::response::Response;
+use server::{Call, Handler};
+use ui::head::render_document;
+use ui_state::router::{Location, Route};
+
+/// The content type of a page.
+pub const HTML: &str = "text/html; charset=utf-8";
+
+/// A handler that answers every GET with the page of route type `R`. Put
+/// it last, as the router's fallback, so the program's own routes come
+/// first: `Router::new().route("GET", "/api/x", x).fallback(pages::<Page>())`.
+pub fn pages<R: Route + 'static>() -> Handler {
+    Box::new(|call: &Call| answer::<R>(call))
+}
+
+/// The answer to one request for a page.
+pub fn answer<R: Route>(call: &Call) -> Response {
+    let request = call.request;
+    if request.method != "GET" && request.method != "HEAD" {
+        return with_field(Response::text(405, "a page is read with GET"), "allow", "GET, HEAD");
+    }
+    let url = match &request.query {
+        Some(query) => format!("{}?{query}", request.path),
+        None => request.path.clone(),
+    };
+    let location = Location::<R>::parse(&url);
+    if matches!(&location, Location::Page(route) if route.redirect().is_some()) {
+        return match location.redirected() {
+            Ok(target) => with_field(Response::new(302), "location", &target.url()),
+            Err(_) => Response::text(500, "this page's redirects never end"),
+        };
+    }
+    let (status, page) = location.page();
+    let mut response = with_field(Response::new(status), "content-type", HTML);
+    response.body = render_document("en", &page).into_bytes();
+    response
+}
+
+/// `response` with the header, or a 500 when the field is refused (a value
+/// that came from a route could hold a line break). A page answer never
+/// panics: a program built with Rattle aborts on a panic, so it would end the
+/// whole server.
+fn with_field(response: Response, name: &str, value: &str) -> Response {
+    response.header(name, value).unwrap_or_else(|_| Response::text(500, "internal server error"))
+}
+
+pub mod site;
+
+#[cfg(test)]
+mod tests;

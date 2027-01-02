@@ -850,11 +850,7 @@ fn up_to(place: &PatPlace<K>, steps: usize) -> PatPlace<K> {
 /// The slot of `label` that stands at `place`; none where the label has no such column, has not been taken apart so far down, or takes a slot apart
 /// otherwise than a step of `place` says (another constructor, or a tuple for a constructor).
 pub(super) fn slot_at(label: &Label<K>, place: &PatPlace<K>) -> Option<Slot> {
-    let mut slot = *label.columns.get(place.column)?;
-    for step in place.path.iter() {
-        slot = label.row(slot).parts.at(*step)?;
-    }
-    Some(slot)
+    label.slot_at(place.column, &place.path)
 }
 
 /// Where the dimensions of a path constructor's cube stand in `label`: the places of the dimensions of each pattern of `c` that it holds, the outermost first.

@@ -144,6 +144,8 @@ pub enum Finding in Scope {
         operator: Box<NamedItem>,
         of_type: Box<NamedItem>,
     },
+    /// An operator is written behind a name between its arguments, where in front of them the same name is a path that a host lends.
+    InfixNameIsLentToo = "infix-name-is-lent-too" { written: NamedItem, in_front: NamedItem },
     /// A host lends a name behind a type that has a member of that name.
     LentNameIsAMemberToo = "lent-name-is-a-member-too" { written: NamedItem, owner: NamedItem },
     /// A path goes on behind a definition that is spelled like a child of its module, in a term that a host hands over; or like the next name of a mount's path, behind a row.
@@ -658,6 +660,10 @@ pub enum Finding in Scope {
     /// An `unfolding` line, or an `unfold … in`, names a definition of another module that is not marked `unfoldable`. (The elaborator finds it, in a tree that a front end built: a text
     /// is told so by the scope checker.)
     UnfoldingOfWhatDoesNotUnfoldHere = "unfolding-of-what-does-not-unfold-here" { definition: NamedItem },
+    /// A tactic call appears directly inside an `axiom` statement or the parameters of a `mod _` block that leads one.
+    TacticInAxiomStatement = "tactic-in-axiom-statement" { tactic: NamedItem },
+    /// An `unfold … in` expression appears directly inside an `axiom` statement.
+    UnfoldInAxiomStatement = "unfold-in-axiom-statement",
     // found by the core
     /// A record's pattern takes apart a value of a declared record, and the file may not name some of the record's fields.
     PatternOfARecordWithPrivateFields = "pattern-of-a-record-with-private-fields" {
@@ -853,6 +859,14 @@ pub enum Finding in Scope {
         first_level: u32,
         other: Box<NamedItem>,
         other_level: u32,
+    },
+    /// An operator is written that begins with the same part as one that cannot be used here: a block hides that one, the file declares its name further down, or a host refuses it. The two do not
+    /// have one fixity (two prefix operators: one level), so the text may be meant for the other. The error's place is the part.
+    FirstPartSharedWithAHiddenOperator = "first-name-part-shared-with-a-hidden-operator" {
+        /// the operator that is written
+        used: Box<OperatorInScope>,
+        /// the other one, which cannot be used here. It has no fixity too where the file's globs offer it with several
+        hidden: Box<OperatorInScope>,
     },
     /// NO ERROR, BUT A NOTE ON A DECLARATION THAT WAS NOT CHECKED (`ScopeErrorKind::NotChecked`). An expression cannot be read, and in it a name is written as an operator
     /// that an `open` line which was refused would have brought, with its fixity. The place is that name's first part, or the whole section of it. (The session keeps such a note's words alone: a caller of the scope checker
@@ -3737,6 +3751,12 @@ impl Worded for Finding {
                     .name(operator)
                     .words("` prefix for the member, or bring the module in under another name)");
             }
+            Finding::InfixNameIsLentToo { written, in_front } => {
+                ticked(to, written);
+                to.words(" is ambiguous: in front of its arguments, ");
+                ticked(to, in_front);
+                to.words(" is a name that the host lends, and between them this would be the module's operator; write the module's whole name behind `package.`, or lend under another name");
+            }
             Finding::LentNameIsAMemberToo { written, owner } => {
                 ticked(to, written);
                 to.words(" is ambiguous: ");
@@ -4486,6 +4506,18 @@ impl Worded for Finding {
             Finding::MutualBlockMarkedUnfoldableAndUnfoldsAlready => {
                 to.words("this `mutual` block is marked `unfoldable`, and it unfolds everywhere already: it is not abstract and unfolds nothing itself. Take the mark away, or make it abstract");
             }
+            Finding::TacticInAxiomStatement { tactic } => {
+                to.words("tactic ");
+                ticked(to, tactic);
+                to.words(" cannot appear directly in an `axiom` statement")
+                    .advice()
+                    .words("write the term out directly");
+            }
+            Finding::UnfoldInAxiomStatement => {
+                to.words("`unfold … in` cannot appear directly in an `axiom` statement")
+                    .advice()
+                    .words("write the term out directly");
+            }
             Finding::ModuleCouldNotBeLoaded { module, why } => {
                 to.words("module ");
                 ticked(to, &module.0);
@@ -4687,6 +4719,17 @@ impl Worded for Finding {
                 to.words(" and ");
                 ticked(to, other);
                 to.words(" share their first name part but not a level; give them one, or apply one prefix");
+            }
+            Finding::FirstPartSharedWithAHiddenOperator { used, hidden } => {
+                ticked(to, &used.operator);
+                to.words(" and ");
+                ticked(to, &hidden.operator);
+                to.words(" share their first name part but not a fixity, and ");
+                ticked(to, &hidden.operator);
+                to.words(" is hidden here; give them the same fixity, or apply ");
+                ticked(to, &used.operator);
+                to.words(" prefix (`");
+                applied_prefix(to, &used.operator);
             }
             Finding::OperatorOfARefusedOpen { operator } => {
                 to.words("not checked: ");

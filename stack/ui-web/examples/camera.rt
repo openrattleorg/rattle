@@ -1,0 +1,109 @@
+// A picture and a sound from the person's own devices, with a button for each
+// call and a list of what came back.
+
+#![dialect(Rust)]
+
+use ui::element::{Element, Node};
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+use ui_web::media::{self, Camera, Devices, Update};
+
+/// A photo booth.
+struct Booth;
+
+/// What the booth shows.
+#[derive(Default)]
+struct State {
+    /// The id of the element that holds the devices, while it is shown.
+    shown: Option<&'static str>,
+    photo: String,
+    recording: String,
+    log: Vec<String>,
+}
+
+const BUTTONS: [&str; 10] = ["show", "both", "sound", "missing", "photo", "record", "short", "finish", "close", "leave"];
+
+/// An element with its attributes.
+fn node(tag: &str, attrs: &[(&str, &str)]) -> Node {
+    attrs.iter().fold(Node::new(tag).unwrap(), |node, (name, value)| node.attr(name, value).unwrap())
+}
+
+impl App for Booth {
+    /// The booth's own.
+    type State = State;
+    type Msg = ();
+
+    fn update(_: &mut State, _: (), _: &mut Outbox<()>) {}
+
+    fn on_event(state: &mut State, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        let both = Devices { element: "view", camera: Some(Camera::Front), microphone: true };
+        let queued = match (name, event) {
+            ("show", _) => {
+                state.shown = Some("view");
+                Ok(())
+            }
+            ("both", _) => media::open("booth", &both),
+            ("sound", _) => media::open("booth", &Devices { element: "about", camera: None, microphone: true }),
+            ("missing", _) => media::open("booth", &Devices { element: "nowhere", ..both }),
+            ("photo", _) => media::photo("booth"),
+            ("record", _) => media::record("booth", 60_000),
+            ("short", _) => media::record("booth", 300),
+            ("finish", _) => media::finish("booth"),
+            ("close", _) => media::close("booth"),
+            // The same place of the page now belongs to something else.
+            ("swap", _) => {
+                state.shown = Some("film");
+                Ok(())
+            }
+            ("leave", _) => {
+                state.shown = None;
+                Ok(())
+            }
+            (_, Event::Custom { detail, .. }) => {
+                state.log.push(match Update::read(detail) {
+                    Some(Update::Photo(photo)) => {
+                        state.photo = photo.url;
+                        format!("Photo {} {}", photo.width, photo.height)
+                    }
+                    Some(Update::Recording(url)) => {
+                        state.recording = url;
+                        "Recording".to_owned()
+                    }
+                    Some(update) => format!("{update:?}"),
+                    None => format!("unreadable {detail}"),
+                });
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        if let Err(error) = queued {
+            state.log.push(format!("{error:?}"));
+        }
+    }
+
+    fn view(state: &State) -> Element {
+        let buttons = BUTTONS.into_iter().chain(["swap"]);
+        let mut children: Vec<Element> = buttons
+            .map(|name| Element::node(node("button", &[("id", name), ("data-on-click", name)]).child(Element::text(name)).unwrap()))
+            .collect();
+        children.push(Element::node(node("p", &[("id", "about")])));
+        children.push(match state.shown {
+            Some(id) => Element::node(node("video", &[("id", id)])),
+            None => Element::text("nothing is shown"),
+        });
+        children.push(Element::node(node("img", &[("id", "still"), ("alt", "your photo"), ("src", &state.photo)])));
+        children.push(Element::node(node("audio", &[("id", "played"), ("controls", ""), ("src", &state.recording)])));
+        children.push(Element::node(node("output", &[("id", "log")]).child(Element::text(&state.log.join("|"))).unwrap()));
+        Element::node(node("div", &[("data-on-booth", "answer")]).with_children(children).unwrap())
+    }
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+}
+
+/// Starts the app in the page.
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_start() -> usize {
+    ui_web::start::<Booth>(State::default())
+}

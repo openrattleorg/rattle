@@ -14,20 +14,21 @@ mod search;
 pub use drain::Drain;
 pub use iter::{IntoIter, Iter, IterMut};
 use capacity::make_room;
+use crate::alloc::{Allocator, Global};
 use crate::fmt::{self, Debug, Formatter};
+use crate::intrinsics;
 use crate::slot::Slots;
 use crate::vec::{self, Vec};
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 use core::marker::Model;
-use core::mem;
 use core::ops::{Index, IndexMut};
 use core::slice::check_bound;
 use ring::position;
 
 /// A ring buffer: its elements start at `head`, and wrap around at the end of the slots.
-pub struct VecDeque<T> {
-    slots: Slots<T>,
+pub struct VecDeque<T, A: Allocator = Global> {
+    slots: Slots<T, A>,
     head: usize,
     len: usize,
 
@@ -35,7 +36,7 @@ pub struct VecDeque<T> {
     ghost full: { specs.ring.AreFull slots head 0 len },
 }
 
-impl<T> Model for VecDeque<T> {
+impl<T, A: Allocator> Model for VecDeque<T, A> {
     ghost Value = { List T };
     ghost VecDeque = { λ slots head len. specs.ring.elements slots head len };
     ghost facts = { λ items. length items < specs.vec.address_space target × specs.vec.All {0} items T-facts };
@@ -62,10 +63,65 @@ impl<T> VecDeque<T> {
             len: 0,
         }
     }
+}
+
+impl<T, A: Allocator> VecDeque<T, A> {
+    /// It takes no block until the first element comes.
+    #[inline]
+    pub const fn new_in(alloc: A) -> VecDeque<T, A>
+        ensures { result ≡ [] }
+    {
+        VecDeque {
+            slots: Slots::new_in(alloc),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub fn with_capacity_in(capacity: usize, alloc: A) -> VecDeque<T, A>
+        ensures { result ≡ [] }
+    {
+        VecDeque {
+            slots: Slots::with_capacity_in(capacity, alloc),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn allocator(&self) -> &A {
+        self.slots.allocator()
+    }
+
+    /// Frees its buffer. This needs no `T: Drop`.
+    pub fn destroy_empty(self)
+    where
+        A: Drop,
+        requires { length self ≡ 0 }
+    {
+        self.into_parts();
+    }
+
+    /// Its slots, head and length. A safe body can't move a field out of a type that has a drop.
+    #[inline]
+    fn into_parts(self) -> (Slots<T, A>, usize, usize)
+        ensures fits { specs.ring.Fits result.0 result.1 result.2 }
+        ensures full { specs.ring.AreFull result.0 result.1 0 result.2 }
+        ensures same { specs.ring.elements result.0 result.1 result.2 ≡ self }
+    {
+        let slots = unsafe { intrinsics::load(&raw const self.slots) };
+        let head = self.head;
+        let len = self.len;
+        intrinsics::forget(self);
+        (slots, head, len)
+    }
 
     #[inline]
     pub fn len(&self) -> usize
         ensures { result ≡ length self.now }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
         self.len
     }
@@ -73,6 +129,9 @@ impl<T> VecDeque<T> {
     #[inline]
     pub fn is_empty(&self) -> bool
         ensures { result ≡ eqb (length self.now) 0 }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
         self.len == 0
     }
@@ -268,31 +327,9 @@ impl<T> VecDeque<T> {
         editing::drop_range(self.slots.as_mut_slice(), self.head, len, self.len);
         self.len = len;
     }
-
-    /// Frees its buffer. This needs no `T: Drop`.
-    pub fn destroy_empty(mut self)
-        requires { length self ≡ 0 }
-    {
-        self.take_parts();
-        unsafe { core::mem::forget_linear(self) };
-    }
-
-    /// Its slots, head and length. It is left with none.
-    #[inline]
-    fn take_parts(&mut self) -> (Slots<T>, usize, usize)
-        ensures len { result.2 ≡ length self.old }
-        ensures fits { specs.ring.Fits result.0 result.1 result.2 }
-        ensures full { specs.ring.AreFull result.0 result.1 0 result.2 }
-        ensures same { specs.ring.elements result.0 result.1 result.2 ≡ self.old }
-    {
-        let (head, len) = (self.head, self.len);
-        self.head = 0;
-        self.len = 0;
-        (mem::replace(&mut self.slots, Slots::new()), head, len)
-    }
 }
 
-impl<#[may_dangle] T> VecDeque<T> {
+impl<#[may_dangle] T, A: Allocator> VecDeque<T, A> {
     pub fn clear(&mut self)
     where
         T: Drop,
@@ -301,7 +338,7 @@ impl<#[may_dangle] T> VecDeque<T> {
         total_if { specs.vec.All self.old (T-Drop.drop-total_if this-call) }
         panics_only_if { specs.vec.Any self.old (λ value. T-Drop.drop-allows this-call value panic) }
         spec defaults {
-            record { ends = λ bounds _ x _. (bounds.0).0 x; panics = λ cause. inl (inl (cause.1, cause.3)) }
+            record { ends = λ bounds _ x _. (bounds.1.0).0 x; panics = λ cause. inr (inl (inl (cause.1, cause.3))) }
         }
     {
         editing::drop_range(self.slots.as_mut_slice(), self.head, 0, self.len);
@@ -310,34 +347,51 @@ impl<#[may_dangle] T> VecDeque<T> {
     }
 }
 
-unsafe impl<#[may_dangle] T: Drop> Drop for VecDeque<T> {
+unsafe impl<#[may_dangle] T: Drop, A: Allocator + Drop> Drop for VecDeque<T, A> {
     ghost dropped = { λ elements. specs.vec.All elements T-Drop.dropped };
 
     fn drop(&mut self)
-        total_if { specs.vec.All self (T-Drop.drop-total_if this-call) }
-        panics_only_if { specs.vec.Any self (λ value. T-Drop.drop-allows this-call value panic) }
+        total_if {
+            specs.vec.All self (T-Drop.drop-total_if this-call)
+            × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+                (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
+            × ((alloc : A) → A-Drop.drop-total_if this-call alloc)
+        }
+        panics_only_if {
+            specs.vec.Any self (λ value. T-Drop.drop-allows this-call value panic)
+            ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+                (A-Allocator.deallocate-allows this-call)
+                (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
+            ⊎ ((alloc : A) × A-Drop.drop-allows this-call alloc panic)
+        }
         spec defaults {
-            record { ends = λ bounds _ x _. (bounds.0).0 x; panics = λ cause. inl (inl (cause.1, cause.3)) }
+            record {
+                ends = λ bounds. (λ _ x _. (bounds.0).0 x, bounds.1.0, (bounds.1.1.0).0);
+                panics = λ cause. elim cause [
+                    | inl it ↦ inl (inl (it.1, it.3))
+                    | inr more ↦ elim more [ inl it ↦ inr (inl it) | inr it ↦ inr (inr (inl (inl it))) ]
+                ];
+            }
         }
     {
         self.clear();
     }
 }
 
-impl<T: Clone> Clone for VecDeque<T> {
+impl<T: Clone, A: Allocator + Copy> Clone for VecDeque<T, A> {
     ghost is_clone = { specs.clone.AreClones T-Clone.is_clone };
     ghost exact = { specs.clone.if_each T-Clone.is_clone T-Clone.exact };
 
-    fn clone(&self) -> VecDeque<T> {
+    fn clone(&self) -> VecDeque<T, A> {
         let (front, back) = self.as_slices();
-        let mut elements = Vec::with_capacity(self.len());
+        let mut elements = Vec::with_capacity_in(self.len(), *self.allocator());
         elements.extend_from_slice(front);
         elements.extend_from_slice(back);
         from_vec(elements)
     }
 }
 
-fn from_vec<T>(elements: Vec<T>) -> VecDeque<T>
+fn from_vec<T, A: Allocator>(elements: Vec<T, A>) -> VecDeque<T, A>
     ensures { result ≡ elements }
 {
     let len = elements.len();
@@ -377,7 +431,7 @@ impl<T> FromIterator<T> for VecDeque<T> {
     }
 }
 
-impl<T: Debug> Debug for VecDeque<T> {
+impl<T: Debug, A: Allocator> Debug for VecDeque<T, A> {
     #[partial]
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()
@@ -392,7 +446,7 @@ impl<T> Default for VecDeque<T> {
     }
 }
 
-impl<'a, T: Copy + 'a> Extend<&'a T> for VecDeque<T> {
+impl<'a, T: Copy + 'a, A: Allocator> Extend<&'a T> for VecDeque<T, A> {
     ghost extend_one_gives = { λ before item after. after ≡ before ++ [ item.now ] };
 
     #[inline]
@@ -407,12 +461,12 @@ impl<'a, T: Copy + 'a> Extend<&'a T> for VecDeque<T> {
     }
 
     #[inline]
-    fn extend_one(collection: &mut VecDeque<T>, item: &'a T) {
+    fn extend_one(collection: &mut VecDeque<T, A>, item: &'a T) {
         collection.push_back(*item);
     }
 }
 
-impl<T: Drop> Extend<T> for VecDeque<T> {
+impl<T: Drop, A: Allocator> Extend<T> for VecDeque<T, A> {
     ghost extend_one_gives = { λ before item after. after ≡ before ++ [ item ] };
 
     #[inline]
@@ -427,11 +481,11 @@ impl<T: Drop> Extend<T> for VecDeque<T> {
     }
 
     #[inline]
-    fn extend_one(collection: &mut VecDeque<T>, item: T) {
+    fn extend_one(collection: &mut VecDeque<T, A>, item: T) {
         collection.push_back(item);
     }
 
-    fn make_room(collection: &mut VecDeque<T>, more: usize) {
+    fn make_room(collection: &mut VecDeque<T, A>, more: usize) {
         collection.reserve(more);
     }
 }
@@ -444,25 +498,25 @@ impl<T: Drop, const N: usize> From<[T; N]> for VecDeque<T> {
     }
 }
 
-impl<T> From<Vec<T>> for VecDeque<T> {
+impl<T, A: Allocator> From<Vec<T, A>> for VecDeque<T, A> {
     ghost from_gives = { λ elements queue. queue ≡ elements };
 
-    fn from(elements: Vec<T>) -> VecDeque<T> {
+    fn from(elements: Vec<T, A>) -> VecDeque<T, A> {
         from_vec(elements)
     }
 }
 
-impl<T: Drop> From<VecDeque<T>> for Vec<T> {
+impl<T, A: Allocator> From<VecDeque<T, A>> for Vec<T, A> {
     ghost from_gives = { λ queue elements. elements ≡ queue };
 
-    fn from(mut queue: VecDeque<T>) -> Vec<T> {
-        let (mut slots, head, len) = queue.take_parts();
+    fn from(queue: VecDeque<T, A>) -> Vec<T, A> {
+        let (mut slots, head, len) = queue.into_parts();
         ring::to_start(slots.as_mut_slice(), head, len);
         slots.into_vec(len)
     }
 }
 
-impl<T> Index<usize> for VecDeque<T> {
+impl<T, A: Allocator> Index<usize> for VecDeque<T, A> {
     type Output = T;
 
     ghost index_gives = { specs.slice.HasAt };
@@ -477,7 +531,7 @@ impl<T> Index<usize> for VecDeque<T> {
     }
 }
 
-impl<T> IndexMut<usize> for VecDeque<T> {
+impl<T, A: Allocator> IndexMut<usize> for VecDeque<T, A> {
     ghost index_mut_gives = {
         λ queue index found last after.
             specs.slice.HasAt queue index found × (after ≡ specs.slot.set queue index last)
@@ -492,19 +546,19 @@ impl<T> IndexMut<usize> for VecDeque<T> {
     }
 }
 
-impl<T> IntoIterator for VecDeque<T> {
+impl<T, A: Allocator> IntoIterator for VecDeque<T, A> {
     type Item = T;
-    type IntoIter = IntoIter<T>;
+    type IntoIter = IntoIter<T, A>;
 
     ghost into_iter_gives = { λ it made. (made ≡ it) × length made < 2 ^ 64 };
 
-    fn into_iter(self) -> IntoIter<T> {
+    fn into_iter(self) -> IntoIter<T, A> {
         let _len = self.len();
         IntoIter::new(self)
     }
 }
 
-impl<'a, T> IntoIterator for &'a VecDeque<T> {
+impl<'a, T, A: Allocator> IntoIterator for &'a VecDeque<T, A> {
     type Item = &'a T;
     type IntoIter = Iter<'a, T>;
 
@@ -515,7 +569,7 @@ impl<'a, T> IntoIterator for &'a VecDeque<T> {
     }
 }
 
-impl<'a, T> IntoIterator for &'a mut VecDeque<T> {
+impl<'a, T, A: Allocator> IntoIterator for &'a mut VecDeque<T, A> {
     type Item = &'a mut T;
     type IntoIter = IterMut<'a, T>;
 
@@ -527,9 +581,11 @@ impl<'a, T> IntoIterator for &'a mut VecDeque<T> {
 }
 
 #[inline]
-fn at_mut<T>(queue: &mut VecDeque<T>, index: usize) -> &mut T
+fn at_mut<T, A: Allocator>(queue: &mut VecDeque<T, A>, index: usize) -> &mut T
     requires { index < length queue.old }
     ensures { specs.slice.LendsAt queue index result }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
 {
     let at = position(queue.slots.capacity(), queue.head, index);
     queue.slots.at_mut(at)
@@ -538,7 +594,7 @@ fn at_mut<T>(queue: &mut VecDeque<T>, index: usize) -> &mut T
 // ---- A queue compares and hashes as a slice of its elements does
 
 #[inline]
-fn at<T>(queue: &VecDeque<T>, index: usize) -> &T
+fn at<T, A: Allocator>(queue: &VecDeque<T, A>, index: usize) -> &T
     requires { index < length queue.now }
     ensures { specs.vec.get_elem? queue.now index ≡ Some result.now }
 {
@@ -549,10 +605,10 @@ fn at<T>(queue: &VecDeque<T>, index: usize) -> &T
 
 type Thirds<'a, T> = (&'a [T], &'a [T], &'a [T]);
 
-impl<T> VecDeque<T> {
+impl<T, A: Allocator> VecDeque<T, A> {
     /// Two queues of one length wrap at different places. This cuts both at both.
     #[inline]
-    pub(crate) fn cut_alike<'a>(&'a self, other: &'a VecDeque<T>) -> (Thirds<'a, T>, Thirds<'a, T>)
+    pub(crate) fn cut_alike<'a>(&'a self, other: &'a VecDeque<T, A>) -> (Thirds<'a, T>, Thirds<'a, T>)
         requires { length self.now ≡ length other.now }
         ensures ours { result.0.0.now ++ (result.0.1.now ++ result.0.2.now) ≡ self.now }
         ensures theirs { result.1.0.now ++ (result.1.1.now ++ result.1.2.now) ≡ other.now }
@@ -578,7 +634,7 @@ impl<T> VecDeque<T> {
     }
 }
 
-impl<T: PartialEq> PartialEq for VecDeque<T> {
+impl<T: PartialEq, A: Allocator> PartialEq for VecDeque<T, A> {
     fn eq(&self, other: &Self) -> bool {
         if self.len() != other.len() {
             return false;
@@ -588,9 +644,9 @@ impl<T: PartialEq> PartialEq for VecDeque<T> {
     }
 }
 
-impl<T: Eq> Eq for VecDeque<T> {}
+impl<T: Eq, A: Allocator> Eq for VecDeque<T, A> {}
 
-impl<T: PartialOrd> PartialOrd for VecDeque<T> {
+impl<T: PartialOrd, A: Allocator> PartialOrd for VecDeque<T, A> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         let (ours, theirs) = (self.len(), other.len());
         let mut index = 0;
@@ -604,7 +660,7 @@ impl<T: PartialOrd> PartialOrd for VecDeque<T> {
     }
 }
 
-impl<T: Ord> Ord for VecDeque<T> {
+impl<T: Ord, A: Allocator> Ord for VecDeque<T, A> {
     fn cmp(&self, other: &Self) -> Ordering {
         let (ours, theirs) = (self.len(), other.len());
         let mut index = 0;
@@ -618,7 +674,7 @@ impl<T: Ord> Ord for VecDeque<T> {
     }
 }
 
-impl<T: Hash> Hash for VecDeque<T> {
+impl<T: Hash, A: Allocator> Hash for VecDeque<T, A> {
     ghost hash = { specs.hash.list T-Hash.hash };
 
     fn hash<H: Hasher>(&self, state: &mut H) {

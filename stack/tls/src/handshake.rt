@@ -1,0 +1,338 @@
+#![dialect(Rust)]
+
+//! The handshake header and the joining of a message that is cut over
+//! records (RFC 9846 section 4 and 5.1).
+//!
+//! A handshake message is a type byte, a three-byte length and that many
+//! bytes. Records carry such messages whole, several in one record, or one
+//! cut into pieces over several records. [`MessageReader`] is where the
+//! fragments of handshake records are put in, and the whole messages come out,
+//! one at a time and with their header, which is the form the transcript hash
+//! needs (section 4.1).
+//!
+//! # Rules kept here
+//!
+//! - No other record type may come between the pieces of one message
+//!   (section 5.1). The caller calls [`MessageReader::at_boundary`] when a
+//!   record of another type arrives, and when keys change: if it is `false`
+//!   the connection is ended with `unexpected_message`.
+//! - A fragment is never empty (see `plaintext`). `feed` refuses one with
+//!   `decode_error`.
+//! - A message longer than the limit that the reader was made with is refused
+//!   as soon as its header is read, with `decode_error`, before any of its body
+//!   is stored.
+//!
+//! # Memory
+//!
+//! The reader holds at most the header and body of one message that is not
+//! complete (at most `4 + max_len` bytes) plus the last fragment (at most 2^14
+//! bytes): the sum is at most `4 + max_len + 2^14`. `feed` refuses new bytes while a whole message is waiting to be
+//! taken, so the buffer cannot grow with what a peer sends: the caller takes
+//! messages out with `next_message` after each `feed` until it returns `None`.
+
+use crate::error::{Error, Result};
+use crate::plaintext::MAX_PLAINTEXT_LEN;
+use crate::reader::{Reader, Writer};
+
+/// The length of a handshake header: type and `uint24` length.
+pub const HEADER_LEN: usize = 4;
+/// The largest value of the length field: 2^24 - 1.
+pub const MAX_MESSAGE_LEN: usize = (1 << 24) - 1;
+
+/// `HandshakeType` values (section 4). Kept as plain numbers: a type that is
+/// not listed is not an error here, because only the state machine knows which
+/// message it expects (an unexpected one is `unexpected_message`, section 4).
+pub mod types {
+    pub const CLIENT_HELLO: u8 = 1;
+    pub const SERVER_HELLO: u8 = 2;
+    pub const NEW_SESSION_TICKET: u8 = 4;
+    pub const END_OF_EARLY_DATA: u8 = 5;
+    pub const ENCRYPTED_EXTENSIONS: u8 = 8;
+    pub const CERTIFICATE: u8 = 11;
+    pub const CERTIFICATE_REQUEST: u8 = 13;
+    pub const CERTIFICATE_VERIFY: u8 = 15;
+    pub const FINISHED: u8 = 20;
+    pub const KEY_UPDATE: u8 = 24;
+    pub const MESSAGE_HASH: u8 = 254;
+}
+
+/// A whole handshake message, header included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    bytes: Vec<u8>,
+}
+
+impl Message {
+    /// The type byte.
+    pub fn msg_type(&self) -> u8 {
+        self.bytes[0]
+    }
+
+    /// The bytes after the header.
+    pub fn body(&self) -> &[u8] {
+        &self.bytes[HEADER_LEN..]
+    }
+
+    /// All the bytes, header first: what is hashed into the transcript.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Splits one whole message into its type and body. `decode_error` if the
+/// header is missing or its length is not exactly what follows.
+pub fn parse_header(message: &[u8]) -> Result<(u8, &[u8])> {
+    let mut r = Reader::new(message);
+    let msg_type = r.u8()?;
+    let body = r.vec24()?;
+    r.finish()?;
+    Ok((msg_type, body))
+}
+
+/// The bytes of a message: header and `body`. `internal_error` if the body
+/// does not fit the three-byte length.
+pub fn write_message(msg_type: u8, body: &[u8]) -> Result<Vec<u8>> {
+    let mut w = Writer::new();
+    w.u8(msg_type);
+    w.u24(body.len())?;
+    w.bytes(body);
+    Ok(w.finish())
+}
+
+/// Joins the fragments of handshake records into whole messages.
+#[derive(Debug)]
+pub struct MessageReader {
+    max_len: usize,
+    buf: Vec<u8>,
+}
+
+impl MessageReader {
+    /// A reader that refuses a message whose body is longer than `max_len`
+    /// (and so any `max_len` above 2^24 - 1 is the same as 2^24 - 1).
+    pub fn new(max_len: usize) -> MessageReader {
+        MessageReader { max_len: max_len.min(MAX_MESSAGE_LEN), buf: Vec::new() }
+    }
+
+    /// The length of the body of the first message, if its header is all there.
+    fn body_len(&self) -> Option<usize> {
+        if self.buf.len() < HEADER_LEN {
+            return None;
+        }
+        Some(((self.buf[1] as usize) << 16) | ((self.buf[2] as usize) << 8) | self.buf[3] as usize)
+    }
+
+    /// Refuses the first message if its header says that it is too long. The
+    /// header is judged as soon as it is complete, before any of the body.
+    fn check_length(&mut self) -> Result<()> {
+        match self.body_len() {
+            Some(n) if n > self.max_len => {
+                self.buf.clear();
+                Err(Error::decode("handshake message longer than this server accepts"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Adds the fragment of a handshake record.
+    ///
+    /// `decode_error` for an empty fragment or a message that is too long;
+    /// `internal_error` if a whole message is still waiting (take it with
+    /// `next_message` first).
+    pub fn feed(&mut self, fragment: &[u8]) -> Result<()> {
+        if fragment.is_empty() {
+            return Err(Error::decode("empty handshake fragment"));
+        }
+        if fragment.len() > MAX_PLAINTEXT_LEN {
+            return Err(Error::internal("a fragment is longer than 2^14 bytes"));
+        }
+        if let Some(n) = self.body_len() {
+            if self.buf.len() >= HEADER_LEN + n {
+                return Err(Error::internal("a whole message was not taken before more bytes were fed"));
+            }
+        }
+        // Complete the header first and judge it, so that no body is stored for
+        // a message that is refused. What follows the header is at most one
+        // fragment, so the buffer stays within `4 + max_len + 2^14` bytes.
+        let (head, rest) = fragment.split_at(fragment.len().min(HEADER_LEN.saturating_sub(self.buf.len())));
+        self.buf.extend_from_slice(head);
+        self.check_length()?;
+        self.buf.extend_from_slice(rest);
+        Ok(())
+    }
+
+    /// The first whole message, if one has arrived. `decode_error` if the
+    /// header of the next one says that it is too long.
+    pub fn next_message(&mut self) -> Result<Option<Message>> {
+        self.check_length()?;
+        let n = match self.body_len() {
+            Some(n) => HEADER_LEN + n,
+            None => return Ok(None),
+        };
+        if self.buf.len() < n {
+            return Ok(None);
+        }
+        let rest = self.buf.split_off(n);
+        let bytes = std::mem::replace(&mut self.buf, rest);
+        Ok(Some(Message { bytes }))
+    }
+
+    /// True if nothing of a message is waiting: the stream is at a message
+    /// boundary, so a record of another type or a change of keys may follow
+    /// (section 5.1).
+    pub fn at_boundary(&self) -> bool {
+        self.buf.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AlertDescription as A;
+
+    #[test]
+    fn the_types_and_the_largest_length_are_those_of_section_4() {
+        let all = [
+            (types::CLIENT_HELLO, 1), (types::SERVER_HELLO, 2), (types::NEW_SESSION_TICKET, 4),
+            (types::END_OF_EARLY_DATA, 5), (types::ENCRYPTED_EXTENSIONS, 8), (types::CERTIFICATE, 11),
+            (types::CERTIFICATE_REQUEST, 13), (types::CERTIFICATE_VERIFY, 15), (types::FINISHED, 20),
+            (types::KEY_UPDATE, 24), (types::MESSAGE_HASH, 254),
+        ];
+        for (got, want) in all {
+            assert_eq!(got, want);
+        }
+        assert_eq!(MAX_MESSAGE_LEN, 16_777_215);
+    }
+
+    fn msg(ty: u8, body: &[u8]) -> Vec<u8> {
+        write_message(ty, body).unwrap()
+    }
+
+    fn drain(r: &mut MessageReader) -> Vec<Message> {
+        let mut out = Vec::new();
+        while let Some(m) = r.next_message().unwrap() {
+            out.push(m);
+        }
+        out
+    }
+
+    #[test]
+    fn a_header_is_a_type_and_a_24_bit_length() {
+        assert_eq!(msg(1, &[9, 9]), [1, 0, 0, 2, 9, 9]);
+        assert_eq!(msg(20, &[]), [20, 0, 0, 0]);
+        assert_eq!(parse_header(&[1, 0, 0, 2, 9, 9]).unwrap(), (1, &[9u8, 9][..]));
+        assert_eq!(parse_header(&[20, 0, 0, 0]).unwrap(), (20, &[][..]));
+        let long = msg(11, &vec![0; 70_000]);
+        assert_eq!(&long[..4], [11, 1, 0x11, 0x70]);
+        assert_eq!(parse_header(&long).unwrap().1.len(), 70_000);
+    }
+
+    #[test]
+    fn a_header_that_does_not_match_its_bytes_is_refused() {
+        for bad in [&[][..], &[1], &[1, 0, 0], &[1, 0, 0, 2, 9], &[1, 0, 0, 2, 9, 9, 9], &[1, 0xff, 0xff, 0xff]] {
+            assert_eq!(parse_header(bad).unwrap_err().alert(), A::DecodeError, "{bad:?}");
+        }
+        assert!(write_message(1, &vec![0; MAX_MESSAGE_LEN + 1]).is_err());
+    }
+
+    #[test]
+    fn a_message_cut_at_every_place_is_joined() {
+        let m = msg(2, &(0..40u8).collect::<Vec<_>>());
+        for cut in 1..m.len() {
+            let mut r = MessageReader::new(1000);
+            r.feed(&m[..cut]).unwrap();
+            assert!(drain(&mut r).is_empty(), "cut {cut}");
+            assert!(!r.at_boundary(), "cut {cut}");
+            r.feed(&m[cut..]).unwrap();
+            let got = drain(&mut r);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].as_bytes(), m);
+            assert!(r.at_boundary());
+        }
+    }
+
+    #[test]
+    fn a_message_one_byte_at_a_time_is_joined() {
+        let m = msg(11, &vec![5; 300]);
+        let mut r = MessageReader::new(1000);
+        for (i, b) in m.iter().enumerate() {
+            r.feed(&[*b]).unwrap();
+            assert_eq!(r.next_message().unwrap().is_some(), i + 1 == m.len());
+        }
+        assert!(r.at_boundary());
+    }
+
+    #[test]
+    fn several_messages_in_one_fragment_come_out_one_by_one() {
+        let a = msg(8, &[1, 2, 3]);
+        let b = msg(11, &[]);
+        let c = msg(15, &[7; 10]);
+        let mut all = a.clone();
+        all.extend_from_slice(&b);
+        all.extend_from_slice(&c);
+        let mut r = MessageReader::new(100);
+        r.feed(&all).unwrap();
+        let got = drain(&mut r);
+        assert_eq!(got.iter().map(|m| m.msg_type()).collect::<Vec<_>>(), [8, 11, 15]);
+        assert_eq!(got[0].body(), [1, 2, 3]);
+        assert_eq!(got[1].body(), []);
+        assert_eq!(got[2].as_bytes(), c);
+        assert!(r.at_boundary());
+        // the end of one message and the start of the next in the same fragment
+        let mut r = MessageReader::new(100);
+        let mut split_at = a.clone();
+        split_at.extend_from_slice(&c[..2]);
+        r.feed(&split_at).unwrap();
+        assert_eq!(drain(&mut r).len(), 1);
+        r.feed(&c[2..]).unwrap();
+        assert_eq!(drain(&mut r)[0].as_bytes(), c);
+    }
+
+    #[test]
+    fn a_message_longer_than_the_limit_is_refused_at_its_header() {
+        let mut r = MessageReader::new(10);
+        assert!(r.feed(&msg(1, &[0; 10])).is_ok());
+        assert_eq!(drain(&mut r).len(), 1);
+        // the header alone is enough to refuse: no body has arrived
+        let e = r.feed(&[1, 0, 0, 11]).unwrap_err();
+        assert_eq!(e.alert(), A::DecodeError);
+        assert!(r.at_boundary());
+        // the largest length the field can say
+        let e = MessageReader::new(10).feed(&[1, 0xff, 0xff, 0xff]).unwrap_err();
+        assert_eq!(e.alert(), A::DecodeError);
+        // a limit above the field's range is the field's range
+        let mut r = MessageReader::new(usize::MAX);
+        r.feed(&[1, 0xff, 0xff, 0xff]).unwrap();
+        assert!(r.next_message().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_buffer_holds_at_most_one_message_and_a_fragment() {
+        // a peer that sends a header for 100 bytes and then 99 more fragments of 1 byte
+        // cannot make the reader hold more than the one message
+        let mut r = MessageReader::new(100);
+        r.feed(&[1, 0, 0, 100]).unwrap();
+        for _ in 0..99 {
+            r.feed(&[0]).unwrap();
+            assert!(r.buf.len() <= HEADER_LEN + 100);
+        }
+        r.feed(&[0]).unwrap();
+        assert_eq!(r.buf.len(), HEADER_LEN + 100);
+        // a whole message that is not taken stops further input
+        assert_eq!(r.feed(&[0]).unwrap_err().alert(), A::InternalError);
+        assert_eq!(drain(&mut r).len(), 1);
+        r.feed(&[1, 0, 0, 0]).unwrap();
+        assert_eq!(drain(&mut r).len(), 1);
+    }
+
+    #[test]
+    fn an_empty_fragment_is_refused() {
+        assert_eq!(MessageReader::new(10).feed(&[]).unwrap_err().alert(), A::DecodeError);
+    }
+
+    #[test]
+    fn a_zero_length_message_is_a_message() {
+        let mut r = MessageReader::new(0);
+        r.feed(&[20, 0, 0, 0]).unwrap();
+        assert_eq!(drain(&mut r)[0].body(), []);
+    }
+}

@@ -1,1 +1,0 @@
-../../../../third_party/rust/tests/dialect/scopes/src/bodies.rs

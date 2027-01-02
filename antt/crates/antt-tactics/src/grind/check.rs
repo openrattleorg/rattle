@@ -727,6 +727,10 @@ impl<'t, 'c, 'a, 'h> Trial<'t, 'c, 'a, 'h> {
             Some(Hint::Nth(k)) => Int::from(i128::from(k)),
             Some(Hint::Term(n)) if let Some(it) = self.s.told_value(n) => it,
             _ if self.is(LEAST) => Int::ZERO,
+            Some(Hint::Term(n)) if let Some(it) = self.a_free_place(n) => {
+                self.chosen |= LEAST;
+                it
+            }
             Some(Hint::Term(n)) if self.powers || self.is_recurred_on(n) => {
                 (self.chosen, self.small) = (self.chosen | LEAST, self.small + 1);
                 Int::from(self.small - 1)
@@ -745,6 +749,28 @@ impl<'t, 'c, 'a, 'h> Trial<'t, 'c, 'a, 'h> {
     fn is_recurred_on(&mut self, n: N) -> bool {
         let (all, s) = (self.s.users(n), &mut *self.s);
         (all.into_iter()).any(|it| s.recurs_on_a_number(it).is_some_and(|on| s.same(on, n)))
+    }
+
+    /// Where the case tells what a list has at this unknown place: the first place of which no other such call on the list tells.
+    fn a_free_place(&mut self, n: N) -> Option<Int> {
+        let s = &mut *self.s;
+        let (call, k) = s.users(n).into_iter().find_map(|it| {
+            let (head, args) = s.spine(it);
+            let k = args.iter().position(|&arg| s.same(arg, n))?;
+            (matches!(s.head(head), Head::Elim(_)) && s.form(it).is_some()).then_some((head, k))
+        })?;
+        let ty = s.type_head(s.kid(call, 0));
+        s.as_lists(ty)?;
+        let mut taken = Vec::new();
+        for it in s.equal.seen.so_far() {
+            let (head, args) = s.spine(it);
+            if s.same(head, call) && k < args.len() {
+                taken.extend(s.told_value(args[k]));
+            }
+        }
+        (0..=LONGEST as i128)
+            .map(Int::from)
+            .find(|it| !taken.contains(it))
     }
 
     fn is_compared(&self, n: N) -> bool {
@@ -905,6 +931,23 @@ impl<'t, 'c, 'a, 'h> Trial<'t, 'c, 'a, 'h> {
         found
     }
 
+    /// The value, and the fields of its constructor, each with its type: a call that may find no element gives `some` of one.
+    fn within(&mut self, v: Val, ty: Val) -> Vec<(Val, Val)> {
+        let mut all = vec![(v, ty)];
+        let (value, ty) = (self.force(v), self.force(ty));
+        if let View::Con(c, fields) = self.s.view(value)
+            && matches!(self.s.view(ty), View::Data(..))
+            && !self.is_a_number(ty)
+        {
+            let (at, fields) = (self.s.tc.m.con_ref(c).at, Vec::from_iter(fields.iter()));
+            for (k, &field) in fields.iter().enumerate() {
+                let its = self.s.tc.m.entry_type(ty, at, k, |_, j| fields[j]);
+                all.push((field, its));
+            }
+        }
+        all
+    }
+
     /// A list at which the calls on it have the values that the case tells, if it tells any.
     fn a_list(&mut self, ty: Val, n: N) -> Option<Tm> {
         let (end, more, rest) = self.s.as_lists(ty).filter(|_| !self.is(LEAST))?;
@@ -955,26 +998,27 @@ impl<'t, 'c, 'a, 'h> Trial<'t, 'c, 'a, 'h> {
             let mut left = missed(self, list);
             // (an element that a call reads is put at the first place where that mends the call)
             while let Some(&(_, wanted, its)) = left.first() {
-                let fits = (0..link.len()).filter(|&k| k != rest).find(|&k| {
-                    let field = self
-                        .s
-                        .tc
-                        .m
-                        .entry_type(ty, at, k, |m, j| m.later_in(self.empty.env, link[j]));
-                    self.s.tc.m.conv_ty(0, field, its)
-                });
-                let mended = fits.and_then(|k| {
-                    let element = quoted(self.s.tc.m, self.empty, wanted, its)?;
-                    (0..length)
-                        .filter(|&j| links[j][k] == link[k])
-                        .find_map(|j| {
-                            let mut new = links.clone();
-                            new[j][k] = element;
-                            let it = of_links(self, &new);
-                            let now = missed(self, it);
-                            (now.len() < left.len()).then_some((new, it, now))
-                        })
-                });
+                let mended =
+                    self.within(wanted, its)
+                        .into_iter()
+                        .find_map(|(part, its)| {
+                            let k = (0..link.len()).filter(|&k| k != rest).find(|&k| {
+                                let field = self.s.tc.m.entry_type(ty, at, k, |m, j| {
+                                    m.later_in(self.empty.env, link[j])
+                                });
+                                self.s.tc.m.conv_ty(0, field, its)
+                            })?;
+                            let element = quoted(self.s.tc.m, self.empty, part, its)?;
+                            (0..length)
+                                .filter(|&j| links[j][k] == link[k])
+                                .find_map(|j| {
+                                    let mut new = links.clone();
+                                    new[j][k] = element;
+                                    let it = of_links(self, &new);
+                                    let now = missed(self, it);
+                                    (now.len() < left.len()).then_some((new, it, now))
+                                })
+                        });
                 let Some(it) = mended else { break };
                 (links, list, left) = it;
             }

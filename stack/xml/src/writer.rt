@@ -1,0 +1,229 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{
+    character, name, Attribute, Error, ErrorKind, Event,
+    MAX_ATTRIBUTES, MAX_BYTES, MAX_DEPTH, MAX_EVENT_BYTES, MAX_NAME_BYTES,
+};
+
+/// Writes one document to a bounded UTF-8 string without a DTD.
+/// If an event is refused, it leaves the writer unchanged.
+#[derive(Default)]
+pub struct Writer {
+    output: String,
+    open: Vec<String>,
+    root_seen: bool,
+    text_bytes: usize,
+}
+
+impl Writer {
+    /// Starts a document with no output or open element.
+    pub fn new() -> Writer {
+        Writer::default()
+    }
+
+    /// Places a refusal at the length of the unchanged output.
+    fn error(&self, kind: ErrorKind) -> Error {
+        Error { kind, offset: self.output.len() }
+    }
+
+    /// Writes a start tag and remembers the name of its element.
+    pub fn start(&mut self, tag: &str, attributes: &[Attribute]) -> Result<(), Error> {
+        self.element(tag, attributes, false)
+    }
+
+    /// Writes an element with no children or text.
+    pub fn empty(&mut self, tag: &str, attributes: &[Attribute]) -> Result<(), Error> {
+        self.element(tag, attributes, true)
+    }
+
+    /// Validates and stages a whole tag before changing the output or element stack.
+    fn element(&mut self, tag: &str, attributes: &[Attribute], empty: bool) -> Result<(), Error> {
+        if self.open.len() == MAX_DEPTH || attributes.len() > MAX_ATTRIBUTES {
+            return Err(self.error(ErrorKind::Limit));
+        }
+        if self.root_seen && self.open.is_empty() {
+            return Err(self.error(ErrorKind::MultipleRoots));
+        }
+        let mut piece = String::new();
+        piece.push('<');
+        let result = write_start(&mut piece, tag, attributes, empty);
+        result.map_err(|kind| self.error(kind))?;
+        self.append(&piece, false)?;
+        self.root_seen = true;
+        if !empty {
+            self.open.push(tag.to_string());
+        }
+        Ok(())
+    }
+
+    /// Checks the whole output and adjacent text span before appending staged bytes.
+    fn append(&mut self, piece: &str, text: bool) -> Result<(), Error> {
+        if piece.len() > MAX_BYTES - self.output.len()
+            || (text && piece.len() > MAX_EVENT_BYTES - self.text_bytes)
+        {
+            return Err(self.error(ErrorKind::Limit));
+        }
+        self.output.push_str(piece);
+        self.text_bytes = if text { self.text_bytes + piece.len() } else { 0 };
+        Ok(())
+    }
+
+    /// Closes the innermost open element. Refuses any other name.
+    pub fn end(&mut self, tag: &str) -> Result<(), Error> {
+        match self.open.last() {
+            Some(last) if last == tag => {}
+            _ => return Err(self.error(ErrorKind::MismatchedEnd)),
+        }
+        let mut piece = String::from("</");
+        piece.push_str(tag);
+        piece.push('>');
+        self.append(&piece, false)?;
+        self.open.pop();
+        Ok(())
+    }
+
+    /// Escapes and writes character data inside the current element.
+    pub fn text(&mut self, text: &str) -> Result<(), Error> {
+        if self.open.is_empty() {
+            return Err(self.error(ErrorKind::TextOutsideRoot));
+        }
+        let mut piece = String::new();
+        escaped(&mut piece, text, false).map_err(|kind| self.error(kind))?;
+        self.append(&piece, true)
+    }
+
+    /// Writes a comment. XML forbids a double hyphen or a final hyphen.
+    pub fn comment(&mut self, comment: &str) -> Result<(), Error> {
+        if comment.len() > MAX_EVENT_BYTES - 7 {
+            return Err(self.error(ErrorKind::Limit));
+        }
+        if comment.contains("--") || comment.ends_with('-') {
+            return Err(self.error(ErrorKind::InvalidMarkup));
+        }
+        literal(comment).map_err(|kind| self.error(kind))?;
+        let mut piece = String::from("<!--");
+        piece.push_str(comment);
+        piece.push_str("-->");
+        self.append(&piece, false)
+    }
+
+    /// Writes a processing instruction, never an XML or DTD declaration.
+    pub fn processing_instruction(&mut self, target: &str, data: &str) -> Result<(), Error> {
+        let mut piece = String::from("<?");
+        write_name(&mut piece, target).map_err(|kind| self.error(kind))?;
+        if data.len() > MAX_EVENT_BYTES - piece.len() - 3 {
+            return Err(self.error(ErrorKind::Limit));
+        }
+        if target.eq_ignore_ascii_case("xml") || data.contains("?>") {
+            return Err(self.error(ErrorKind::InvalidMarkup));
+        }
+        literal(data).map_err(|kind| self.error(kind))?;
+        if !data.is_empty() {
+            piece.push(' ');
+            piece.push_str(data);
+        }
+        piece.push_str("?>");
+        self.append(&piece, false)
+    }
+
+    /// Writes an event in the reader's format. Text is escaped even if it
+    /// came from a CDATA section. Escaping and joining adjacent text events
+    /// may make an event exceed the output limits.
+    pub fn write_event(&mut self, event: &Event) -> Result<(), Error> {
+        match event {
+            Event::Start { name, attributes, empty } => self.element(name, attributes, *empty),
+            Event::End(name) => self.end(name),
+            Event::Text(text) => self.text(text),
+            Event::Comment(comment) => self.comment(comment),
+            Event::ProcessingInstruction { target, data } => self.processing_instruction(target, data),
+        }
+    }
+
+    /// Returns the document only after its single root has been closed.
+    pub fn finish(self) -> Result<String, Error> {
+        if !self.open.is_empty() {
+            return Err(self.error(ErrorKind::UnexpectedEnd));
+        }
+        if !self.root_seen {
+            return Err(self.error(ErrorKind::MissingRoot));
+        }
+        Ok(self.output)
+    }
+}
+
+/// Adds fixed syntax or escaped text within the event's byte limit.
+fn block(piece: &mut String, text: &str) -> Result<(), ErrorKind> {
+    if text.len() > MAX_EVENT_BYTES - piece.len() {
+        return Err(ErrorKind::Limit);
+    }
+    piece.push_str(text);
+    Ok(())
+}
+
+/// Checks the length and grammar of a markup name before appending it.
+fn write_name(piece: &mut String, text: &str) -> Result<(), ErrorKind> {
+    if text.len() > MAX_NAME_BYTES {
+        return Err(ErrorKind::Limit);
+    }
+    if !name(text) {
+        return Err(ErrorKind::InvalidName);
+    }
+    block(piece, text)
+}
+
+/// Serializes one start tag with attributes in caller order and no repeated name.
+fn write_start(
+    piece: &mut String, tag: &str, attributes: &[Attribute], empty: bool,
+) -> Result<(), ErrorKind> {
+    write_name(piece, tag)?;
+    let mut keys: Vec<&str> = Vec::new();
+    for attribute in attributes {
+        if keys.contains(&attribute.name.as_str()) {
+            return Err(ErrorKind::DuplicateAttribute);
+        }
+        block(piece, " ")?;
+        write_name(piece, &attribute.name)?;
+        block(piece, "=\"")?;
+        escaped(piece, &attribute.value, true)?;
+        block(piece, "\"")?;
+        keys.push(&attribute.name);
+    }
+    block(piece, if empty { "/>" } else { ">" })
+}
+
+/// Checks text in a comment or instruction, where CR cannot be escaped.
+fn literal(text: &str) -> Result<(), ErrorKind> {
+    if text.chars().any(|c| !character(c) || c == '\r') {
+        return Err(ErrorKind::InvalidCharacter);
+    }
+    Ok(())
+}
+
+/// Escapes character data, preserving literal attribute whitespace with references.
+fn escaped(piece: &mut String, text: &str, attribute: bool) -> Result<(), ErrorKind> {
+    for c in text.chars() {
+        if !character(c) {
+            return Err(ErrorKind::InvalidCharacter);
+        }
+        let replacement = match c {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' if attribute => "&quot;",
+            '\'' if attribute => "&apos;",
+            '\t' if attribute => "&#9;",
+            '\n' if attribute => "&#10;",
+            '\r' => "&#13;",
+            _ => {
+                if c.len_utf8() > MAX_EVENT_BYTES - piece.len() {
+                    return Err(ErrorKind::Limit);
+                }
+                piece.push(c);
+                continue;
+            }
+        };
+        block(piece, replacement)?;
+    }
+    Ok(())
+}

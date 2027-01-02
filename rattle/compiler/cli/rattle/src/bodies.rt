@@ -92,12 +92,19 @@ pub fn object(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     disk::check_unwinding(first, &versions, arguments.unwinds)?;
 
     let crates = if arguments.is_whole_program {
-        // The object has every crate, so it depends on no other.
-        let taken = std::mem::replace(
-            &mut versions,
-            Versions::with_unwinding(arguments.unwinds),
-        );
-        vec![as_one(arguments, taken, own, rest)?]
+        // The object has all of these crates, so it depends only on those with an object of their own. It has
+        // the first one's name, for a message.
+        let joined = versions.of_encoded("joined", &[]);
+        let taken = std::mem::replace(&mut versions, joined);
+        let (mut all, mut below) = (vec![taken], Vec::new());
+        'below: for path in &arguments.bodies {
+            let (read, bodies) = read_below(path, &mut versions, arguments.limits)?;
+            all.push(read);
+            below.push(bodies);
+        }
+        let mut crates = vec![as_one(arguments, all, own, rest)?];
+        crates.append(&mut below);
+        crates
     } else if let Level::O3 = arguments.level() {
         with_whole(own, rest, &mut versions, arguments.limits)?
     } else {
@@ -268,24 +275,36 @@ fn with_whole(
 ) -> Result<Vec<Bodies>, String> {
     let mut crates = vec![own];
     for path in below {
-        let (read, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
-        disk::check_unwinding(path, &read, versions.unwinds())?;
-        versions.add_dependency(&read);
-        crates.push(bodies);
+        crates.push(read_below(path, versions, limits)?.1);
     }
     Ok(crates)
 }
 
-/// One crate, with all that `main` or foreign code can reach.
+/// All the bodies of a crate that has an object of its own.
+#[never_panics]
+#[unconfined]
+fn read_below(
+    path: &str,
+    versions: &mut Versions,
+    limits: CompilationConfig,
+) -> Result<(Versions, Bodies), String> {
+    let (read, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
+    disk::check_unwinding(path, &read, versions.unwinds())?;
+    versions.add_dependency(&read);
+    Ok((read, bodies))
+}
+
+/// One crate, with all that `main` or foreign code can reach. `all` has the versions of the first one and of
+/// those that aren't joined.
 #[never_panics]
 #[unconfined]
 fn as_one(
     arguments: &Arguments<'_>,
-    versions: Versions,
+    mut all: Vec<Versions>,
     own: Bodies,
     others: &[&str],
 ) -> Result<Bodies, String> {
-    let (mut all, mut crates) = (vec![versions], vec![own]);
+    let mut crates = vec![own];
     'paths: for path in others {
         let (versions, bodies) = read_own(path, arguments.limits)?;
         all.push(versions);

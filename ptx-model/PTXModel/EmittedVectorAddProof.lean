@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 module
 
+public import PTXModel.Elementwise
 public import PTXModel.EmittedVectorAdd
 
 /-!
@@ -42,17 +43,11 @@ def action (l : Launch) (g t : Nat) (s : Thread) : Option Act :=
   code[s.pc]? >>= exec valuesBytes (l.env g t) s
 
 /-- One thread run alone against a memory that nothing writes. -/
-def soloStep (l : Launch) (m : Mem) (g t : Nat) (s : Thread) : Option Thread :=
-  if s.done then some s else
-  match action l g t s with
-  | some (.next s') => some s'
-  | some (.load x k) => some (k (m x))
-  | some (.store _ _ s') => some s'
-  | none => none
+abbrev soloStep (l : Launch) (m : Mem) (g t : Nat) (s : Thread) : Option Thread :=
+  Scheduler.soloStep (action l) m g t s
 
-def solo (l : Launch) (m : Mem) (g t : Nat) : Nat → Option Thread
-  | 0 => some Thread.start
-  | k + 1 => solo l m g t k >>= soloStep l m g t
+abbrev solo (l : Launch) (m : Mem) (g t : Nat) : Nat → Option Thread :=
+  Scheduler.solo (action l) m g t
 
 /-- What may happen at step `k` of a thread. -/
 def Fine (l : Launch) (m : Mem) (g t k : Nat) (s : Thread) : Prop :=
@@ -83,8 +78,8 @@ theorem trace_past (l : Launch) (m : Mem) (g t : Nat) (h : (l.index g t).ult l.n
       k = 9 ∨ k = 10 ∨ k = 11 ∨ k = 12 ∨ k = 13 ∨ k = 14 ∨ k = 15 ∨ k = 16 ∨ k = 17 ∨ k = 18 ∨ k = 19 ∨ k = 20 ∨
       k = 21 ∨ k = 22 ∨ k = 23 := by omega
   all_goals
-    simp [solo, soloStep, action, Fine, code, exec, set, plus, isCell, valuesBytes, Launch.env, Launch.index,
-      Env.special, Thread.start, cell, h']
+    simp [solo, Scheduler.solo, Scheduler.soloStep, action, Fine, code, exec, set, plus, isCell, valuesBytes,
+      Launch.env, Launch.index, Env.special, Thread.start, cell, h']
 
 set_option maxHeartbeats 8000000 in
 theorem trace_in (l : Launch) (m : Mem) (g t : Nat) (h : (l.index g t).ult l.n = true) (k : Nat) (hk : k ≤ 45) :
@@ -100,8 +95,8 @@ theorem trace_in (l : Launch) (m : Mem) (g t : Nat) (h : (l.index g t).ult l.n =
       k = 25 ∨ k = 26 ∨ k = 27 ∨ k = 28 ∨ k = 29 ∨ k = 30 ∨ k = 31 ∨ k = 32 ∨ k = 33 ∨ k = 34 ∨ k = 35 ∨ k =
       36 ∨ k = 37 ∨ k = 38 ∨ k = 39 ∨ k = 40 ∨ k = 41 ∨ k = 42 ∨ k = 43 ∨ k = 44 ∨ k = 45 := by omega
   all_goals
-    simp [solo, soloStep, action, Fine, code, exec, set, plus, number, isCell, valuesBytes, Launch.env, Launch.index,
-      Env.special, Thread.start, cell, h']
+    simp [solo, Scheduler.solo, Scheduler.soloStep, action, Fine, code, exec, set, plus, number, isCell,
+      valuesBytes, Launch.env, Launch.index, Env.special, Thread.start, cell, h']
 
 theorem trace (l : Launch) (m : Mem) (g t k : Nat) (hk : k ≤ length l g t) : Trace l m g t k := by
   cases h : (l.index g t).ult l.n
@@ -213,9 +208,10 @@ theorem step_inv (l : Launch) (m : Mem) (valid : BitVec 64 → Bool) (sep : Sepa
     omega
   obtain ⟨s1, hs1, -, -⟩ := trace l m g t (k g t + 1) hlt
   have hstep : soloStep l m g t (c.threads g t) = some s1 := by
-    have : solo l m g t (k g t + 1) = soloStep l m g t (c.threads g t) := by
-      simp [solo, inv.thread g t]
-    rw [← this]; exact hs1
+    have oneTurn := hs1
+    change (solo l m g t (k g t) >>= soloStep l m g t) = some s1 at oneTurn
+    rw [inv.thread g t] at oneTurn
+    exact oneTurn
   let k' := update k g t (k g t + 1)
   have hk'same : k' g t = k g t + 1 := by simp [k', update]
   have hk'other : ∀ g' t', ¬ (g' = g ∧ t' = t) → k' g' t' = k g' t' := fun g' t' h => by simp [k', update, h]
@@ -260,8 +256,7 @@ theorem step_inv (l : Launch) (m : Mem) (valid : BitVec 64 → Bool) (sep : Sepa
   unfold Fine at hfine
   rcases hfine with h | hfine
   · exact absurd h hdone
-  unfold soloStep at hstep
-  simp only [hdone', Bool.false_eq_true, if_false] at hstep
+  simp only [soloStep, Scheduler.soloStep, hdone', Bool.false_eq_true, if_false] at hstep
   cases hact : action l g t (c.threads g t) with
   | none => simp [hact] at hfine
   | some act =>

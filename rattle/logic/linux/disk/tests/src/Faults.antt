@@ -1,0 +1,71 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Programs that replace a file and are wrong. Each has a crash that leaves neither the old bytes nor
+-- the new ones.
+
+from RattleDisk.Disk use
+    Action, AfterCrash, AtEveryPoint, Bytes, Disk, create, read, rename, run, sync_file,
+    sync_folder, write
+from RattleDisk.Lemmas use
+    all_may_be_lost, all_may_stay, at_a_point, crash_with_all, crash_with_names, crash_with_none,
+    only_names_may_stay
+from RattleDiskTests.Losses use start
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub OldOrNewBytes : Disk → Type 0
+OldOrNewBytes disk = (read disk 0 [ 1 ] ≡ some [ 7 ]) ⊎ (read disk 0 [ 1 ] ≡ some [ 8, 9 ])
+
+abbrev pub IsSafe : List Action → Type 0
+IsSafe actions = AtEveryPoint (AfterCrash OldOrNewBytes) start actions
+
+-- Neither: the name is there, and its file is empty.
+empty_is_neither :
+    (it : Option Bytes) → it ≡ some [] → ((it ≡ some [ 7 ]) ⊎ (it ≡ some [ 8, 9 ])) → ⊥
+empty_is_neither it empty = grind
+
+abbrev pub no_fsync : List Action
+no_fsync = [ create 0 [ 2 ], write 1 0 [ 8, 9 ], rename 0 [ 2 ] [ 1 ], sync_folder 0 ]
+
+pub no_fsync_is_unsafe : IsSafe no_fsync → ⊥
+unfolding crash_with_none
+no_fsync_is_unsafe safe = empty_is_neither _ refl (
+    at_a_point (AfterCrash OldOrNewBytes) start no_fsync [] safe _
+      (all_may_be_lost (run start no_fsync)))
+
+abbrev pub rename_first : List Action
+rename_first =
+    [ create 0 [ 2 ], rename 0 [ 2 ] [ 1 ], write 1 0 [ 8, 9 ], sync_file 1, sync_folder 0 ]
+
+pub rename_first_is_unsafe : IsSafe rename_first → ⊥
+unfolding crash_with_all
+rename_first_is_unsafe safe =
+    let before : List Action = [ create 0 [ 2 ], rename 0 [ 2 ] [ 1 ] ] in
+    empty_is_neither _ refl (
+      at_a_point (AfterCrash OldOrNewBytes) start before
+        [ write 1 0 [ 8, 9 ], sync_file 1, sync_folder 0 ] safe _ (all_may_stay (run start before)))
+
+abbrev pub fsync_of_another : List Action
+fsync_of_another =
+    [ create 0 [ 2 ], write 1 0 [ 8, 9 ], sync_file 0, rename 0 [ 2 ] [ 1 ], sync_folder 0 ]
+
+pub fsync_of_another_is_unsafe : IsSafe fsync_of_another → ⊥
+unfolding crash_with_none
+fsync_of_another_is_unsafe safe = empty_is_neither _ refl (
+    at_a_point (AfterCrash OldOrNewBytes) start fsync_of_another [] safe _
+      (all_may_be_lost (run start fsync_of_another)))
+
+abbrev pub fsync_after_rename : List Action
+fsync_after_rename =
+    [ create 0 [ 2 ], write 1 0 [ 8, 9 ], rename 0 [ 2 ] [ 1 ], sync_file 1, sync_folder 0 ]
+
+pub fsync_after_rename_is_unsafe : IsSafe fsync_after_rename → ⊥
+unfolding crash_with_names
+fsync_after_rename_is_unsafe safe =
+    let before : List Action = [ create 0 [ 2 ], write 1 0 [ 8, 9 ], rename 0 [ 2 ] [ 1 ] ] in
+    empty_is_neither _ refl (
+      at_a_point (AfterCrash OldOrNewBytes) start before [ sync_file 1, sync_folder 0 ] safe _
+        (only_names_may_stay (run start before)))

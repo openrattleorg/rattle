@@ -1,0 +1,77 @@
+// Copyright 2026 The Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::backtrace::{Backtrace, BacktraceStatus};
+use std::hint::black_box;
+use std::thread;
+
+trait Shape {
+    fn show(&self) -> usize;
+}
+
+struct Square;
+
+impl Shape for Square {
+    #[inline(never)]
+    fn show(&self) -> usize {
+        print!("{}", Backtrace::force_capture());
+        0
+    }
+}
+
+#[inline(never)]
+fn through_object(shape: &dyn Shape) -> usize {
+    shape.show() + 1
+}
+
+#[inline(never)]
+fn generic<T: AsRef<str>>(text: T) -> usize {
+    through_object(&Square) + text.as_ref().len()
+}
+
+#[inline(never)]
+fn outer() -> usize {
+    (|| generic("four"))() + 1
+}
+
+/// What an earlier call left in the stack must not be taken for one that is still running.
+#[inline(never)]
+fn down(depth: usize, junk: u64) -> usize {
+    let cells = [junk ^ depth as u64; 6];
+    let count = if depth == 0 {
+        let trace = Backtrace::force_capture();
+        assert_eq!(trace.status(), BacktraceStatus::Captured);
+        let text = trace.to_string();
+        assert!(!text.contains("can't be told"), "{text}");
+        text.lines().filter(|line| line.ends_with(": backtrace_frames::down")).count()
+    } else {
+        down(depth - 1, junk + 1)
+    };
+    black_box(&cells);
+    count
+}
+
+fn all_depths() -> bool {
+    (0..60).all(|depth| down(depth, 7) == depth + 1) && (0..60).rev().all(|depth| down(depth, 9) == depth + 1)
+}
+
+fn main() {
+    println!("{}", outer());
+    println!("{} {}", all_depths(), thread::spawn(all_depths).join().unwrap());
+
+    println!("in a thread:");
+    thread::spawn(|| through_object(&Square)).join().unwrap();
+
+    let mut numbers = [2, 1];
+    numbers.sort_by(|one, other| {
+        let text = Backtrace::force_capture().to_string();
+        assert!(text.contains("::sort"), "{text}");
+        assert!(text.contains(": backtrace_frames::main\n"), "{text}");
+        one.cmp(other)
+    });
+
+    let asked = Backtrace::capture();
+    println!("{asked:?}\n{asked}{}", Backtrace::disabled());
+}

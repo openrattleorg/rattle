@@ -1,0 +1,402 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Compiles programs that add two words and test for the carry by the flat backend, into the folder
+//! that the argument names. Some compare a complement before the sum, and some the sum itself. One
+//! aborts unless each result is what this program works out. It also prints how many comparisons,
+//! complements and sums each has.
+
+use base::ItemId;
+use layout::Layouts;
+use mir::BinaryOp::{Add, BitXor, Eq, Ge, Gt, Le, Lt, Mul, Sub};
+use mir::Mode::Wrapping;
+use mir::Operand::{Constant, Copy};
+use mir::{
+    AbortKind, BinaryOp, BodyBuf, Entry, Function, FunctionRef, Generics, IntTy, List, Operand,
+    PackedFunction, Rvalue, Statement, Ty, UnaryOp,
+};
+use test_programs::{Backend, Fixed, Program, executable, save};
+use x64_backend::{Compiled, Signatures};
+
+const BYTE: Ty = Ty::Int(IntTy::U8);
+
+const VALUES: [u64; 9] = [
+    0,
+    1,
+    0x7F,
+    0xFFFF,
+    0x8000_0000,
+    0xFFFF_FFFE,
+    0xFFFF_FFFF,
+    1 << 63,
+    u64::MAX,
+];
+
+/// What a sum with a carry gives instead.
+const CARRIED: u64 = 77;
+
+const FLAG: u32 = 3;
+
+const SUM: u32 = 4;
+
+/// What follows the test.
+#[derive(Clone, Copy)]
+enum Then {
+    /// The sum, in this order.
+    Sum(u32, u32),
+    /// Nothing but its answer.
+    Answer,
+    /// The complement, which is used once more.
+    Complement,
+}
+
+/// A name, the type, which parameter has its complement taken, whether that is on the left, the
+/// condition, and the rest.
+type Case = (&'static str, IntTy, u32, bool, BinaryOp, Then);
+
+const CASES: [Case; 13] = [
+    ("operator", IntTy::U64, 1, false, Gt, Then::Sum(0, 1)),
+    ("operator_u32", IntTy::U32, 1, false, Gt, Then::Sum(0, 1)),
+    ("operator_u16", IntTy::U16, 1, false, Gt, Then::Sum(0, 1)),
+    ("operator_u8", IntTy::U8, 1, false, Gt, Then::Sum(0, 1)),
+    ("method", IntTy::U64, 0, false, Gt, Then::Sum(0, 1)),
+    ("method_u32", IntTy::U32, 0, false, Gt, Then::Sum(0, 1)),
+    ("mirrored", IntTy::U64, 1, true, Lt, Then::Sum(0, 1)),
+    ("fits", IntTy::U64, 1, false, Le, Then::Sum(0, 1)),
+    ("fits_mirrored", IntTy::U64, 1, true, Ge, Then::Sum(0, 1)),
+    ("turned", IntTy::U64, 1, false, Gt, Then::Sum(1, 0)),
+    ("answer", IntTy::U64, 1, false, Gt, Then::Answer),
+    ("complement", IntTy::U64, 1, false, Gt, Then::Complement),
+    ("signed", IntTy::I64, 1, false, Gt, Then::Sum(0, 1)),
+];
+
+/// What is added to the first parameter, and with what the sum is compared.
+#[derive(Clone, Copy)]
+enum Sums {
+    /// The second parameter. The test is of the sum and this parameter.
+    With(u32),
+    /// The same, but a sum of others is made in between.
+    Apart(u32),
+    /// A constant. The test is of the sum and that.
+    Constant(u64),
+    /// Itself.
+    Double,
+    /// The second parameter, this many times. It stops at the first carry.
+    Often(u64),
+    /// The second parameter, while this many other values wait.
+    Among(u32),
+}
+
+/// A name, the type, the condition on the sum, and what is added and compared.
+type Direct = (&'static str, IntTy, BinaryOp, Sums);
+
+const DIRECT: [Direct; 17] = [
+    ("sum", IntTy::U64, Lt, Sums::With(0)),
+    ("sum_u32", IntTy::U32, Lt, Sums::With(0)),
+    ("sum_u16", IntTy::U16, Lt, Sums::With(0)),
+    ("sum_i64", IntTy::I64, Lt, Sums::With(0)),
+    ("sum_second", IntTy::U64, Lt, Sums::With(1)),
+    ("sum_fits", IntTy::U64, Ge, Sums::With(0)),
+    ("sum_equal", IntTy::U64, Le, Sums::With(0)),
+    ("sum_apart", IntTy::U64, Lt, Sums::Apart(0)),
+    ("sum_small", IntTy::U64, Lt, Sums::Constant(5)),
+    ("sum_small_u32", IntTy::U32, Lt, Sums::Constant(0xFFFF_FFFB)),
+    ("sum_large", IntTy::U64, Lt, Sums::Constant(0x1234_5678_9ABC)),
+    ("sum_double", IntTy::U64, Lt, Sums::Double),
+    ("sum_double_u32", IntTy::U32, Ge, Sums::Double),
+    ("sum_often", IntTy::U64, Lt, Sums::Often(3)),
+    ("sum_often_u32", IntTy::U32, Lt, Sums::Often(3)),
+    ("sum_among", IntTy::U64, Lt, Sums::Among(24)),
+    ("sum_among_u32", IntTy::U32, Ge, Sums::Among(24)),
+];
+
+fn most(ty: IntTy) -> u64 {
+    match ty {
+        IntTy::U8 => 0xFF,
+        IntTy::U16 => 0xFFFF,
+        IntTy::U32 => 0xFFFF_FFFF,
+        _ => u64::MAX,
+    }
+}
+
+fn expected(case: Case, x: u64, y: u64) -> u64 {
+    let (_, ty, inverted, is_left, condition, then) = case;
+    let (one, other) = if inverted == 0 { (y, !x) } else { (x, !y) };
+    let other = other & most(ty);
+    let (left, right) = if is_left { (other, one) } else { (one, other) };
+    let holds = match condition {
+        Lt => left < right,
+        Le => left <= right,
+        Ge => left >= right,
+        _ if ty == IntTy::I64 => left as i64 > right as i64,
+        _ => left > right,
+    };
+    match then {
+        Then::Answer => holds as u64,
+        _ if holds => CARRIED,
+        Then::Sum(..) => x.wrapping_add(y) & most(ty),
+        Then::Complement => other,
+    }
+}
+
+fn holds(ty: IntTy, condition: BinaryOp, left: u64, right: u64) -> bool {
+    match condition {
+        Lt if ty == IntTy::I64 => (left as i64) < right as i64,
+        Lt => left < right,
+        Le => left <= right,
+        _ => left >= right,
+    }
+}
+
+fn expected_of(direct: Direct, x: u64, y: u64) -> u64 {
+    let (_, ty, condition, sums) = direct;
+    let added = |left: u64, right: u64| left.wrapping_add(right) & most(ty);
+    let gives = |sum: u64, other: u64| {
+        if holds(ty, condition, sum, other) { CARRIED } else { sum }
+    };
+    match sums {
+        Sums::With(0) => gives(added(x, y), x),
+        Sums::With(_) => gives(added(x, y), y),
+        Sums::Apart(_) => {
+            let sum = gives(added(x, y), x);
+            if sum == CARRIED { sum } else { added(sum, added(y, 1)) }
+        }
+        Sums::Constant(own) => gives(added(x, own), own),
+        Sums::Double => gives(added(x, x), x),
+        Sums::Often(turns) => {
+            let mut sum = x;
+            for _ in 0..turns {
+                let next = added(sum, y);
+                if holds(ty, condition, next, sum) {
+                    return CARRIED;
+                }
+                sum = next;
+            }
+            sum
+        }
+        Sums::Among(count) => {
+            let mut sum = added(x, y);
+            if holds(ty, condition, sum, x) {
+                return CARRIED;
+            }
+            for index in 0..count {
+                sum = added(sum, (x ^ (index as u64 + 1)).wrapping_mul(y));
+            }
+            sum
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Flat {
+    backend: flat::Backend,
+    declined: u64,
+    comparisons: u64,
+    complements: u64,
+    sums: u64,
+}
+
+impl Backend for Flat {
+    fn compile<'a>(
+        &mut self,
+        id: ItemId,
+        function: &'a Function<'a>,
+        layouts: &'a Layouts<'a>,
+        signatures: &'a Signatures<'a>,
+    ) -> Option<Compiled> {
+        let compiled = self.backend.compile(id, function, layouts, signatures);
+        self.declined += compiled.is_none() as u64;
+        if let (Some(it), true) = (&compiled, id == ItemId::root("subject")) {
+            let count = |is: fn(&[u8]) -> bool| {
+                it.code.bytes().windows(3).filter(|bytes| is(bytes)).count() as u64
+            };
+            self.comparisons = count(|bytes| matches!(bytes[0], 0x39 | 0x3B) && bytes[1] >= 0xC0);
+            self.complements = count(|bytes| {
+                matches!(bytes[0], 0x81 | 0x83)
+                    && matches!(bytes[1], 0xF0..=0xF7)
+                    && bytes[2] == 0xFF
+            });
+            self.sums = count(|bytes| {
+                bytes[0] == 0x8D || matches!(bytes[0], 0x01 | 0x03) && bytes[1] >= 0xC0
+            });
+        }
+        compiled
+    }
+}
+
+impl Flat {
+    fn test(&mut self, name: &str, program: &Program) {
+        save(name, executable(program, true, self));
+        println!(
+            "{}: {} comparisons, {} complements, {} sums",
+            name, self.comparisons, self.complements, self.sums
+        );
+    }
+}
+
+fn function(parameters: &[Ty], variables: &[Ty], gives: Ty, body: &BodyBuf) -> PackedFunction {
+    PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: List::empty(),
+        },
+        parameters: List::new(parameters),
+        result: gives,
+        variables: List::new(variables),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+/// Local 2 has the complement.
+fn subject(case: Case) -> PackedFunction {
+    let (_, own, inverted, is_left, condition, then) = case;
+    let (ty, mut body) = (Ty::Int(own), BodyBuf::new());
+    let complement = Rvalue::Unary(UnaryOp::Not, ty, Copy(inverted));
+    body.push(&Statement::Assign(2, complement));
+    let one = Copy(1 - inverted);
+    let (left, right) = if is_left { (Copy(2), one) } else { (one, Copy(2)) };
+    body.push(&Statement::Assign(
+        FLAG,
+        Rvalue::Binary(condition, ty, left, right),
+    ));
+    let gives = if matches!(then, Then::Answer) {
+        body.push(&Statement::Return(Copy(FLAG)));
+        Ty::Bool
+    } else {
+        let mut carries = BodyBuf::new();
+        carries.push(&Statement::Return(Constant(ty, CARRIED)));
+        body.push_cond(Copy(FLAG), &mut carries, &mut BodyBuf::new());
+        if let Then::Sum(first, second) = then {
+            let sum = Rvalue::Binary(Add(Wrapping), ty, Copy(first), Copy(second));
+            body.push(&Statement::Assign(SUM, sum));
+            body.push(&Statement::Return(Copy(SUM)));
+        } else {
+            body.push(&Statement::Return(Copy(2)));
+        }
+        ty
+    };
+    function(&[ty, ty], &[ty, Ty::Bool, ty], gives, &body)
+}
+
+/// Local 2 has the sum. The others are locals from 6 on.
+fn subject_of(direct: Direct) -> PackedFunction {
+    let (_, own, condition, sums) = direct;
+    let (ty, mut body) = (Ty::Int(own), BodyBuf::new());
+    let assign = |body: &mut BodyBuf, to: u32, op: BinaryOp, left: Operand, right: Operand| {
+        body.push(&Statement::Assign(to, Rvalue::Binary(op, ty, left, right)));
+    };
+    let test = |body: &mut BodyBuf, other: Operand| {
+        body.push(&Statement::Assign(
+            FLAG,
+            Rvalue::Binary(condition, ty, Copy(2), other),
+        ));
+        let mut carries = BodyBuf::new();
+        carries.push(&Statement::Return(Constant(ty, CARRIED)));
+        body.push_cond(Copy(FLAG), &mut carries, &mut BodyBuf::new());
+    };
+    let mut variables = vec![ty, Ty::Bool, ty, ty];
+    match sums {
+        Sums::With(other) => {
+            assign(&mut body, 2, Add(Wrapping), Copy(0), Copy(1));
+            test(&mut body, Copy(other));
+        }
+        Sums::Apart(other) => {
+            assign(&mut body, 2, Add(Wrapping), Copy(0), Copy(1));
+            assign(&mut body, SUM, Add(Wrapping), Copy(1), Constant(ty, 1));
+            test(&mut body, Copy(other));
+            assign(&mut body, 2, Add(Wrapping), Copy(2), Copy(SUM));
+        }
+        Sums::Constant(own) => {
+            assign(&mut body, 2, Add(Wrapping), Copy(0), Constant(ty, own));
+            test(&mut body, Constant(ty, own));
+        }
+        Sums::Double => {
+            assign(&mut body, 2, Add(Wrapping), Copy(0), Copy(0));
+            test(&mut body, Copy(0));
+        }
+        Sums::Often(turns) => {
+            assign(&mut body, SUM, Add(Wrapping), Copy(0), Constant(ty, 0));
+            assign(&mut body, 5, Add(Wrapping), Constant(ty, turns), Constant(ty, 0));
+            let mut turn = BodyBuf::new();
+            assign(&mut turn, 2, Add(Wrapping), Copy(SUM), Copy(1));
+            test(&mut turn, Copy(SUM));
+            turn.push(&Statement::Assign(SUM, Rvalue::Operand(Copy(2))));
+            assign(&mut turn, 5, Sub(Wrapping), Copy(5), Constant(ty, 1));
+            assign(&mut turn, FLAG, Eq, Copy(5), Constant(ty, 0));
+            let mut ends = BodyBuf::new();
+            ends.push(&Statement::Return(Copy(SUM)));
+            turn.push_cond(Copy(FLAG), &mut ends, &mut BodyBuf::new());
+            body.push_loop(&mut turn);
+        }
+        Sums::Among(count) => {
+            for index in 0..count {
+                let own = 6 + index;
+                variables.push(ty);
+                assign(&mut body, own, BitXor, Copy(0), Constant(ty, index as u64 + 1));
+                assign(&mut body, own, Mul(Wrapping), Copy(own), Copy(1));
+            }
+            assign(&mut body, 2, Add(Wrapping), Copy(0), Copy(1));
+            test(&mut body, Copy(0));
+            for index in 0..count {
+                assign(&mut body, 2, Add(Wrapping), Copy(2), Copy(6 + index));
+            }
+        }
+    }
+    if !matches!(sums, Sums::Often(_)) {
+        body.push(&Statement::Return(Copy(2)));
+    }
+    function(&[ty, ty], &variables, ty, &body)
+}
+
+/// Aborts unless the subject gives what is expected of each two values.
+fn program(
+    own: IntTy,
+    gives: Ty,
+    subject: PackedFunction,
+    expected: impl Fn(u64, u64) -> u64 + Drop,
+) -> Program {
+    let ty = Ty::Int(own);
+    let (mut body, id) = (BodyBuf::new(), ItemId::root("subject"));
+    for x in VALUES {
+        for y in VALUES {
+            let (x, y) = (x & most(own), y & most(own));
+            let callee = FunctionRef::Function(id, List::empty());
+            let given = [Constant(ty, x), Constant(ty, y)];
+            body.push(&Statement::Call(0, callee, List::new(&given)));
+            let wanted = Constant(gives, expected(x, y));
+            let same = Rvalue::Binary(Eq, gives, Copy(0), wanted);
+            body.push(&Statement::Assign(1, same));
+            let mut aborts = BodyBuf::new();
+            aborts.push(&Statement::Abort(AbortKind::UserAbort));
+            body.push_cond(Copy(1), &mut BodyBuf::new(), &mut aborts);
+        }
+    }
+    body.push(&Statement::Return(Constant(BYTE, 0)));
+    let main = function(&[], &[gives, Ty::Bool], BYTE, &body);
+    Program {
+        functions: vec![(Fixed::Main.id(), main), (id, subject)],
+        declarations: Vec::new(),
+    }
+}
+
+fn main() {
+    let mut flat = Flat {
+        backend: flat::Backend::new(),
+        declined: 0,
+        comparisons: 0,
+        complements: 0,
+        sums: 0,
+    };
+    for case in CASES {
+        let gives = if matches!(case.5, Then::Answer) { Ty::Bool } else { Ty::Int(case.1) };
+        let tests = program(case.1, gives, subject(case), |x, y| expected(case, x, y));
+        flat.test(case.0, &tests);
+    }
+    for direct in DIRECT {
+        let ty = Ty::Int(direct.1);
+        let tests = program(direct.1, ty, subject_of(direct), |x, y| expected_of(direct, x, y));
+        flat.test(direct.0, &tests);
+    }
+    println!("declined: {}", flat.declined);
+}

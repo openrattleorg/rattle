@@ -8,15 +8,18 @@ from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
 use Rattle.core.crate.needs {𝓁} as needs
 from Rattle.core.crate.proofs.Values.Text.Str {𝓁} use drop_at
 from Rattle.core.specs.Text.Char use digit_value
-from Rattle.core.specs.Numbers.Decimal use IsNumeral, IsSigned, ReadsAs, minus
+from Rattle.core.specs.Numbers.Decimal use IsNumeral, IsSigned, ReadsAs, RejectsInteger, RejectsNatural, minus
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Numbers.Decimal use value_grows
 from Rattle.core.specs.Numbers.Digits use leading_value
+from native.Bool use ltb
+from native.Decide use ℕ_discrete
+from std.Bool use cond
 from native.List use drop, drop_of_length-le, get_elem?, length
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌↔◌
 from std.Option use some
-from std.Path use ◌≡◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
 
 leading_grows :
     (radix earlier : ℕ) (digits : List ℕ) → 1 ≤ radix → earlier ≤ leading_value radix earlier digits
@@ -67,6 +70,48 @@ pub str-parse-parse_digits-returns-clause-parses :
     needs.str-parse-parse_digits-returns-clause-parses-goal
 str-parse-parse_digits-returns-clause-parses it =
     grind (drop_of_length-le it.args.digits.now {i = it.loop-index.index})
+
+-- ---- Which error a signed type gives, from what its two readers say
+
+pub natural_is_integer :
+    (radix max : ℕ) {Kind : Type 0} (text : List ℕ) (empty invalid above below kind : Kind)
+    → (get_elem? text 0 ≡ some minus → ⊥)
+    → RejectsNatural radix max text empty invalid above kind
+    → RejectsInteger radix max text empty invalid above below kind
+natural_is_integer _ _ [] _ _ _ _ _ _ rejects = rejects.0 refl
+natural_is_integer _ _ (byte ∷ rest) _ _ _ _ _ plain rejects =
+    (λ is. absurd (plain (grind only is)), λ _. rejects.1 (λ e. absurd (grind only e)))
+
+pub minus_is_integer :
+    (radix max : ℕ) {Kind : Type 0} (text : List ℕ) (empty invalid above below kind : Kind)
+    → get_elem? text 0 ≡ some minus
+    → kind ≡ cond (ltb (max + 1) (leading_value radix 0 (drop 1 text))) below invalid
+    → RejectsInteger radix max text empty invalid above below kind
+minus_is_integer _ _ [] _ _ _ _ _ signed _ = absurd (grind only signed)
+minus_is_integer _ _ (byte ∷ rest) _ _ _ _ _ signed is =
+    (λ _. is, λ other. absurd (other (grind only signed)))
+
+-- The two clauses about errors fix the kind: two answers that keep one are equal.
+pub one_natural_kind :
+    (radix max : ℕ) {Kind : Type 0} (text : List ℕ) (empty invalid too_large first second : Kind)
+    → RejectsNatural radix max text empty invalid too_large first
+    → RejectsNatural radix max text empty invalid too_large second
+    → first ≡ second
+one_natural_kind _ _ [] _ _ _ _ _ p q = p.0 refl ∙ sym (q.0 refl)
+one_natural_kind _ _ (_ ∷ _) _ _ _ _ _ p q =
+    p.1 (λ e. absurd (grind only e)) ∙ sym (q.1 (λ e. absurd (grind only e)))
+
+pub one_integer_kind :
+    (radix max : ℕ) {Kind : Type 0} (text : List ℕ) (empty invalid above below first second : Kind)
+    → RejectsInteger radix max text empty invalid above below first
+    → RejectsInteger radix max text empty invalid above below second
+    → first ≡ second
+one_integer_kind _ _ [] _ _ _ _ _ _ p q = p ∙ sym q
+one_integer_kind _ _ (byte ∷ _) _ _ _ _ _ _ p q =
+    elim (ℕ_discrete byte minus) [
+      | yes is ↦ p.0 is ∙ sym (q.0 is)
+      | no is_not ↦ p.1 is_not ∙ sym (q.1 is_not)
+    ]
 
 has_minus : (text : List ℕ) (n : ℕ)
     → IsSigned minus text n

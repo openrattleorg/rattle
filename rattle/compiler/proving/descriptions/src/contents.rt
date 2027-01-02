@@ -72,3 +72,19 @@ pub fn by_fields(written: Written<'_>, drop: FunctionRef<'_>, kind: &str) -> Opt
 fn member(bound: &str, kind: &str) -> Term {
     Term::project(variable(bound), &format!("drop-{kind}")).apply(variable("this-call"))
 }
+
+/// The derived comparison calls the inner equality only for matching payloads.
+pub fn payload_eq(written: Written<'_>, function: FunctionRef<'_>) -> Option<Term> {
+    let rule = drafts::payload_eq(function)?;
+    let location = antt::Location::new(written.file, base::Span::new(0, 0));
+    let body = Term::Snippet(antt::Snippet::new(rule.condition, 0, location));
+    let body = if let Some((bound, name)) = rule.second {
+        let next = Term::project(variable(bound), "eq-total_if").apply(variable("this-call"));
+        Term::let_in(name, next, body)
+    } else {
+        body
+    };
+    let inner = Term::project(variable(rule.first), "eq-total_if").apply(variable("this-call"));
+    let claim = Term::let_in("inner", inner, body);
+    Some(Term::lambda("this-call", Term::lambda("left", Term::lambda("right", claim))))
+}

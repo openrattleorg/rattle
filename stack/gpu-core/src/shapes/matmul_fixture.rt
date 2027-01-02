@@ -1,0 +1,33 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use gpu_core::GemmShape;
+
+mod matmul_reference;
+
+/// The bits of each cell in hexadecimal, separated by commas.
+fn words(cells: &[f32]) -> String {
+    cells.iter().map(|cell| format!("{:08x}", cell.to_bits())).collect::<Vec<_>>().join(",")
+}
+
+/// Prints a line with the sizes, both matrices and their product as the bits of each cell.
+fn fixture(m: usize, n: usize, left: &[f32], right: &[f32]) {
+    let shape = GemmShape::new(m, n, 3).unwrap();
+    let [m, k] = shape.a().dimensions();
+    let [_, n] = shape.b().dimensions();
+    let left = shape.a().view(left).unwrap();
+    let right = shape.b().view(right).unwrap();
+    let expected: Vec<f32> = matmul_reference::matmul(left.data(), right.data(), m, n, k)
+        .into_iter().map(|value| value as f32).collect();
+    let output = shape.c().view(&expected).unwrap();
+    println!("{m} {n} {k} {} {} {}", words(left.data()), words(right.data()), words(output.data()));
+}
+
+fn main() {
+    fixture(2, 4, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            &[1.0, 0.0, -1.0, 2.0, 2.0, 5.0, 0.0, 2.0, 3.0, 1.0, 2.0, 1.0]);
+    fixture(4, 2, &[-1.0, 0.5, 2.0, 3.0, 0.0, -2.0, 4.0, 2.0, 1.0, -2.0, 1.0, 0.0],
+            &[2.0, -1.0, 4.0, 2.0, -3.0, 1.0]);
+}

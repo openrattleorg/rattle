@@ -16,6 +16,7 @@ PATH = pathlib.Path(__file__).resolve().parents[2] / "tools/maintainer/land-queu
 spec = importlib.util.spec_from_file_location("land_queue", PATH)
 queue = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(queue)
+import landing_proofs  # noqa: E402  (land-queue.py has put its folder on the path)
 
 HEAD = "a" * 40
 
@@ -63,7 +64,7 @@ class LandQueue(unittest.TestCase):
         pulls = [pull(1, isDraft=True), pull(2, headRefOid="b" * 40, author={"login": queue.OWNER}),
                  pull(3, headRefOid="c" * 40, author={"login": queue.OWNER}), pull(4), pull(5), pull(6)]
         clone = FakeClone(unproved=[4], refused=[5])
-        rows = queue.one_pass(pulls, clone, checks, land=True)
+        rows = queue.one_pass(pulls, clone, checks, land=True, file_list=lambda number: [])
         self.assertEqual(clone.landed, [6])
         self.assertEqual([state.split(":")[0] for *_, state in rows],
                          ["parked", "unread", "ci", "proofs", "not landed", "LANDED"])
@@ -73,8 +74,43 @@ class LandQueue(unittest.TestCase):
         self.assertEqual(queue.one_pass([pull()], clone, lambda head: GREEN)[0][2], "ready")
         self.assertEqual(clone.landed, [])
 
+    def test_an_unfinished_landing_gate_stops_before_the_serial_landing(self):
+        runs = GREEN + [check(queue.red_runs.LANDING, None, status="in_progress")]
+        clone = FakeClone()
+        rows = queue.one_pass([pull()], clone, lambda head: runs, land=True,
+                              file_list=lambda number: [{"filename": "antt/src/a.rt"}])
+        self.assertTrue(rows[0][2].startswith("landing:"))
+        self.assertEqual(clone.landed, [])
+
+    def test_an_antt_rename_keeps_the_landing_hold_through_its_old_path(self):
+        runs = GREEN + [check(queue.red_runs.LANDING, None, status="in_progress")]
+        clone = FakeClone()
+        files = [{"filename": "antt/docs/a.rt", "previous_filename": "antt/src/a.rt"}]
+        rows = queue.one_pass([pull()], clone, lambda head: runs, land=True, file_list=lambda number: files)
+        self.assertTrue(rows[0][2].startswith("landing:"))
+        self.assertEqual(clone.landed, [])
+
+    def test_a_landing_check_outside_the_scope_does_not_hold_the_queue(self):
+        runs = [check("ci-ok"), check(queue.red_runs.LANDING, "failure")]
+        clone = FakeClone()
+        rows = queue.one_pass([pull()], clone, lambda head: runs, land=True,
+                              file_list=lambda number: [{"filename": "docs/a.md"}])
+        self.assertEqual(rows[0][2], "LANDED")
+        self.assertEqual(clone.landed, [1])
+
+    def test_changed_files_keeps_both_names(self):
+        asked = []
+
+        def ask(*args):
+            asked.append(args)
+            return json.dumps([[{"filename": "antt/docs/a.rt", "previous_filename": "antt/src/a.rt"}]])
+
+        got = queue.changed_files(7, ask=ask)
+        self.assertEqual(got[0]["previous_filename"], "antt/src/a.rt")
+        self.assertTrue(asked[0][-1].endswith("/pulls/7/files?per_page=100"))
+
     def test_a_missing_proof_is_named_without_land_and_not_started(self):
-        said, started = self.proofs([], start=False)
+        said, started = self.proofs(start=False)
         self.assertIn("1 proof run(s) to start", said)
         self.assertEqual(started, [])
         clone = FakeClone(unproved=[1])
@@ -121,7 +157,8 @@ class LandQueue(unittest.TestCase):
                 raise subprocess.TimeoutExpired(command, limit)
             return subprocess.CompletedProcess(command, int("deploy" in command[-1] and not publishes), "")
         clone.run, clone.proofs, clone.recover = run, lambda pull, start: None, lambda: None
-        return queue.one_pass([pull()], clone, lambda head: GREEN, land=True), limits, ran
+        return queue.one_pass([pull()], clone, lambda head: GREEN, land=True,
+                              file_list=lambda number: []), limits, ran
 
     def test_a_landing_stopped_after_its_merge_still_publishes_the_site(self):
         rows, _, ran = self.stopped_landing("MERGED")
@@ -198,6 +235,9 @@ class LandQueue(unittest.TestCase):
         self.assertIn("ci-ok", queue.waits_for_ci([check("tests")]))
         self.assertIn("ci-ok", queue.waits_for_ci([check("ci-ok", app=1)]))  # another app's word counts for nothing
 
+    def test_a_landing_failure_is_left_to_the_path_check(self):
+        self.assertIsNone(queue.waits_for_ci([check("ci-ok"), check(queue.red_runs.LANDING, "failure")]))
+
     def test_a_check_that_neither_passed_nor_failed_by_name_is_red(self):
         for conclusion in ("startup_failure", "action_required", "stale", "cancelled", "timed_out"):
             self.assertIn("red: tests", queue.waits_for_ci([check("ci-ok"), check("tests", conclusion)]) or "")
@@ -217,77 +257,110 @@ class LandQueue(unittest.TestCase):
         self.assertEqual([it["number"] for it in queue.open_pulls(ask)], [1, 2])
         self.assertEqual(len(asked), 2)
 
-    def proofs(self, runs, refused=None, start=True, made=""):
-        """What proofs() says when landing_proofs.py misses a proof, and what it asked GitHub to start."""
+    def proofs(self, lacking=None, refused=None, start=True):
+        """What proofs() says when landing_proofs.py misses a proof, and what it asked GitHub to start.
+
+        lacking: {a crate without a proof that passed: how its newest run stands, or None}, as landing_proofs.missing()
+        gives it. The verdict that the queue reads is the real one, of landing_proofs.verdict().
+        """
         started = []
 
         def ask(*args):
-            if args[:2] == ("run", "list"):
-                self.since = args[args.index("--created") + 1]
-                return json.dumps(runs)
             if refused and args[0] == "api":
                 raise OSError(refused)
             started.append(args)
             return ""
         clone = queue.Clone("/", ask)
         self.ran = []
-        text = (f"::error::This changes what a proves.%0A  gh api repos/{queue.REPO}/git/refs -f "
-                f"ref=refs/heads/prove-{HEAD[:9]} -f sha={'b' * 40}%0A  gh workflow run prove-crates.yml -R {queue.REPO} "
-                f"-f commit={HEAD} -f crates=\"stack/a, stack/b\" --ref prove-{HEAD[:9]}%0A  gh repo delete {queue.REPO}")
+        lacking = {"stack/a": None, "stack/b": None} if lacking is None else lacking
+        text = ("::error::This changes what a proves." + landing_proofs.verdict(lacking, HEAD, "b" * 40, queue.REPO, True)
+                + f"%0A  gh repo delete {queue.REPO}")
         clone.run = lambda *command, **env: self.ran.append(command) or subprocess.CompletedProcess(
-            command, int(command[0] == "python3"), made if command[:2] == ("git", "show") else text)
+            command, int(command[0] == "python3"), text)
         return clone.proofs(pull(), start), started
 
+    def lacking(self, *runs, needed=("stack/a", "stack/b")):
+        """What landing_proofs.missing() finds when GitHub lists these runs of prove-crates.yml, newest first:
+        (crates, conclusion, commit)."""
+        listed = [{"display_title": f"prove {crates} at {commit}", "conclusion": conclusion, "head_sha": "c" * 40, "id": 7}
+                  for crates, conclusion, commit in runs]
+
+        def answer(path):
+            if "/runs?" in path:
+                return [{"workflow_runs": listed}]
+            return [{"jobs": []}] if "/jobs?" in path else [{"tree": {"sha": "t"}, "parents": []}]
+        return landing_proofs.missing(queue.REPO, "main", set(needed), HEAD, lambda *commits: False, lambda commit: True, answer)
+
     def test_a_missing_proof_is_started_once(self):
-        said, started = self.proofs([])
+        said, started = self.proofs()
         self.assertIn("started 1", said)
         self.assertEqual([args[0] for args in started], ["api", "workflow"])  # and never a line that is neither
         self.assertIn("crates=stack/a, stack/b", started[1])
-        title = f"prove stack/a, stack/b at {HEAD}"
-        for conclusion, reason in (("", "going"), ("failure", "failed")):
-            said, started = self.proofs([{"displayTitle": title, "conclusion": conclusion}])
+        for conclusion, reason in ((None, "going"), ("failure", "failed")):
+            said, started = self.proofs(self.lacking(("stack/a, stack/b", conclusion, HEAD)))
             self.assertIn(reason, said)
             self.assertEqual(started, [])
-
-    def test_a_proof_that_ran_before_the_pull_request_was_opened_is_read(self):
-        for made, since in (("1764547200", ">=2025-12-01T00:00:00Z"),   # the commit is older than the pull request
-                            ("1893456000", ">=2026-12-01T00:00:00Z"),   # it was pushed later
-                            ("", ">=2026-12-01T00:00:00Z")):
-            self.proofs([], made=made)
-            self.assertEqual(self.since, since)
-
-    def test_a_cut_history_never_starts_a_second_run(self):
-        said, started = self.proofs([{"displayTitle": "prove stack/c at other", "conclusion": ""}] * queue.HISTORY)
-        self.assertIn("by hand", said)
+        said, started = self.proofs({"stack/a": "passed"})
+        self.assertIn("do not count", said)
         self.assertEqual(started, [])
 
-    def test_a_run_of_only_some_of_the_crates_does_not_stand_for_the_rest(self):
-        for conclusion in ("", "success", "failure"):
-            said, started = self.proofs([{"displayTitle": f"prove stack/a at {HEAD}", "conclusion": conclusion}])
-            self.assertIn("started 1", said)
-            self.assertEqual([args[0] for args in started], ["api", "workflow"])
-        # Between them two runs name every crate, and the newest run of a crate counts.
-        said, started = self.proofs([{"displayTitle": f"prove stack/b at {HEAD}", "conclusion": ""},
-                                     {"displayTitle": f"prove stack/a at {HEAD}", "conclusion": "success"},
-                                     {"displayTitle": f"prove stack/a, stack/b at {HEAD}", "conclusion": "failure"}])
+    def test_no_run_starts_beside_one_that_goes_on_under_another_list_of_crates(self):
+        # MISTAKES: a-second-proof-run-beside-one-going. The run that goes on names stack/a with a crate that nobody
+        # needs here: another list, so another concurrency group in prove-crates.yml, and the same proof.
+        lacking = self.lacking(("stack/a, stack/z", None, HEAD))
+        self.assertEqual(lacking, {"stack/a": "going", "stack/b": None})
+        said, started = self.proofs(lacking)
+        self.assertIn("started 1", said)
+        self.assertIn("crates=stack/b", started[1])  # and not stack/a, which has its run
+        said, started = self.proofs(self.lacking(("stack/b", None, HEAD), ("stack/a, stack/z", None, HEAD)))
         self.assertIn("going", said)
         self.assertEqual(started, [])
-        said, started = self.proofs([{"displayTitle": f"prove stack/a, stack/b at {HEAD}", "conclusion": "success"}])
-        self.assertIn("do not count", said)
+
+    def test_the_newest_run_of_a_crate_at_this_commit_counts_and_no_other(self):
+        self.assertEqual(self.lacking(("stack/a", None, HEAD), ("stack/a, stack/b", "failure", HEAD), ("stack/b", None, "d" * 40)),
+                         {"stack/a": "going", "stack/b": "failed"})
+        # GitHub dates each run. The order of a list that someone put together otherwise does not decide.
+        dated = [({"conclusion": "failure", "created_at": "2026-12-01T00:00:00Z"}, HEAD, {"stack/a"}),
+                 ({"conclusion": None, "created_at": "2026-12-02T00:00:00Z"}, HEAD, {"stack/a"})]
+        self.assertEqual(landing_proofs.newest(dated, HEAD, {"stack/a"}), {"stack/a": "going"})
+        said, started = self.proofs(self.lacking(("stack/a", None, "d" * 40)))  # a run of another commit proves nothing here
+        self.assertIn("started 1", said)
+        self.assertIn("crates=stack/a, stack/b", started[1])
+
+    def test_the_queue_asks_github_for_no_list_of_runs_of_its_own(self):
+        # landing_proofs.py found the runs. A second lookup here once read them otherwise, and started a run beside one.
+        _, started = self.proofs({"stack/a": "going", "stack/b": None})
+        self.assertEqual([args[:2] for args in started], [("api", f"repos/{queue.REPO}/git/refs"), ("workflow", "run")])
+
+    def test_a_run_of_only_some_of_the_crates_does_not_stand_for_the_rest(self):
+        for state in ("going", "passed", "failed"):
+            said, started = self.proofs({"stack/a": state, "stack/b": None})
+            self.assertIn("started 1", said)
+            self.assertEqual([args[0] for args in started], ["api", "workflow"])
+            self.assertIn("crates=stack/b", started[1])
+        said, started = self.proofs({"stack/a": "passed", "stack/b": "going"})
+        self.assertIn("going", said)
+        self.assertEqual(started, [])
+        said, started = self.proofs({"stack/a": "failed", "stack/b": "going"})
+        self.assertIn("failed", said)
+
+    def test_a_verdict_that_names_neither_a_command_nor_a_run_is_passed_on(self):
+        said, started = self.proofs({})
+        self.assertEqual(said, "proofs: ::error::This changes what a proves.")
         self.assertEqual(started, [])
 
     def test_a_branch_that_is_already_there_does_not_stop_its_run(self):
         try:
-            said, started = self.proofs([], "gh: Reference already exists (HTTP 422)")
+            said, started = self.proofs(refused="gh: Reference already exists (HTTP 422)")
         except OSError as error:
             self.fail(f"the branch stopped the run: {error}")
         self.assertIn("started 1", said)
         self.assertEqual([args[0] for args in started], ["workflow"])
         with self.assertRaises(OSError):
-            self.proofs([], "gh: Bad credentials (HTTP 401)")
+            self.proofs(refused="gh: Bad credentials (HTTP 401)")
 
     def test_a_forks_commit_is_never_stored_as_a_branch_of_ours(self):
-        self.proofs([])
+        self.proofs()
         fetch = next(command for command in self.ran if command[:2] == ("git", "fetch"))
         self.assertEqual(fetch[-1], "+refs/pull/1/head:refs/pull/1/head")
 

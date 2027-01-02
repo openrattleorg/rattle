@@ -35,7 +35,8 @@ def is_folder(path):
 def named(file):
     """The library's files that this one names, by a whole path or by a path from a folder."""
     text = CHILD.sub("", COMMENT.sub("", file.read_text("utf-8", "replace")))
-    paths = set(PATH.findall(text.replace("package.mathlib.", "mathlib.")))
+    text = text.replace("package.mathlib.", "mathlib.")
+    paths = set(PATH.findall(text))
     own = (
         ".".join(file.relative_to(SRC).with_suffix("").parts)
         if SRC in file.parents
@@ -96,7 +97,9 @@ def main(out, *folders):
         )
     if out.is_symlink():
         out.unlink()
-    shutil.rmtree(out, ignore_errors=True)
+    # (a removal that fails stops the program: a link that is left in the old tree would be written through)
+    if out.exists():
+        shutil.rmtree(out)
     for file in kept:
         folder = SRC if file == SRC / "Lib.antt" else file.with_suffix("")
         text = file.read_text("utf-8")

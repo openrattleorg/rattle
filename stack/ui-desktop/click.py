@@ -1,6 +1,6 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Open a real window with examples/click.rs on Windows and use it as a person does: click its button twice with the
+"""Open a real window with examples/click.rt on Windows and use it as a person does: click its button twice with the
 mouse, then the X in its title bar. First the app sends its page a message, which must not count as a click, and the
 page tries to leave for another site. The window fills the screen before the clicks, and has to stay that way when the
 app calls `focus`. The mouse pointer is taken for a moment and put back. Then examples/window.rs changes the size and
@@ -34,7 +34,7 @@ WANTED = ["message: whole, the user did nothing yet", "mouse: Clicked 1 times", 
 
 def build(directory):
     built = programs.build(directory / "built", [folder for folder, _ in CRATES],
-                           {name: HERE / f"examples/{name}.rs" for name in ("click", "window")}, system="Windows")
+                           {name: HERE / f"examples/{name}.rt" for name in ("click", "window")}, system="Windows")
     for name, program in built.items():
         shutil.copy(program, directory / f"{name}.exe")
     return directory / "click.exe"

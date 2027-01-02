@@ -1,0 +1,278 @@
+//! A statement that is cancelled at its deadline (`Options::cancel_timeout`, issue #1784), against a server that
+//! takes the session and then the connection that carries the `CancelRequest`.
+
+#![dialect(Rust)]
+
+use super::{hex, options, ready, real_config, real_pid, Fake, Peer, CLOSED_PORT, WELL_UNDER};
+use crate::error::Error;
+use crate::frontend;
+use crate::message::TxStatus;
+use crate::{Config, Connection, Options, Roots};
+use std::io::{ErrorKind, Read};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The request for the key that `trust_login` gives: process 99, secret 05060708.
+pub(super) const REQUEST: &str = "0000001004d2162e0000006305060708";
+
+const SHORT: Duration = Duration::from_millis(300);
+
+/// The script gets the listener, to take each connection when its turn comes.
+pub(super) fn listening(script: impl FnOnce(&TcpListener) + Send + 'static) -> Fake {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    Fake { port, thread: std::thread::spawn(move || script(&listener)) }
+}
+
+fn accept(listener: &TcpListener) -> Peer {
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    Peer { stream: Box::new(stream) }
+}
+
+/// Signs a session in and takes its statement, which then runs past its deadline.
+fn busy(mut session: Peer) -> Peer {
+    session.trust_login();
+    assert_eq!(session.query().0, "SELECT slow()");
+    session
+}
+
+/// Takes the `CancelRequest`: the right key, and nothing after it.
+fn takes_the_request(mut peer: Peer) {
+    assert_eq!(hex(&peer.read_exact(16)), REQUEST);
+    peer.stream.set_timeout(Duration::from_millis(50));
+    assert!(peer.stream.read(&mut [0]).is_err(), "more than the request, or the client did not wait");
+}
+
+fn short() -> Options {
+    Options { timeout: SHORT, cancel_timeout: options().timeout, ..options() }
+}
+
+fn start(config: &Config, options: &Options) -> Connection {
+    Connection::connect(config, options).unwrap()
+}
+
+/// The next statement of a connection that is still good, with the time a busy machine may need.
+fn goes_on(conn: &mut Connection) {
+    assert!(conn.is_usable());
+    conn.options.timeout = options().timeout;
+    assert_eq!(conn.execute("SELECT 1", &[]), Ok(1));
+}
+
+fn answers_the_next(session: &mut Peer) {
+    assert_eq!(session.query().0, "SELECT 1");
+    session.answer(&[("one", 23)], &[vec![Some(b"1")]], "SELECT 1", b'I');
+}
+
+#[test]
+fn the_cancel_request_is_the_one_in_the_docs() {
+    assert_eq!(hex(&frontend::cancel_request(99, &[5, 6, 7, 8])), REQUEST);
+}
+
+#[test]
+fn a_statement_past_its_deadline_is_cancelled_and_the_connection_goes_on() {
+    let fake = listening(|listener| {
+        let mut session = busy(accept(listener));
+        takes_the_request(accept(listener));
+        session.fail("57014", "canceling statement due to user request", b'E');
+        answers_the_next(&mut session);
+    });
+    let mut conn = start(&fake.config(), &short());
+    let Err(Error::Server(e)) = conn.query("SELECT slow()", &[]) else { panic!("not cancelled") };
+    assert_eq!(e.sqlstate, "57014");
+    assert_eq!(conn.tx_status(), TxStatus::Failed);
+    goes_on(&mut conn);
+    fake.finish();
+}
+
+#[test]
+fn a_cancel_that_comes_too_late_in_a_transaction_gives_the_normal_answer() {
+    let fake = listening(|listener| {
+        let mut session = busy(accept(listener));
+        takes_the_request(accept(listener));
+        session.answer(&[("slow", 25)], &[vec![Some(b"done")]], "SELECT 1", b'T');
+        answers_the_next(&mut session);
+    });
+    let mut conn = start(&fake.config(), &short());
+    let rows = conn.query("SELECT slow()", &[]).unwrap();
+    assert_eq!(rows.get(0).unwrap().get_text(0), Ok(Some("done")));
+    assert_eq!(conn.tx_status(), TxStatus::InTransaction);
+    goes_on(&mut conn);
+    fake.finish();
+}
+
+/// A cancel ends a commit's wait for a synchronous standby, and the server answers as if it had not. It warns, but not a
+/// session that has `client_min_messages` at `error`.
+#[test]
+fn a_statement_that_commits_after_its_cancel_is_not_a_success() {
+    let cases = [
+        ("COMMIT", "COMMIT", b'I'),
+        ("COMMIT AND CHAIN", "COMMIT", b'T'),
+        ("INSERT INTO t VALUES (1)", "INSERT 0 1", b'I'),
+        ("CREATE TABLE u AS SELECT 1 AS i", "SELECT 1", b'I'),
+    ];
+    for (sql, tag, status) in cases {
+        let fake = listening(move |listener| {
+            let mut session = accept(listener);
+            session.trust_login();
+            assert_eq!(session.query().0, sql);
+            takes_the_request(accept(listener));
+            session.answer(&[], &[], tag, status);
+        });
+        let mut conn = start(&fake.config(), &short());
+        assert_eq!(conn.execute(sql, &[]), Err(Error::Timeout), "{sql}");
+        assert!(!conn.is_usable());
+        fake.finish();
+    }
+}
+
+/// The server has the answer ready but keeps the second connection open: the request may still be on its way, and it
+/// would cancel whatever runs when it arrives.
+#[test]
+fn a_connection_is_not_used_again_while_its_cancel_may_be_on_its_way() {
+    let fake = listening(|listener| {
+        let mut session = busy(accept(listener));
+        let mut second = accept(listener);
+        assert_eq!(hex(&second.read_exact(16)), REQUEST);
+        session.answer(&[("slow", 25)], &[vec![Some(b"done")]], "SELECT 1", b'T');
+        assert!(second.closed(), "the client gave up waiting");
+    });
+    let mut conn = start(&fake.config(), &Options { cancel_timeout: SHORT, ..short() });
+    assert_eq!(conn.query("SELECT slow()", &[]), Err(Error::Timeout));
+    assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Unusable));
+    fake.finish();
+}
+
+/// Also when the connection ends in the middle of the answer.
+#[test]
+fn a_server_that_answers_the_request_is_not_trusted_to_have_taken_it() {
+    let answer = ready(b'I');
+    for length in [1, answer.len()] {
+        let sent = answer[..length].to_vec();
+        let fake = listening(move |listener| {
+            let mut session = busy(accept(listener));
+            let mut second = accept(listener);
+            assert_eq!(hex(&second.read_exact(16)), REQUEST);
+            second.send(&sent);
+            drop(second);
+            session.answer(&[("slow", 25)], &[vec![Some(b"done")]], "SELECT 1", b'T');
+        });
+        let mut conn = start(&fake.config(), &short());
+        assert_eq!(conn.query("SELECT slow()", &[]), Err(Error::Timeout), "{length} bytes");
+        assert!(!conn.is_usable());
+        fake.finish();
+    }
+}
+
+/// A socket that is closed with bytes still unread sends a reset, which does not say that the request was taken.
+#[test]
+fn a_reset_does_not_count_as_the_end_of_the_cancel() {
+    let fake = listening(|listener| {
+        let mut session = busy(accept(listener));
+        let mut second = accept(listener);
+        assert_eq!(hex(&second.read_exact(8)), REQUEST[..16]);
+        drop(second);
+        session.answer(&[("slow", 25)], &[vec![Some(b"done")]], "SELECT 1", b'T');
+    });
+    let mut conn = start(&fake.config(), &short());
+    assert_eq!(conn.query("SELECT slow()", &[]), Err(Error::Timeout));
+    assert!(!conn.is_usable());
+    fake.finish();
+}
+
+#[test]
+fn a_statement_that_a_cancel_does_not_end_is_given_up_after_the_second_wait() {
+    let fake = listening(|listener| {
+        let mut session = busy(accept(listener));
+        assert_eq!(hex(&accept(listener).read_exact(16)), REQUEST);
+        assert!(session.closed(), "quiet until the client has gone");
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "a second cancel");
+    });
+    let mut conn = start(&fake.config(), &Options { cancel_timeout: SHORT, ..short() });
+    let begun = Instant::now();
+    assert_eq!(conn.query("SELECT slow()", &[]), Err(Error::Timeout));
+    assert!(begun.elapsed() < WELL_UNDER, "{:?}", begun.elapsed());
+    assert!(!conn.is_usable());
+    fake.finish();
+}
+
+#[test]
+fn a_cancel_that_can_not_be_sent_leaves_the_timeout() {
+    for no_key in [false, true] {
+        let fake = listening(|listener| assert!(busy(accept(listener)).closed()));
+        let mut conn = start(&fake.config(), &short());
+        if no_key {
+            conn.key = None;
+        } else {
+            conn.address = SocketAddr::from(([127, 0, 0, 1], CLOSED_PORT));
+        }
+        assert_eq!(conn.query("SELECT slow()", &[]), Err(Error::Timeout));
+        assert!(!conn.is_usable());
+        fake.finish();
+    }
+}
+
+#[test]
+fn no_cancel_is_sent_unless_it_is_asked_for() {
+    assert!(Options::default().cancel_timeout.is_zero());
+    let fake = listening(|listener| {
+        assert!(busy(accept(listener)).closed());
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    });
+    let mut conn = start(&fake.config(), &Options { timeout: SHORT, ..options() });
+    assert_eq!(conn.query("SELECT slow()", &[]), Err(Error::Timeout));
+    fake.finish();
+}
+
+/// The settings of the real server, over TLS when `PGSSLROOTCERT` names its root.
+fn real() -> Config {
+    match std::env::var("PGSSLROOTCERT") {
+        Ok(path) => real_config().tls(Arc::new(Roots::from_der([std::fs::read(path).unwrap().as_slice()]).unwrap())),
+        Err(_) => real_config(),
+    }
+}
+
+#[test]
+#[ignore = "needs a PostgreSQL server: PGHOST, PGPORT; run with --ignored"]
+fn a_real_server_stops_the_statement_and_never_the_next_one() {
+    let mut watcher = start(&real(), &Options::default());
+    let mut works_on = |pid: i64| {
+        let rows = watcher.query("SELECT 1 FROM pg_stat_activity WHERE pid = $1::int AND state = 'active'", &[&pid]).unwrap();
+        !rows.is_empty()
+    };
+    // Without a cancel the server goes on after the client has gone.
+    let mut conn = start(&real(), &Options { timeout: SHORT, ..Options::default() });
+    let pid = real_pid(&mut conn);
+    assert_eq!(conn.query("SELECT pg_sleep(5)", &[]), Err(Error::Timeout));
+    drop(conn);
+    assert!(works_on(pid));
+    // With one it stops, and the session goes on, also when the statement ran in a transaction.
+    let mut conn = start(&real(), &short());
+    let pid = real_pid(&mut conn);
+    let mut tx = conn.transaction().unwrap();
+    let Err(Error::Server(e)) = tx.query("SELECT pg_sleep(60)", &[]) else { panic!("not cancelled") };
+    assert_eq!(e.sqlstate, "57014");
+    drop(tx);
+    assert_eq!(conn.tx_status(), TxStatus::Idle);
+    assert!(!works_on(pid));
+    // Statements that end at about the time of their cancel: some are stopped and some are not, and the next is never hit.
+    let (mut cancelled, mut late) = (0, 0);
+    for i in 0..200 {
+        let seconds = 0.02 + f64::from(i % 50) / 500.0;
+        conn.query("BEGIN", &[]).unwrap();
+        conn.options.timeout = Duration::from_millis(20);
+        match conn.query("SELECT pg_sleep($1::float8)", &[&seconds]) {
+            Ok(_) => late += 1,
+            Err(Error::Server(e)) if e.sqlstate == "57014" => cancelled += 1,
+            Err(e) => panic!("{e}"),
+        }
+        conn.options.timeout = options().timeout;
+        conn.query("ROLLBACK", &[]).unwrap();
+        goes_on(&mut conn);
+    }
+    println!("{cancelled} cancelled, {late} answered");
+    assert!(cancelled > 0 && late > 0);
+}

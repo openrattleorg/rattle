@@ -482,8 +482,8 @@ impl<G: std::borrow::BorrowMut<Globals>> Session<G> {
     /// WHOLE OR NOT AT ALL (there is no prefix of a record or of a module's file worth keeping —
     /// unlike a text, whose items before an error are admitted), but for one case: if another hand takes a name while the
     /// items are installed, those before it stay, and [`Session::items`] lists them. One that does not wholly decode
-    /// is a `Parse` error naming the byte; an item the kernel rejects is its error, with no
-    /// position (there is no text). No refs, sites or timings' positions are recorded.
+    /// is a `Parse` error naming the byte, or a `ResourceLimit` one if its names take more room than they may;
+    /// an item the kernel rejects is its error, with no position (there is no text). No refs, sites or timings' positions are recorded.
     ///
     /// `under`: what every item's name must begin with (`crate::binary::decode`; `""` for any name).
     pub fn load_items(
@@ -630,7 +630,10 @@ impl<G: std::borrow::BorrowMut<Globals>> Session<G> {
                 // by the caller's `release_prepared`
                 table_mut(&mut self.globals).discard_open_terms();
                 return Err(FrontError {
-                    kind: FrontErrorKind::Parse,
+                    kind: match e.at_a_limit {
+                        true => FrontErrorKind::ResourceLimit,
+                        false => FrontErrorKind::Parse,
+                    },
                     message: format!("the module's binary form does not read back: {e}"),
                     pos: None,
                     span: None,

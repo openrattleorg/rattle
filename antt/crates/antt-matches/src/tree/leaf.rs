@@ -110,6 +110,7 @@ pub(super) fn leaf<S: Sem>(
         left_out,
         nodes: st.handle(s),
         covers,
+        case_of: one.case_of.map(|(c, _)| c),
     };
     let body = statement::body(s, f, &st, one, leaf)?;
     let record = LeafAt {

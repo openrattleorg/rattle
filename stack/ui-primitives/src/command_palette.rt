@@ -1,0 +1,220 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! A modal search for commands. The input names the active option, and
+//! a polite status region holds the match count. The caller runs a
+//! chosen command, not the palette.
+//!
+//! See the [ARIA combobox pattern](https://www.w3.org/WAI/ARIA/apg/patterns/combobox/).
+
+use crate::combobox::Combobox;
+use crate::dialog::Dialog;
+use crate::part::{bool_text, Part};
+use crate::Key;
+use ui::diff::Path;
+use ui::element::{BuildError, Element};
+
+/// The heading and commands in one group, in display order.
+pub struct Group<'a> {
+    pub name: &'a str,
+    /// Pairs of the command's label and whether it is disabled.
+    pub commands: &'a [(&'a str, bool)],
+}
+
+/// Words used by the palette, in the app's language.
+pub struct Words<'a> {
+    pub title: &'a str,
+    pub search: &'a str,
+    pub placeholder: &'a str,
+    pub close: &'a str,
+    /// Given the number of visible commands, including disabled ones.
+    pub matches: &'a dyn Fn(usize) -> String,
+}
+
+/// What a key or click did. A handled key needs its native action stopped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    pub handled: bool,
+    /// Focus to apply after rendering, if it moves.
+    pub focus: Option<Path>,
+    /// The chosen command's index across the original groups, if any.
+    pub command: Option<usize>,
+}
+
+/// The exclusive end of a named group in the flat command list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GroupEnd {
+    name: String,
+    end: usize,
+}
+
+/// A named dialog with a searchable, grouped list of commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandPalette {
+    dialog: Dialog,
+    search: Combobox,
+    groups: Vec<GroupEnd>,
+}
+
+/// In the dialog: title, label, then text input.
+const SEARCH_CHILD: usize = 2;
+
+impl CommandPalette {
+    /// A closed palette. Use a nonempty `id` without ASCII whitespace;
+    /// it and the IDs derived from it must be unique on the page.
+    pub fn new(id: &str, groups: &[Group<'_>]) -> CommandPalette {
+        let mut commands = Vec::new();
+        let mut ends = Vec::new();
+        for group in groups {
+            commands.extend_from_slice(group.commands);
+            ends.push(GroupEnd { name: group.name.to_string(), end: commands.len() });
+        }
+        CommandPalette {
+            dialog: Dialog::new(id),
+            search: Combobox::new(&format!("{id}-search"), &commands),
+            groups: ends,
+        }
+    }
+
+    /// Whether the dialog is open, including when nothing matches.
+    pub fn is_open(&self) -> bool {
+        self.dialog.is_open()
+    }
+
+    /// Opens the dialog at `at` and returns the search field's focus path.
+    /// Calling again while open retains the query and the original opener.
+    pub fn open(&mut self, at: &Path, opener: Path) -> Path {
+        if !self.is_open() {
+            self.dialog.show(opener);
+            // No old choice or active option carries into the next search.
+            self.search.reset();
+        }
+        search_path(at)
+    }
+
+    /// Closes without choosing, giving focus back to its opener.
+    pub fn close(&mut self) -> Option<Path> {
+        self.dialog.close()
+    }
+
+    /// The whole value of the search input after an edit.
+    pub fn type_text(&mut self, text: &str) {
+        if self.is_open() {
+            self.search.type_text(text);
+        }
+    }
+
+    /// Runs a click on the given command. A hidden or disabled command
+    /// cannot be chosen, even if an old render still reports a click on it.
+    pub fn click(&mut self, command: usize) -> Reply {
+        if !self.is_open() || !self.search.matches().contains(&command) {
+            return Reply::default();
+        }
+        let chosen = self.search.click(command).chose;
+        self.chosen(chosen)
+    }
+
+    /// The caller executes the command after applying the closed view.
+    fn chosen(&mut self, command: Option<usize>) -> Reply {
+        match command {
+            Some(command) => Reply { handled: true, focus: self.close(), command: Some(command) },
+            None => Reply::default(),
+        }
+    }
+
+    /// A key on the open page. List keys on the dialog return focus to
+    /// the search field; Enter chooses only from the search field.
+    pub fn key(&mut self, page: &Element, at: &Path, focus: Option<&Path>, key: Key) -> Reply {
+        if !self.is_open() {
+            return Reply::default();
+        }
+        match key {
+            Key::Tab | Key::BackTab => Reply {
+                handled: true,
+                focus: self.dialog.key(page, at, focus, key),
+                command: None,
+            },
+            Key::Escape => Reply { handled: true, focus: self.close(), command: None },
+            Key::Up | Key::Down | Key::Enter if focus == Some(at) => {
+                // A click on a heading, disabled option or blank area can focus the dialog itself.
+                // Recover the input without running a command on Enter from that focus.
+                if key != Key::Enter {
+                    self.search.key(key);
+                }
+                Reply { handled: true, focus: Some(search_path(at)), command: None }
+            }
+            Key::Up | Key::Down | Key::Enter if focus == Some(&search_path(at)) => {
+                let chosen = self.search.key(key).chose;
+                let mut reply = self.chosen(chosen);
+                // Even with no active result, Enter does not submit the form behind the dialog.
+                reply.handled = true;
+                reply
+            }
+            _ => Reply::default(),
+        }
+    }
+
+    /// The modal with a named combobox, result groups and a close button.
+    pub fn view(&self, words: Words<'_>) -> Result<Element, BuildError> {
+        let matches = if self.is_open() { self.search.matches() } else { Vec::new() };
+        let expanded = !matches.is_empty();
+        let active = self.search.active().filter(|_| expanded);
+        let mut list = Part::new("div", "list")
+            .attr("role", "listbox")
+            .attr("id", self.search.list_id())
+            .attr("aria-label", words.search)
+            .attr_if(!expanded, "hidden", "");
+        let mut next = 0;
+        for (index, group) in self.groups.iter().enumerate() {
+            let start = next;
+            while next < matches.len() && matches[next] < group.end {
+                next += 1;
+            }
+            if start == next {
+                continue;
+            }
+            let options = matches[start..next].iter().map(|&at| {
+                let (label, disabled) = self.search.option(at);
+                let id = self.search.option_id(at);
+                Part::new("div", "option")
+                    .key(&id)
+                    .attr("role", "option")
+                    .attr("id", &id)
+                    .attr("data-command", at.to_string())
+                    .attr("aria-selected", bool_text(active == Some(at)))
+                    .attr_if(disabled, "aria-disabled", "true")
+                    .attr_if(active == Some(at), "data-state", "active")
+                    .text(label)
+                    .build()
+            });
+            list = list.child(
+                Part::new("div", "group")
+                    .key(&index.to_string())
+                    .attr("role", "group")
+                    .attr("aria-label", &group.name)
+                    .child(Part::new("div", "group-label").attr("aria-hidden", "true").text(&group.name).build())
+                    .children(options)
+                    .build(),
+            );
+        }
+        let status = if self.is_open() { (words.matches)(matches.len()) } else { String::new() };
+        self.dialog.view(
+            words.title,
+            vec![
+                Part::new("label", "label").attr("for", self.search.id()).text(words.search).build()?,
+                self.search.input(words.placeholder, expanded, active)?,
+                list.build()?,
+                Part::new("div", "status").attr("role", "status").attr("aria-live", "polite").text(&status).build()?,
+                Part::new("button", "close").attr("type", "button").text(words.close).build()?,
+            ],
+        )
+    }
+}
+
+/// The search input's path under the supplied dialog path.
+fn search_path(at: &Path) -> Path {
+    let mut path = at.clone();
+    path.push(SEARCH_CHILD);
+    path
+}

@@ -306,6 +306,10 @@ fn part(first: u64, last: u64) -> Selection {
     Selection::Partial { first, last }
 }
 
+fn parts(ranges: &[(u64, u64)]) -> Selection {
+    Selection::Parts(ranges.to_vec())
+}
+
 #[test]
 fn ranges_pick_the_bytes_the_standard_says() {
     let at = |value: &str| select(value, 10_000);
@@ -342,14 +346,38 @@ fn ranges_pick_the_bytes_the_standard_says() {
 }
 
 #[test]
-fn several_ranges_bad_ranges_and_other_units_get_the_whole_file() {
+fn bad_ranges_and_other_units_get_the_whole_file() {
     for value in [
-        "bytes=0-1,5-6", "bytes=0-0,-1", "bytes=0-999, 4500-5499, -1000", "bytes=9-3", "bytes=", "bytes=,", "bytes=-", "bytes=a-b", "bytes=1",
+        "bytes=9-3", "bytes=", "bytes=,", "bytes=-", "bytes=a-b", "bytes=1",
         "bytes=1-2-3", "bytes=0 -5", "bytes=+1-2", "bytes=-5-", "bytes=1-2,x", "items=0-1", "0-1", "", "bytes", "bytes =0-1", "bytes=0x1-2",
         "bytes=\u{663}-5", "bytes=0-1;2-3",
     ] {
         assert_eq!(select(value, 10_000), Selection::Whole, "{value:?}");
     }
+}
+
+#[test]
+fn several_ranges_are_selected_joined_and_limited() {
+    // Two ranges.
+    assert_eq!(select("bytes=0-1,5-6", 10_000), parts(&[(0, 1), (5, 6)]));
+    // Overlapping and touching ranges are joined.
+    assert_eq!(select("bytes=0-5,4-8", 10_000), part(0, 8));
+    assert_eq!(select("bytes=0-5,6-8", 10_000), part(0, 8));
+    assert_eq!(select("bytes=8-9,0-1,1-3", 10_000), parts(&[(0, 3), (8, 9)]));
+    // One out of range is ignored when others are satisfiable.
+    assert_eq!(select("bytes=10000-,0-1,5-6", 10_000), parts(&[(0, 1), (5, 6)]));
+    assert_eq!(select("bytes=0-0,-1", 10_000), parts(&[(0, 0), (9999, 9999)]));
+    // All out of range is unsatisfiable.
+    assert_eq!(select("bytes=10000-,20000-30000", 10_000), Selection::Unsatisfiable);
+    // Too many ranges fall back to the whole file.
+    let many = (0..(crate::range::MAX_RANGES + 1)).map(|i| format!("{}-{}", i * 2, i * 2)).collect::<Vec<_>>().join(",");
+    assert_eq!(select(&format!("bytes={many}"), 100_000), Selection::Whole);
+    // Parts are built in memory, so too many bytes fall back to the whole file.
+    let most = crate::range::MAX_PARTS_BYTES;
+    let fits = format!("bytes=0-{},{}-{}", most - 2, most, most);
+    assert_eq!(select(&fits, 1 << 40), parts(&[(0, most - 2), (most, most)]));
+    let over = format!("bytes=0-{},{}-{}", most - 1, most + 1, most + 1);
+    assert_eq!(select(&over, 1 << 40), Selection::Whole);
 }
 
 #[test]
@@ -466,14 +494,40 @@ fn one_range_is_206_with_content_range_and_an_unsatisfiable_one_416() {
 }
 
 #[test]
-fn several_ranges_are_answered_with_the_whole_file() {
-    for value in ["bytes=0-1,5-6", "bytes=9-3", "items=0-1"] {
+fn several_ranges_are_answered_as_multipart_and_bad_ones_as_whole_file() {
+    let many = planned("GET", &[("Range", "bytes=0-1,5-6")]);
+    assert_eq!(many.status, 206);
+    assert_eq!(many.body, None);
+    assert_eq!(many.parts, vec![(0, 1), (5, 6)]);
+    assert_eq!(field(&many, "Content-Range"), None);
+    let content_type = field(&many, "Content-Type").unwrap();
+    assert!(content_type.starts_with("multipart/byteranges; boundary="), "{content_type}");
+
+    // Overlapping ranges are joined.
+    let joined = planned("GET", &[("Range", "bytes=0-5,4-8")]);
+    assert_eq!((joined.status, joined.body), (206, Some((0, 9))));
+    assert_eq!(joined.parts, Vec::<(u64, u64)>::new());
+    assert_eq!(field(&joined, "Content-Range"), Some("bytes 0-8/10000"));
+
+    // One out of range is ignored when others are satisfiable.
+    let one_bad = planned("GET", &[("Range", "bytes=10000-,0-1,5-6")]);
+    assert_eq!(one_bad.status, 206);
+    assert_eq!(one_bad.parts, vec![(0, 1), (5, 6)]);
+
+    // Too many ranges fall back to the whole file.
+    let too_many = (0..(crate::range::MAX_RANGES + 1)).map(|i| format!("{}-{}", i * 2, i * 2)).collect::<Vec<_>>().join(",");
+    let whole = planned("GET", &[("Range", &format!("bytes={too_many}"))]);
+    assert_eq!((whole.status, whole.body, field(&whole, "Content-Range")), (200, Some((0, 10_000)), None));
+
+    // Bad/malformed multi-range syntax still falls back to whole file.
+    for value in ["bytes=9-3,0-1", "items=0-1,2-3"] {
         let whole = planned("GET", &[("Range", value)]);
         assert_eq!((whole.status, whole.body, field(&whole, "Content-Range")), (200, Some((0, 10_000)), None), "{value}");
     }
     // Two lines of the field are two ranges as well.
     let two = planned("GET", &[("Range", "bytes=0-1"), ("Range", "bytes=5-6")]);
-    assert_eq!((two.status, two.body), (200, Some((0, 10_000))));
+    assert_eq!(two.status, 206);
+    assert_eq!(two.parts, vec![(0, 1), (5, 6)]);
 }
 
 #[test]
@@ -757,8 +811,28 @@ fn a_folder_and_a_prefix_are_checked_when_files_are_made() {
     assert!(Files::new(&dir.0, "").is_ok() && Files::new(&dir.0, "/static").is_ok() && Files::new(&dir.0, "/a/b").is_ok());
     assert!(Files::new(&file, "").is_err(), "a file is not a folder");
     assert!(Files::new(dir.0.join("missing"), "").is_err());
-    for prefix in ["static", "/static/", "/", "/a%20b", "/a?b", "/a#b", "/c:"] {
+    for prefix in ["static", "/static/", "/", "/a%20b", "/a?b", "/a#b", "/c:", "/*a"] {
         assert!(Files::new(&dir.0, prefix).is_err(), "{prefix}");
+    }
+}
+
+#[test]
+fn a_mounted_folder_is_served_at_any_depth() {
+    let dir = Dir::new();
+    let deep = "d/".repeat(20);
+    dir.write(&format!("site/{deep}file.txt"), b"deep");
+    dir.write(&format!("site/{deep}index.html"), b"<p>deep</p>");
+    for prefix in ["", "/static"] {
+        let address = start(Files::new(dir.0.join("site"), prefix).unwrap());
+        for (path, body) in [("file.txt", &b"deep"[..]), ("", &b"<p>deep</p>"[..])] {
+            let (head, got) = fetch(address, "GET", &format!("{prefix}/{deep}{path}"), "");
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{prefix}: {head}");
+            assert_eq!(got, body, "{prefix}");
+        }
+        // Still no empty name, and only `GET` is routed.
+        assert!(fetch(address, "GET", &format!("{prefix}/d//file.txt"), "").0.starts_with("HTTP/1.1 404"));
+        let (head, _) = fetch(address, "POST", &format!("{prefix}/{deep}file.txt"), "Content-Length: 0\r\n");
+        assert!(head.starts_with("HTTP/1.1 405") && header(&head, "Allow") == Some("GET"), "{head}");
     }
 }
 
@@ -1024,16 +1098,16 @@ mod redirect;
 fn no_part_of_the_file_server_can_panic_by_construction() {
     // A program built with Rattle aborts on a panic, so a path or a conditional field that a client sent must not have a way to one.
     for (file, source) in [
-        ("condition.rs", include_str!("condition.rs")),
-        ("date.rs", include_str!("date.rs")),
-        ("lib.rs", include_str!("lib.rs")),
-        ("listing.rs", include_str!("listing.rs")),
-        ("location.rs", include_str!("location.rs")),
-        ("mime.rs", include_str!("mime.rs")),
-        ("path.rs", include_str!("path.rs")),
-        ("plan.rs", include_str!("plan.rs")),
-        ("range.rs", include_str!("range.rs")),
-        ("serve.rs", include_str!("serve.rs")),
+        ("condition.rt", include_str!("condition.rt")),
+        ("date.rt", include_str!("date.rt")),
+        ("lib.rt", include_str!("lib.rt")),
+        ("listing.rt", include_str!("listing.rt")),
+        ("location.rt", include_str!("location.rt")),
+        ("mime.rt", include_str!("mime.rt")),
+        ("path.rt", include_str!("path.rt")),
+        ("plan.rt", include_str!("plan.rt")),
+        ("range.rt", include_str!("range.rt")),
+        ("serve.rt", include_str!("serve.rt")),
     ] {
         let found = no_panic::sites(source);
         assert!(found.is_empty(), "{file} can panic here: {found:?}");

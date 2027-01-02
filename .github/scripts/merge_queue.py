@@ -20,7 +20,7 @@ import ci_queue  # which needs no other file, so what both use is there
 
 BRANCH = ci_queue.QUEUE_BRANCH
 ENTRIES = ci_queue.QUEUE_ENTRIES
-GATES = ci_queue.BRANCH_GATES
+GATES = ci_queue.REQUIRED_GATES
 BOT = "github-actions"  # as GraphQL gives the login; REST adds [bot]
 TRIES = 2  # how often one commit is queued before a person has to look
 

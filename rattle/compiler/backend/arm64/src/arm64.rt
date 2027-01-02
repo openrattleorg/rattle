@@ -3,6 +3,7 @@
 
 //! AArch64 (arm64) ISA types and 32-bit little-endian instruction encoder for Apple Silicon macOS.
 
+/// Selects the access size for memory operations and the value width for extension.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Width {
     B8,
@@ -12,6 +13,7 @@ pub enum Width {
 }
 
 impl Width {
+    /// Returns the two-bit size field used by load, store, and atomic encodings.
     pub fn bits(self) -> u32 {
         match self {
             Width::B8 => 0,
@@ -21,6 +23,7 @@ impl Width {
         }
     }
 
+    /// Returns the size in bytes for scaling memory offsets.
     pub fn bytes(self) -> u64 {
         match self {
             Width::B8 => 1,
@@ -30,6 +33,7 @@ impl Width {
         }
     }
 
+    /// Rounds a byte count up to 1, 2, 4, or 8 bytes, capping it at 8.
     pub fn from_bytes(n: u64) -> Width {
         if n <= 1 {
             Width::B8
@@ -85,6 +89,7 @@ pub const BASE_REG: u32 = X27;
 pub const LIMIT_REG: u32 = X28;
 pub const RES_REG: u32 = X8;
 
+/// Maps argument slots 0 through 7 to X0 through X7 and falls back to X0.
 pub fn arg_reg(index: usize) -> u32 {
     match index {
         0 => X0,
@@ -99,6 +104,7 @@ pub fn arg_reg(index: usize) -> u32 {
     }
 }
 
+/// Names the invertible NZCV conditions accepted by conditional encoders.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Cond {
     Eq = 0,
@@ -118,10 +124,12 @@ pub enum Cond {
 }
 
 impl Cond {
+    /// Returns the four-bit condition field for a branch or select.
     pub fn code(self) -> u32 {
         self as u32
     }
 
+    /// Returns the condition that succeeds for the opposite NZCV outcome.
     pub fn invert(self) -> Cond {
         match self {
             Cond::Eq => Cond::Ne,
@@ -142,6 +150,7 @@ impl Cond {
     }
 }
 
+/// Keeps the low bits of a signed immediate without checking that it fits.
 fn mask_signed(bits: u32, v: i64) -> u32 {
     let mask = if bits >= 32 {
         u32::MAX
@@ -151,62 +160,76 @@ fn mask_signed(bits: u32, v: i64) -> u32 {
     (v as u32) & mask
 }
 
+/// Packs the low five bits of the destination and first source register numbers.
 fn rd_rn(rd: u32, rn: u32) -> u32 {
     ((rn & 31) << 5) | (rd & 31)
 }
 
+/// Packs the low five bits of three registers into the Rd, Rn, and Rm fields.
 fn rd_rn_rm(rd: u32, rn: u32, rm: u32) -> u32 {
     ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
 
+/// Packs Rd, Rn, and the low 12 bits of the immediate into their instruction fields.
 fn rd_rn_imm12(rd: u32, rn: u32, imm: u32) -> u32 {
     ((imm & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
 // ---- Move wide immediates (64-bit)
 
+/// Encodes MOVZ Xd, #imm16, LSL #shift, clearing other lanes. Pass imm16 in 0..=65535 and hw in 0..=3 for shift = 16 * hw.
 pub fn movz(rd: u32, imm16: u32, hw: u32) -> u32 {
     0xD280_0000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
 }
 
+/// Encodes MOVK Xd, #imm16, LSL #shift, preserving other lanes. Pass imm16 in 0..=65535 and hw in 0..=3 for shift = 16 * hw.
 pub fn movk(rd: u32, imm16: u32, hw: u32) -> u32 {
     0xF280_0000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
 }
 
+/// Encodes MOVN Xd, #imm16, LSL #shift, complementing the shifted value. Pass imm16 in 0..=65535 and hw in 0..=3 for shift = 16 * hw.
 pub fn movn(rd: u32, imm16: u32, hw: u32) -> u32 {
     0x9280_0000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
 }
 
 // ---- Add / Sub immediate (64-bit; works with SP!)
 
+/// Encodes ADD Xd|SP, Xn|SP, #imm. The caller supplies an unshifted immediate in 0..=4095.
 pub fn add_imm(rd: u32, rn: u32, imm: u32) -> u32 {
     0x9100_0000 | rd_rn_imm12(rd, rn, imm)
 }
 
+/// Encodes ADD Xd|SP, Xn|SP, #imm, LSL #12. The caller supplies the 12-bit field in 0..=4095.
 pub fn add_imm12(rd: u32, rn: u32, imm: u32) -> u32 {
     0x9140_0000 | rd_rn_imm12(rd, rn, imm)
 }
 
+/// Encodes SUB Xd|SP, Xn|SP, #imm. The caller supplies an unshifted immediate in 0..=4095.
 pub fn sub_imm(rd: u32, rn: u32, imm: u32) -> u32 {
     0xD100_0000 | rd_rn_imm12(rd, rn, imm)
 }
 
+/// Encodes SUB Xd|SP, Xn|SP, #imm, LSL #12. The caller supplies the 12-bit field in 0..=4095.
 pub fn sub_imm12(rd: u32, rn: u32, imm: u32) -> u32 {
     0xD140_0000 | rd_rn_imm12(rd, rn, imm)
 }
 
+/// Encodes ADDS Xd, Xn|SP, #imm and sets NZCV. The caller supplies imm in 0..=4095.
 pub fn adds_imm(rd: u32, rn: u32, imm: u32) -> u32 {
     0xB100_0000 | rd_rn_imm12(rd, rn, imm)
 }
 
+/// Encodes SUBS Xd, Xn|SP, #imm and sets NZCV. The caller supplies imm in 0..=4095.
 pub fn subs_imm(rd: u32, rn: u32, imm: u32) -> u32 {
     0xF100_0000 | rd_rn_imm12(rd, rn, imm)
 }
 
+/// Encodes CMP Xn|SP, #imm, setting NZCV from subtraction. The caller supplies imm in 0..=4095.
 pub fn cmp_imm(rn: u32, imm: u32) -> u32 {
     subs_imm(XZR, rn, imm)
 }
 
+/// Encodes CMN Xn|SP, #imm, setting NZCV from addition. The caller supplies imm in 0..=4095.
 pub fn cmn_imm(rn: u32, imm: u32) -> u32 {
     adds_imm(XZR, rn, imm)
 }
@@ -223,6 +246,7 @@ pub fn mov_sp(rd: u32, rn: u32) -> u32 {
 
 // ---- PC-relative addressing
 
+/// Encodes ADR Xd, label. The caller supplies a byte displacement from the instruction in -1048576..=1048575.
 pub fn adr(rd: u32, delta_bytes: i64) -> u32 {
     let imm = mask_signed(21, delta_bytes);
     let lo = imm & 3;
@@ -232,102 +256,126 @@ pub fn adr(rd: u32, delta_bytes: i64) -> u32 {
 
 // ---- ALU register (64-bit)
 
+/// Encodes ADD Xd, Xn, Xm using the zero register for operand number 31.
 pub fn add_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0x8B00_0000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes ADD Xd|SP, Xn|SP, Xm, UXTX #0 so the destination and first source can address SP.
 pub fn add_sp_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0x8B20_6000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes SUB Xd|SP, Xn|SP, Xm, UXTX #0 so the destination and first source can address SP.
 pub fn sub_sp_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0xCB20_6000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes ADDS Xd, Xn, Xm, setting NZCV for a carry chain or comparison.
 pub fn adds_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0xAB00_0000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes ADC Xd, Xn, Xm, consuming carry without changing NZCV.
 pub fn adc_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9A00_0000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes ADCS Xd, Xn, Xm, consuming carry and updating NZCV.
 pub fn adcs_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0xBA00_0000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes SUB Xd, Xn, Xm using the zero register for operand number 31.
 pub fn sub_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0xCB00_0000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes SUBS Xd, Xn, Xm, setting NZCV for a borrow chain or comparison.
 pub fn subs_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0xEB00_0000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes SBC Xd, Xn, Xm, subtracting the borrow indicated by clear carry.
 pub fn sbc_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0xDA00_0000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes SBCS Xd, Xn, Xm, subtracting the borrow indicated by clear carry and updating NZCV.
 pub fn sbcs_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0xFA00_0000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes CMP Xn, Xm, setting NZCV from Xn minus Xm.
 pub fn cmp_reg(rn: u32, rm: u32) -> u32 {
     subs_reg(XZR, rn, rm)
 }
 
+/// Encodes NEG Xd, Xm via subtraction from XZR without updating NZCV.
 pub fn neg_reg(rd: u32, rm: u32) -> u32 {
     sub_reg(rd, XZR, rm)
 }
 
+/// Encodes AND Xd, Xn, Xm for masking bits without changing NZCV.
 pub fn and_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0x8A00_0000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes ORR Xd, Xn, Xm for combining bit patterns without changing NZCV.
 pub fn orr_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0xAA00_0000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes EOR Xd, Xn, Xm for toggling bits without changing NZCV.
 pub fn eor_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0xCA00_0000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes MVN Xd, Xm via ORN with XZR.
 pub fn mvn_reg(rd: u32, rm: u32) -> u32 {
     0xAA20_03E0 | ((rm & 31) << 16) | (rd & 31)
 }
 
 // ---- Variable shifts & rotates
 
+/// Encodes LSLV Xd, Xn, Xm using the low six bits of Xm as the count.
 pub fn lslv(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9AC0_2000 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes LSRV Xd, Xn, Xm using the low six bits of Xm as the count.
 pub fn lsrv(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9AC0_2400 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes ASRV Xd, Xn, Xm using the low six bits of Xm and preserving the sign of Xn.
 pub fn asrv(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9AC0_2800 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes RORV Xd, Xn, Xm with a rotation count modulo 64.
 pub fn rorv(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9AC0_2C00 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes RORV Wd, Wn, Wm with a rotation count modulo 32.
 pub fn rorv32(rd: u32, rn: u32, rm: u32) -> u32 {
     0x1AC0_2C00 | rd_rn_rm(rd, rn, rm)
 }
 
 // ---- Bitfields, immediate shifts, extensions
 
+/// Encodes UBFM Xd, Xn, #immr, #imms, zeroing outside the resulting field. Both fields must be in 0..=63.
 pub fn ubfm64(rd: u32, rn: u32, immr: u32, imms: u32) -> u32 {
     0xD340_0000 | ((immr & 63) << 16) | ((imms & 63) << 10) | rd_rn(rd, rn)
 }
 
+/// Encodes SBFM Xd, Xn, #immr, #imms, extending the field's sign above it. Both fields must be in 0..=63.
 pub fn sbfm64(rd: u32, rn: u32, immr: u32, imms: u32) -> u32 {
     0x9340_0000 | ((immr & 63) << 16) | ((imms & 63) << 10) | rd_rn(rd, rn)
 }
 
+/// Encodes UBFM Xd, Xn, #0, #(width-1) to clear upper bits, or MOV Xd, Xn at 64 bits.
 pub fn uxt(w: Width, rd: u32, rn: u32) -> u32 {
     match w {
         Width::B8 => ubfm64(rd, rn, 0, 7),
@@ -337,6 +385,7 @@ pub fn uxt(w: Width, rd: u32, rn: u32) -> u32 {
     }
 }
 
+/// Encodes SBFM Xd, Xn, #0, #(width-1) to copy the sign into upper bits, or MOV Xd, Xn at 64 bits.
 pub fn sxt(w: Width, rd: u32, rn: u32) -> u32 {
     match w {
         Width::B8 => sbfm64(rd, rn, 0, 7),
@@ -346,14 +395,17 @@ pub fn sxt(w: Width, rd: u32, rn: u32) -> u32 {
     }
 }
 
+/// Encodes LSR Xd, Xn, #shift using k modulo 64.
 pub fn lsr_imm(rd: u32, rn: u32, k: u32) -> u32 {
     ubfm64(rd, rn, k & 63, 63)
 }
 
+/// Encodes ASR Xd, Xn, #shift using k modulo 64.
 pub fn asr_imm(rd: u32, rn: u32, k: u32) -> u32 {
     sbfm64(rd, rn, k & 63, 63)
 }
 
+/// Encodes LSL Xd, Xn, #shift using k modulo 64, with MOV Xd, Xn for zero.
 pub fn lsl_imm(rd: u32, rn: u32, k: u32) -> u32 {
     let s = k & 63;
     if s == 0 {
@@ -365,120 +417,148 @@ pub fn lsl_imm(rd: u32, rn: u32, k: u32) -> u32 {
 
 // ---- Multiply / Divide
 
+/// Encodes MUL Xd, Xn, Xm, keeping the low half of the product.
 pub fn mul(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9B00_7C00 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes UMULH Xd, Xn, Xm for the high 64 bits of an unsigned product.
 pub fn umulh(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9BC0_7C00 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes SMULH Xd, Xn, Xm for the high 64 bits of a signed product.
 pub fn smulh(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9B40_7C00 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes UDIV Xd, Xn, Xm with a zero result for a zero divisor.
 pub fn udiv(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9AC0_0800 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes SDIV Xd, Xn, Xm with truncation toward zero and a zero result for a zero divisor.
 pub fn sdiv(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9AC0_0C00 | rd_rn_rm(rd, rn, rm)
 }
 
+/// Encodes MSUB Xd, Xn, Xm, Xa, computing Xa minus Xn times Xm.
 pub fn msub(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
     0x9B00_8000 | ((rm & 31) << 16) | ((ra & 31) << 10) | rd_rn(rd, rn)
 }
 
 // ---- Bit manipulation
 
+/// Encodes CLZ Xd, Xn, yielding 64 when Xn is zero.
 pub fn clz(rd: u32, rn: u32) -> u32 {
     0xDAC0_1000 | rd_rn(rd, rn)
 }
 
+/// Encodes RBIT Xd, Xn, reversing bit order over the full 64 bits.
 pub fn rbit(rd: u32, rn: u32) -> u32 {
     0xDAC0_0000 | rd_rn(rd, rn)
 }
 
+/// Encodes REV Xd, Xn, reversing all eight bytes of Xn.
 pub fn rev64(rd: u32, rn: u32) -> u32 {
     0xDAC0_0C00 | rd_rn(rd, rn)
 }
 
+/// Encodes REV Wd, Wn, reversing four bytes and clearing the high half of Xd.
 pub fn rev32(rd: u32, rn: u32) -> u32 {
     0x5AC0_0800 | rd_rn(rd, rn)
 }
 
+/// Encodes REV16 Wd, Wn, swapping bytes within each of the two low 16-bit lanes.
 pub fn rev16(rd: u32, rn: u32) -> u32 {
     0x5AC0_0400 | rd_rn(rd, rn)
 }
 
+/// Encodes CSET Xd, cond via CSINC with the inverse condition and two zero operands.
 pub fn cset(rd: u32, c: Cond) -> u32 {
     0x9A9F_07E0 | (c.invert().code() << 12) | (rd & 31)
 }
 
+/// Encodes CSEL Xd, Xn, Xm, cond, selecting Xn when the NZCV condition holds.
 pub fn csel(rd: u32, rn: u32, rm: u32, c: Cond) -> u32 {
     0x9A80_0000 | ((rm & 31) << 16) | (c.code() << 12) | rd_rn(rd, rn)
 }
 
 // ---- Loads & Stores
 
+/// Encodes the width-specific LDR Rt, [Xn|SP, #offset]. The caller supplies a scaled field in 0..=4095, in units of the access size.
 pub fn ldr_uoff(w: Width, rt: u32, rn: u32, scaled: u32) -> u32 {
     (w.bits() << 30) | 0x3940_0000 | rd_rn_imm12(rt, rn, scaled)
 }
 
+/// Encodes the width-specific STR Rt, [Xn|SP, #offset]. The caller supplies a scaled field in 0..=4095, in units of the access size.
 pub fn str_uoff(w: Width, rt: u32, rn: u32, scaled: u32) -> u32 {
     (w.bits() << 30) | 0x3900_0000 | rd_rn_imm12(rt, rn, scaled)
 }
 
+/// Encodes the width-specific LDUR Rt, [Xn|SP, #offset]. The caller supplies a byte offset in -256..=255.
 pub fn ldur(w: Width, rt: u32, rn: u32, offset: i64) -> u32 {
     (w.bits() << 30) | 0x3840_0000 | (mask_signed(9, offset) << 12) | rd_rn(rt, rn)
 }
 
+/// Encodes the width-specific STUR Rt, [Xn|SP, #offset]. The caller supplies a byte offset in -256..=255.
 pub fn stur(w: Width, rt: u32, rn: u32, offset: i64) -> u32 {
     (w.bits() << 30) | 0x3800_0000 | (mask_signed(9, offset) << 12) | rd_rn(rt, rn)
 }
 
+/// Encodes STP Xt, Xt2, [Xn|SP, #offset]! with pre-index writeback. The caller supplies -64..=63 in eight-byte units.
 pub fn stp_pre(rt: u32, rt2: u32, rn: u32, offset_words: i64) -> u32 {
     0xA980_0000 | (mask_signed(7, offset_words) << 15) | ((rt2 & 31) << 10) | rd_rn(rt, rn)
 }
 
+/// Encodes LDP Xt, Xt2, [Xn|SP], #offset with post-index writeback. The caller supplies -64..=63 in eight-byte units.
 pub fn ldp_post(rt: u32, rt2: u32, rn: u32, offset_words: i64) -> u32 {
     0xA8C0_0000 | (mask_signed(7, offset_words) << 15) | ((rt2 & 31) << 10) | rd_rn(rt, rn)
 }
 
+/// Encodes STP Xt, Xt2, [Xn|SP, #offset] without writeback. The caller supplies -64..=63 in eight-byte units.
 pub fn stp_off(rt: u32, rt2: u32, rn: u32, offset_words: i64) -> u32 {
     0xA900_0000 | (mask_signed(7, offset_words) << 15) | ((rt2 & 31) << 10) | rd_rn(rt, rn)
 }
 
+/// Encodes LDP Xt, Xt2, [Xn|SP, #offset] without writeback. The caller supplies -64..=63 in eight-byte units.
 pub fn ldp_off(rt: u32, rt2: u32, rn: u32, offset_words: i64) -> u32 {
     0xA940_0000 | (mask_signed(7, offset_words) << 15) | ((rt2 & 31) << 10) | rd_rn(rt, rn)
 }
 
 // ---- Branches & Traps
 
+/// Encodes B label. The caller supplies a displacement from the instruction in -33554432..=33554431 four-byte words.
 pub fn b_rel(words: i64) -> u32 {
     0x1400_0000 | mask_signed(26, words)
 }
 
+/// Encodes BL label, writing LR. The caller supplies a displacement from the instruction in -33554432..=33554431 four-byte words.
 pub fn bl_rel(words: i64) -> u32 {
     0x9400_0000 | mask_signed(26, words)
 }
 
+/// Encodes B.cond label, reading NZCV. The caller supplies a displacement from the instruction in -262144..=262143 four-byte words.
 pub fn b_cond(c: Cond, words: i64) -> u32 {
     0x5400_0000 | (mask_signed(19, words) << 5) | c.code()
 }
 
+/// Encodes CBZ Xt, label without reading NZCV. The caller supplies a displacement from the instruction in -262144..=262143 four-byte words.
 pub fn cbz(rt: u32, words: i64) -> u32 {
     0xB400_0000 | (mask_signed(19, words) << 5) | (rt & 31)
 }
 
+/// Encodes CBNZ Xt, label without reading NZCV. The caller supplies a displacement from the instruction in -262144..=262143 four-byte words.
 pub fn cbnz(rt: u32, words: i64) -> u32 {
     0xB500_0000 | (mask_signed(19, words) << 5) | (rt & 31)
 }
 
+/// Encodes BR Xn for an indirect branch that leaves LR intact.
 pub fn br(rn: u32) -> u32 {
     0xD61F_0000 | ((rn & 31) << 5)
 }
 
+/// Encodes BLR Xn for an indirect call that writes the return address to LR.
 pub fn blr(rn: u32) -> u32 {
     0xD63F_0000 | ((rn & 31) << 5)
 }
@@ -489,10 +569,12 @@ pub const YIELD: u32 = 0xD503_203F;
 pub const DMB_ISH: u32 = 0xD503_3BBF;
 pub const CLREX: u32 = 0xD503_3F5F;
 
+/// Encodes SVC #imm16. The caller supplies a trap immediate in 0..=65535.
 pub fn svc(imm16: u32) -> u32 {
     0xD400_0001 | ((imm16 & 0xFFFF) << 5)
 }
 
+/// Encodes BRK #imm16. The caller supplies a trap immediate in 0..=65535.
 pub fn brk(imm16: u32) -> u32 {
     0xD420_0000 | ((imm16 & 0xFFFF) << 5)
 }
@@ -502,68 +584,84 @@ pub const UDF: u32 = 0;
 
 // ---- Atomics (ARMv8.0-A LL/SC and ARMv8.1 LSE)
 
+/// Encodes width-specific LDAR Rt, [Xn|SP] for a load with acquire ordering.
 pub fn ldar(w: Width, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x08DF_FC00 | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific STLR Rt, [Xn|SP] for a store with release ordering.
 pub fn stlr(w: Width, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x089F_FC00 | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific LDAXR Rt, [Xn|SP], opening an exclusive monitor with acquire ordering.
 pub fn ldaxr(w: Width, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x085F_FC00 | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific STLXR Ws, Rt, [Xn|SP], returning exclusive-store status in Ws.
 pub fn stlxr(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x0800_FC00 | ((rs & 31) << 16) | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific SWPAL Rs, Rt, [Xn|SP], storing Rs and returning the old value in Rt.
 pub fn swpal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x38E0_8000 | ((rs & 31) << 16) | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific LDADDAL Rs, Rt, [Xn|SP], adding Rs and returning the old value in Rt.
 pub fn ldaddal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x38E0_0000 | ((rs & 31) << 16) | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific LDCLRAL Rs, Rt, [Xn|SP], clearing bits selected by Rs and returning the old value in Rt.
 pub fn ldclral(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x38E0_1000 | ((rs & 31) << 16) | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific LDEORAL Rs, Rt, [Xn|SP], toggling bits selected by Rs and returning the old value in Rt.
 pub fn ldeoral(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x38E0_2000 | ((rs & 31) << 16) | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific LDSETAL Rs, Rt, [Xn|SP], setting bits selected by Rs and returning the old value in Rt.
 pub fn ldsetal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x38E0_3000 | ((rs & 31) << 16) | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific LDSMAXAL Rs, Rt, [Xn|SP] with signed comparison and the old value in Rt.
 pub fn ldsmaxal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x38E0_4000 | ((rs & 31) << 16) | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific LDSMINAL Rs, Rt, [Xn|SP] with signed comparison and the old value in Rt.
 pub fn ldsminal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x38E0_5000 | ((rs & 31) << 16) | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific LDUMAXAL Rs, Rt, [Xn|SP] with unsigned comparison and the old value in Rt.
 pub fn ldumaxal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x38E0_6000 | ((rs & 31) << 16) | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific LDUMINAL Rs, Rt, [Xn|SP] with unsigned comparison and the old value in Rt.
 pub fn lduminal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x38E0_7000 | ((rs & 31) << 16) | rd_rn(rt, rn)
 }
 
+/// Encodes width-specific CASAL Rs, Rt, [Xn|SP]. Rs holds the expected value on entry and the old value on return.
 pub fn casal(w: Width, rs: u32, rt: u32, rn: u32) -> u32 {
     (w.bits() << 30) | 0x08E0_FC00 | ((rs & 31) << 16) | rd_rn(rt, rn)
 }
 
 // ---- Scalar Floating-Point & NEON popcount
 
+/// Sets the scalar FP type bit for double precision, leaving it clear for single precision.
 fn ftype(is_double: bool) -> u32 {
     if is_double { 0x40_0000 } else { 0 }
 }
 
+/// Encodes FMOV Dd, Xn or Sd, Wn to copy an integer register's raw bits into an FP register.
 pub fn fmov_from_gpr(is_double: bool, fd: u32, rn: u32) -> u32 {
     if is_double {
         0x9E67_0000 | rd_rn(fd, rn)
@@ -572,6 +670,7 @@ pub fn fmov_from_gpr(is_double: bool, fd: u32, rn: u32) -> u32 {
     }
 }
 
+/// Encodes FMOV Xd, Dn or Wd, Sn to copy an FP register's raw bits into an integer register.
 pub fn fmov_to_gpr(is_double: bool, rd: u32, fn_reg: u32) -> u32 {
     if is_double {
         0x9E66_0000 | rd_rn(rd, fn_reg)
@@ -580,114 +679,141 @@ pub fn fmov_to_gpr(is_double: bool, rd: u32, fn_reg: u32) -> u32 {
     }
 }
 
+/// Encodes scalar FADD Fd, Fn, Fm with D registers when d is true and S registers otherwise.
 pub fn fadd(d: bool, fd: u32, fn_r: u32, fm: u32) -> u32 {
     0x1E20_2800 | ftype(d) | rd_rn_rm(fd, fn_r, fm)
 }
 
+/// Encodes scalar FSUB Fd, Fn, Fm, computing Fn minus Fm at the selected precision.
 pub fn fsub(d: bool, fd: u32, fn_r: u32, fm: u32) -> u32 {
     0x1E20_3800 | ftype(d) | rd_rn_rm(fd, fn_r, fm)
 }
 
+/// Encodes scalar FMUL Fd, Fn, Fm, keeping the result at the selected precision.
 pub fn fmul(d: bool, fd: u32, fn_r: u32, fm: u32) -> u32 {
     0x1E20_0800 | ftype(d) | rd_rn_rm(fd, fn_r, fm)
 }
 
+/// Encodes scalar FDIV Fd, Fn, Fm, using Fm as the divisor at the selected precision.
 pub fn fdiv(d: bool, fd: u32, fn_r: u32, fm: u32) -> u32 {
     0x1E20_1800 | ftype(d) | rd_rn_rm(fd, fn_r, fm)
 }
 
+/// Encodes scalar FMIN Fd, Fn, Fm with the NaN-propagating minimum semantics.
 pub fn fmin(d: bool, fd: u32, fn_r: u32, fm: u32) -> u32 {
     0x1E20_5800 | ftype(d) | rd_rn_rm(fd, fn_r, fm)
 }
 
+/// Encodes scalar FMAX Fd, Fn, Fm with the NaN-propagating maximum semantics.
 pub fn fmax(d: bool, fd: u32, fn_r: u32, fm: u32) -> u32 {
     0x1E20_4800 | ftype(d) | rd_rn_rm(fd, fn_r, fm)
 }
 
+/// Encodes scalar FMINNM Fd, Fn, Fm, preferring a number over a lone quiet NaN.
 pub fn fminnm(d: bool, fd: u32, fn_r: u32, fm: u32) -> u32 {
     0x1E20_7800 | ftype(d) | rd_rn_rm(fd, fn_r, fm)
 }
 
+/// Encodes scalar FMAXNM Fd, Fn, Fm, preferring a number over a lone quiet NaN.
 pub fn fmaxnm(d: bool, fd: u32, fn_r: u32, fm: u32) -> u32 {
     0x1E20_6800 | ftype(d) | rd_rn_rm(fd, fn_r, fm)
 }
 
+/// Encodes scalar FSQRT Fd, Fn at the selected single or double precision.
 pub fn fsqrt(d: bool, fd: u32, fn_r: u32) -> u32 {
     0x1E21_C000 | ftype(d) | rd_rn(fd, fn_r)
 }
 
+/// Encodes scalar FABS Fd, Fn, clearing the sign bit at the selected precision.
 pub fn fabs(d: bool, fd: u32, fn_r: u32) -> u32 {
     0x1E20_C000 | ftype(d) | rd_rn(fd, fn_r)
 }
 
+/// Encodes scalar FNEG Fd, Fn, flipping the sign bit at the selected precision.
 pub fn fneg(d: bool, fd: u32, fn_r: u32) -> u32 {
     0x1E21_4000 | ftype(d) | rd_rn(fd, fn_r)
 }
 
+/// Encodes scalar FRINTZ Fd, Fn, rounding toward zero while keeping the result in FP.
 pub fn frintz(d: bool, fd: u32, fn_r: u32) -> u32 {
     0x1E25_C000 | ftype(d) | rd_rn(fd, fn_r)
 }
 
+/// Encodes scalar FRINTM Fd, Fn, rounding toward negative infinity while keeping the result in FP.
 pub fn frintm(d: bool, fd: u32, fn_r: u32) -> u32 {
     0x1E25_4000 | ftype(d) | rd_rn(fd, fn_r)
 }
 
+/// Encodes scalar FRINTP Fd, Fn, rounding toward positive infinity while keeping the result in FP.
 pub fn frintp(d: bool, fd: u32, fn_r: u32) -> u32 {
     0x1E24_C000 | ftype(d) | rd_rn(fd, fn_r)
 }
 
+/// Encodes scalar FRINTA Fd, Fn, rounding ties away from zero while keeping the result in FP.
 pub fn frinta(d: bool, fd: u32, fn_r: u32) -> u32 {
     0x1E26_4000 | ftype(d) | rd_rn(fd, fn_r)
 }
 
+/// Encodes scalar FRINTN Fd, Fn, rounding ties to even while keeping the result in FP.
 pub fn frintn(d: bool, fd: u32, fn_r: u32) -> u32 {
     0x1E24_4000 | ftype(d) | rd_rn(fd, fn_r)
 }
 
+/// Encodes scalar FMADD Fd, Fn, Fm, Fa with one rounding of Fn times Fm plus Fa.
 pub fn fmadd(d: bool, fd: u32, fn_r: u32, fm: u32, fa: u32) -> u32 {
     0x1F00_0000 | ftype(d) | ((fm & 31) << 16) | ((fa & 31) << 10) | rd_rn(fd, fn_r)
 }
 
+/// Encodes scalar FCMP Fn, Fm, writing NZCV for the selected precision, including unordered operands.
 pub fn fcmp(d: bool, fn_r: u32, fm: u32) -> u32 {
     0x1E20_2000 | ftype(d) | ((fm & 31) << 16) | ((fn_r & 31) << 5)
 }
 
+/// Encodes FCVT Dd, Sn to widen a single-precision value.
 pub fn fcvt_s2d(fd: u32, fn_r: u32) -> u32 {
     0x1E22_C000 | rd_rn(fd, fn_r)
 }
 
+/// Encodes FCVT Sd, Dn to round a double-precision value to single precision.
 pub fn fcvt_d2s(fd: u32, fn_r: u32) -> u32 {
     0x1E62_4000 | rd_rn(fd, fn_r)
 }
 
+/// Encodes FCVTZS Rd, Fn, rounding toward zero into a signed 32- or 64-bit destination.
 pub fn fcvtzs(int64: bool, d: bool, rd: u32, fn_r: u32) -> u32 {
     let sf = if int64 { 0x8000_0000 } else { 0 };
     sf | 0x1E38_0000 | ftype(d) | rd_rn(rd, fn_r)
 }
 
+/// Encodes FCVTZU Rd, Fn, rounding toward zero into an unsigned 32- or 64-bit destination.
 pub fn fcvtzu(int64: bool, d: bool, rd: u32, fn_r: u32) -> u32 {
     let sf = if int64 { 0x8000_0000 } else { 0 };
     sf | 0x1E39_0000 | ftype(d) | rd_rn(rd, fn_r)
 }
 
+/// Encodes SCVTF Fd, Rn, interpreting the selected 32- or 64-bit source as signed.
 pub fn scvtf(int64: bool, d: bool, fd: u32, rn: u32) -> u32 {
     let sf = if int64 { 0x8000_0000 } else { 0 };
     sf | 0x1E22_0000 | ftype(d) | rd_rn(fd, rn)
 }
 
+/// Encodes UCVTF Fd, Rn, interpreting the selected 32- or 64-bit source as unsigned.
 pub fn ucvtf(int64: bool, d: bool, fd: u32, rn: u32) -> u32 {
     let sf = if int64 { 0x8000_0000 } else { 0 };
     sf | 0x1E23_0000 | ftype(d) | rd_rn(fd, rn)
 }
 
+/// Encodes CNT Vd.8B, Vn.8B to count set bits separately in each of the eight bytes.
 pub fn cnt_8b(vd: u32, vn: u32) -> u32 {
     0x0E20_5800 | rd_rn(vd, vn)
 }
 
+/// Encodes ADDV Bd, Vn.8B to reduce eight byte lanes to one byte.
 pub fn addv_8b(vd: u32, vn: u32) -> u32 {
     0x0E31_B800 | rd_rn(vd, vn)
 }
 
+/// Encodes UMOV Wd, Vn.B[0] to copy the low byte into a zero-extended integer register.
 pub fn umov_b0(rd: u32, vn: u32) -> u32 {
     0x0E01_3C00 | rd_rn(rd, vn)
 }

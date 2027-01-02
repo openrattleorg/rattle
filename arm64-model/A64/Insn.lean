@@ -23,8 +23,16 @@ inductive Instr
   | subImm (rd rn : Fin 32) (imm12 : Nat)
   /-- `ADD Xrd, Xrn, Xrm, LSL #amt`. -/
   | addReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ADD Xrd, Xrn, Xrm, LSR #amt`. -/
+  | addRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ADD Xrd, Xrn, Xrm, ASR #amt`. -/
+  | addRegAsr (rd rn rm : Fin 32) (amt : Nat)
   /-- `SUB Xrd, Xrn, Xrm, LSL #amt`. -/
   | subReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `SUB Xrd, Xrn, Xrm, LSR #amt`. -/
+  | subRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `SUB Xrd, Xrn, Xrm, ASR #amt`. -/
+  | subRegAsr (rd rn rm : Fin 32) (amt : Nat)
   /-- `MOVZ Xrd, #imm16, LSL #(hw * 16)`. -/
   | movZ (rd : Fin 32) (imm16 : Nat) (hw : Fin 4)
   /-- `MOVK Xrd, #imm16, LSL #(hw * 16)`. -/
@@ -33,6 +41,13 @@ inductive Instr
   | ldr (rt rn : Fin 32) (imm12 : Nat)
   /-- `STR Xt, [Xn|SP, #imm12 * 8]`: 31 is XZR as `rt` and SP as `rn`. -/
   | str (rt rn : Fin 32) (imm12 : Nat)
+  /-- `LDR Xt, [Xn|SP, (Wm|Xm), <extend> {#3}]`: 64-bit load with a
+  register offset. 31 is XZR as `rt` and SP as `rn`. `option` selects the
+  extension, and `s` scales the index by 8 when set. -/
+  | ldrReg (rt rn rm : Fin 32) (option : Fin 8) (s : Bool)
+  /-- `STR Xt, [Xn|SP, (Wm|Xm), <extend> {#3}]`: 64-bit store with a
+  register offset, as `ldrReg`. -/
+  | strReg (rt rn rm : Fin 32) (option : Fin 8) (s : Bool)
   /-- `B`, PC-relative, target `PC + imm26 * 4` with imm26 signed. -/
   | b (imm26 : Nat)
   /-- `BL`, PC-relative, target `PC + imm26 * 4` with imm26 signed;
@@ -50,19 +65,51 @@ inductive Instr
   | subsImm (rd rn : Fin 32) (imm12 : Nat)
   /-- `ADDS Xrd, Xrn, Xrm, LSL #amt`; sets NZCV. -/
   | addsReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ADDS Xrd, Xrn, Xrm, LSR #amt`; sets NZCV. -/
+  | addsRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ADDS Xrd, Xrn, Xrm, ASR #amt`; sets NZCV. -/
+  | addsRegAsr (rd rn rm : Fin 32) (amt : Nat)
   /-- `SUBS Xrd, Xrn, Xrm, LSL #amt`; sets NZCV. `CMP Xn, Xm` is this
   form with `rd = 31`. -/
   | subsReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `SUBS Xrd, Xrn, Xrm, LSR #amt`; sets NZCV. -/
+  | subsRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `SUBS Xrd, Xrn, Xrm, ASR #amt`; sets NZCV. -/
+  | subsRegAsr (rd rn rm : Fin 32) (amt : Nat)
   /-- `AND Xrd, Xrn, Xrm, LSL #amt`. -/
   | andReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `AND Xrd, Xrn, Xrm, LSR #amt`. -/
+  | andRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `AND Xrd, Xrn, Xrm, ASR #amt`. -/
+  | andRegAsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `AND Xrd, Xrn, Xrm, ROR #amt`. -/
+  | andRegRor (rd rn rm : Fin 32) (amt : Nat)
   /-- `ORR Xrd, Xrn, Xrm, LSL #amt`. `MOV Xd, Xm` is this form with
   `rn = 31` and `amt = 0`. -/
   | orrReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ORR Xrd, Xrn, Xrm, LSR #amt`. -/
+  | orrRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ORR Xrd, Xrn, Xrm, ASR #amt`. -/
+  | orrRegAsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ORR Xrd, Xrn, Xrm, ROR #amt`. -/
+  | orrRegRor (rd rn rm : Fin 32) (amt : Nat)
   /-- `EOR Xrd, Xrn, Xrm, LSL #amt`. -/
   | eorReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `EOR Xrd, Xrn, Xrm, LSR #amt`. -/
+  | eorRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `EOR Xrd, Xrn, Xrm, ASR #amt`. -/
+  | eorRegAsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `EOR Xrd, Xrn, Xrm, ROR #amt`. -/
+  | eorRegRor (rd rn rm : Fin 32) (amt : Nat)
   /-- `ANDS Xrd, Xrn, Xrm, LSL #amt`; sets N and Z from the result and
   clears C and V. `TST Xn, Xm` is this form with `rd = 31`. -/
   | andsReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ANDS Xrd, Xrn, Xrm, LSR #amt`; sets N and Z. -/
+  | andsRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ANDS Xrd, Xrn, Xrm, ASR #amt`; sets N and Z. -/
+  | andsRegAsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ANDS Xrd, Xrn, Xrm, ROR #amt`; sets N and Z. -/
+  | andsRegRor (rd rn rm : Fin 32) (amt : Nat)
   /-- `B.cond`, target `PC + imm19 * 4` with imm19 signed, taken when
   `cond` holds of NZCV (`condHolds`). -/
   | bCond (cond : Fin 16) (imm19 : Nat)
@@ -127,12 +174,36 @@ inductive Instr
   | sbcs (rd rn rm : Fin 32)
   /-- `BIC Xd, Xn, Xm, LSL #amt`. -/
   | bicReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `BIC Xd, Xn, Xm, LSR #amt`. -/
+  | bicRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `BIC Xd, Xn, Xm, ASR #amt`. -/
+  | bicRegAsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `BIC Xd, Xn, Xm, ROR #amt`. -/
+  | bicRegRor (rd rn rm : Fin 32) (amt : Nat)
   /-- `ORN Xd, Xn, Xm, LSL #amt`. `MVN Xd, Xm` is this form with `rn = 31` and `amt = 0`. -/
   | ornReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ORN Xd, Xn, Xm, LSR #amt`. -/
+  | ornRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ORN Xd, Xn, Xm, ASR #amt`. -/
+  | ornRegAsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `ORN Xd, Xn, Xm, ROR #amt`. -/
+  | ornRegRor (rd rn rm : Fin 32) (amt : Nat)
   /-- `EON Xd, Xn, Xm, LSL #amt`. -/
   | eonReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `EON Xd, Xn, Xm, LSR #amt`. -/
+  | eonRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `EON Xd, Xn, Xm, ASR #amt`. -/
+  | eonRegAsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `EON Xd, Xn, Xm, ROR #amt`. -/
+  | eonRegRor (rd rn rm : Fin 32) (amt : Nat)
   /-- `BICS Xd, Xn, Xm, LSL #amt`. Sets NZCV as `ANDS` does. -/
   | bicsReg (rd rn rm : Fin 32) (amt : Nat)
+  /-- `BICS Xd, Xn, Xm, LSR #amt`. -/
+  | bicsRegLsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `BICS Xd, Xn, Xm, ASR #amt`. -/
+  | bicsRegAsr (rd rn rm : Fin 32) (amt : Nat)
+  /-- `BICS Xd, Xn, Xm, ROR #amt`. -/
+  | bicsRegRor (rd rn rm : Fin 32) (amt : Nat)
   /-- `LSLV Xd, Xn, Xm`: shifts by the low 6 bits of `Xm`, as the next three. -/
   | lslv (rd rn rm : Fin 32)
   /-- `LSRV Xd, Xn, Xm`. -/
@@ -178,10 +249,37 @@ inductive Instr
   | ldrPart (size : Fin 3) (rt rn : Fin 32) (imm12 : Nat)
   /-- `STRB`, `STRH` and `STR Wt`, `[Xn|SP, #imm12 * 2^size]`. -/
   | strPart (size : Fin 3) (rt rn : Fin 32) (imm12 : Nat)
+  /-- `LDRB/LDRH/LDR Wt, [Xn|SP, (Wm|Xm), <extend> {#amount}]`: a sized
+  load with a register offset. `s` scales the index by the access size
+  when set. -/
+  | ldrPartReg (size : Fin 3) (rt rn rm : Fin 32) (option : Fin 8) (s : Bool)
+  /-- `STRB/STRH/STR Wt, [Xn|SP, (Wm|Xm), <extend> {#amount}]`: a sized
+  store with a register offset, as `ldrPartReg`. -/
+  | strPartReg (size : Fin 3) (rt rn rm : Fin 32) (option : Fin 8) (s : Bool)
+  /-- `LDRSB`, `[Xn|SP, #imm12]`: a signed byte, sign-extended to 64 bits when
+  `wide` and to 32 bits otherwise. -/
+  | ldrsb (wide : Bool) (rt rn : Fin 32) (imm12 : Nat)
+  /-- `LDRSH`, `[Xn|SP, #imm12 * 2]`: a signed halfword, sign-extended as
+  `ldrsb`. -/
+  | ldrsh (wide : Bool) (rt rn : Fin 32) (imm12 : Nat)
+  /-- `LDRSW`, `[Xn|SP, #imm12 * 4]`: a signed word, sign-extended to 64 bits. -/
+  | ldrsw (rt rn : Fin 32) (imm12 : Nat)
   /-- `LDUR` of any width, `[Xn|SP, #imm9]` with imm9 signed and in bytes. -/
   | ldur (size : Fin 4) (rt rn : Fin 32) (imm9 : Nat)
   /-- `STUR` of any width, as `ldur`. -/
   | stur (size : Fin 4) (rt rn : Fin 32) (imm9 : Nat)
+  /-- `LDR` of any width, `[Xn|SP], #imm9` post-index: loads from the base, then adds the signed
+  byte offset to the base. When writeback would also target `rt` with a general-purpose `rn`, this
+  form does not decode. -/
+  | ldrPost (size : Fin 4) (rt rn : Fin 32) (imm9 : Nat)
+  /-- `STR` of any width, `[Xn|SP], #imm9` post-index, as `ldrPost`. -/
+  | strPost (size : Fin 4) (rt rn : Fin 32) (imm9 : Nat)
+  /-- `LDR` of any width, `[Xn|SP, #imm9]!` pre-index: adds the signed byte offset to the base, then
+  loads from the updated base. When writeback would also target `rt` with a general-purpose `rn`,
+  this form does not decode. -/
+  | ldrPre (size : Fin 4) (rt rn : Fin 32) (imm9 : Nat)
+  /-- `STR` of any width, `[Xn|SP, #imm9]!` pre-index, as `ldrPre`. -/
+  | strPre (size : Fin 4) (rt rn : Fin 32) (imm9 : Nat)
   /-- `LDAR` of any width, `[Xn|SP]`. On one thread it is a plain load, and the address is aligned. -/
   | ldar (size : Fin 4) (rt rn : Fin 32)
   /-- `STLR` of any width, `[Xn|SP]`, as `ldar`. -/
@@ -258,6 +356,10 @@ inductive Instr
   | frinta (double : Bool) (rd rn : Fin 32)
   /-- `FCMP Fn, Fm`: sets NZCV. -/
   | fcmp (double : Bool) (rn rm : Fin 32)
+  /-- `FCMPE Fn, Fm`: as `FCMP`, but signals for a NaN. -/
+  | fcmpe (double : Bool) (rn rm : Fin 32)
+  /-- `FCSEL Fd, Fn, Fm, cond`: `Fn` when `cond` holds, otherwise `Fm`. -/
+  | fcsel (double : Bool) (rd rn rm : Fin 32) (cond : Fin 16)
   /-- `FCVT Dd, Sn`, or without `double` `FCVT Sd, Dn`: to the other precision. -/
   | fcvt (double : Bool) (rd rn : Fin 32)
   /-- `FMOV Dd, Xn` and `FMOV Sd, Wn`: the bits as they are. -/

@@ -42,6 +42,20 @@ pub(super) struct Nesting {
 }
 
 impl Nesting {
+    /// For a bound that the item itself writes, outside all others.
+    fn outermost(provisos: usize, may_use_impls: bool) -> Self {
+        Nesting {
+            depth: 0,
+            binds: 0,
+            arguments: 0,
+            provisos: Some(provisos),
+            sharing: None,
+            group: None,
+            known: None,
+            may_use_impls,
+        }
+    }
+
     /// For a bound that isn't one of the last trait's own parts.
     pub(super) fn unrelated(mut self) -> Self {
         self.sharing = None;
@@ -96,21 +110,10 @@ impl<'a> Generics<'a> {
         ensures { IfOk result λ _. Grows self.old self.new }
     {
         let provisos = self.provisos_of(declared);
-        let outermost = Nesting {
-            depth: 0,
-            binds: 0,
-            arguments: 0,
-            provisos: Some(
-                self.lives
-                    .add_provisos(&mut self.values, provisos, &self.own)?,
-            ),
-            sharing: None,
-            group: None,
-            known: None,
-            may_use_impls: self
-                .item
-                .may_use_impls(base::checked::to_u32(self.own.values.len())),
-        };
+        let outermost = Nesting::outermost(
+            self.lives.add_provisos(&mut self.values, provisos, &self.own)?,
+            self.item.may_use_impls(base::checked::to_u32(self.own.values.len())),
+        );
         let (witness, jobs) = self.open(declared, &self.own.clone(), &[], outermost)?;
         let mut agenda = OwnedPreorder::over(jobs);
         while let Some(job) = agenda.next() {
@@ -138,6 +141,42 @@ impl<'a> Generics<'a> {
                 Job::PickParameters(picking) => agenda.enter(self.pick_parameters(picking)?),
                 Job::AskTypeFamily(picking, picked) => self.ask_type_family(&picking, picked)?,
                 Job::ListBound(witness) => self.bounds.push(witness),
+            }
+        }
+        Ok(witness)
+    }
+
+    /// Follow the same parts as `assume`, including fixed and shared bounds. Skip the jobs that
+    /// write descriptions for members or tables. They bind no law of the future.
+    pub(super) fn law_witness(&mut self, declared: BoundRef<'a>) -> Result<Value<'a>, Error> {
+        let provisos = self.provisos_of(declared);
+        let outermost = Nesting::outermost(
+            self.lives.add_provisos(&mut self.values, provisos, &self.own)?,
+            self.item.may_use_impls(base::checked::to_u32(self.own.values.len())),
+        );
+        let (witness, jobs) = self.open(declared, &self.own.clone(), &[], outermost)?;
+        let mut agenda = OwnedPreorder::over(jobs);
+        while let Some(job) = agenda.next() {
+            match job {
+                Job::BindPart(opened, index, part) => agenda.enter(self.bind_part(
+                    &opened, index, part,
+                )?),
+                Job::AddPart(owner, part) => self.values.add_part(&owner, &part),
+                Job::AddBound(owner, bound, at, nesting) =>
+                    agenda.enter(self.add_bound(&owner, bound, &at, &[], nesting.unrelated())?),
+                Job::EndPassingOver(before) => self.end_passing_over(before),
+                Job::AssumeFamilyBounds(opened) => agenda.enter(self.assume_family_bounds(&opened)?),
+                Job::BindItself(opened) => {
+                    self.reserved.retain(|other| *other != opened.name);
+                    self.note_called(&opened);
+                    if self.assumed_as(&opened) == Some(LangItem::Unconditional) {
+                        self.unconditional.push(opened.subject.clone());
+                    } else if !self.values.is_marker(&opened.witness) {
+                        self.share_members(&opened)?;
+                    }
+                }
+                Job::AskTables(_) => {}
+                _ => return Err(Error::NotDescribedYet),
             }
         }
         Ok(witness)
@@ -469,8 +508,22 @@ impl<'a> Generics<'a> {
         let bound = self
             .values
             .of_trait(&opened.arguments, &opened.witness, "")?;
+        match &self.share_members(opened)? {
+            Some(first) => Ok(
+                word("at_members")
+                    .apply(bound)
+                    .apply(self.values.members(first)?),
+            ),
+            None => Ok(bound),
+        }
+    }
+
+    /// The earlier witness whose members this one shares, if there is one. Otherwise, later ones may share this one's.
+    fn share_members(&mut self, opened: &Opened<'a>) -> Result<Option<Value<'a>>, Error>
+        ensures { Grows self.old self.new }
+    {
         let Some(reason) = opened.deeper.sharing else {
-            return Ok(bound);
+            return Ok(None);
         };
         let route = Route {
             reason,
@@ -480,14 +533,7 @@ impl<'a> Generics<'a> {
             at: opened.arguments.clone(),
             witness: opened.witness.clone(),
         };
-        match &self.add_route(route)? {
-            Some(first) => Ok(
-                word("at_members")
-                    .apply(bound)
-                    .apply(self.values.members(first)?),
-            ),
-            None => Ok(bound),
-        }
+        self.add_route(route)
     }
 
     fn bind_life(&mut self, opened: &Opened<'a>)

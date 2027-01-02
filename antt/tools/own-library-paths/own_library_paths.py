@@ -298,22 +298,25 @@ def header(t):
     return uses, children, i, True
 
 
+# how a block comment and each match of LINE_COMMENT, BYTE and TEXT begins
+MAY_BE_NO_CODE = re.compile("\\{-|--|b'|\"")
+
+
 def without_comments_and_quotes(t):
     """'t' with each comment, quoted text and byte literal blanked, line ends kept."""
-    out, i = [], 0
-    blank = lambda s: "".join(c if c == "\n" else " " for c in s)
-    while i < len(t):
-        if t.startswith("{-", i):
+    out, last, i = [], 0, 0
+    while begins := MAY_BE_NO_CODE.search(t, i):
+        i = begins.start()
+        if begins[0] == "{-":
             end = comment_end(t, i)
         elif m := LINE_COMMENT.match(t, i) or BYTE.match(t, i) or TEXT.match(t, i):
             end = m.end()
         else:
-            out.append(t[i])
             i += 1
             continue
-        out.append(blank(t[i:end]))
-        i = end
-    return "".join(out)
+        out += t[last:i], re.sub(r"[^\n]", " ", t[i:end])
+        last = i = end
+    return "".join(out) + t[last:]
 
 
 def declared(body):

@@ -7,10 +7,11 @@
 //! messages and turns each new view into patches with `ui::diff`.
 //! `boundary` keeps render errors local to a subtree and supports retry.
 //!
-//! Like `ui`, these files are Rattle's Rust dialect (`.rs`), so Rattle builds
+//! Like `ui`, these files are Rattle's Rust dialect, so Rattle builds
 //! them; contracts come when a file is renamed to `.rt`.
 
 pub mod action;
+pub mod app_links;
 pub mod boundary;
 pub mod components;
 pub mod context;

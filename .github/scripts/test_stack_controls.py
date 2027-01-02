@@ -4,30 +4,38 @@ A control plants one bug, and the test run that must catch it rebuilds only the
 crates the bug can reach. These tests pin that choice down with a stand-in for
 the compiler that only writes down what it was asked to build.
 """
+import contextlib
 import importlib.util
 import os
 import re
+import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 STACK = Path(__file__).resolve().parents[2] / "stack"
+CRATE_ROW = re.compile(r'  "([^:"]+):[^:"]+:[^"]*"$')
 FAKE_RATTLE = """#!/bin/sh
 # Writes down "STEP crate_name" (with " tests" for a build of the tests), and each output file, empty.
-step=$1; shift; name=; tests=; program=
+step=$1; shift; name=; tests=; program=; panic=abort
 while [ $# -gt 0 ]; do
   case $1 in
     --tests) tests=" tests" ;;
+    */early.rt) if [ -n "$BORROW_ERROR" ]; then echo "$BORROW_ERROR" >&2; exit 1; fi ;;
     --crate-name) shift; name=$1 ;;
+    --panic) shift; panic=$1 ;;
     --output) shift; : > "$1"; program=$1 ;;
     --codegen-output|--export-output) shift; : > "$1" ;;
   esac
   shift
 done
+[ "$panic" = unwind ] || { echo "error: $step of $name: a panic aborts, and unwinds in the other crates" >&2; exit 1; }
 echo "$step $name$tests" >> "$BUILT"
 # (a program of tests that is never started, unless LIST names tests)
 [ "$step" != link ] || chmod +x "$program"
@@ -53,9 +61,9 @@ def load_controls():
     return module
 
 
-def crate_graph():
+def crate_graph(text=None):
     """{folder: (crate name, [dependency crate names])}, as test.sh lists them."""
-    text = (STACK / "test.sh").read_text()
+    text = text or (STACK / "test.sh").read_text()
     return {folder: (name, [d for d in deps.split(",") if d])
             for folder, name, deps in re.findall(r'^  "([^:"]+):([^:"]+):([^"]*)"$', text, re.M)}
 
@@ -73,6 +81,41 @@ def reach(graph, folder):
 
 
 CONTROLS_PER_PART = 300
+
+
+class BesideTheCrates(unittest.TestCase):
+    ROW = '("sum", "sum/src/lib.rt", "one", "two", ("adds", "?adds_twice")),\n'
+
+    def with_list(self, text):
+        """A copy of controls.py beside one crate that has this list, and that folder."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        stack = Path(folder.name)
+        shutil.copy2(STACK / "controls.py", stack)
+        (stack / "sum").mkdir()
+        (stack / "sum" / "controls.txt").write_text(text, encoding="utf-8")
+        return stack
+
+    def test_a_crate_may_keep_its_planted_bugs_beside_its_code(self):
+        def controls(text):
+            spec = importlib.util.spec_from_file_location("stack_controls", self.with_list(text) / "controls.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module.CONTROLS
+
+        # (not the checkout's own rows, which have those of its crates too)
+        alone = controls("")
+        self.assertEqual(controls("# A comment.\n" + self.ROW),
+                         alone + [("sum", "sum/src/lib.rt", "one", "two", ("adds", "?adds_twice"))])
+
+    def test_a_list_beside_a_crate_holds_rows_of_that_crate_as_plain_text(self):
+        beside = load_controls().beside_the_crates
+        self.assertEqual(len(beside(self.with_list(self.ROW))), 1)
+        self.assertEqual(beside(self.with_list("")), [])
+        for text in (self.ROW.replace('"sum"', '"tls"', 1), self.ROW.replace('"one", ', ""), self.ROW.replace('"two"', "2"),
+                     self.ROW.replace('"adds"', "1"), self.ROW.replace('("adds", "?adds_twice")', "3"), '"sum",', '(print("sum"),),'):
+            with self.assertRaises(ValueError, msg=text):
+                beside(self.with_list(text))
 
 
 class EveryControlIsReachable(unittest.TestCase):
@@ -93,8 +136,8 @@ class WhatRattleShBuilds(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        (root / "package" / "std").mkdir(parents=True)
-        (root / "package" / "std" / "std.rti").write_text("")
+        (root / "package" / "std-unwind").mkdir(parents=True)
+        (root / "package" / "std-unwind" / "std.rti").write_text("")
         rattle = root / "package" / "rattle"
         rattle.write_text(FAKE_RATTLE)
         rattle.chmod(rattle.stat().st_mode | stat.S_IEXEC)
@@ -102,6 +145,14 @@ class WhatRattleShBuilds(unittest.TestCase):
         (root / "stack").mkdir()
         for name in ("test.sh", "reach.sh", "rattle.sh"):
             (root / "stack" / name).write_bytes((STACK / name).read_bytes())
+        # Only the crates that the tests below name, what these use, and one more that uses json. With all of them one
+        # build takes 20 seconds.
+        graph = crate_graph()
+        kept = set().union(*(reach(graph, folder) for folder in ("http", "ws", "session", "ui-pwa", "docs", "gpu", "log")))
+        table = "".join(line for line in (STACK / "test.sh").read_text().splitlines(True)
+                        if not CRATE_ROW.match(line) or CRATE_ROW.match(line)[1] in kept)
+        (root / "stack" / "test.sh").write_text(table)
+        cls.graph = crate_graph(table)
         harness = root / "rattle" / "bazel" / "harness"
         harness.mkdir(parents=True)
         for name in ("plain.rt", "protocol.rt"):
@@ -130,12 +181,22 @@ class WhatRattleShBuilds(unittest.TestCase):
 
     def test_a_test_that_came_to_no_verdict_catches_no_bug(self):
         module = load_controls()
-        program = "#!/bin/sh\ncase $1 in 1) exit 132 ;; 2) exec sleep 20 ;; 3) exit 133 ;; esac\n"
-        for ids, why, caught in (("1", "panicked", [("", "t1")]), ("12", "timed out", []), ("13", "ran out of room", [])):
+        program = "#!/bin/sh\ncase $1 in 1) exit 132 ;; 2) exec sleep 20 ;; 3) exit 133 ;; 4) exit 101 ;; esac\n"
+        for ids, why, caught in (("1", "panicked", [("", "t1")]), ("4", "panicked", [("", "t4")]),
+                                 ("12", "timed out", []), ("13", "ran out of room", [])):
             listed = "".join(f"{i} http::tests::t{i} passes\n" for i in ids)
             result, _, _ = self.run_rattle_sh("http", out=self.out, LIST=listed, PROGRAM=program, STACK_TEST_TIMEOUT="1")
             self.assertIn(f"ERROR: http::tests::t{ids[-1]} fails and is not listed: {why} (see ", result.stdout)
             self.assertEqual(module.failures(result.stdout), caught, ids)
+
+    def test_a_test_that_should_panic_may_unwind_or_end_the_program(self):
+        program = "#!/bin/sh\necho 'no such row'; case $1 in 1) exit 101 ;; 2) exit 132 ;; 3) exit 50 ;; 4) exit 101 ;; esac\n"
+        texts = ["no such row"] * 3 + ["another text"]
+        listed = "".join(f"{i} http::tests::t{i} panics {text.encode().hex()}\n" for i, text in enumerate(texts, 1))
+        self.run_rattle_sh("http", out=self.out, LIST=listed, PROGRAM=program)
+        self.assertEqual((self.out / "log" / "http.results").read_text(),
+                         "ok http::tests::t1\nok http::tests::t2\n"
+                         "FAILED http::tests::t3: did not panic\nFAILED http::tests::t4: panicked\n")
 
     def test_a_test_runs_in_the_process_group_of_its_run(self):
         # controls.py counts the memory of that group and stops it as one.
@@ -148,10 +209,26 @@ class WhatRattleShBuilds(unittest.TestCase):
 
     def test_without_a_clean_build_every_library_is_built_and_the_named_crate_is_tested(self):
         result, asked, libraries = self.run_rattle_sh("http", out=self.out)
-        self.assertEqual(set(libraries), {name for name, _ in crate_graph().values()})
+        self.assertEqual(set(libraries), {name for name, _ in self.graph.values()})
         self.assertIn(("object", "http tests"), asked)
         self.assertIn(("link", "http_tests"), asked)
         self.assertNotIn(("object", "server tests"), asked)
+
+    def test_gpu_borrow_requires_the_expected_diagnostic_with_or_without_its_code(self):
+        source = self.root / "stack" / "gpu" / "src"
+        source.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, source.parent)
+        (source / "stream.rt").write_text("    /// ```compile_fail\n    /// out.read();\n    /// ```\n")
+        message = "this is borrowed while it is mutably borrowed"
+        for diagnostic, accepted in ((f"error: {message}", True),
+                                     (f"error[borrow-conflict]: {message}", True),
+                                     (f"error[other]: {message}", False),
+                                     ("error[borrow-conflict]: another error", False),
+                                     ("", False)):
+            with self.subTest(diagnostic=diagnostic):
+                self.from_the_clean_build("gpu", STACK_DIRTY="gpu", CC="true", BORROW_ERROR=diagnostic)
+                verdict = "ok" if accepted else "FAILED"
+                self.assertIn(f"{verdict} gpu::scope_borrow", (self.out / "log/gpu.results").read_text())
 
     def test_the_one_crate_that_changed_is_built_once_with_its_tests_and_without_its_program(self):
         source = self.root / "stack" / "docs" / "src"
@@ -181,7 +258,7 @@ class WhatRattleShBuilds(unittest.TestCase):
         # The stand-in builds everything, also what rattle.sh lists as not building: the verdict names each
         # such line, and that is all it has to say against this clean build.
         result, asked, libraries = self.clean_run
-        self.assertEqual(set(libraries), {name for name, _ in crate_graph().values()})
+        self.assertEqual(set(libraries), {name for name, _ in self.graph.values()})
         self.assertEqual({step for step, _ in asked}, {"interface", "bodies", "object"},
                          "a clean build builds no tests and links no program")
         said = result.stdout
@@ -315,13 +392,23 @@ class RunPassesTheChangedFolder(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as work:
             (Path(work) / "ui" / "src").mkdir(parents=True)
-            (Path(work) / "ui" / "src" / "diff.rs").write_text("let a = 1;")
+            (Path(work) / "ui" / "src" / "diff.rt").write_text("let a = 1;")
             module.output_of = fake_output
-            module.run(("ui-server", "ui/src/diff.rs", "a = 1", "a = 2", "a_test"), work, "/clean", "/package")
-            self.assertEqual(Path(work, "ui", "src", "diff.rs").read_text(), "let a = 1;")
+            module.run(("ui-server", "ui/src/diff.rt", "a = 1", "a = 2", "a_test"), work, "/clean", "/package")
+            self.assertEqual(Path(work, "ui", "src", "diff.rt").read_text(), "let a = 1;")
         self.assertEqual(seen["command"], [os.path.join(work, "rattle.sh"), "/package", "ui-server"])
         self.assertEqual(seen["env"]["STACK_DIRTY"], "ui")
         self.assertEqual(seen["env"]["STACK_REUSE"], "/clean")
+
+    def test_a_control_whose_text_is_missing_or_duplicated_errors(self):
+        module = load_controls()
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "ui" / "src" / "diff.rt"
+            source.parent.mkdir(parents=True)
+            for text in ("let a = 0;", "let a = 1; let a = 1;"):
+                source.write_text(text)
+                said = module.run(("ui-server", "ui/src/diff.rt", "a = 1", "a = 2", "a_test"), work, "/clean", "/package")
+                self.assertEqual(said, "errored: the text to change is not in ui/src/diff.rt exactly once")
 
     @unittest.skipUnless((STACK / "server" / "src" / "tests.rs").is_file(), "ci_controls.py runs a copy without the servers")
     def test_a_test_may_outlast_the_longest_wait_of_the_servers_tests(self):
@@ -331,7 +418,7 @@ class RunPassesTheChangedFolder(unittest.TestCase):
             (Path(work) / "ws").mkdir()
             (Path(work) / "ws" / "a.rs").write_text("let a = 1;")
             module.run(("ws", "ws/a.rs", "a = 1", "a = 2", "a_test"), work, "/clean", "/package")
-        waits = [int(n) for path in (STACK / "server" / "src").rglob("*.rs") if "tests" in str(path)
+        waits = [int(n) for path in (STACK / "server" / "src").rglob("*.r[st]") if "tests" in str(path)
                  for n in re.findall(r"const LONG: Duration = Duration::from_secs\((\d+)\)", path.read_text())]
         self.assertGreaterEqual(int(seen["STACK_TEST_TIMEOUT"]), 4 * max(waits))
 
@@ -348,8 +435,8 @@ class WhatRattleShSaysJudges(unittest.TestCase):
         (self.work / "ws" / "src").mkdir(parents=True)
         (self.work / "ws" / "src" / "a.rs").write_text("let a = 1;")
         self.package = self.root / "package"
-        (self.package / "std").mkdir(parents=True)
-        (self.package / "std" / "std.rti").write_text("")
+        (self.package / "std-unwind").mkdir(parents=True)
+        (self.package / "std-unwind" / "std.rti").write_text("")
         (self.package / "rattle").write_text("#!/bin/sh\n")
         (self.package / "rattle").chmod(0o755)
 
@@ -397,12 +484,47 @@ class WhatRattleShSaysJudges(unittest.TestCase):
     def test_a_package_that_is_not_there_is_an_error(self):
         module = load_controls()
         self.assertEqual(module.package_of(str(self.package)), str(self.package))
-        (self.package / "std" / "std.rti").unlink()
+        (self.package / "std-unwind" / "std.rti").unlink()
         self.assertIsNone(module.package_of(str(self.package)))
         result = subprocess.run([sys.executable, "-B", str(STACK / "controls.py"), "ws"], capture_output=True, text=True,
                                 env=dict(os.environ, STACK_RATTLE=str(self.package)))
         self.assertEqual(result.returncode, 2, result.stdout)
         self.assertIn("STACK_RATTLE is not a package", result.stderr)
+
+
+class SaysWhatTheRowHasToName(unittest.TestCase):
+    """The verdict stays "errored"; only the advice beside it differs."""
+
+    def advice(self, names, failed, row_names=None):
+        control = ("ws", "ws/a.rs", "a = 1", "a = 2", names)
+        module = load_controls()
+        self.assertFalse(module.as_named(control, failed))
+        said = module.wrong_tests(control, failed, names if row_names is None else row_names)
+        self.assertTrue(said.startswith("errored: wanted only "), said)
+        return said
+
+    def test_a_further_test_is_added_to_a_row_with_one_name(self):
+        said = self.advice("a_test", ["a_test", "b_test"])
+        self.assertIn("the row does not name: b_test\n", said)
+        self.assertIn("for the right reason", said)
+        self.assertIn("names field: ('a_test', 'b_test')", said)
+
+    def test_the_order_and_the_optional_names_of_a_row_stay(self):
+        said = self.advice(("z_test", "?a_test"), ["z_test", "b_test"])
+        self.assertIn("names field: ('z_test', '?a_test', 'b_test')", said)
+
+    def test_a_named_test_that_passed_gets_no_row(self):
+        for failed in (["a_test"], ["a_test", "c_test"]):
+            said = self.advice(("a_test", "b_test"), failed)
+            self.assertIn("did not fail: b_test\n", said)
+            self.assertNotIn("names field", said)
+
+    def test_names_that_this_run_left_out_are_kept(self):
+        self.assertIn("names field: ('a_test', 'later', 'b_test')",
+                      self.advice(("a_test",), ["a_test", "b_test"], row_names=("a_test", "later")))
+        said = self.advice(("a_test",), ["a_test", "later"], row_names=("a_test", "later"))
+        self.assertIn("this run left out: later\n", said)
+        self.assertNotIn("names field", said)
 
 
 class StopsTestsThatRunAway(unittest.TestCase):
@@ -454,6 +576,133 @@ class StopsTestsThatRunAway(unittest.TestCase):
             # A child that lives on holds the pipes open, so output_of comes back only after it.
             self.assertFalse(ended.exists())
 
+    def told_to_stop(self, broken, number, early=False, beside=False):
+        """How a run of one control ends that gets a signal as its test runs, or as the clean code is built with BROKEN,
+        whether the test program lives on, and what is left of its folder. EARLY: the signal comes before the run has
+        noted the program that it started. BESIDE: it comes to a thread that is not the one that waits."""
+        with tempfile.TemporaryDirectory() as top:
+            top = Path(top).resolve()
+            started, temporary, script = top / "started", top / "tmp", top / "stack/rattle.sh"
+            for folder in (temporary, script.parent / "ui", top / "rattle/bazel/harness"):
+                folder.mkdir(parents=True)
+            (script.parent / "ui/a.rs").write_text("let a = 1;")
+            test = "sleep 60 & echo $! > %s.new; mv %s.new %s; wait\n" % ((shlex.quote(str(started)),) * 3)
+            build = "" if broken else '[ -z "$STACK_BUILD_ONLY" ] || exit 0\n'
+            script.write_text("#!/bin/sh\n" + build + test)
+            script.chmod(0o755)
+            (top / "package/std-unwind").mkdir(parents=True)
+            shutil.copy("/bin/sh", top / "package/rattle")
+            (top / "package/std-unwind/std.rti").touch()
+            # (what a shell starts in the background ignores an interrupt, and so would this run)
+            code = ("import importlib.util as util, signal, sys\n"
+                    "for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(number, signal.SIG_DFL)\n"
+                    "spec = util.spec_from_file_location('controls', sys.argv.pop(1)); it = util.module_from_spec(spec)\n"
+                    "spec.loader.exec_module(it); it.STACK = %r\n"
+                    "it.CONTROLS = [('ui', 'ui/a.rs', 'a = 1', 'a = %%d' %% n, 'a_test') for n in range(9)]\n"
+                    "it.Waiting = lambda: type('None', (), {'without': lambda self, it: it})()\n"
+                    % str(script.parent))
+            if early:
+                code += ("import os, time; start = it.subprocess.Popen\n"
+                         "def begin(*args, **more):\n"
+                         "    made = start(*args, **more)\n"
+                         "    while not os.path.exists(%r): time.sleep(0.02)\n"
+                         "    os.kill(os.getpid(), %d); time.sleep(0.2)\n"
+                         "    return made\n"
+                         "it.subprocess.Popen = begin\n" % (str(started), number))
+            if beside:
+                code += ("import os, threading, time\n"
+                         "def tell():\n"
+                         "    while not os.path.exists(%r): time.sleep(0.02)\n"
+                         "    time.sleep(0.2); signal.pthread_kill(threading.get_ident(), %d)\n"
+                         "threading.Thread(target=tell).start()\n" % (str(started), number))
+            code += "sys.exit(it.main())"
+            # One job: a second one may be just starting its program when the signal comes, and whether the first end
+            # misses that is chance. The tests with missing_once hold that case, every time.
+            run = subprocess.Popen([sys.executable, "-c", code, str(STACK / "controls.py")], env=dict(
+                os.environ, TMPDIR=str(temporary), STACK_RATTLE=str(top / "package"), STACK_JOBS="1"))
+            try:
+                until = time.monotonic() + 240  # (a busy machine takes long to start three programs)
+                while not started.exists() and run.poll() is None and time.monotonic() < until:
+                    time.sleep(0.02)
+                self.assertTrue(started.exists(), "the test program never started; the run ended with %s" % run.poll())
+                program = int(started.read_text())
+                if not beside:
+                    run.send_signal(number)
+                code = run.wait(30)
+            except subprocess.TimeoutExpired:
+                code = "it goes on"
+            finally:
+                run.kill()
+                run.wait()
+            for _ in range(100):  # (a process that was killed is there until its new parent has seen it)
+                state = subprocess.run(["ps", "-o", "stat=", "-p", str(program)], capture_output=True, text=True).stdout
+                lives = bool(state.strip()) and not state.startswith("Z")
+                if not lives:
+                    break
+                time.sleep(0.02)
+            else:
+                os.kill(program, signal.SIGKILL)
+            return code, lives, list(temporary.iterdir())
+
+    def test_a_run_that_is_told_to_stop_ends_its_test_programs_and_leaves_no_folder(self):
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(number=number):
+                self.assertEqual(self.told_to_stop(False, number), (128 + number, False, []))
+
+    def test_a_run_that_is_told_to_stop_ends_the_build_of_the_clean_code(self):
+        self.assertEqual(self.told_to_stop(True, signal.SIGTERM), (128 + signal.SIGTERM, False, []))
+
+    def test_a_signal_right_after_a_program_has_started_ends_it_too(self):
+        self.assertEqual(self.told_to_stop(True, signal.SIGTERM, early=True), (128 + signal.SIGTERM, False, []))
+
+    def test_a_signal_that_another_thread_gets_ends_the_run_too(self):
+        for broken in (True, False):
+            with self.subTest(broken=broken):
+                self.assertEqual(self.told_to_stop(broken, signal.SIGTERM, beside=True), (128 + signal.SIGTERM, False, []))
+
+    def missing_once(self, module):
+        """Makes the first end of a group miss what its shell has started, as happens to one that is just starting."""
+        end, seen = module.end_group, []
+
+        def misses(group):
+            seen.append(group)
+            os.kill(group, signal.SIGKILL) if len(seen) == 1 else end(group)
+
+        module.end_group = misses
+
+    def test_a_program_that_the_first_end_missed_is_ended_too(self):
+        module, before = load_controls(), time.monotonic()
+        self.missing_once(module)
+        with contextlib.suppress(module.Stopped):
+            with module.group_of(["sh", "-c", "sleep 20 & echo; wait"], os.environ, subprocess.STDOUT) as process:
+                process.stdout.readline()
+                raise module.Stopped()
+        self.assertIsNotNone(process.returncode, "the block was left while a program of the group ran on")
+        self.assertLess(time.monotonic() - before, 10)
+
+    def test_a_stop_ends_the_wait_for_a_program_that_it_missed(self):
+        module, before = load_controls(), time.monotonic()
+        self.missing_once(module)
+        with contextlib.suppress(module.Stopped):
+            with module.group_of(["sh", "-c", "sleep 20 & echo; wait"], os.environ, subprocess.STDOUT) as process:
+                process.stdout.readline()
+                module.STOPPED.append(signal.SIGTERM)
+                module.end_group(process.pid)
+                module.said_by(process)
+        self.assertLess(time.monotonic() - before, 10)
+
+    def test_a_signal_only_notes_that_the_run_has_to_stop(self):
+        """An exception there can come when the main thread has just taken a lock of the pool, which then stays taken."""
+        module, number = load_controls(), signal.SIGUSR1
+        before = signal.getsignal(number)
+        try:
+            module.end_with(number, None)
+        except SystemExit:
+            self.fail("the handler of a signal raises")
+        finally:
+            signal.signal(number, before)
+        self.assertEqual(module.STOPPED, [number])
+
     def test_the_control_that_ran_away_is_named_and_its_change_undone(self):
         module = load_controls()
 
@@ -475,7 +724,7 @@ class Sources(unittest.TestCase):
     def missing_modules(self, root):
         """Each `mod name;` at the start of a line under root whose file is not there."""
         missing = []
-        for path in sorted(root.glob("**/src/**/*.rs")):
+        for path in sorted(root.glob("**/src/**/*.r[st]")):
             folder = path.parent if path.stem in ("lib", "main", "mod") else path.with_suffix("")
             for name in re.findall(r"^mod (\w+);", re.sub(r'r(#+)".*?"\1', "", path.read_text(), flags=re.S), re.M):
                 # (beside the file as well: a file that is named by a #[path] looks there)
@@ -494,7 +743,7 @@ class Sources(unittest.TestCase):
     def skipping(self, stack):
         """The tests that pass without a word to the run where a program doesn't start, as no program does with Rattle yet."""
         waiting, found = load_controls().Waiting(str(STACK)), []
-        for path in sorted(stack.glob("*/src/**/*.rs")):
+        for path in sorted(stack.glob("*/src/**/*.r[st]")):
             folder = path.relative_to(stack).parts[0]
             for name, body in re.findall(r"^ *#\[test\]\n(?: *#\[[^\n]*\n)*( *fn \w+)([^\n]*\{\n.*?^ *\}\n)", path.read_text(), re.M | re.S):
                 indent, name = name.split("fn ")
@@ -507,7 +756,7 @@ class Sources(unittest.TestCase):
         self.assertEqual(self.skipping(STACK), [])
         with tempfile.TemporaryDirectory() as work:
             Path(work, "notes/src").mkdir(parents=True)
-            Path(work, "notes/src/tests.rs").write_text(
+            Path(work, "notes/src/tests.rt").write_text(
                 '#[test]\nfn a_page() {\n    if Command::new("curl").output().is_err() {\n'
                 '        eprintln!("skipped: no curl");\n        return;\n    }\n}\n')
             self.assertEqual(self.skipping(Path(work)), ["notes: a_page"])

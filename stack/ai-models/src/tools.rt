@@ -1,0 +1,177 @@
+//! Functions of the program that a model may ask for, and the calls that it asks for, as the "chat completions" API
+//! writes them in JSON.
+//!
+//! Owns: `Tool`, `ToolCall`, and how calls are read, whole or put together from the pieces of a stream.
+//! Never absorbs: the rest of a message (`chat.rt`), or running anything: that is for the caller.
+
+#![dialect(Rust)]
+
+use crate::chat::{object, Stop, Usage};
+use crate::Error;
+use json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A function of the program that the model may ask for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tool {
+    pub name: String,
+    /// What it does and when to use it. The model knows no more of it than this and the schema.
+    pub description: String,
+    /// What its arguments are: a JSON Schema of an object.
+    pub parameters: Value,
+}
+
+impl Tool {
+    pub fn new(name: &str, description: &str, parameters: Value) -> Tool {
+        Tool { name: name.to_string(), description: description.to_string(), parameters }
+    }
+}
+
+/// A call that the model asks for. A model wrote it, so nothing in it is certain: the name may be of no tool, and the
+/// arguments may not fit the schema. Nothing is called by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    /// What the service calls it; `Message::result` sends it back with the result.
+    pub id: String,
+    pub name: String,
+    /// The arguments as the model wrote them, which should be JSON: see `decode`.
+    pub arguments: String,
+}
+
+impl ToolCall {
+    /// The arguments, when they are a whole JSON object; the schema is not checked. No text at all is an error, also
+    /// for a tool that takes nothing: a call that was cut off before its arguments looks just like that, and a service
+    /// may not say that it was cut off.
+    pub fn decode(&self) -> Result<Value, Error> {
+        match json::decode(&self.arguments) {
+            Ok(arguments @ Value::Object(_)) => Ok(arguments),
+            _ => Err(Error::Malformed("the arguments of a call are not a JSON object")),
+        }
+    }
+}
+
+/// The `tools` of a request.
+pub(crate) fn write_tools(tools: &[Tool]) -> Result<Value, Error> {
+    let mut written = Vec::new();
+    for (at, tool) in tools.iter().enumerate() {
+        if tool.name.is_empty() || tools[..at].iter().any(|other| other.name == tool.name) {
+            return Err(Error::BadRequest("a tool without a name of its own"));
+        }
+        if !matches!(tool.parameters, Value::Object(_)) {
+            return Err(Error::BadRequest("the parameters of a tool are not a JSON object"));
+        }
+        let function = object(&[
+            ("name", Value::String(tool.name.clone())),
+            ("description", Value::String(tool.description.clone())),
+            ("parameters", tool.parameters.clone()),
+        ]);
+        written.push(object(&[("type", kind()), ("function", function)]));
+    }
+    Ok(Value::Array(written))
+}
+
+/// The `tool_calls` of an earlier answer.
+pub(crate) fn write_calls(calls: &[ToolCall]) -> Value {
+    let written = calls.iter().map(|call| {
+        let function = object(&[
+            ("name", Value::String(call.name.clone())),
+            ("arguments", Value::String(call.arguments.clone())),
+        ]);
+        object(&[("id", Value::String(call.id.clone())), ("type", kind()), ("function", function)])
+    });
+    Value::Array(written.collect())
+}
+
+/// From here on (2^53), two whole numbers in JSON can be read as the same `f64`, and two calls would share an index.
+const TOO_HIGH: f64 = 9_007_199_254_740_992.0;
+
+/// The only kind of tool that this crate knows.
+fn kind() -> Value {
+    Value::String("function".to_string())
+}
+
+/// The calls of one answer, as far as they have come. A stream sends a call in pieces: the first has its ID and its
+/// name, and the arguments of all of them are one text.
+#[derive(Default)]
+pub(crate) struct Pieces(BTreeMap<u64, ToolCall>);
+
+impl Pieces {
+    /// Adds what a message, or the delta of a stream, holds of calls.
+    pub(crate) fn take(&mut self, message: &Value) -> Result<(), Error> {
+        let pieces = match message.get("tool_calls") {
+            None | Some(Value::Null) => return Ok(()),
+            Some(Value::Array(pieces)) => pieces,
+            Some(_) => return Err(Error::Malformed("the tool calls are not a list")),
+        };
+        for (at, piece) in pieces.iter().enumerate() {
+            // Only a stream says which call a piece belongs to.
+            let index = match piece.get("index") {
+                None | Some(Value::Null) => at as u64,
+                Some(index) => {
+                    let index = index.as_f64().filter(|index| (0.0..TOO_HIGH).contains(index) && index.fract() == 0.0);
+                    index.ok_or(Error::Malformed("the index of a tool call"))? as u64
+                }
+            };
+            let call = self.0.entry(index).or_insert_with(|| ToolCall {
+                id: String::new(),
+                name: String::new(),
+                arguments: String::new(),
+            });
+            let id = text(piece, "id")?;
+            let function = piece.get("function").unwrap_or(&Value::Null);
+            let name = text(function, "name")?;
+            // Put together, two calls would be a third that nobody asked for.
+            if !id.is_empty() && !call.id.is_empty() && id != call.id || !name.is_empty() && !call.name.is_empty() {
+                return Err(Error::Malformed("two tool calls with one index"));
+            }
+            if call.id.is_empty() {
+                call.id = id.to_string();
+            }
+            call.name.push_str(name);
+            call.arguments.push_str(text(function, "arguments")?);
+        }
+        Ok(())
+    }
+
+    /// Why the model stopped, by the reason that the service gives and the count of the tokens. A service may say that
+    /// the model was finished when it reached `limit` inside a call, and vLLM then closes the JSON of the arguments
+    /// itself: `{"only": "old"}` may arrive as `{}`, and only the count shows it.
+    pub(crate) fn stop(&self, said: Stop, usage: Option<Usage>, limit: Option<u64>) -> Stop {
+        let full = matches!((usage, limit), (Some(usage), Some(limit)) if usage.completion_tokens >= limit);
+        if full && (said == Stop::Calls || said == Stop::End && !self.0.is_empty()) { Stop::Length } else { said }
+    }
+
+    /// The calls of an answer that ended for this reason. There are none unless the model was finished: the last one may
+    /// be cut off, and others may be missing.
+    pub(crate) fn finish(self, stop: &Stop) -> Result<Vec<ToolCall>, Error> {
+        if !matches!(stop, Stop::End | Stop::Calls) {
+            return Ok(Vec::new());
+        }
+        let calls: Vec<ToolCall> = self.0.into_values().collect();
+        if calls.iter().any(|call| call.id.is_empty() || call.name.is_empty()) {
+            return Err(Error::Malformed("a tool call without an ID or a name"));
+        }
+        // The service could not tell which of them a result belongs to.
+        if calls.iter().map(|call| call.id.as_str()).collect::<BTreeSet<_>>().len() < calls.len() {
+            return Err(Error::Malformed("two tool calls with one ID"));
+        }
+        if calls.is_empty() && *stop == Stop::Calls {
+            return Err(Error::Malformed("the answer ends for tool calls and has none"));
+        }
+        Ok(calls)
+    }
+}
+
+/// The text in a field, which is empty when there is none.
+fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str, Error> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(text)) => Ok(text),
+        Some(_) => Err(Error::Malformed("a part of a tool call is not text")),
+    }
+}
+
+#[cfg(test)]
+mod recorded;
+#[cfg(test)]
+mod tests;

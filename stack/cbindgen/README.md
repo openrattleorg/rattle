@@ -33,7 +33,13 @@ that isn't `repr(C)` by value, a pointer of two words such as `&str`, or a
 function that is only exported under a `cfg`. A constant whose value it doesn't
 work out, such as `!0` or a string, is left out without a word.
 
-A name that C or C++ keeps, such as `new`, gets a `_`.
+A parameter, field or type whose name C or C++ keeps, such as `new`, gets a
+`_`. A function that is exported under such a name is left out and listed, since
+C has to link with the name as it is. A constant with such a name is left out
+without a word.
+
+A `#[path]` that leads back to a file that it is inside of is an error, and a crate has at most 2,000 modules and
+64 MiB of source (a file counts each time a module reads it).
 
 It reads the source and runs no compiler, so there are things that it can't see:
 

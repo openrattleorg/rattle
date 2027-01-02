@@ -6,12 +6,12 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌<◌, ◌≤◌
 from Rattle.flat.specs.Internal.Writing.Effects use CanBeMade, Compares, MakesAll, Writes
 from Rattle.flat.specs.Internal.Writing.Emitting use
-    AreDepartures, Chose, Did, HaveEnded, IsGiven, IsNext, IsPlaceOf, Prepares, none_came,
-    none_goes, setup_of, waiting_of
+    AreDepartures, AsksForCarry, Chose, Did, HaveEnded, IsGiven, IsNext, IsPlaceOf, Prepares,
+    holding, none_came, none_goes, setup_of, waiting_of
 from Rattle.flat.specs.Lemmas.Writing.Choosing.Leaving use
     Readies, can_depart, sends_call, sends_return
 from Rattle.flat.specs.Lemmas.Writing.Choosing.Quiet use
-    does_nothing, settles_by_pausing, settles_nothing, tests
+    does_nothing, settles_by_pausing, settles_nothing, tests, tests_carry
 from Rattle.flat.specs.Lemmas.Writing.Choosing.Viewing use
     added_extends, chose_ending, chose_straight, did_alone, has_kind, is_same, jump_extends
 from Rattle.flat.specs.Lemmas.Writing.Lines.Running use writes_line, writes_nothing, writes_then
@@ -38,7 +38,7 @@ from native.List use length
 from std.Bool use false, true
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Path use refl, ◌∙◌, ◌≡◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
 
 moving_binds_none :
     (operator : AluOp) (bytes label : ℕ) → ¬ IsIn (here label) (moving_rsp operator bytes)
@@ -169,6 +169,26 @@ mod _ {old : Emitter} {given : IsGiven old} {position call : ℕ} {op : Op}
               tests it position first second lines (next.is_at.0, rw is_op kind) (rw is_op places)
                 straight (rw is_op compares) in
             rw is_op (to_branch kind (lines, refl, rw is_op at tested)))
+
+  pub branches_on_carry : (sum : ℕ) {new : Encoder}
+      → AsksForCarry it.program op sum 0xfffffffe
+      → Jumps old.out.old new op.x op.c
+      → Chose it position (holding sum 0xfffffffe) old.out.old new settled
+  branches_on_carry sum asks jumped =
+      let kind = asks.is_branch.0 in
+      let is_op = is_same next (λ never. cc only (never, kind)) λ never. cc only (never, kind) in
+      let valid = rw (is_op, kind) at (it.is_shaped.are_valid position next.is_at.0) in
+      let other : (eqb op.x 16 ≡ false) × (eqb op.x 17 ≡ false) = grind_qf only valid in
+      chose_ending it position (writes_nothing {Do = λ lines. lines ≡ []} refl)
+        (rw (other.0, other.1) at (jump_extends jumped)) (λ _ never. grind_qf only never)
+        (λ label is.
+          let same_label : label ≡ op.c = grind_qf only (rw (is_op, kind) at is) in
+          rw same_label jumped.uses)
+        λ _ _ none_at_all.
+          let tested =
+            tests_carry it position sum (rw is_op kind)
+              (subst (λ own. AsksForCarry it.program own sum 0xfffffffe) (sym is_op) asks) in
+          rw (none_at_all, is_op) (to_branch kind ([], refl, rw is_op at tested))
 
   mod _ (kind : (op.kind ≡ Kind.Call) ⊎ (op.kind ≡ Kind.Return)) where
     depart : (call ≡ 0) × AreDepartures it position old.moves.old

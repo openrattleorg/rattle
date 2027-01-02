@@ -296,6 +296,7 @@ type Admitted = Option<(std::collections::HashSet<String>, usize)>;
 fn prune_with(root: &Path, report: impl Fn(&Path) -> R<Admitted>) -> R<(usize, usize, usize)> {
     use std::collections::{HashMap, HashSet};
     let src = root.join("src");
+    crate::tree::refuse_links(&src)?;
     let library = crate::antt_library::AnttLibrary::at(&src)?;
     let mut dropped_total = 0;
     let mut removed_total = 0;
@@ -836,6 +837,23 @@ f1 = T⋅D.far
         assert!(!u.contains("use l.T.M"), "{u}");
         assert!(!u.contains("extra"), "{u}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_with_a_link_is_refused_before_anything_is_pruned() {
+        let old = format!("{}{}g\ng : ?\n", header("T.Gone"), crate::emit::MARKER);
+        let root = tree("linked", &[("T/Gone.antt", &old)]);
+        let outside = root.join("outside.antt");
+        std::fs::write(&outside, &old).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("src/T/Out.antt")).unwrap();
+        let said = prune_with(&root, |_| Ok(Some((Default::default(), 1))))
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("symbolic link"), "{said}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), old);
+        assert!(root.join("src/T/Gone.antt").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

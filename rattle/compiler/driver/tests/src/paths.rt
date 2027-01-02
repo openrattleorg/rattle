@@ -201,3 +201,47 @@ fn a_new_path_loads_the_crate_again() {
     files.insert(ROOT, b"#[path = \"c.rs\"] mod a;".to_vec());
     assert!(session.read_again(&files, ROOT, 0) == Change::Structure);
 }
+
+#[test]
+fn included_files_follow_tokens_not_comments_or_strings() {
+    let cases = [
+        "// include_str!(\"a.txt\")",
+        "/// include_str!(\"a.txt\")",
+        "/* include_str!(\"a.txt\") */",
+        "/* /* nested */ include_str!(\"a.txt\") */",
+        "/* unclosed include_str!(\"a.txt\")",
+        "const S: &str = \"include_str!(\\\"a.txt\\\")\";",
+        "const R: &str = r#\"include_str!(\"a.txt\")\"#;",
+        "const B: &[u8] = br#\"include_bytes!(\"a.txt\")\"#;",
+        "fn f() { my_include_str!(\"a.txt\"); }",
+    ];
+    for text in cases {
+        let files = memory(&[(ROOT, text), ("src/a.txt", "hello")]);
+        let mut session = open();
+        assert!(session.load(&files, ROOT, &Pool::new(1)).is_ok());
+        let found: usize = session
+            .modules()
+            .iter()
+            .map(|it| it.included_files().len())
+            .sum();
+        assert_eq!(found, 0, "{text}");
+    }
+
+    let real = [
+        "const S: &str = include_str /* note */ !(\"a.txt\");",
+        "const S: &str = include_str\n!(\"a.txt\");",
+        "const S: &str = core::include_str!(\"a.txt\");",
+        "const B: &[u8] = std::include_bytes!(\"a.txt\");",
+    ];
+    for text in real {
+        let files = memory(&[(ROOT, text), ("src/a.txt", "hello")]);
+        let mut session = open();
+        assert!(session.load(&files, ROOT, &Pool::new(1)).is_ok());
+        let found: usize = session
+            .modules()
+            .iter()
+            .map(|it| it.included_files().len())
+            .sum();
+        assert_eq!(found, 1, "{text}");
+    }
+}

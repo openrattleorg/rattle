@@ -41,28 +41,28 @@ use support::word;
 /// A vector has no more words.
 const MAX_WORDS: u32 = 64;
 
+/// Whether the row follows a load of the preceding word, with the same address base and index.
+#[inline(always)]
+fn follows_word(f: &Func, row: u32) -> bool {
+    let at = row as usize;
+    if at == 0 || at >= f.ninsts || at >= INSTS {
+        return false;
+    }
+    let (Inst::Load { addr, .. }, Inst::Load { w, addr: below, .. }) = (
+        f.insts[at],
+        f.insts[at - 1],
+    ) else {
+        return false;
+    };
+    w == Width::W64 && same_start(addr, below) && below.disp as i64 + 8 == addr.disp as i64
+}
+
 /// How many rows just before `row` load the words just below the one that it loads.
 pub fn words_below(f: &Func, row: u32) -> u32
     ensures { result ≤ 64 }
 {
     let mut count = 0;
-    while count < row && count < MAX_WORDS {
-        let at = (row - count) as usize;
-        if at >= f.ninsts || at >= INSTS {
-            return count;
-        }
-        let (Inst::Load { addr, .. }, Inst::Load { w, addr: below, .. }) = (
-            f.insts[at],
-            f.insts[at - 1],
-        ) else {
-            return count;
-        };
-        if w != Width::W64
-            || !same_start(addr, below)
-            || below.disp as i64 + 8 != addr.disp as i64
-        {
-            return count;
-        }
+    while count < row && count < MAX_WORDS && follows_word(f, row - count) {
         count += 1;
     }
     count
@@ -80,13 +80,12 @@ pub fn row_of(w: &Walk, dst: mid::Reg) -> Option<u32>
     }
 }
 
-/// How many words lie in the run of loads around `own`, which has `below` under it, up to about
-/// `MAX_WORDS`.
+/// The capped run length around `own`, when `below` is already counted.
 fn run_length(f: &Func, own: u32, below: u32) -> u32
     requires { (own < INSTS) × (below ≤ 64) }
 {
     let mut above = 0;
-    while above < MAX_WORDS && words_below(f, own + above + 1) > above + below {
+    while above < MAX_WORDS - below && follows_word(f, own + above + 1) {
         above += 1;
     }
     above + below + 1
@@ -112,9 +111,18 @@ pub fn is_of_other_vector(w: &Walk, dst: mid::Reg, at: Addr) -> bool
     match row_of(w, dst) {
         Some(own) => {
             let below = words_below(w.f, own);
-            let has_mate = below > 0 || words_below(w.f, own + 1) > 0;
+            if below == 0 && !follows_word(w.f, own + 1) {
+                return false;
+            }
             let place = words_below(w.out, row) % 4;
-            has_mate && below % 4 != place && (below + run_length(w.f, own, below) % 2) % 4 != place
+            let here = below % 4;
+            if here == place {
+                false
+            } else if (here + 1) % 4 != place {
+                true
+            } else {
+                run_length(w.f, own, below) % 2 == 0
+            }
         }
         None => false,
     }

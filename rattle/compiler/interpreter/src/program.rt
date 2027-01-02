@@ -27,8 +27,8 @@ pub struct Program {
     items: ItemMap,
     statics: Vec<PackedDeclaration>,
     static_positions: HashMap<ItemId, usize>,
-    /// An id that two different statics have.
-    conflict: Option<ItemId>,
+    /// The ids that two different statics have.
+    conflicts: Vec<ItemId>,
     /// What computing one value leaves to the next.
     lazy: LazyStatics,
     any_trait: Option<ItemId>,
@@ -42,7 +42,7 @@ impl Program {
             items: ItemMap::new(limits),
             statics: Vec::new(),
             static_positions: HashMap::new(),
-            conflict: None,
+            conflicts: Vec::new(),
             lazy: LazyStatics::new(),
             any_trait: Some(core_any_trait()),
         }
@@ -64,10 +64,17 @@ impl Program {
 
     fn add_static(&mut self, id: ItemId, declaration: PackedDeclaration) {
         if matches!(self.packed_static(id), Some(earlier) if !earlier.is_same(&declaration)) {
-            self.conflict = Some(id);
+            self.conflicts.push(id);
         }
         self.static_positions.insert(id, self.statics.len());
         self.statics.push(declaration);
+    }
+
+    /// Lets [`Self::compute`] take another static with this id. Only use this on a program that isn't run whole.
+    pub fn forget_static(&mut self, id: ItemId) {
+        self.static_positions.remove(&id);
+        self.lazy.forget(id);
+        self.conflicts.retain(|it| *it != id);
     }
 
     /// Names the only trait whose witnesses `IsSame` compares, in place of `core`'s.
@@ -90,7 +97,7 @@ impl Program {
         writable: bool,
         options: &Options,
     ) -> Computation {
-        if let Some(shared) = self.conflict {
+        if let Some(&shared) = self.conflicts.first() {
             return Computation {
                 value: Err(Outcome::Faulted(Fault::DuplicateStatic(shared))),
                 steps: 0,

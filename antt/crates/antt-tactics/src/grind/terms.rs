@@ -478,17 +478,8 @@ impl<'h> Search<'_, '_, 'h> {
 
     pub fn comparison(&mut self) -> DefId {
         *self.terms.compare.get_or_insert_with(|| {
-            // The name is taken from the type of a member: (a b : ℕ) → Path Ordering (compare a b) lt → a < b
-            let (m, mut ty) = (&mut *self.tc.m, Tm(0));
-            let mut rest = m.type_text(self.kit.def(K::CompareLt));
-            for _ in 0..3 {
-                let Tn::Pi(a, b) = m.node(rest) else {
-                    unreachable!("the type of compare-lt")
-                };
-                (ty, rest) = (a, b);
-            }
-            let call = m.terms.applied(ty).1[1];
-            m.terms.def(m.terms.head_of(call)).expect("compare").0
+            // The name is taken from the type of a member.
+            self.kit.ordering(self.tc).0
         })
     }
 

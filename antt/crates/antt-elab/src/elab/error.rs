@@ -1103,16 +1103,6 @@ impl ElabError {
         crate::report::laid_out(&self.message, around)
     }
 
-    /// [`ElabError::lines`] with each place that the message names written as `written` writes it, as in [`ElabError::words_placing`].
-    pub fn lines_placing(
-        &self,
-        around: usize,
-        written: &dyn Fn(&crate::message::Place) -> String,
-    ) -> Vec<String> {
-        self.audit();
-        crate::report::laid_out_placing(&self.message, around, written)
-    }
-
     /// [`ElabError::lines`] with each part of the message spelled as `spelled` spells it, and as antt does where that gives `None`. For a front end that writes a place, an
     /// advised import ([`crate::message::Part::Import`]), the refusal of an import ([`crate::message::Part::ImportRefused`]), a thing of antt's syntax that a sentence names
     /// ([`crate::message::Part::Notion`]) or a term otherwise ([`crate::message::antt_syntax::message_spelling`]).

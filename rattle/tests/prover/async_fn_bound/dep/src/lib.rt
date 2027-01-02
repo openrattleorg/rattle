@@ -1,0 +1,41 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Regression test: a downstream crate proves over an `async fn`
+//! whose future holds another `async fn` bounded by `Fn`, `FnMut`, or `FnOnce`,
+//! or an `async` block held across `.await`.
+
+async fn id_fn<F: Fn()>(f: F) -> u32 {
+    let _ = f;
+    1
+}
+
+async fn id_fn_mut<F: FnMut()>(f: F) -> u32 {
+    let _ = f;
+    2
+}
+
+async fn id_fn_once<F: FnOnce()>(f: F) -> u32 {
+    let _ = f;
+    3
+}
+
+pub fn one() {}
+
+pub async fn read(x: u32) -> u32 {
+    x + id_fn(one).await
+}
+
+pub async fn read_closure(x: u32) -> u32 {
+    let y = x;
+    x + id_fn_mut(move || {
+        let _ = y;
+    })
+    .await
+        + id_fn_once(|| {}).await
+}
+
+pub async fn read_async_block(x: u32) -> u32 {
+    let b = async { id_fn(one).await };
+    x + b.await
+}

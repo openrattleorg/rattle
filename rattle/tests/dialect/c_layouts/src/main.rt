@@ -1,0 +1,324 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Enums with fields under `repr(C)`, and `packed` structs, also with fields that aren't aligned. Each enum is read and written as the struct
+//! that C would declare for one of its variants. `rustc` accepts this file too, and its program prints
+//! the same.
+
+use std::mem::{align_of, size_of, transmute};
+
+/// All variants' fields start right after the tag.
+#[repr(C)]
+#[derive(Clone, Copy)]
+enum Shape {
+    Circle(f32),
+    Rectangle { width: f32, height: f32 },
+    Nothing,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CRectangle {
+    tag: i32,
+    width: f32,
+    height: f32,
+}
+
+/// The fields start at 8, and only the empty array puts those of `Key` there. Rust lets an enum with
+/// fields write a discriminant only if its `repr` names an integer.
+#[repr(C, i32)]
+#[derive(Clone, Copy)]
+enum Event {
+    Moved(u64, u8),
+    Key([u64; 0], u8, u16),
+    Closed = 9,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CMoved {
+    tag: i32,
+    distance: u64,
+    button: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CKey {
+    tag: i32,
+    start: [u64; 0],
+    code: u8,
+    count: u16,
+}
+
+/// It has a small tag.
+#[repr(C, u8)]
+#[derive(Clone, Copy)]
+enum Sample {
+    Low(u16),
+    High { level: u16, is_loud: bool },
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CHigh {
+    tag: u8,
+    level: u16,
+    is_loud: bool,
+}
+
+#[repr(C)]
+enum Only {
+    One(u8, u32),
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct Header {
+    kind: u8,
+    length: [u8; 2],
+    flag: bool,
+}
+
+#[repr(C, packed(2))]
+struct Pairs {
+    a: u8,
+    b: u16,
+    header: Header,
+}
+
+/// More than its fields need, so it changes nothing.
+#[repr(packed(8))]
+struct Loose(u32, u8);
+
+#[repr(packed)]
+#[derive(Clone, Copy)]
+struct Bytes([u8; 3]);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+struct Point(i16, i64);
+
+/// Each field but the first lies where its type isn't aligned.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+struct Record {
+    kind: u8,
+    length: u32,
+    point: Point,
+    list: [u16; 3],
+    ratio: f64,
+}
+
+#[repr(C, packed(2))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Outer {
+    first: u8,
+    // This is packed too, so it isn't moved.
+    inner: Inner,
+    code: char,
+    next: *const u8,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Inner(u16, u64);
+
+fn fixed() -> Inner {
+    Inner(7, 1 << 40)
+}
+
+fn small() -> Record {
+    Record { kind: 1, length: 2, point: Point(3, 4), list: [5, 6, 7], ratio: 0.5 }
+}
+
+fn area(shape: Shape) -> f32 {
+    match shape {
+        Shape::Circle(radius) => 3.0 * radius * radius,
+        Shape::Rectangle { width, height } => width * height,
+        Shape::Nothing => 0.0,
+    }
+}
+
+fn describe(event: &Event) -> u64 {
+    match *event {
+        Event::Moved(distance, button) => distance + button as u64,
+        Event::Key(_, code, count) => code as u64 * 1000 + count as u64,
+        Event::Closed => 1,
+    }
+}
+
+fn enums() {
+    println!("{} {}", size_of::<Shape>(), align_of::<Shape>());
+    let shape = Shape::Rectangle { width: 2.0, height: 3.5 };
+    let seen: CRectangle = unsafe { transmute(shape) };
+    println!("{} {} {}", seen.tag, seen.width, seen.height);
+    let back: Shape = unsafe { transmute(CRectangle { tag: 1, width: 4.0, height: 0.5 }) };
+    println!("{} {} {}", area(back), area(Shape::Circle(1.0)), area(Shape::Nothing));
+
+    println!("{} {}", size_of::<Event>(), align_of::<Event>());
+    let events = [Event::Moved(70, 7), Event::Key([], 5, 600), Event::Closed];
+    let moved = unsafe { *(&raw const events[0] as *const CMoved) };
+    println!("{} {} {}", moved.tag, moved.distance, moved.button);
+    let key = unsafe { *(&raw const events[1] as *const CKey) };
+    println!("{} {} {}", key.tag, key.code, key.count);
+    println!("{}", unsafe { *(&raw const events[2] as *const i32) });
+    let key = CKey { tag: 1, start: [], code: 6, count: 31 };
+    let moved: Event = unsafe { transmute(CMoved { tag: 0, distance: 500, button: 2 }) };
+    let mut changed = [moved; 2];
+    unsafe { *(&raw mut changed[1] as *mut CKey) = key };
+    println!("{} {} {}", describe(&changed[0]), describe(&changed[1]), describe(&events[2]));
+
+    println!("{} {}", size_of::<Sample>(), align_of::<Sample>());
+    let high: CHigh = unsafe { transmute(Sample::High { level: 300, is_loud: true }) };
+    println!("{} {} {}", high.tag, high.level, high.is_loud);
+    if let Sample::Low(level) = Sample::Low(12) {
+        println!("{}", level);
+    }
+
+    println!("{} {}", size_of::<Only>(), align_of::<Only>());
+    let Only::One(a, b) = Only::One(1, 2);
+    println!("{} {}", a, b);
+}
+
+fn structs() {
+    println!("{} {}", size_of::<Header>(), align_of::<Header>());
+    let header = Header { kind: 1, length: [2, 3], flag: true };
+    let bytes: [u8; 4] = unsafe { transmute(header) };
+    println!("{:?}", bytes);
+
+    println!("{} {}", size_of::<Pairs>(), align_of::<Pairs>());
+    let pairs = Pairs { a: 4, b: 5, header };
+    // No field is aligned to more than its struct, so each can be borrowed.
+    let (b, inner) = (&pairs.b, &pairs.header.length);
+    println!("{} {} {:?}", pairs.a, b, inner);
+
+    println!("{} {}", size_of::<Loose>(), align_of::<Loose>());
+    let loose = Loose(6, 7);
+    println!("{} {}", loose.0, loose.1);
+    println!("{} {}", size_of::<Bytes>(), align_of::<Bytes>());
+    println!("{:?}", { Bytes([8, 9, 10]).0 });
+}
+
+fn double(it: &mut Record) -> u32 {
+    it.length *= 2;
+    it.length
+}
+
+fn moved() {
+    println!("{} {}", size_of::<Record>(), align_of::<Record>());
+    let mut record = Record { kind: 9, length: 0x01020304, point: Point(-1, -2), list: [1, 2, 3], ratio: 1.5 };
+    println!("{} {} {}", { record.length }, { record.point }.1, { record.list[2] });
+    println!("{:?}", record);
+
+    record.length = 5;
+    record.length += 6;
+    record.point = Point(record.point.0 - 1, 1 << 33);
+    record.ratio /= 4.0;
+    println!("{} {}", double(&mut record), record.length.count_ones());
+    (record.kind, record.length) = (record.kind + 1, record.length - 1);
+    println!("{:?} {:?}", record, small());
+
+    let start = &raw const record as *const u8;
+    let length = &raw const record.length;
+    println!("{}", length as usize - start as usize);
+    println!("{}", unsafe { length.read_unaligned() });
+    unsafe { (&raw mut record.ratio).write_unaligned(8.0) };
+    unsafe { (&raw mut record.list[1]).write_unaligned(44) };
+    let changed = Record { kind: 0, ..record };
+    println!("{:?} {} {}", changed, changed == record, changed < record);
+    println!("{:?} {}", Record::default(), small() == small());
+    let read = || record.length + 1;
+    println!("{}", read());
+
+    let bytes: [u8; 10] = unsafe { transmute(Inner(0x0102, 0x030405060708090a)) };
+    println!("{:?}", bytes);
+    println!("{} {}", size_of::<Outer>(), align_of::<Outer>());
+    let mut outer = Outer { first: 1, inner: fixed(), code: 'x', next: std::ptr::null() };
+    outer.inner.1 += 1;
+    println!("{:?} {}", { outer.code }, outer.next.is_null());
+    println!("{} {}", { outer.inner.1 }, outer.inner == fixed());
+    let make = [(1, 2), (3, 4)].map(|(a, b)| Inner(a, b));
+    println!("{:?}", make);
+    println!("{} {}", std::mem::offset_of!(Record, ratio), std::mem::offset_of!(Outer, code));
+}
+
+/// With a reference on its right, the place is found before the value, which changes `it` here.
+fn found_first() {
+    let (mut one, mut two) = (small(), small());
+    let mut it = &raw mut one;
+    unsafe {
+        (*it).length += {
+            it = &raw mut two;
+            &10
+        };
+        (*it).length += {
+            it = &raw mut one;
+            20
+        };
+        (*it).length += &300;
+    }
+    println!("{} {}", { one.length }, { two.length });
+}
+
+/// Each struct is packed more than the one in it, so `value` is moved at three levels.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct Low {
+    mark: u8,
+    value: u64,
+}
+
+#[repr(C, packed(2))]
+#[derive(Clone, Copy)]
+struct Middle {
+    mark: u8,
+    low: Low,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct Top {
+    mark: u8,
+    middle: Middle,
+    list: [Middle; 2],
+}
+
+fn address_in(top: &Top) -> usize {
+    &raw const top.middle.low.value as usize - &raw const *top as usize
+}
+
+fn write_in(top: &mut Top, value: u64) {
+    unsafe { (&raw mut top.middle.low.value).write_unaligned(value) }
+}
+
+fn nested() {
+    let middle = Middle { mark: 2, low: Low { mark: 3, value: 4 } };
+    let mut top = Top { mark: 1, middle, list: [middle; 2] };
+    println!("{} {}", size_of::<Top>(), align_of::<Top>());
+    let start = &raw const top as usize;
+    println!("{} {}", &raw const top.middle.low.value as usize - start, address_in(&top));
+    println!("{}", &raw mut top.middle.low.value as usize - start);
+    println!("{}", &raw const top.list[1].low.value as usize - start);
+    println!("{}", &raw mut top.list[1].low as usize - start);
+
+    write_in(&mut top, 1 << 40);
+    unsafe { (&raw mut top.list[1].low.value).write_unaligned(5) };
+    println!("{} {} {}", { top.middle.low.value }, { top.list[0].low.value }, { top.list[1].low.value });
+
+    let (mut middle, mut low) = (top.middle, top.middle.low);
+    low.value += 6;
+    middle.low = low;
+    top.middle = middle;
+    println!("{} {}", { top.middle.low.value }, unsafe { (&raw const top.middle.low.value).read_unaligned() });
+    println!("{} {} {}", top.mark, { top.middle.mark }, { top.middle.low.mark });
+}
+
+fn main() {
+    enums();
+    structs();
+    moved();
+    found_first();
+    nested();
+}

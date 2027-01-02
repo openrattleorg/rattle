@@ -547,14 +547,27 @@ impl Checker<'_> {
     {
         let mut parts = Preorder::new(ty);
         while let Some(part) = parts.next() {
-            let passes_on = match self.cx.head(part) {
+            let head = self.cx.head(part);
+            let mut lifetimes = self.cx.lifetimes(part).iter();
+            let has_higher_ranked =
+                lifetimes.any(|it| matches!(it, Lifetime::HigherRanked { .. }));
+            let passes_on = match head {
                 Head::Named(id) => is_all_covariant(self.cx.definition(id).1.variances()),
                 head => matches!(
                     head,
                     Head::Reference(Access::Shared) | Head::Array | Head::Tuple | Head::Dyn
                 ),
             };
-            if passes_on {
+            // A function pointer is covariant in its result and contravariant in its parameters.
+            if !has_higher_ranked
+                && matches!(head, Head::Function { .. })
+                && let Some((result, parameters)) = self.cx.children(part).split_first()
+            {
+                if self.has_any_lifetime(parameters) {
+                    return false;
+                }
+                parts.push(*result);
+            } else if passes_on && !has_higher_ranked {
                 parts.enter(self.cx.children(part));
             } else if self.has_lifetime(part) {
                 return false;
@@ -566,7 +579,13 @@ impl Checker<'_> {
     fn has_lifetime(&self, ty: Ty) -> bool
         requires { HasTy self.now.cx ty }
     {
-        self.cx.any_part(&[ty], |part| {
+        self.has_any_lifetime(&[ty])
+    }
+
+    fn has_any_lifetime(&self, types: &[Ty]) -> bool
+        requires { HasTys self.now.cx types.now }
+    {
+        self.cx.any_part(types, |part| {
             let mut lifetimes = self.cx.lifetimes(part).iter();
             lifetimes.any(|it| !matches!(it, Lifetime::HigherRanked { .. }))
         })
@@ -626,6 +645,11 @@ impl Checker<'_> {
         }
     }
 
+    /// The instantiated field types of the named type `id` that have to be frozen for it to be.
+    /// Returns `None` when the type is an `UnsafeCell`, or has a written `Drop` and drops are
+    /// refused. When its fields are private to another crate, they may have a written `Drop`:
+    /// then only the type's parameters are returned, when drops are skipped and those fields hold
+    /// no cell.
     fn frozen_fields(&mut self, id: ItemId, arguments: &[Ty], drops: Drops) -> Option<Vec<Ty>>
         requires {
             HasData self.old.cx id
@@ -665,6 +689,9 @@ impl Checker<'_> {
         !self.cx.kind(self.without_steps(place)).is_place()
     }
 
+    /// Whether `ty` implements `Copy`, so a value of it can be promoted without freezing parts
+    /// and a method's result can be promoted when its type is `Copy`. A context without a `Copy`
+    /// lang item has no `Copy` types. Finding the proof witness may grow the context.
     pub(crate) fn is_copy(&mut self, ty: Ty) -> bool
         requires { HasTy self.old.cx ty }
         ensures { Grows self.old.cx self.new.cx }

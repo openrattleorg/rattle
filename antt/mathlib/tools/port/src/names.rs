@@ -279,7 +279,10 @@ impl Names {
             let mut c: Vec<String> = components(&m.name).iter().map(|x| { let x = clean(x); if matches!(x.as_str(), "Lib" | "Root" | "Prim" | "ml" | "std" | "native") || n.keywords.contains(x.as_str()) { x + "'" } else { x } }).collect();
             if c[0] == "Base" || c[0] == "Check" { c[0].push('\'') }
             if parents.contains(&m.name) { c.push("Root".into()) }
-            n.modules.push(c.join("."));
+            let name = c.join(".");
+            // The draft of a module is a file of its name, and link.py and check.py make a path of its parts.
+            assert!(name.split('.').all(|p| !p.is_empty() && !p.contains(['/', '\\', '\0'])), "the dump's module {} has no name for a file", m.name);
+            n.modules.push(name);
         }
         n
     }

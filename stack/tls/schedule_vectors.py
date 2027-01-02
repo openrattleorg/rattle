@@ -2,10 +2,10 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 """Cuts the key schedule values of RFC 8448 (sections 3, 5, 6 and 7: secrets, hashes, finished keys, write keys and
-IVs; section 4: how a session is resumed) out of the text of the RFC and writes `src/rfc8448_vectors.rs`. The handshake messages of the same traces are in
-`src/rfc8448.rs`, made by `vectors.py`.
+IVs; section 4: how a session is resumed) out of the text of the RFC and writes `src/rfc8448_vectors.rt`. The handshake messages of the same traces are in
+`src/rfc8448.rt`, made by `vectors.py`.
 
-    schedule_vectors.py RFC8448.txt            # check: src/rfc8448_vectors.rs is what the text gives
+    schedule_vectors.py RFC8448.txt            # check: src/rfc8448_vectors.rt is what the text gives
     schedule_vectors.py RFC8448.txt --write    # write it
 
 The text is read from a file that you downloaded (https://www.rfc-editor.org/rfc/rfc8448.txt); nothing is fetched.
@@ -15,7 +15,7 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "src", "rfc8448_vectors.rs")
+OUT = os.path.join(HERE, "src", "rfc8448_vectors.rt")
 TRACES = ((3, "simple 1-RTT"), (5, "HelloRetryRequest"), (6, "client authentication"), (7, "compatibility mode"))
 FIELDS = (
     ("ecdhe", 'extract secret "handshake"', "IKM"),
@@ -124,11 +124,11 @@ def generate(text):
         "// SPDX-License-Identifier: Apache-2.0",
         "",
         "//! The values of the key schedule of RFC 8448 (the traces of TLS 1.3): sections 3, 5, 6 and 7, and of the",
-        "//! resumption in section 4. All lowercase hex. The handshake messages of the same traces are in `rfc8448.rs`.",
+        "//! resumption in section 4. All lowercase hex. The handshake messages of the same traces are in `rfc8448.rt`.",
         "",
         "pub struct Trace {",
         "    pub name: &'static str,",
-        "    /// The section of RFC 8448: the messages are the handshake items of that section in `rfc8448.rs`.",
+        "    /// The section of RFC 8448: the messages are the handshake items of that section in `rfc8448.rt`.",
         "    pub section: u32,",
     ]
     out += ["    pub %s: &'static str," % f for f, _, _ in FIELDS]
@@ -161,8 +161,8 @@ def main():
         return
     have = open(OUT, newline="").read()
     if have != want:
-        sys.exit("src/rfc8448_vectors.rs is not what the text gives; run with --write")
-    print("src/rfc8448_vectors.rs matches the text of RFC 8448")
+        sys.exit("src/rfc8448_vectors.rt is not what the text gives; run with --write")
+    print("src/rfc8448_vectors.rt matches the text of RFC 8448")
 
 
 if __name__ == "__main__":

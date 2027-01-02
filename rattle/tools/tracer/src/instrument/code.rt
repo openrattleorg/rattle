@@ -18,18 +18,23 @@ pub const RCX: Register = Register(1);
 pub const RDX: Register = Register(2);
 pub const RBX: Register = Register(3);
 pub const RSP: Register = Register(4);
+pub const RBP: Register = Register(5);
 pub const RSI: Register = Register(6);
 pub const RDI: Register = Register(7);
 pub const R8: Register = Register(8);
 pub const R9: Register = Register(9);
 pub const R10: Register = Register(10);
 pub const R11: Register = Register(11);
+pub const R12: Register = Register(12);
+pub const R13: Register = Register(13);
+pub const R14: Register = Register(14);
 pub const R15: Register = Register(15);
 
 #[derive(Clone, Copy)]
 pub struct Operation(u8);
 
 pub const ADD: Operation = Operation(0);
+pub const OR: Operation = Operation(1);
 pub const AND: Operation = Operation(4);
 pub const SUB: Operation = Operation(5);
 pub const CMP: Operation = Operation(7);
@@ -39,10 +44,12 @@ pub struct Condition(pub u8);
 
 pub const BELOW: Condition = Condition(2);
 pub const NOT_BELOW: Condition = Condition(3);
+pub const EQUAL: Condition = Condition(4);
 pub const NOT_EQUAL: Condition = Condition(5);
 pub const LESS: Condition = Condition(12);
+pub const NOT_GREATER: Condition = Condition(14);
 
-/// A jump whose target is yet to be written.
+/// A jump or an address whose target is yet to be written.
 pub struct Forward(usize);
 
 pub const JUMP_BYTES: usize = 5;
@@ -111,10 +118,16 @@ impl Code {
         self.raw(opcode);
         let is_short = offset >= -128 && offset < 128;
         self.raw(&[(if is_short { 0x40 } else { 0x80 }) | (first & 7) << 3 | base.0 & 7]);
-        if base == RSP {
+        // These two bases are written with a second byte.
+        if base == RSP || base == R12 {
             self.raw(&[0x24]);
         }
         push(&mut self.bytes, if is_short { 1 } else { 4 }, offset as u64);
+    }
+
+    /// `fxrstor64`: the x87 and SSE registers from the 512 bytes at an address that 16 divides.
+    pub fn restore_floats(&mut self, base: Register, offset: i32) {
+        self.with_memory(true, &[0x0f, 0xae], 1, base, offset);
     }
 
     pub fn copy(&mut self, to: Register, from: Register) {
@@ -131,12 +144,23 @@ impl Code {
         self.distance(address, 0);
     }
 
+    /// The address of where `land` is called with what this gives.
+    pub fn set_address_ahead(&mut self, to: Register) -> Forward {
+        self.set_address(to, 0);
+        Forward(self.bytes.len())
+    }
+
     pub fn set_sum(&mut self, to: Register, base: Register, offset: i32) {
         self.with_memory(true, &[0x8d], to.0, base, offset);
     }
 
     pub fn load(&mut self, to: Register, base: Register, offset: i32) {
         self.with_memory(true, &[0x8b], to.0, base, offset);
+    }
+
+    /// The four bytes at an address, with zeros above them.
+    pub fn load_32(&mut self, to: Register, base: Register, offset: i32) {
+        self.with_memory(false, &[0x8b], to.0, base, offset);
     }
 
     pub fn store(&mut self, base: Register, offset: i32, from: Register) {
@@ -160,6 +184,12 @@ impl Code {
     pub fn apply_number(&mut self, operation: Operation, to: Register, number: i32) {
         self.with_register(0x81, operation.0, to);
         self.number(number);
+    }
+
+    /// Compares the byte at an address with `number`.
+    pub fn compare_byte(&mut self, base: Register, offset: i32, number: u8) {
+        self.with_memory(false, &[0x80], 7, base, offset);
+        self.raw(&[number]);
     }
 
     pub fn multiply(&mut self, to: Register, number: i32) {
@@ -202,6 +232,11 @@ impl Code {
         }
     }
 
+    /// Takes the flags from the stack.
+    pub fn pop_flags(&mut self) {
+        self.raw(&[0x9d]);
+    }
+
     fn on_stack(&mut self, opcode: u8, register: Register) {
         if register.0 >= 8 {
             self.raw(&[0x41]);
@@ -229,6 +264,12 @@ impl Code {
         Forward(self.bytes.len())
     }
 
+    /// A jump that is always taken, to where `land` is called with what this gives.
+    pub fn skip(&mut self) -> Forward {
+        self.jump(0);
+        Forward(self.bytes.len())
+    }
+
     pub fn land(&mut self, jump: Forward) {
         let distance = self.bytes.len() - jump.0;
         write(&mut self.bytes, jump.0 - 4, 4, distance as u64);
@@ -241,6 +282,11 @@ impl Code {
     /// It changes `rcx` and `r11` too.
     pub fn system_call(&mut self, number: i32) {
         self.set(RAX, number);
+        self.raw(&[0x0f, 0x05]);
+    }
+
+    /// `syscall` alone, for a number that `rax` already has. It changes `rcx` and `r11` too.
+    pub fn enter_kernel(&mut self) {
         self.raw(&[0x0f, 0x05]);
     }
 

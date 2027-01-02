@@ -1,0 +1,361 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::io::{self, Cursor};
+
+struct Replay {
+    replies: Cursor<Vec<u8>>,
+    sent: Vec<u8>,
+    write_limit: usize,
+    failed_writes: usize,
+}
+
+impl Read for Replay {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // A peer that stops replying keeps the connection open.
+        match self.replies.read(buf)? {
+            0 if !buf.is_empty() => Err(io::ErrorKind::TimedOut.into()),
+            n => Ok(n),
+        }
+    }
+}
+
+impl Write for Replay {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.sent.len() + buf.len() > self.write_limit {
+            self.failed_writes += 1;
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.sent.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn replies(packets: &[(u8, &[u8])]) -> Wire<Replay> {
+    let mut bytes = Vec::new();
+    for &(sequence, body) in packets {
+        bytes.extend_from_slice(&[body.len() as u8, 0, 0, sequence]);
+        bytes.extend_from_slice(body);
+    }
+    let stream = Replay { replies: Cursor::new(bytes), sent: Vec::new(), write_limit: usize::MAX, failed_writes: 0 };
+    Wire { stream, sequence: 42 }
+}
+
+const PREPARED: &[u8] = &[0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0];
+const OK: &[u8] = &[0, 1, 0, 2, 0, 0, 0];
+const IDLE: &[u8] = &[0, 0, 0, 2, 0, 0, 0];
+const ACTIVE: &[u8] = &[0, 0, 0, 3, 0, 0, 0];
+const PING: &[u8] = &[1, 0, 0, 0, 0x0e];
+// MySQL 8.0.46 reported one condition in the PING reply after an error.
+const PING_IDLE: &[u8] = &[0, 0, 0, 2, 0, 1, 0];
+const PING_ACTIVE: &[u8] = &[0, 0, 0, 3, 0, 1, 0];
+const ERR: &[u8] = b"\xff\x28\x04#42000bad";
+const DEADLOCK: &[u8] = b"\xff\xbd\x04#40001Deadlock";
+const CLOSE: &[u8] = &[5, 0, 0, 0, 0x19, 1, 2, 3, 4];
+const SELECT: &[u8] = &[0, 1, 2, 3, 4, 1, 0, 1, 0, 0, 0, 0];
+const FIELD: &[u8] = b"\x03def\0\0\0\x01?\0\x0c\x3f\0\0\0\0\0\xfd\0\0\0\0\0";
+const EOF: &[u8] = &[0xfe, 0, 0, 2, 0];
+
+#[test]
+fn parameters_have_types_a_zero_based_null_bitmap_and_binary_values() {
+    let packet = execute_packet(&[
+        Value::Null,
+        Value::Int(-2),
+        Value::UInt(u64::MAX),
+        Value::Float(1.5),
+        Value::Text("'?\0é".to_owned()),
+        Value::Bytes(vec![0xff, 0]),
+        Value::Bytes(vec![]),
+        Value::Null,
+        Value::Null,
+    ]).unwrap();
+    assert_eq!(packet, vec![
+        0x17, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+        0x81, 1, 1,
+        6, 0, 8, 0, 8, 0x80, 5, 0, 0xfd, 0, 0xfc, 0, 0xfc, 0, 6, 0, 6, 0,
+        0xfe, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255,
+        0, 0, 0, 0, 0, 0, 0xf8, 0x3f,
+        5, 39, 63, 0, 0xc3, 0xa9, 2, 255, 0, 0,
+    ]);
+}
+
+#[test]
+fn byte_lengths_skip_the_null_marker_and_grow_at_65536() {
+    for (n, prefix) in [
+        (250, vec![250]),
+        (251, vec![252, 251, 0]),
+        (65535, vec![252, 255, 255]),
+        (65536, vec![253, 0, 0, 1]),
+    ] {
+        let body = execute_packet(&[Value::Bytes(vec![42; n])]).unwrap();
+        assert_eq!(&body[14..14 + prefix.len()], prefix.as_slice());
+        assert_eq!(body.len(), 14 + prefix.len() + n);
+    }
+}
+
+#[test]
+fn invalid_or_oversized_parameters_do_not_start_an_exchange() {
+    let mut wire = replies(&[]);
+    let (mut status, mut usable) = (2, true);
+    let many = vec![Value::Null; 65536];
+    let command = Command::Execute("DO ?", &many);
+    assert!(matches!(run(&mut wire, &mut status, &mut usable, command), Err(Error::Invalid(_))));
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let params = [Value::Float(n)];
+        let command = Command::Execute("DO ?", &params);
+        assert!(matches!(run(&mut wire, &mut status, &mut usable, command), Err(Error::Invalid(_))));
+    }
+    let large = [Value::Bytes(vec![0; MAX_PACKET])];
+    let command = Command::Execute("DO ?", &large);
+    assert!(matches!(run(&mut wire, &mut status, &mut usable, command), Err(Error::TooLarge(_))));
+    assert!(usable);
+    assert!(wire.stream.sent.is_empty());
+}
+
+#[test]
+fn a_bound_value_is_sent_only_in_execute_and_the_row_is_binary() {
+    let mut wire = replies(&[
+        (1, SELECT), (2, FIELD), (3, EOF), (4, FIELD), (5, EOF),
+        (1, &[1]), (2, FIELD), (3, EOF), (4, b"\0\0\x03'\0?"), (5, &[0xfe, 0, 0, 3, 0]),
+    ]);
+    let (mut status, mut usable) = (2, true);
+    let params = [Value::Bytes(b"'\0?".to_vec())];
+    let command = Command::Execute("SELECT ?", &params);
+    let result = run(&mut wire, &mut status, &mut usable, command).unwrap();
+    assert_eq!(result.rows, vec![params.to_vec()]);
+    assert_eq!(status, 3);
+    assert_eq!(&wire.stream.sent[..13], b"\x09\0\0\0\x16SELECT ?");
+    assert_eq!(&wire.stream.sent[13..35], &[
+        18, 0, 0, 0, 0x17, 1, 2, 3, 4, 0, 1, 0, 0, 0, 0, 1, 0xfc, 0, 3, 39, 0, 63,
+    ]);
+    assert_eq!(&wire.stream.sent[35..], CLOSE);
+}
+
+#[test]
+fn count_mismatch_consumes_both_metadata_blocks_and_closes_without_executing() {
+    let mut wire = replies(&[(1, SELECT), (2, FIELD), (3, EOF), (4, FIELD), (5, EOF), (1, OK)]);
+    let (mut status, mut usable) = (2, true);
+    let command = Command::Execute("SELECT ?", &[]);
+    assert!(matches!(run(&mut wire, &mut status, &mut usable, command), Err(Error::Invalid(_))));
+    assert_eq!(&wire.stream.sent[..13], b"\x09\0\0\0\x16SELECT ?");
+    assert_eq!(&wire.stream.sent[13..], CLOSE);
+    let result = run(&mut wire, &mut status, &mut usable, Command::Query("DO 1")).unwrap();
+    assert_eq!(result.affected_rows, 1);
+}
+
+#[test]
+fn prepare_error_has_no_handle_but_execute_error_still_closes_it() {
+    let mut wire = replies(&[(1, ERR), (1, PING_ACTIVE), (1, PREPARED), (1, DEADLOCK), (1, PING_IDLE)]);
+    let (mut status, mut usable) = (3, true);
+    let bad = run(&mut wire, &mut status, &mut usable, Command::Execute("bad", &[]));
+    assert_eq!(bad, Err(Error::Server { code: 1064, state: Some("42000".into()), message: "bad".into() }));
+    assert_eq!(status, 3);
+    let update = Command::Execute("UPDATE t SET id=2", &[]);
+    let error = run(&mut wire, &mut status, &mut usable, update);
+    assert_eq!(error, Err(Error::Server { code: 1213, state: Some("40001".into()), message: "Deadlock".into() }));
+    assert_eq!(status, 2);
+    assert!(matches!(run(&mut wire, &mut status, &mut usable, Command::Commit), Err(Error::Invalid(_))));
+    let prepare = b"\x12\0\0\0\x16UPDATE t SET id=2";
+    let execute = &[10, 0, 0, 0, 0x17, 1, 2, 3, 4, 0, 1, 0, 0, 0];
+    let mut expected = b"\x04\0\0\0\x16bad".to_vec();
+    for frame in [PING, prepare, execute, CLOSE, PING] {
+        expected.extend_from_slice(frame);
+    }
+    assert_eq!(wire.stream.sent, expected);
+}
+
+fn ended_transaction(sql: &str, error: &[u8], code: u16, finish: Command<'_>) {
+    let inserted = &[0, 1, 0, 3, 0, 0, 0];
+    let mut wire = replies(&[(1, ACTIVE), (1, inserted), (1, error), (1, PING_IDLE)]);
+    let (mut status, mut usable) = (2, true);
+    run(&mut wire, &mut status, &mut usable, Command::Begin).unwrap();
+    run(&mut wire, &mut status, &mut usable, Command::Query("INSERT INTO t VALUES (1)")).unwrap();
+    let result = run(&mut wire, &mut status, &mut usable, Command::Query(sql));
+    assert!(matches!(result, Err(Error::Server { code: actual, .. }) if actual == code));
+    let sent = wire.stream.sent.len();
+    assert!(matches!(run(&mut wire, &mut status, &mut usable, finish), Err(Error::Invalid(_))));
+    assert_eq!(wire.stream.sent.len(), sent);
+    assert!(wire.stream.sent.ends_with(PING));
+    assert_eq!(status, 2);
+}
+
+#[test]
+fn commit_cannot_report_success_after_a_deadlock_rolled_back_the_transaction() {
+    ended_transaction("UPDATE t SET id=2", DEADLOCK, 1213, Command::Commit);
+}
+
+#[test]
+fn rollback_cannot_report_success_after_a_failed_ddl_committed_the_transaction() {
+    ended_transaction("CREATE TABLE t(id INT)", b"\xff\x1a\x04#42S01Table 't' already exists", 1050, Command::Rollback);
+}
+
+#[test]
+fn begin_cannot_commit_work_left_open_by_a_failed_procedure() {
+    let mut wire = replies(&[(1, b"\xff\x6c\x06#45000stop"), (1, PING_ACTIVE), (1, IDLE)]);
+    let (mut status, mut usable) = (2, true);
+    let result = run(&mut wire, &mut status, &mut usable, Command::Query("CALL p()"));
+    assert_eq!(result, Err(Error::Server { code: 1644, state: Some("45000".into()), message: "stop".into() }));
+    assert!(matches!(run(&mut wire, &mut status, &mut usable, Command::Begin), Err(Error::Invalid(_))));
+    assert_eq!(status, 3);
+    run(&mut wire, &mut status, &mut usable, Command::Rollback).unwrap();
+    assert_eq!(status, 2);
+    assert_eq!(wire.stream.sent, b"\x09\0\0\0\x03CALL p()\x01\0\0\0\x0e\x09\0\0\0\x03ROLLBACK".to_vec());
+}
+
+#[test]
+fn failed_status_recovery_keeps_the_first_error_and_stops_all_commands() {
+    for packets in [
+        vec![(1, ERR)],
+        vec![(1, ERR), (1, b"\xff\x10\x04#08004busy")],
+        vec![(1, ERR), (1, &[0])],
+        vec![(1, ERR), (2, PING_IDLE)],
+    ] {
+        let mut wire = replies(&packets);
+        let (mut status, mut usable) = (2, true);
+        let result = run(&mut wire, &mut status, &mut usable, Command::Query("bad"));
+        assert_eq!(result, Err(Error::Server { code: 1064, state: Some("42000".into()), message: "bad".into() }));
+        for next in [Command::Begin, Command::Query("DO 1")] {
+            assert_eq!(run(&mut wire, &mut status, &mut usable, next), Err(Error::Unusable));
+        }
+        assert_eq!(wire.stream.sent, b"\x04\0\0\0\x03bad\x01\0\0\0\x0e".to_vec());
+    }
+}
+
+#[test]
+fn a_failed_ping_write_also_preserves_the_original_error() {
+    let mut wire = replies(&[(1, ERR)]);
+    let (mut status, mut usable) = (2, true);
+    wire.stream.write_limit = 8; // Only the query fits.
+    let result = run(&mut wire, &mut status, &mut usable, Command::Query("bad"));
+    assert_eq!(result, Err(Error::Server { code: 1064, state: Some("42000".into()), message: "bad".into() }));
+    assert_eq!(wire.stream.failed_writes, 1);
+    assert_eq!(run(&mut wire, &mut status, &mut usable, Command::Begin), Err(Error::Unusable));
+}
+
+#[test]
+fn a_failed_first_insert_with_autocommit_off_can_be_rolled_back() {
+    let idle = &[0, 0, 0, 0, 0, 0, 0];
+    let active = &[0, 0, 0, 1, 0, 0, 0];
+    let duplicate = b"\xff\x26\x04#23000Duplicate entry";
+    let mut wire = replies(&[(1, idle), (1, duplicate), (1, &[0, 0, 0, 1, 0, 1, 0]), (1, idle), (1, active)]);
+    let (mut status, mut usable) = (2, true);
+    run(&mut wire, &mut status, &mut usable, Command::Query("SET autocommit=0")).unwrap();
+    let insert = Command::Query("INSERT INTO t VALUES (1)");
+    assert!(matches!(run(&mut wire, &mut status, &mut usable, insert), Err(Error::Server { code: 1062, .. })));
+    let sent = wire.stream.sent.len();
+    assert_eq!(status, 1);
+    assert!(matches!(run(&mut wire, &mut status, &mut usable, Command::Begin), Err(Error::Invalid(_))));
+    run(&mut wire, &mut status, &mut usable, Command::Rollback).unwrap();
+    assert_eq!(&wire.stream.sent[sent..], b"\x09\0\0\0\x03ROLLBACK");
+    assert_eq!(status, 0);
+    assert!(matches!(run(&mut wire, &mut status, &mut usable, Command::Commit), Err(Error::Invalid(_))));
+    run(&mut wire, &mut status, &mut usable, Command::Begin).unwrap();
+    assert_eq!(status, 1);
+}
+
+#[test]
+fn a_ping_confirming_idle_autocommit_allows_a_new_transaction() {
+    let mut wire = replies(&[(1, ERR), (1, PING_IDLE), (1, ACTIVE)]);
+    let (mut status, mut usable) = (2, true);
+    let result = run(&mut wire, &mut status, &mut usable, Command::Query("bad"));
+    assert!(matches!(result, Err(Error::Server { .. })));
+    assert!(wire.stream.sent.ends_with(PING));
+    for command in [Command::Commit, Command::Rollback] {
+        assert!(matches!(run(&mut wire, &mut status, &mut usable, command), Err(Error::Invalid(_))));
+    }
+    run(&mut wire, &mut status, &mut usable, Command::Begin).unwrap();
+    assert_eq!(status, 3);
+}
+
+#[test]
+fn a_timeout_or_oversized_packet_after_a_row_prevents_reuse() {
+    for oversized in [false, true] {
+        let mut wire = replies(&[(1, &[1]), (2, FIELD), (3, EOF), (4, b"\x01x")]);
+        let (mut status, mut usable) = (2, true);
+        if oversized {
+            wire.stream.replies.get_mut().extend_from_slice(&[255, 255, 255, 5]);
+        }
+        let result = run(&mut wire, &mut status, &mut usable, Command::Query("SELECT x FROM t"));
+        if oversized {
+            assert!(matches!(result, Err(Error::TooLarge(_))));
+        } else {
+            assert_eq!(result, Err(Error::Io(io::ErrorKind::TimedOut)));
+        }
+        assert_eq!(run(&mut wire, &mut status, &mut usable, Command::Query("DO 1")), Err(Error::Unusable));
+        assert_eq!(wire.stream.sent, b"\x10\0\0\0\x03SELECT x FROM t".to_vec());
+    }
+}
+
+#[test]
+fn transaction_guards_follow_status_even_after_an_implicit_commit() {
+    let started = &[0, 0, 0, 3, 0, 0, 0];
+    let mut wire = replies(&[(1, started), (1, PREPARED), (1, OK), (1, started), (1, OK)]);
+    let (mut status, mut usable) = (2, true);
+    for command in [Command::Commit, Command::Rollback] {
+        assert!(matches!(run(&mut wire, &mut status, &mut usable, command), Err(Error::Invalid(_))));
+    }
+    assert!(wire.stream.sent.is_empty());
+    run(&mut wire, &mut status, &mut usable, Command::Begin).unwrap();
+    assert!(matches!(run(&mut wire, &mut status, &mut usable, Command::Begin), Err(Error::Invalid(_))));
+    assert_eq!(wire.stream.sent, b"\x12\0\0\0\x03START TRANSACTION".to_vec());
+    run(&mut wire, &mut status, &mut usable, Command::Execute("DROP TABLE t", &[])).unwrap();
+    assert!(wire.stream.sent.ends_with(CLOSE));
+    assert!(matches!(run(&mut wire, &mut status, &mut usable, Command::Commit), Err(Error::Invalid(_))));
+    run(&mut wire, &mut status, &mut usable, Command::Query("BEGIN")).unwrap();
+    run(&mut wire, &mut status, &mut usable, Command::Commit).unwrap();
+    assert_eq!(status, 2);
+    assert!(wire.stream.sent.ends_with(b"\x06\0\0\0\x03BEGIN\x07\0\0\0\x03COMMIT"));
+}
+
+#[test]
+fn malformed_prepare_or_execute_allows_no_close_or_later_command() {
+    for (packets, sent) in [
+        (vec![(1, &PREPARED[..11])], 9),
+        (vec![(1, &[0, 1, 2, 3, 4, 0, 0, 0, 0, 1, 0, 0][..])], 9),
+        (vec![(1, &[0, 1, 2, 3, 4, 1, 0, 0, 0, 0, 0, 0][..]), (2, OK)], 9),
+        (vec![(1, PREPARED), (1, &[0][..])], 23),
+        (vec![(1, PREPARED), (2, OK)], 23),
+    ] {
+        let mut wire = replies(&packets);
+        let (mut status, mut usable) = (2, true);
+        let result = run(&mut wire, &mut status, &mut usable, Command::Execute("DO 1", &[]));
+        assert!(matches!(result, Err(Error::Protocol(_))));
+        for command in [Command::Query("DO 2"), Command::Execute("DO 3", &[]), Command::Begin, Command::Commit] {
+            assert_eq!(run(&mut wire, &mut status, &mut usable, command), Err(Error::Unusable));
+        }
+        assert_eq!(quit(&mut wire, usable), Err(Error::Unusable));
+        assert_eq!(wire.stream.sent.len(), sent);
+    }
+}
+
+#[test]
+fn a_partial_close_after_success_makes_the_connection_unusable() {
+    let mut wire = replies(&[(1, PREPARED), (1, OK)]);
+    let (mut status, mut usable) = (2, true);
+    wire.stream.write_limit = 9 + 14 + 4; // PREPARE, EXECUTE and the CLOSE header.
+    let result = run(&mut wire, &mut status, &mut usable, Command::Execute("DO 1", &[]));
+    assert_eq!(result, Err(Error::Io(io::ErrorKind::BrokenPipe)));
+    assert_eq!(wire.stream.sent.len(), wire.stream.write_limit);
+    wire.stream.write_limit = usize::MAX;
+    assert_eq!(run(&mut wire, &mut status, &mut usable, Command::Query("DO 2")), Err(Error::Unusable));
+    assert_eq!(wire.stream.sent.len(), 27);
+}
+
+#[test]
+fn a_partial_close_preserves_the_execution_error_and_stops_later_commands() {
+    let mut wire = replies(&[(1, PREPARED), (1, ERR)]);
+    let (mut status, mut usable) = (2, true);
+    wire.stream.write_limit = 9 + 14 + 4;
+    let result = run(&mut wire, &mut status, &mut usable, Command::Execute("DO 1", &[]));
+    assert_eq!(result, Err(Error::Server { code: 1064, state: Some("42000".into()), message: "bad".into() }));
+    assert_eq!(wire.stream.sent.len(), wire.stream.write_limit);
+    assert_eq!(wire.stream.failed_writes, 1); // No PING after a partial CLOSE.
+    wire.stream.write_limit = usize::MAX;
+    assert_eq!(run(&mut wire, &mut status, &mut usable, Command::Query("DO 2")), Err(Error::Unusable));
+    assert_eq!(wire.stream.sent.len(), 27);
+}

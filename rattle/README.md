@@ -2,7 +2,7 @@
 
 *This README is from upstream. "We" in it means the Rattle authors at Anthropic, not Open Rattle.*
 
-This folder contains the Rattle language: its compiler, program logic, standard library and examples. If you are new to Rattle, start with [the guide](docs/GUIDE.md). Building the compiler takes hours (see [Building from source](#building-from-source)).
+This folder contains the Rattle language: its compiler, program logic, standard library and examples. If you are new to Rattle, start with [the guide](docs/GUIDE.md). Building the compiler takes hours (see [Building from source](#building-from-source)). To build and test ordinary Rattle code you don't have to: [`stack/README.md`](../stack/README.md#build-and-test) says how to download the one that CI uses.
 
 ## How it works
 
@@ -51,6 +51,11 @@ build/rattle build --unproved --crate-name bank --output build/bank \
     bank=tests/first_programs/bank/src/main.rt,core,std
 build/bank
 ```
+
+For a single build, add `--diagnostic-format json` to write a versioned report to stdout.
+The report contains an error count and diagnostics with a kind, a code if the error has one, a message,
+and any source or macro locations. Locations give zero-based UTF-8 byte ranges with an exclusive end. Terminal diagnostics
+continue to go to stderr.
 
 ## Building from source
 

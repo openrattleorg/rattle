@@ -271,9 +271,41 @@ fn a_report_wakes_the_readers_of_what_changed() {
 #[test]
 fn a_window_that_cannot_open_is_an_error() {
     let opened = std::thread::spawn(|| run::<Counter>(&Config::new("Counter"), || 0)).join().unwrap();
-    let expected = if cfg!(target_os = "macos") { Error::NotMainThread } else { Error::Unsupported };
+    let expected = if cfg!(any(target_os = "macos", target_os = "linux")) { Error::NotMainThread } else { Error::Unsupported };
     assert_eq!(opened, Err(expected));
     quit();
+}
+
+#[test]
+fn an_app_that_panics_leaves_the_previous_window_and_environment_in_place() {
+    let config = Config::new("Panics");
+    let host = Host::new::<Counter>(&config, || {
+        open::<Counter>(&Config::new("Child of failed app"), || 0).unwrap();
+        panic!("the app failed to start")
+    });
+    let mut windows = windows::Windows::new(&config, host);
+    let (window, _) = windows.next().unwrap();
+    let changed = "app://localhost/__app/window";
+    assert_eq!(windows.answer(window, "POST", changed, b"400 200 dark reduce").status, 200);
+    let before = environment::read(b"320 240 light no-preference");
+    let old = environment::exchange(before);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        windows.answer(window, "POST", "app://localhost/__app/start", b"")
+    }));
+    assert!(result.is_err());
+    assert_eq!(this(), None);
+    assert_eq!(environment::exchange(old), before);
+    drop(windows);
+
+    let config = Config::new("Next run");
+    let host = Host::new::<Counter>(&config, || 0);
+    let mut next = windows::Windows::new(&config, host);
+    let (window, _) = next.next().unwrap();
+    while let Some((owner, _)) = next.next() {
+        assert_eq!(owner, window, "only the initial window has actions before startup");
+    }
+    assert_eq!(next.answer(window, "POST", "app://localhost/__app/start", b"").status, 200);
+    assert!(next.next().is_none(), "the failed run's child must not open in the next run");
 }
 
 #[test]
@@ -342,7 +374,8 @@ mod several {
         fn view(state: &Heard) -> Element {
             let names = ["add", "open", "act", "send", "refuse", "hear", "choose"];
             let button = |name| Element::node(Node::new("button").unwrap().attr("data-on-click", name).unwrap());
-            let main = names.into_iter().fold(Node::new("main").unwrap(), |main, name| main.child(button(name)).unwrap());
+            let main = Node::new("main").unwrap().attr("data-on-window-closed", "hear").unwrap();
+            let main = names.into_iter().fold(main, |main, name| main.child(button(name)).unwrap());
             Element::node(main.child(Element::text(&format!("{} {:?}", state.count, state.heard))).unwrap())
         }
         fn message(_: &str) -> Option<()> {
@@ -469,6 +502,30 @@ mod several {
     }
 
     #[test]
+    fn closing_a_child_tells_its_opener_once_and_leaves_it_running() {
+        let mut windows = desk();
+        click(&mut windows, 1, 0); // Give the opener state that a restart would lose.
+        click(&mut windows, 1, 1);
+        assert!(matches!(windows.next(), Some((2, Act::Open { above: Some(1), .. }))));
+        assert_eq!(acts(&mut windows), [(2, Act::Position(3.0, 4.0))]);
+        assert_eq!(ask(&mut windows, 2, "start", b"").0, 200);
+        windows.happened(2, Happened::CloseAsked);
+        assert_eq!(scripts(&mut windows), [(2, r#"("window-close", {}, true)"#.to_owned())]);
+        assert_eq!(ask(&mut windows, 2, "close", b"").0, 200);
+        assert_eq!(acts(&mut windows), [(2, Act::Close)]);
+        windows.happened(2, Happened::Closed);
+        windows.happened(2, Happened::Closed);
+        assert_eq!(scripts(&mut windows), [(1, r#"("window-closed", {"window":2}, false)"#.to_owned())]);
+        assert_eq!(ask(&mut windows, 2, "start", b"").0, 404);
+
+        // The opener's page sends the event to its root. The next click must see both the count and the event.
+        let words = [4, 0, "window-closed".len() as u32].map(u32::to_le_bytes);
+        let body = [words.as_flattened(), b"window-closed", br#"{"window":2}"#].concat();
+        assert_eq!(ask(&mut windows, 1, "event", &body).0, 200);
+        assert!(click(&mut windows, 1, 0).contains("2 [Closed { window: Window(2) }]"));
+    }
+
+    #[test]
     fn a_closed_window_drops_its_app_takes_its_dialogs_and_tells_its_opener() {
         let owned = std::rc::Rc::new(());
         let state = owned.clone();
@@ -588,12 +645,22 @@ fn a_permission_without_a_reason_in_the_metadata_is_undeclared_whatever_the_syst
     assert_eq!(access_of(true, None), Access::Unsupported);
 }
 
+#[test]
+fn notices_need_an_app_and_the_users_yes() {
+    use native::{Access, notice_access_of};
+    let read = [None, Some(0), Some(1), Some(2), Some(3), Some(4)].map(|status| notice_access_of(true, status));
+    let expected = [Access::Unsupported, Access::NotAsked, Access::Refused, Access::Allowed, Access::Allowed, Access::Blocked];
+    assert_eq!(read, expected);
+    assert_eq!(notice_access_of(false, None), Access::Undeclared);
+    assert_eq!(notice_access_of(false, Some(2)), Access::Undeclared);
+}
+
 /// This test program is not in an app, so nothing is declared; asking must not stop it, and shows nothing.
 #[test]
 fn outside_an_app_nothing_is_asked_and_a_plugin_says_why() {
-    use native::{Access, Badge, Permission, access, ask, call};
+    use native::{Access, Badge, Notice, Permission, access, ask, call};
     let expected = if cfg!(target_os = "macos") { Access::Undeclared } else { Access::Unsupported };
-    for permission in [Permission::Camera, Permission::Microphone] {
+    for permission in [Permission::Camera, Permission::Microphone, Permission::Notices] {
         ask(permission);
         assert_eq!(access(permission), expected);
     }
@@ -601,6 +668,10 @@ fn outside_an_app_nothing_is_asked_and_a_plugin_says_why() {
     assert_eq!((denied.permission, denied.access), (Permission::Camera, expected));
     let said = denied.to_string();
     assert!(said.starts_with("camera: ") && (said.contains("app.json") || !cfg!(target_os = "macos")), "{said}");
+    let denied = call(Notice { name: "order".into(), title: "Ready".into(), body: "Table 4".into() }).unwrap_err();
+    assert_eq!((denied.permission, denied.access), (Permission::Notices, expected));
+    let said = denied.to_string();
+    assert!(said.starts_with("notices: ") && (said.ends_with("not in an app") || !cfg!(target_os = "macos")), "{said}");
     assert_eq!(call(Badge("3".into())), Ok(None), "no window is open");
 }
 
@@ -653,11 +724,19 @@ fn a_dot_before_an_extension_is_left_out_and_an_empty_one_is_no_extension() {
     assert_ne!(expected, dialog::OpenFile::new("opened"));
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn a_picture_that_cannot_be_taken_is_an_error() {
     let taken = std::thread::spawn(|| picture::<Counter>(&Config::new("Counter"), || 0)).join().unwrap();
-    let expected = if cfg!(target_os = "macos") { Error::NotMainThread } else { Error::Unsupported };
-    assert_eq!(taken, Err(expected));
+    assert_eq!(taken, Err(Error::Unsupported));
+}
+
+/// Checks that picture capture reports the main-thread requirement.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_picture_refuses_a_worker_thread() {
+    let taken = std::thread::spawn(|| picture::<Counter>(&Config::new("Counter"), || 0)).join().unwrap();
+    assert_eq!(taken, Err(Error::NotMainThread));
 }
 
 /// `picture.js` builds these two paths from the names it holds.
@@ -708,11 +787,19 @@ fn a_png_holds_every_row_with_its_check_sums() {
     assert_eq!(u16::from_be_bytes([data[0], data[1]]) % 31, 0);
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn an_offscreen_app_that_cannot_open_is_an_error() {
     let opened = std::thread::spawn(|| offscreen::Offscreen::open::<Counter>(&Config::new("Counter"), || 0).err());
-    let expected = if cfg!(target_os = "macos") { Error::NotMainThread } else { Error::Unsupported };
-    assert_eq!(opened.join().unwrap(), Some(expected));
+    assert_eq!(opened.join().unwrap(), Some(Error::Unsupported));
+}
+
+/// Checks that offscreen startup reports the main-thread requirement.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn an_offscreen_app_refuses_a_worker_thread() {
+    let opened = std::thread::spawn(|| offscreen::Offscreen::open::<Counter>(&Config::new("Counter"), || 0).err());
+    assert_eq!(opened.join().unwrap(), Some(Error::NotMainThread));
 }
 
 #[test]

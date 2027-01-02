@@ -1,0 +1,146 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::time::Duration;
+
+use http2::hpack::Header;
+
+use crate::status::encode_text;
+use crate::{timeout, Code, Metadata, Status};
+
+/// What a call calls: a service, such as `shop.v1.Orders`, and a method of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Method {
+    service: String,
+    name: String,
+}
+
+impl Method {
+    /// `None` if one of them is empty or holds a `/`, a space or anything that isn't ASCII.
+    pub fn new(service: &str, name: &str) -> Option<Method> {
+        let good = |part: &str| !part.is_empty() && part.bytes().all(|b: u8| b.is_ascii_graphic() && b != b'/');
+        if !good(service) || !good(name) {
+            return None;
+        }
+        Some(Method { service: service.to_string(), name: name.to_string() })
+    }
+
+    /// The service, with its package.
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    /// The method's own name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// The head of a call, as the client makes it and the server reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub method: Method,
+    /// How long the client waits for the whole call. `None` is as long as it takes.
+    pub timeout: Option<Duration>,
+    pub metadata: Metadata,
+}
+
+impl Call {
+    /// The fields that open the call's stream. `authority` is the server's name, with its port if that is an unusual
+    /// one. `secure` is for a connection with TLS.
+    pub fn head(&self, authority: &str, secure: bool) -> Vec<Header> {
+        let Method { service, name } = &self.method;
+        let path = format!("/{service}/{name}");
+        let mut out = vec![
+            Header::new(b":method", b"POST"),
+            Header::new(b":scheme", if secure { b"https" } else { b"http" }),
+            Header::new(b":path", path.as_bytes()),
+            Header::new(b":authority", authority.as_bytes()),
+        ];
+        if let Some(time) = self.timeout {
+            out.push(Header::new(b"grpc-timeout", timeout::encode(time).as_bytes()));
+        }
+        out.push(Header::new(b"te", b"trailers"));
+        out.push(Header::new(b"content-type", b"application/grpc"));
+        out.push(Header::new(b"user-agent", b"grpc-rattle/0.1.0"));
+        self.metadata.write(&mut out);
+        out
+    }
+}
+
+/// Why a server doesn't take a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// It isn't gRPC: answer with this HTTP status.
+    Http(u16),
+    /// Answer with `answer_only`.
+    Grpc(Status),
+}
+
+/// Reads the head of a request on the server.
+pub fn read_call(fields: &[Header]) -> Result<Call, Refusal> {
+    if field(fields, b":method") != Some(b"POST") {
+        return Err(Refusal::Http(405));
+    }
+    if !is_grpc(fields) {
+        return Err(Refusal::Http(415));
+    }
+    let refuse = |code: Code, message: &str| Err(Refusal::Grpc(Status::new(code, message)));
+    let path = field(fields, b":path").and_then(|path: &[u8]| std::str::from_utf8(path).ok());
+    let parts = path.and_then(|path: &str| path.strip_prefix('/')).and_then(|path: &str| path.split_once('/'));
+    let Some(method) = parts.and_then(|(service, name): (&str, &str)| Method::new(service, name)) else {
+        return refuse(Code::Unimplemented, "the path doesn't name a service and a method");
+    };
+    if !matches!(field(fields, b"grpc-encoding"), None | Some(b"identity")) {
+        return refuse(Code::Unimplemented, "this server reads no compressed messages");
+    }
+    let timeout = match field(fields, b"grpc-timeout") {
+        None => None,
+        Some(value) => match timeout::decode(value) {
+            None => return refuse(Code::Internal, "grpc-timeout isn't a number of at most eight digits and a unit"),
+            time => time,
+        },
+    };
+    let metadata = Metadata::read(fields).map_err(Refusal::Grpc)?;
+    Ok(Call { method, timeout, metadata })
+}
+
+/// The head of an answer. Messages follow, and then `answer_trailers`.
+pub fn answer_head(metadata: &Metadata) -> Vec<Header> {
+    let mut out = vec![Header::new(b":status", b"200"), Header::new(b"content-type", b"application/grpc")];
+    metadata.write(&mut out);
+    out
+}
+
+/// The trailers that end an answer.
+pub fn answer_trailers(status: &Status, metadata: &Metadata) -> Vec<Header> {
+    let mut out = vec![Header::new(b"grpc-status", status.code.number().to_string().as_bytes())];
+    if !status.message.is_empty() {
+        out.push(Header::new(b"grpc-message", &encode_text(&status.message)));
+    }
+    metadata.write(&mut out);
+    out
+}
+
+/// A whole answer without messages, for a call that fails at once: one head, which ends the stream.
+pub fn answer_only(status: &Status, metadata: &Metadata) -> Vec<Header> {
+    let mut out = vec![
+        Header::new(b":status", b"200"),
+        Header::new(b"content-type", b"application/grpc"),
+        // Tells a client that compressed its messages how to try again.
+        Header::new(b"grpc-accept-encoding", b"identity"),
+    ];
+    out.extend(answer_trailers(status, metadata));
+    out
+}
+
+/// The value of the first field with this name.
+pub(crate) fn field<'a>(fields: &'a [Header], name: &[u8]) -> Option<&'a [u8]> {
+    fields.iter().find(|field: &&Header| field.name == name).map(|field: &Header| field.value.as_slice())
+}
+
+/// Whether `content-type` is gRPC's, with any message format.
+pub(crate) fn is_grpc(fields: &[Header]) -> bool {
+    let rest = field(fields, b"content-type").and_then(|kind: &[u8]| kind.strip_prefix(b"application/grpc".as_slice()));
+    matches!(rest.map(|rest: &[u8]| rest.first()), Some(None | Some(b'+' | b';')))
+}

@@ -5,6 +5,7 @@
 
     python3 tools/check.py            # everything your change needs
     python3 tools/check.py --quick    # only the repo checks, a few minutes
+    python3 tools/check.py --shell-syntax   # only parse tracked shell scripts, offline
     python3 tools/check.py --before-ci   # only what CI does not run for your pull request, and the repo checks
     python3 tools/check.py --list     # name the steps, run nothing
     python3 tools/check.py --merge-of COMMIT   # HEAD is COMMIT merged with main: name COMMIT in the result
@@ -43,7 +44,9 @@ UPSTREAM = "https://github.com/anthropics/rattle.git"
 PY = [sys.executable, "-B"]
 sys.path.insert(0, str(ROOT / SCRIPTS))
 import pr_box  # noqa: E402  (the lines for the description)
+import repo_tests  # noqa: E402  (which unit tests of the repo checks a change runs, and whose planted bugs)
 import rattle_compiler  # noqa: E402  (which systems have a Rattle compiler)
+from stack_scope import EXTERNAL_INPUTS  # noqa: E402  (inputs outside stack/)
 import tree_checks  # noqa: E402  (the list of the quick checks)
 # Their tests need more memory or time than a check before each push should
 # take, and no required job runs them.
@@ -53,31 +56,85 @@ END, NAMED = 40, 30
 # (stack/controls.py says on the lines after its FAIL what went wrong, and what the tests that failed said)
 NAMES_A_FAILURE = re.compile(r"(FAIL|ERROR|FAILED|MISSED)\b|error(\[\w+\])?:|test .* \.\.\. FAILED$"
                              r"|\s+(errored|undetected): |\S+ said:$|thread '.*' .*panicked at ")
+SHELL_SHEBANG = re.compile(rb"^#![ \t]*(?:(?:/usr|/usr/local)?/bin/|/usr/bin/env[ \t]+(?:-S[ \t]*)?)(bash|sh)(?=[ \t\r]|$)")
 
 
 class Step:
-    """`job` is the job of antt.yml that runs the same command on every pull request that needs it."""
-    def __init__(self, name, cmd, cwd=".", missing=None, job=None):
-        self.name, self.cmd, self.cwd, self.missing, self.job = name, cmd, cwd, missing, job
+    """`job` is the job of antt.yml that runs the same command on every pull request that needs it.
+
+    `missing` says why the step can't run here. `left_out` says that we chose not to run it, on any machine.
+    """
+    def __init__(self, name, cmd, cwd=".", missing=None, job=None, left_out=False):
+        self.name, self.cmd, self.cwd, self.missing, self.job, self.left_out = name, cmd, cwd, missing, job, left_out
 
 
 def script(name, *args):
     return PY + [f"{SCRIPTS}/{name}", *args]
 
 
-def repo_steps(base, upstream):
-    """The `repo` job of antt.yml; test_check.py fails when the two differ."""
+def check_shell_syntax(root):
+    """Parse each tracked regular shell file using the shell named by its first line."""
+    listing = subprocess.run(["git", "ls-files", "--stage", "-z"], cwd=root, stdout=subprocess.PIPE)
+    if listing.returncode:
+        return 1
+
+    checked = 0
+    failed = False
+    for entry in listing.stdout.split(b"\0"):
+        # Only regular files. Git links and symbolic links have no script body in the index.
+        if not entry.startswith((b"100644 ", b"100755 ")):
+            continue
+        path = os.fsdecode(entry.split(b"\t", 1)[1])
+        try:
+            with (root / path).open("rb", buffering=0) as source:
+                first_line = source.read(256).partition(b"\n")[0]
+        except FileNotFoundError:
+            print(f"ERROR {path}: tracked file is missing, shell syntax needs a full checkout", file=sys.stderr)
+            return 1
+        except OSError as error:
+            print(f"ERROR {path}: {error.strerror}", file=sys.stderr)
+            return 1
+
+        shebang = SHELL_SHEBANG.match(first_line)
+        if not shebang and not path.endswith(".sh"):
+            continue
+        shell = shebang[1].decode("ascii") if shebang else "bash"
+        try:
+            parsed = subprocess.run([shell, "-n", "--", path], cwd=root, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, errors="replace")
+        except OSError as error:
+            print(f"ERROR {path}: could not start {shell}: {error.strerror}", file=sys.stderr)
+            return 1
+        checked += 1
+        if parsed.returncode:
+            detail = parsed.stderr.strip() or f"{path}: {shell} exited with {parsed.returncode}"
+            print(f"ERROR {detail}", file=sys.stderr)
+            failed = True
+
+    if not checked:
+        print("ERROR no tracked shell scripts found", file=sys.stderr)
+        return 1
+    return int(failed)
+
+
+def repo_scope(files):
+    """Which unit tests of the repo checks the change runs, and whose planted bugs, as antt.yml's `changes` job asks it."""
+    return dict(line.split("=", 1) for line in repo_tests.scope(files))
+
+
+def repo_steps(base, upstream, files):
+    """The `repo` job of antt.yml for a change of `files`; test_check.py fails when the two differ."""
+    scope = repo_scope(files)
     # A stale generated file only warns there, and says nothing about a change.
     tree = [Step(c.name, tree_checks.command(c, base, upstream), missing=tree_checks.missing(c, upstream))
             for c in tree_checks.CHECKS if not c.warns]
-    return tree + [
-        Step("unit tests of the repo checks", PY + ["-m", "unittest", "discover", "-s", SCRIPTS, "-p", "test_*.py"]),
+    steps = tree + [
+        Step("unit tests of the repo checks", script("repo_tests.py", "run", *scope["repo_tests"].split())),
         Step("no key or token in a commit", script("no_secrets.py", base, "HEAD")),
     ]
-
-
-def controls_step():
-    return Step("planted CI bugs are caught", script("ci_controls.py"))
+    if scope["repo_controls"] != repo_tests.NONE:
+        steps.append(Step("planted CI bugs are caught", script("ci_controls.py", *scope["repo_controls"].split())))
+    return steps
 
 
 def antt_crates(files):
@@ -105,7 +162,7 @@ def antt_steps(files):
     for crate in antt_crates(files):
         # antt-export and the like build in seconds; the two long ones are named, never run unasked.
         long = f"long; run (cd antt && ./devloop.sh {crate}) if you changed how it behaves" if crate in LONG_TESTS else None
-        steps.append(Step(f"cargo test -p {crate}", ["cargo", "test", "-p", crate], "antt", long or cargo))
+        steps.append(Step(f"cargo test -p {crate}", ["cargo", "test", "-p", crate], "antt", long or cargo, left_out=bool(long)))
     return steps
 
 
@@ -142,6 +199,8 @@ def stack_steps(files, base):
         steps.append(Step("planted stack bugs are caught", PY + ["stack/controls.py", *crates], missing=rattle or bash,
                           job="stack"))
     steps.append(Step("cargo rattle", PY + ["-m", "unittest", "discover", "-s", "stack/cargo-rattle/tests"], job="stack"))
+    steps.append(Step("Node.js tests", ["node", "--test", "stack/*/test_*.mjs"],
+                      missing=None if shutil.which("node") else "the JavaScript tests need Node.js", job="stack"))
     if browser := scope["stack_browser"].split():
         steps.append(Step("browser tests", script("stack_browser.py", *browser), missing=rattle or web, job="stack"))
     return steps
@@ -149,15 +208,14 @@ def stack_steps(files, base):
 
 def steps_for(files, base, upstream, quick=False):
     """What a pull request changing `files` must pass."""
-    steps = repo_steps(base, upstream)
-    if any(f.startswith(".github/") for f in files):
-        steps.append(controls_step())
+    steps = repo_steps(base, upstream, files)
     if quick:
         return steps
     ci = ".github/workflows/antt.yml" in files
     if ci or any(f.startswith("antt/") for f in files):
         steps += antt_steps(files)
-    if ci or any(f"{SCRIPTS}/{own}" in files for own in ("stack_scope.py", "stack_browser.py")) or any(f.startswith("stack/") for f in files):
+    if (ci or any(f"{SCRIPTS}/{own}" in files for own in ("stack_scope.py", "stack_browser.py", "subjects.py"))
+            or any(f.startswith("stack/") or f in EXTERNAL_INPUTS for f in files)):
         steps += stack_steps(files, base)
     return steps
 
@@ -215,14 +273,26 @@ def shown(out):
     return named + lines[-END:]
 
 
-def report(steps, runner=None, say=None):
-    """Run each step; returns (names that failed, names not run)."""
+def has_every_tool():
+    """Whether who started this says so. check-branch.yml does, since the same file installs the tools; a workflow
+    that is older than a step here doesn't, and then the step is not run, as on any machine that lacks its tool."""
+    return os.environ.get("CHECK_HAS_EVERY_TOOL") == "true"
+
+
+def report(steps, runner=None, say=None, equipped=None):
+    """Run each step; returns (names that failed, names not run).
+
+    Where every tool is said to be installed, a step that can't start has failed: a green run would say that it
+    passed. Only a step that is left out by choice is not run there.
+    """
     runner, say = runner or run, say or print
+    equipped = has_every_tool() if equipped is None else equipped
     failed, skipped = [], []
     for step in steps:
         if step.missing:
-            say(f"NOT RUN  {step.name}: {step.missing}")
-            skipped.append(step.name)
+            lacks = equipped and not step.left_out
+            say(f"{'FAILED ' if lacks else 'NOT RUN'}  {step.name}: {step.missing}")
+            (failed if lacks else skipped).append(step.name)
             continue
         code, out, took = runner(step)
         say(f"{'ok     ' if code == 0 else 'FAILED '}  {step.name} ({took:.0f} s)")
@@ -238,9 +308,15 @@ def main(argv):
     how_much = ap.add_mutually_exclusive_group()
     how_much.add_argument("--quick", action="store_true", help="only the repo checks")
     how_much.add_argument("--before-ci", action="store_true", help="leave out what CI runs on the pull request")
+    how_much.add_argument("--shell-syntax", action="store_true", help="only parse tracked shell scripts")
     ap.add_argument("--list", action="store_true", help="name the steps, run nothing")
     ap.add_argument("--merge-of", metavar="COMMIT", help="HEAD is this commit (its full id) merged with main; name it in the result")
     args = ap.parse_args(argv)
+    if args.shell_syntax:
+        if args.list:
+            print("shell syntax")
+            return 0
+        return check_shell_syntax(ROOT)
     if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
         print("check: commit your changes first; CI sees commits, not your working tree", file=sys.stderr)
         return 2
@@ -259,6 +335,10 @@ def main(argv):
     base = git("merge-base", main_ref, "HEAD", check=False).stdout.strip()
     # CI tests your commit merged into today's main, so judge that merge's files.
     tree = git("merge-tree", "--write-tree", "--no-messages", main_ref, "HEAD", check=False)
+    if tree.returncode not in (0, 1):  # 1 is a conflict; anything else and git could not say
+        print("check: `git merge-tree --write-tree` failed (it needs Git 2.38 or newer); git says:\n"
+              f"{tree.stderr.strip()}", file=sys.stderr)
+        return 2
     if not base or tree.returncode:
         print("check: your branch does not merge cleanly into main; merge main into it first", file=sys.stderr)
         return 1

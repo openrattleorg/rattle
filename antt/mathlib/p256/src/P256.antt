@@ -1,0 +1,73 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The curve P-256, and what adding and doubling its points by the complete formulas gives.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑, #◌
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use
+    Point, add_comm_group, has_add
+from mathlib.Base.Notation use ◌≢◌
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, 𝟘, ◌*◌, ◌+◌, ◌-◌, ◌^ₙ◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from package.p256.Formulas use X₂ₓ, X₃, Y₂ₓ, Y₃, Z₂ₓ, Z₃
+from package.p256.GroupLaw use Stands, add_is, curve, double_is
+from package.p256.Modulus use modulus, modulus-is_prime
+from package.p256.NoRoot use b256, no_root
+from package.p256.Primes use same_mod
+from std.Path use ap, refl, sym, ◌∙◌
+mod Fact where
+  pub from mathlib.Basic.Logic.Basic.Fact use mk
+mod Nat where
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-of_nat, cast-zero
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-eq-nat_cast_iff'
+
+instance pub prime : Fact (Primeᵖ modulus)
+prime = Fact.mk modulus-is_prime
+
+abbrev pub Coordinate : Type 0
+Coordinate = ZMod modulus
+
+abbrev pub b : Coordinate
+b = ℕ↑ b256
+
+-- `NoRoot` writes 3 as the residue of a natural number, and x³ as a product.
+numeral : (p : ℕ) → ℕ↑ {R = ZMod p} 3 ≡ # 3
+numeral p = Nat.cast-of_nat
+
+mod _ {ℓ} {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ where
+  as_product : (x c k : R) → k ≡ # 3 → x * (x * x) - k * x + c ≡ x ^ₙ 3 - # 3 * x + c
+  as_product x c k h = ap (λ t. x * (x * x) - t * x + c) h ∙ by_ring (reify terms) tt
+
+no_root' : (x : Coordinate) → x ^ₙ 3 - # 3 * x + b ≢ 𝟘
+no_root' x e = no_root x (as_product x b (ℕ↑ 3) (numeral modulus) ∙ e)
+
+two_in : (p : ℕ) → 2 N.% p ≡ 2 → 0 N.% p ≡ 0 → # 2 ≢ 𝟘 {α = ZMod p}
+two_in p h k e =
+    let n : ℕ↑ {R = ZMod p} 2 ≡ ℕ↑ 0 = Nat.cast-of_nat ∙ e ∙ sym Nat.cast-zero in
+    let r = (ZMod.nat_cast-eq-nat_cast_iff' 2 0 p).0 n in
+    differ (sym h ∙ same_mod 2 p ∙ r ∙ sym (same_mod 0 p) ∙ k)
+  where
+    differ : ◌≡◌ {A = ℕ} 2 0 → ⊥
+    differ e = omega
+
+two : # 2 ≢ 𝟘 {α = Coordinate}
+two = two_in modulus refl refl
+
+-- (X₁ : Y₁ : Z₁) and (X₂ : Y₂ : Z₂) are coordinates of P and Q; `+` on points is that of the group of the curve.
+pub sum : (X₁ Y₁ Z₁ X₂ Y₂ Z₂ : Coordinate) (P Q : Point (curve b))
+    → Stands b X₁ Y₁ Z₁ P
+    → Stands b X₂ Y₂ Z₂ Q
+    → Stands b (X₃ b X₁ Y₁ Z₁ X₂ Y₂ Z₂) (Y₃ b X₁ Y₁ Z₁ X₂ Y₂ Z₂) (Z₃ b X₁ Y₁ Z₁ X₂ Y₂ Z₂) (P + Q)
+sum = add_is b no_root' two
+
+pub double : (X Y Z : Coordinate) (P : Point (curve b))
+    → Stands b X Y Z P
+    → Stands b (X₂ₓ b X Y Z) (Y₂ₓ b X Y Z) (Z₂ₓ Y Z) (P + P)
+double = double_is b no_root' two

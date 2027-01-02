@@ -5,7 +5,6 @@
 from RattleGenerated.Prelude use ThisTarget
 mod ObjectUnique {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌
-use Rattle.core.contracts {𝓁} as core_contracts
 from Rattle.core.specs.Lemmas.Numbers.Widening {𝓁} use is_mut_dyn, words_of
 from Rattle.core.specs.Lemmas.Objects.ObjectSteps {𝓁} use past_words
 from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use
@@ -16,19 +15,15 @@ from Rattle.core.specs.Lemmas.Steps.Listed {𝓁} use implementing_listed
 from Rattle.core.specs.Lemmas.Tokens {𝓁} use for_ever
 from Rattle.core.specs.Lemmas.Unsafe.Allocator.Numbers {𝓁} use usize_quotient
 from Rattle.core.specs.Lemmas.Written use to_clause
-use Rattle.core.types {𝓁} as core_types
-use Rattle.std.contracts {𝓁} as contracts
-use Rattle.std.crate.contracts {𝓁} as private_contracts
-use Rattle.std.crate.goals {𝓁} as goals
 from Rattle.std.crate.proofs.Rc.Counting {𝓁} use
     as_shared, both_counts, close_counts, open_as_owner, takes_all
 from Rattle.std.crate.proofs.Rc.ObjectLaws {𝓁} use OwnerDyn, as_owners
 from Rattle.std.crate.proofs.Shared.ArcParts {𝓁} use none_in, option_type, some_in
 from Rattle.std.crate.proofs.Shared.ObjectLaws {𝓁} use wide_out
 from Rattle.std.crate.proofs.Shared.ObjectLayout {𝓁} use block_bounds, value_layout
-from Rattle.std.crate.proofs.Shared.ObjectLending {𝓁} use lending, plain, retyping, unchanged
-use Rattle.std.crate.src
+from Rattle.std.crate.proofs.Shared.ObjectLending {𝓁} use lending_kept, plain, retyping, unchanged
 from Rattle.std.specs.Owners.Arc {𝓁} use value_in
+from Rattle.std.specs.Owners.Rc {𝓁} use funique, global_origin
 from Rattle.std.specs.Owners.SharedObject {𝓁} use count_size, rounded, value_offset
 from RattleAssertions.Assertion {𝓁} use Resources, emp
 from RattleAssertions.Shares use whole
@@ -40,7 +35,8 @@ from RattleDescriptions.Rows {𝓁} use calls_rows, row_for_index
 from RattleDescriptions.Use {𝓁} use lower_rank
 from RattleLanguage.Value use ptr
 from RattleOwnership.Builtin {𝓁} use Mut
-from RattleOwnership.Meaning {𝓁} use own
+from RattleOwnership.Lifetime use ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean, own
 from RattleOwnership.Model use left_of, nil, number, pair
 from RattleOwnership.Name {𝓁} use concrete_of
 from RattleOwnership.Place {𝓁} use points
@@ -65,17 +61,24 @@ from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, along, first, itself, m
 from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right
 from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each
-from RattleSpecs.Proofs.SepScript {𝓁} use have, obtain₁, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.Proofs.SepScript {𝓁} use by, exact, from, have, obtain₁, update, ◌>>=◌, ◌>>◌
 from RattleStatements.Proofs.Calls {𝓁} use known_by
 from RattleStatements.Proofs.Floors {𝓁} use same_floor
 from RattleStatements.Proofs.Rows {𝓁} use row_declared
 from RattleTypes.Alive {𝓁} use alive_join, alive_split
 from RattleTypes.Builtin.Mutable {𝓁} use mut_open, mut_shape
 from RattleTypes.Lifetime use meet_left
+from RattleTypes.Rules.Inclusion {𝓁} use included_statically
 from RattleTyping.Givens use use_among
 from std.List use [], ◌∷◌
 from std.Option use none
 from std.Path use ap, refl, subst, sym, ◌≡◌
+use Rattle.core.contracts {𝓁} as core_contracts
+use Rattle.core.types {𝓁} as core_types
+use Rattle.std.contracts {𝓁} as contracts
+use Rattle.std.crate.contracts {𝓁} as private_contracts
+use Rattle.std.crate.goals {𝓁} as goals
+use Rattle.std.crate.src
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
   pub rc-object-counts-impl-Owner-D-D-get_mut-by_hand :
@@ -95,6 +98,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           let D = plain x.D.name
           let Self = concrete_of (OwnerDyn D)
           let κ = g.0.ghost.0 0
+          let is_alive : τ.lifetime ⊑ κ = ⊑_trans lasts (meet_left κ B.witnesses.during)
           let Lent = core_types.object-MutDyn-name κ x.D.name
           let before = left_of g.0.models
           let γ = mut_name before
@@ -109,7 +113,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           have [ "alive" ] [ "alive", "spare" ] (alive_split τ)
           update [ "self", "alive" ] [ "opened", "self" ] (
               mut_open emp (halved τ) (OwnerDyn D) γ (mut_now before) argument
-                (⊑_trans lasts (meet_left κ B.witnesses.during)))
+                is_alive)
           v ← obtain "self" itself
           have [ "self" ] [ "words", "object" ] itself
           w ← obtain "object" (wide_out rcs Self (mut_now before) D v)
@@ -127,7 +131,8 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           have [ "object" ] [ "table", "object" ] (mono itself (for_each λ _. itself))
           let (small, in_space, _) = block_bounds it
           (m, is) ← obtain "object" itself
-          update [ "object" ] [ "object" ] (as_shared c T m p emp)
+          have [ "spare" ] [ "spare", "third" ] (alive_split (halved τ))
+          update [ "object", "spare" ] [ "object", "spare" ] (as_shared c global_origin [] T m p emp (halved (halved τ)) ⊑_static)
           s ← obtain "object" itself
           converting refl as_raw refl
           rewriting 4 refl (ap ptr it.owners)
@@ -139,7 +144,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           past_copies refl
           rewriting_latest refl (ap ptr it.observers)
           have [ "object" ] [ "handle", "piece" ] itself
-          update [ "handle", "piece", "thread" ] [ "all" ] (open_as_owner c T m p s t)
+          update [ "handle", "piece", "spare", "thread" ] [ "all" ] (open_as_owner c global_origin [] T m p s t (halved (halved τ)) ⊑_static)
           (a, b) ← obtain "all" itself
           have [ "all" ] [ "piece", "owners", "observers", "held" ] itself
           loading _ _ "owners" refl itself
@@ -148,9 +153,10 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           assigning refl
           assigning refl
           is_alone ← branching refl (λ _. do
-            update [ "owners", "observers", "held" ] [ "handle", "thread" ]
-                (close_counts c T m p s t a b)
+            update [ "owners", "observers", "held" ] [ "handle", "thread", "spare" ]
+                (close_counts c global_origin [] T m p s t (halved (halved τ)) a b)
             have [ "handle", "piece" ] [ "object" ] (choosing _ (m, is) (choosing _ s itself ⨾ on_right _))
+            have [ "spare", "third" ] [ "spare" ] (alive_join (halved τ))
             update [ "opened", "words", "table", "object" ] [ "ends", "alive" ]
                 (unchanged rcs Self x.D.name κ (halved τ) γ argument T tag p table it (mut_now before))
             have [ "alive", "spare" ] [ "alive" ] (alive_join τ)
@@ -163,19 +169,30 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           let one_owner : a ≡ 1 = grind only is_alone
           let one_observer : b ≡ 1 = grind only is_alone
           have [ "owners", "observers", "held" ] [ "owners", "observers", "held" ] (
-              along (λ n. both_counts c T m p s t n b) one_owner
-              ⨾ along (both_counts c T m p s t 1) one_observer)
-          update [ "held", "piece" ] [ "value", "rest", "thread" ] (takes_all c T m p s t)
+              along (λ n. both_counts c global_origin [] T m p s t (halved (halved τ)) n b) one_owner
+              ⨾ along (both_counts c global_origin [] T m p s t (halved (halved τ)) 1) one_observer)
+          have [ "owners", "observers", "held" ] [ "counts" ] itself
+          update [ "counts", "piece", "third" ] [ "parts", "thread", "spare" ] (
+              takes_all c global_origin [] T m p s t (halved (halved τ)) (halved (halved τ)) ⊑_static)
+          have [ "parts" ] [ "within", "words'", "value", "bytes", "right" ] itself
           with_laws [ "table" ] [ "table" ] (retyping T x.D.name tag table)
           z ← obtain₁ "table" itself
           have [ "table" ] [ "methods", "below", "table" ] itself
           let found = subst (λ d. SizedTable d table) (sym z.1) z.2
-          update [ "opened", "words", "below", "table", "value", "owners", "observers", "rest" ]
+          have [] [ "shorter" ] (included_statically ⊑_static)
+          have [ "within", "words'", "right" ] [ "rest" ] itself
+          update [ "opened", "words", "below", "table", "shorter", "value", "bytes", "rest" ]
               [ "all" ] (
-              lending rcs Self x.D.name κ (halved τ) γ argument T tag p table it m z
-                λ y. choosing _ (y, refl) (on_left _))
+              lending_kept rcs Self x.D.name κ (halved τ) γ argument T tag p table it []
+                (halved (halved τ)) m z _ is_alive
+                λ y. by do
+                  from [ "value", "within", "words", "right" ]
+                  exact [ "within", "value", "words", "right" ] (
+                      along (λ d. mean (funique d global_origin [] z.0 y p)) z.1
+                      ⨾ choosing _ (y, refl) (on_left _)))
           ε ← obtain "all" itself
-          have [ "all" ] [ "value", "ends", "alive" ] itself
+          have [ "all" ] [ "value", "ends", "alive", "third" ] itself
+          have [ "spare", "third" ] [ "spare" ] (alive_join (halved τ))
           have [ "alive", "spare" ] [ "alive" ] (alive_join τ)
           _ ← sizing refl
           computing refl (usize_result (2 * count_size) small.1)

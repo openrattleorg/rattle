@@ -390,11 +390,57 @@ pub mod pin_self_argument {
     }
 }
 
-// Limit: Overwriting a pinned variable or a `pin` field that is `Copy`.
+// Limit: Overwriting a pinned variable that is `Copy`.
 // Error: a use of a pinned place
-pub mod pinned_copy {
-    pub fn case<T: Copy>(counted: &pin mut crate::Counted<T>, inner: T) {
+pub mod pinned_copy_variable {
+    fn look<T>(_: &pin mut T) {}
+
+    pub fn case<T: Copy>(value: T, new: T) {
+        let mut pinned = value;
+        look(&pin mut pinned);
+        pinned = new;
+    }
+}
+
+// Limit: Overwriting a `pin` field that is `Copy`, beside one that may not be `Unpin`.
+// Error: a use of a pinned place
+pub mod pinned_copy_beside {
+    pub struct Both<T, U>(pin T, pin U);
+
+    pub fn case<T: Copy, U>(both: &pin mut Both<T, U>, new: T) {
+        both.0 = new;
+    }
+}
+
+// Limit: Overwriting a `pin` field that is `Copy`, beside a field like `T::Item`.
+// Error: a field of an associated type, in a value that the function doesn't name
+pub mod pinned_copy_item {
+    pub trait Source {
+        type Item;
+    }
+
+    pub struct Feed<S: Source>(pin S, S::Item);
+
+    pub fn case<S: Source + Copy>(feed: &pin mut Feed<S>, new: S) {
+        feed.0 = new;
+    }
+}
+
+// Limit: Overwriting a pinned `Copy` value through a `&pin mut` parameter that lasts across an `await`.
+// Error: a use of a pinned place
+pub mod pinned_copy_across_await {
+    pub async fn case<T: Copy>(counted: &pin mut crate::Counted<T>, inner: T) {
+        crate::pause().await;
         counted.inner = inner;
+    }
+}
+
+// Limit: Overwriting a pinned `Copy` value through a `&pin mut` parameter that lasts across an `await`.
+// Error: a place behind this `&pin mut`
+pub mod pinned_copy_referent_across_await {
+    pub async fn case<T: Copy>(place: &pin mut T, new: T) {
+        crate::pause().await;
+        *place = new;
     }
 }
 

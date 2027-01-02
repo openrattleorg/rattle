@@ -12,7 +12,7 @@ use Rattle.alloc.crate.goals {𝓁} as goals
 from Rattle.alloc.crate.proofs.Alloc.Ledger {𝓁} use ledger_listed, ledger_used
 from Rattle.alloc.crate.proofs.Alloc.Stated {𝓁} use result_is, result_type
 use Rattle.alloc.crate.src
-from Rattle.alloc.specs.Heap use IsSpan, backing, block, taken
+from Rattle.alloc.specs.Heap use IsSpan, backing, taken
 from Rattle.alloc.specs.Layouts use block_of, block_with, if_null
 from Rattle.alloc.specs.Lemmas.Blocks {𝓁} use block_may_free, block_span, may_free_block
 from Rattle.core.specs.Lemmas.Steps.Fallible {𝓁} use asking_fallibly
@@ -41,7 +41,6 @@ from RattleDescriptions.DataType {𝓁} use fields_in, fields_use, owning_fields
 from RattleDescriptions.Function {𝓁} use FunctionContract
 from RattleDescriptions.Use {𝓁} use Basics
 from RattleLanguage.Value use Pointer, Value, Values, aggregate, ptr, to_values
-from RattleOwnership.Alive {𝓁} use alive
 from RattleOwnership.Builtin {𝓁} use ffields, name_at
 from RattleOwnership.Formula {𝓁} use Formula, ftrue
 from RattleOwnership.Meaning {𝓁} use mean, own
@@ -52,7 +51,6 @@ from RattleOwnership.References use scalar_model
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
 from RattleOwnership.Stored.Setting {𝓁} use Defines
-from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
 from RattleOwnership.Values use
     HasType, HasVariants, a_usize, first_value, hides_niche, other_values, usize_type, values_in
 from RattleSep.Obtaining use learn
@@ -61,11 +59,9 @@ from RattleSep.Statements.Effects {𝓁} use addressing_part
 from RattleSep.Statements.Steps {𝓁} use assigning, returning, switching
 from RattleSpecs.Contract {𝓁} use the_logic
 from RattleSpecs.Proofs.SepAssertion {𝓁} use alone, along, first, itself, mono, second, ◌⨾◌
-from RattleSpecs.Proofs.SepDerived {𝓁} use on_left
 from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepQuantifiers use for_each, for_each_beside, give
-from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, cases, finish, have, update, ◌>>=◌, ◌>>◌
-from RattleSpecs.Steps {𝓁, 𝓁} use on_thread
+from RattleSpecs.Proofs.SepScript {𝓁} use have, update, ◌>>=◌, ◌>>◌
 from RattleStatements.DataType {𝓁} use layout_use
 from RattleStatements.Proofs.Calls {𝓁} use known_by
 from RattleStatements.Proofs.DataType {𝓁} use owns_its_fields
@@ -480,97 +476,6 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                   starred_result G _ _ _ (ptr q) (λ _. tt) (
                     mono itself (may_free_block q new_size align positive span)
                     ⨾ not_null q new_size align span (block_with prefix p ghosts.shape)
-                        (block_with prefix q (shape new_size align))))
-            | inr (_, _, is_err) ↦ do
-              have [ "block" ] [ "bytes", "block" ] (along resized (sym e ∙ is_err) ⨾ second _)
-              update [ "alive", "thread", "block" ] [ "alive", "thread", "block" ]
-                  (issuing ours G listed τ t p size align)
-              rewriting_latest refl is_err
-              assigning refl
-              switching refl
-              past_copies refl
-              returning refl
-              leaving [ "bytes", "block" ] refl (
-                  starred_result G _ _ _ _ (λ _. tt) (mono itself (may_free_block p size align positive was)))
-          ]
-
-  pub alloc-try_reallocate_bytes-by_hand : goals.alloc-try_reallocate_bytes
-  alloc-try_reallocate_bytes-by_hand G B x uses met _ =
-      let used = goals.alloc-try_reallocate_bytes-uses in
-      let has = use_among G B.callees used uses in
-      let K = known_by G B.callees used uses in
-      let instance builtins = G.runtime.builtins in
-      let instance globals = G.runtime.globals in
-      implementing_listed src.alloc-try_reallocate_bytes []
-        private.alloc-try_reallocate_bytes-contract none B x K refl refl
-        λ allocates g τ t _ suits. do
-          let instance allocating = allocates
-          let instance calm = entered B t suits
-          let size = nth_number g.0.models 1
-          let align = nth_number g.0.models 3
-          let p = nth_pointer g.0.values 0
-          let new_size = nth_number g.0.models 2
-          let prefix = (ghost_of g.0).prefix
-          let ours = ledger_used G B.callees used uses refl
-          let arguments = [ ptr p, a_usize size, a_usize new_size, a_usize align ]
-          have [ "pre" ] [ "arguments", "requires", "block" ] (mono (second _) itself)
-          asked ← learn [ "requires" ] (asked_possible _)
-          naming_pointer 0 refl λ h. h
-          _ ← naming_size _ _ G 1 "arguments" refl
-          _ ← naming_size _ _ G 2 "arguments" refl
-          _ ← naming_size _ _ G 3 "arguments" refl
-          was ← obtain "block" itself
-          have [ "block" ] [ "bytes", "block" ] itself
-          let listed = ledger_listed G B.callees used uses refl
-          _ ← finding_static t listed "_" refl
-          is_found ← typing_latest refl
-          addressing_part refl refl is_found
-          past_copies refl
-          let redeemed :
-              alive τ ∗ on_thread t ∗ (truth (size ≡ 0) or mean (block p size align))
-              ⇛ alive τ ∗ on_thread t ∗ mean (backing p size align) = by do
-            begin [ "alive", "thread", "block" ]
-            cases "block" itself do
-              finish [ "alive", "thread", "block" ] (mono itself (mono itself (on_left _)))
-            have [ "block" ] [ "block" ] (block_may_free p size align)
-            update [ "alive", "thread", "block" ] [ "all" ] (redeeming ours G listed τ t p size align)
-            finish [ "all" ] itself
-          update [ "alive", "thread", "block" ] [ "alive", "thread", "block" ] redeemed
-          _ ←
-              invoking τ t
-                (the_callee G B private.alloc-resize-contract (record {})
-                  (has (calls_function private.alloc-resize-contract) refl) (finding G B met))
-                (Written.with_ghost (record { prefix = prefix }) (map scalar_model arguments) arguments)
-                [ "bytes", "block" ] "answer" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
-                (only_starred
-                  (and_scalar G _ (ptr p) (
-                    and_scalar G _ (a_usize size)
-                      (and_scalar G _ (a_usize new_size) (and_scalar G _ (a_usize align) itself))))
-                  λ _. Written.asking_fallibly refl B.wanted asked.1.0)
-          typed ← typing_latest refl
-          o ← obtain "answer" itself
-          have [ "answer" ] [ "result", "_", "block" ] itself
-          e ← obtain "result" itself
-          let positive = is_positive (asked.1.0).0
-          let resized = λ (u : Value).
-            mean (if_ok u (taken (λ q n. starts_with q n prefix) new_size align))
-            ∗ mean (if_err u [ starts_with p size prefix, backing p size align ])
-          elim (result_is (fact_among G B.callees used uses (layout_use result_type) refl) typed) [
-            | inl (q, is_ok) ↦ do
-              have [ "block" ] [ "span", "bytes", "block" ] (along resized (sym e ∙ is_ok) ⨾ first _)
-              span ← obtain "span" itself
-              update [ "alive", "thread", "block" ] [ "alive", "thread", "block" ]
-                  (issuing ours G listed τ t q new_size align)
-              rewriting_latest refl is_ok
-              assigning refl
-              switching refl
-              assigning refl
-              past_copies refl
-              returning refl
-              leaving [ "bytes", "block" ] refl (
-                  starred_result G _ _ _ (ptr q) (λ _. tt) (
-                    mono itself (may_free_block q new_size align positive span)
-                    ⨾ not_null q new_size align span (block_with prefix p (shape size align))
                         (block_with prefix q (shape new_size align))))
             | inr (_, _, is_err) ↦ do
               have [ "block" ] [ "bytes", "block" ] (along resized (sym e ∙ is_err) ⨾ second _)

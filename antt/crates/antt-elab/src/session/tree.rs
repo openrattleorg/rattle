@@ -1063,7 +1063,12 @@ impl Look {
         }
         let header = match Header::scanned(&text.src, stack) {
             Ok(header) => Ok(std::sync::Arc::new(header)),
-            Err(Unread::Said(why)) => Err(why),
+            Err(Unread::Said(why)) => {
+                match crate::project::may_lead_anywhere(text.path.as_deref()) {
+                    true => Err(crate::project::NOTHING_IS_QUOTED.into()),
+                    false => Err(why),
+                }
+            }
             Err(Unread::NoStack) => return Err(NoStack),
         };
         let look = Look {
@@ -2132,8 +2137,8 @@ impl Tree {
         let children: Vec<Child> =
             (resolve.children_given(from)).unwrap_or_else(|| header.mods.clone());
         let mut firsts = Vec::from_iter(header.paths.iter().map(|it| first_name(&it.whole)));
-        firsts.dedup();
         firsts.sort_unstable();
+        firsts.dedup();
         let bringing = header.bringing(|name| firsts.binary_search(&name).is_ok());
         let mut found: Vec<Option<Found>> = vec![None; header.paths.len()];
         // each leaf's path from a library's name on, once the leaf has been read

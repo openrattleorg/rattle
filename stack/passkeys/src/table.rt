@@ -1,0 +1,122 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The passkeys in a table of a `db` file.
+//!
+//! Owns: the table `passkeys` and every statement on it. Never absorbs: the app's own tables in the same file.
+
+use crate::{Passkey, Store};
+use auth::passkey::Credential;
+use db::store::Database;
+use db::value::Value;
+use session::base64url;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+const COLUMNS: &str = "id, handle, public_key, sign_count, user_verified, backup_eligible, backed_up, aaguid";
+
+/// A `Store` in the table `passkeys`. The database can hold the app's own tables too: share it. Keep the lock from
+/// `BEGIN` to `COMMIT`, or a passkey stored in between waits for that `COMMIT` too.
+#[derive(Debug)]
+pub struct Table {
+    db: Arc<Mutex<Database>>,
+}
+
+impl Table {
+    /// Makes the table when it is not there yet.
+    pub fn open(db: Arc<Mutex<Database>>) -> Result<Table, String> {
+        let table = Table { db };
+        table.lock().execute(
+            "CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, handle TEXT NOT NULL, public_key TEXT NOT NULL, \
+             sign_count INTEGER NOT NULL, user_verified INTEGER NOT NULL, backup_eligible INTEGER NOT NULL, \
+             backed_up INTEGER NOT NULL, aaguid TEXT NOT NULL)",
+            &[],
+        )?;
+        Ok(table)
+    }
+
+    /// The database, also after another thread panicked with it.
+    fn lock(&self) -> MutexGuard<'_, Database> {
+        // A statement is all or nothing, so a thread that panicked left nothing half done.
+        self.db.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The passkeys whose `column` is `value`.
+    fn select(&self, column: &str, value: &[u8]) -> Result<Vec<Passkey>, String> {
+        let found = self.lock().execute(&format!("SELECT {COLUMNS} FROM passkeys WHERE {column} = ?"), &[text(value)])?;
+        found.rows.iter().map(|row| read(row).ok_or_else(|| "a row of passkeys cannot be read".to_owned())).collect()
+    }
+}
+
+impl Store for Table {
+    fn of(&self, handle: &[u8]) -> Result<Vec<Passkey>, String> {
+        self.select("handle", handle)
+    }
+
+    fn find(&self, id: &[u8]) -> Result<Option<Passkey>, String> {
+        Ok(self.select("id", id)?.pop())
+    }
+
+    fn add(&self, passkey: &Passkey) -> Result<bool, String> {
+        let credential = &passkey.credential;
+        let mut db = self.lock();
+        if !db.execute("SELECT id FROM passkeys WHERE id = ?", &[text(&credential.id)])?.rows.is_empty() {
+            return Ok(false);
+        }
+        let row = [
+            text(&credential.id),
+            text(&passkey.handle),
+            text(&credential.public_key),
+            Value::Int(i64::from(credential.sign_count)),
+            Value::Int(i64::from(credential.user_verified)),
+            Value::Int(i64::from(credential.backup_eligible)),
+            Value::Int(i64::from(credential.backed_up)),
+            text(&credential.aaguid),
+        ];
+        db.execute(&format!("INSERT INTO passkeys ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"), &row)?;
+        Ok(true)
+    }
+
+    fn signed_in(&self, handle: &[u8], id: &[u8], sign_count: u32, backed_up: bool) -> Result<bool, String> {
+        let mut db = self.lock();
+        let held = db.execute("SELECT sign_count FROM passkeys WHERE id = ? AND handle = ?", &[text(id), text(handle)])?;
+        let Some([Value::Int(held)]) = held.rows.first().map(Vec::as_slice) else { return Ok(false) };
+        let count = Value::Int(i64::from(sign_count).max(*held));
+        let changed = db.execute("UPDATE passkeys SET sign_count = ?, backed_up = ? WHERE id = ?", &[count, Value::Int(i64::from(backed_up)), text(id)])?;
+        Ok(changed.changed > 0)
+    }
+
+    fn remove(&self, handle: &[u8], id: &[u8]) -> Result<bool, String> {
+        Ok(self.lock().execute("DELETE FROM passkeys WHERE id = ? AND handle = ?", &[text(id), text(handle)])?.changed > 0)
+    }
+}
+
+/// The database has no column of bytes.
+fn text(bytes: &[u8]) -> Value {
+    Value::Text(base64url::encode(bytes))
+}
+
+/// The passkey in a row, or `None` when the row is damaged.
+fn read(row: &[Value]) -> Option<Passkey> {
+    let bytes = |at: usize| match row.get(at) {
+        Some(Value::Text(text)) => base64url::decode(text).ok(),
+        _ => None,
+    };
+    let number = |at: usize| match row.get(at) {
+        Some(Value::Int(number)) => Some(*number),
+        _ => None,
+    };
+    Some(Passkey {
+        handle: bytes(1)?,
+        credential: Credential {
+            id: bytes(0)?,
+            public_key: bytes(2)?,
+            sign_count: u32::try_from(number(3)?).ok()?,
+            user_verified: number(4)? != 0,
+            backup_eligible: number(5)? != 0,
+            backed_up: number(6)? != 0,
+            aaguid: bytes(7)?.try_into().ok()?,
+        },
+    })
+}

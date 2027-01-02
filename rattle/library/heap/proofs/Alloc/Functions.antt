@@ -26,8 +26,8 @@ use Rattle.heap.contracts {𝓁} as heap
 use Rattle.heap.crate.contracts {𝓁} as private_contracts
 use Rattle.heap.crate.goals {𝓁} as goals
 from Rattle.heap.crate.proofs.Alloc.Calls {𝓁} use
-    to_declining, to_header_of, to_keep, to_padding, to_release, to_take, to_take_roomy,
-    to_usual_align
+    to_declining, to_end_mapping, to_header_of, to_keep, to_release, to_reserve_padding, to_take,
+    to_take_roomy, to_usual_align
 from Rattle.heap.crate.proofs.Alloc.Laws {𝓁} use
     allocated_mapped, allocated_small, backing_align, cut_mapping, emptied, empty_allocated,
     from_heap, less_aligned, mapped_backing, small_backed, small_zeroed
@@ -99,7 +99,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           let align = nth_number g.0.models 1
           let extra = nth_number g.0.models 2
           let target = S.declarations.target
-          let most = address_space target - 1 - header_size - segment_size - 4096
+          let most = address_space target - 1 - header_size - segment_size
           have [ "pre" ] [ "arguments", "requires", "_" ] itself
           _ ← naming_size _ _ G 0 "arguments" refl
           _ ← naming_size _ _ G 1 "arguments" refl
@@ -110,9 +110,6 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           computing refl (usize_difference (address_space target - 1) header_size omega omega)
           computing refl
             (usize_difference (address_space target - 1 - header_size) segment_size omega omega)
-          computing refl (
-              usize_difference (address_space target - 1 - header_size - segment_size) 4096 omega
-                omega)
           assigning refl
           align_test ← branching refl λ _. do
             past_copies refl
@@ -131,12 +128,12 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           past_copies refl
           _ ←
               calling_at directly
-                (to_padding G B τ t suits goals.alloc-map_aligned-uses uses refl (mapped_size size align))
+                (to_reserve_padding G B τ t suits goals.alloc-map_aligned-uses uses refl
+                  (mapped_size size align) extra little)
                 [] "padding" refl itself
           (more, is_more, less_than_a_segment) ← obtain "padding" itself
           rewriting_latest refl is_more
-          let total = mapped_size size align + more + extra
-          computing refl (usize_result (mapped_size size align + more) omega)
+          let total = mapped_size size align + more
           computing refl (usize_result total omega)
           performing [] "pages" refl maps_pages (map_pages_rule total ⦃allowed = may_map_pages B.wanted _⦄) (elim [
             | none ↦ do
@@ -145,6 +142,8 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
               assigning refl
               assigning refl
               deciding true refl refl
+              _ ← calling_at directly
+                  (to_end_mapping G B τ t suits goals.alloc-map_aligned-uses uses refl) [] "_" refl itself
               past_copies refl
               returning refl
               leaving [] refl (starred_result G _ _ _ (ptr null) (λ _. tt) (give refl ⨾ on_left _))

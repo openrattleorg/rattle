@@ -6,11 +6,13 @@
 mod Kept {𝓁} where
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
 from Rattle.core.specs.Unsafe.Allocator.Kept {𝓁} use fkept, fslot, fstored
-from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Assertion {𝓁} use ◌at◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
 from RattleAssertions.Derived {𝓁} use Update, step_to
 from RattleAssertions.Quantifiers use exists, for_any, given
 from RattleAssertions.Shares use whole
 from RattleLanguage.Value use Pointer, Value, ptr
+from RattleMachine.History use View, join
 from RattleOwnership.Alive {𝓁} use alive, dead
 from RattleOwnership.Builtin {𝓁} use HasBuiltins, Mut, freferent
 from RattleOwnership.Formula {𝓁} use Formula, fatom
@@ -30,28 +32,31 @@ from RattleOwnership.Tokens use Token, entire, halved
 from RattleOwnership.Values use pointer_of
 from RattleSep.Ghost {𝓁} use exclusive
 from RattleSep.Obtaining use learn
-from RattleSep.Script {𝓁} use putting_off, refute, resuming, ◌▸◌
+from RattleSep.Script {𝓁} use putting_off, refute, resuming, update_at, ◌▸◌
 from RattleSpecs.Proofs.SepAssertion {𝓁} use
-    alone, along, applied, assoc, assoc', assuming, comm, first, itself, mono, same, second, ◌⨾◌
-from RattleSpecs.Proofs.SepDerived {𝓁} use either, on_left, on_right
+    alone, along, applied, assoc, assoc', assuming, at_join, at_later, comm, first, from_view,
+    itself, mono, same, second, ⊆_left, ⊆_right, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use either, on_left, on_right, release
 from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepQuantifiers use
     choosing, for_all, for_each, for_each_beside, give, picking, there_is
 from RattleSpecs.Proofs.SepScript {𝓁} use
     begin, by, cases, entailed, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.Proofs.TypesStoredWorld {𝓁} use borrow_world_objective
 from RattleTypes.Alive {𝓁} use alive_join, alive_split, dead_shorter
 from RattleTypes.Builtin {𝓁} use fended
 from RattleTypes.Builtin.Mutable {𝓁} use included_longer, mut_in, only_part, opened_mut, suspended
 from RattleTypes.Lifetime use meet_left, meet_right, ⊑_meet, ⊑_refl
 from RattleTypes.Observing use observed_twice
-from RattleTypes.Rules.Borrows {𝓁} use ghost, lend, lend_one, opened
+from RattleTypes.Rules.Borrows {𝓁} use
+    borrow_close, end_lending, ghost, lend, lend_one, lend_part, opened, start_lending
 from RattleTypes.Rules.Held {𝓁} use held_open, open_and_hold
 from RattleTypes.Rules.Inclusion {𝓁} use
     extend, included_meet, included_shorter, included_statically, included_trans, included_twice
 from RattleTypes.Rules.Loans {𝓁} use
     eventually_longer, eventually_mono, eventually_then, eventually_younger, lender_waits,
-    loan_close_late, make_loan, new_tracker, new_tracker_after, new_variable, promise_first,
-    split_promise
+    loan_close_late, loan_open, make_loan, new_tracker, new_tracker_after, new_variable,
+    promise_first, split_promise
 from RattleTypes.Setting {𝓁} use borrow, ghost_variable
 from RattleTypes.Tracking {𝓁} use
     ended_with, tracks_agree, tracks_ends, tracks_follow_ended, tracks_link
@@ -92,7 +97,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
         exact [ "place", "theirs", "ended" ]
             (assoc' _ _ _ ⨾ mono (choosing _ (F w) itself) (choosing _ w itself)))
 
-  included_in_both : (α ω β : Lifetime) → included α ω ∗ included α β ⊢ included α (meet ω β)
+  pub included_in_both : (α ω β : Lifetime) → included α ω ∗ included α β ⊢ included α (meet ω β)
   included_in_both α ω β =
       mono (included_meet _ _) (included_shorter _ (meet_left α ω) ⨾ included_meet _ _)
       ⨾ included_trans _ _ _
@@ -289,6 +294,87 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
         have [] [ "included" ] (included_statically (⊑_refl {α = life}))
         finish [ "included", "debt", "step" ] (choosing _ (life, u.0, 0) itself))
 
+  -- Two debts become one, if whoever pays it pays both.
+  pub owe_two :
+      {ν : Lifetime} (G : Assertion) (life : Lifetime) (P Q Whole : Formula) (σ ρ τ : Token)
+      → τ.lifetime ⊑ ν
+      → mean Whole ⊢ mean P ∗ mean Q
+      → Update
+          (world G)
+          (included ν life ∗ opened life P σ ∗ opened life Q ρ ∗ alive τ)
+          (opened life Whole τ ∗ alive σ ∗ alive ρ)
+  unfolding RattleTypes.Stored.Borrows.opened
+  owe_two G life P Q Whole σ ρ τ h apart = on_borrows _ (
+      by do
+        begin [ "within", "one", "two", "alive" ]
+        t ← obtain "one" itself
+        u ← obtain "two" itself
+        have [ "one" ] [ "included", "owed", "step" ] itself
+        have [ "two" ] [ "included'", "owed'", "step'" ] itself
+        let ω = meet t.0 u.0
+        let age = suc (t.2 + u.2)
+        have [ "included", "included'" ] [ "included", "copy" ]
+            (included_in_both life t.0 u.0 ⨾ included_twice _ _)
+        have [ "within", "copy" ] [ "within" ] (included_trans _ _ _)
+        update [ "within", "alive" ] [ "alive" ] (extend ω τ h)
+        z ← obtain "alive" itself
+        have [ "alive" ] [ "alive", "back" ] itself
+        update [ "alive" ] [ "debt", "promise" ] (on_loans (promise_first z.0 age Whole z.1))
+        have [ "promise" ] [ "promise" ] (lender_waits _ _ _ ⨾ eventually_mono age ω apart)
+        update [ "promise" ] [ "p", "q" ] (on_loans (split_promise age ω P Q))
+        have [ "p" ] [ "p" ] (eventually_younger ω (mean P) (suc t.2) age omega)
+        have [ "q" ] [ "q" ] (eventually_younger ω (mean Q) (suc u.2) age omega)
+        update [ "owed", "p" ] [ "_", "one" ]
+            (on_loans (loan_close_late t.2 P t.1 (meet_left t.0 u.0)))
+        update [ "owed'", "q" ] [ "_", "two" ]
+            (on_loans (loan_close_late u.2 Q u.1 (meet_right t.0 u.0)))
+        update [ "step", "one" ] [ "one" ] (resuming _)
+        update [ "step'", "two" ] [ "two" ] (resuming _)
+        have [ "included", "debt", "back" ] [ "opened" ] itself
+        finish [ "opened", "one", "two" ] (mono (choosing _ (ω, z.0, age) itself) itself))
+
+  mod _ {ν : Lifetime} (G : Assertion) (life : Lifetime) (P Q Whole : Formula) (τ : Token)
+      (h : τ.lifetime ⊑ ν) (apart : mean Whole ⊢ mean P ∗ mean Q)
+      (together : mean P ∗ mean Q ⊢ mean Whole) where
+    -- Lent bytes in two parts. Each can be used while the other is out.
+    pub part_borrows :
+        Update
+          (world G)
+          (included ν life ∗ borrow life Whole ∗ alive τ)
+          (borrow life P ∗ borrow life Q ∗ alive τ)
+    part_borrows = by do
+      begin [ "within", "borrow", "alive" ]
+      update [ "within", "borrow", "alive" ] [ "lending", "p", "q" ]
+          (open_within G life Whole τ h ▸ entailed (mono itself apart))
+      ω ← obtain "lending" (start_lending _ _ (⊑_refl {α = life}))
+      update [ "lending", "q" ] [ "lending", "q" ] (lend_part _ _ _ _ _ _ _ Q)
+      update [ "lending", "p" ] [ "lending", "p" ] (lend_part _ _ _ _ _ _ _ P)
+      have [] [ "nothing" ] itself
+      update [ "lending", "nothing" ] [ "_", "alive" ] (
+          end_lending _ _ _ _ _ _ _ Whole (second _ ⨾ first _ ⨾ mono itself (first _) ⨾ together))
+      finish [ "p", "q", "alive" ] itself
+
+    pub join_borrows :
+        Update
+          (world G)
+          (included ν life ∗ borrow life P ∗ borrow life Q ∗ alive τ)
+          (borrow life Whole ∗ alive τ)
+    join_borrows = by do
+      begin [ "within", "p", "q", "alive" ]
+      have [ "within" ] [ "within", "one", "two" ]
+          (included_twice _ _ ⨾ mono itself (included_twice _ _))
+      have [ "alive" ] [ "mine", "theirs" ] (alive_split τ)
+      have [ "theirs" ] [ "first", "second" ] (alive_split (halved τ))
+      update [ "one", "p", "first" ] [ "p", "content" ] (open_within G life P (halved (halved τ)) h)
+      update [ "two", "q", "second" ] [ "q", "more" ] (open_within G life Q (halved (halved τ)) h)
+      update [ "within", "p", "q", "mine" ] [ "whole", "first", "second" ]
+          (owe_two G life P Q Whole (halved (halved τ)) (halved (halved τ)) (halved τ) h apart)
+      update [ "whole", "content", "more" ] [ "whole", "mine" ]
+          (entailed (mono itself together) ▸ borrow_close G life (halved τ) Whole)
+      have [ "first", "second" ] [ "theirs" ] (alive_join (halved τ))
+      have [ "mine", "theirs" ] [ "alive" ] (alive_join τ)
+      finish [ "whole", "alive" ] itself
+
   -- The contents come out, and only the bytes are owed.
   pub take_out :
       {ν : Lifetime} (G : Assertion) (life : Lifetime) (Φ : Model → Formula) (Bytes : Formula)
@@ -312,6 +398,47 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
     update [ "included", "opened", "key", "spare" ] [ "opened" ]
         (owe_instead G _ life (fslot z.0 z.1 Φ Bytes) Bytes τ h (on_right _))
     finish [ "opened", "content" ] itself
+
+  shows_either : {ν : Lifetime} (life : Lifetime) (Φ : Model → Formula) (Bytes : Formula) (m : Model)
+      (τ : Token) (Q : Assertion)
+      → τ.lifetime ⊑ ν
+      → ((x : Model) → mean (Φ x) ⊢ Q)
+      → mean Bytes ⊢ Q
+      → Update borrow_world (kept life Φ Bytes m ∗ included ν life ∗ alive τ) Q
+  unfolding fkept RattleOwnership.Stored.Setting.borrow
+  shows_either life Φ Bytes m τ Q h by_content by_bytes = by do
+    begin [ "kept", "within", "alive" ]
+    cases "kept" itself (finish [ "kept" ] (by_content m))
+    z ← obtain "kept" itself
+    have [ "kept" ] [ "_", "_", "slot" ] itself
+    β ← obtain "slot" itself
+    have [ "slot" ] [ "included", "loan" ] itself
+    have [ "within", "included" ] [ "within" ] (included_trans _ _ _)
+    update [ "within", "alive" ] [ "alive" ] (extend β τ h)
+    t ← obtain "alive" itself
+    have [ "alive" ] [ "alive", "_" ] itself
+    update [ "loan", "alive" ] [ "_", "content" ] (on_loans (loan_open _ _ t.1))
+    finish [ "content" ] (either (for_each λ x. first _ ⨾ by_content x) (first _ ⨾ by_bytes))
+
+  -- What the contents and the bare bytes both show, for whoever can't put them back, such as in a step
+  -- that finds a contradiction.
+  pub kept_shows : {ν : Lifetime} (life : Lifetime) (Φ : Model → Formula) (Bytes : Formula) (m : Model)
+      (τ : Token) (V : View) (Q : Assertion)
+      → Objective Q
+      → τ.lifetime ⊑ ν
+      → ((x : Model) → mean (Φ x) ⊢ Q)
+      → mean Bytes ⊢ Q
+      → Update borrow_world (kept life Φ Bytes m at V ∗ included ν life ∗ alive τ) Q
+  kept_shows life Φ Bytes m τ V Q objective h by_content by_bytes = by do
+    begin [ "kept", "token" ]
+    U ← obtain "token" release
+    have [ "token" ] [ "token", "_" ] itself
+    have [ "kept", "token" ] [ "both" ] (
+        mono (at_later _ (⊆_left V U)) (at_later _ (⊆_right V U)) ⨾ at_join _ _ _)
+    update [ "both" ] [ "shown" ] (
+        update_at (join V U) borrow_world_objective
+          (shows_either life Φ Bytes m τ Q h by_content by_bytes))
+    finish [ "shown" ] (from_view _ objective)
 
   -- For a `&`. A is lent on until ω ends.
   pub lend_frozen :

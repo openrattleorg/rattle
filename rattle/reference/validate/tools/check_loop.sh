@@ -7,14 +7,16 @@
 set -euo pipefail
 ANTT=${ANTT:-antt}
 cd "$(dirname "$0")/.."
-cache=$(mktemp -d); export ANTT_CACHE_DIR=$cache
+cache=$(mktemp -d)
+cache=$(CDPATH= cd "$cache" && pwd -P)
+export ANTT_CACHE_DIR=$cache
 probe=src/CheckParse.antt
 [ ! -e "$probe" ] || { echo "$probe is in the way: remove it" >&2; exit 1; }
 cp src/Lib.antt "$cache/Lib.antt"
 trap 'cp "$cache/Lib.antt" src/Lib.antt; rm -rf "$probe" "$cache"' EXIT
 $ANTT check src > /dev/null
 $ANTT print "$cache/RattleValidate.Max2Mir.oantt" > "$cache/mine.txt"
-python3 tools/compare_terms.py data/t1.kernel.txt "Rattle-t1-crate-src.max2" "$cache/mine.txt" "RattleValidate.Max2Mir.max2_mir"
+bazel run //reference/validate/tools:compare_terms -- "$PWD/data/t1.kernel.txt" "Rattle-t1-crate-src.max2" "$cache/mine.txt" "RattleValidate.Max2Mir.max2_mir"
 # The parse: the tree in Max2Ast is what the grammar makes of the text (run, not proved: the kernel's step limit stops
 # the proof of that equation).
 cat > "$probe" <<'AN'

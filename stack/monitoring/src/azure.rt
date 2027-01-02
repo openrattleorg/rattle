@@ -1,0 +1,192 @@
+//! Azure Monitor Logs Ingestion API and custom metric client.
+//!
+//! Owns: `AzureConfig`, `AzureClient::ingest_logs`
+//! (`POST /dataCollectionRules/{dcr}/streams/{stream}?api-version=2023-01-01`),
+//! `AzureClient::send_custom_metric` (`POST /{resource_id}/metrics`),
+//! and `format_custom_metric` for Azure Monitor custom metric payloads.
+
+use crate::error::{map_client_error, parse_server_error, Error};
+use crate::point::{
+    build_endpoint_url, validate_logs, validate_name, validate_point, validate_segment, LogEntry,
+    MetricPoint, MAX_BODY,
+};
+use client::request::Request;
+use client::Options;
+use json::Value;
+use object_store::encode::encode_segment;
+
+/// API version for Azure Monitor Logs Ingestion.
+pub const API_VERSION: &str = "2023-01-01";
+
+/// Configuration for Azure Monitor.
+#[derive(Clone)]
+pub struct AzureConfig {
+    /// Endpoint URL, e.g. `"https://my-dce.eastus-1.ingest.monitor.azure.com"` for
+    /// logs ingestion, `"https://eastus.monitoring.azure.com"` for custom metrics,
+    /// or `"http://127.0.0.1:8080"` for loopback testing.
+    pub endpoint: String,
+    /// Immutable Data Collection Rule ID (`dcr-...`).
+    pub dcr_id: String,
+    /// Target stream name (`Custom-AppLogs_CL`).
+    pub stream_name: String,
+    /// Bearer token (scoped for `https://monitor.azure.com/` for logs ingestion or
+    /// `https://monitoring.azure.com/` for custom metrics); never printed in `Debug`.
+    token: String,
+}
+
+impl AzureConfig {
+    /// The settings from their four parts, or a client with the default options.
+    pub fn new(endpoint: &str, dcr_id: &str, stream_name: &str, token: &str) -> AzureConfig {
+        AzureConfig {
+            endpoint: endpoint.to_string(),
+            dcr_id: dcr_id.to_string(),
+            stream_name: stream_name.to_string(),
+            token: token.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Debug for AzureConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AzureConfig")
+            .field("endpoint", &self.endpoint)
+            .field("dcr_id", &self.dcr_id)
+            .field("stream_name", &self.stream_name)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Client for Azure Monitor Logs Ingestion and Custom Metrics.
+pub struct AzureClient {
+    config: AzureConfig,
+    options: Options,
+}
+
+impl AzureClient {
+    /// The settings from their four parts, or a client with the default options.
+    pub fn new(config: AzureConfig) -> AzureClient {
+        AzureClient { config, options: Options::default() }
+    }
+
+    /// A client with these options for its requests.
+    pub fn with_options(config: AzureConfig, options: Options) -> AzureClient {
+        AzureClient { config, options }
+    }
+
+    /// Sends structured log entries to
+    /// `POST /dataCollectionRules/{dcr}/streams/{stream}?api-version=2023-01-01`.
+    ///
+    /// The DCR stream declaration or KQL transformation must declare the
+    /// `TimeGenerated`, `Severity`, and `Message` columns.
+    pub fn ingest_logs(&self, entries: &[LogEntry]) -> Result<(), Error> {
+        validate_segment(&self.config.dcr_id)?;
+        validate_segment(&self.config.stream_name)?;
+        validate_logs(entries)?;
+
+        let path = format!(
+            "/dataCollectionRules/{}/streams/{}?api-version={API_VERSION}",
+            encode_segment(&self.config.dcr_id),
+            encode_segment(&self.config.stream_name),
+        );
+        let url = build_endpoint_url(&self.config.endpoint, &path)?;
+
+        let records: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                Value::Object(vec![
+                    ("TimeGenerated".to_string(), Value::String(e.timestamp.rfc3339())),
+                    ("Severity".to_string(), Value::String(e.severity.as_str().to_string())),
+                    ("Message".to_string(), Value::String(e.message.clone())),
+                ].into())
+            })
+            .collect();
+        let body = json::encode(&Value::Array(records));
+        if body.len() > MAX_BODY {
+            return Err(Error::TooLarge("request body"));
+        }
+
+        let auth = format!("Bearer {}", self.config.token);
+        let request = Request::new("POST", &url)
+            .map_err(|_| Error::BadHeader("the URL could not be built"))?
+            .header("Authorization", &auth)
+            .map_err(|_| Error::BadHeader("Authorization"))?
+            .header("Content-Type", "application/json")
+            .map_err(|_| Error::BadHeader("Content-Type"))?
+            .body(body.as_bytes());
+        let response = client::send(&request, &self.options).map_err(map_client_error)?;
+        if (200..300).contains(&response.status) {
+            Ok(())
+        } else {
+            Err(parse_server_error(&response))
+        }
+    }
+
+    /// Sends a single custom metric to `POST {endpoint}/{resource_id}/metrics`
+    /// using the Bearer token (must be scoped for `https://monitoring.azure.com/`).
+    pub fn send_custom_metric(
+        &self,
+        resource_id: &str,
+        namespace: &str,
+        point: &MetricPoint,
+    ) -> Result<(), Error> {
+        validate_name(resource_id)?;
+        let body = format_custom_metric(namespace, point)?;
+        if body.len() > MAX_BODY {
+            return Err(Error::TooLarge("request body"));
+        }
+
+        let encoded_resource = resource_id
+            .trim_start_matches('/')
+            .split('/')
+            .map(encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        let path = format!("/{encoded_resource}/metrics");
+        let url = build_endpoint_url(&self.config.endpoint, &path)?;
+
+        let auth = format!("Bearer {}", self.config.token);
+        let request = Request::new("POST", &url)
+            .map_err(|_| Error::BadHeader("the URL could not be built"))?
+            .header("Authorization", &auth)
+            .map_err(|_| Error::BadHeader("Authorization"))?
+            .header("Content-Type", "application/json")
+            .map_err(|_| Error::BadHeader("Content-Type"))?
+            .body(body.as_bytes());
+        let response = client::send(&request, &self.options).map_err(map_client_error)?;
+        if (200..300).contains(&response.status) {
+            Ok(())
+        } else {
+            Err(parse_server_error(&response))
+        }
+    }
+}
+
+/// Formats a single `MetricPoint` as an Azure Monitor custom metric JSON payload.
+pub fn format_custom_metric(namespace: &str, point: &MetricPoint) -> Result<String, Error> {
+    validate_name(namespace)?;
+    validate_point(point)?;
+    let payload = Value::Object(vec![
+        ("time".to_string(), Value::String(point.timestamp.rfc3339())),
+        (
+            "data".to_string(),
+            Value::Object(vec![(
+                "baseData".to_string(),
+                Value::Object(vec![
+                    ("metric".to_string(), Value::String(point.name.clone())),
+                    ("namespace".to_string(), Value::String(namespace.to_string())),
+                    (
+                        "series".to_string(),
+                        Value::Array(vec![Value::Object(vec![
+                            ("min".to_string(), Value::Number(point.value)),
+                            ("max".to_string(), Value::Number(point.value)),
+                            ("sum".to_string(), Value::Number(point.value)),
+                            ("count".to_string(), Value::Number(1.0)),
+                        ].into())]),
+                    ),
+                ].into()),
+            )].into()),
+        ),
+    ].into());
+    Ok(json::encode(&payload))
+}

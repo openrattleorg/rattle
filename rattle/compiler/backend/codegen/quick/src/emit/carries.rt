@@ -1,0 +1,118 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The branch on a sum's carry, which the addition leaves in the flags.
+
+ghost { from Rattle.flat.specs.Internal.Writing.Calculated use AddsUp, CanSum };
+ghost { from Rattle.flat.specs.Internal.Writing.Effects use Writes };
+ghost {
+  from Rattle.flat.specs.Internal.Writing.Emitting use
+    AsksForCarry, IsFirstMark, OperatesAlone, SameButCode, holding
+};
+ghost { from Rattle.flat.specs.Internal.Writing.Ranges use CanWrite };
+ghost { from Rattle.flat.specs.Internal.Writing.Tables use CanScan };
+ghost { from Rattle.flat.specs.Swept use swept };
+ghost { from Rattle.flat_ir.types use Kind as Kinds };
+ghost { from Rattle.flat_machine.specs.Internal.Shows use settled };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::emit::places::{fetch_as, home, is_in, life, place, small, source};
+use crate::emit::turns::label_after;
+use crate::emit::{Emitter, Place, is_silent};
+use crate::encode::{Encoder, direct, memory, words};
+use crate::sweep::NO_REGISTER;
+use flat_ir::*;
+
+/// In place of a product's second factor: the flags have the carry of the first value, a sum.
+pub const CARRY: Value = 0xFFFF_FFFE;
+
+/// How many operations with no code may lie between a sum and its test.
+const REACH: u32 = 8;
+
+/// Whether this is a sum, and the next code branches on its carry. The test at a loop's head
+/// compares again, as it is written twice. `first` is the first mark.
+pub fn is_tested(e: &Emitter<'_>, first: u64, sum: Op, position: u32) -> bool
+    requires { CanScan e.now position × IsFirstMark e.now first }
+    ensures { IsTrue result → (sum.kind ≡ Kinds.Alu) × (sum.x ≡ 0) }
+{
+    if sum.kind != Kind::Alu || sum.x != ADD {
+        return false;
+    }
+    for next in position + 1..e.count.min(position.saturating_add(REACH)) {
+        let op = e.b.op(next);
+        if !is_silent(op, life(e, next).end) {
+            return op.d == 0
+                && op.a == position
+                && tests_carry(op, sum)
+                && label_after(e, first, op, next) == NONE;
+        }
+    }
+    false
+}
+
+/// Whether the branch compares its first operand, this sum, with one of the sum's operands. The sum
+/// is below either just if it has a carry.
+#[inline(always)]
+#[total]
+fn tests_carry(op: Op, sum: Op) -> bool
+    ensures {
+        IsTrue result
+        → (op.kind ≡ Kinds.Branch)
+          × (op.width ≡ sum.width)
+          × ((op.x ≡ 2) ⊎ (op.x ≡ 3))
+          × ((op.b ≡ sum.a) ⊎ (op.b ≡ sum.b))
+    }
+{
+    op.kind == Kind::Branch
+        && op.width == sum.width
+        && (op.x == BELOW || op.x == ABOVE_OR_EQUAL)
+        && (op.b == sum.a || op.b == sum.b)
+}
+
+/// Whether the flags already have the answer of this branch.
+#[inline(always)]
+pub fn is_known(e: &Emitter<'_>, op: Op, left: Value, right: Value) -> bool
+    requires { op.a < length e.now.b.now.ops }
+    ensures {
+        IsTrue result → AsksForCarry (swept e.now.b.now e.now.s.now) op left right
+    }
+{
+    right == CARRY && left != ANY && op.a == left && tests_carry(op, e.b.op(op.a))
+}
+
+/// Computes a sum by an `add`, never by a `lea`, and leaves its carry in the flags.
+pub fn add<level l>(e: &mut Emitter<'_>, op: Op, position: u32)
+where
+    l >= 1,
+    logic l
+    requires { CanWrite e.old position op × (op.kind ≡ Kinds.Alu) × (op.x ≡ 0) }
+    ensures same { SameButCode e.old e.new }
+    ensures operates { OperatesAlone e.old e.new position op settled (holding position 0xfffffffe) }
+{
+    let (first, second) = (place(e, op.a), place(e, op.b));
+    let home = home(e, position);
+    let to = if home.0 != NO_REGISTER { home.0 } else { RAX };
+    sum(e.out, op.width, first, second, to);
+    if home.1 != NONE {
+        words::store(e.out, 8, memory(RSP, home.1), to);
+    }
+}
+
+/// Adds the two values with an `add` into the register `to`. It may change `rax` and `r11` on the way, as its contract says.
+fn sum<level l>(out: &mut Encoder, width: u8, left: Place, right: Place, to: u8)
+where
+    l >= 1,
+    logic l
+    ensures {
+        CanSum width left right to
+        → Writes out.old out.new (AddsUp width left right [ to, 0, 11 ] to)
+    }
+{
+    let (left, right) = if is_in(right, to) { (right, left) } else { (left, right) };
+    fetch_as(out, to, left, width);
+    if let Some(word) = small(right, width) {
+        return words::immediate(out, ADD, width, direct(to), word);
+    }
+    let from = source(out, right, R11);
+    words::alu(out, ADD, width, to, from);
+}

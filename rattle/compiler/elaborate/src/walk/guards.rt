@@ -105,7 +105,7 @@ impl<'a> Walk<'a> {
     {
         let span = self.tree.pattern_span(it.pattern);
         let mut choices = self.checked_choices(it.pattern, it.guard);
-        self.share_let(it.guard);
+        self.share_lets(it.guard);
         let matched = self.open.draft.open(span, Name::None, Op::Block);
         then!(self, todo, [Task::Jump(span, otherwise), Task::Close(span)]);
         while let Some(choice) = choices.pop() {
@@ -148,9 +148,6 @@ impl<'a> Walk<'a> {
         if choices.len() > self.cx.types.limits().max_guarded_alternatives {
             self.cx
                 .report(span, Error::Reached(limits::Limit::GuardedAlternatives));
-        }
-        if self.lets_in(guard).len() > 1 {
-            self.cx.report(span, Error::LetGuardOnAlternatives);
         }
         if self.ways_to_match(pattern) == Ways::Unordered {
             self.cx.report(span, Error::UnorderedAlternatives);
@@ -343,14 +340,21 @@ impl<'a> Walk<'a> {
         patterns
     }
 
-    /// Declares the variables of a guard's `let` once for all of its copies.
-    fn share_let(&mut self, guard: Expr)
+    /// Declares the variables of a guard's `let`s once for all of its copies.
+    fn share_lets(&mut self, guard: Expr)
         requires known { IsReady self.old × HasExpr self.old guard }
         ensures { Keeps self.old self.new }
     {
-        let Some(pattern) = self.lets_in(guard).pop() else {
-            return;
-        };
+        let mut patterns = self.lets_in(guard);
+        while let Some(pattern) = patterns.pop() {
+            self.share_let(pattern);
+        }
+    }
+
+    fn share_let(&mut self, pattern: Pattern)
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        ensures { Keeps self.old self.new }
+    {
         let scope = self.open.draft.innermost_scope();
         self.declare_bindings(scope, pattern);
         self.mark_unassigned(pattern);

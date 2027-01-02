@@ -7,8 +7,9 @@
 use crate::functions::Function;
 use crate::names::{Library, logic};
 use crate::terms::Selection;
-use crate::{Error, Summary};
+use crate::{Error, Flaw, Summary};
 use antt::Term;
+use drafts::payload_eq;
 use types::{FunctionRef, HeadRef, Implementation, LangItem, OwnerRef};
 
 /// The logic's names for its `total_if`, its `panics_only_if` and its `spec defaults`.
@@ -27,9 +28,9 @@ fn names_for(function: FunctionRef<'_>) -> Option<(&'static str, &'static str, &
     None
 }
 
-/// It is as if those three were written.
+/// Derived drops and comparisons keep the default guarantees.
 pub(super) fn summarize(function: FunctionRef<'_>, mut summary: Summary) -> Summary {
-    if summary.is_marked_total && names_for(function).is_some() {
+    if summary.is_marked_total && (names_for(function).is_some() || payload_eq(function).is_some()) {
         summary.has_guarantees = true;
         summary.keeps_defaults = true;
     }
@@ -37,13 +38,38 @@ pub(super) fn summarize(function: FunctionRef<'_>, mut summary: Summary) -> Summ
 }
 
 impl<'w, 'a> Function<'w, 'a> {
-    /// One of the three, if this is such a drop. Its receiver is the variable after `this_call`.
+    /// The receiver follows `this_call`. For equality the other operand comes next.
     pub(super) fn by_contents(
         &mut self,
         keyword: &str,
         this_call: usize,
     ) -> Result<Option<Term>, Error> {
         let summary = self.summary;
+        if summary.is_marked_total && let Some(rule) = payload_eq(self.header) {
+            let location = self.written.location();
+            let body = if keyword == "defaults" {
+                Term::Snippet(antt::Snippet::new(rule.defaults, 0, location))
+            } else if keyword == "total_if" {
+                // Reject missing, extra or reordered witnesses before using the projections.
+                let bounds = self.terms.scope.assumed();
+                let clause = Term::Snippet(antt::Snippet::new(rule.condition, 0, location));
+                let (first, clause) = match (bounds.as_slice(), rule.second) {
+                    ([first], None) => (first, clause),
+                    ([first, second], Some((bound, name))) => {
+                        let next = self.equality_bound(second, bound, this_call)?;
+                        (first, Term::let_in(name, next, clause))
+                    }
+                    _ => return Err(Error::IllFormed(Flaw::ImplUnlikeTrait)),
+                };
+                let inner = self.equality_bound(first, rule.first, this_call)?;
+                Term::let_in("inner", inner, clause)
+            } else {
+                return Ok(None);
+            };
+            let body = Term::let_in("right", Term::Local(this_call.saturating_add(2)), body);
+            let left = Term::Local(this_call.saturating_add(1));
+            return Ok(Some(Term::let_in("left", left, body)));
+        }
         let (Some((ends, panics, defaults)), true) = (
             names_for(self.header),
             summary.is_marked_total,
@@ -60,6 +86,23 @@ impl<'w, 'a> Function<'w, 'a> {
             self.at_members(law, "drop-allows", this_call)?
         };
         Ok(Some(claim.apply(Term::Local(this_call.saturating_add(1)))))
+    }
+
+    /// The clause `total_if` of the `eq` that compares one payload, at the local `call`. Its witness has to be the
+    /// `PartialEq` bound of the impl that is called `name`.
+    fn equality_bound(
+        &mut self,
+        witness: &crate::scope::Value<'a>,
+        name: &str,
+        call: usize,
+    ) -> Result<Term, Error> {
+        let bound = self.terms.scope.stated_trait(witness)?;
+        if !matches!(bound, Some(of) if of.item().lang() == Some(LangItem::PartialEq))
+            || self.terms.bound_name(witness)?.as_str() != name
+        {
+            return Err(Error::IllFormed(Flaw::ImplUnlikeTrait));
+        }
+        Ok(Term::project(self.terms.members(witness)?, "eq-total_if").apply(Term::Local(call)))
     }
 
     fn by_fields(&mut self, keyword: &str, this_call: usize) -> Result<Option<Term>, Error> {

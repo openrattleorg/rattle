@@ -1,0 +1,154 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What is known of the program's functions so far.
+
+use base::{ItemId, hash_with};
+use mir::{FunctionRef, GenericArg, Generics, Term, TermIndex};
+use std::collections::HashMap;
+
+/// What a call does to the word.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Effect {
+    /// It leaves the word as it was.
+    Keeps,
+    Clears,
+    MaySet,
+    /// It gives whether the word is set.
+    Reads,
+    NeverReturns,
+}
+
+/// The items of `core::unwinding` that the pass knows, and the trait `Drop`.
+#[derive(Clone, Copy)]
+pub(crate) struct Names {
+    pub word: ItemId,
+    pub is_unwinding: ItemId,
+    is_set: ItemId,
+    replace: ItemId,
+    begin: ItemId,
+    take: ItemId,
+    suspend: ItemId,
+    end_program: ItemId,
+    end_destructor: ItemId,
+    drop: ItemId,
+}
+
+impl Names {
+    pub fn new() -> Self {
+        let core = ItemId::from_bits(0xcbf2_9ce4_8422_2325).to_bits();
+        let core = hash_with(core, b"core");
+        let module = hash_with(core, b"unwinding");
+        let of = |name: &[u8]| -> ItemId { ItemId::from_bits(hash_with(module, name)) };
+        Names {
+            word: of(b"WORD"),
+            is_unwinding: of(b"is_unwinding"),
+            is_set: of(b"is_set"),
+            replace: of(b"replace"),
+            begin: of(b"begin"),
+            take: of(b"take"),
+            suspend: of(b"suspend"),
+            end_program: of(b"end_program"),
+            end_destructor: of(b"end_destructor"),
+            drop: ItemId::from_bits(hash_with(hash_with(core, b"ops"), b"Drop")),
+        }
+    }
+
+    /// These are called while the word is set, or are what it is read with.
+    pub fn is_primitive(&self, id: ItemId) -> bool {
+        id == self.is_unwinding
+            || id == self.is_set
+            || id == self.replace
+            || id == self.begin
+            || id == self.take
+            || id == self.suspend
+    }
+
+    fn effect(&self, id: ItemId) -> Option<Effect> {
+        if id == self.is_unwinding || id == self.is_set {
+            Some(Effect::Reads)
+        } else if id == self.take || id == self.suspend {
+            Some(Effect::Clears)
+        } else if id == self.replace || id == self.begin {
+            Some(Effect::MaySet)
+        } else if id == self.end_program || id == self.end_destructor {
+            Some(Effect::NeverReturns)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Known {
+    pub names: Names,
+    /// The position of each function that has MIR.
+    pub positions: HashMap<u64, u32>,
+    /// The functions of each impl, in its trait's order.
+    pub impls: HashMap<u64, Vec<ItemId>>,
+    /// Whether every function that isn't the runtime's or foreign has a position.
+    pub is_whole: bool,
+    /// Whether the function at a position may return with the word set, if it was called with the word at 0.
+    pub may_set: Vec<bool>,
+}
+
+impl Known {
+    /// Also gives the position of the function that the answer rests on, while that one is taken to set nothing.
+    pub fn effect(&self, callee: &FunctionRef<'_>, witnesses: &[Option<ItemId>]) -> (Effect, Option<u32>) {
+        let id = match callee {
+            FunctionRef::Function(id, _) => *id,
+            FunctionRef::Method(witness, of, index, _) => match self.method(witness, *index, witnesses) {
+                Some(id) => id,
+                // A panic never leaves a destructor.
+                None if *of == self.names.drop => return (Effect::Keeps, None),
+                None => return (Effect::MaySet, None),
+            },
+            FunctionRef::Indirect(_) => return (Effect::MaySet, None),
+            // A panic never leaves an `extern "C"` function.
+            FunctionRef::IndirectC(_) => return (Effect::Keeps, None),
+        };
+        if let Some(effect) = self.names.effect(id) {
+            return (effect, None);
+        }
+        match self.positions.get(&id.to_bits()) {
+            Some(position) => match self.may_set.get(*position as usize) {
+                Some(false) => (Effect::Keeps, Some(*position)),
+                _ => (Effect::MaySet, None),
+            },
+            // It is the runtime's or foreign.
+            None if self.is_whole => (Effect::Keeps, None),
+            None => (Effect::MaySet, None),
+        }
+    }
+
+    fn method(&self, witness: &GenericArg, index: u32, witnesses: &[Option<ItemId>]) -> Option<ItemId> {
+        let GenericArg::Known(term) = witness else {
+            return None;
+        };
+        let id = (*witnesses.get(*term as usize)?)?;
+        let methods = self.impls.get(&id.to_bits())?;
+        methods.get(index as usize).copied()
+    }
+}
+
+/// The impl that each of the item's terms names, if it is a witness that is known.
+pub(crate) fn witnesses_of(generics: &Generics<'_>) -> Vec<Option<ItemId>> {
+    let mut found: Vec<Option<ItemId>> = vec![None; generics.parameter_count as usize];
+    let mut terms = generics.terms.clone();
+    while let Some(term) = terms.next() {
+        let id = match term {
+            Term::Impl(id, _) => Some(id),
+            Term::Apply(inner, _) => at(&found, inner),
+            _ => None,
+        };
+        found.push(id);
+    }
+    found
+}
+
+fn at(found: &[Option<ItemId>], term: TermIndex) -> Option<ItemId> {
+    match found.get(term as usize) {
+        Some(it) => *it,
+        None => None,
+    }
+}

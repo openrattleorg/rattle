@@ -1,0 +1,96 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- No HMAC of `pbkdf2_sha256` is ever near the longest message that it takes: the first of a block reads the salt,
+-- which is a slice, and four bytes, and each other one reads 32 bytes.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Ends {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+use Rattle.pbkdf2.crate.needs {𝓁} as needs
+from Rattle.core.specs.Traits.Clone use all_equal, same
+from Rattle.hmac.specs use Holds
+from Rattle.hmac.specs.Sizes use holds-sizes
+from native.List use length, length-append, take-nil
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub pbkdf2_sha256-update-allowed : needs.pbkdf2_sha256-update-allowed-goal
+pbkdf2_sha256-update-allowed known bad =
+    let P = known.args.password.now in
+    let same-mac : known.clone-mac.result ≡ known.new-keyed.result =
+      known.clone-mac.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+    let holds0 = subst
+      (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer.state m.outer.buf m.outer.len P [])
+      (sym same-mac)
+      known.new-keyed.ensures.value in
+    let sizes = holds-sizes P [] holds0 in
+    absurd (elim bad [
+      | inl full ↦ omega (full, sizes.0)
+      | inr long ↦ omega (long, sizes.1, known.ranges.salt-length, known.wide_words.address_space)
+    ])
+
+pub pbkdf2_sha256-update-2-allowed : needs.pbkdf2_sha256-update-2-allowed-goal
+pbkdf2_sha256-update-2-allowed known bad =
+    let P = known.args.password.now in
+    let same-mac : known.clone-mac.result ≡ known.new-keyed.result =
+      known.clone-mac.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+    let holds0 = subst
+      (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer.state m.outer.buf m.outer.len P [])
+      (sym same-mac)
+      known.new-keyed.ensures.value in
+    let sizes = holds-sizes P known.args.salt.now (known.update.ensures.value P [] holds0) in
+    absurd (elim bad [
+      | inl full ↦ omega (full, sizes.0)
+      | inr long ↦
+          omega (long, sizes.1, known.ranges.salt-length, known.wide_words.address_space, known.to_be_bytes.range-length)
+    ])
+
+pub pbkdf2_sha256-finish-u-allowed : needs.pbkdf2_sha256-finish-u-allowed-goal
+pbkdf2_sha256-finish-u-allowed known long =
+    let P = known.args.password.now in
+    let same-mac : known.clone-mac.result ≡ known.new-keyed.result =
+      known.clone-mac.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+    let holds0 = subst
+      (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer.state m.outer.buf m.outer.len P [])
+      (sym same-mac)
+      known.new-keyed.ensures.value in
+    let S = known.args.salt.now in
+    let four = known.to_be_bytes.result in
+    let sizes = holds-sizes P (S ++ four) (known.update-2.ensures.value P S (known.update.ensures.value P [] holds0)) in
+    absurd (omega (long, sizes.1, length-append S four, known.ranges.salt-length, known.wide_words.address_space,
+      known.to_be_bytes.range-length))
+
+pub pbkdf2_sha256-update-3-allowed : needs.pbkdf2_sha256-update-3-allowed-goal
+pbkdf2_sha256-update-3-allowed known bad =
+    let P = known.args.password.now in
+    let same-mac : known.clone-mac-2.result ≡ known.new-keyed.result =
+      known.clone-mac-2.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+    let holds0 = subst
+      (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer.state m.outer.buf m.outer.len P [])
+      (sym same-mac)
+      known.new-keyed.ensures.value in
+    let sizes = holds-sizes P [] holds0 in
+    absurd (elim bad [
+      | inl full ↦ omega (full, sizes.0)
+      | inr long ↦ omega (long, sizes.1, known.ranges-loop-keyed.u-length)
+    ])
+
+pub pbkdf2_sha256-finish-u-2-allowed : needs.pbkdf2_sha256-finish-u-2-allowed-goal
+pbkdf2_sha256-finish-u-2-allowed known long =
+    let P = known.args.password.now in
+    let same-mac : known.clone-mac-2.result ≡ known.new-keyed.result =
+      known.clone-mac-2.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+    let holds0 = subst
+      (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer.state m.outer.buf m.outer.len P [])
+      (sym same-mac)
+      known.new-keyed.ensures.value in
+    let sizes = holds-sizes P known.loop-keyed.u (known.update-3.ensures.value P [] holds0) in
+    absurd (omega (long, sizes.1, known.ranges-loop-keyed.u-length))
+
+pub pbkdf2_sha256-loop-index-init : needs.pbkdf2_sha256-loop-index-init-goal
+pbkdf2_sha256-loop-index-init known =
+    grind_qf only (known.enumerate.ensures.value, known.borrow-chunks_mut.length, known.chunks_mut.ensures.value,
+      take-nil {A = ℕ} (length known.args.out.old))

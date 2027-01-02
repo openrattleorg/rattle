@@ -1,0 +1,67 @@
+//! JSON Merge Patch (RFC 7396): the examples of appendix A, and the bounds.
+
+use crate::decode;
+use crate::encode;
+use crate::merge::{apply, MergeError};
+use crate::patch::MAX_BYTES;
+use crate::Value;
+use crate::MAX_DEPTH;
+
+/// Apply the patch text to the document text, and write the result.
+fn merged(document: &str, patch: &str) -> String {
+    let document = decode(document).expect("is JSON");
+    let patch = decode(patch).expect("is JSON");
+    encode(&apply(&document, &patch).expect("within the bounds"))
+}
+
+#[test]
+fn the_examples_of_appendix_a() {
+    for (document, patch, result) in [
+        (r#"{"a":"b"}"#, r#"{"a":"c"}"#, r#"{"a":"c"}"#),
+        (r#"{"a":"b"}"#, r#"{"b":"c"}"#, r#"{"a":"b","b":"c"}"#),
+        (r#"{"a":"b"}"#, r#"{"a":null}"#, r#"{}"#),
+        (r#"{"a":"b","b":"c"}"#, r#"{"a":null}"#, r#"{"b":"c"}"#),
+        (r#"{"a":["b"]}"#, r#"{"a":"c"}"#, r#"{"a":"c"}"#),
+        (r#"{"a":"c"}"#, r#"{"a":["b"]}"#, r#"{"a":["b"]}"#),
+        (r#"{"a":{"b":"c"}}"#, r#"{"a":{"b":"d","c":null}}"#, r#"{"a":{"b":"d"}}"#),
+        (r#"{"a":[{"b":"c"}]}"#, r#"{"a":[1]}"#, r#"{"a":[1]}"#),
+        (r#"["a","b"]"#, r#"["c","d"]"#, r#"["c","d"]"#),
+        (r#"{"a":"b"}"#, r#"["c"]"#, r#"["c"]"#),
+        (r#"{"a":"foo"}"#, "null", "null"),
+        (r#"{"a":"foo"}"#, r#""bar""#, r#""bar""#),
+        (r#"{"e":null}"#, r#"{"a":1}"#, r#"{"e":null,"a":1}"#),
+        (r#"[1,2]"#, r#"{"a":"b","c":null}"#, r#"{"a":"b"}"#),
+        (r#"{}"#, r#"{"a":{"bb":{"ccc":null}}}"#, r#"{"a":{"bb":{}}}"#),
+    ] {
+        assert_eq!(merged(document, patch), result, "{document} with {patch}");
+    }
+}
+
+#[test]
+fn members_keep_their_order_and_new_ones_follow_in_the_order_of_the_patch() {
+    assert_eq!(
+        merged(r#"{"z":1,"m":2,"a":3}"#, r#"{"y":4,"a":5,"b":6,"z":7}"#),
+        r#"{"z":7,"m":2,"a":5,"y":4,"b":6}"#
+    );
+}
+
+/// `wraps` nested arrays around `null`.
+fn nest(wraps: usize) -> Value {
+    (0..wraps).fold(Value::Null, |inner, _| Value::Array(vec![inner]))
+}
+
+#[test]
+fn a_document_or_a_patch_that_is_too_deep_is_refused() {
+    let empty = Value::Object(Vec::new().into());
+    assert_eq!(apply(&empty, &nest(MAX_DEPTH)), Ok(nest(MAX_DEPTH)));
+    assert_eq!(apply(&empty, &nest(MAX_DEPTH + 1)), Err(MergeError { why: "patch is too deep" }));
+    assert_eq!(apply(&nest(MAX_DEPTH + 1), &empty), Err(MergeError { why: "document is too deep" }));
+}
+
+#[test]
+fn a_result_that_is_too_large_is_refused() {
+    let half = |key: &str| Value::Object(vec![(key.to_string(), Value::String("x".repeat(MAX_BYTES / 2 + 1)))].into());
+    assert_eq!(apply(&half("a"), &half("b")), Err(MergeError { why: "result is too large" }));
+    // The same key replaces the string, so the result is no larger.
+    assert_eq!(apply(&half("a"), &half("a")), Ok(half("a")));
+}

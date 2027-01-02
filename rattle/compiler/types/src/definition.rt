@@ -496,6 +496,8 @@ impl Definition {
         self.keeps_invariants = true;
     }
 
+    /// Replaces the ghost parameters that its `impl Owns` declares, or the ones collected from the
+    /// types its fields name. See `Definition::ghost_parameters`.
     pub fn set_ghost_parameters(&mut self, parameters: Vec<GhostParameter>)
         ensures {
             (self.new.variants ≡ self.old.variants)
@@ -511,6 +513,8 @@ impl Definition {
         self.has_destructor
     }
 
+    /// Records that its `Drop` impl has a body of its own or belongs to a Rust type, so no pattern
+    /// can take a value apart.
     pub fn note_destructor(&mut self)
         ensures {
             (self.new.variants ≡ self.old.variants)
@@ -521,6 +525,8 @@ impl Definition {
         self.has_destructor = true;
     }
 
+    /// Sets how proofs see the type. Callers raise it to the strongest of its current view and the
+    /// view its `Model` or `Owns` impl calls for.
     pub fn set_proof_view(&mut self, proof_view: ProofView)
         ensures {
             (self.new.variants ≡ self.old.variants)
@@ -548,12 +554,17 @@ impl Definition {
         None
     }
 
+    /// The marker traits (`Send`, `Sync`, `Unpin`, `Unconditional`) that its fields or a promise
+    /// give it, one rule per marker, with the conditions its arguments must meet (empty when none).
+    /// See `Definition::marker_conditions`.
     pub fn markers(&self) -> &[MarkerRule]
         ensures { result.now ≡ self.now.markers }
     {
         self.markers.as_slice()
     }
 
+    /// Adds a rule for one marker trait with the conditions its arguments must meet. It does not
+    /// check whether the marker is already listed.
     pub fn add_marker(&mut self, marker: ItemId, conditions: Vec<(u32, ItemId)>)
         ensures {
             (self.new.variants ≡ self.old.variants)
@@ -564,6 +575,8 @@ impl Definition {
         self.markers.push((marker, List::from_vec(conditions)));
     }
 
+    /// Returns a copy with the given variants and bounds, keeping everything else as it is,
+    /// including its discriminants.
     pub(crate) fn with_types(&self, variants: Vec<Variant>, bounds: Vec<Ty>) -> Self
         ensures {
             (result.variants ≡ variants)
@@ -577,6 +590,8 @@ impl Definition {
         copy
     }
 
+    /// Replaces the variance of each parameter: one for each lifetime, then one for each other
+    /// parameter.
     pub fn set_variances(&mut self, variances: Vec<Variance>)
         ensures {
             (self.new.variants ≡ self.old.variants)
@@ -587,6 +602,8 @@ impl Definition {
         self.variances = List::from_vec(variances);
     }
 
+    /// Sets whether the type has a written `Drop` impl (or is a foreign type that lists `Drop`),
+    /// and for each parameter what dropping a value does with it.
     pub fn set_drop(&mut self, is_written: bool, uses: Vec<DropUse>)
         ensures {
             (self.new.variants ≡ self.old.variants)
@@ -701,6 +718,8 @@ impl Encode for ProofView {
     }
 }
 
+/// How a parameter varies in subtyping: a covariant one lets a longer lifetime replace a shorter
+/// one, a contravariant one the reverse, and an invariant one only the same lifetime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variance {
     Covariant,
@@ -762,6 +781,8 @@ impl Encode for DropUse {
     }
 }
 
+/// One variant of an enum, or the single variant of a struct: its name, shape, fields, and where
+/// code may rely on its having no more fields.
 #[derive(Drop, PartialEq)]
 pub struct Variant {
     name: Name,
@@ -792,6 +813,10 @@ impl Clone for Variant {
 }
 
 impl Variant {
+    /// Creates a variant with the given name, shape, and fields.
+    ///
+    /// The variant starts as not the default and as complete in every visibility. `has_hidden_fields`
+    /// records whether some fields are hidden from other crates.
     pub fn new(name: Name, form: Form, fields: Vec<Field>, has_hidden_fields: bool) -> Self
         ensures { result.fields ≡ fields }
     {
@@ -805,6 +830,7 @@ impl Variant {
         }
     }
 
+    /// The variant's name.
     pub fn name(&self) -> &str {
         self.name.as_str()
     }
@@ -815,6 +841,7 @@ impl Variant {
         matches!(self.fields().last(), Some(field) if field.name() == UNION_ROOM)
     }
 
+    /// The shape of this variant's body.
     pub fn form(&self) -> Form {
         self.form
     }
@@ -848,6 +875,7 @@ impl Variant {
         self.is_default
     }
 
+    /// Marks this variant as the `#[default]` choice.
     pub fn mark_default(&mut self)
         ensures { self.new.fields ≡ self.old.fields }
     {
@@ -859,6 +887,7 @@ impl Variant {
         self.complete_in
     }
 
+    /// Returns this variant with the given visibility as the place where code may rely on there being no more fields.
     pub fn with_complete_in(mut self, complete_in: Visibility) -> Self
         ensures { result.fields ≡ self.fields }
     {
@@ -895,6 +924,7 @@ impl Encode for Variant {
     }
 }
 
+/// The shape of a struct or enum-variant body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
     Unit,
@@ -925,6 +955,7 @@ impl Encode for Form {
     }
 }
 
+/// A field of a struct or enum variant, including its stored type and source metadata.
 #[derive(Drop, PartialEq)]
 pub struct Field {
     name: Name,
@@ -953,6 +984,7 @@ impl Clone for Field {
 }
 
 impl Field {
+    /// Creates a field with its name, stored position, visibility, pinned flag, and stored type.
     pub fn new(name: Name, position: u32, visibility: Visibility, is_pinned: bool, ty: Ty) -> Self
         ensures { result.ty ≡ ty }
     {
@@ -975,16 +1007,21 @@ impl Field {
         self.position
     }
 
+    /// The field's visibility, such as public or restricted to a module and its descendants.
     pub fn visibility(&self) -> Visibility {
         self.visibility
     }
 
+    /// Whether this field is pinned and must not be moved after the containing value is pinned.
     pub fn is_pinned(&self) -> bool
         ensures { result ≡ self.now.is_pinned }
     {
         self.is_pinned
     }
 
+    /// This is the type the resolver stored, which can differ from the written one. In a
+    /// `#[repr(packed)]` struct, a field aligned to more than the limit is wrapped in `core`'s
+    /// `Moved`. In a union, each written field is a `[T; 0]`, and a last field is the room they share.
     #[total]
     pub fn ty(&self) -> Ty
         ensures { result ≡ self.now.ty }
@@ -992,6 +1029,8 @@ impl Field {
         self.ty
     }
 
+    /// Whether the field is `pub`, so code outside its module can see it. Enum variant fields are
+    /// always public.
     pub fn is_public(&self) -> bool {
         self.visibility == Visibility::Public
     }

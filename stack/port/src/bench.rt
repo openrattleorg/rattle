@@ -1,0 +1,160 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure statistical summary and noise policy for interleaved A/B timings.
+
+/// Summary statistics for a single series of durations in nanoseconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    pub samples: usize,
+    pub min_ns: u64,
+    pub median_ns: u64,
+    pub p95_ns: u64,
+    pub mean_ns: f64,
+    pub cv_pct: f64,
+}
+
+/// Thresholds deciding when an A/B comparison exceeds measurement noise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoisePolicy {
+    pub min_samples: usize,
+    pub max_cv_pct: f64,
+    pub min_gain_pct: f64,
+}
+
+impl NoisePolicy {
+    /// Returns the default noise policy requiring 5 samples, CV <= 10%, and >= 5% delta.
+    pub fn strict() -> NoisePolicy {
+        NoisePolicy {
+            min_samples: 5,
+            max_cv_pct: 10.0,
+            min_gain_pct: 5.0,
+        }
+    }
+}
+
+/// Verdict of comparing a candidate series against a baseline series.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Faster,
+    Slower,
+    Inconclusive,
+}
+
+/// Result of comparing baseline vs candidate timing summaries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Comparison {
+    pub baseline: Summary,
+    pub candidate: Summary,
+    /// `baseline.median_ns / candidate.median_ns`. Values > 1.0 are faster.
+    pub speedup: f64,
+    pub verdict: Verdict,
+    pub reason: String,
+}
+
+/// Summarizes non-empty timing samples (nanoseconds).
+pub fn summarize(samples_ns: &[u64]) -> Result<Summary, String> {
+    if samples_ns.is_empty() {
+        return Err("timing sample list is empty".to_string());
+    }
+    let mut sorted = samples_ns.to_vec();
+    sorted.sort();
+    let n = sorted.len();
+    let min_ns = sorted.first().copied().unwrap_or(0);
+    let median_ns = if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        let a = sorted[n / 2 - 1];
+        let b = sorted[n / 2];
+        a / 2 + b / 2 + (a & b & 1)
+    };
+    let p95_index = (((n as u64) * 95 + 99) / 100).saturating_sub(1) as usize;
+    let p95_ns = sorted.get(p95_index.min(n - 1)).copied().unwrap_or(0);
+
+    let sum: f64 = sorted.iter().map(|v| *v as f64).sum();
+    let mean_ns = sum / (n as f64);
+    let variance: f64 = sorted
+        .iter()
+        .map(|v| {
+            let d = (*v as f64) - mean_ns;
+            d * d
+        })
+        .sum::<f64>()
+        / (n as f64);
+    let cv_pct = if mean_ns > 0.0 {
+        (variance.sqrt() / mean_ns) * 100.0
+    } else {
+        0.0
+    };
+
+    Ok(Summary {
+        samples: n,
+        min_ns,
+        median_ns,
+        p95_ns,
+        mean_ns,
+        cv_pct,
+    })
+}
+
+/// Compares baseline and candidate timings using `policy` to filter noise.
+pub fn compare(baseline_ns: &[u64], candidate_ns: &[u64], policy: NoisePolicy) -> Result<Comparison, String> {
+    let baseline = summarize(baseline_ns)?;
+    let candidate = summarize(candidate_ns)?;
+    let speedup = if candidate.median_ns > 0 {
+        (baseline.median_ns as f64) / (candidate.median_ns as f64)
+    } else {
+        0.0
+    };
+
+    let (verdict, reason) = if !policy.max_cv_pct.is_finite()
+        || policy.max_cv_pct < 0.0
+        || !policy.min_gain_pct.is_finite()
+        || policy.min_gain_pct < 0.0
+    {
+        (
+            Verdict::Inconclusive,
+            "noise policy thresholds must be finite and nonnegative".to_string(),
+        )
+    } else if baseline.samples < policy.min_samples || candidate.samples < policy.min_samples {
+        (
+            Verdict::Inconclusive,
+            format!("need at least {} samples on each side", policy.min_samples),
+        )
+    } else if !(baseline.cv_pct <= policy.max_cv_pct && candidate.cv_pct <= policy.max_cv_pct) {
+        (
+            Verdict::Inconclusive,
+            format!("CV% exceeds noise limit {:.1}%", policy.max_cv_pct),
+        )
+    } else if baseline.median_ns == 0 || candidate.median_ns == 0 {
+        (
+            Verdict::Inconclusive,
+            "zero median duration cannot establish a ratio".to_string(),
+        )
+    } else {
+        let base_f = baseline.median_ns as f64;
+        let cand_f = candidate.median_ns as f64;
+        let gain_pct = (base_f - cand_f) * 100.0 / base_f;
+        let faster_by = (base_f - cand_f) * 100.0;
+        let slower_by = (cand_f - base_f) * 100.0;
+        let need = base_f * policy.min_gain_pct;
+        if faster_by > 0.0 && faster_by >= need {
+            (Verdict::Faster, format!("median improved by {gain_pct:.1}%"))
+        } else if slower_by > 0.0 && slower_by >= need {
+            (Verdict::Slower, format!("median regressed by {:.1}%", -gain_pct))
+        } else {
+            (
+                Verdict::Inconclusive,
+                format!("delta {gain_pct:.1}% is inside noise margin {:.1}%", policy.min_gain_pct),
+            )
+        }
+    };
+
+    Ok(Comparison {
+        baseline,
+        candidate,
+        speedup,
+        verdict,
+        reason,
+    })
+}

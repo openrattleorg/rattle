@@ -3,7 +3,7 @@
 
 //! Reads: the facts about items on which a task rests, for the cache. Outside `globals` an item is seen through the getters
 //! below, through the rows of shape.rs and through need.rs, and each of them notes what it shows. Left unnoted are:
-//! - `def_id`, `outer_id`, `con_place`, `greatest`, `is_loaded`: ids, and where they lie; no fact about an item.
+//! - `def_id`, `outer_id`, `con_place`, `greatest`: ids, and where they lie; no fact about an item.
 //! - that a definition has a body or is to get one (`is_an_axiom`, which notes the interface): a call stays folded whether a
 //!   body is there or not. To be told that there is none is a read of the body.
 //! - `reference`: the node is built, not looked into; whoever is given the term reads what it names.
@@ -297,10 +297,6 @@ impl<'h> Machine<'h> {
 
     pub(super) fn opened(&self, d: DefId) {
         self.reads.note(Read::Body, d.0);
-    }
-
-    pub fn is_loaded(&self, d: DefId) -> bool {
-        self.g.loaded(d.0).is_some()
     }
 
     /// The flag that a value of this item takes.

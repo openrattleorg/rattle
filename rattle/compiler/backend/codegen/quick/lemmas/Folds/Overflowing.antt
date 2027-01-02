@@ -4,17 +4,20 @@
 -- Tests for an overflow, as the builder folds them.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.flat.specs.Lemmas.Folds.Arithmetic use low_number, number_fits, was_alu
+from Rattle.flat.specs.Adding use ideal, the_word
+from Rattle.flat.specs.Lemmas.Folds.Arithmetic use is_alu, low_number, number_fits, was_alu
 from Rattle.flat.specs.Lemmas.Folds.Extracting use Serves, was_extend
 from Rattle.flat.specs.Lemmas.Folds.Keeping use is_constant
 from Rattle.flat.specs.Lemmas.Folds.Numbers use four_or_eight
 from Rattle.flat.specs.Lemmas.Folds.Testing use
-    ComparesWords, comparing, is_of_words, number_of_constant, tested, tests_alike, the_test,
-    was_compare, was_of_words
-from Rattle.flat.specs.Internal.Operating.Overflow use IsAluOf, IsUnder, TellsOverflow
+    ComparesWords, comparing, is_compare, is_of_words, number_of_constant, tested, tests_alike,
+    the_test, was_compare, was_of_words
+from Rattle.flat.specs.Internal.Operating.Overflow use
+    IsAluOf, IsOpposite, IsUnder, TellsCarry, TellsOverflow
 from Rattle.flat.specs.Parts use answer
 from Rattle.flat.specs.View use program_of
-from Rattle.flat.types use builder-Builder as Builder, fold-overflow-Difference as Difference
+from Rattle.flat.types use
+    builder-Builder as Builder, fold-overflow-Difference as Difference, fold-overflow-Sum as Sum
 from Rattle.flat_ir.specs.Lemmas.Conditions use is_test, lt_z-swapped
 from Rattle.flat_ir.specs.Lemmas.Numbers use by_width
 from Rattle.flat_ir.specs.Meaning use State, compares_floats, float, is_as
@@ -24,11 +27,13 @@ from Rattle.flat_ir.specs.Program use Program, op_at
 from Rattle.flat_ir.specs.Words use number_in, unknown
 from Rattle.flat_ir.types use Kind, Op
 from Rattle.flat_rules.specs.Lemmas.Bytes use in_widened
-from Rattle.flat_rules.specs.Lemmas.Giving use At, Scene
+from Rattle.flat_rules.specs.Lemmas.Giving use At, Scene, yields_then
 from Rattle.flat_rules.specs.Lemmas.Operands use
-    has_operands, is_same_op, number_at, pure_result, value_of_word, word_at
+    has_operands, is_earlier, is_same_op, number_at, number_found, pure_result, same_number,
+    value_of_word, word_at
+from Rattle.flat_rules.specs.Lemmas.Pointing use same_word
 from Rattle.flat_rules.specs.Lemmas.Words use exactly_spelled, number_in-pointing, spells_number
-from Rattle.flat_stages.specs.Building use HasValue
+from Rattle.flat_stages.specs.Building use HasValue, Reading, Yields, result_of
 from Rattle.mid.specs.Ops use bin, compare
 from Rattle.mid.types use BinOp
 from RattleFunction.Proofs.Blocks use by_test
@@ -37,7 +42,8 @@ from RattleLanguage.Options use only_if
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLemmas.Integers use ltb_by_signs
 from RattleLemmas.Widths use of_bool, to_ℤ
-from native.Bool use eqb
+from native.Bool use eqb, ltb
+from native.Bits use bit_not_of_lt, bit_xor-two-pow-sub-one
 from native.Nat use mod-eq_of_lt, zero-mod
 from std.Bool use Bool, beq, not, true, ◌&&◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -378,3 +384,201 @@ tests_overflow b condition width back sign x d (has_back, has_sign) shape equali
                     order.is_more is_by shape.computes)))
               (rw (is_left, is_right) at words.is_so));
       })
+
+-- ## The carry of an unsigned sum
+
+is_above : (width from by : ℕ)
+    → (width ≡ 4) ⊎ (width ≡ 8)
+    → (from < 256 ^ width) × (by < 256 ^ width)
+    → ltb ((from + by) % 256 ^ width) by ≡ ltb (256 ^ width - 1 - by) from
+is_above _ _ _ (inl four) small = rw four (grind_qf only (rw four at small))
+is_above _ _ _ (inr eight) small = rw eight (grind_qf only (rw eight at small))
+
+low_add : (width from by : ℕ)
+    → (width ≡ 4) ⊎ (width ≡ 8)
+    → bin BinOp.Add (width_of width) from by % 256 ^ width ≡ (from + by) % 256 ^ width
+unfolding bin
+low_add _ _ _ (inl four) = rw four (omega only)
+low_add _ _ _ (inr eight) = rw eight (omega only)
+
+flips : (width by ones : ℕ)
+    → (width ≡ 4) ⊎ (width ≡ 8)
+    → by < 256 ^ width
+    → ones ≡ 256 ^ width - 1
+    → bin BinOp.Xor (width_of width) by ones % 256 ^ width ≡ 256 ^ width - 1 - by
+unfolding bin
+flips _ by _ (inl four) small same =
+    let low = rw four at small in
+    let cut : by % 2 ^ 32 ≡ by = mod-eq_of_lt low in
+    let flipped = rw cut at (bit_xor-two-pow-sub-one 32 by ∙ bit_not_of_lt 32 by low) in
+    rw (same, four) (rw flipped (mod-eq_of_lt (omega only)))
+flips _ by _ (inr eight) small same =
+    let low = rw eight at small in
+    let cut : by % 2 ^ 64 ≡ by = mod-eq_of_lt low in
+    let flipped = rw cut at (bit_xor-two-pow-sub-one 64 by ∙ bit_not_of_lt 64 by low) in
+    rw (same, eight) (rw flipped (mod-eq_of_lt (omega only)))
+
+mod _ {it : Scene} {b : Builder} {now : State} (here : At it (program_of b) now) where
+  -- An operator on words gives no float.
+  no_float : (index : ℕ)
+      → HasValue (program_of b) index × ((op_at (program_of b) index).kind ≡ Kind.Alu)
+      → (op_at it.whole index).class ≤ 8
+  no_float index (has, kind) =
+      let same = is_same_op it here index has in
+      let sides = it.is_shaped.sides_are_right index in
+      rw same (grind_qf only (rw (same, kind) at sides))
+
+  was_opposite : (value width by n : ℕ)
+      → HasValue (program_of b) value
+      → IsOpposite b value width by
+      → (width ≡ 4) ⊎ (width ≡ 8)
+      → number_at it now width value ≡ some n
+      → (own : ℕ) × (number_at it now width by ≡ some own) × (n ≡ 256 ^ width - 1 - own)
+  was_opposite value width by n has is wide found =
+      let op = op_at (program_of b) value in
+      let (own, is_word, is_number) = bind_found (word_at it now value) (number_in width) found in
+      let (other, first, ones, is_operator, reads, same) =
+        was_alu it now op is.kind.0 own (
+          pure_result it here value has own (rw is.kind.0) (value_of_word it now value own is_word))
+        in
+      let is_it : other ≡ BinOp.Xor =
+        some-injective _ _ (sym is_operator ∙ ap alu_of is.kind.1) in
+      let has_first = rw (is.kind.2, is.operand) at reads.has_left in
+      let has_ones = rw is.kind.2 at reads.has_right in
+      let sized : (is_width width ≡ true) × (width ≤ 8) = grind_qf only wide in
+      let whole : ones ≡ 256 ^ width - 1 =
+        number_of_constant here width op.b _ ones
+          (is_constant b op.b _ (has_operands (program_of b) value has (rw is.kind.0)).1 is.is_mask)
+          sized.0 has_ones
+        ∙ elim wide [ inl four ↦ rw four refl | inr eight ↦ rw eight refl ] in
+      (first, has_first,
+        some-injective _ _ (
+            sym is_number ∙ ap (number_in width) (rw is_it at same) ∙ number_in-pointing width _ _)
+          ∙ ap (λ own. bin BinOp.Xor (width_of own) first ones % 256 ^ width) is.kind.2
+          ∙ flips width first ones wide (number_fits it now width by first has_first) whole)
+
+-- What the test for a carry adds and compares.
+record Adds (it : Scene) (now : State) (width : ℕ) (sum : Sum) (holds : Bool) : Type 0 where
+  from : ℕ
+  by : ℕ
+  has_from : number_at it now width sum.from ≡ some from
+  has_by : number_at it now width sum.by ≡ some by
+  is_so : words_test sum.condition (width_of width) ((from + by) % 256 ^ width) by ≡ some holds
+
+mod _ (b : Builder) (condition width left right : ℕ) (sum : Sum)
+    (has : HasValue (program_of b) left × HasValue (program_of b) right)
+    (tells : TellsCarry b condition width left right sum) where
+  abbrev own : Program
+  own = program_of b
+
+  pub adds_there : HasValue own sum.from × HasValue own sum.by
+  adds_there = elim tells.sides [
+    | inl (from, is, _) ↦
+        (rw from has.0, rw is.operand at (has_operands own right has.1 (rw is.kind.0)).0)
+    | inr (from, is, _) ↦
+        (rw from has.1, rw is.operand at (has_operands own left has.0 (rw is.kind.0)).0)
+  ]
+
+  mod _ {it : Scene} {now : State} (here : At it own now) where
+    no_float_at : (index n : ℕ)
+        → HasValue own index × ((op_at own index).kind ≡ Kind.Alu)
+        → ¬ (float it.whole it.placement now width index ≡ some n)
+    no_float_at index n is found =
+        let class = no_float {b = b} here index is in
+        let valid = is_as it.whole it.placement true index && is_wide width in
+        let (_, is_valid, rest) = bind_found (only_if valid tt) _ found in
+        let (as_float, wide) : (is_as it.whole it.placement true index ≡ true)
+            × (is_wide width ≡ true) =
+          grind_qf only (only_if_found valid tt is_valid).0 in
+        by_test (eqb index 0)
+          (λ first.
+            let (_, is_known, _) =
+              (spells_number width n unknown (rw first at rest)).0 0 (grind_qf only wide) in
+            cc only is_known)
+          λ later. grind_qf only (class, rw later at as_float)
+
+    asks_so : (holds : Bool) (opposite one other : ℕ)
+        → (width ≡ 4) ⊎ (width ≡ 8)
+        → HasValue own opposite × IsOpposite b opposite width sum.by
+        → number_at it now width sum.from ≡ some one
+        → number_at it now width opposite ≡ some other
+        → ((by : ℕ)
+            → ltb ((one + by) % 256 ^ width) by ≡ ltb other one
+            → words_test sum.condition (width_of width) ((one + by) % 256 ^ width) by ≡ some holds)
+        → Adds it now width sum holds
+    asks_so holds opposite one other wide (there, is) has_one has_other so =
+        let (by, has_by, same) =
+          was_opposite {b = b} here opposite width sum.by other there is wide has_other in
+        let fits = number_fits it now width in
+        record {
+          from = one;
+          by = by;
+          has_from = has_one;
+          has_by = has_by;
+          is_so = so by (rw same (is_above width one by wide (fits _ _ has_one, fits _ _ has_by)));
+        }
+
+    asks : (holds : Bool)
+        → tested it now (comparing condition width left right) ≡ some holds
+        → ((width ≡ 4) ⊎ (width ≡ 8)) × Adds it now width sum holds
+    unfolding compare
+    asks holds found =
+        let op = comparing condition width left right in
+        by_test (compares_floats it.whole it.placement op)
+          (λ floats.
+            let read_float = float it.whole it.placement now width in
+            let (first, has_left, more) = bind_found (read_float left) _ (rw floats at found) in
+            let (second, has_right, _) = bind_found (read_float right) _ more in
+            absurd (elim tells.sides [
+              | inl (_, is, _) ↦ no_float_at right second (has.1, is.kind.0) has_right
+              | inr (_, is, _) ↦ no_float_at left first (has.0, is.kind.0) has_left
+            ]))
+          λ plainly.
+            let words = was_of_words it now op holds plainly found in
+            let wide : (width ≡ 4) ⊎ (width ≡ 8) = grind_qf only (words.is_width, tells.is_wide) in
+            (wide, elim tells.sides [
+              | inl (from, is, conditions) ↦
+                  asks_so holds right words.left words.right wide (has.1, is)
+                    (rw from words.has_left) words.has_right
+                    λ _ above. elim conditions [
+                      | inl (old, new) ↦ rw new (grind_qf only (above, rw old at words.is_so))
+                      | inr (old, new) ↦ rw new (grind_qf only (above, rw old at words.is_so))
+                    ]
+              | inr (from, is, conditions) ↦
+                  asks_so holds left words.right words.left wide (has.0, is)
+                    (rw from words.has_right) words.has_left
+                    λ _ above. elim conditions [
+                      | inl (old, new) ↦ rw new (grind_qf only (above, rw old at words.is_so))
+                      | inr (old, new) ↦ rw new (grind_qf only (above, rw old at words.is_so))
+                    ]
+            ])
+
+  pub tests_carry : {middle new : Program} {given : Reading} (made : ℕ)
+      → Yields own middle (the_word made)
+          (result_of (ideal Kind.Alu width 0 sum.from sum.by 0))
+      → Yields middle new given (the_test sum.condition width made sum.by)
+      → Yields own new given (the_test condition width left right)
+  tests_carry made sums compares = yields_then _ sums compares λ it now less here is_wanted.
+      let wanted = comparing condition width left right in
+      let (holds, has_answer, is_less) = was_compare it now wanted less refl is_wanted in
+      let (wide, adds) = asks here holds has_answer in
+      let sized : (is_width width ≡ true) × (is_wide width ≡ true) × (width ≤ 8) =
+        grind_qf only wide in
+      let op = ideal Kind.Alu width 0 sum.from sum.by 0 in
+      let bits = bin BinOp.Add (width_of width) adds.from adds.by in
+      (_,
+        is_alu it now op refl BinOp.Add adds.from adds.by refl
+          (record { is_wide = sized.1; has_left = adds.has_from; has_right = adds.has_by }),
+        λ later found _ more is_found covers. (_,
+          is_compare it later (comparing sum.condition width made sum.by) holds refl (
+            is_of_words it later (comparing sum.condition width made sum.by) holds (record {
+              left = bits % 256 ^ width;
+              right = adds.by;
+              is_width = sized.0;
+              has_left = number_found it later made width _ bits found sized.2 is_found covers;
+              has_right =
+                  same_number it more sum.by (is_earlier it here sum.by adds_there.1) width
+                  ∙ adds.has_by;
+              is_so = rw (low_add width adds.from adds.by wide) adds.is_so;
+            })),
+          rw is_less (same_word _)))

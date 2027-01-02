@@ -1,0 +1,445 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A file that is replaced whole: written beside the old one, flushed, renamed over it, and the
+-- folder flushed. After a crash at any point a read gives the old bytes or the new ones.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌
+from RattleDisk.Disk use
+    Action, AfterCrash, AtEveryPoint, Bytes, Disk, File, Folder, Kept, Name, Names, Survives, act,
+    changed, content, create, created, file_at, names_of, overwrite, read, read_in, rename,
+    rename_in, run, same, settled, sync_file, sync_folder, with_change, with_file, with_folder,
+    write
+from RattleDisk.Lemmas use all_is_kept, one_after_another, run_both, same_itself, settled_survives
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use drop_of_length-le, length, length-append, replicate, take-length
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, flatten, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The program
+
+abbrev pub writes : (file at : ℕ) (pieces : List Bytes) → List Action
+writes file at [] = []
+writes file at (piece ∷ rest) = write file at piece ∷ writes file (at + length piece) rest
+
+-- `file` is what `create` opens.
+abbrev pub replace : (folder : ℕ) (name partial : Name) (file : ℕ) → List Bytes → List Action
+replace folder name partial file pieces =
+    create folder partial ∷ writes file 0 pieces
+    ++ [ sync_file file, rename folder partial name, sync_folder folder ]
+
+-- ---- What it keeps
+
+-- The file is there with these bytes, or isn't there, and a crash can't change that.
+abbrev pub Matches : (ℕ → File) → Option ℕ → Option Bytes → Type 0
+Matches files none value = value ≡ none
+Matches files (some n) value = (bytes : Bytes) × (files n ≡ settled bytes) × (value ≡ some bytes)
+
+pub record HoldsIn (name partial : Name) (value : Option Bytes) (files : ℕ → File) (folder : Folder)
+    (next : ℕ) : Type 0 where
+  pub file : Option ℕ
+  pub stays : (left : Names) → Kept folder.synced folder.later left → left name ≡ file
+  pub used : (n : ℕ) → file ≡ some n → n < next
+  -- The partial file is another one, so to write it does no harm.
+  pub apart : (left : Names)
+      → Kept folder.synced folder.later left
+      → (n : ℕ) → left partial ≡ some n
+      → (n < next) × (file ≢ some n)
+  pub matches : Matches files file value
+
+abbrev pub Holds : (folder : ℕ) (name partial : Name) → Option Bytes → Disk → Type 0
+Holds folder name partial value disk =
+    HoldsIn name partial value disk.files (disk.folders folder) disk.next
+
+-- `OldOrNew` of a disk after a crash.
+abbrev pub OldOrNew : (folder : ℕ) (name partial : Name) (old new : Option Bytes) → Disk → Type 0
+OldOrNew folder name partial old new disk =
+    Holds folder name partial old disk ⊎ Holds folder name partial new disk
+
+-- ---- Places in a disk
+
+pub eqb_itself : (n : ℕ) → eqb n n ≡ true
+eqb_itself n = (eqb-eq-true_iff n n).1 refl
+
+eqb_apart : {m n : ℕ} → m ≢ n → eqb m n ≡ false
+eqb_apart {m} {n} it = (eqb-eq-false_iff m n).1 it
+
+pub folder_there :
+    (disk : Disk) (n : ℕ) (folder : Folder) → (with_folder disk n folder).folders n ≡ folder
+folder_there disk n folder = rw (eqb_itself n) refl
+
+pub file_there : (disk : Disk) (n : ℕ) (file : File) → (with_file disk n file).files n ≡ file
+file_there disk n file = rw (eqb_itself n) refl
+
+-- ---- Each step
+
+mod _ (name partial : Name) (partial_isnt_name : same partial name ≡ false)
+    (name_isnt_partial : same name partial ≡ false) where
+  matches_elsewhere :
+      {files : ℕ → File} {file : Option ℕ} {value : Option Bytes} (n : ℕ) (it : File)
+      → file ≢ some n
+      → Matches files file value
+      → Matches (λ other. cond (eqb n other) it (files other)) file value
+  matches_elsewhere {file = none} n it other matches = matches
+  matches_elsewhere {files} {file = some m} n it other matches =
+      (matches.0, rw (eqb_apart {m = n} {n = m} λ e. other (ap some (sym e))) matches.1, matches.2)
+
+  -- Any change of the partial file.
+  pub writes_apart :
+      {files : ℕ → File} {folder : Folder} {next : ℕ} {value : Option Bytes} (n : ℕ) (it : File)
+      → names_of folder partial ≡ some n
+      → HoldsIn name partial value files folder next
+      → HoldsIn name partial value (λ other. cond (eqb n other) it (files other)) folder next
+  writes_apart {folder} n it here holds = record {
+    file = holds.file;
+    stays = holds.stays;
+    used = holds.used;
+    apart = holds.apart;
+    matches =
+        matches_elsewhere n it
+          (holds.apart (names_of folder) (all_is_kept folder.synced folder.later) n here).1
+          holds.matches;
+  }
+
+  -- A new file of the partial name.
+  makes_apart : {files : ℕ → File} {folder : Folder} {next : ℕ} {value : Option Bytes}
+      → HoldsIn name partial value files folder next
+      → HoldsIn name partial value
+          (λ other. cond (eqb next other) (settled []) (files other))
+          (record folder { later = [ (partial, some next) ] ∷ folder.later })
+          (suc next)
+  makes_apart {files} {folder} {next} {value} holds = record {
+    file = holds.file;
+    stays = λ left kept. stays left kept.0 kept.1 kept.2;
+    used = λ n e. omega (holds.used n e);
+    apart = λ left kept. apart left kept.0 kept.1 kept.2;
+    matches =
+        matches_elsewhere next (settled []) (λ e. absurd (omega (holds.used next e))) holds.matches;
+  }
+    where
+      stays : (left before : Names)
+          → Kept folder.synced folder.later before
+          → (left ≡ with_change [ (partial, some next) ] before) ⊎ (left ≡ before)
+          → left name ≡ holds.file
+      stays left before kept (inl e) = rw (e, partial_isnt_name) (holds.stays before kept)
+      stays left before kept (inr e) = rw e (holds.stays before kept)
+
+      apart : (left before : Names)
+          → Kept folder.synced folder.later before
+          → (left ≡ with_change [ (partial, some next) ] before) ⊎ (left ≡ before)
+          → (n : ℕ) → left partial ≡ some n
+          → (n < suc next) × (holds.file ≢ some n)
+      apart left before kept (inl e) n here =
+          let is_next : next ≡ n =
+            some-injective _ _ (sym (rw (e, same_itself partial) refl) ∙ here) in
+          (omega is_next, λ there. absurd (omega (holds.used n there, is_next)))
+      apart left before kept (inr e) n here =
+          let it : (n < next) × (holds.file ≢ some n) =
+            holds.apart before kept n (sym (ap (λ names. names partial) e) ∙ here) in
+          (omega it.0, it.1)
+
+  -- The folder after a rename of the partial file.
+  pub renamed : (folder : Folder) (n : ℕ)
+      → names_of folder partial ≡ some n
+      → rename_in folder partial name
+        ≡ record folder { later = [ (partial, none), (name, some n) ] ∷ folder.later }
+  renamed folder n here = rw here refl
+
+  -- What the names are once they are settled.
+  settled_holds :
+      {files : ℕ → File} {next : ℕ} (names : Names) (file : Option ℕ) (value : Option Bytes)
+      → names name ≡ file
+      → ((n : ℕ) → file ≡ some n → n < next)
+      → ((n : ℕ) → names partial ≡ some n → (n < next) × (file ≢ some n))
+      → Matches files file value
+      → HoldsIn name partial value files (record { synced = names; later = [] }) next
+  settled_holds names file value here used apart matches = record {
+    file = file;
+    stays = λ left kept. rw kept here;
+    used = used;
+    apart = λ left kept n e. apart n (sym (ap (λ it. it partial) kept) ∙ e);
+    matches = matches;
+  }
+
+  none_isnt_some : {n : ℕ} → Path (Option ℕ) none (some n) → ⊥
+  none_isnt_some e = subst (λ it. elim it [ none ↦ Unit {0} | some _ ↦ ⊥ ]) e tt
+
+  -- After the rename and an `fsync` of the folder, only the new file is left.
+  renamed_holds : {files : ℕ → File} {next : ℕ} (before : Names) (n : ℕ) (bytes : Bytes)
+      → n < next
+      → files n ≡ settled bytes
+      → HoldsIn name partial
+          (some bytes)
+          files
+          (record { synced = with_change [ (partial, none), (name, some n) ] before; later = [] })
+          next
+  renamed_holds before n bytes used there =
+      settled_holds _ (some n) (some bytes) (rw (same_itself name) refl)
+        (λ m e. subst (λ it. it < _) (some-injective _ _ e) used)
+        (λ m e.
+          absurd (none_isnt_some (sym (rw (name_isnt_partial, same_itself partial) refl) ∙ e)))
+        (bytes, there, refl)
+
+  -- A crash leaves a settled file as it is.
+  matches_after :
+      {files after : ℕ → File} {file : Option ℕ} {value : Option Bytes} (left_of : ℕ → Bytes)
+      → ((n : ℕ) → Survives (files n) (left_of n))
+      → ((n : ℕ) → after n ≡ settled (left_of n))
+      → Matches files file value
+      → Matches after file value
+  matches_after {file = none} left_of survives are matches = matches
+  matches_after {files} {after} {file = some n} left_of survives are matches =
+      let same_bytes : left_of n ≡ matches.0 =
+        settled_survives (subst (λ it. Survives it (left_of n)) matches.1 (survives n)) in
+      (matches.0, are n ∙ ap settled same_bytes, matches.2)
+
+  mod _ (folder : ℕ) where
+    pub holds_after_a_crash : {value : Option Bytes} (disk : Disk)
+        → Holds folder name partial value disk
+        → AfterCrash (Holds folder name partial value) disk
+    holds_after_a_crash {value} disk holds after crash =
+        subst (λ it. HoldsIn name partial value after.files it after.next)
+          (sym (crash.folders folder))
+          (subst (HoldsIn name partial value after.files _) (sym crash.next) (
+            settled_holds (crash.names folder) holds.file value (holds.stays _ (crash.kept folder))
+              holds.used (holds.apart _ (crash.kept folder))
+              (matches_after crash.left_of crash.survives crash.files holds.matches)))
+
+    -- With the new file flushed, a crash may keep the rename or lose it.
+    pub old_or_new_after_the_rename : {old : Option Bytes} (disk : Disk) (n : ℕ) (bytes : Bytes)
+        → Holds folder name partial old disk
+        → file_at disk folder partial ≡ some n
+        → disk.files n ≡ settled bytes
+        → AfterCrash
+            (OldOrNew folder name partial old (some bytes))
+            (act disk (rename folder partial name))
+    old_or_new_after_the_rename {old} disk n bytes holds here there after crash =
+        let now : Folder = record (disk.folders folder) {
+          later = [ (partial, none), (name, some n) ] ∷ (disk.folders folder).later;
+        } in
+        let kept : Kept now.synced now.later (crash.names folder) =
+          subst (λ it. Kept it.synced it.later (crash.names folder))
+            (folder_there disk folder _ ∙ renamed (disk.folders folder) n here)
+            (crash.kept folder) in
+        go kept.0 kept.1 kept.2
+      where
+        used : n < disk.next
+        used = (holds.apart _ (all_is_kept _ (disk.folders folder).later) n here).0
+
+        go : (before : Names)
+            → Kept (disk.folders folder).synced (disk.folders folder).later before
+            → (crash.names folder ≡ with_change [ (partial, none), (name, some n) ] before)
+              ⊎ (crash.names folder ≡ before)
+            → OldOrNew folder name partial old (some bytes) after
+        go before kept (inl e) =
+            let matches : Matches after.files (some n) (some bytes) =
+              matches_after {files = disk.files} {file = some n} crash.left_of crash.survives
+                crash.files (bytes, there, refl) in
+            inr (
+              rw (crash.folders folder, crash.next, e)
+                (renamed_holds before n bytes used
+                  (matches.1 ∙ ap settled (some-injective _ _ (sym matches.2)))))
+        go before kept (inr e) = inl (
+            rw (crash.folders folder, crash.next, e)
+              (settled_holds before holds.file old (holds.stays before kept) holds.used
+                (holds.apart before kept)
+                (matches_after crash.left_of crash.survives crash.files holds.matches)))
+
+    pub new_after_the_folder : {old : Option Bytes} (disk : Disk) (n : ℕ) (bytes : Bytes)
+        → Holds folder name partial old disk
+        → file_at disk folder partial ≡ some n
+        → disk.files n ≡ settled bytes
+        → Holds folder name partial
+            (some bytes)
+            (run disk [ rename folder partial name, sync_folder folder ])
+    new_after_the_folder disk n bytes holds here there =
+        let after : Disk = act disk (rename folder partial name) in
+        let is : (after.folders folder) ≡ record (disk.folders folder) {
+          later = [ (partial, none), (name, some n) ] ∷ (disk.folders folder).later;
+        } =
+          folder_there disk folder _ ∙ renamed (disk.folders folder) n here in
+        rw (folder_there after folder _, is)
+          (renamed_holds _ n bytes
+            (holds.apart _ (all_is_kept _ (disk.folders folder).later) n here).0 there)
+
+    -- ---- The whole program
+
+    -- While the partial file is written, and has these bytes so far.
+    pub record Writing (value : Option Bytes) (n : ℕ) (so_far : Bytes) (disk : Disk) : Type 0 where
+      pub holds : Holds folder name partial value disk
+      pub here : file_at disk folder partial ≡ some n
+      pub has : content (disk.files n) ≡ so_far
+
+    pub after_create : {value : Option Bytes} (disk : Disk)
+        → Holds folder name partial value disk
+        → Writing value (created disk folder partial) [] (act disk (create folder partial))
+    after_create {value} disk holds = go (file_at disk folder partial) refl
+      where
+        go : (found : Option ℕ)
+            → file_at disk folder partial ≡ found
+            → Writing value (created disk folder partial) [] (act disk (create folder partial))
+        go (some n) e = rw e (record {
+          holds = writes_apart n (changed (disk.files n) []) e holds;
+          here = e;
+          has = ap content (file_there disk n _);
+        })
+        go none e = rw e (record {
+          holds =
+              subst
+                (λ it.
+                  HoldsIn name partial value
+                    (λ other. cond (eqb disk.next other) (settled []) (disk.files other)) it
+                    (suc disk.next))
+                (sym (folder_there disk folder _)) (makes_apart holds);
+          here =
+              ap (λ it. names_of it partial) (folder_there disk folder _)
+              ∙ rw (same_itself partial) refl;
+          has = ap content (file_there disk disk.next (settled []));
+        })
+
+    pub overwrite_at_the_end : (old piece : Bytes) → overwrite old (length old) piece ≡ old ++ piece
+    unfolding replicate
+    overwrite_at_the_end old [] = sym (append-nil old)
+    overwrite_at_the_end old (byte ∷ more) =
+        let piece = byte ∷ more in
+        rw (take-length old, no_gap, drop_of_length-le old {i = length old + length piece} omega,
+            append-nil old)
+          (append-nil (old ++ piece))
+      where
+        nothing : length old - length old ≡ 0
+        nothing = omega
+
+        no_gap : replicate {A = ℕ} (length old - length old) 0 ≡ []
+        no_gap = ap (λ n. replicate {A = ℕ} n 0) nothing
+
+    pub after_write :
+        {value : Option Bytes} (disk : Disk) (n : ℕ) (so_far : Bytes) (at : ℕ) (piece : Bytes)
+        → at ≡ length so_far
+        → Writing value n so_far disk
+        → Writing value n (so_far ++ piece) (act disk (write n at piece))
+    after_write disk n so_far at piece e it = record {
+      holds = writes_apart n _ it.here it.holds;
+      here = it.here;
+      has =
+          ap content (file_there disk n _)
+          ∙ ap (λ old. overwrite old at piece) it.has
+          ∙ ap (λ m. overwrite so_far m piece) e
+          ∙ overwrite_at_the_end so_far piece;
+    }
+
+    -- Nothing that a crash can leave here isn't the old state.
+    old_after_a_crash : {value : Option Bytes} (new : Option Bytes) (disk : Disk)
+        → Holds folder name partial value disk
+        → AfterCrash (OldOrNew folder name partial value new) disk
+    old_after_a_crash new disk holds after crash = inl (holds_after_a_crash disk holds after crash)
+
+    all_writes :
+        {value : Option Bytes} (new : Option Bytes) (disk : Disk) (n : ℕ) (so_far : Bytes) (at : ℕ)
+        (pieces : List Bytes)
+        → at ≡ length so_far
+        → Writing value n so_far disk
+        → AtEveryPoint
+            (AfterCrash (OldOrNew folder name partial value new))
+            disk
+            (writes n at pieces)
+          × Writing value n (so_far ++ flatten pieces) (run disk (writes n at pieces))
+    unfolding flatten
+    all_writes new disk n so_far at [] e it =
+        (old_after_a_crash new disk it.holds, rw (append-nil so_far) it)
+    all_writes {value} new disk n so_far at (piece ∷ rest) e it =
+        let later =
+          all_writes new (act disk (write n at piece)) n (so_far ++ piece) (at + length piece) rest
+            (ap (λ m. m + length piece) e ∙ sym (length-append so_far piece))
+            (after_write disk n so_far at piece e it) in
+        ((old_after_a_crash new disk it.holds, later.0),
+          subst (λ all. Writing value n all (run disk (writes n at (piece ∷ rest))))
+            (append_assoc so_far piece (flatten rest)) later.1)
+
+    pub after_sync : {value : Option Bytes} (disk : Disk) (n : ℕ) (all : Bytes)
+        → Writing value n all disk
+        → (Holds folder name partial value (act disk (sync_file n)))
+          × (file_at (act disk (sync_file n)) folder partial ≡ some n)
+          × ((act disk (sync_file n)).files n ≡ settled all)
+    after_sync disk n all it =
+        (writes_apart n _ it.here it.holds, it.here, file_there disk n _ ∙ ap settled it.has)
+
+    -- Wherever the power is cut, the name then has its old bytes or all of the new ones. The next
+    -- call may start from there, since what it needs holds again.
+    pub replace_is_old_or_new : {old : Option Bytes} (disk : Disk) (pieces : List Bytes)
+        → Holds folder name partial old disk
+        → AtEveryPoint
+            (AfterCrash (OldOrNew folder name partial old (some (flatten pieces))))
+            disk
+            (replace folder name partial (created disk folder partial) pieces)
+    replace_is_old_or_new {old} disk pieces holds =
+        let n : ℕ = created disk folder partial in
+        let opened : Disk = act disk (create folder partial) in
+        let written =
+          all_writes (some (flatten pieces)) opened n [] 0 pieces refl (after_create disk holds) in
+        let full : Disk = run opened (writes n 0 pieces) in
+        let synced : Disk = act full (sync_file n) in
+        let flushed = after_sync full n (flatten pieces) written.1 in
+        (old_after_a_crash _ disk holds,
+          one_after_another _ opened (writes n 0 pieces) _ written.0
+            (old_after_a_crash _ full written.1.holds, (old_after_a_crash _ synced flushed.0,
+              (old_or_new_after_the_rename synced n (flatten pieces) flushed.0 flushed.1 flushed.2,
+              λ after crash. inr (
+                holds_after_a_crash (run synced [ rename folder partial name, sync_folder folder ])
+                  (new_after_the_folder synced n (flatten pieces) flushed.0 flushed.1 flushed.2)
+                  after crash)))))
+
+    -- Once all calls have returned, the new bytes are there, whatever happens later.
+    pub replace_is_durable : {old : Option Bytes} (disk : Disk) (pieces : List Bytes)
+        → Holds folder name partial old disk
+        → Holds folder name partial
+            (some (flatten pieces))
+            (run disk (replace folder name partial (created disk folder partial) pieces))
+    replace_is_durable disk pieces holds =
+        let n : ℕ = created disk folder partial in
+        let opened : Disk = act disk (create folder partial) in
+        let written =
+          all_writes (some (flatten pieces)) opened n [] 0 pieces refl (after_create disk holds) in
+        let full : Disk = run opened (writes n 0 pieces) in
+        let synced : Disk = act full (sync_file n) in
+        let flushed = after_sync full n (flatten pieces) written.1 in
+        rw
+          (run_both opened (writes n 0 pieces)
+            [ sync_file n, rename folder partial name, sync_folder folder ])
+          (new_after_the_folder synced n (flatten pieces) flushed.0 flushed.1 flushed.2)
+
+    -- A program that stops before the rename has changed nothing, however far it came.
+    pub no_rename_no_change : {old : Option Bytes} (disk : Disk) (pieces : List Bytes)
+        → Holds folder name partial old disk
+        → let actions : List Action =
+            create folder partial ∷ writes (created disk folder partial) 0 pieces in
+          AtEveryPoint (AfterCrash (Holds folder name partial old)) disk actions
+          × Holds folder name partial old (run disk actions)
+    no_rename_no_change {old} disk pieces holds =
+        let n : ℕ = created disk folder partial in
+        let opened : Disk = act disk (create folder partial) in
+        let written = all_writes old opened n [] 0 pieces refl (after_create disk holds) in
+        ((holds_after_a_crash disk holds, either opened (writes n 0 pieces) written.0),
+          written.1.holds)
+      where
+        either : (at : Disk) (actions : List Action)
+            → AtEveryPoint (AfterCrash (OldOrNew folder name partial old old)) at actions
+            → AtEveryPoint (AfterCrash (Holds folder name partial old)) at actions
+        either at [] it =
+            λ after crash. elim (it after crash) [ inl holds ↦ holds | inr holds ↦ holds ]
+        either at (action ∷ rest) it =
+            (λ after crash. elim (it.0 after crash) [ inl holds ↦ holds | inr holds ↦ holds ],
+              either (act at action) rest it.1)
+
+    -- What a read gives.
+    pub holds_reads : {value : Option Bytes} (disk : Disk)
+        → Holds folder name partial value disk
+        → read disk folder name ≡ value
+    holds_reads {value} disk holds =
+        rw (holds.stays _ (all_is_kept _ (disk.folders folder).later)) (go holds.file holds.matches)
+      where
+        go : (file : Option ℕ) → Matches disk.files file value → read_in disk.files file ≡ value
+        go none matches = sym matches
+        go (some n) matches = ap (λ it. some (content it)) matches.1 ∙ sym matches.2

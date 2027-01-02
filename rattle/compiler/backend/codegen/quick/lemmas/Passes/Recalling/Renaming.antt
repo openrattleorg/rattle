@@ -1,11 +1,11 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- An earlier load may stand for a later one of the same place.
+-- An earlier load may stand for a later one of the same place, and a sum for the same sum.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from Rattle.flat.specs.Lemmas.Passes.Matching use Alike, IsAt, Near, beside, both_give_up, matches
-from Rattle.flat.specs.Lemmas.Passes.Operands use IsAs
+from Rattle.flat.specs.Lemmas.Passes.Operands use IsAs, same_result
 from Rattle.flat.specs.Lemmas.Passes.Pacing use after_both
 from Rattle.flat.specs.Lemmas.Passes.Recalling.Holding use
     HasLoaded, Holds, fetches_still, still_loaded
@@ -13,8 +13,8 @@ from Rattle.flat.specs.Lemmas.Passes.Recalling.Loading use
     AreClean, Arrives, Gets, Sent, Spares, Wrote, arrives, gets, lasts_always, sends, spares,
     still_clean, stores
 from Rattle.flat.specs.Lemmas.Passes.Recalling.Reading use
-    IsSent, IsThere, fetched, has_address, has_operands, is_number_at, made_of, not_incoming,
-    number_gives, same_fetch, was_incoming
+    IsSent, IsThere, computes_from, fetched, has_address, has_operands, is_number_at, made_of,
+    not_incoming, number_gives, same_fetch, was_incoming
 from Rattle.flat.specs.Lemmas.Passes.Recalling.Settling use is_later, same_names
 from Rattle.flat.specs.Lemmas.Passes.Recalling.Touching use
     Fits, Suits, Touches, is_shaped, mentions_less, renames, same_class, same_sides, still_lands
@@ -24,13 +24,13 @@ from Rattle.flat.specs.Lemmas.Passes.Recalling.Ways use
     CameTo, by_way, came, goes_forward, is_earlier, keeps_base, keeps_earlier, leaves_store,
     meets_no_loop
 from Rattle.flat.specs.Passes.Recalling use
-    IsBefore, IsLoadedAgain, IsStoredBefore, Leads, Renames, as_load, is_incoming, is_number,
+    IsBefore, IsGivenAgain, IsStoredBefore, Leads, Renames, as_load, is_incoming, is_number,
     is_renamed, may_forward, renamed, spares_memory
 from Rattle.flat_ir.specs.Lemmas.Equations use move_is_step, move_of_step
 from Rattle.flat_ir.specs.Lemmas.Positions use op_found
 from Rattle.flat_ir.specs.Meaning use
-    Move, State, address, calls, copies, goes, halts, is_empty, mark_of, meaning, move, reads,
-    returns, step, takes_outgoing, value, writes
+    Move, State, address, calls, computed, copies, goes, halts, is_empty, mark_of, meaning, move,
+    reads, returns, step, takes_outgoing, value, writes
 from Rattle.flat_ir.specs.Program use
     IsOperand, IsShaped, Placement, Program, gives_value, has_third, is_valid, kind_at, op_at, third
 from Rattle.flat_ir.specs.Words use Word, target_of
@@ -57,7 +57,7 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
   record IsOther (index : ℕ) : Type 0 where
     is_earlier : it.twin index < index
     kinds :
-        (kind_at old index ≡ Kind.Load)
+        ((kind_at old index ≡ Kind.Load) ⊎ (kind_at old index ≡ Kind.Alu))
         × (gives_value (kind_at old (it.twin index)) ≡ true)
         × (is_incoming (kind_at old (it.twin index)) ≡ false)
     class : (op_at old (it.twin index)).class ≡ (op_at old index).class
@@ -68,13 +68,23 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
   same_size : (op : Op) → (renamed it.twin op).class ≡ op.class
   same_size op = by_test (is_renamed op.kind) (λ is. rw is) λ is_not. rw is_not
 
-  mod _ {position : ℕ} (again : IsLoadedAgain old it.twin position) where
-    loads : kind_at old position ≡ Kind.Load
-    loads =
+  mod _ {position : ℕ} (again : IsGivenAgain old it.twin position) where
+    alike : kind_at old position ≡ kind_at old again.from
+    alike =
         sym (same_kind (op_at old position))
         ∙ ap (λ (op : Op). op.kind) (sym again.is_same.1)
         ∙ same_kind (op_at old again.from)
-        ∙ again.is_same.0
+
+    kinds : (kind_at old position ≡ Kind.Load) ⊎ (kind_at old position ≡ Kind.Alu)
+    kinds = rw alike again.is_same.0
+
+    first_gives :
+        (gives_value (kind_at old again.from) ≡ true)
+        × (is_incoming (kind_at old again.from) ≡ false)
+    first_gives = elim again.is_same.0 [
+      | inl load ↦ rw load (refl, refl)
+      | inr sum ↦ rw sum (refl, refl)
+    ]
 
     came_first : again.from < position
     came_first = omega only (is_earlier old again.is_before, goes_forward old again.leads)
@@ -125,7 +135,8 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
         let word = op_at old store.c in
         record {
           is_earlier = omega only (before.is_twin, (rw how.is_store at c).0, stored_first);
-          kinds = (loads_stored, rw before.is_twin (number_gives word word.kind _ how.is_number),
+          kinds = (inl loads_stored,
+              rw before.is_twin (number_gives word word.kind _ how.is_number),
               rw before.is_twin (not_incoming word word.kind _ how.is_number));
           class =
               ap (λ index. (op_at old index).class) before.is_twin
@@ -143,13 +154,13 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
         inr (elim (twin_below bound again.from (omega only (below, came_first again))) [
           | inl same ↦ record {
             is_earlier = omega only (again.is_twin, same, came_first again);
-            kinds = (loads again, rw (again.is_twin, same, again.is_same.0),
-                rw (again.is_twin, same, again.is_same.0));
+            kinds = (kinds again, rw (again.is_twin, same) (first_gives again).0,
+                rw (again.is_twin, same) (first_gives again).1);
             class = rw (again.is_twin, same) (has_class again);
           }
           | inr other ↦ record {
             is_earlier = omega only (again.is_twin, other.is_earlier, came_first again);
-            kinds = (loads again, rw again.is_twin other.kinds.1, rw again.is_twin other.kinds.2);
+            kinds = (kinds again, rw again.is_twin other.kinds.1, rw again.is_twin other.kinds.2);
             class = rw again.is_twin (other.class ∙ has_class again);
           }
         ])
@@ -221,7 +232,10 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
                 let was = shaped.bytes_meet_constants position kind narrow in
                 elim (twin_is op.b) [
                   | inl same ↦ rw (same, new_kind op.b) was
-                  | inr other ↦ absurd (cc only (was, other.kinds.0))
+                  | inr other ↦ absurd (elim other.kinds.0 [
+                    | inl load ↦ cc only (was, load)
+                    | inr sum ↦ cc only (was, sum)
+                  ])
                 ];
             class = rw own (
                 same_class old new op (suits op.a) (suits op.b) op.kind
@@ -273,7 +287,18 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
         → now.position < length old.ops
         → Keeps now m from
 
+    abbrev HasSummed : State → Type 0
+    HasSummed now =
+        (from at : ℕ)
+        → IsBefore old from at
+        → Leads old spares_memory at now.position
+        → kind_at old from ≡ Kind.Alu
+        → spares_memory (kind_at old now.position) ≡ true
+        → now.position < length old.ops
+        → (word : Word) × (now.values from ≡ some word)
+
     record Recalls (now : State) (m : Mem) : Type 0 where
+      summed : HasSummed now
       stored : HasStored now m
       clean : AreClean old now
       sent : IsSent old placement now
@@ -310,7 +335,11 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
         | inr other ↦
             given_value old placement symbol shaped now _ other.kinds.1
             ∙ twins index word (
-                sym (given_value old placement symbol shaped now index (rw other.kinds.0 refl))
+                sym (
+                    given_value old placement symbol shaped now index (elim other.kinds.0 [
+                      | inl load ↦ rw load
+                      | inr sum ↦ rw sum
+                    ]))
                 ∙ found)
             ∙ sym found
       ]
@@ -339,16 +368,17 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
       same_made op _ = by_test (is_renamed op.kind) (λ is. rw is) λ is_not. rw is_not
 
       loads_the_same :
-          (m : Mem) (position : ℕ) (again : IsLoadedAgain old it.twin position) (raw : Word)
+          (m : Mem) (position : ℕ) (again : IsGivenAgain old it.twin position) (raw : Word)
+          → kind_at old again.from ≡ Kind.Load
           → fetched old placement now m (op_at old position) ≡ some raw
           → Holds old placement now m again.from
           → now.values (it.twin position)
             ≡ some (made_of old placement now (op_at old position) raw)
-      loads_the_same m position again raw found (first, fetched_first, held) =
+      loads_the_same m position again raw load found (first, fetched_first, held) =
           let same : first ≡ raw = some-injective first raw (
-            sym (fetches_renamed m _ first again.is_same.0 fetched_first)
+            sym (fetches_renamed m _ first load fetched_first)
             ∙ ap (fetched old placement now m) again.is_same.1
-            ∙ fetches_renamed m _ raw (loads again) found) in
+            ∙ fetches_renamed m _ raw (alike again ∙ load) found) in
           ap now.values again.is_twin
           ∙ twins again.from _ held
           ∙ ap some (
@@ -356,6 +386,35 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
               ∙ ap (λ op. made_of old placement now op first) again.is_same.1
               ∙ same_made (op_at old position) first
               ∙ ap (made_of old placement now (op_at old position)) same)
+
+      sums_renamed : (op : Op) (word : Word)
+          → (op.kind ≡ Kind.Alu) × (is_valid op ≡ true)
+          → computed old placement now symbol op ≡ some word
+          → computed old placement now symbol (renamed it.twin op) ≡ some word
+      sums_renamed op word (kind, valid) found =
+          let (a, b) = computes_from old placement now op symbol valid word (rw kind) found in
+          let same =
+            same_result old old placement now now op (twin_as op.a a) (twin_as op.b b) symbol
+              Kind.Alu op.c (λ never. cc only never, λ never. cc only never) refl
+              λ never. cc only never in
+          rw kind (same ∙ rw kind at found)
+
+      sums_the_same : (position : ℕ) (again : IsGivenAgain old it.twin position) (word : Word)
+          → kind_at old again.from ≡ Kind.Alu
+          → IsSound old placement symbol now
+          → computed old placement now symbol (op_at old position) ≡ some word
+          → (first : Word) × (now.values again.from ≡ some first)
+          → now.values (it.twin position) ≡ some word
+      sums_the_same position again word sum sound found (first, held) =
+          let valid = λ (index : ℕ) (kind : kind_at old index ≡ Kind.Alu).
+            shaped.are_valid index (is_later old shaped index λ never. cc only (never, kind)) in
+          let also = alike again ∙ sum in
+          let was = sound.are_computed again.from first held (rw sum) in
+          let same : first ≡ word = some-injective first word (
+            sym (sums_renamed _ first (sum, valid _ sum) was)
+            ∙ ap (computed old placement now symbol) again.is_same.1
+            ∙ sums_renamed _ word (also, valid _ also) found) in
+          ap now.values again.is_twin ∙ twins again.from _ held ∙ ap some same
 
       loads_the_stored :
           (m : Mem) (position : ℕ) (before : IsStoredBefore old it.twin position) (raw : Word)
@@ -412,14 +471,30 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
                                   gave.is_inside)
                               ∙ sym made
                               ∙ rw (← same) found)
-                      | inr (inl again) ↦
-                          let (raw, fetched_now, made) = got (loads again) in
-                          rw (same, gave.values, below)
-                            (loads_the_same m.space.symbol now knows.1 m here again raw fetched_now
-                                (knows.2 again.from again.at again.is_before again.leads
-                                  again.is_same.0 (rw (loads again)) gave.is_inside)
-                              ∙ sym made
-                              ∙ rw (← same) found)
+                      | inr (inl again) ↦ elim again.is_same.0 [
+                        | inl load ↦
+                            let own = alike again ∙ load in
+                            let (raw, fetched_now, made) = got own in
+                            rw (same, gave.values, below)
+                              (loads_the_same m.space.symbol now knows.1 m here again raw load
+                                  fetched_now
+                                  (knows.2 again.from again.at again.is_before again.leads load
+                                    (rw own) gave.is_inside)
+                                ∙ sym made
+                                ∙ rw (← same) found)
+                        | inr sum ↦
+                            let own = alike again ∙ sum in
+                            let itself : eqb here here ≡ true = grind_qf only in
+                            let made : later.values here ≡ some gave.word =
+                              rw (gave.values, itself) refl in
+                            rw (same, gave.values, below)
+                              (sums_the_same m.space.symbol now knows.1 here again gave.word sum
+                                  knows.0 (gave.is_computed (inl (rw own)))
+                                  (knows.3.summed again.from again.at again.is_before again.leads
+                                    sum (rw own) gave.is_inside)
+                                ∙ sym made
+                                ∙ rw (← same) found)
+                      ]
                     ])
                   λ is_not.
                     let was = rw (gave.values, is_not) at found in
@@ -449,6 +524,40 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
               ] in
               rw (loop.values, also) (knows.1 index word (rw (loop.values, early) at found)))
             λ late. absurd (cc only (rw (loop.values, late) at found))
+
+      still_summed : (later : State) → Came later → HasSummed later
+      still_summed _ (inr (last, _)) _ _ _ _ _ _ inside = absurd (omega only (last, inside))
+      still_summed later (inl changes) from at before leads kind may inside =
+          let symbol = m.space.symbol in
+          by_way old placement symbol now later before leads inside changes
+            (λ earlier _ why.
+              let does : spares_memory (kind_at old now.position) ≡ true = elim why [
+                | inl same ↦ rw (← same) may
+                | inr passing ↦ passing
+              ] in
+              let past : from < now.position =
+                omega only (is_earlier old before, goes_forward old earlier) in
+              let (word, held) = knows.3.summed from at before earlier kind does within in
+              (word,
+                (keeps_earlier old placement symbol now later changes
+                    (meets_no_loop old before earlier) from past).0
+                  ∙ held))
+            λ place _. given (rw place kind) place changes
+        where
+          given :
+              kind_at old now.position ≡ Kind.Alu
+              → now.position ≡ from
+              → Changes old placement m.space.symbol now later
+              → (word : Word) × (later.values from ≡ some word)
+          given _ place (gives _ gave) =
+              let here : eqb from now.position ≡ true = grind_qf only place in
+              (gave.word, rw (gave.values, here) refl)
+          given own _ (waits never _ _) = absurd (cc only (rw own at never))
+          given own _ (passes never _ _) = absurd (cc only (rw own at never.0))
+          given own _ (jumps never _ _) = absurd (cc only (rw own at never))
+          given own _ (ends never _ _) = absurd (cc only (own, never.0))
+          given own _ (sets _ set) = absurd (cc only (own, set.is_set))
+          given own _ (loops _ loop) = absurd (cc only (own, loop.is_loop))
 
       abbrev Stores : State → Mem → Type 0
       Stores later n =
@@ -571,6 +680,7 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
               still_twins later next.1 got,
               still_loaded old placement now m shaped knows.2 running within later n next.1 one got,
               record {
+                summed = still_summed later next.1;
                 stored = still_stored later n next.1 one written;
                 clean = still_clean old placement now m running knows.3.clean later next.1 came_in;
                 sent = sent;
@@ -687,6 +797,7 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
                       (stays_sound old placement symbol shaped s knows.0) results,
                     knows.1, λ _ _ _ _ _ _ never. absurd (omega only never),
                     record {
+                      summed = λ _ _ _ _ _ _ never. absurd (omega only never);
                       stored = λ _ _ _ _ _ _ never. absurd (omega only never);
                       clean = knows.3.clean;
                       sent = λ _ _ never. absurd (omega only never);
@@ -714,6 +825,8 @@ mod _ {old new : Program} (shaped : IsShaped old) (it : Renames old new) where
               λ _ _ before leads _ _ _.
                 absurd (omega only (is_earlier old before, goes_forward old leads)),
               record {
+                summed = λ _ _ before leads _ _ _.
+                    absurd (omega only (is_earlier old before, goes_forward old leads));
                 stored = λ _ _ before leads _ _ _.
                     absurd (omega only (is_earlier old before, goes_forward old leads));
                 clean = λ _ _ never _. absurd (cc only never);

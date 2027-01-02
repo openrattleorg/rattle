@@ -3,6 +3,7 @@
 //! conditions of its own.
 
 use super::{body, fetch, field_of, get, header, make_old, request, start, symlink, Dir, Files};
+use crate::plan::choose_form;
 use http::response::Response;
 use std::fs;
 use std::path::PathBuf;
@@ -53,6 +54,17 @@ fn a_compressed_file_is_not_used_unless_it_is_turned_on() {
     let part = ask(&dir.site(), "GET", "/app.js", &[("Accept-Encoding", "br"), ("Range", "bytes=0-1")]);
     let names: Vec<&str> = part.headers().iter().map(|(name, _)| name.as_str()).collect();
     assert!(names.starts_with(&["ETag", "Last-Modified", "Content-Range", "Content-Type", "X-Content-Type-Options", "Accept-Ranges"]), "{names:?}");
+}
+
+#[test]
+fn choose_form_ranks_available_codings_and_can_keep_the_original() {
+    let choose = |accept, forms: &[&'static str]| {
+        choose_form(&request("GET", "/app.js", &[("Accept-Encoding", accept)]), forms)
+    };
+    let forms = ["gzip", "br"];
+    // Equal weights follow the form order, not the order of the field.
+    assert_eq!(choose("br, gzip", &forms), Some("gzip"));
+    assert_eq!(choose("br", &[]), None);
 }
 
 #[test]

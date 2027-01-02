@@ -78,15 +78,29 @@ impl Solver<'_> {
         requires ready { IsReady self.now inference.now }
         requires has { Has inference.now.table self_ty }
     {
+        !self.own_unsized_impls(inference, trait_id, self_ty).is_empty()
+    }
+
+    /// The impls that [`Self::has_own_unsized_impl`] finds.
+    pub fn own_unsized_impls(
+        &self,
+        inference: &Inference,
+        trait_id: ItemId,
+        self_ty: Ty,
+    ) -> SmallVec<ItemId>
+        requires ready { IsReady self.now inference.now }
+        requires has { Has inference.now.table self_ty }
+    {
+        let mut found = SmallVec::new();
         for &id in self.impls().wide(trait_id) {
             if let Some((item, header)) = candidate(self.items(), id, trait_id)
                 && !item.is_in_library()
                 && let Some(true) = self.match_widely(inference, item, header, self_ty, None)
             {
-                return true;
+                found.push(id);
             }
         }
-        false
+        found
     }
 
     /// If the header may fit, whether that takes a parameter with no size.
@@ -599,10 +613,14 @@ fn has_wide_head(item: &Item, head: Head) -> bool {
     matches!((item.kind(), head), (ItemKind::Impl(it), Head::Named(id)) if it.wide_heads().contains(&id))
 }
 
+/// Whether the item with this id belongs to a library crate (`alloc`, `core` or `std`). False if
+/// `items` has no item with the id.
 fn is_in_library(items: &Items, id: ItemId) -> bool {
     matches!(items.find(id), Some(item) if item.is_in_library())
 }
 
+/// Whether `head` names the item the library marks with `#[lang = ".."]` for `lang`. False for any
+/// other head, and when no item has that language item.
 fn is_lang(items: &Items, head: Head, lang: LangItem) -> bool {
     matches!(head, Head::Named(id) if items.lang(lang) == Some(id))
 }

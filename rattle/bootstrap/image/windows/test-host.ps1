@@ -6,7 +6,10 @@
 # Checks rattle_host.dll without Rattle, in 64-bit Windows PowerShell:
 #   1. Every function that antt.shims defines is in the DLL's export table, and so is every shim that rattle.imports names. The table
 #      is read from the file. A missing name is an error here and not a failed call, or a failed link, later.
-#   2. The DLL loads, its C runtime starts, and three of its functions can be called: a Path is made, a name is pushed on it, and a
+#   2. The debug directory of the DLL has the hash that link.exe writes under /Brepro. antt's cache tells one build of the DLL from
+#      another by it. Without it `rattle verdict` refuses the files of its own steps. The hash has to have the form that repro_hash_of reads (antt-elab's
+#      artifact.rs).
+#   3. The DLL loads, its C runtime starts, and three of its functions can be called: a Path is made, a name is pushed on it, and a
 #      universe term is made. Each answer has to be a pointer. That uses the DLL's allocator and the facade's types.
 # Prints "test-host: ok" and exits 0, or says what is wrong and exits 1.
 param(
@@ -47,6 +50,28 @@ public static class HostCheck {
         return result;
     }
 
+    // Null if the file has a hash of /Brepro (a debug entry of type 16 that names its length and is not all zeros), else what is wrong.
+    public static string NoHash(string path) {
+        byte[] b = File.ReadAllBytes(path);
+        int pe = BitConverter.ToInt32(b, 0x3c);
+        int sections = BitConverter.ToUInt16(b, pe + 6);
+        int optional = pe + 24, first = optional + BitConverter.ToUInt16(b, pe + 20);
+        uint rva = BitConverter.ToUInt32(b, optional + 160), size = BitConverter.ToUInt32(b, optional + 164);
+        if (BitConverter.ToUInt32(b, optional + 108) < 7 || rva == 0 || size < 28) return "it has no debug directory";
+        if (size > 64 * 28) return "its debug directory is too long";
+        int table = Offset(b, first, sections, rva);
+        for (int entry = table; entry + 28 <= table + size; entry += 28) {
+            if (BitConverter.ToUInt32(b, entry + 12) != 16) continue;
+            uint length = BitConverter.ToUInt32(b, entry + 16);
+            if (length < 4 + 16 || length > 4 + 64) return "its debug entry of type 16 has no hash";
+            int at = Offset(b, first, sections, BitConverter.ToUInt32(b, entry + 20));
+            if (BitConverter.ToUInt32(b, at) != length - 4) return "its debug entry of type 16 names another length than its hash has";
+            for (int i = 4; i < length; i++) if (b[at + i] != 0) return null;
+            return "the hash in its debug entry of type 16 is all zeros";
+        }
+        return "it has no debug entry of type 16";
+    }
+
     static int Offset(byte[] b, int first, int sections, uint rva) {
         for (int i = 0; i < sections; i++) {
             int s = first + 40 * i;
@@ -54,7 +79,7 @@ public static class HostCheck {
             uint rawSize = BitConverter.ToUInt32(b, s + 16), raw = BitConverter.ToUInt32(b, s + 20);
             if (rva >= at && rva < at + Math.Max(virtualSize, rawSize)) return (int)(rva - at + raw);
         }
-        throw new Exception("an address in the export table is in no section");
+        throw new Exception("an address in its headers is in no section");
     }
 
     [DllImport("kernel32", CharSet = CharSet.Ansi, SetLastError = true)]
@@ -114,10 +139,13 @@ if ($Imports) {
     if ($lacking.Count) { Fail "the compiler imports $($lacking.Count) shims that the DLL does not export, for example $($lacking[0])" }
 }
 
+$wrong = try { [HostCheck]::NoHash((Resolve-Path -LiteralPath $Dll).Path) } catch { $_.Exception.GetBaseException().Message }
+if ($wrong) { Fail "the DLL has no build id for antt's cache: $wrong. .cargo/config.toml has to pass /Brepro to the linker (link-arg=/Brepro)" }
+
 try {
     [HostCheck]::Call((Resolve-Path -LiteralPath $Dll).Path, (Pick $exports 'new_5fpath'), (Pick $exports 'push_5fname'), (Pick $exports 'universe'))
 } catch { Fail "calling the DLL failed: $($_.Exception.Message)" }
 
 $imports = if ($Imports) { ", all $($imported.Count) imports of the compiler found" } else { "" }
-Write-Host "test-host: ok ($($exports.Count) exports, all $($defined.Count) shims found$imports, 3 calls made)"
+Write-Host "test-host: ok ($($exports.Count) exports, all $($defined.Count) shims found$imports, a build id, 3 calls made)"
 exit 0

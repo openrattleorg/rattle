@@ -1,12 +1,16 @@
 // Copyright 2026 Anthropic PBC
+// Modified by the Open Rattle contributors, 2026.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Code that always ends and never panics can use an `Rc` and the cells.
+//! What a client of the cells can prove. Reentrant borrows and initializers can still panic.
 
 #![total]
 #![never_panics]
 
-use std::cell::{Cell, OnceCell};
+mod insertion;
+mod projections;
+
+use std::cell::{Cell, OnceCell, RefCell, UnsafeCell};
 use std::rc::Rc;
 
 pub fn changes_a_copy(first: u8) -> (u8, u8)
@@ -17,6 +21,51 @@ pub fn changes_a_copy(first: u8) -> (u8, u8)
     let kept = changed.clone();
     *Rc::make_mut(&mut changed) = 2;
     (*changed, *kept)
+}
+
+pub fn exchange<T>(cell: &mut UnsafeCell<T>, value: T) -> T
+    ensures { result ≡ cell.old × cell.new ≡ value }
+{
+    std::mem::replace(cell.get_mut(), value)
+}
+
+pub fn swapped<T>(one: T, two: T) -> (T, T)
+    ensures { result ≡ (two, one) }
+{
+    let mut cell = UnsafeCell::new(one);
+    let original = exchange(&mut cell, two);
+    (cell.into_inner(), original)
+}
+
+pub fn address<T>(cell: *const UnsafeCell<T>) -> *mut T
+    ensures { result ≡ cell }
+{
+    UnsafeCell::raw_get(cell)
+}
+
+pub fn count_call(cell: &Cell<u8>, called: &mut bool)
+    ensures { called.new ≡ true }
+{
+    cell.update(move |it|
+        ensures { called.new ≡ true }
+    {
+        let called = called;
+        *called = true;
+        it.wrapping_add(1)
+    });
+}
+
+// Borrowing may panic. If it succeeds, the caller sees the mutation made inside the closure.
+pub fn replace_changed(cell: &RefCell<u8>) -> u8
+    ensures { result ≡ 42 }
+    panics_only_if { ⊤ }
+{
+    cell.replace_with(|old|
+        ensures { old.new ≡ 42 }
+    {
+        *old = 42;
+        7
+    })
 }
 
 pub fn counts(count: &Cell<u8>) -> Cell<u8> {

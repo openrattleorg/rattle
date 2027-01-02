@@ -1,4 +1,5 @@
 // Copyright 2026 Anthropic PBC
+// Modified by the Open Rattle contributors, 2026.
 // SPDX-License-Identifier: Apache-2.0
 
 mod defaulting;
@@ -64,10 +65,11 @@ impl<T, E> Result<T, E> {
     where
         E: Drop,
         ensures { result ≡ elim self [ Ok value ↦ Some value | Err _ ↦ None ] }
+        ensures drops_err { (error : E) → self ≡ Err error → E-Drop.dropped error }
     {
         match self {
             Ok(value) => Some(value),
-            Err(_) => None,
+            Err(_error) => None,
         }
     }
 
@@ -90,6 +92,8 @@ impl<T, E> Result<T, E> {
         T: Drop,
         E: Drop,
         ensures { result ≡ elim self [ Ok value ↦ value | Err _ ↦ default ] }
+        ensures drops_default { (value : T) → self ≡ Ok value → T-Drop.dropped default }
+        ensures drops_err { (error : E) → self ≡ Err error → E-Drop.dropped error }
     {
         match self {
             Ok(value) => value,
@@ -313,14 +317,32 @@ impl<T, E> Result<T, E> {
 }
 
 impl<T: Drop, E: Drop> Result<T, E> {
+    /// Dropping the whole Result doesn't expose the payload's `dropped` predicate.
+    #[inline]
+    fn drop_contents(self)
+        ensures { elim self [ Ok value ↦ T-Drop.dropped value | Err error ↦ E-Drop.dropped error ] }
+    {
+        match self {
+            Ok(_value) => (),
+            Err(_error) => (),
+        }
+    }
+
     #[inline]
     pub fn and<U: Drop>(self, other: Result<U, E>) -> Result<U, E>
         ensures { result ≡ elim self [ Ok _ ↦ other | Err error ↦ Err error ] }
         ensures { (value : T) → self ≡ Ok value → T-Drop.dropped value }
+        ensures drops_other {
+            (error : E) → self ≡ Err error →
+                elim other [ Ok value ↦ U-Drop.dropped value | Err unused ↦ E-Drop.dropped unused ]
+        }
     {
         match self {
             Ok(_value) => other,
-            Err(error) => Err(error),
+            Err(error) => {
+                other.drop_contents();
+                Err(error)
+            }
         }
     }
 
@@ -328,9 +350,16 @@ impl<T: Drop, E: Drop> Result<T, E> {
     pub fn or<U: Drop>(self, other: Result<T, U>) -> Result<T, U>
         ensures { result ≡ elim self [ Ok value ↦ Ok value | Err _ ↦ other ] }
         ensures { (error : E) → self ≡ Err error → E-Drop.dropped error }
+        ensures drops_other {
+            (value : T) → self ≡ Ok value →
+                elim other [ Ok unused ↦ T-Drop.dropped unused | Err error ↦ U-Drop.dropped error ]
+        }
     {
         match self {
-            Ok(value) => Ok(value),
+            Ok(value) => {
+                other.drop_contents();
+                Ok(value)
+            }
             Err(_error) => other,
         }
     }

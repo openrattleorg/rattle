@@ -1,0 +1,36 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![targets("x86_64-linux")]
+
+unsafe extern "C" {
+    safe fn rattle_gpu_block_index_x() -> u32;
+    safe fn rattle_gpu_thread_index_x() -> u32;
+}
+
+/// Multiplies a packed rows-by-3 matrix by a packed 3-by-columns matrix.
+///
+/// # Safety
+/// Each pointer must address its full matrix, with the output disjoint from both inputs.
+/// The launch has only one dimension, and the counts of input and output cells must fit in u32.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matmul(
+    left: *const [f32; 3], right: *const f32, output: *mut f32, rows: u32, columns: u32,
+) {
+    let row = rattle_gpu_block_index_x();
+    let column = rattle_gpu_thread_index_x();
+    if row < rows {
+        if column < columns {
+            let cell = row.wrapping_mul(columns).wrapping_add(column);
+            let a_row = row as usize;
+            let b0 = column as usize;
+            let b1 = column.wrapping_add(columns) as usize;
+            let b2 = column.wrapping_add(columns).wrapping_add(columns) as usize;
+            unsafe {
+                *output.add(cell as usize) = ((*left.add(a_row))[0] * *right.add(b0)
+                    + (*left.add(a_row))[1] * *right.add(b1))
+                    + (*left.add(a_row))[2] * *right.add(b2);
+            }
+        }
+    }
+}

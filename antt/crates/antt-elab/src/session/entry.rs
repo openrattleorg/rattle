@@ -811,7 +811,8 @@ pub enum Lent<'t> {
 /// longest is read. A text goes on from it by what is lent behind `means` if there are no fields, and by projections. A constructor so named takes nothing of its blocks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LentPath<'t> {
-    /// With `a`, the path is `T.names` for each `T` that means `a`, so a binder that hides `T` hides it too. Where `a` is a type with a member of that name it is refused. Where `a` is
+    /// With `a`, the path is `T.names` for each `T`, a name by itself, that means `a`, so a binder that hides `T` hides it too; behind a module's path to the same
+    /// item nothing lent is read. Where `a` is a type with a member of that name it is refused. Where `a` is
     /// a value it comes before a field `x`, which is still `(T).x`. With none, the path is `names`, two or more, and its first name is no term by itself.
     /// It is read where no variable and nothing lent or opened has that name, and it hides what `uses` and the prelude bring under it. (But see [`Lent::Refused`].)
     pub behind: Option<Lent<'t>>,
@@ -4538,6 +4539,18 @@ impl<'t> Entry<'t> {
             let own = |of: &str| begun.iter().any(|m| m == of);
             rests_on = (self.admit).axioms_under_its_own(from.1, &own, &passed_on);
         }
+        // (what the entry passes on whole is not among its items: C104)
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "what it tells are the public module rows of this entry's own table: the check records them as the module's imports, and a checked file's head states the same rows as its passes lines; settle_lists reads them again from the nodes and closes the list over the reports of the run on each load, so a saved list is never older than the modules it names (test: a_facade_names_what_its_whole_module_has_now_when_only_that_module_was_checked_again)"
+        )]
+        let passes = exports.modules_passed_on_whole();
+        let rests_on = super::rests::with_what_is_passed_on_whole(
+            &self.imported,
+            &self.module,
+            rests_on,
+            &passes,
+        );
         super::audit_what_came_on_trust(&self.admit.globals, &self.admit.table);
         let (all, from) = (&self.admit.decls, &self.reports_from);
         let upto = from.iter().skip(1).copied().chain([all.len()]);
@@ -4593,6 +4606,8 @@ impl<'t> Entry<'t> {
                 tactic_calls: None,
                 handles: names.toks().tokens().handles.clone(),
                 rests_on,
+                passes_whole: passes,
+                rests_on_as_written: None,
                 asked_for: true,
                 not_accepted: Vec::new(),
             },

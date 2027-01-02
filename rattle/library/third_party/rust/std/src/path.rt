@@ -1,4 +1,5 @@
 // Modified by Anthropic, 2026-12-14
+// Modified by the Open Rattle contributors, 2026.
 
 //! Paths, as Linux has them: any bytes, with `/` between names.
 //!
@@ -9,6 +10,7 @@ mod buffer;
 mod components;
 mod cow;
 mod key;
+mod name;
 mod queries;
 mod shared;
 
@@ -38,7 +40,9 @@ pub const MAIN_SEPARATOR: char = '/';
 pub const MAIN_SEPARATOR_STR: &str = "/";
 
 #[inline]
-pub fn is_separator(character: char) -> bool {
+pub fn is_separator(character: char) -> bool
+    ensures { result ≡ eqb character 47 }
+{
     character == MAIN_SEPARATOR
 }
 
@@ -180,15 +184,11 @@ impl<'a> RefPath<'a> {
         }
     }
 
-    /// The file's name, with every extension removed.
-    #[partial]
-    #[never_panics]
-    pub fn file_prefix(self) -> Option<RefOsStr<'a>> {
-        let mut name = self.file_name()?.as_bytes();
-        while let Some((stem, _)) = split_extension(name) {
-            name = stem;
-        }
-        Some(RefOsStr::from_bytes(name))
+    /// The file's name up to the first dot after its first byte.
+    pub fn file_prefix(self) -> Option<RefOsStr<'a>>
+        ensures { specs.parts.IsFilePrefix self.bytes.now (elim result [ Some it ↦ Some it.bytes.now | None ↦ None ]) }
+    {
+        Some(RefOsStr::from_bytes(name::prefix(self.file_name()?.as_bytes())))
     }
 
     /// What follows the last dot of the file's name, unless that dot is its first byte.
@@ -311,6 +311,8 @@ impl<'a> IntoOsStr<'a> for RefPath<'a> {
 
 impl<'a, 'b> DerefUnsized<'a> for RefPath<'b> {
     type Ref = RefPath<'b>;
+
+    ghost lends = { λ path view. view ≡ path };
 
     #[inline]
     fn deref(&'a self) -> RefPath<'b> {

@@ -9,19 +9,23 @@
 //!     emit_ptx --crate-name app --output app.ptx app.bodies core.bodies ...
 //!
 //! It takes what `rattle bodies` writes, for the crate and then for every crate below it. The crate's kernels are its
-//! exported `extern "C"` functions.
+//! exported `extern "C"` functions. With `--from-source`, only the dependencies need saved bodies.
+//! Pass the kernel crate's source and interface options after that flag to include kernel entry lines.
 
 #![targets("x86_64-linux", "x86_64-windows")]
 
+use cli::arguments::Arguments;
 use cli::disk;
 use cli::header::Kind;
 use limits::CompilationConfig;
 use mir_library::Bodies;
 use pool::Pool;
 use ptx::Target;
+use std::collections::HashMap;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: emit_ptx [--target sm_70|sm_80|sm_90] --crate-name NAME --output FILE BODIES...";
+const USAGE: &str = "usage: emit_ptx [--target sm_70|sm_80|sm_90] --crate-name NAME --output FILE BODIES...\n\
+       With source lines, replace the first bodies file by appending --from-source [BODIES OPTIONS] ROOT";
 
 #[unconfined]
 fn main() -> ExitCode {
@@ -36,12 +40,17 @@ fn main() -> ExitCode {
 fn run(words: &[String]) -> Result<(), String> {
     let (mut name, mut output, mut paths) = (None, None, Vec::new());
     let mut target = Some("sm_70");
+    let mut source = None;
     let mut rest = words.iter();
     while let Some(word) = rest.next() {
         match word.as_str() {
             "--crate-name" => name = rest.next(),
             "--output" => output = rest.next(),
             "--target" => target = rest.next().map(|it| it.as_str()),
+            "--from-source" => {
+                source = Some(rest);
+                break;
+            }
             option if option.starts_with("--") => {
                 return Err(format!("error: there is no option `{option}`\n{USAGE}"));
             }
@@ -61,11 +70,43 @@ fn run(words: &[String]) -> Result<(), String> {
     };
 
     let limits = CompilationConfig::default();
+    let pool = Pool::new(1);
     let mut crates = Vec::new();
+    let mut locations = HashMap::new();
+    // Saved bodies have no source locations. Get both the bodies and the positions from
+    // one session, so that a stale file cannot name lines in a newer version of the kernel.
+    let with_lines = source.is_some();
+    if let Some(options) = source {
+        let mut args = vec![
+            String::from("bodies"), String::from("--crate-name"), name.clone(),
+            String::from("--output"), output.clone(),
+        ];
+        args.extend(options.cloned());
+        let arguments = Arguments::parse(&args)?;
+        let mut session = cli::steps::open_for_codegen(&arguments, &pool)?;
+        let result = session.bodies(&pool);
+        cli::steps::check_layouts(&arguments, &session)?;
+        crates.push(result.map_err(|errors| cli::render::errors(&session, &errors))?);
+        for function in session.debug_info(&pool).functions {
+            let file = if cli::host::splits_at_backslash() {
+                function.file.replace('\\', "/")
+            } else {
+                function.file
+            };
+            locations.insert(function.name, (file, function.line, function.column));
+        }
+    }
     for path in &paths {
         let (_, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
         crates.push(bodies);
     }
-    let text = ptx::compile(name, crates, limits, &Pool::new(1), target).map_err(|error| format!("error: {error}"))?;
+    let text = if with_lines {
+        ptx::compile_with_lines(name, crates, limits, &pool, target, &locations, |symbol| {
+            eprintln!("warning: no source position for kernel {symbol}");
+        })
+    } else {
+        ptx::compile(name, crates, limits, &pool, target)
+    }
+    .map_err(|error| format!("error: {error}"))?;
     disk::write(output, text.as_bytes())
 }

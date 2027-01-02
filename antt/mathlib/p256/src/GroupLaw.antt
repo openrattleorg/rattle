@@ -1,0 +1,362 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The complete formulas give the sum of two points of the curve y² = x³ - 3x + b, over any field where the cubic has
+-- no root and 2 isn't 0. `Stands X Y Z P` says that (X : Y : Z) are homogeneous coordinates of P.
+from mathlib.Algebra.Arithmetic.NatCast use #◌
+from mathlib.Algebra.Field.Defs use Field
+from mathlib.Algebra.Group.Basic use sub-ne-zero
+from mathlib.Algebra.Group.Monoid use add-zero, zero-add
+from mathlib.Algebra.GroupWithZero.Basic use mul-ne-zero, pow-ne-zero
+from mathlib.Algebra.GroupWithZero.Defs use mul_left_cancel₀
+from mathlib.Algebra.GroupWithZero.Units.Basic use div-mul_cancel₀
+from mathlib.Algebra.NeZero use one-ne-zero
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve use Affine
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine use Nonsingular
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Formula.WeierstrassCurve.Affine use
+    Y-eq_of_X-eq, add_x, add_y, neg_add_y, neg_y, slope, slope_of_X-ne, slope_of_Y-ne
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use
+    Point, add_comm_group, coded, has_add, has_zero, some, zero
+from mathlib.Base.Notation use ◌≢◌
+from mathlib.Core.Prelude use DecidableEq
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, by_em, or_elim, 𝟘, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^ₙ◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from package.p256.Formulas use
+    X₂ₓ, X₃, Y₂ₓ, Y₃, Z₂ₓ, Z₃, b_of, chord-x, chord-y, chord-z, double-x, double-y, double-z,
+    double-z-infinity, double_x, double_y, infinity-twice, infinity-with, third, turned,
+    with-infinity, with-itself, with-opposite, x-scales, y-scales, z-scales
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+mod NeZero where
+  pub from mathlib.Algebra.GroupWithZero.NeZero.NeZero use one
+mod Curve where
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine.Equation use
+      iff
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine.Nonsingular use
+      «unfold»
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Formula.WeierstrassCurve.Affine.Nonsingular use
+      add, neg
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use
+      add_of_X-ne, add_of_Y-eq, add_of_Y-ne
+
+mod _ {ℓ} {F : Type ℓ} ⦃cF : Coded F⦄ ⦃fF : Field F⦄ ⦃dF : DecidableEq F⦄ (b : F) where
+  abbrev pub curve : Affine F
+  curve = record { a₁ = 𝟘; a₂ = 𝟘; a₃ = 𝟘; a₄ = - # 3; a₆ = b }
+
+  abbrev pub Stands : F → F → F → Point curve → Type ℓ
+  Stands X Y Z zero = (X ≡ 𝟘) × (Y ≢ 𝟘) × (Z ≡ 𝟘)
+  Stands X Y Z (some x y _) = (X ≡ Z * x) × (Y ≡ Z * y) × (Z ≢ 𝟘)
+
+  -- The coordinates with Z = 1, or (0 : 1 : 0).
+  abbrev pub nx : Point curve → F
+  nx zero = 𝟘
+  nx (some x _ _) = x
+
+  abbrev pub ny : Point curve → F
+  ny zero = 𝟙
+  ny (some _ y _) = y
+
+  abbrev pub nz : Point curve → F
+  nz zero = 𝟘
+  nz (some _ _ _) = 𝟙
+
+  one_not_zero : 𝟙 ≢ 𝟘 {α = F}
+  one_not_zero = one-ne-zero ⦃h = NeZero.one⦄
+
+  same_place : (x y x' y' : F) (h : Nonsingular curve x y) (h' : Nonsingular curve x' y')
+      → x ≡ x'
+      → y ≡ y'
+      → some x y h ≡ some x' y' h'
+  same_place x y x' y' h h' ex ey =
+      subst (λ (p : F × F). (k : Nonsingular curve p.0 p.1) → some x y h ≡ some p.0 p.1 k)
+        {x = (x, y)} {y = (x', y')} (λ i. (ex i, ey i)) (λ k. refl) h'
+
+  -- Every point has coordinates, and coordinates stand for one point only.
+  pub coordinates : (P : Point curve) → Stands (nx P) (ny P) (nz P) P
+  coordinates zero = (refl, one_not_zero, refl)
+  coordinates (some x y _) = (by_ring (reify terms) tt, by_ring (reify terms) tt, one_not_zero)
+
+  pub one_point : (X Y Z : F) (P Q : Point curve) → Stands X Y Z P → Stands X Y Z Q → P ≡ Q
+  one_point X Y Z zero zero _ _ = refl
+  one_point X Y Z zero (some _ _ _) (_, _, z) (_, _, n) = absurd (n z)
+  one_point X Y Z (some _ _ _) zero (_, _, n) (_, _, z) = absurd (n z)
+  one_point X Y Z (some x y h) (some x' y' h') (ex, ey, n) (ex', ey', _) =
+      same_place x y x' y' h h' (mul_left_cancel₀ n (sym ex ∙ ex'))
+        (mul_left_cancel₀ n (sym ey ∙ ey'))
+
+  times_zero : (u : F) → u * 𝟘 ≡ 𝟘
+  times_zero u = by_ring (reify terms) tt
+
+  times_one : (u : F) → u * 𝟙 ≡ u
+  times_one u = by_ring (reify terms) tt
+
+  -- All coordinates of a point are multiples of those.
+  multiple : (X Y Z : F) (P : Point curve)
+      → Stands X Y Z P
+      → (u : F) × (u ≢ 𝟘) × (X ≡ u * nx P) × (Y ≡ u * ny P) × (Z ≡ u * nz P)
+  multiple X Y Z zero (x, y, z) =
+      (Y, y, x ∙ sym (times_zero Y), sym (times_one Y), z ∙ sym (times_zero Y))
+  multiple X Y Z (some _ _ _) (x, y, z) = (Z, z, x, y, sym (times_one Z))
+
+  scaled :
+      (u X Y Z : F) (P : Point curve) → u ≢ 𝟘 → Stands X Y Z P → Stands (u * X) (u * Y) (u * Z) P
+  scaled u X Y Z zero n (x, y, z) =
+      (ap (λ t. u * t) x ∙ times_zero u, mul-ne-zero n y, ap (λ t. u * t) z ∙ times_zero u)
+  scaled u X Y Z (some x' y' _) n (x, y, z) = (ap (λ t. u * t) x ∙ by_ring (reify terms) tt,
+      ap (λ t. u * t) y ∙ by_ring (reify terms) tt, mul-ne-zero n z)
+
+  same : (X Y Z X' Y' Z' : F) (P : Point curve)
+      → X ≡ X'
+      → Y ≡ Y'
+      → Z ≡ Z'
+      → Stands X' Y' Z' P
+      → Stands X Y Z P
+  same X Y Z X' Y' Z' zero ex ey ez (x, y, z) = (ex ∙ x, λ e. y (sym ey ∙ e), ez ∙ z)
+  same X Y Z X' Y' Z' (some x' y' _) ex ey ez (x, y, z) =
+      (ex ∙ x ∙ ap (λ t. t * x') (sym ez), ey ∙ y ∙ ap (λ t. t * y') (sym ez), λ e. z (sym ez ∙ e))
+
+  -- The equation of the curve at a point.
+  on_curve : (x y : F) → Nonsingular curve x y → b ≡ b_of x y
+  on_curve x y h =
+      let e = (Curve.iff x y).0 (Curve.«unfold» h).0 in
+      let apart : b ≡ x ^ₙ 3 + 𝟘 * x ^ₙ 2 + - # 3 * x + b - x ^ₙ 3 + # 3 * x =
+        by_ring (reify terms) tt in
+      apart ∙ ap (λ t. t - x ^ₙ 3 + # 3 * x) (sym e) ∙ by_ring (reify terms) tt
+
+  mod _ (no_root : (x : F) → x ^ₙ 3 - # 3 * x + b ≢ 𝟘) (two : # 2 ≢ 𝟘 {α = F}) where
+    -- No point has the y 0.
+    not_flat : (x y : F) → Nonsingular curve x y → y ≢ 𝟘
+    not_flat x y h z =
+        let square : x ^ₙ 3 - # 3 * x + b_of x y ≡ y * y = by_ring (reify terms) tt in
+        no_root x (
+          ap (λ t. x ^ₙ 3 - # 3 * x + t) (on_curve x y h)
+          ∙ square
+          ∙ ap (λ t. t * y) z
+          ∙ by_ring (reify terms) tt)
+
+    -- The line through two points of different x, with the slope s = l / (x₁ - x₂).
+    line_x :
+        (x₁ x₂ s l : F) → s * (x₁ - x₂) ≡ l → (x₁ - x₂) ^ₙ 2 * add_x curve x₁ x₂ s ≡ third x₁ x₂ l
+    unfolding add_x
+    line_x x₁ x₂ s l h =
+        let e : (x₁ - x₂) ^ₙ 2 * add_x curve x₁ x₂ s ≡ third x₁ x₂ (s * (x₁ - x₂)) =
+          by_ring (reify terms) tt in
+        e ∙ ap (third x₁ x₂) h
+
+    line_y : (x₁ y₁ x₂ s l : F)
+        → s * (x₁ - x₂) ≡ l
+        → (x₁ - x₂) ^ₙ 3 * add_y curve x₁ x₂ y₁ s ≡ turned x₁ y₁ x₂ l
+    unfolding add_x neg_add_y add_y
+    line_y x₁ y₁ x₂ s l h =
+        let e : (x₁ - x₂) ^ₙ 3 * add_y curve x₁ x₂ y₁ s ≡ turned x₁ y₁ x₂ (s * (x₁ - x₂)) =
+          by_ring (reify terms) tt in
+        e ∙ ap (turned x₁ y₁ x₂) h
+
+    -- The tangent, with the slope s = (3x² - 3) / 2y.
+    tangent_x : (x y s : F)
+        → s * (# 2 * y) ≡ # 3 * x ^ₙ 2 - # 3
+        → (# 2 * y) ^ₙ 2 * add_x curve x x s ≡ double_x x y
+    unfolding add_x
+    tangent_x x y s h =
+        let e : (# 2 * y) ^ₙ 2 * add_x curve x x s
+            ≡ (s * (# 2 * y)) ^ₙ 2 - (# 2 * y) ^ₙ 2 * (# 2 * x) =
+          by_ring (reify terms) tt in
+        e ∙ ap (λ t. t ^ₙ 2 - (# 2 * y) ^ₙ 2 * (# 2 * x)) h
+
+    tangent_y : (x y s : F)
+        → s * (# 2 * y) ≡ # 3 * x ^ₙ 2 - # 3
+        → (# 2 * y) ^ₙ 3 * add_y curve x x y s ≡ double_y x y
+    unfolding add_x neg_add_y add_y
+    tangent_y x y s h =
+        let f : F → F = λ t.
+          - (y * (# 2 * y) ^ₙ 3 + t * (t ^ₙ 2 - (# 2 * y) ^ₙ 2 * (# 2 * x) - x * (# 2 * y) ^ₙ 2)) in
+        let e : (# 2 * y) ^ₙ 3 * add_y curve x x y s ≡ f (s * (# 2 * y)) =
+          by_ring (reify terms) tt in
+        e ∙ ap f h
+
+    divided : (c A Z v t : F) → c ≢ 𝟘 → A * c ≡ Z * t → c * v ≡ t → A ≡ Z * v
+    divided c A Z v t n h k =
+        let e : c * A ≡ A * c = by_ring (reify terms) tt in
+        let g : Z * (c * v) ≡ c * (Z * v) = by_ring (reify terms) tt in
+        mul_left_cancel₀ n (e ∙ h ∙ ap (λ t. Z * t) (sym k) ∙ g)
+
+    -- Two points of different x.
+    chord : (x₁ y₁ x₂ y₂ : F) (h₁ : Nonsingular curve x₁ y₁) (h₂ : Nonsingular curve x₂ y₂)
+        → x₁ ≢ x₂
+        → Stands
+            (X₃ b x₁ y₁ 𝟙 x₂ y₂ 𝟙)
+            (Y₃ b x₁ y₁ 𝟙 x₂ y₂ 𝟙)
+            (Z₃ b x₁ y₁ 𝟙 x₂ y₂ 𝟙)
+            (some x₁ y₁ h₁ + some x₂ y₂ h₂)
+    chord x₁ y₁ x₂ y₂ h₁ h₂ n =
+        let d = x₁ - x₂ in
+        let d0 : d ≢ 𝟘 = sub-ne-zero.1 n in
+        let b₁ = on_curve x₁ y₁ h₁ in
+        let both : b_of x₂ y₂ ≡ b_of x₁ y₁ = sym (on_curve x₂ y₂ h₂) ∙ b₁ in
+        let s = slope curve x₁ x₂ y₁ y₂ in
+        let steep : s * d ≡ y₁ - y₂ = ap (λ t. t * d) (slope_of_X-ne n) ∙ div-mul_cancel₀ _ d0 in
+        let y₂' = neg_y curve x₂ y₂ in
+        let s' = slope curve x₁ x₂ y₁ y₂' in
+        let sum : y₁ - y₂' ≡ y₁ + y₂ = by_ring (reify terms) tt in
+        let steep' : s' * d ≡ y₁ + y₂ =
+          ap (λ t. t * d) (slope_of_X-ne n) ∙ div-mul_cancel₀ _ d0 ∙ sum in
+        let apart = not_flat _ _ (Curve.add h₁ ((Curve.neg x₂ y₂).1 h₂) λ c. n c.0) in
+        let z_is : Z₃ b x₁ y₁ 𝟙 x₂ y₂ 𝟙 ≡ - (d ^ₙ 3 * add_y curve x₁ x₂ y₁ s') =
+          ap (λ t. Z₃ t x₁ y₁ 𝟙 x₂ y₂ 𝟙) b₁
+          ∙ chord-z x₁ y₁ x₂ y₂ both
+          ∙ ap (λ t. - t) (sym (line_y x₁ y₁ x₂ s' _ steep')) in
+        let z0 : Z₃ b x₁ y₁ 𝟙 x₂ y₂ 𝟙 ≢ 𝟘 =
+          λ e. mul-ne-zero (pow-ne-zero 3 d0) apart (negated _ (sym z_is ∙ e)) in
+        subst (Stands _ _ _) (sym (Curve.add_of_X-ne {h₁ = h₁} {h₂ = h₂} n))
+          (divided (d ^ₙ 2) _ _ _ _ (pow-ne-zero 2 d0)
+              (subst
+                (λ t. X₃ t x₁ y₁ 𝟙 x₂ y₂ 𝟙 * d ^ₙ 2 ≡ Z₃ t x₁ y₁ 𝟙 x₂ y₂ 𝟙 * third x₁ x₂ (y₁ - y₂))
+                (sym b₁) (chord-x x₁ y₁ x₂ y₂ both))
+              (line_x x₁ x₂ s _ steep),
+            divided (d ^ₙ 3) _ _ _ _ (pow-ne-zero 3 d0)
+              (subst
+                (λ t.
+                  Y₃ t x₁ y₁ 𝟙 x₂ y₂ 𝟙 * d ^ₙ 3 ≡ Z₃ t x₁ y₁ 𝟙 x₂ y₂ 𝟙 * turned x₁ y₁ x₂ (y₁ - y₂))
+                (sym b₁) (chord-y x₁ y₁ x₂ y₂ both))
+              (line_y x₁ y₁ x₂ s _ steep),
+            z0)
+      where
+        negated : (t : F) → - t ≡ 𝟘 → t ≡ 𝟘
+        negated t e =
+            let k : t ≡ - (- t) = by_ring (reify terms) tt in
+            k ∙ ap (λ t. - t) e ∙ by_ring (reify terms) tt
+
+    not_opposite : (x y : F) → Nonsingular curve x y → y ≢ neg_y curve x y
+    not_opposite x y h e =
+        let k : # 2 * y ≡ y - neg_y curve x y = by_ring (reify terms) tt in
+        mul-ne-zero two (not_flat x y h)
+          (k ∙ ap (λ t. t - neg_y curve x y) e ∙ by_ring (reify terms) tt)
+
+    -- What the tangent gives, for the two cases of equal x.
+    doubled : (x y : F) (h : Nonsingular curve x y)
+        → (s : F) × (slope curve x x y y ≡ s) × (s * (# 2 * y) ≡ # 3 * x ^ₙ 2 - # 3)
+    doubled x y h =
+        let n = not_opposite x y h in
+        let y0 = mul-ne-zero two (not_flat x y h) in
+        let bottom : y - neg_y curve x y ≡ # 2 * y = by_ring (reify terms) tt in
+        let top : # 3 * x ^ₙ 2 + # 2 * 𝟘 * x + - # 3 - 𝟘 * y ≡ # 3 * x ^ₙ 2 - # 3 =
+          by_ring (reify terms) tt in
+        ((# 3 * x ^ₙ 2 - # 3) / (# 2 * y), slope_of_Y-ne refl n ∙ ap₂ ◌/◌ top bottom,
+          div-mul_cancel₀ _ y0)
+
+    itself : (x y : F) (h h' : Nonsingular curve x y)
+        → Stands (X₃ b x y 𝟙 x y 𝟙) (Y₃ b x y 𝟙 x y 𝟙) (Z₃ b x y 𝟙 x y 𝟙) (some x y h + some x y h')
+    itself x y h h' =
+        let (s, is, steep) = doubled x y h in
+        let steep' = ap (λ t. t * (# 2 * y)) is ∙ steep in
+        let (ex, ey, ez) = with-itself x y in
+        let at_b = on_curve x y h in
+        let y0 = mul-ne-zero two (not_flat x y h) in
+        subst (Stands _ _ _) (sym (Curve.add_of_Y-ne {h₁ = h} {h₂ = h'} (not_opposite x y h))) (
+          same _ _ _ _ _ _ (some _ _ (Curve.add h h' λ c. not_opposite x y h c.1))
+            (ap (λ t. X₃ t x y 𝟙 x y 𝟙) at_b ∙ ex) (ap (λ t. Y₃ t x y 𝟙 x y 𝟙) at_b ∙ ey)
+            (ap (λ t. Z₃ t x y 𝟙 x y 𝟙) at_b ∙ ez)
+            (ap (λ t. # 2 * y * t) (sym (tangent_x x y _ steep')) ∙ by_ring (reify terms) tt,
+              sym (tangent_y x y _ steep'), pow-ne-zero 3 y0))
+
+    opposite : (x y : F) (h : Nonsingular curve x y) (h' : Nonsingular curve x (- y))
+        → Stands
+            (X₃ b x y 𝟙 x (- y) 𝟙)
+            (Y₃ b x y 𝟙 x (- y) 𝟙)
+            (Z₃ b x y 𝟙 x (- y) 𝟙)
+            (some x y h + some x (- y) h')
+    opposite x y h h' =
+        let (s, is, steep) = doubled x y h in
+        let steep' = ap (λ t. t * (# 2 * y)) is ∙ steep in
+        let (ex, ey, ez) = with-opposite x y in
+        let at_b = on_curve x y h in
+        let y0 = mul-ne-zero two (not_flat x y h) in
+        let twice = not_flat _ _ (Curve.add h h λ c. not_opposite x y h c.1) in
+        let back : y ≡ neg_y curve x (- y) = by_ring (reify terms) tt in
+        subst (Stands _ _ _) (sym (Curve.add_of_Y-eq {h₁ = h} {h₂ = h'} refl back))
+          (ap (λ t. X₃ t x y 𝟙 x (- y) 𝟙) at_b ∙ ex,
+            λ e.
+              mul-ne-zero (pow-ne-zero 3 y0) twice
+                (tangent_y x y _ steep' ∙ sym ey ∙ ap (λ t. Y₃ t x y 𝟙 x (- y) 𝟙) (sym at_b) ∙ e),
+            ap (λ t. Z₃ t x y 𝟙 x (- y) 𝟙) at_b ∙ ez)
+
+    both_affine : (x₁ y₁ x₂ y₂ : F) (h₁ : Nonsingular curve x₁ y₁) (h₂ : Nonsingular curve x₂ y₂)
+        → Stands
+            (X₃ b x₁ y₁ 𝟙 x₂ y₂ 𝟙)
+            (Y₃ b x₁ y₁ 𝟙 x₂ y₂ 𝟙)
+            (Z₃ b x₁ y₁ 𝟙 x₂ y₂ 𝟙)
+            (some x₁ y₁ h₁ + some x₂ y₂ h₂)
+    both_affine x₁ y₁ x₂ y₂ h₁ h₂ =
+        by_em (x₁ ≡ x₂)
+          (λ e.
+            by_em (y₂ ≡ - y₁) (λ o. at_opposite x₂ y₂ (sym e) o h₂)
+              λ o. at_itself x₂ y₂ (sym e) (equal_y e o) h₂)
+          λ n. chord x₁ y₁ x₂ y₂ h₁ h₂ n
+      where
+        Sum : (x y : F) → Nonsingular curve x y → Type ℓ
+        Sum x y h =
+            Stands (X₃ b x₁ y₁ 𝟙 x y 𝟙) (Y₃ b x₁ y₁ 𝟙 x y 𝟙) (Z₃ b x₁ y₁ 𝟙 x y 𝟙)
+              (some x₁ y₁ h₁ + some x y h)
+
+        at_opposite : (x y : F) → x ≡ x₁ → y ≡ - y₁ → (h : Nonsingular curve x y) → Sum x y h
+        at_opposite x y ex ey =
+            subst (λ (p : F × F). (h : Nonsingular curve p.0 p.1) → Sum p.0 p.1 h) {x = (x₁, - y₁)}
+              {y = (x, y)} (λ i. (sym ex i, sym ey i)) (opposite x₁ y₁ h₁)
+
+        at_itself : (x y : F) → x ≡ x₁ → y ≡ y₁ → (h : Nonsingular curve x y) → Sum x y h
+        at_itself x y ex ey =
+            subst (λ (p : F × F). (h : Nonsingular curve p.0 p.1) → Sum p.0 p.1 h) {x = (x₁, y₁)}
+              {y = (x, y)} (λ i. (sym ex i, sym ey i)) (itself x₁ y₁ h₁)
+
+        equal_y : x₁ ≡ x₂ → y₂ ≢ - y₁ → y₂ ≡ y₁
+        equal_y e o =
+            or_elim (Y-eq_of_X-eq (Curve.«unfold» h₂).0 (Curve.«unfold» h₁).0 (sym e)) (λ k. k)
+              λ k. absurd (o (k ∙ by_ring (reify terms) tt))
+
+    normal : (P Q : Point curve)
+        → Stands
+            (X₃ b (nx P) (ny P) (nz P) (nx Q) (ny Q) (nz Q))
+            (Y₃ b (nx P) (ny P) (nz P) (nx Q) (ny Q) (nz Q))
+            (Z₃ b (nx P) (ny P) (nz P) (nx Q) (ny Q) (nz Q))
+            (P + Q)
+    normal zero zero =
+        let (x, y, z) = infinity-twice b in
+        subst (Stands _ _ _) (sym (zero-add {M = Point curve} zero))
+          (x, λ e. one_not_zero (sym y ∙ e), z)
+    normal zero (some x y h) =
+        let (ex, ey, ez) = infinity-with b x y in
+        subst (Stands _ _ _) (sym (zero-add {M = Point curve} (some x y h)))
+          (same _ _ _ _ _ _ (some x y h) ex ey (ez ∙ times_one y) (refl, refl, not_flat x y h))
+    normal (some x y h) zero =
+        let (ex, ey, ez) = with-infinity b x y in
+        subst (Stands _ _ _) (sym (add-zero {M = Point curve} (some x y h)))
+          (same _ _ _ _ _ _ (some x y h) ex ey (ez ∙ times_one y) (refl, refl, not_flat x y h))
+    normal (some x₁ y₁ h₁) (some x₂ y₂ h₂) = both_affine x₁ y₁ x₂ y₂ h₁ h₂
+
+    -- Step 2 for the sum: whatever coordinates two points are given in, the formulas return coordinates of their sum.
+    pub add_is : (X₁ Y₁ Z₁ X₂ Y₂ Z₂ : F) (P Q : Point curve)
+        → Stands X₁ Y₁ Z₁ P
+        → Stands X₂ Y₂ Z₂ Q
+        → Stands (X₃ b X₁ Y₁ Z₁ X₂ Y₂ Z₂) (Y₃ b X₁ Y₁ Z₁ X₂ Y₂ Z₂) (Z₃ b X₁ Y₁ Z₁ X₂ Y₂ Z₂) (P + Q)
+    add_is X₁ Y₁ Z₁ X₂ Y₂ Z₂ P Q p q =
+        let (u, u0, ux, uy, uz) = multiple X₁ Y₁ Z₁ P p in
+        let (v, v0, vx, vy, vz) = multiple X₂ Y₂ Z₂ Q q in
+        same _ _ _ _ _ _ (P + Q)
+          ((λ i. X₃ b (ux i) (uy i) (uz i) (vx i) (vy i) (vz i)) ∙ x-scales b _ _ _ _ _ _ u v)
+          ((λ i. Y₃ b (ux i) (uy i) (uz i) (vx i) (vy i) (vz i)) ∙ y-scales b _ _ _ _ _ _ u v)
+          ((λ i. Z₃ b (ux i) (uy i) (uz i) (vx i) (vy i) (vz i)) ∙ z-scales b _ _ _ _ _ _ u v)
+          (scaled ((u * v) ^ₙ 2) _ _ _ (P + Q) (pow-ne-zero 2 (mul-ne-zero u0 v0)) (normal P Q))
+
+    double_z : (X Y Z : F) (P : Point curve) → Stands X Y Z P → Z₂ₓ Y Z ≡ Z₃ b X Y Z X Y Z
+    double_z X Y Z zero (x, y, z) =
+        ap (Z₂ₓ Y) z ∙ double-z-infinity b Y ∙ λ i. Z₃ b (sym x i) Y (sym z i) (sym x i) Y (sym z i)
+    double_z X Y Z (some x' y' h) (x, y, z) = ap (λ t. Z₂ₓ t Z) y ∙ double-z x' y' Z ∙ λ i.
+        Z₃ (sym (on_curve x' y' h) i) (sym x i) (sym y i) Z (sym x i) (sym y i) Z
+
+    -- Step 2 for doubling.
+    pub double_is : (X Y Z : F) (P : Point curve)
+        → Stands X Y Z P
+        → Stands (X₂ₓ b X Y Z) (Y₂ₓ b X Y Z) (Z₂ₓ Y Z) (P + P)
+    double_is X Y Z P p =
+        same _ _ _ _ _ _ (P + P) (double-x b X Y Z) (double-y b X Y Z) (double_z X Y Z P p)
+          (add_is X Y Z X Y Z P P p p)

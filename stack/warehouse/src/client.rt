@@ -1,0 +1,141 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The requests to the service, for one project.
+
+use crate::Error;
+use ::client::request::Request;
+use ::client::url::Url;
+use ::client::Options;
+use google_storage::Tokens;
+use json::Value as Json;
+use std::sync::Arc;
+
+const SERVICE: &str = "https://bigquery.googleapis.com";
+
+/// The warehouse of one project, for an account.
+pub struct Warehouse {
+    address: String,
+    pub(crate) project: String,
+    pub(crate) location: Option<String>,
+    tokens: Arc<Tokens>,
+    pub(crate) options: Options,
+    pub(crate) most_rows: usize,
+    pub(crate) most_bytes: usize,
+}
+
+impl Warehouse {
+    /// `options.tls` has to name the certificates to trust, and `options.max_body` is the largest page of an answer.
+    /// The tokens have to be for the scope `https://www.googleapis.com/auth/bigquery`.
+    pub fn new(project: &str, tokens: Arc<Tokens>, options: Options) -> Result<Warehouse, Error> {
+        Warehouse::at(SERVICE, project, tokens, options)
+    }
+
+    /// The same at another address: an emulator on this machine, or a private endpoint over `https`. A plain `http`
+    /// address of another machine is refused, since the token would cross the network for all to read.
+    pub fn at(address: &str, project: &str, tokens: Arc<Tokens>, options: Options) -> Result<Warehouse, Error> {
+        let address = safe_address(address)?;
+        // `example.org:name` is the older form.
+        let known = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.:".contains(&b);
+        if project.len() > 128 || !project.starts_with(|c: char| c.is_ascii_lowercase()) || !project.bytes().all(known) {
+            return Err(Error::BadName("not the name of a project"));
+        }
+        Ok(Warehouse {
+            address,
+            project: project.to_string(),
+            location: None,
+            tokens,
+            options,
+            most_rows: 500,
+            most_bytes: 5_000_000,
+        })
+    }
+
+    /// Queries run in this location, such as `europe-west3`. Without it the service picks the one of the data.
+    pub fn in_location(mut self, location: &str) -> Result<Warehouse, Error> {
+        if !is_location(location) {
+            return Err(Error::BadName("not the name of a location"));
+        }
+        self.location = Some(location.to_string());
+        Ok(self)
+    }
+
+    /// The largest request of a load, instead of 500 rows and 5 000 000 bytes.
+    pub fn in_batches_of(mut self, rows: usize, bytes: usize) -> Warehouse {
+        self.most_rows = rows;
+        self.most_bytes = bytes;
+        self
+    }
+
+    /// The address of something of this project.
+    pub(crate) fn url(&self, path: &str) -> String {
+        format!("{}/bigquery/v2/projects/{}/{path}", self.address, self.project)
+    }
+
+    /// Sends `body` there, or asks for what is there if there is none.
+    ///
+    /// Only a request whose token was refused goes out a second time: the service did nothing with it.
+    pub(crate) fn send(&self, url: &str, body: Option<&str>) -> Result<Json, Error> {
+        for _ in 0..2 {
+            let token = self.tokens.get().map_err(Error::NoToken)?;
+            let request = match body {
+                Some(body) => Request::new("POST", url)
+                    .and_then(|r| r.header("Content-Type", "application/json"))
+                    .map(|r| r.body(body.as_bytes())),
+                None => Request::new("GET", url),
+            };
+            let request = request.and_then(|r| r.header("Authorization", &token.header())).map_err(Error::Connection)?;
+            let response = ::client::send(&request, &self.options).map_err(Error::Connection)?;
+            match response.status {
+                200..=299 => return decoded(&response.body).ok_or(Error::Unreadable),
+                401 => self.tokens.forget(&token),
+                404 => return Err(Error::NotFound),
+                // The service says 403 for limits as well.
+                status => match reason(&response.body) {
+                    why if status == 403 && why == "accessDenied" => return Err(Error::Forbidden),
+                    why => return Err(Error::Service(status, why)),
+                },
+            }
+        }
+        Err(Error::TokenRefused)
+    }
+}
+
+/// The address without a `/` at its end, if a token may go there and nowhere else.
+pub(crate) fn safe_address(address: &str) -> Result<String, Error> {
+    let url = Url::parse(address).map_err(|_| Error::BadName("the address is not a URL"))?;
+    if !url.is_private() {
+        return Err(Error::BadName("a token goes out over https only"));
+    }
+    // A fragment is not in `target`, but what is put behind the address would become a part of it.
+    if url.target != "/" || address.contains('#') {
+        return Err(Error::BadName("the address has a path"));
+    }
+    Ok(address.trim_end_matches('/').to_string())
+}
+
+/// Whether `text` can be the name of a location.
+pub(crate) fn is_location(text: &str) -> bool {
+    (1..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// A word that the service says, such as `rateLimitExceeded`. Anything else could be a piece of somebody's data.
+pub(crate) fn word(text: Option<&Json>) -> String {
+    let text = text.and_then(Json::as_str).unwrap_or("");
+    if text.len() <= 64 && text.bytes().all(|b| b.is_ascii_alphanumeric()) { text.to_string() } else { String::new() }
+}
+
+/// The JSON in a body, if it is some.
+pub(crate) fn decoded(body: &[u8]) -> Option<Json> {
+    json::decode(std::str::from_utf8(body).ok()?).ok()
+}
+
+/// The word that the service gives for a refusal, or nothing.
+fn reason(body: &[u8]) -> String {
+    let answer = decoded(body);
+    let errors = answer.as_ref().and_then(|a| a.get("error")?.get("errors"));
+    let Some(Json::Array(errors)) = errors else { return String::new() };
+    word(errors.first().and_then(|e| e.get("reason")))
+}

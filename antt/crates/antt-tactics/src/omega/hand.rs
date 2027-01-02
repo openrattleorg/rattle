@@ -41,6 +41,8 @@ pub type Id = usize;
 pub struct Item {
     pub given: Given,
     pub is: Is,
+    /// what `omega` itself reads in a comparison; `given` stays as it was, so that the list's rules see it too
+    compared: Option<(Stated, Pf)>,
     from: From,
     /// of a field: the item that the walk began at
     root: Id,
@@ -84,10 +86,15 @@ pub struct Laid {
 impl Call<'_, '_, '_> {
     pub fn item(&mut self, cx: Cx, given: Given, from: From, root: Option<Id>) -> Id {
         let is = self.what_is(cx, given.ty);
+        let compared = match is {
+            Is::Number | Is::Stated(_) => None,
+            _ => self.turn_compare_forward(cx, given),
+        };
         let id = self.hand.items.len();
         self.hand.items.push(Item {
             given,
             is,
+            compared,
             from,
             root: root.unwrap_or(id),
             cx,
@@ -261,7 +268,7 @@ impl Call<'_, '_, '_> {
         let (rules, mut any) = (self.listed_lemmas(), false);
         for &id in items
             .into_iter()
-            .filter(|_| rules.iter().any(|it| it.forward))
+            .filter(|_| rules.iter().any(|it| it.role.is_forward()))
         {
             let (cx, given) = (self.hand.items[id].cx, self.hand.items[id].given);
             let turned = self.turned_from(cx, &rules, 0, given);
@@ -306,7 +313,7 @@ impl Call<'_, '_, '_> {
         for it in items.iter().map(|&it| &self.hand.items[it]) {
             let own = match it.is {
                 Is::Stated(says) => Some(Gives::Fact(says, it.given.proof)),
-                _ => None,
+                _ => (it.compared).map(|(says, proof)| Gives::Fact(says, proof)),
             };
             let turned = it.turned.iter().flat_map(|it| it.1.iter().cloned());
             let facts = turned.filter(|it| matches!(it, Gives::Fact(..)));
@@ -433,6 +440,9 @@ impl Call<'_, '_, '_> {
         // (a record whose type names the binder of a case may have fields whose types do not)
         let names = |level| self.tc.m.reach(it.ty, &mut self.hand.reaches) > level;
         let bound = is == Is::Record && case.is_some_and(names);
+        if !bound && let Some((says, proof)) = self.turn_compare_forward(cx, it) {
+            all.push(Gives::Fact(says, proof));
+        }
         if !bound
             && let Some((_, made)) = self.turned_forward(cx, rules, 0, it)
             && let Some(ty) = self.free_of(cx, made.ty, case)
@@ -478,7 +488,7 @@ impl Call<'_, '_, '_> {
         let mut all = Vec::new();
         for &id in items {
             let it = &self.hand.items[id];
-            if it.is == Is::Function && it.lemma.is_none() {
+            if it.is == Is::Function && it.compared.is_none() && it.lemma.is_none() {
                 let (cx, given) = (it.cx, it.given);
                 let function = Function {
                     term: self.written(cx, given.proof),
@@ -501,10 +511,16 @@ impl Call<'_, '_, '_> {
         Vec::from_iter(items.iter().filter(serves).map(|&it| all[it].given))
     }
 
+    /// A statement, or a comparison that says one.
+    pub fn is_a_fact(&self, id: Id) -> bool {
+        let it = &self.hand.items[id];
+        matches!(it.is, Is::Stated(_)) || it.compared.is_some()
+    }
+
     /// As a statement or a sum, or by what a rule makes of it.
     pub fn has_been_read(&self, id: Id) -> bool {
         let it = &self.hand.items[id];
-        matches!(it.is, Is::Stated(_)) || it.turned.is_some() || matches!(it.sum, Some(Some(_)))
+        self.is_a_fact(id) || it.turned.is_some() || matches!(it.sum, Some(Some(_)))
     }
 
     /// Whether a listed term brings something.

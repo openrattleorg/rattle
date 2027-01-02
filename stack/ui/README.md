@@ -4,25 +4,25 @@ The core of a UI library for Rattle, of our own design. The design is [RFC 0058]
 
 | File | Owns |
 |---|---|
-| `src/element.rs` | The element tree: text and nodes, keys, and name checks |
-| `src/registry.rs` | `ui component-registry`: list the `<name>.rs` files of a local registry and install one into a project without overwriting it |
-| `src/render.rs` | Server-side rendering to HTML, with escaping |
-| `src/diff.rs` | `diff` and `apply`: the patches that turn one tree into another |
-| `src/svg.rs` | SVG: namespaces, SVG's camelCase names, `xlink:href` and the other prefixed names |
-| `src/markup.rs` | `markup!`: write a tree like HTML, with names checked by the compiler |
-| `src/island.rs` | `Island`: a part of a static page that runs in the browser, for `island:` in `markup!` |
-| `src/html.rs` | HTML to `markup!` source, flagging what the markup cannot carry |
-| `src/i18n.rs` | Pure translation catalogs: locale selection, fallback, message-key fallback and value interpolation |
-| `src/i18n/plural.rs` | Plural forms: which of a language's forms goes with a number, and the message for it |
-| `src/i18n/choose.rs` | The catalog's locale for a user's list of languages |
-| `src/i18n/direction.rs` | `TextDirection`: whether a locale is written from left to right or from right to left |
-| `src/format.rs` | Formatter: lays out every `markup!` in a Rust file, leaving what it cannot read as written |
-| `src/lint.rs` | Hook rules and server-only references: reports unsafe hook calls and calls to server-marked functions from unmarked callers |
-| `src/server_only.rs` | `server_only!` and `on_server!`: code that only the server build has |
-| `src/main.rs` | The `ui` command: HTML to `markup!` (default), `ui fmt` (format a Rust file) and `ui lint FILE...` (hook and server-only rules) |
+| `src/element.rt` | The element tree: text and nodes, keys, and name checks |
+| `src/registry.rt` | `ui component-registry`: list the `<name>.rt` files of a local registry and install one into a project without overwriting it |
+| `src/render.rt` | Server-side rendering to HTML, with escaping |
+| `src/diff.rt` | `diff` and `apply`: the patches that turn one tree into another |
+| `src/svg.rt` | SVG: namespaces, SVG's camelCase names, `xlink:href` and the other prefixed names |
+| `src/markup.rt` | `markup!`: write a tree like HTML, with names checked by the compiler |
+| `src/island.rt` | `Island`: a part of a static page that runs in the browser, for `island:` in `markup!` |
+| `src/html.rt` | HTML to `markup!` source, flagging what the markup cannot carry |
+| `src/i18n.rt` | Pure translation catalogs: locale selection, fallback, message-key fallback and value interpolation |
+| `src/i18n/plural.rt` | Plural forms: which of a language's forms goes with a number, and the message for it |
+| `src/i18n/choose.rt` | The catalog's locale for a user's list of languages |
+| `src/i18n/direction.rt` | `TextDirection`: whether a locale is written from left to right or from right to left |
+| `src/format.rt` | Formatter: lays out every `markup!` in a Rust file, leaving what it cannot read as written |
+| `src/lint.rt` | Hook rules and server-only references: reports unsafe hook calls and calls to server-marked functions from unmarked callers |
+| `src/server_only.rs`, `src/command.rt` | `server_only!` and `on_server!`: code that only the server build has |
+| `src/main.rt` | The `ui` command: HTML to `markup!` (default), `ui fmt` (format a Rust file) and `ui lint FILE...` (hook and server-only rules); `ui --help` lists its forms. HTML and `ui fmt` read standard input only, and a file name after them is refused |
 | `editor/` | Editor extension: `ui fmt` and HTML to `markup!` as commands |
-| `src/a11y.rs` | Accessible output: the accessibility tree (roles, names, states), keyboard focus order and a check for unnamed controls |
-| `src/tests.rs` | The properties below, checked on thousands of generated trees |
+| `src/a11y.rt` | Accessible output: the accessibility tree (roles, names, states), keyboard focus order and a check for unnamed controls |
+| `src/tests.rt` | The properties below, checked on thousands of generated trees |
 
 ## What it keeps
 
@@ -69,7 +69,7 @@ The core of a UI library for Rattle, of our own design. The design is [RFC 0058]
 | A client build holds no code, name or string that is marked as the server's, and gets `None` for its value | `server_only::a_client_build_holds_no_marked_code`, `server_only::shared_code_gets_the_value_on_the_server_and_none_on_a_client` |
 | A server-only report has the rule and a fix | `lint::a_report_has_one_editor_line_per_finding` |
 
-These are tests today, not proofs. The files are in Rattle's Rust dialect (`.rs`), and Rattle builds them. Each property becomes a contract when its file is renamed to `.rt`.
+These are tests today, not proofs. The files are in Rattle's Rust dialect, and Rattle builds them. Each property can become a contract in the same file.
 
 ## Building a list
 
@@ -249,6 +249,12 @@ let list = markup!(ul { class: "todo",
   with rustc's "a constant with a similar name exists" suggestion. A value
   that is not an attribute value or a child fails there too.
 - Text is escaped when rendered, as all text is: no value becomes markup.
+- A `javascript:` link is refused (and left out by the `head` calls, which cannot fail), since a link often comes from a visitor and
+  would run as a script on a click.
+- The text of a `<script>` is code, so it goes in as written. One that holds
+  `</script` or `<!--` is escaped, and then fails or runs with a changed text:
+  in a string, write that `<` as `\u003c`. A visitor's text has a place there
+  only as encoded JSON, with each `<` of it written as `\u003c`.
 - `island: ...` makes the tag an island, the one part of a static page that
   has code in the browser. See
   [Islands](../ui-web/README.md#islands-a-static-page-with-a-few-live-parts).
@@ -260,7 +266,7 @@ design can be pasted in. The `ui` command does the same from standard input:
 
 ```sh
 stack/test.sh ui            # builds $STACK_OUT/ui too
-$STACK_OUT/ui < page.html > page.rs
+$STACK_OUT/ui < page.html > page.rt
 ```
 
 Tags, attributes, text and nesting are kept exactly; indentation (text that
@@ -277,7 +283,7 @@ tags and text outside any element are reported.
 way, so markup reads alike whoever wrote it:
 
 ```sh
-$STACK_OUT/ui fmt < page.rs > page.formatted.rs
+$STACK_OUT/ui fmt < page.rt > page.formatted.rt
 ```
 
 Attributes stay on the tag's line while it fits in `format::WIDTH` (100)
@@ -302,8 +308,8 @@ another's state. `ui lint` reports each call that cannot promise that:
 | `hook-after-early-return` | after a `return` taken inside a condition or loop of the same function |
 
 ```sh
-$STACK_OUT/ui lint src/*.rs     # exit 1 when anything is reported
-src/page.rs:5:13: warning[hook-after-early-return]: `use_count` is called after an early return, so renders that return skip it; fix: call `use_count` before the return on line 3
+$STACK_OUT/ui lint src/*.rt     # exit 1 when anything is reported
+src/page.rt:5:13: warning[hook-after-early-return]: `use_count` is called after an early return, so renders that return skip it; fix: call `use_count` before the return on line 3
 ```
 
 Each line is `path:line:column:`, the form editors and terminals link to, so
@@ -507,7 +513,7 @@ arrow keys and pointers.
 
 ## Local component registry
 
-`ui component-registry` reads a local directory containing one `<name>.rs`
+`ui component-registry` reads a local directory containing one `<name>.rt`
 file per ready-made component. It never uses a network. List the components,
 then install one into a project:
 
@@ -516,7 +522,7 @@ $STACK_OUT/ui component-registry list REGISTRY
 $STACK_OUT/ui component-registry add REGISTRY card PROJECT
 ```
 
-The second command writes `PROJECT/components/card.rs` and prints that path.
+The second command writes `PROJECT/components/card.rt` and prints that path.
 It refuses an invalid name, a missing component and an existing destination,
 so local work is not overwritten. The fixture in
 `src/tests/fixtures/registry/` is a small ready-made card used by the tests:

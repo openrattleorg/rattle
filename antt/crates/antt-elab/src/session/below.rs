@@ -779,10 +779,8 @@ fn beside_the_parts(dir: &std::path::Path, which: &str) -> std::path::PathBuf {
 pub(crate) fn remove_the_parts(dir: &std::path::Path) -> std::io::Result<()> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     let (folder, old) = (dir.join(CARRIED), beside_the_parts(dir, "old"));
-    let absent = || {
-        let missing = |e: std::io::Error| matches!(e.kind(), NotFound | NotADirectory);
-        std::fs::symlink_metadata(&folder).is_err_and(missing)
-    };
+    let absent =
+        || std::fs::symlink_metadata(&folder).is_err_and(|e| crate::project::nothing_is_there(&e));
     match std::fs::rename(&folder, &old) {
         Ok(()) => std::fs::remove_dir_all(old),
         Err(e) if e.kind() == NotFound => Ok(()),

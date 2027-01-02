@@ -1,0 +1,120 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::collections::HashMap;
+
+struct Section {
+    number: String,
+    depth: usize,
+    title: String,
+    words: usize,
+}
+
+fn heading_parts(line: &str) -> Option<(usize, &str)> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 4 {
+        return None;
+    }
+    let rest = line[hashes..].strip_prefix(' ')?;
+    Some((hashes, rest.trim()))
+}
+
+fn extract_links(line: &str) -> Vec<(&str, &str)> {
+    let mut found = Vec::new();
+    let mut rest = line;
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let Some(mid) = after_open.find("](") else {
+            break;
+        };
+        let label = &after_open[..mid];
+        let after_mid = &after_open[mid + 2..];
+        let Some(close) = after_mid.find(')') else {
+            break;
+        };
+        let url = &after_mid[..close];
+        found.push((label, url));
+        rest = &after_mid[close + 1..];
+    }
+    found
+}
+
+fn main() {
+    let doc = [
+        "# Guide",
+        "Intro text with a [manual](https://example.org/manual).",
+        "## Setup",
+        "Install the tool and check the version.",
+        "See [faq](https://example.org/faq) for notes.",
+        "### Linux",
+        "Run the script directly.",
+        "## Setup",
+        "A repeated section title tests lookup counts.",
+        "## Summary",
+        "All checks passed.",
+    ];
+
+    let mut counters = [0usize; 4];
+    let mut sections: Vec<Section> = Vec::new();
+    let mut links: Vec<(String, String)> = Vec::new();
+    // Used strictly for counts looked up by insertion-ordered section titles.
+    let mut title_counts: HashMap<String, usize> = HashMap::new();
+    let mut title_order: Vec<String> = Vec::new();
+
+    for line in doc {
+        if let Some((depth, title)) = heading_parts(line) {
+            counters[depth - 1] += 1;
+            for counter in &mut counters[depth..] {
+                *counter = 0;
+            }
+            let number = counters[..depth]
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            let key = title.to_string();
+            let entry = title_counts.entry(key.clone()).or_insert(0);
+            if *entry == 0 {
+                title_order.push(key);
+            }
+            *entry += 1;
+            sections.push(Section {
+                number,
+                depth,
+                title: title.to_string(),
+                words: 0,
+            });
+        } else {
+            if let Some(current) = sections.last_mut() {
+                current.words += line.split_whitespace().count();
+            }
+            for (label, url) in extract_links(line) {
+                links.push((label.to_string(), url.to_string()));
+            }
+        }
+    }
+
+    println!("outline:");
+    for section in &sections {
+        let indent = "  ".repeat(section.depth - 1);
+        println!(
+            "{indent}{} {} ({} words)",
+            section.number, section.title, section.words
+        );
+    }
+
+    println!("duplicates:");
+    for title in &title_order {
+        let count = title_counts[title];
+        if count > 1 {
+            println!("  '{title}' appears {count} times");
+        }
+    }
+
+    println!("links:");
+    for (idx, (label, url)) in links.iter().enumerate() {
+        println!("  [{}] {} -> {}", idx + 1, label, url);
+    }
+}

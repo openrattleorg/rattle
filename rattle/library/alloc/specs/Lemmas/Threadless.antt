@@ -3,24 +3,17 @@
 
 -- For the goals of `Send` and `Sync`: one lemma for each formula that is shut or defined by cases.
 mod Threadless {𝓁} where
-from Prim.Native.Nat use ℕ, ◌-◌
+from Prim.Native.Nat use ℕ
 from Rattle.alloc.specs.Heap use allocation, backing, block
-use Rattle.alloc.specs.Slots {𝓁} as slots
 from Rattle.core.specs.Unsafe.Allocator.Receipt use may_free, receipt
 from Rattle.core.specs.Unsafe.Allocator.Static use backing_of
-from Rattle.core.specs.Lemmas.Threads.Threadless {𝓁} use in_core, slot_lends
-from Rattle.core.specs.Unsafe.Memory use size_of
-use Rattle.core.types {𝓁} as core
-from RattleLanguage.Types use Concrete, Declarations
+from Rattle.core.specs.Lemmas.Threads.Threadless {𝓁} use in_core
+from RattleLanguage.Types use Declarations
 from RattleLanguage.Value use Pointer, Value, ptr
-from RattleOwnership.Lifetime use Lifetime
-from RattleOwnership.Marking {𝓁} use
-    IsSend, IsSync, Known, LendsThreadless, OwnsThreadless, Rules, Threadless
-from RattleOwnership.Model use Model, unlisted
+from RattleOwnership.Marking {𝓁} use Known, Rules, Threadless
+from RattleOwnership.Model use Model
 from RattleOwnership.Name {𝓁} use Name
-from RattleTriples.Locations use offset_by
-from RattleTypes.Rules.Threadless {𝓁} use by_shape, in_both, in_either, in_places, in_some, in_true
-from std.List use List, [], ◌∷◌
+from RattleTypes.Rules.Threadless {𝓁} use by_shape
 
 mod _ {relied_on : Rules} {K : Known relied_on} ⦃D : Declarations⦄ where
   pub in_backing : (m : Model) (v : Value) → Threadless K (backing_of backing m v)
@@ -34,29 +27,5 @@ mod _ {relied_on : Rules} {K : Known relied_on} ⦃D : Declarations⦄ where
   pub in_allocation : (T : Name) (p : Pointer) (count : ℕ) → Threadless K (allocation T p count)
   unfolding allocation
   in_allocation _ _ _ = in_block _ _ _
-
-mod _ {relied_on : Rules} {K : Known relied_on} ⦃D : Declarations⦄ (Self : Concrete)
-    (T : Name) where
-  pub slots_own : IsSend K (core.slot-Slot-name T) → OwnsThreadless K (slots.definition Self T)
-  slots_own is_send m v _ =
-      in_both _ _
-        (in_some _ _ λ _.
-          in_both _ _ (in_places (core.slot-Slot-name T) (slots.start_of v) (unlisted m) is_send)
-            (in_either _ _ (hlevel by_shape) (in_allocation _ _ _)))
-        (hlevel by_shape)
-
-  in_shared_slots :
-      IsSync K T
-      → (size : ℕ) (κ : Lifetime) (p : Pointer) (all : List Model)
-      → Threadless K (slots.shared_slots T size κ p all)
-  in_shared_slots _ _ _ _ [] = in_true
-  in_shared_slots is_sync size κ p (m ∷ rest) =
-      in_both _ _ (slot_lends is_sync κ m p)
-        (in_shared_slots is_sync size κ (offset_by p size) rest)
-
-  pub slots_lend : IsSync K T → LendsThreadless K (slots.definition Self T)
-  slots_lend is_sync κ m _ = in_some _ _ λ z. in_both _ _ (hlevel by_shape) (
-      in_shared_slots is_sync (size_of (core.slot-Slot-name T)) κ (slots.start_of z.lower.0)
-        (unlisted m))
 
 pub ruleset in_alloc = (in_block, in_allocation)

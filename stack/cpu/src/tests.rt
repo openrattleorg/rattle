@@ -1,0 +1,541 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+
+use crate::ffi::{
+    AttrCreate, ConvDescCreate, Destroy, EffectiveCpuIsa, EngineCreate, ExecArg, Execute, Handle, Library,
+    MemoryCreate, MemoryDescCreate, MemoryDescSize, PrimitiveCreate, SetMathMode, Sgemm, Status, StreamCreate, Wait,
+    keep_first,
+};
+use crate::linux::{check_buffer, convolve_with, effective_cpu_isa_with, sgemm_with};
+use crate::{Error, convolve, effective_cpu_isa, sgemm};
+use gpu_core::reference::{self, ConvCase};
+use gpu_core::{Conv2dShape, GemmShape};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ptr::null_mut;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicPtr;
+
+const CASE: ConvCase = ConvCase {
+    input: [2, 2, 6, 9], filter: [3, 2, 2, 3], pad: [1, 2], stride: [2, 3], dilation: [2, 1],
+};
+const CREATE_DESC: &str = "dnnl_memory_desc_create_with_tag";
+const CREATE_MEMORY: &str = "dnnl_memory_create";
+const EXECUTE: &str = "dnnl_primitive_execute";
+const WAIT: &str = "dnnl_stream_wait";
+const SETUP: &[(&str, &str)] = &[
+    ("engine", "dnnl_engine_create"),
+    ("stream", "dnnl_stream_create"),
+    ("input descriptor", CREATE_DESC),
+    ("input size", ""),
+    ("weights descriptor", CREATE_DESC),
+    ("weights size", ""),
+    ("output descriptor", CREATE_DESC),
+    ("output size", ""),
+    ("attributes", "dnnl_primitive_attr_create"),
+    ("strict FP32", "dnnl_primitive_attr_set_fpmath_mode"),
+    ("convolution descriptor", "dnnl_convolution_forward_primitive_desc_create"),
+    ("primitive", "dnnl_primitive_create"),
+    ("input memory", CREATE_MEMORY),
+    ("weights memory", CREATE_MEMORY),
+    ("output memory", CREATE_MEMORY),
+];
+const OBJECTS: &[(&str, &str, &str)] = &[
+    ("engine", "drop engine", "dnnl_engine_destroy"),
+    ("stream", "drop stream", "dnnl_stream_destroy"),
+    ("input descriptor", "drop input descriptor", "dnnl_memory_desc_destroy"),
+    ("weights descriptor", "drop weights descriptor", "dnnl_memory_desc_destroy"),
+    ("output descriptor", "drop output descriptor", "dnnl_memory_desc_destroy"),
+    ("attributes", "drop attributes", "dnnl_primitive_attr_destroy"),
+    ("convolution descriptor", "drop convolution descriptor", "dnnl_primitive_desc_destroy"),
+    ("primitive", "drop primitive", "dnnl_primitive_destroy"),
+    ("input memory", "drop input memory", "dnnl_memory_destroy"),
+    ("weights memory", "drop weights memory", "dnnl_memory_destroy"),
+    ("output memory", "drop output memory", "dnnl_memory_destroy"),
+];
+
+/// Only the convolution lifecycle test uses this recording library.
+struct Trace {
+    calls: Vec<&'static str>,
+    fail: [&'static str; 2],
+    null_handle: &'static str,
+    missing_symbol: &'static str,
+    dst: usize,
+}
+
+static TRACE: Mutex<Trace> = Mutex::new(Trace {
+    calls: Vec::new(), fail: [""; 2], null_handle: "", missing_symbol: "", dst: 0,
+});
+
+fn record(call: &'static str, valid: bool) -> Status {
+    let mut trace = TRACE.lock().unwrap();
+    trace.calls.push(call);
+    if !valid { 91 } else if call == trace.fail[0] { 5 } else if call == trace.fail[1] { 2 } else { 0 }
+}
+
+fn reset(fail: [&'static str; 2]) {
+    *TRACE.lock().unwrap() = Trace { calls: Vec::new(), fail, null_handle: "", missing_symbol: "", dst: 0 };
+}
+
+fn expect_calls(setup: usize, run: &[&str], teardown: usize) {
+    let mut expected = vec!["open"];
+    for &(event, _) in &SETUP[..setup] {
+        expected.push(event);
+    }
+    expected.extend_from_slice(run);
+    for &(created, destroy, _) in OBJECTS.iter().rev() {
+        if SETUP[..teardown].iter().any(|&(event, _)| event == created) {
+            expected.push(destroy);
+        }
+    }
+    expected.push("close");
+    assert_eq!(TRACE.lock().unwrap().calls.as_slice(), expected.as_slice());
+}
+
+unsafe fn make(out: *mut Handle, call: &'static str, id: usize, valid: bool) -> Status {
+    let result = record(call, valid && !out.is_null());
+    if result == 0 && TRACE.lock().unwrap().null_handle != call {
+        // SAFETY: the stub constructor was passed a valid writable handle slot.
+        unsafe { *out = id as Handle };
+    }
+    result
+}
+
+unsafe extern "C" fn engine(out: *mut Handle, kind: c_uint, index: usize) -> Status {
+    // SAFETY: out is the adapter's handle slot.
+    unsafe { make(out, "engine", 1, kind == 1 && index == 0) }
+}
+
+unsafe extern "C" fn stream(out: *mut Handle, engine: Handle, flags: c_uint) -> Status {
+    // SAFETY: out is the adapter's handle slot.
+    unsafe { make(out, "stream", 2, engine as usize == 1 && flags == 1) }
+}
+
+unsafe extern "C" fn descriptor(
+    out: *mut Handle, rank: c_int, dims: *const i64, dtype: c_uint, tag: c_uint,
+) -> Status {
+    if rank != 4 || dims.is_null() || dtype != 3 || tag != 5 {
+        return 91;
+    }
+    // SAFETY: the adapter supplies a rank-four array.
+    let dims = unsafe { std::slice::from_raw_parts(dims, 4) };
+    let (event, id) = if dims == [2, 2, 6, 9] {
+        ("input descriptor", 3)
+    } else if dims == [3, 2, 2, 3] {
+        ("weights descriptor", 4)
+    } else if dims == [2, 3, 3, 4] {
+        ("output descriptor", 5)
+    } else {
+        return 91;
+    };
+    // SAFETY: out is the adapter's handle slot.
+    unsafe { make(out, event, id, true) }
+}
+
+unsafe extern "C" fn descriptor_size(desc: *const c_void) -> usize {
+    let (event, size) = match desc as usize {
+        3 => ("input size", 864),
+        4 => ("weights size", 144),
+        5 => ("output size", 288),
+        _ => return 0,
+    };
+    if record(event, true) == 0 { size } else { size + 4 }
+}
+
+unsafe extern "C" fn attributes(out: *mut Handle) -> Status {
+    // SAFETY: out is the adapter's handle slot.
+    unsafe { make(out, "attributes", 6, true) }
+}
+
+unsafe extern "C" fn math_mode(attr: Handle, mode: c_uint) -> Status {
+    record("strict FP32", attr as usize == 6 && mode == 0)
+}
+
+unsafe extern "C" fn convolution_desc(
+    out: *mut Handle, engine: Handle, prop: c_uint, alg: c_uint, input: *const c_void, weights: *const c_void,
+    bias: *const c_void, dst: *const c_void, strides: *const i64, dilates: *const i64, left: *const i64,
+    right: *const i64, attr: *const c_void,
+) -> Status {
+    if strides.is_null() || dilates.is_null() || left.is_null() || right.is_null() {
+        return 91;
+    }
+    let handles = [engine as usize, input as usize, weights as usize, dst as usize, attr as usize];
+    // SAFETY: these four arrays each cover the two axes of the validated descriptors.
+    let spatial = unsafe {
+        std::slice::from_raw_parts(strides, 2) == [2, 3] && std::slice::from_raw_parts(dilates, 2) == [1, 0]
+            && std::slice::from_raw_parts(left, 2) == [1, 2] && std::slice::from_raw_parts(right, 2) == [1, 2]
+    };
+    let valid = spatial && handles == [1, 3, 4, 5, 6] && bias.is_null() && prop == 96 && alg == 1;
+    // SAFETY: out is the adapter's handle slot.
+    unsafe { make(out, "convolution descriptor", 7, valid) }
+}
+
+unsafe extern "C" fn primitive(out: *mut Handle, desc: *const c_void) -> Status {
+    // SAFETY: out is the adapter's handle slot.
+    unsafe { make(out, "primitive", 8, desc as usize == 7) }
+}
+
+unsafe extern "C" fn memory(out: *mut Handle, desc: *const c_void, engine: Handle, data: Handle) -> Status {
+    let (event, id, first) = match desc as usize {
+        3 => ("input memory", 9, 1.0),
+        4 => ("weights memory", 10, 2.0),
+        5 => ("output memory", 11, 0.0),
+        _ => return 91,
+    };
+    if data.is_null() || (data as usize) % 4 != 0 {
+        return 91;
+    }
+    // SAFETY: data points to the adapter's checked, nonempty staging buffer.
+    let valid = engine as usize == 1 && unsafe { *data.cast::<f32>() == first };
+    // SAFETY: out is the adapter's handle slot.
+    let result = unsafe { make(out, event, id, valid) };
+    if result == 0 && id == 11 {
+        TRACE.lock().unwrap().dst = data as usize;
+    }
+    result
+}
+
+macro_rules! destructor {
+    ($name:ident, $first:literal, $last:literal) => {
+        unsafe extern "C" fn $name(handle: Handle) -> Status {
+            let id = handle as usize;
+            if id < $first || id > $last {
+                return record("wrong destructor", false);
+            }
+            record(OBJECTS[id - 1].1, true)
+        }
+    };
+}
+
+destructor!(destroy_engine, 1, 1);
+destructor!(destroy_stream, 2, 2);
+destructor!(destroy_memory_desc, 3, 5);
+destructor!(destroy_attributes, 6, 6);
+destructor!(destroy_convolution_desc, 7, 7);
+destructor!(destroy_primitive, 8, 8);
+destructor!(destroy_memory, 9, 11);
+
+unsafe extern "C" fn execute(primitive: *const c_void, stream: Handle, count: c_int, args: *const ExecArg) -> Status {
+    if count != 3 || args.is_null() {
+        return 91;
+    }
+    // SAFETY: args points to the adapter's array of three argument pairs.
+    let args = unsafe { std::slice::from_raw_parts(args, 3) };
+    let ids = [args[0].memory as usize, args[1].memory as usize, args[2].memory as usize];
+    record(EXECUTE, primitive as usize == 8 && stream as usize == 2
+        && [args[0].arg, args[1].arg, args[2].arg] == [1, 33, 17] && ids == [9, 10, 11])
+}
+
+unsafe extern "C" fn wait(stream: Handle) -> Status {
+    let dst = TRACE.lock().unwrap().dst;
+    let result = record(WAIT, stream as usize == 2 && dst != 0);
+    if result == 0 {
+        // SAFETY: the stage's destination remains live through the wait.
+        // Writing here makes a copy made before waiting observable.
+        unsafe { *(dst as *mut f32) = 42.0 };
+    }
+    result
+}
+
+fn present(name: &CStr) -> Handle {
+    if name.to_bytes() == b"libdnnl.so.3" { 1usize as Handle } else { null_mut() }
+}
+
+fn recording_open(name: &CStr) -> Handle {
+    record("open", true);
+    present(name)
+}
+
+unsafe fn recording_close(_: Handle) {
+    record("close", true);
+}
+
+macro_rules! pointer {
+    ($signature:ty, $function:ident) => {{
+        // SAFETY: the stand-in uses the same ABI as the requested export.
+        unsafe { std::mem::transmute::<$signature, Handle>($function) }
+    }};
+}
+
+unsafe fn recording_symbol(_: Handle, name: &str) -> Handle {
+    if TRACE.lock().unwrap().missing_symbol == name {
+        return null_mut();
+    }
+    match name {
+        "dnnl_engine_create" => pointer!(EngineCreate, engine),
+        "dnnl_stream_create" => pointer!(StreamCreate, stream),
+        CREATE_DESC => pointer!(MemoryDescCreate, descriptor),
+        "dnnl_memory_desc_get_size" => pointer!(MemoryDescSize, descriptor_size),
+        "dnnl_primitive_attr_create" => pointer!(AttrCreate, attributes),
+        "dnnl_primitive_attr_set_fpmath_mode" => pointer!(SetMathMode, math_mode),
+        "dnnl_convolution_forward_primitive_desc_create" => pointer!(ConvDescCreate, convolution_desc),
+        "dnnl_primitive_create" => pointer!(PrimitiveCreate, primitive),
+        CREATE_MEMORY => pointer!(MemoryCreate, memory),
+        EXECUTE => pointer!(Execute, execute),
+        WAIT => pointer!(Wait, wait),
+        "dnnl_engine_destroy" => pointer!(Destroy, destroy_engine),
+        "dnnl_stream_destroy" => pointer!(Destroy, destroy_stream),
+        "dnnl_memory_desc_destroy" => pointer!(Destroy, destroy_memory_desc),
+        "dnnl_primitive_attr_destroy" => pointer!(Destroy, destroy_attributes),
+        "dnnl_primitive_desc_destroy" => pointer!(Destroy, destroy_convolution_desc),
+        "dnnl_primitive_destroy" => pointer!(Destroy, destroy_primitive),
+        "dnnl_memory_destroy" => pointer!(Destroy, destroy_memory),
+        _ => null_mut(),
+    }
+}
+
+fn recording_library() -> Result<Library, Error> {
+    // SAFETY: the stand-in's handles and exports are used only by these callbacks.
+    unsafe { Library::open_with(recording_open, recording_symbol, recording_close) }
+}
+
+fn failed(function: &'static str) -> Error {
+    Error::Status { function, code: 5 }
+}
+
+#[test]
+fn convolution_cleans_up_each_failed_step() {
+    let shape = Conv2dShape::new(CASE.input, CASE.filter, CASE.pad, CASE.stride, CASE.dilation).unwrap();
+    let input = vec![1.0; 216];
+    let weights = vec![2.0; 36];
+    let mut output = [123.0; 72];
+
+    reset([""; 2]);
+    TRACE.lock().unwrap().missing_symbol = EXECUTE;
+    assert_eq!(convolve_with(recording_library, &shape, &input, &weights, &mut output),
+               Err(Error::MissingSymbol(EXECUTE)));
+    expect_calls(0, &[], 0);
+
+    for (at, &(event, function)) in SETUP.iter().enumerate() {
+        reset([event, ""]);
+        let expected = match event {
+            "input size" => Error::DescriptorSize { expected: 864, actual: 868 },
+            "weights size" => Error::DescriptorSize { expected: 144, actual: 148 },
+            "output size" => Error::DescriptorSize { expected: 288, actual: 292 },
+            _ => failed(function),
+        };
+        assert_eq!(convolve_with(recording_library, &shape, &input, &weights, &mut output), Err(expected));
+        expect_calls(at + 1, &[], at);
+    }
+
+    reset([""; 2]);
+    TRACE.lock().unwrap().null_handle = "engine";
+    assert_eq!(convolve_with(recording_library, &shape, &input, &weights, &mut output),
+               Err(Error::NullHandle("dnnl_engine_create")));
+    expect_calls(1, &[], 0);
+
+    reset([EXECUTE, "drop output memory"]);
+    assert_eq!(convolve_with(recording_library, &shape, &input, &weights, &mut output), Err(failed(EXECUTE)));
+    expect_calls(SETUP.len(), &[EXECUTE, WAIT], SETUP.len());
+
+    for &(_, event, function) in OBJECTS {
+        reset([event, ""]);
+        assert_eq!(convolve_with(recording_library, &shape, &input, &weights, &mut output), Err(failed(function)));
+        expect_calls(SETUP.len(), &[EXECUTE, WAIT], SETUP.len());
+    }
+
+    for (execute, fail) in [(0, [WAIT, ""]), (2, [WAIT, EXECUTE])] {
+        reset(fail);
+        assert_eq!(convolve_with(recording_library, &shape, &input, &weights, &mut output),
+                   Err(Error::WaitFailed { execute, wait: 5 }));
+        let calls = &TRACE.lock().unwrap().calls;
+        let mut expected = vec!["open"];
+        expected.extend(SETUP.iter().map(|&(event, _)| event));
+        expected.extend_from_slice(&[EXECUTE, WAIT]);
+        assert_eq!(calls.as_slice(), expected.as_slice());
+    }
+    assert_eq!(output, [123.0; 72]);
+
+    reset([""; 2]);
+    convolve_with(recording_library, &shape, &input, &weights, &mut output).unwrap();
+    expect_calls(SETUP.len(), &[EXECUTE, WAIT], SETUP.len());
+    assert_eq!(output[0], 42.0);
+    assert_eq!(output[1], 0.0);
+}
+
+fn absent(_: &CStr) -> Handle { null_mut() }
+unsafe fn no_symbol(_: Handle, _: &str) -> Handle { null_mut() }
+unsafe fn discard(_: Handle) {}
+
+fn missing_library() -> Result<Library, Error> {
+    // SAFETY: absent hands out no loader reference.
+    unsafe { Library::open_with(absent, no_symbol, discard) }
+}
+
+fn missing_symbols() -> Result<Library, Error> {
+    // SAFETY: the fake handle is only passed to the stand-in callbacks.
+    unsafe { Library::open_with(present, no_symbol, discard) }
+}
+
+#[test]
+fn loader_names_the_missing_library_and_symbol() {
+    assert_eq!(effective_cpu_isa_with(missing_library), Err(Error::MissingLibrary("libdnnl.so.3")));
+    assert_eq!(effective_cpu_isa_with(missing_symbols), Err(Error::MissingSymbol("dnnl_get_effective_cpu_isa")));
+    let shape = GemmShape::new(1, 1, 1).unwrap();
+    assert_eq!(sgemm_with(missing_symbols, &shape, &[1.0], &[1.0], &mut [0.0]),
+               Err(Error::MissingSymbol("dnnl_sgemm")));
+}
+
+#[test]
+fn a_found_library_is_kept_and_a_missing_one_is_looked_for_again() {
+    let kept = AtomicPtr::new(null_mut());
+    assert!(keep_first(&kept, null_mut).is_null());
+    assert_eq!(keep_first(&kept, || 1usize as Handle) as usize, 1);
+    assert_eq!(keep_first(&kept, || panic!("the library was opened twice")) as usize, 1);
+}
+
+fn unexpected_open() -> Result<Library, Error> {
+    panic!("invalid input reached the loader");
+}
+
+#[test]
+fn bad_slices_are_refused_before_opening_the_library() {
+    let shape = GemmShape::new(2, 1, 1).unwrap();
+    let mut two = [0.0; 2];
+    let mut one = [0.0];
+    for (a, b, output, buffer, expected, actual) in [
+        (&[1.0][..], &[1.0][..], &mut two[..], "A", 2, 1),
+        (&[1.0, 1.0][..], &[1.0, 1.0][..], &mut one[..], "B", 1, 2),
+    ] {
+        assert_eq!(sgemm_with(unexpected_open, &shape, a, b, output),
+                   Err(Error::WrongLength { buffer, expected, actual }));
+    }
+    assert_eq!(sgemm_with(unexpected_open, &shape, &[1.0, 1.0], &[1.0], &mut one),
+               Err(Error::WrongLength { buffer: "C", expected: 2, actual: 1 }));
+
+    let shape = Conv2dShape::new([1, 1, 1, 2], [1, 1, 1, 1], [0, 0], [1, 1], [1, 1]).unwrap();
+    assert_eq!(convolve_with(unexpected_open, &shape, &[1.0], &[1.0], &mut two),
+               Err(Error::WrongLength { buffer: "input", expected: 2, actual: 1 }));
+    assert_eq!(convolve_with(unexpected_open, &shape, &[1.0, 1.0], &[], &mut two),
+               Err(Error::WrongLength { buffer: "weights", expected: 1, actual: 0 }));
+    assert_eq!(convolve_with(unexpected_open, &shape, &[1.0, 1.0], &[1.0], &mut one),
+               Err(Error::WrongLength { buffer: "output", expected: 2, actual: 1 }));
+
+    let huge = i32::MAX as usize;
+    let shape = GemmShape::new(huge, 1, huge).unwrap();
+    assert_eq!(sgemm_with(unexpected_open, &shape, &[], &[], &mut []), Err(Error::ByteSpanOverflow("A")));
+    let shape = Conv2dShape::new([huge, huge, 1, 1], [1, huge, 1, 1], [0, 0], [1, 1], [1, 1]).unwrap();
+    assert_eq!(convolve_with(unexpected_open, &shape, &[], &[], &mut []), Err(Error::ByteSpanOverflow("input")));
+
+    // Use an address value instead of constructing an invalid Rust slice.
+    assert_eq!(check_buffer("unaligned", 1, 1, 5), Err(Error::Unaligned("unaligned")));
+    let wrapped = usize::MAX / 4 + 1;
+    assert_eq!(check_buffer("wrapped", wrapped, wrapped, 4), Err(Error::ByteSpanOverflow("wrapped")));
+    assert_eq!(check_buffer("aligned", 1, 1, 4), Ok(4));
+}
+
+unsafe extern "C" fn isa() -> c_uint { 0xfef }
+
+unsafe extern "C" fn multiply(
+    ta: c_char, tb: c_char, m: i64, n: i64, k: i64, alpha: f32, a: *const f32, lda: i64,
+    b: *const f32, ldb: i64, beta: f32, c: *mut f32, ldc: i64,
+) -> Status {
+    if ta != b'N' as c_char || tb != b'N' as c_char || [m, n, k, lda, ldb, ldc] != [1, 2, 3, 3, 2, 2]
+        || alpha != 1.0 || beta != 0.0 || a.is_null() || b.is_null() || c.is_null()
+    {
+        return 91;
+    }
+    // SAFETY: the adapter passed packed FP32 storage for the dimensions checked above.
+    unsafe {
+        let a = std::slice::from_raw_parts(a, 3);
+        let b = std::slice::from_raw_parts(b, 6);
+        let c = std::slice::from_raw_parts_mut(c, 2);
+        c[0] = a[0] * b[0] + a[1] * b[2] + a[2] * b[4];
+        c[1] = a[0] * b[1] + a[1] * b[3] + a[2] * b[5];
+    }
+    0
+}
+
+unsafe fn gemm_symbol(_: Handle, name: &str) -> Handle {
+    match name {
+        "dnnl_get_effective_cpu_isa" => pointer!(EffectiveCpuIsa, isa),
+        "dnnl_sgemm" => pointer!(Sgemm, multiply),
+        _ => null_mut(),
+    }
+}
+
+fn gemm_library() -> Result<Library, Error> {
+    // SAFETY: the stand-in's handles and exports are used only by these callbacks.
+    unsafe { Library::open_with(present, gemm_symbol, discard) }
+}
+
+#[test]
+fn sgemm_passes_row_major_arguments_and_reports_the_isa() {
+    let isa = effective_cpu_isa_with(gemm_library).unwrap();
+    assert_eq!(isa.code(), 0xfef);
+    assert_eq!(isa.name(), Some("dnnl_cpu_isa_avx512_core_amx"));
+    let shape = GemmShape::new(1, 2, 3).unwrap();
+    let mut out = [99.0; 2];
+    sgemm_with(gemm_library, &shape, &[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &mut out).unwrap();
+    assert_eq!(out, [22.0, 28.0]);
+
+    let shape = GemmShape::new(1, 1, 1).unwrap();
+    assert_eq!(sgemm_with(gemm_library, &shape, &[1.0], &[1.0], &mut [0.0]),
+               Err(Error::Status { function: "dnnl_sgemm", code: 91 }));
+}
+
+fn real_library_is_present() -> bool {
+    match effective_cpu_isa() {
+        Ok(isa) => {
+            println!("oneDNN effective CPU ISA is {isa}");
+            true
+        }
+        Err(Error::MissingLibrary(name)) => {
+            assert!(std::env::var_os("RATTLE_CPU_REQUIRE_ONEDNN").is_none(), "{name} is required");
+            println!("skipping the oneDNN comparison because {name} is unavailable");
+            false
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+fn values(len: usize, period: usize) -> Vec<f32> {
+    (0..len).map(|i| ((i % period) as f32 - (period / 2) as f32) / period as f32).collect()
+}
+
+fn close_to_reference(actual: &[f32], expected: &[f64], terms: usize) {
+    // Each fixture operand has magnitude at most 1. At most 2*terms rounded
+    // FP32 operations contribute to a dot product, and the sum of magnitudes
+    // is at most terms. Twice the first-order bound covers higher-order
+    // rounding and the FP64 reference's error for these short products.
+    let bound = 2.0 * terms as f64 * f64::from(f32::EPSILON) * terms as f64;
+    assert_eq!(actual.len(), expected.len());
+    for (i, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+        assert!((f64::from(actual) - expected).abs() <= bound, "cell {i}: {actual} vs {expected} (bound {bound})");
+    }
+}
+
+#[test]
+fn real_sgemm_matches_reference() {
+    if !real_library_is_present() { return; }
+    let shape = GemmShape::new(3, 5, 29).unwrap();
+    let input = values(shape.a().elements(), 11);
+    let weights = values(shape.b().elements(), 17);
+    let mut output = vec![123.0; shape.c().elements()];
+    sgemm(&shape, &input, &weights, &mut output).unwrap();
+    close_to_reference(&output, &reference::matmul(&input, &weights, 3, 5, 29), 29);
+
+    let shape = GemmShape::new(2, 2, 3).unwrap();
+    let mut out = [123.0; 4];
+    sgemm(&shape, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[1.0, 0.0, 0.0, 1.0, 1.0, 1.0], &mut out).unwrap();
+    assert_eq!(out, [4.0, 5.0, 10.0, 11.0]);
+}
+
+#[test]
+fn real_convolution_matches_reference() {
+    if !real_library_is_present() { return; }
+    let shape = Conv2dShape::new(CASE.input, CASE.filter, CASE.pad, CASE.stride, CASE.dilation).unwrap();
+    let input = values(shape.input().elements(), 11);
+    let weights = values(shape.filter().elements(), 7);
+    let mut output = vec![123.0; shape.output().elements()];
+    convolve(&shape, &input, &weights, &mut output).unwrap();
+    let (_, expected) = reference::convolve(CASE, &input, &weights);
+    close_to_reference(&output, &expected, 2 * 2 * 3);
+
+    let shape = Conv2dShape::new([1, 1, 1, 3], [1, 1, 1, 2], [0, 1], [1, 1], [1, 1]).unwrap();
+    let mut out = [123.0; 4];
+    convolve(&shape, &[1.0, 2.0, 4.0], &[3.0, 10.0], &mut out).unwrap();
+    assert_eq!(out, [10.0, 23.0, 46.0, 12.0]);
+}

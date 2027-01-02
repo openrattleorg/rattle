@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Records TLS 1.3 sessions between two OpenSSL programs on this machine, for the tests of `record` and `schedule`.
 
-    session.py sessions > sessions.txt      # the small ones, kept in src/openssl_sessions.rs
+    session.py sessions > sessions.txt      # the small ones, kept in src/openssl_sessions.rt
     session.py big > big.txt                # one with a 40,000 byte answer (records of full size); not kept
 
 `openssl s_server` and `openssl s_client` (3.x command line, nothing else, no network but 127.0.0.1) talk through a

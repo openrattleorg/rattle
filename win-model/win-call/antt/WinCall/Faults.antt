@@ -1,0 +1,197 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- The Lean file has the four that do not need the example.
+-- Planted faults: wrong calls and wrong functions, each with a proof that the statement refuses it.
+from Prim.Native.Nat use ℕ, ◌%◌
+from WinCall.After use isKept
+from WinCall.Call use InProcess, OfOthers, Returns
+from WinCall.During use Allowed, During, LeftAlone, Rely, Starts, mustRest, written
+from WinCall.Example use
+    arguments, assumed, count, end, memory, opened, program, registers, reply, returns, start,
+    starts, store_allowed, stored
+from WinCall.Machine use Assumed, Moment, Program, gpr, seen
+from WinUser.Api use Api
+from WinUser.Rows use row
+from WinUser.Signature use Arg, Reply
+from WinUser.State use State
+from WinUser.Step use Event
+from X86.Base.Address use Bytes-loc
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use ◌#◌, ◌==◌
+from X86.Machine.Memory use
+    Agent, BufferEntry, Internal, MemEvent, Memory, Serve, StoreKind, enqueue, eqAgent, land,
+    noteWrites, setBuffer
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from X86.State.Regs use Gpr, UserRegs
+from X86.Std.List use contains
+from X86.Std.Nat use eqNat
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- A function that comes back with another `rdi`.
+pub refuses_changed_rdi :
+    {P : Program} {A : Assumed} {p : Profile} {rely : Rely} {t : ℕ} {made : Option ℕ} {api : Api}
+    {args : List Arg} {reply : Reply} {x y : Moment}
+    → Table.get y.user.gpr Gpr.rdi ≢ Table.get x.user.gpr Gpr.rdi
+    → Returns P A p rely t made api args reply x y
+    → ⊥
+unfolding isKept
+refuses_changed_rdi changed returns = changed (returns.registers.kept Gpr.rdi refl)
+
+-- A caller whose `rsp` was no multiple of 16 at the call.
+pub refuses_unaligned :
+    {P : Program} {A : Assumed} {rely : Rely} {t : ℕ} {api : Api} {args : List Arg} {x : Moment}
+    → gpr x.user Gpr.rsp % 16 ≢ 8
+    → Starts P A rely t api args x
+    → ⊥
+refuses_unaligned off starts = off starts.before.aligned
+
+-- A thread that `WriteFile` is said to have made.
+pub refuses_made_thread :
+    {P : Program} {A : Assumed} {p : Profile} {rely : Rely} {t j : ℕ} {args : List Arg}
+    {reply : Reply} {x y : Moment}
+    → Returns P A p rely t (some j) Api.WriteFile args reply x y
+    → ⊥
+unfolding row
+refuses_made_thread {j} returns = absurd (cc (returns.created j refl))
+
+-- The call returns, the thread starts another one, and `finish` is that of the other one.
+abbrev pub another_call : (t : ℕ) → List Event
+another_call t =
+    [ Event.finish t (record { result = 0xFFFFFFFFFFFFFFFF; outputs = []; behind = [] }),
+      Event.start t Api.GetLastError [] ]
+
+pub refuses_another_call :
+    {t : ℕ} {api : Api} {args : List Arg} {reply : Reply} {s u : State}
+    (call : InProcess t api args reply s u)
+    → call.between ≡ another_call t
+    → ⊥
+refuses_another_call {t} call e = (subst (OfOthers t) e call.elsewhere).0 refl
+
+-- A thread that begins with this call as its parent is another thread.
+pub allows_child : OfOthers 0 [ Event.begin 1 (some 0) ]
+allows_child = (λ e. absurd omega, tt)
+
+-- ## The example, planted with faults
+
+mod _ (u : UserRegs) where
+  -- `rsp` is off by 8.
+  abbrev misaligned : Moment
+  misaligned = record { user = registers u 0x1F000; memory = memory 0 }
+
+  pub refuses_misaligned : {rely : Rely} {api : Api} {args : List Arg}
+      → Starts program assumed rely 0 api args misaligned
+      → ⊥
+  unfolding opened
+  refuses_misaligned begun = absurd (omega begun.before.aligned)
+
+  -- The fifth argument is not at `rsp + 32`: the caller left other bytes there.
+  abbrev forgotten : Moment
+  forgotten = record { user = registers u 0x1EFF8; memory = memory 0xCCCCCCCCCCCCCCCC }
+
+  pub refuses_forgotten :
+      {rely : Rely} → Starts program assumed rely 0 Api.WriteFile arguments forgotten → ⊥
+  unfolding opened
+  refuses_forgotten begun = absurd (omega begun.before.arguments.1.1.1.1.0)
+
+  -- `WriteFile` is to read its two bytes from memory that the program can't read.
+  abbrev unreadable : Program
+  unreadable = record program { readable = λ _. false }
+
+  pub refuses_unreadable :
+      {rely : Rely} → Starts unreadable assumed rely 0 Api.WriteFile arguments (start u) → ⊥
+  unfolding opened
+  refuses_unreadable begun = false≢true (begun.before.lent.0.readable refl 0x5000 refl)
+
+  -- A function that stores one byte in the caller's frame, above the arguments.
+  pub refuses_stray_store :
+      Allowed program 0
+        (start u)
+        arguments
+        (written (MemEvent.store StoreKind.plain [ (0x1F100, 7 # 8) ]))
+      → ⊥
+  unfolding opened
+  refuses_stray_store allowed = false≢true (allowed 0x1F100 refl refl)
+
+  -- ## A thread that does not leave a buffer alone
+
+  -- Thread 1 writes 0xFF over the count after Windows has written it.
+  abbrev meddling : MemEvent
+  meddling = MemEvent.store StoreKind.plain [ (0x1F040, 0xFF # 8) ]
+
+  abbrev Meddles : Rely
+  Meddles _ e = e ≡ meddling
+
+  -- Memory once a store of this thread has gone through its buffer.
+  abbrev landed : (by : ℕ) → Memory ℕ → List (ℕ × Byte) → Memory ℕ
+  landed by m bytes =
+      setBuffer
+        (land
+          (noteWrites (enqueue m (Agent.processor by) (BufferEntry.write StoreKind.plain bytes))
+            (Agent.processor by) StoreKind.plain (Bytes-loc bytes))
+          true bytes)
+        (Agent.processor by) []
+
+  abbrev pub meddled : Moment
+  meddled = record {
+    user = (end u).user;
+    memory = landed 1 (landed 0 (memory 0) (count u)) [ (0x1F040, 0xFF # 8) ];
+  }
+
+  elsewhere : (a : ℕ)
+      → mustRest program 0 (start u) arguments a ≡ true
+      → contains (written meddling) a ≡ false
+  elsewhere a h =
+      by_cases (a == 0x1F040)
+        (λ c.
+          let here : mustRest program 0 (start u) arguments 0x1F040 ≡ true =
+            subst (λ b. mustRest program 0 (start u) arguments b ≡ true) (eq_of_beq a 0x1F040 c)
+              h in
+          absurd (false≢true unfold opened in here))
+        λ c. unfold opened in rw c refl
+
+  -- The call may start, since that thread leaves its stack and the text alone.
+  pub meddled_starts : Starts program assumed Meddles 0 Api.WriteFile arguments (start u)
+  meddled_starts =
+      starts u Meddles
+        λ j e a k h. subst (λ d. contains (written d) a ≡ false) (sym k) (elsewhere a h)
+
+  not_alone : LeftAlone program Meddles 0 (memory 0) 0x1F040 → ⊥
+  unfolding opened
+  not_alone alone = false≢true (sym (alone.1 (Agent.processor 1) meddling refl))
+
+  -- It may return, though the reply says 2 and the thread reads 0xFF: no output is promised.
+  pub meddled_returns : (p : Profile)
+      → Returns program assumed p Meddles 0 none Api.WriteFile arguments reply (start u) meddled
+  unfolding opened
+  meddled_returns p = record {
+    created = λ j e. absurd grind;
+    registers = (returns u p Meddles).registers;
+    result = refl;
+    middle = memory 0;
+    first = During.done;
+    second =
+        During.call (Agent.processor 0) (stored u) (store_allowed u)
+          (Serve.store StoreKind.plain (count u))
+          (During.lands (Agent.processor 0)
+            (Internal.propagate [] (BufferEntry.write StoreKind.plain (count u)) [] refl refl)
+            (During.other (Agent.processor 1) meddling (λ e. absurd cc) refl
+              (Serve.store StoreKind.plain [ (0x1F040, 0xFF # 8) ])
+              (During.lands (Agent.processor 1)
+                (Internal.propagate [] (BufferEntry.write StoreKind.plain [ (0x1F040, 0xFF # 8) ])
+                  [] refl refl)
+                During.done)));
+    ordered = λ _. refl;
+    outputs = (tt, (tt, (tt, (λ alone. absurd (not_alone (alone 0x1F040 omega omega)), (tt, tt)))));
+    behind = λ _. refl;
+    zeros = λ i h _. absurd omega;
+  }
+
+  pub meddled_count : seen program 0 meddled.memory 0x1F040 ≡ 0xFF
+  unfolding opened
+  meddled_count = refl

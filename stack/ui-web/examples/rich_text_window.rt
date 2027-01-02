@@ -1,0 +1,48 @@
+#![dialect(Rust)]
+
+//! A local browser fixture using the same Linux WebKitGTK window as ui-desktop.
+
+use foreign_gtk::{Act, App, Follow, Happened, Program, Request, Response, Window};
+use std::sync::OnceLock;
+
+static ORIGIN: OnceLock<String> = OnceLock::new();
+
+struct Browser(bool);
+
+impl Program for Browser {
+    fn serve(&mut self, _: u64, _: &Request<'_>) -> Response {
+        Response { status: 404, content_type: "text/plain".to_owned(), body: Vec::new() }
+    }
+
+    fn happened(&mut self, _: u64, what: Happened) {
+        if what == Happened::CloseAsked {
+            foreign_gtk::quit();
+        }
+    }
+
+    fn chosen(&mut self, _: u64) {}
+    fn pressed(&mut self, _: u64) {}
+    fn refused(&mut self, _: u64, _: foreign_gtk::hotkey::Refusal) {}
+
+    fn next(&mut self) -> Option<(u64, Act)> {
+        if !std::mem::take(&mut self.0) {
+            return None;
+        }
+        Some((1, Act::Open(Window {
+            title: "Rich text".to_owned(), size: (920.0, 760.0), min_size: (0.0, 0.0),
+            resizable: true, title_bar: true, visible: true, parent: None,
+        })))
+    }
+}
+
+fn main() {
+    let url = std::env::args().nth(1).expect("the local editor fixture URL");
+    let origin = url.strip_prefix("http://127.0.0.1:").and_then(|local| local.split_once('/'))
+        .and_then(|(port, _)| port.parse::<u16>().ok()).expect("loopback URL");
+    ORIGIN.set(format!("http://127.0.0.1:{origin}/")).unwrap();
+    let app = App {
+        title: "Rich text", visible: true, scheme: "rattle-test", url: &url,
+        follow: |url: &str, _| if url.starts_with(ORIGIN.get().unwrap().as_str()) { Follow::Here } else { Follow::Refuse },
+    };
+    foreign_gtk::run(&app, Box::new(Browser(true))).unwrap();
+}

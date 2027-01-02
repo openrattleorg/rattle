@@ -16,8 +16,8 @@ impl<T, A: Allocator> Vec<T, A> {
     pub(crate) fn into_slots(self) -> Vec<Slot<T>, A>
         ensures { result ≡ specs.slot.filled self }
         total_if { ⊤ }
-        panics_only_if { ⊥ }
-        spec defaults { record { ends = λ _. tt; panics = λ cause. absurd cause } }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
         let Header { buffer, capacity, len } = unsafe { intrinsics::load(&raw const self.header) };
         let alloc = unsafe { intrinsics::load(&raw const self.alloc) };
@@ -29,22 +29,6 @@ impl<T, A: Allocator> Vec<T, A> {
 }
 
 impl<T, A: Allocator> Vec<Slot<T>, A> {
-    #[inline]
-    pub(crate) fn into_values(self) -> Vec<T, A>
-        requires { specs.slot.AreFull self }
-        ensures { self ≡ specs.slot.filled result }
-        total_if { ⊤ }
-        panics_only_if { ⊥ }
-        spec defaults { record { ends = λ _. tt; panics = λ cause. absurd cause } }
-    {
-        let Header { buffer, capacity, len } = unsafe { intrinsics::load(&raw const self.header) };
-        let alloc = unsafe { intrinsics::load(&raw const self.alloc) };
-        intrinsics::forget(self);
-
-        intrinsics::size_of::<Slot<T>>();
-        Vec { header: Header { buffer: unsafe { intrinsics::retype(buffer) }, capacity, len }, alloc }
-    }
-
     #[inline]
     pub(crate) fn add_slots(&mut self, count: usize)
         ensures { self.new ≡ self.old ++ specs.slot.vacant count }
@@ -64,13 +48,29 @@ impl<#[may_dangle] T, A: Allocator> Vec<Slot<T>, A> {
         ensures keeps { self.new ≡ take count self.old ++ specs.slot.vacant (length self.new - length self.old) }
         ensures len { length self.new ≤ count }
         total_if { ⊤ }
-        panics_only_if { ⊥ }
-        spec defaults { record { ends = λ _. tt; panics = λ cause. absurd cause } }
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
         let header = self as *mut Vec<Slot<T>, A> as *mut Header<Slot<T>>;
         unsafe {
             let capacity = (*header).capacity;
             (*header).len = if count < capacity { count } else { capacity };
         }
+    }
+
+    #[inline]
+    pub(crate) fn into_values(self) -> Vec<T, A>
+        requires { specs.slot.AreFull self }
+        ensures { self ≡ specs.slot.filled result }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
+    {
+        let Header { buffer, capacity, len } = unsafe { intrinsics::load(&raw const self.header) };
+        let alloc = unsafe { intrinsics::load(&raw const self.alloc) };
+        intrinsics::forget(self);
+
+        intrinsics::size_of::<Slot<T>>();
+        Vec { header: Header { buffer: unsafe { intrinsics::retype(buffer) }, capacity, len }, alloc }
     }
 }

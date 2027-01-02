@@ -1,0 +1,50 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::cell::{Ref, RefMut};
+
+pub fn second<'b>(pair: Ref<'b, (u8, u8)>) -> Ref<'b, u8>
+    ensures { result ≡ pair.1 }
+{
+    Ref::map(pair, |it| -> &u8 ensures { result.now ≡ it.now.1 } { &it.1 })
+}
+
+pub fn if_set<'b>(pair: Ref<'b, (bool, u8)>) -> Result<Ref<'b, u8>, Ref<'b, (bool, u8)>>
+    ensures {
+        elim result [
+            | Ok part ↦ (pair.0 ≡ true) × (part ≡ pair.1)
+            | Err whole ↦ (pair.0 ≡ false) × (whole ≡ pair)
+        ]
+    }
+{
+    Ref::filter_map(pair, |it| -> Option<&u8>
+        ensures {
+            elim result [
+                | Some part ↦ (it.now.0 ≡ true) × (part.now ≡ it.now.1)
+                | None ↦ it.now.0 ≡ false
+            ]
+        }
+    {
+        if it.0 { Some(&it.1) } else { None }
+    })
+}
+
+pub fn copy_then_lend<'b>(pair: RefMut<'b, (u8, u8)>) -> RefMut<'b, u8>
+    ensures { result ≡ pair.1 }
+{
+    RefMut::map(pair, |it| -> &mut u8 ensures { result.old ≡ it.old.1 } {
+        it.0 = it.1;
+        &mut it.0
+    })
+}
+
+pub fn split_reversed<'b>(pair: RefMut<'b, (u8, u8)>) -> (RefMut<'b, u8>, RefMut<'b, u8>)
+    ensures { (result.0 ≡ pair.1) × (result.1 ≡ pair.0) }
+    panics_only_if { ⊤ }
+{
+    RefMut::map_split(pair, |it| -> (&mut u8, &mut u8)
+        ensures { (result.0.old ≡ it.old.1) × (result.1.old ≡ it.old.0) }
+    {
+        (&mut it.1, &mut it.0)
+    })
+}

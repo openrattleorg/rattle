@@ -1,0 +1,50 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What the registers hold when the call returns. What is not named here may hold anything.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from WinCall.Before use mxcsrControl, x87Control
+from WinCall.Machine use gpr
+use X86.Base.Bits
+use X86.Base.Table
+from X86.State.Regs use Gpr, UserRegs, VReg
+from std.Bool use Bool, false, true
+from std.Path use ◌≡◌
+
+-- The registers that a function gives back as they were, but for `rsp`.
+unfoldable pub isKept : Gpr → Bool
+isKept Gpr.rbx = true
+isKept Gpr.rbp = true
+isKept Gpr.rdi = true
+isKept Gpr.rsi = true
+isKept Gpr.r12 = true
+isKept Gpr.r13 = true
+isKept Gpr.r14 = true
+isKept Gpr.r15 = true
+isKept _ = false
+
+pub record After (returnTo : ℕ) (u v : UserRegs) : Type 0 where
+  pub returned : Bits.toNat v.rip ≡ returnTo
+  -- As at the call: the return address is off the stack.
+  pub stack : gpr v Gpr.rsp ≡ gpr u Gpr.rsp + 8
+  pub kept : (r : Gpr) → isKept r ≡ true → Table.get v.gpr r ≡ Table.get u.gpr r
+  -- XMM6 to XMM15, and nothing of the wider registers around them.
+  pub vectors : (r : VReg)
+      → 6 ≤ Bits.toNat r
+      → Bits.toNat r ≤ 15
+      → Bits.zext 128 (Table.get v.vec r) ≡ Bits.zext 128 (Table.get u.vec r)
+  pub direction : v.flags.df ≡ false
+  pub mxcsr : mxcsrControl v ≡ mxcsrControl u
+  pub x87 : x87Control v ≡ x87Control u
+
+-- No page says this, and `Returns` does not claim it. Code that goes on after a call needs it: the
+-- thread is still in 64-bit mode, with its segments, its system flags and its rights to pages.
+pub record KeepsMode (u v : UserRegs) : Type 0 where
+  pub es : v.es ≡ u.es
+  pub cs : v.cs ≡ u.cs
+  pub ss : v.ss ≡ u.ss
+  pub ds : v.ds ≡ u.ds
+  pub fs : v.fs ≡ u.fs
+  pub gs : v.gs ≡ u.gs
+  pub systemFlags : v.systemFlags ≡ u.systemFlags
+  pub pkru : v.pkru ≡ u.pkru

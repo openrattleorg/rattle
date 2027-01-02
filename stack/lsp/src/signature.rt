@@ -1,0 +1,211 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The parameters of the call that is being typed. There is an answer only for
+//! a call of one function that `resolve` is sure of.
+
+use std::ops::Range;
+use std::path::Path;
+
+use crate::lexer::Kind;
+use crate::lookup::{named, Named};
+use crate::resolve::{angles_end, angles_start, called, has_own_macro, is_before, parameters, token_of};
+use crate::source::{Source, KEYWORDS};
+use crate::workspace::Workspace;
+
+/// The macros whose arguments are read as the calls that they look like.
+const PLAIN_MACROS: [&str; 17] = [
+    "assert", "assert_eq", "assert_ne", "dbg", "debug_assert", "debug_assert_eq", "debug_assert_ne", "eprint", "eprintln",
+    "format", "panic", "print", "println", "unreachable", "vec", "write", "writeln",
+];
+
+/// What the editor shows while a call is typed.
+#[derive(Debug, PartialEq)]
+pub struct Signature {
+    /// The function's header on one line, without its contract.
+    pub label: String,
+    pub docs: String,
+    /// Each a part of the label. `self` is left out if it is before the dot.
+    pub parameters: Vec<String>,
+    /// Which of them the place is in.
+    pub active: usize,
+}
+
+/// The call that a place is in, when it is certain which function it calls.
+pub fn signature(workspace: &mut Workspace, path: &Path, offset: usize) -> Option<Signature> {
+    let source = workspace.source(path)?;
+    let mut macros = Vec::new();
+    let (name, active) = call(&source, offset, &mut macros)?;
+    if macros.iter().any(|name| has_own_macro(workspace, path, name)) {
+        return None;
+    }
+    let at = source.tokens[name].start;
+    let is_function = matches!(named(&source, name), Some(Named::Other(_) | Named::Alias(_) | Named::ThroughAlias(_)));
+    if source.in_clause(at) || source.in_attribute(at) || !is_function {
+        return None;
+    }
+    let is_method = is_before(&source, name, ".") && !is_before(&source, name, "..");
+    let (path, decl) = called(workspace, path, name)?;
+    let source = workspace.source(&path)?;
+    let decl = &source.decls[decl];
+
+    let open = parameters(&source, token_of(&source, decl.at.start))?;
+    let close = source.after(open) - 1;
+    if !source.is(close, ")") {
+        return None;
+    }
+    let mut list = parts(&source, open + 1..close);
+    // Nothing says whether a call has a ghost one.
+    if list.iter().any(|part| source.in_clause(source.tokens[part.start].start)) {
+        return None;
+    }
+    if is_method {
+        list.remove(0);
+    }
+    // With too many arguments, an editor would mark the first.
+    if active > 0 && active >= list.len() {
+        return None;
+    }
+    let start = token_of(&source, decl.shown.start);
+    let is_header = |&at: &usize| source.tokens[at].start < decl.shown.end && !source.in_clause(source.tokens[at].start);
+    let end = (start..source.tokens.len()).take_while(is_header).last()? + 1;
+    let label = line(&source, start..end, Some((open, close)));
+    let parameters = list.into_iter().map(|part| line(&source, part, None)).collect();
+    Some(Signature { label, docs: decl.docs.clone(), parameters, active })
+}
+
+/// The name of the function whose arguments a place is in, and in which one it is.
+/// `macros` gets the names of the macros around it.
+fn call<'a>(source: &'a Source, offset: usize, macros: &mut Vec<&'a str>) -> Option<(usize, usize)> {
+    let mut inside = source.tokens.partition_point(|t| t.start < offset);
+    let mut found = None;
+    while let Some(open) = source.opening(inside) {
+        let before = open.checked_sub(1)?;
+        // Another macro's braces can hold anything, and so can its rules.
+        let of_macro = if source.is(before, "!") { Some(before) } else { before.checked_sub(1).filter(|&b| source.is(b, "!")) };
+        if let Some(mark) = of_macro.filter(|&m| m > 0 && source.word(m - 1).is_some_and(|w| !KEYWORDS.contains(&w))) {
+            let name = source.word(mark - 1).filter(|name| mark == before && PLAIN_MACROS.contains(name))?;
+            macros.push(name);
+            // Its own arguments are not those of a call around it.
+            found?;
+        } else if found.is_none() {
+            if source.is(open, "{") {
+                return None;
+            }
+            if source.is(open, "(") && let Some(name) = callee(source, before)? {
+                found = Some((name, argument(source, open, inside)?));
+            }
+        }
+        inside = open;
+    }
+    found
+}
+
+/// The name before the `(` of a call. The inner `None` is for mere parentheses, and
+/// the outer one for a call of something that has no name.
+fn callee(source: &Source, before: usize) -> Option<Option<usize>> {
+    match source.tokens[before].kind {
+        Kind::Word => match source.word(before)? {
+            "self" | "Self" | "super" | "crate" => None,
+            word if KEYWORDS.contains(&word) => Some(None),
+            _ => Some(Some(before)),
+        },
+        // Of `name::<T>(`, or else a comparison.
+        Kind::Mark(b'>') => {
+            let open = angles_start(source, before).filter(|&open| is_before(source, open, "::"));
+            open.map_or(Some(None), |open| open.checked_sub(3).filter(|&name| source.word(name).is_some()).map(Some))
+        }
+        Kind::Mark(b')' | b']' | b'?') | Kind::Literal | Kind::Lifetime => None,
+        Kind::Mark(_) => Some(None),
+    }
+}
+
+/// Which argument a token is in, or `None` if the call was left open and it is after it.
+fn argument(source: &Source, open: usize, token: usize) -> Option<usize> {
+    let (mut at, mut count, mut in_types) = (open + 1, 0, false);
+    while at < token {
+        if source.is(at, ";") || source.word(at) == Some("let") {
+            return None;
+        }
+        if source.is(at, "|") && source.starts_closure(at) {
+            at += 1;
+            while at < token && !source.is(at, "|") {
+                at = source.after(at);
+            }
+            at += 1;
+            continue;
+        }
+        if source.is(at, "||") {
+            at += 2;
+            continue;
+        }
+        if !in_types && source.is(at, "<") && starts_types(source, at) {
+            match angles_end(source, at).filter(|&end| end < token) {
+                Some(end) => at = end,
+                None => in_types = true,
+            }
+        }
+        count += usize::from(!in_types && source.is(at, ","));
+        at = source.after(at);
+    }
+    Some(count)
+}
+
+/// Whether the `<` at a token of an expression starts types, as in `a::<B, C>`, `<A as B<C, D>>::e`
+/// and `a as B<C, D>`, and is not the sign of `a < b, c > d`.
+fn starts_types(source: &Source, at: usize) -> bool {
+    let mut name = at - 1;
+    match source.tokens[name].kind {
+        Kind::Mark(b':') => is_before(source, at, "::"),
+        Kind::Mark(mark) => !b")]}>?<".contains(&mark),
+        Kind::Word => {
+            while is_before(source, name, "::") && name > 2 && source.word(name - 3).is_some() {
+                name -= 3;
+            }
+            is_before(source, name, "->") || (name > 0 && source.word(name - 1) == Some("as"))
+        }
+        _ => false,
+    }
+}
+
+/// The tokens of each parameter.
+fn parts(source: &Source, list: Range<usize>) -> Vec<Range<usize>> {
+    let (mut parts, mut start, mut at) = (Vec::new(), list.start, list.start);
+    while at < list.end {
+        if source.is(at, "<") {
+            at = angles_end(source, at).filter(|&end| end < list.end).unwrap_or(at);
+        } else if source.is(at, ",") {
+            parts.push(start..at);
+            start = at + 1;
+        }
+        at = source.after(at);
+    }
+    if start < list.end {
+        parts.push(start..list.end);
+    }
+    parts
+}
+
+/// Some tokens on one line, without comments, and without the space and the last
+/// comma that a list between these two has on lines of its own.
+fn line(source: &Source, tokens: Range<usize>, list: Option<(usize, usize)>) -> String {
+    let mut out = String::new();
+    let mut last = None;
+    for at in tokens {
+        let token = source.tokens[at];
+        if list.is_some_and(|(_, close)| at + 1 == close && source.is(at, ",")) {
+            continue;
+        }
+        let is_raw = token.kind == Kind::Word && source.text[..token.start].ends_with("r#");
+        let start = if is_raw { token.start - 2 } else { token.start };
+        let is_edge = list.is_some_and(|(open, close)| at == open + 1 || at == close);
+        if last.is_some_and(|end| end < start) && !is_edge {
+            out.push(' ');
+        }
+        out.push_str(&source.text[start..token.end]);
+        last = Some(token.end);
+    }
+    out
+}

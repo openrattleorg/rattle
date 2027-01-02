@@ -88,8 +88,12 @@ impl El<'_, '_> {
                 let mut known = None;
                 for &x in &self.tree[b.vars] {
                     let header = self.mark_cx(it.cx, Told::Header(k - 1));
-                    let header =
-                        self.with_ambient(header, |it| (it.declared_type, it.header) = (true, k));
+                    let in_axiom = self.tree[self.tree.root()].sealing.axiom;
+                    let header = self.with_ambient(header, |it| {
+                        it.declared_type = true;
+                        it.header = k;
+                        it.in_axiom_statement |= in_axiom;
+                    });
                     let (ty, sort) = self.type_of_group(header, b.ty, &mut known)?;
                     if sort == Sort::Proof {
                         return proof(false);

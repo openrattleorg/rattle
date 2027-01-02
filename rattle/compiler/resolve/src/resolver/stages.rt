@@ -13,6 +13,7 @@ ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Quantifiers use All };
 ghost { from RattleLemmas.Results use IfOk };
 
+use crate::attributes::reprs;
 use crate::collect::{Declared, Kind};
 use crate::resolver::forms::Forms;
 use crate::resolver::{Resolver, copies_of, in_cuts, traits_where};
@@ -21,7 +22,7 @@ use crate::{Definitions, Error, inferred, steps};
 use base::ItemId;
 use parallel::{cheap_cuts, cheap_tasks, concat};
 use pool::Pool;
-use types::{Head, Item, LangItem};
+use types::{Head, Item, LangItem, Table, Ty};
 
 impl<'s> Resolver<'s> {
     pub(super) fn resolve_members(&mut self, pool: &Pool, traits: &[&Declared<'s>])
@@ -72,7 +73,9 @@ impl<'s> Resolver<'s> {
 
     /// Also says whether any of them assumed a marker.
     ///
-    /// A union takes the size of its largest field, whose own fields this has to find first.
+    /// A union takes the size of its largest field, whose own fields this has to find first. A
+    /// `packed` struct asks how large its fields are and how they are aligned, which may depend on other
+    /// `packed` structs. Each further round settles those that hold only settled ones.
     pub(super) fn resolve_fields(&mut self, pool: &Pool, types: &[&Declared<'s>]) -> bool
         requires located { IsLocated self.old }
         requires types { HaveItems self.old.definitions.items types.now }
@@ -80,8 +83,33 @@ impl<'s> Resolver<'s> {
         ensures { Advances self.old self.new }
     {
         let has_assumed = self.resolve_fields_once(pool, types);
-        if has_union(types) && self.errors.is_empty() {
-            return self.resolve_fields_once(pool, types) || has_assumed;
+        let has_packed = types.iter().any(|it| is_packed(it.item));
+        if !(has_packed || has_union(types)) || !self.errors.is_empty() {
+            return has_assumed;
+        }
+        self.resolve_fields_again(pool, types, has_packed) || has_assumed
+    }
+
+    fn resolve_fields_again(
+        &mut self,
+        pool: &Pool,
+        types: &[&Declared<'s>],
+        has_packed: bool,
+    ) -> bool
+        requires located { IsLocated self.old }
+        requires types { HaveItems self.old.definitions.items types.now }
+        requires traits { HasTraits self.old.definitions.items }
+        ensures { Advances self.old self.new }
+    {
+        let mut has_assumed = false;
+        let mut moved = moved_fields(&self.definitions, types);
+        for _round in 0..types.len() {
+            has_assumed = self.resolve_fields_once(pool, types) || has_assumed;
+            let now = moved_fields(&self.definitions, types);
+            if !has_packed || !self.errors.is_empty() || now == moved {
+                break;
+            }
+            moved = now;
         }
         has_assumed
     }
@@ -236,6 +264,45 @@ impl<'s> Resolver<'s> {
         impls.add_all(&added, pool);
         self.impls = Some(impls);
     }
+}
+
+fn is_packed(item: syntax::Item<'_>) -> bool {
+    matches!(reprs(item.attributes()), Ok(it) if it.packed.is_some())
+}
+
+/// For each field, one more than how many units its `Moved` has, or 0 if it is none.
+fn moved_fields(definitions: &Definitions, types: &[&Declared<'_>]) -> Vec<u64> {
+    let (items, mut all) = (definitions.items(), Vec::new());
+    let Some(moved) = items.lang(LangItem::Moved) else {
+        return all;
+    };
+    for entry in types {
+        let Some(item) = items.find(entry.path.id()) else {
+            continue;
+        };
+        let types::ItemKind::Type(definition) = item.kind() else {
+            continue;
+        };
+        let table = item.table();
+        for variant in definition.variants() {
+            for field in variant.fields() {
+                all.push(units_of(table, field.ty(), moved));
+            }
+        }
+    }
+    all
+}
+
+fn units_of(table: &Table, ty: Ty, moved: ItemId) -> u64 {
+    if table.has(ty)
+        && table.head_at(ty) == Head::Named(moved)
+        && let Some(&count) = table.children_at(ty).get(2)
+        && table.has(count)
+        && let Head::Number(count) = table.head_at(count)
+    {
+        return count.saturating_add(1);
+    }
+    0
 }
 
 fn has_union(types: &[&Declared<'_>]) -> bool {

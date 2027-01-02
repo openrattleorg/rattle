@@ -1,0 +1,158 @@
+#![dialect(Rust)]
+
+//! A MySQL 8.0.46 session recorded on loopback with classic EOFs. We fix
+//! the greeting challenge and replay fast login without the TLS upgrade.
+//! The peer uses no packet, login or command code from the client.
+
+use crate::{Config, Connection, Error, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+mod live;
+
+const OK: &[u8] = &[0, 0, 0, 2, 0, 0, 0];
+const STARTED: &[u8] = &[0, 0, 0, 3, 0, 0, 0];
+const EOF: &[u8] = &[0xfe, 0, 0, 2, 0];
+const ACTIVE_EOF: &[u8] = &[0xfe, 0, 0, 3, 0];
+
+// All recorded payloads fit in one byte of length. Check the header
+// before reading the body so a wrong command length fails immediately.
+fn expect(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
+    let mut header = [0; 4];
+    stream.read_exact(&mut header).unwrap();
+    assert_eq!(header, [u8::try_from(payload.len()).unwrap(), 0, 0, sequence]);
+    let mut body = vec![0; payload.len()];
+    stream.read_exact(&mut body).unwrap();
+    assert_eq!(body.as_slice(), payload);
+}
+
+fn reply(stream: &mut TcpStream, first: u8, packets: &[&[u8]]) {
+    let mut frames = Vec::new();
+    for (index, packet) in packets.iter().enumerate() {
+        frames.extend_from_slice(&[u8::try_from(packet.len()).unwrap(), 0, 0, first + index as u8]);
+        frames.extend_from_slice(packet);
+    }
+    stream.write_all(&frames).unwrap();
+}
+
+fn sign_in(stream: &mut TcpStream) {
+    reply(stream, 0, &[b"\x0a8.0.46-0ubuntu0.24.04.6\0\x09\0\0\x0012345678\0\
+        \xff\xff\xff\x02\0\xff\xdf\x15\0\0\0\0\0\0\0\0\0\0abcdefghijkl\0caching_sha2_password\0"]);
+    // Protocol 4.1 flags, maximum packet, utf8mb4, reserved bytes and user.
+    // The 32-byte response was computed independently with hashlib for
+    // "example" and the fixed challenge 12345678abcdefghijkl.
+    expect(stream, 1, b"\x0d\xa2\x08\0\xfe\xff\xff\0\x2d\
+        \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0alice\0\x20\
+        \xd3\x87\x79\x6c\x72\x81\x0b\x0e\x43\xc6\xc0\xc5\x83\x68\x0b\x80\
+        \x9c\x38\xf3\x41\x6d\xa0\xfc\x5a\x8d\x4e\xc8\x14\xe8\x25\x29\x0c\
+        shop\0caching_sha2_password\0");
+    reply(stream, 2, &[&[1, 3], OK]);
+}
+
+fn queries(stream: &mut TcpStream) {
+    expect(stream, 0, b"\x03SELECT missing");
+    reply(stream, 1, &[b"\xff\x1e\x04#42S22Unknown column 'missing' in 'field list'"]);
+    expect(stream, 0, &[0x0e]); // COM_PING recovers the status omitted from ERR.
+    reply(stream, 1, &[&[0, 0, 0, 2, 0, 1, 0]]);
+    expect(stream, 0, b"\x03SELECT -7 AS n, 'ok' AS s, NULL AS z");
+    reply(stream, 1, &[
+        &[3],
+        b"\x03def\0\0\0\x01n\0\x0c\x3f\0\x02\0\0\0\x08\x81\0\0\0\0",
+        b"\x03def\0\0\0\x01s\0\x0c\x2d\0\x08\0\0\0\xfd\x01\0\x1f\0\0",
+        b"\x03def\0\0\0\x01z\0\x0c\x3f\0\0\0\0\0\x06\x80\0\0\0\0",
+        EOF, b"\x02-7\x02ok\xfb", EOF,
+    ]);
+}
+
+fn statement(stream: &mut TcpStream) {
+    expect(stream, 0, b"\x16SELECT CAST(? AS SIGNED) AS n, CAST(? AS CHAR) AS s, ? AS z");
+    let n = b"\x03def\0\0\0\x01n\0\x0c\x3f\0\x15\0\0\0\x08\x80\0\0\0\0";
+    let s = b"\x03def\0\0\0\x01s\0\x0c\x2d\0\xfc\xff\0\0\xfd\0\0\x1f\0\0";
+    let z = b"\x03def\0\0\0\x01z\0\x0c\x2d\0\xfc\xff\0\0\xfd\0\0\x1f\0\0";
+    reply(stream, 1, &[
+        &[0, 1, 0, 0, 0, 3, 0, 3, 0, 0, 0, 0],
+        b"\x03def\0\0\0\x01?\0\x0c\x3f\0\x15\0\0\0\x08\x80\0\0\0\0",
+        b"\x03def\0\0\0\x01?\0\x0c\x2d\0\xfc\xff\0\0\xfd\0\0\x1f\0\0",
+        z, ACTIVE_EOF, n, s, z, ACTIVE_EOF,
+    ]);
+    // Statement 1, one iteration. NULL is bit 2 in the request but
+    // bit 4 in the binary row. The quote, '?' and NUL are data.
+    expect(stream, 0, b"\x17\x01\0\0\0\0\x01\0\0\0\x04\x01\x08\0\xfd\0\x06\0\
+        \xef\xff\xff\xff\xff\xff\xff\xff\x04a'?\0");
+    reply(stream, 1, &[
+        &[3], n, s, z, ACTIVE_EOF,
+        b"\0\x10\xef\xff\xff\xff\xff\xff\xff\xff\x04a'?\0", ACTIVE_EOF,
+    ]);
+    expect(stream, 0, b"\x19\x01\0\0\0"); // CLOSE has no reply.
+}
+
+fn replay(listener: TcpListener) {
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    sign_in(&mut stream);
+    queries(&mut stream);
+    expect(&mut stream, 0, b"\x03START TRANSACTION");
+    reply(&mut stream, 1, &[STARTED]);
+    statement(&mut stream);
+    expect(&mut stream, 0, b"\x03COMMIT");
+    reply(&mut stream, 1, &[OK]);
+    expect(&mut stream, 0, b"\x03START TRANSACTION");
+    reply(&mut stream, 1, &[STARTED]);
+    expect(&mut stream, 0, b"\x03ROLLBACK");
+    reply(&mut stream, 1, &[OK]);
+    expect(&mut stream, 0, &[1]); // COM_QUIT has no reply.
+}
+
+fn session(port: u16) {
+    let mut db = Connection::connect(&Config {
+        host: "127.0.0.1".into(),
+        port,
+        user: "alice".into(),
+        password: "example".into(), // not-a-secret
+        database: Some("shop".into()),
+        tls_roots: None,
+        timeout: Duration::from_secs(10),
+    }).unwrap();
+    assert!(!db.in_transaction());
+    assert_eq!(db.query("SELECT missing"), Err(Error::Server {
+        code: 1054,
+        state: Some("42S22".into()),
+        message: "Unknown column 'missing' in 'field list'".into(),
+    }));
+    let rows = db.query("SELECT -7 AS n, 'ok' AS s, NULL AS z").unwrap();
+    assert_eq!(rows.columns, vec!["n", "s", "z"]);
+    assert_eq!(rows.rows, vec![vec![Value::Int(-7), Value::Text("ok".into()), Value::Null]]);
+
+    db.begin().unwrap();
+    assert!(db.in_transaction());
+    let params = vec![Value::Int(-17), Value::Text("a'?\0".into()), Value::Null];
+    let rows = db.execute("SELECT CAST(? AS SIGNED) AS n, CAST(? AS CHAR) AS s, ? AS z", &params).unwrap();
+    assert_eq!(rows.columns, vec!["n", "s", "z"]);
+    assert_eq!(rows.rows, vec![params]);
+    assert!(db.in_transaction());
+    db.commit().unwrap();
+    assert!(!db.in_transaction());
+    db.begin().unwrap();
+    assert!(db.in_transaction());
+    db.rollback().unwrap();
+    assert!(!db.in_transaction());
+    db.close().unwrap();
+}
+
+#[test]
+fn recorded_mysql_session_checks_each_client_frame() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Bound the entire exchange, including accept if the client never connects.
+    let (done, wait) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let server = std::thread::spawn(move || replay(listener));
+        session(port);
+        server.join().unwrap();
+        done.send(()).unwrap();
+    });
+    wait.recv_timeout(Duration::from_secs(30)).expect("the MySQL replay did not finish");
+    peer.join().unwrap();
+}

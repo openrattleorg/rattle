@@ -1,0 +1,228 @@
+// Copyright 2026 Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Methods that only pass a call on to what a pointer holds, as in
+//! `impl<T: ?Sized + A> A for Box<T> { fn m(&self) { (**self).m() } }`.
+//!
+//! rustc takes such an impl for a `Box<str>`, and it runs the `A` method of the `str`. The type checker
+//! has no such impl to take, so it goes on to the `str`, which is right only for a method like this.
+
+ghost { from Rattle.resolve.specs.Presence use KeepsItems };
+
+use super::Resolver;
+use crate::Definitions;
+use crate::collect::{Declared, Kind};
+use crate::scope::access_of;
+use crate::terms::trait_of;
+use base::ItemId;
+use std::collections::HashSet;
+use syntax::{
+    Expr, ExprKind, Function, ItemKind as Written, Parameter as WrittenParameter, PatternKind,
+    SegmentArguments, StatementKind,
+};
+use types::{Access, Head, Item, ItemKind, Items, LangItem, Parameter};
+
+impl Resolver<'_> {
+    /// Keeps which of the crate's methods only pass a call on.
+    pub(super) fn note_passing_on(&mut self, declared: &[(Kind, &Declared<'_>)])
+        ensures { KeepsItems self.old self.new }
+    {
+        let mut methods = passing_methods(&self.definitions, declared);
+        // One file's update declares only that file, and the others' methods stay as they were.
+        for &method in &self.definitions.passing_on {
+            methods.insert(method);
+        }
+        self.definitions.passing_on = methods;
+    }
+}
+
+/// The methods of the crate's impls that only pass a call on.
+fn passing_methods(definitions: &Definitions, declared: &[(Kind, &Declared<'_>)]) -> HashSet<ItemId> {
+    let mut methods = HashSet::new();
+    for &(_, entry) in declared {
+        if let Written::Impl(written) = entry.item.kind() {
+            let members = written.members();
+            for index in 0..members.len() {
+                if let Written::Function(function) = members.element(index).kind()
+                    && let Some(method) = passing_method(definitions, entry.path.id(), function)
+                {
+                    methods.insert(method);
+                }
+            }
+        }
+    }
+    methods
+}
+
+/// The impl's method that is written here, if it passes calls on.
+fn passing_method(definitions: &Definitions, owner: ItemId, function: Function<'_>) -> Option<ItemId> {
+    let name = function.name().as_str();
+    let access = receiver_of(function)?;
+    // By `&mut self`, another trait's method that takes `&self` would be found first.
+    let is_alone = access == Access::Shared
+        || (access == Access::Unique
+            && definitions.index().traits_with(ItemId::root(name)).len() == 1);
+    if !is_alone
+        || !is_for_pointer_to_bound(definitions.items(), owner)
+        || !has_passing_body(name, function)
+    {
+        return None;
+    }
+    Some(definitions.items().find_child(owner, name)?.id())
+}
+
+/// How the method takes `self`, if it has one.
+fn receiver_of(function: Function<'_>) -> Option<Access> {
+    match function.parameters().get(0)? {
+        WrittenParameter::Receiver { access, .. } => access_of(access),
+        _ => None,
+    }
+}
+
+/// Whether it is an `impl<T: ?Sized + A> A for P<T>`, where `P<T>` is a reference, `Box`, `Rc` or `Arc`.
+/// `A` can't have parameters or associated types, so that `T`'s is the same trait.
+fn is_for_pointer_to_bound(items: &Items, owner: ItemId) -> bool {
+    let Some(item) = items.find(owner) else {
+        return false;
+    };
+    let ItemKind::Impl(it) = item.kind() else {
+        return false;
+    };
+    let table = item.own_table();
+    let Some(header) = it.implements() else {
+        return false;
+    };
+    let Some(trait_id) = trait_of(table.head_at(header)) else {
+        return false;
+    };
+    let self_ty = it.self_ty();
+    let is_pointer = match table.head_at(self_ty) {
+        Head::Reference(access) => matches!(access, Access::Shared | Access::Unique),
+        Head::Named(id) => is_library_pointer(items, id),
+        _ => false,
+    };
+    let Some(&pointee) = table.children_at(self_ty).first() else {
+        return false;
+    };
+    let Head::Parameter(index) = table.head_at(pointee) else {
+        return false;
+    };
+    is_pointer
+        && table.children_at(header).len() == 1
+        && item.generics().maybe_sized().contains(&index)
+        && has_bound(item, trait_id, index)
+}
+
+/// Whether it is the library's `Box`, `Rc` or `Arc`.
+fn is_library_pointer(items: &Items, id: ItemId) -> bool {
+    matches!(
+        items.find(id),
+        Some(item) if item.is_in_library() && matches!(item.name(), "Box" | "Rc" | "Arc")
+    )
+}
+
+/// Whether the item's parameter at `index` has a bound of this trait.
+fn has_bound(item: &Item, trait_id: ItemId, index: u32) -> bool {
+    let table = item.own_table();
+    for parameter in item.generics().parameters() {
+        if let Parameter::Witness(bound) = parameter
+            && table.has(*bound)
+            && trait_of(table.head_at(*bound)) == Some(trait_id)
+            && let Some(&subject) = table.children_at(*bound).first()
+            && table.head_at(subject) == Head::Parameter(index)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the function's body only passes the call on, wherever the function is.
+pub(crate) fn passes_on(function: Function<'_>) -> bool {
+    has_passing_body(function.name().as_str(), function)
+}
+
+/// Whether the body is `(**self).name(..)`, with the method's own parameters in order.
+fn has_passing_body(name: &str, function: Function<'_>) -> bool {
+    let Some(written) = function.body() else {
+        return false;
+    };
+    let Ok(body) = syntax::parse_body_text(written, &mut syntax::Scratch::new()) else {
+        return false;
+    };
+    let statements = body.block().statements();
+    if statements.len() != 1 {
+        return false;
+    }
+    let StatementKind::Expr {
+        value,
+        has_semicolon,
+    } = statements.element(0).kind()
+    else {
+        return false;
+    };
+    let ExprKind::MethodCall {
+        receiver,
+        method,
+        arguments,
+    } = value.kind()
+    else {
+        return false;
+    };
+
+    let parameters = function.parameters();
+    if (has_semicolon && function.result().is_some())
+        || method.name().as_str() != name
+        || !matches!(method.arguments(), SegmentArguments::None)
+        || !is_target_of_self(receiver)
+        || arguments.len().checked_add(1) != Some(parameters.len())
+    {
+        return false;
+    }
+    let mut passed = Vec::new();
+    for index in 0..arguments.len() {
+        let Some(parameter) = parameters.get(index + 1) else {
+            return false;
+        };
+        let Some(named) = name_of(parameter) else {
+            return false;
+        };
+        if passed.contains(&named) || !is_name(arguments.element(index), named) {
+            return false;
+        }
+        passed.push(named);
+    }
+    true
+}
+
+/// `**self`
+fn is_target_of_self(receiver: Expr<'_>) -> bool {
+    matches!(
+        receiver.kind(),
+        ExprKind::Deref(inner)
+            if matches!(inner.kind(), ExprKind::Deref(operand) if is_name(operand, "self"))
+    )
+}
+
+/// The variable that a parameter binds, if its pattern is just that.
+fn name_of(parameter: WrittenParameter<'_>) -> Option<&str> {
+    let WrittenParameter::Pattern { pattern, .. } = parameter else {
+        return None;
+    };
+    match pattern.kind() {
+        PatternKind::Path(path) => path.as_ident().map(|name| name.as_str()),
+        PatternKind::Binding {
+            by_reference: false,
+            name,
+            ..
+        } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+fn is_name(expr: Expr<'_>, name: &str) -> bool {
+    matches!(
+        expr.kind(),
+        ExprKind::Path(path) if matches!(path.as_ident(), Some(it) if it.as_str() == name)
+    )
+}

@@ -1,0 +1,47 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Alternate blocks whose mappings Linux can't merge until the heap stops giving advice.
+//! Run with --stress for more than 65,530 live blocks. Only the headers need physical pages.
+
+const MIB: usize = 1048576;
+
+fn areas() -> usize {
+    std::fs::read_to_string("/proc/self/maps").unwrap().lines().count()
+}
+
+fn pairs(blocks: &mut Vec<Vec<u8>>, count: usize, size: usize) {
+    for _ in 0..count {
+        blocks.push(Vec::<u8>::with_capacity(size));
+        blocks.push(Vec::<u8>::zeroed(3 * MIB / 2 - 128));
+    }
+}
+
+fn main() {
+    let stress = std::env::args().any(|arg| arg == "--stress");
+    let count = if stress { 32768 } else { 2048 };
+    let mut blocks = Vec::with_capacity(2 * (count + 2048));
+    let start = areas();
+    // One ordinary mapping, one declining huge pages. Avoid faulting in huge pages on the way up.
+    pairs(&mut blocks, 2048, MIB - 128);
+    let first = areas();
+    // Now a block that would ask for a huge page, alternating with one that would decline it.
+    pairs(&mut blocks, count, 2 * MIB - 128);
+    let peak = areas();
+    if stress {
+        println!("{} blocks: {} -> {} -> {} areas", blocks.len(), start, first, peak);
+    }
+    // Allow holes and allocations made while reading /proc, but not one area per new block.
+    assert!(peak < first + count / 2);
+    assert!(peak < 65530);
+    blocks.clear();
+    heap::release_kept();
+    // Failed mappings, including the heap's retry, must not count towards the next round.
+    let mut refused = Vec::<u8>::new();
+    for _ in 0..2048 {
+        assert!(refused.try_reserve(1 << 60).is_err());
+    }
+    // Once the mappings are gone the original policy should be back, if the host accepted it.
+    pairs(&mut blocks, 2048, MIB - 128);
+    assert!(areas() + 256 >= first);
+}

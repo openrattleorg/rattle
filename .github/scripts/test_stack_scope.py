@@ -1,6 +1,7 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 """stack_scope.py: a pull request runs the stack controls its change can break, and no fewer."""
+import os
 import re
 import subprocess
 import sys
@@ -38,11 +39,24 @@ class Graph(unittest.TestCase):
             self.assertLessEqual(deps, set(graph), folder)
         self.assertLessEqual(set(S.counts(S.load_controls(ROOT / "stack/controls.py"))), set(graph))
 
+    def test_the_links_out_of_stack_are_the_external_inputs(self):
+        # Read from the folder, since the copy in which bugs are planted is no Git checkout. Build output may be in a
+        # hidden folder and has links of its own.
+        targets = set()
+        for folder, folders, files in os.walk(ROOT / "stack"):
+            folders[:] = [name for name in folders if not name.startswith(".")]
+            for link in (Path(folder, name) for name in folders + files):
+                if link.is_symlink():
+                    target = os.path.relpath(os.path.normpath(link.parent / os.readlink(link)), ROOT).replace(os.sep, "/")
+                    if target.split("/")[0] != "stack":
+                        targets.add(target)
+        self.assertEqual(targets, set(S.EXTERNAL_INPUTS))
+
 
 class Scope(unittest.TestCase):
     def test_a_crate_change_reaches_every_crate_built_on_it(self):
-        self.assertEqual(S.scope(["stack/log/src/lib.rs"], GRAPH), {"log", "http", "ws", "server"})
-        self.assertEqual(S.scope(["stack/http/src/lib.rs"], GRAPH), {"http", "ws", "server"})
+        self.assertEqual(S.scope(["stack/log/src/lib.rt"], GRAPH), {"log", "http", "ws", "server"})
+        self.assertEqual(S.scope(["stack/http/src/lib.rt"], GRAPH), {"http", "ws", "server"})
 
     def test_a_leaf_change_stays_in_its_crate(self):
         self.assertEqual(S.scope(["stack/server/src/a.rs", "stack/tls/tests/t.rs"], GRAPH), {"server", "tls"})
@@ -56,11 +70,17 @@ class Scope(unittest.TestCase):
     def test_files_outside_stack_reach_nothing(self):
         self.assertEqual(S.scope(["antt/src/lib.rs", "README.md"], GRAPH), set())
 
+    def test_embedded_ptx_reaches_gpu_and_every_crate_built_on_it(self):
+        target = next(path for path, folder in S.EXTERNAL_INPUTS.items() if folder == "gpu")
+        graph = {"gpu-core": set(), "gpu": {"gpu-core"}, "app": {"gpu"}, "shell": {"app"}}
+        self.assertEqual(S.scope([target], graph), {"gpu", "app", "shell"})
+        self.assertEqual(S.scope([Path(target).with_name("group.ptx").as_posix()], graph), set())
+
     def test_shared_files_and_the_runner_run_everything(self):
         for f in ("stack/test.sh", "stack/controls.py", "stack/rattle.sh", "stack/assets/x.css",
                   ".github/workflows/antt.yml", ".github/scripts/stack_scope.py", ".github/scripts/stack_browser.py",
                   ".github/scripts/rattle_compiler.py", ".github/rattle-compiler.json", "rattle/bazel/harness/plain.rt"):
-            self.assertIsNone(S.scope(["stack/log/src/lib.rs", f], GRAPH), f)
+            self.assertIsNone(S.scope(["stack/log/src/lib.rt", f], GRAPH), f)
 
     def test_every_real_control_is_in_scope_when_its_planted_file_changes(self):
         # A control may plant its bug in a crate its tests' crate depends on;
@@ -73,15 +93,15 @@ class Scope(unittest.TestCase):
 CONTROLS = '''"""Doc."""
 LIVE = ("a_live_test",)
 CONTROLS = [
-    ("log", "log/src/lib.rs", "a", "b", "t"),
-    ("http", "http/src/lib.rs", "a", "b", LIVE[0]),
+    ("log", "log/src/lib.rt", "a", "b", "t"),
+    ("http", "http/src/lib.rt", "a", "b", LIVE[0]),
 ]
 
 
 def run():
     return 1
 '''
-NEW_ROW = '    ("ws", "ws/src/lib.rs", "a", "b", ("t", "u")),\n]\n'
+NEW_ROW = '    ("ws", "ws/src/lib.rt", "a", "b", ("t", "u")),\n]\n'
 
 
 class SharedFiles(unittest.TestCase):
@@ -93,11 +113,11 @@ class SharedFiles(unittest.TestCase):
     def test_only_the_crates_of_changed_controls_count(self):
         self.assertEqual(self.controls(CONTROLS), set())
         self.assertEqual(self.controls(CONTROLS.replace("\n]\n", "\n" + NEW_ROW)), {"ws"})
-        self.assertEqual(self.controls(CONTROLS.replace('lib.rs", "a", "b", "t"', 'lib.rs", "a", "c", "t"')), {"log"})
+        self.assertEqual(self.controls(CONTROLS.replace('lib.rt", "a", "b", "t"', 'lib.rt", "a", "c", "t"')), {"log"})
         self.assertEqual(self.controls(CONTROLS.replace("CONTROLS = [\n", "CONTROLS = [\n    # A comment.\n")), set())
 
     def test_a_removed_control_counts(self):
-        self.assertEqual(self.controls(CONTROLS.replace('    ("log", "log/src/lib.rs", "a", "b", "t"),\n', "")), {"log"})
+        self.assertEqual(self.controls(CONTROLS.replace('    ("log", "log/src/lib.rt", "a", "b", "t"),\n', "")), {"log"})
 
     def test_a_change_to_the_runner_beside_a_new_control_runs_everything(self):
         for old, new in (("return 1", "return 0"), ('("a_live_test",)', '("b",)'), ("\n\n\ndef", "\nCONTROLS = CONTROLS[:1]\n\n\ndef")):
@@ -174,8 +194,8 @@ class Browser(unittest.TestCase):
         return S.browser_plan(files, GRAPH, self.TESTS, **kw)
 
     def test_a_browser_test_runs_for_its_crate_and_all_that_it_builds_on(self):
-        self.assertEqual(self.picked("stack/docs/src/lib.rs"), ["docs/test.py"])
-        self.assertEqual(self.picked("stack/log/src/lib.rs"), ["ws/test.py", "tls/test_b.py"])
+        self.assertEqual(self.picked("stack/docs/src/lib.rt"), ["docs/test.py"])
+        self.assertEqual(self.picked("stack/log/src/lib.rt"), ["ws/test.py", "tls/test_b.py"])
         self.assertEqual(self.picked("stack/server/src/lib.rs"), ["tls/test_b.py"])
         self.assertEqual(self.picked("antt/src/lib.rs", "stack/README.md"), [])
 
@@ -187,6 +207,14 @@ class Browser(unittest.TestCase):
         shared = {"stack/controls.py": {"ws"}}
         self.assertEqual(self.picked("stack/controls.py", shared=shared), [])
         self.assertEqual(self.picked("stack/controls.py", "stack/docs/a.rs", shared=shared), ["docs/test.py"])
+
+    def test_a_row_beside_a_crate_runs_that_crate_alone_and_opens_no_browser(self):
+        own = "stack/log/controls.txt"
+        self.assertEqual(S.scope([own], GRAPH), {"log"})
+        self.assertEqual(S.scope([own, "stack/ws/src/lib.rt"], GRAPH), {"log", "ws", "server"})
+        self.assertIsNone(S.scope(["stack/controls.txt"], GRAPH))
+        self.assertEqual(self.picked("stack/ws/controls.txt", "stack/docs/controls.txt"), [])
+        self.assertEqual(self.picked(own, "stack/docs/a.rs"), ["docs/test.py"])
 
     def test_the_browser_tests_are_found_by_what_they_say(self):
         texts = {"ws/test.py": "from chrome import Chrome\n", "ws/build.py": 'for folder in ["log", "nothing"]: pass\n',
@@ -232,7 +260,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("          stack/test.sh $CRATES\n", job)
         self.assertNotIn("continue-on-error", job)
         # A new compiler, or a new way to fetch it, is tried on the stack by the pull request that brings it.
-        self.assertIn(r"rattle_compiler)\.py$|\.github/rattle-compiler\.json$|rattle/bazel/harness/)')", text)
+        self.assertIn(r"rattle_compiler|subjects)\.py$|\.github/rattle-compiler\.json$|rattle/bazel/harness/)')", text)
         self.assertRegex(text.split("\n  ci-ok:\n")[1], r"needs: \[.*\bstack-rattle\b.*\]")
 
     def test_antt_yml_feeds_the_stack_job_from_the_scope(self):
