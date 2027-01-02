@@ -50,12 +50,16 @@ fn no_step_builds_a_part_that_unwinds_for_arm64() {
     for step in TAKE_IT.iter().filter(|it| it[0] != "mir" && it[0] != "verdict") {
         let mut words = vec![step[0], "--crate-name", "app", "--output", "app", "--panic", "unwind"];
         words.extend(step[1..].iter().copied());
-        assert_eq!(parse(&words), Ok(()), "{words:?}");
+        let refused = Err(String::from(
+            "error: no panic unwinds on ARM64 yet, so an ARM64 target takes no `--panic unwind`",
+        ));
+        // `arm64-link` writes for ARM64 without being told.
+        let expected = if step[0] == "arm64-link" { refused.clone() } else { Ok(()) };
+        assert_eq!(parse(&words), expected, "{words:?}");
         for target in ["arm64-macos", "aarch64-linux"] {
             let mut words = words.clone();
             words.extend(["--target", target]);
-            let refused = "error: no panic unwinds on ARM64 yet, so an ARM64 target takes no `--panic unwind`";
-            assert_eq!(parse(&words), Err(String::from(refused)), "{words:?}");
+            assert_eq!(parse(&words), refused, "{words:?}");
         }
     }
 }
