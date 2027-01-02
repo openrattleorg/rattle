@@ -848,7 +848,6 @@ class Workflows(unittest.TestCase):
 
     def test_the_repo_checks_job_runs_these_tests(self):
         repo = jobs(self.texts["antt.yml"])["repo"]
-        self.assertIn("python3 -B .github/scripts/tree_checks.py --all", repo)
         tests = jobs(self.texts["antt.yml"])["repo-tests"]
         self.assertIn("python3 -B .github/scripts/repo_tests.py run $MODULES\n", tests)
         self.assertNotIn("continue-on-error", tests)

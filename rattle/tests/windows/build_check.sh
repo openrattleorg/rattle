@@ -3,16 +3,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Builds `std` for Windows, with the compiler under test, and runs build.sh, imports/build.sh, callbacks/build.sh, gaps/build.sh, signal/build.sh and image/build.sh: they link
-# each program of src/, imports/src/ and image/src/ for Windows with the program `link_windows` (the second-to-last argument), read
-# each file back and check the refusals, the closed list of the functions that a program may import, and the DLL that
+# each program of src/, imports/src/ and image/src/ for Windows with the program `link_windows` (the third-to-last argument,
+# followed by `checker` and `imports_of`), read each file back and check the refusals, the closed list of the functions that a program may import, and the DLL that
 # `--image` takes (image/build.sh makes it with mkdll.py). Running the files needs Windows: see run.cmd.
 set -euo pipefail
 
 rattle=$(realpath -s "$RATTLE")
 here=$(realpath -s "$(dirname "$0")")
 library=$here/../../library
-link_windows=$(realpath -s "${@: -2:1}")
-checker=$(realpath -s "${@: -1}")
+link_windows=$(realpath -s "${@: -3:1}")
+checker=$(realpath -s "${@: -2:1}")
+imports_of=$(realpath -s "${@: -1}")
 work=$1
 mkdir -p "$work"
 cd "$work"
@@ -42,4 +43,4 @@ bash "$here/imports/build.sh" "$rattle" std imports "$link_windows" "$checker"
 bash "$here/callbacks/build.sh" "$rattle" std callbacks "$link_windows"
 bash "$here/gaps/build.sh" "$rattle" std gaps "$link_windows"
 bash "$here/signal/build.sh" "$rattle" std signal "$link_windows"
-bash "$here/image/build.sh" "$rattle" std image "$link_windows"
+bash "$here/image/build.sh" "$rattle" std image "$link_windows" "$imports_of"

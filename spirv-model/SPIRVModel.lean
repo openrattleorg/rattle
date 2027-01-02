@@ -3,6 +3,8 @@
 import SPIRVModel.FirstPair
 import SPIRVModel.Kernel
 import SPIRVModel.Group
+import SPIRVModel.GroupEmit
+import SPIRVModel.GroupKernels
 import SPIRVModel.GroupTests
 import SPIRVModel.RaceCheck
 import SPIRVModel.RaceCheckTests

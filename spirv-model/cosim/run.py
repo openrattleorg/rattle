@@ -27,8 +27,20 @@ def cases():
         yield [rng.getrandbits(32) for _ in range(n)], [rng.getrandbits(32) for _ in range(n)]
 
 
-def shader(op):
-    asm = subprocess.check_output([EXE, "emit", op])
+def group_cases(name):
+    """`a` and `b` have a word for each invocation, and `output` has two for each and one more."""
+    rng = random.Random(name)
+    for groups in [1, 2, 3, 8] + [rng.randrange(1, 40) for _ in range(12)]:
+        n = groups * LOCAL_SIZE
+        a, b = ([rng.choice([0, 1, MASK, rng.getrandbits(32)]) for _ in range(n)] for _ in range(2))
+        b = [x if rng.random() < 0.3 else y for x, y in zip(a, b)]  # equal words for compare-and-exchange
+        zeros = name in ("tickets", "claim")
+        yield {"a": a, "b": b, "output": [0 if zeros else rng.getrandbits(32) for _ in range(2 * n + 1)],
+               "groups": groups}
+
+
+def shader(*command):
+    asm = subprocess.check_output([EXE, *command])
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "add.spv"
         subprocess.run(["spirv-as", "--target-env", "vulkan1.1", "-o", path, "-"],
@@ -70,7 +82,8 @@ def mapped_buffer(vk, stack, gpu, device, size):
     return buf, data
 
 
-def test_vector_vulkan(stack, code, inputs, results, device_index):
+def test_vulkan(stack, code, cases, device_index):
+    """A case: the words of both inputs, what the output holds before, the workgroups and the expected output."""
     import vulkan as vk
 
     # MoltenVK is a portability driver. Native Vulkan implementations need no extra flags.
@@ -121,37 +134,37 @@ def test_vector_vulkan(stack, code, inputs, results, device_index):
     # Three disjoint descriptor ranges in one host-coherent allocation. Reserve
     # a full workgroup after the output so that stray stores are observable.
     align = props.limits.minStorageBufferOffsetAlignment
-    size = 4 * (max(len(a) for a, _ in inputs) + LOCAL_SIZE)
+    size = 4 * (max(len(words) for _, _, _, words in cases) + LOCAL_SIZE)
     stride = (size + align - 1) // align * align
     buf, data = mapped_buffer(vk, stack, gpu, device, 3 * stride)
     padding = b"\xa5" * stride
     barrier = vk.VkMemoryBarrier(srcAccessMask=vk.VK_ACCESS_SHADER_WRITE_BIT,
                                  dstAccessMask=vk.VK_ACCESS_HOST_READ_BIT)
     point = vk.VK_PIPELINE_BIND_POINT_COMPUTE
-    for k, ((a, b), expected) in enumerate(zip(inputs, results)):
-        n = len(a)
+    for k, (inputs, before, groups, expected) in enumerate(cases):
+        n = len(expected)
         if not n:  # Vulkan descriptor ranges must be nonzero.
             continue
-        fmt = f"<{n}I"
-        struct.pack_into(fmt, data, 0, *a)
-        struct.pack_into(fmt, data, stride, *b)
         data[2 * stride:3 * stride] = padding
+        for i, words in enumerate([*inputs, before]):
+            struct.pack_into(f"<{len(words)}I", data, i * stride, *words)
+        ranges = [len(words) * 4 for words in inputs] + [n * 4]
         writes = [vk.VkWriteDescriptorSet(dstSet=descriptors, dstBinding=i, descriptorCount=1,
                   descriptorType=storage, pBufferInfo=[vk.VkDescriptorBufferInfo(
-                      buffer=buf, offset=i * stride, range=n * 4)]) for i in range(3)]
+                      buffer=buf, offset=i * stride, range=ranges[i])]) for i in range(3)]
         vk.vkUpdateDescriptorSets(device, len(writes), writes, 0, None)
         vk.vkResetCommandPool(device, cmd_pool, 0)
         vk.vkBeginCommandBuffer(cmd, vk.VkCommandBufferBeginInfo())
         vk.vkCmdBindPipeline(cmd, point, pipeline)
         vk.vkCmdBindDescriptorSets(cmd, point, pipeline_layout, 0, 1, [descriptors], 0, None)
-        vk.vkCmdDispatch(cmd, (n + LOCAL_SIZE - 1) // LOCAL_SIZE, 1, 1)
+        vk.vkCmdDispatch(cmd, groups, 1, 1)
         vk.vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                 vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1, [barrier], 0, None, 0, None)
         vk.vkEndCommandBuffer(cmd)
         submit = vk.VkSubmitInfo(pCommandBuffers=[cmd])
         vk.vkQueueSubmit(queue, 1, [submit], vk.VK_NULL_HANDLE)
         vk.vkQueueWaitIdle(queue)
-        check("Vulkan", k, struct.unpack_from(fmt, data, 2 * stride), expected)
+        check("Vulkan", k, struct.unpack_from(f"<{n}I", data, 2 * stride), expected)
         if data[2 * stride + 4 * n:3 * stride] != padding[4 * n:]:
             raise ValueError(f"Vulkan case {k}: write past the output range")
 
@@ -172,9 +185,23 @@ def main():
             check("Lean", i, result, [reference(x, y) & MASK for x, y in zip(a, b)])
         print(f"Lean vs CPU: {len(inputs)} cases passed")
         if not args.lean_only:
+            vectors = [((a, b), [], (len(a) + LOCAL_SIZE - 1) // LOCAL_SIZE, out)
+                       for (a, b), out in zip(inputs, results)]
             with ExitStack() as stack:
-                test_vector_vulkan(stack, shader(op), inputs, results, args.device)
+                test_vulkan(stack, shader("emit", op), vectors, args.device)
             print(f"Vulkan vs Lean: {sum(bool(a) for a, _ in inputs)} nonempty cases passed")
+    for name in subprocess.check_output([EXE, "group", "list"], text=True).split():
+        given = list(group_cases(name))
+        # The model refuses a race, so each of these cases has one right result.
+        results = json.loads(subprocess.check_output([EXE, "group", "run", name], input=json.dumps(given).encode()))
+        if len(results) != len(given):
+            raise ValueError("unexpected result count")
+        print(f"{name}: the model accepts {len(given)} cases")
+        if not args.lean_only:
+            dispatches = [((c["a"], c["b"]), c["output"], c["groups"], out) for c, out in zip(given, results)]
+            with ExitStack() as stack:
+                test_vulkan(stack, shader("group", "emit", name), dispatches, args.device)
+            print(f"{name}: Vulkan agrees")
 
 
 if __name__ == "__main__":

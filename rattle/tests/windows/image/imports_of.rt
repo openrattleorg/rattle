@@ -1,0 +1,234 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! `imports_of [--dlls] EXE`: prints the import table of a PE file, one `dll!function` line for each
+//! slot, in the order of the table (each DLL's functions in the order of its lookup table). It reads
+//! the file's bytes on its own so it does not share a mistake with the linker's writer. With `--dlls`
+//! it prints one line for each import descriptor instead: the name of its DLL.
+
+use std::{env, fs, process};
+
+struct Section {
+    virtual_size: u64,
+    virtual_address: u64,
+    raw_size: u64,
+    raw_ptr: u64,
+}
+
+fn u16_le(data: &[u8], at: usize) -> Result<u16, String> {
+    let bytes: [u8; 2] = data
+        .get(at..at + 2)
+        .ok_or_else(|| format!("unexpected end of PE at {at:#x}"))?
+        .try_into()
+        .map_err(|_| format!("unexpected end of PE at {at:#x}"))?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
+fn u32_le(data: &[u8], at: usize) -> Result<u32, String> {
+    let bytes: [u8; 4] = data
+        .get(at..at + 4)
+        .ok_or_else(|| format!("unexpected end of PE at {at:#x}"))?
+        .try_into()
+        .map_err(|_| format!("unexpected end of PE at {at:#x}"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn u64_le(data: &[u8], at: usize) -> Result<u64, String> {
+    let bytes: [u8; 8] = data
+        .get(at..at + 8)
+        .ok_or_else(|| format!("unexpected end of PE at {at:#x}"))?
+        .try_into()
+        .map_err(|_| format!("unexpected end of PE at {at:#x}"))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Converts a relative virtual address into its file offset using the PE section table.
+fn file_offset(rva: u64, sections: &[Section]) -> Result<usize, String> {
+    for section in sections {
+        let span = section.virtual_size.max(section.raw_size);
+        if rva >= section.virtual_address && rva < section.virtual_address.saturating_add(span) {
+            let offset = section.raw_ptr.saturating_add(rva - section.virtual_address);
+            return usize::try_from(offset).map_err(|_| format!("RVA {rva:#x} offset out of range"));
+        }
+    }
+    Err(format!("RVA {rva:#x} is in no section"))
+}
+
+/// Reads a NUL-terminated UTF-8 string starting at `rva`.
+fn cstr(data: &[u8], rva: u64, sections: &[Section]) -> Result<String, String> {
+    let start = file_offset(rva, sections)?;
+    let tail = data.get(start..).ok_or_else(|| format!("RVA {rva:#x} past end of file"))?;
+    let len = tail.iter().position(|&b| b == 0).ok_or_else(|| format!("unterminated string at {rva:#x}"))?;
+    String::from_utf8(tail[..len].to_vec()).map_err(|_| format!("non-UTF-8 string at {rva:#x}"))
+}
+
+/// Reads the PE import table from `data`, returning either DLL names (`only_dlls`) or `dll!function` lines.
+fn imports_of(data: &[u8], only_dlls: bool) -> Result<Vec<String>, String> {
+    let pe = u32_le(data, 0x3c)? as usize;
+    let count = u16_le(data, pe + 6)? as usize;
+    let opt_size = u16_le(data, pe + 20)? as usize;
+    let opt = pe + 24;
+    let import_rva = u32_le(data, opt + 112 + 8)? as u64;
+
+    let mut sections = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = opt + opt_size + 40 * i + 8;
+        sections.push(Section {
+            virtual_size: u32_le(data, base)? as u64,
+            virtual_address: u32_le(data, base + 4)? as u64,
+            raw_size: u32_le(data, base + 8)? as u64,
+            raw_ptr: u32_le(data, base + 12)? as u64,
+        });
+    }
+
+    let mut lines = Vec::new();
+    let mut o = file_offset(import_rva, &sections)?;
+    loop {
+        let lookup = u32_le(data, o)? as u64;
+        let name = u32_le(data, o + 12)? as u64;
+        let address = u32_le(data, o + 16)? as u64;
+        if lookup == 0 && name == 0 && address == 0 {
+            break;
+        }
+        let dll = cstr(data, name, &sections)?;
+        if only_dlls {
+            lines.push(dll);
+            o += 20;
+            continue;
+        }
+        let mut t = file_offset(lookup, &sections)?;
+        loop {
+            let entry = u64_le(data, t)?;
+            if entry == 0 {
+                break;
+            }
+            if (entry >> 63) != 0 {
+                return Err("import by ordinal".into());
+            }
+            let func = cstr(data, (entry & 0x7fff_ffff) + 2, &sections)?;
+            lines.push(format!("{dll}!{func}"));
+            t += 8;
+        }
+        o += 20;
+    }
+    Ok(lines)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: imports_of [--dlls] EXE");
+        process::exit(1);
+    }
+    let only_dlls = args[1] == "--dlls";
+    let path = &args[args.len() - 1];
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("{path}: {err}");
+            process::exit(1);
+        }
+    };
+    match imports_of(&data, only_dlls) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_u16(buf: &mut [u8], at: usize, v: u16) {
+        buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_u32(buf: &mut [u8], at: usize, v: u32) {
+        buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_u64(buf: &mut [u8], at: usize, v: u64) {
+        buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_bytes(buf: &mut [u8], at: usize, bytes: &[u8]) {
+        buf[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Builds a minimal PE32+ image with one `.idata` section at RVA 0x2000 (file offset 0x200).
+    fn sample_pe(ordinal: bool) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x400];
+        let pe = 0x80usize;
+        let opt_size = 0xf0usize;
+        let opt = pe + 24;
+        put_u32(&mut buf, 0x3c, pe as u32);
+        put_u16(&mut buf, pe + 6, 1); // 1 section
+        put_u16(&mut buf, pe + 20, opt_size as u16);
+        put_u32(&mut buf, opt + 112 + 8, 0x2000); // import directory RVA
+
+        // Section header: virtual_size=0x200, virtual_address=0x2000, raw_size=0x200, raw_ptr=0x200.
+        let sec = opt + opt_size;
+        put_u32(&mut buf, sec + 8, 0x200);
+        put_u32(&mut buf, sec + 12, 0x2000);
+        put_u32(&mut buf, sec + 16, 0x200);
+        put_u32(&mut buf, sec + 20, 0x200);
+
+        let idata = 0x200usize;
+        let rva_of = |off: usize| (0x2000 + (off - idata)) as u32;
+
+        // Two import descriptors + zero terminator (60 bytes at idata + 0x00).
+        let ilt1 = idata + 0x40;
+        let ilt2 = idata + 0x60;
+        let dll1 = idata + 0x80;
+        let dll2 = idata + 0x98;
+        let hn1 = idata + 0xb0;
+        let hn2 = idata + 0xc8;
+        let hn3 = idata + 0xe0;
+
+        put_bytes(&mut buf, dll1, b"kernel32.dll\0");
+        put_bytes(&mut buf, dll2, b"image_test.dll\0");
+        put_bytes(&mut buf, hn1 + 2, b"GetLastError\0");
+        put_bytes(&mut buf, hn2 + 2, b"ExitProcess\0");
+        put_bytes(&mut buf, hn3 + 2, b"image_add\0");
+
+        put_u32(&mut buf, idata, rva_of(ilt1));
+        put_u32(&mut buf, idata + 12, rva_of(dll1));
+        put_u32(&mut buf, idata + 16, rva_of(ilt1));
+
+        put_u32(&mut buf, idata + 20, rva_of(ilt2));
+        put_u32(&mut buf, idata + 32, rva_of(dll2));
+        put_u32(&mut buf, idata + 36, rva_of(ilt2));
+
+        put_u64(&mut buf, ilt1, if ordinal { (1u64 << 63) | 7 } else { rva_of(hn1) as u64 });
+        put_u64(&mut buf, ilt1 + 8, rva_of(hn2) as u64);
+        put_u64(&mut buf, ilt2, rva_of(hn3) as u64);
+        buf
+    }
+
+    #[test]
+    fn reads_imports_and_dlls_in_table_order() {
+        let pe = sample_pe(false);
+        assert_eq!(
+            imports_of(&pe, false).unwrap(),
+            vec!["kernel32.dll!GetLastError", "kernel32.dll!ExitProcess", "image_test.dll!image_add"]
+        );
+        assert_eq!(imports_of(&pe, true).unwrap(), vec!["kernel32.dll", "image_test.dll"]);
+    }
+
+    #[test]
+    fn refuses_import_by_ordinal_and_unmapped_rva() {
+        let ord = sample_pe(true);
+        assert_eq!(imports_of(&ord, false).unwrap_err(), "import by ordinal");
+        let err = file_offset(0x9999, &[]).unwrap_err();
+        assert_eq!(err, "RVA 0x9999 is in no section");
+    }
+}

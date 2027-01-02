@@ -121,7 +121,7 @@ def repo_scope(files):
 
 
 def repo_steps(base, upstream, files):
-    """The `repo` job of antt.yml for a change of `files`; test_check.py fails when the two differ."""
+    """The `repo` and `repo-tests` jobs of antt.yml for a change of `files`; test_check.py fails when they differ."""
     scope = repo_scope(files)
     # A stale generated file only warns there, and says nothing about a change.
     tree = [Step(c.name, tree_checks.command(c, base, upstream), missing=tree_checks.missing(c, upstream))

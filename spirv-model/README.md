@@ -77,8 +77,7 @@ and allocation sizes. Atomics and barriers are in a model of their own.
 
 [Group.lean](SPIRVModel/Group.lean) models kernels whose invocations work
 together. A kernel is a list of loads, stores, atomics, barriers and branches
-without loops. Nothing turns such a kernel into SPIR-V yet, and no driver has
-run one.
+without loops.
 
 - Each workgroup has shared memory of its own. It starts undefined, and a load
   before the first store is refused.
@@ -99,3 +98,18 @@ run one.
 [GroupTests.lean](SPIRVModel/GroupTests.lean) runs in `lake build`. It adds up
 each workgroup in shared memory (`groupSum`), compares the sums with plain
 ones, and has a wrong kernel for each refusal a dispatch can give.
+
+[GroupEmit.lean](SPIRVModel/GroupEmit.lean) writes such a kernel as SPIR-V. The
+shader checks nothing, so `check` has to accept a dispatch before a driver runs
+it. `cosim/run.py` does that for the kernels of
+[GroupKernels.lean](SPIRVModel/GroupKernels.lean) and compares the driver's
+output with the model's. None of their results depends on the order of the
+invocations. They ran on Mesa's driver for the processor (llvmpipe, Mesa
+25.2.8), which needs no GPU. On Ubuntu that is the package
+`mesa-vulkan-drivers`. Such a driver can't show a barrier that waits but orders
+no memory: a `#guard` holds that instruction. No GPU has run these kernels yet.
+
+```sh
+lake exe spirv-cosim group list
+lake exe spirv-cosim group emit sum-33
+```
