@@ -20,6 +20,7 @@ OVERFLOW = -signal.SIGTRAP
 PROGRAMS = {
     'remainder/src/main.rt': 55,
     'sockets/src/main.rt': 42,
+    'network/src/main.rt': 42,
     'thread_stack/src/main.rt': 42,
     'casts/src/main.rt': 55,
     'casts/src/rust.rt': 55,

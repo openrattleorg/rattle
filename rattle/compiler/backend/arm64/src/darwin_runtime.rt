@@ -11,13 +11,31 @@ use crate::runtime;
 
 // ---- Darwin errno conversion (-1 -> -linux_errno)
 
-/// Replaces the positive errno in X0 on a matching Darwin code and clobbers NZCV.
-fn map_errno_one(b: &mut CodeBuf, darwin: u32, linux: u32) {
-    let skip = b.new_label();
-    b.emit(cmp_imm(X0, darwin));
-    b.b_cond(Cond::Ne, skip);
-    b.emit(movz(X0, linux, 0));
-    b.bind(skip);
+/// Linux's number for each of Darwin's errors, four to a word. An error that Linux doesn't have gives the
+/// nearest one that it has.
+const LINUX_ERRORS: [u32; 27] = [
+    0x0302_0100, 0x0706_0504, 0x230A_0908, 0x0F0E_0D0C, 0x1312_1110, 0x1716_1514,
+    0x1B1A_1918, 0x1F1E_1D1C, 0x0B22_2120, 0x5958_7273, 0x5D5C_5B5A, 0x6160_5F5E,
+    0x6564_6362, 0x6968_6766, 0x6D6C_6B6A, 0x2428_6F6E, 0x0B27_7170, 0x4274_7A57,
+    0x4747_4747, 0x1626_2547, 0x0505_0D0D, 0x0808_084B, 0x2A2B_7D08, 0x484A_3D54,
+    0x3C3F_433D, 0x265F_3E47, 0x0169_8283,
+];
+
+/// X0 holds Darwin's number of an error, and then Linux's. It uses X9.
+fn map_errno(b: &mut CodeBuf) {
+    let start = b.new_label();
+    let done = b.new_label();
+    b.emit(cmp_imm(X0, 106)); // Darwin's last
+    b.b_cond(Cond::Hi, done);
+    b.emit(adr(X9, 8)); // the table, after the next instruction
+    b.b(start);
+    for word in LINUX_ERRORS {
+        b.emit(word);
+    }
+    b.bind(start);
+    b.emit(add_reg(X9, X9, X0));
+    b.emit(ldr_uoff(Width::B8, X0, X9, 0));
+    b.bind(done);
 }
 
 /// Leaves successful X0 results intact and turns -1 into negative Linux errno via libSystem's errno pointer.
@@ -27,26 +45,15 @@ fn check_posix_error(b: &mut CodeBuf) {
     b.b_cond(Cond::Ne, ok);
     b.call_import(IMP_ERROR);
     b.emit(ldr_uoff(Width::B32, X0, X0, 0));
-    map_errno_one(b, 35, 11);  // EAGAIN / EWOULDBLOCK
-    map_errno_one(b, 36, 115); // EINPROGRESS
-    map_errno_one(b, 37, 114); // EALREADY
-    map_errno_one(b, 41, 91);  // EPROTOTYPE
-    map_errno_one(b, 45, 95);  // ENOTSUP / EOPNOTSUPP
-    map_errno_one(b, 48, 98);  // EADDRINUSE
-    map_errno_one(b, 49, 99);  // EADDRNOTAVAIL
-    map_errno_one(b, 51, 101); // ENETUNREACH
-    map_errno_one(b, 54, 104); // ECONNRESET
-    map_errno_one(b, 57, 107); // ENOTCONN
-    map_errno_one(b, 60, 110); // ETIMEDOUT
-    map_errno_one(b, 61, 111); // ECONNREFUSED
-    map_errno_one(b, 62, 40);  // ELOOP
-    map_errno_one(b, 63, 36);  // ENAMETOOLONG
-    map_errno_one(b, 66, 39);  // ENOTEMPTY
-    map_errno_one(b, 77, 37);  // ENOLCK
-    map_errno_one(b, 78, 38);  // ENOSYS
-    map_errno_one(b, 102, 95); // EOPNOTSUPP
+    map_errno(b);
     b.emit(neg_reg(X0, X0));
     b.bind(ok);
+}
+
+/// The same after a function that returns an int, whose upper half is not set.
+fn check_int_error(b: &mut CodeBuf) {
+    b.emit(sxt(Width::B32, X0, X0));
+    check_posix_error(b);
 }
 
 // ---- Memory management routines
@@ -468,6 +475,112 @@ fn emit_translate_stat_buf(b: &mut CodeBuf) {
     b.emit(str_uoff(Width::B64, X9, X20, 14)); // st_ctime_nsec
 }
 
+/// The flags of a message in the register, which Darwin numbers in its own way. A flag that it doesn't have is
+/// left out: MSG_NOSIGNAL is one, and a program ignores SIGPIPE from its start.
+fn map_message_flags(b: &mut CodeBuf, flags: u32) {
+    b.emit(mov_reg(X9, flags));
+    b.emit(movz(X11, 3, 0));
+    b.emit(and_reg(X10, X9, X11)); // MSG_OOB and MSG_PEEK
+    map_flag(b, 0x40, 0x80);  // MSG_DONTWAIT
+    map_flag(b, 0x80, 0x8);   // MSG_EOR
+    map_flag(b, 0x100, 0x40); // MSG_WAITALL
+    b.emit(mov_reg(flags, X10));
+}
+
+/// Gives a new socket what Linux's flags ask for: O_NONBLOCK (0x800), which is also cleared where they don't,
+/// and O_CLOEXEC (0x80000). Both registers are callee-saved.
+fn apply_descriptor_flags(b: &mut CodeBuf, descriptor: u32, flags: u32) {
+    let done = b.new_label();
+    b.emit(sub_imm(SP, SP, 16));
+    b.emit(lsr_imm(X10, flags, 11));
+    b.emit(movz(X11, 1, 0));
+    b.emit(and_reg(X10, X10, X11));
+    b.emit(str_uoff(Width::B64, X10, SP, 1));
+    b.emit(add_imm(X9, SP, 8));
+    b.emit(str_uoff(Width::B64, X9, SP, 0)); // Darwin takes a variadic argument on the stack.
+    b.emit(mov_reg(X0, descriptor));
+    b.load_imm(X1, 0x8004_667E); // FIONBIO
+    b.call_import(IMP_IOCTL);
+
+    b.emit(lsr_imm(X10, flags, 19));
+    b.emit(movz(X11, 1, 0));
+    b.emit(and_reg(X10, X10, X11));
+    b.cbz(X10, done);
+    b.emit(str_uoff(Width::B64, X10, SP, 0)); // FD_CLOEXEC
+    b.emit(mov_reg(X0, descriptor));
+    b.emit(movz(X1, 2, 0)); // F_SETFD
+    b.call_import(IMP_FCNTL);
+    b.bind(done);
+    b.emit(add_imm(SP, SP, 16));
+}
+
+/// Saves X19 to X22 too.
+fn enter(b: &mut CodeBuf) {
+    b.emit(stp_pre(FP, LR, SP, -6));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(mov_sp(FP, SP));
+}
+
+/// Undoes `enter`, and returns.
+fn leave(b: &mut CodeBuf) {
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 6));
+    b.emit(RET);
+}
+
+/// Calls the import, and gives the address that it writes Linux's form.
+/// Darwin starts an address with its length and a one-byte family, and Linux with a two-byte family:
+/// [16, 2] -> [2, 0], [28, 30] -> [10, 0] and [n, 1] -> [1, 0].
+fn emit_sockaddr_result(b: &mut CodeBuf, imp: u32, addr: u32, len: u32) {
+    let sized = b.new_label();
+    let keep_family = b.new_label();
+    let done = b.new_label();
+
+    b.emit(sub_imm(SP, SP, 48));
+    b.emit(stp_off(FP, LR, SP, 4));
+    b.emit(stp_off(addr, len, SP, 0));
+    // The buffer's size, which the call replaces with the address's whole length.
+    b.emit(movz(X9, 0, 0));
+    b.cbz(len, sized);
+    b.emit(ldr_uoff(Width::B32, X9, len, 0));
+    b.bind(sized);
+    b.emit(str_uoff(Width::B64, X9, SP, 2));
+
+    b.call_import(imp);
+    // Only `recvfrom` returns a whole register.
+    if imp == IMP_RECVFROM {
+        check_posix_error(b);
+    } else {
+        check_int_error(b);
+    }
+
+    b.emit(cmp_imm(X0, 0));
+    b.b_cond(Cond::Lt, done);
+    b.emit(ldp_off(X10, X11, SP, 0));
+    b.cbz(X10, done);
+    b.cbz(X11, done);
+    b.emit(ldr_uoff(Width::B64, X9, SP, 2));
+    b.emit(cmp_imm(X9, 2));
+    b.b_cond(Cond::Lo, done);
+    b.emit(ldr_uoff(Width::B32, X9, X11, 0));
+    b.emit(cmp_imm(X9, 2));
+    b.b_cond(Cond::Lo, done);
+
+    b.emit(ldr_uoff(Width::B8, X9, X10, 1));
+    b.emit(cmp_imm(X9, 30));
+    b.b_cond(Cond::Ne, keep_family);
+    b.emit(movz(X9, 10, 0));
+    b.bind(keep_family);
+    b.emit(str_uoff(Width::B8, X9, X10, 0));
+    b.emit(str_uoff(Width::B8, XZR, X10, 1));
+
+    b.bind(done);
+    b.emit(ldp_off(FP, LR, SP, 4));
+    b.emit(add_imm(SP, SP, 48));
+}
+
 /// Gives the reason if a program must not have the call.
 pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
     let mut b = CodeBuf::new();
@@ -820,6 +933,47 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             b.emit(ldp_post(FP, LR, SP, 2));
             b.emit(RET);
         }
+        CallKind::Accept(has_flags) => {
+            // Darwin's new socket copies O_NONBLOCK from the one that listens, and Linux's doesn't.
+            let failed = b.new_label();
+            enter(&mut b);
+            b.emit(if has_flags { mov_reg(X20, X3) } else { movz(X20, 0, 0) });
+            emit_sockaddr_result(&mut b, IMP_ACCEPT, X1, X2);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, failed);
+            b.emit(mov_reg(X21, X0));
+            apply_descriptor_flags(&mut b, X21, X20);
+            b.emit(mov_reg(X0, X21));
+            b.bind(failed);
+            leave(&mut b);
+        }
+        CallKind::Ioctl(request) => {
+            b.emit(sub_imm(SP, SP, 32));
+            b.emit(stp_off(FP, LR, SP, 2));
+            b.emit(str_uoff(Width::B64, X2, SP, 0));
+            b.load_imm(X1, request);
+            b.call_import(IMP_IOCTL);
+            check_int_error(&mut b);
+            b.emit(ldp_off(FP, LR, SP, 2));
+            b.emit(add_imm(SP, SP, 32));
+            b.emit(RET);
+        }
+        CallKind::GetsockoptError(level, optname) => {
+            let done = b.new_label();
+            enter(&mut b);
+            b.emit(mov_reg(X19, X3));
+            b.emit(movz(X1, level, 0));
+            b.emit(movz(X2, optname, 0));
+            b.call_import(IMP_GETSOCKOPT);
+            check_int_error(&mut b);
+            b.cbnz(X0, done);
+            b.emit(ldr_uoff(Width::B32, X0, X19, 0));
+            map_errno(&mut b);
+            b.emit(str_uoff(Width::B32, X0, X19, 0));
+            b.emit(movz(X0, 0, 0));
+            b.bind(done);
+            leave(&mut b);
+        }
         CallKind::Getcwd => {
             let on_null = b.new_label();
             let scan = b.new_label();
@@ -1015,48 +1169,22 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
             b.emit(RET);
         }
         CallKind::SockaddrResult(imp, addr, len) => {
-            // Darwin starts an address with its length and a one-byte family, and Linux with a
-            // two-byte family: [16, 2] -> [2, 0], [28, 30] -> [10, 0] and [n, 1] -> [1, 0].
-            let sized = b.new_label();
-            let keep_family = b.new_label();
-            let done = b.new_label();
-
-            b.emit(sub_imm(SP, SP, 48));
-            b.emit(stp_off(FP, LR, SP, 4));
-            b.emit(stp_off(addr, len, SP, 0));
-            // The buffer's size, which the call replaces with the address's whole length.
-            b.emit(movz(X9, 0, 0));
-            b.cbz(len, sized);
-            b.emit(ldr_uoff(Width::B32, X9, len, 0));
-            b.bind(sized);
-            b.emit(str_uoff(Width::B64, X9, SP, 2));
-
-            b.call_import(imp);
+            if imp == IMP_RECVFROM {
+                map_message_flags(&mut b, X3);
+            }
+            emit_sockaddr_result(&mut b, imp, addr, len);
+            b.emit(RET);
+        }
+        CallKind::RecvfromNoAddress => {
+            // Darwin reads a length even where there is no address.
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            map_message_flags(&mut b, X3);
+            b.emit(movz(X4, 0, 0));
+            b.emit(movz(X5, 0, 0));
+            b.call_import(IMP_RECVFROM);
             check_posix_error(&mut b);
-
-            b.emit(cmp_imm(X0, 0));
-            b.b_cond(Cond::Lt, done);
-            b.emit(ldp_off(X10, X11, SP, 0));
-            b.cbz(X10, done);
-            b.cbz(X11, done);
-            b.emit(ldr_uoff(Width::B64, X9, SP, 2));
-            b.emit(cmp_imm(X9, 2));
-            b.b_cond(Cond::Lo, done);
-            b.emit(ldr_uoff(Width::B32, X9, X11, 0));
-            b.emit(cmp_imm(X9, 2));
-            b.b_cond(Cond::Lo, done);
-
-            b.emit(ldr_uoff(Width::B8, X9, X10, 1));
-            b.emit(cmp_imm(X9, 30));
-            b.b_cond(Cond::Ne, keep_family);
-            b.emit(movz(X9, 10, 0));
-            b.bind(keep_family);
-            b.emit(str_uoff(Width::B8, X9, X10, 0));
-            b.emit(str_uoff(Width::B8, XZR, X10, 1));
-
-            b.bind(done);
-            b.emit(ldp_off(FP, LR, SP, 4));
-            b.emit(add_imm(SP, SP, 48));
+            b.emit(ldp_post(FP, LR, SP, 2));
             b.emit(RET);
         }
         CallKind::Setsockopt(level, optname) => {

@@ -1,0 +1,220 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! A small server and its clients, with std::net: they accept, connect and give up in time, as on Linux.
+//! The exit code is 42, or the number of the first check that failed.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::linux;
+use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SHORT: Duration = Duration::from_millis(300);
+/// More than a second, so that both the seconds and the rest count.
+const LONG: Duration = Duration::from_millis(1200);
+/// A busy machine may be this late.
+const LATE: Duration = Duration::from_secs(8);
+
+fn took(start: Instant, limit: Duration) -> bool {
+    let time = start.elapsed();
+    // A clock tick may be missing.
+    time + Duration::from_millis(20) >= limit && time < limit + LATE
+}
+
+/// Three clients get back what they send, each from a thread of the server.
+fn echoes(host: IpAddr) -> Result<(), u8> {
+    let listener = TcpListener::bind(SocketAddr::new(host, 0)).map_err(|_| 1)?;
+    let address = listener.local_addr().map_err(|_| 2)?;
+    let server = thread::spawn(move || {
+        let mut answered = Vec::new();
+        for _ in 0..3 {
+            let Ok((mut stream, peer)) = listener.accept() else { return false };
+            if peer.ip() != host || peer.port() == 0 {
+                return false;
+            }
+            answered.push(thread::spawn(move || {
+                let mut bytes = [0; 5];
+                stream.read_exact(&mut bytes).is_ok() && stream.write_all(&bytes).is_ok()
+            }));
+        }
+        answered.into_iter().all(|thread| thread.join().unwrap_or(false))
+    });
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        clients.push(TcpStream::connect(address).map_err(|_| 3)?);
+    }
+    for (number, client) in clients.iter_mut().enumerate() {
+        client.write_all(&[b'0' + number as u8; 5]).map_err(|_| 4)?;
+    }
+    for (number, client) in clients.iter_mut().enumerate() {
+        let mut bytes = [0; 5];
+        client.peek(&mut bytes[..1]).map_err(|_| 5)?;
+        client.read_exact(&mut bytes).map_err(|_| 6)?;
+        if bytes != [b'0' + number as u8; 5] {
+            return Err(7);
+        }
+        // The server has closed its end.
+        if client.read(&mut bytes).map_err(|_| 8)? != 0 {
+            return Err(9);
+        }
+    }
+    if server.join().unwrap_or(false) { Ok(()) } else { Err(10) }
+}
+
+/// Reading and writing stop at their time limits.
+fn time_limits() -> Result<(), u8> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| 20)?;
+    let address = listener.local_addr().map_err(|_| 21)?;
+
+    // Nobody is there yet, and accept says so at once.
+    listener.set_nonblocking(true).map_err(|_| 22)?;
+    match listener.accept() {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        _ => return Err(23),
+    }
+    let mut client = TcpStream::connect_timeout(&address, LATE).map_err(|_| 24)?;
+    let start = Instant::now();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == ErrorKind::WouldBlock && start.elapsed() < LATE => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return Err(25),
+        }
+    };
+
+    // The new connection waits, though its listener doesn't, and so does the client after connect_timeout.
+    let mut bytes = [0; 8];
+    for (stream, limit) in [(&mut stream, SHORT), (&mut client, LONG)] {
+        stream.set_read_timeout(Some(limit)).map_err(|_| 26)?;
+        let start = Instant::now();
+        match stream.read(&mut bytes) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock && took(start, limit) => {}
+            _ => return Err(27),
+        }
+        let start = Instant::now();
+        match stream.peek(&mut bytes) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock && took(start, limit) => {}
+            _ => return Err(28),
+        }
+    }
+
+    // Nobody reads, so the buffers fill.
+    client.set_write_timeout(Some(SHORT)).map_err(|_| 29)?;
+    let block = vec![7u8; 65536];
+    let mut sent = 0;
+    loop {
+        let start = Instant::now();
+        match client.write(&block) {
+            Ok(size) if size > 0 && sent < 1 << 30 => sent += size,
+            Err(error) if error.kind() == ErrorKind::WouldBlock && took(start, SHORT) => break,
+            _ => return Err(30),
+        }
+    }
+
+    // Without a limit, a read waits for what comes later.
+    let mut late = TcpStream::connect(address).map_err(|_| 32)?;
+    listener.set_nonblocking(false).map_err(|_| 33)?;
+    let (mut other, _) = listener.accept().map_err(|_| 34)?;
+    other.set_read_timeout(Some(Duration::from_millis(1))).map_err(|_| 31)?;
+    other.set_read_timeout(None).map_err(|_| 31)?;
+    let writer = thread::spawn(move || {
+        thread::sleep(SHORT);
+        late.write_all(b"late").is_ok()
+    });
+    let start = Instant::now();
+    other.read_exact(&mut bytes[..4]).map_err(|_| 35)?;
+    if &bytes[..4] != b"late" || !took(start, SHORT) || !writer.join().unwrap_or(false) {
+        return Err(36);
+    }
+
+    // The same on a socket for datagrams.
+    let datagrams = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| 37)?;
+    datagrams.set_nonblocking(true).map_err(|_| 38)?;
+    match datagrams.recv_from(&mut bytes) {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(()),
+        _ => Err(39),
+    }
+}
+
+/// A connection that is refused, one that nobody answers and one that is gone.
+fn failures() -> Result<(), u8> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| 50)?;
+    let address = listener.local_addr().map_err(|_| 51)?;
+    let mut client = TcpStream::connect(address).map_err(|_| 52)?;
+    if !matches!(client.take_error(), Ok(None)) {
+        return Err(53);
+    }
+    let (stream, _) = listener.accept().map_err(|_| 54)?;
+    drop(stream);
+    drop(listener);
+
+    // The first write may still go out, and a later one is an error, not the end of the program.
+    let start = Instant::now();
+    loop {
+        match client.write(b"anyone?") {
+            Ok(_) if start.elapsed() < LATE => thread::sleep(Duration::from_millis(5)),
+            Err(error) if matches!(error.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => break,
+            _ => return Err(55),
+        }
+    }
+
+    // Here the pending error says why.
+    match TcpStream::connect_timeout(&address, LATE) {
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => {}
+        _ => return Err(56),
+    }
+
+    // The queue of this listener has room for one or two. Then no client is answered, or it is turned away: macOS 27 does that.
+    let queue = linux::socket(2, 1, 0) as u32;
+    let mut bytes = [0u8; 16];
+    (bytes[0], bytes[4], bytes[7]) = (2, 127, 1);
+    if linux::bind(queue, Some(&bytes), 16) != 0 || linux::listen(queue, 1) != 0 {
+        return Err(57);
+    }
+    let (mut name, mut size) = ([0u8; 128], [128u8, 0, 0, 0]);
+    if linux::getsockname(queue, &mut name, &mut size) != 0 {
+        return Err(58);
+    }
+    let full = SocketAddr::from((Ipv4Addr::LOCALHOST, u16::from_be_bytes([name[2], name[3]])));
+    let mut waiting = Vec::new();
+    while waiting.len() < 20 {
+        let start = Instant::now();
+        match TcpStream::connect_timeout(&full, SHORT) {
+            Ok(stream) => waiting.push(stream),
+            Err(error) if error.kind() == ErrorKind::TimedOut && took(start, SHORT) => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => return unanswered(),
+            Err(_) => return Err(59),
+        }
+    }
+    Err(60)
+}
+
+/// Giving up in time, at an address that is only for examples, so nobody answers. Without a network the system may refuse at once.
+fn unanswered() -> Result<(), u8> {
+    let nobody = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 80));
+    let start = Instant::now();
+    match TcpStream::connect_timeout(&nobody, SHORT) {
+        Err(error) if error.kind() == ErrorKind::TimedOut => if took(start, SHORT) { Ok(()) } else { Err(61) },
+        Err(error) if matches!(error.kind(), ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable) => Ok(()),
+        _ => Err(62),
+    }
+}
+
+fn main() -> ExitCode {
+    let checks = [
+        echoes(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        echoes(IpAddr::V6(Ipv6Addr::LOCALHOST)).map_err(|check| 100 + check),
+        time_limits(),
+        failures(),
+    ];
+    for check in checks {
+        if let Err(number) = check {
+            return ExitCode::from(number);
+        }
+    }
+    ExitCode::from(42)
+}

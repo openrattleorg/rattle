@@ -98,15 +98,19 @@ mkdir -p build/ray_tracer
 
 Rattle's runtime names 309 Linux system calls ([`calls.rt`](../../compiler/backend/runtime/src/calls.rt)). `lookup_syscall` in [`darwin.rt`](../../compiler/backend/arm64/src/darwin.rt) says what becomes of each of them on a Mac:
 
-* **Mapped**: 73 of them reach `libSystem`.
+* **Mapped**: 80 of them reach `libSystem`.
 * **Absent**: 2 of them (`copy_file_range` and `statx`) return "Function not implemented" (`ENOSYS`), and `std` goes on without them.
-* **Refused**: a program that can reach one of the other 234 isn't built. The error names each such call and says why. Code that the program can't reach doesn't count.
+* **Refused**: a program that can reach one of the other 227 isn't built. The error names each such call and says why. Code that the program can't reach doesn't count.
 
 So a program that uses one of these parts of `std` isn't built for a Mac yet:
 
-* **Sockets**: accepting a connection, socket pairs, receiving without the sender's address, non-blocking mode, read and write timeouts, time to live, multicast, reading an option such as `nodelay`, and the pending error.
+* **Sockets**: socket pairs, time to live, multicast, and reading an option such as `nodelay` or a timeout.
 * **Files**: duplicating a descriptor (`try_clone`), `symlink`, extended metadata, changing the owner, setting times, and asking whether a descriptor is a terminal.
 * **`std::os::linux` and signals**: signal descriptors, `io_uring`, `fork`, `execve`, `wait4`, and mapping a file into memory.
+
+macOS has no `accept4`. A new connection gets its close-on-exec flag just after it is accepted, so a process that another thread starts in between inherits it.
+
+Receiving into an empty buffer doesn't wait on macOS: it returns 0 at once, also when no datagram has come yet. On Linux it waits for one and uses it up.
 
 `std::env::current_exe` is built, but fails when it runs: it reads `/proc/self/exe`, which a Mac doesn't have.
 

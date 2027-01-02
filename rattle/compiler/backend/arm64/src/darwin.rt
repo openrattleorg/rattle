@@ -197,7 +197,13 @@ pub enum CallKind {
     SockaddrCall(u32, u32, u32),
     /// The import, and the registers that point to the address it writes and to its length.
     SockaddrResult(u32, u32, u32),
+    RecvfromNoAddress,
     Setsockopt(u32, u32),
+    /// The option's value is the number of an error.
+    GetsockoptError(u32, u32),
+    /// Whether the call has flags.
+    Accept(bool),
+    Ioctl(u64),
     /// macOS has nothing like the call, and `std` goes on without it. It returns `ENOSYS`.
     Absent,
     /// A program that reaches the call is refused, for this reason.
@@ -256,11 +262,13 @@ pub fn lookup_syscall(name: &str) -> CallKind {
         "socket" => CallKind::Socket,
         "bind" => CallKind::SockaddrCall(IMP_BIND, 1, 2),
         "listen" => CallKind::Direct(IMP_LISTEN),
-        "accept" => CallKind::SockaddrResult(IMP_ACCEPT, 1, 2),
+        "accept" => CallKind::Accept(false),
+        "accept4" | "accept4_no_address" => CallKind::Accept(true),
         "connect" => CallKind::SockaddrCall(IMP_CONNECT, 1, 2),
         "shutdown" => CallKind::Direct(IMP_SHUTDOWN),
         "sendto" => CallKind::SockaddrCall(IMP_SENDTO, 4, 5),
         "recvfrom" => CallKind::SockaddrResult(IMP_RECVFROM, 4, 5),
+        "recvfrom_no_address" => CallKind::RecvfromNoAddress,
         "setsockopt_reuseaddr" => CallKind::Setsockopt(0xffff, 0x0004),
         "setsockopt_reuseport" => CallKind::Setsockopt(0xffff, 0x0200),
         "setsockopt_keepalive" => CallKind::Setsockopt(0xffff, 0x0008),
@@ -269,10 +277,14 @@ pub fn lookup_syscall(name: &str) -> CallKind {
         "setsockopt_rcvbuf" => CallKind::Setsockopt(0xffff, 0x1002),
         "setsockopt_nodelay" => CallKind::Setsockopt(6, 1),
         "setsockopt_ipv6_v6only" => CallKind::Setsockopt(41, 27),
+        "setsockopt_rcvtimeo" => CallKind::Setsockopt(0xffff, 0x1006),
+        "setsockopt_sndtimeo" => CallKind::Setsockopt(0xffff, 0x1005),
+        "getsockopt_error" => CallKind::GetsockoptError(0xffff, 0x1007),
         "getsockname" => CallKind::SockaddrResult(IMP_GETSOCKNAME, 1, 2),
         "getpeername" => CallKind::SockaddrResult(IMP_GETPEERNAME, 1, 2),
         "poll" => CallKind::Direct(IMP_POLL),
         "nanosleep" => CallKind::Direct(IMP_NANOSLEEP),
+        "ioctl_fionbio" => CallKind::Ioctl(0x8004_667E),
         "exit_group" => CallKind::Exit,
         "open" => CallKind::Open,
         "openat" => CallKind::Openat,
@@ -313,8 +325,7 @@ pub fn lookup_syscall(name: &str) -> CallKind {
             | "link" | "symlink" | "mknod" | "mknodat" | "truncate" | "fchmodat2" | "chown"
             | "fchown" | "lchown" | "fchownat" | "removexattr" | "lremovexattr" | "fremovexattr"
             | "utime" | "utimes" | "setxattr" | "lsetxattr" | "fsetxattr" | "utimensat" | "sync"
-            | "chroot" | "umask" | "pipe" | "rt_sigprocmask_block" | "socketpair"
-            | "accept4_no_address" | "accept4" | "recvfrom_no_address" | "time" | "uname"
+            | "chroot" | "umask" | "pipe" | "rt_sigprocmask_block" | "socketpair" | "time" | "uname"
             | "clock_getres" | "gettimeofday" | "getrusage" | "times" | "getgroups" | "gettid"
             | "getppid" | "getpgrp" | "getpgid" | "getsid" | "getpriority"
             | "sched_get_priority_max" | "sched_get_priority_min" | "quotactl_get_user" | "setsid"
@@ -324,15 +335,14 @@ pub fn lookup_syscall(name: &str) -> CallKind {
             | "fcntl_getfd" | "fcntl_setfd" | "fcntl_getfl" | "fcntl_getlk" | "fcntl_setlk"
             | "fcntl_setlkw" | "fcntl_ofd_getlk" | "fcntl_ofd_setlk" | "fcntl_ofd_setlkw"
             | "fcntl_dupfd_cloexec" | "ioctl_tcgets" | "ioctl_tiocgwinsz" | "ioctl_fionread"
-            | "ioctl_tiocoutq" | "ioctl_fionbio" | "setsockopt_rcvtimeo" | "setsockopt_sndtimeo"
-            | "setsockopt_keepidle" | "setsockopt_keepintvl" | "setsockopt_keepcnt"
+            | "ioctl_tiocoutq" | "setsockopt_keepidle" | "setsockopt_keepintvl" | "setsockopt_keepcnt"
             | "setsockopt_ip_ttl" | "setsockopt_ip_multicast_ttl" | "setsockopt_ip_multicast_loop"
             | "setsockopt_ip_add_membership" | "setsockopt_ip_drop_membership"
             | "setsockopt_ipv6_unicast_hops" | "setsockopt_ipv6_multicast_hops"
             | "setsockopt_ipv6_multicast_loop" | "setsockopt_ipv6_add_membership"
             | "setsockopt_ipv6_drop_membership" | "setsockopt_linger" | "getsockopt_reuseaddr"
-            | "getsockopt_type" | "getsockopt_error" | "getsockopt_broadcast"
-            | "getsockopt_keepalive" | "getsockopt_peercred" | "getsockopt_rcvtimeo"
+            | "getsockopt_type" | "getsockopt_broadcast" | "getsockopt_keepalive"
+            | "getsockopt_peercred" | "getsockopt_rcvtimeo"
             | "getsockopt_sndtimeo" | "getsockopt_nodelay" | "getsockopt_sndbuf"
             | "getsockopt_rcvbuf" | "getsockopt_linger" | "getsockopt_reuseport"
             | "getsockopt_keepidle" | "getsockopt_keepintvl" | "getsockopt_keepcnt"
