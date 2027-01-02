@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, LinkedList, VecD
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 const MOST: usize = 1 << 20;
@@ -214,6 +215,14 @@ const WHOLE: &[Case] = &[
         drop((Rc::into_inner(shared), weak.upgrade()));
         drop((weak, Rc::try_unwrap(twin)));
     }),
+    ("the same on any thread", || {
+        let mut shared = Arc::new_in(item(1), Turning);
+        let twin = shared.clone();
+        *Arc::make_mut(&mut shared) = item(2);
+        let weak = Arc::downgrade(&shared);
+        drop((Arc::into_inner(shared), weak.upgrade()));
+        drop((weak, Arc::try_unwrap(twin)));
+    }),
 ];
 
 /// In one of these some call's panic ends the program.
@@ -250,6 +259,12 @@ const IN_PIECES: &[Case] = &[
         let mut shared = Rc::new_in(item(1), Turning);
         let weak = Rc::downgrade(&shared);
         Rc::make_mut(&mut shared);
+        drop((shared, weak));
+    }),
+    ("threads-detach", || {
+        let mut shared = Arc::new_in(item(1), Turning);
+        let weak = Arc::downgrade(&shared);
+        Arc::make_mut(&mut shared);
         drop((shared, weak));
     }),
 ];
@@ -300,7 +315,7 @@ for level in --baseline "" -O3 "-O3 --whole-program"; do
     "./$app" > output 2> errors || status=$?
     [[ $status == 0 ]] || { echo "$app: status $status"; cat output errors; exit 1; }
 
-    for case in sort sort-unstable heap tree-retain tree-append table shared-detach; do
+    for case in sort sort-unstable heap tree-retain tree-append table shared-detach threads-detach; do
         status=0
         "./$app" $case > output 2> errors || status=$?
         ((status > 128)) || { echo "$app: a panic in $case gives $status"; cat output errors; exit 1; }

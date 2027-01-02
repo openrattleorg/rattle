@@ -9,8 +9,7 @@ use Rattle.std.types {𝓁} as types
 from Prim.Native.Nat use ◌/◌, ◌<◌
 from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use join_borrows, open_within, part_borrows
 from Rattle.core.specs.Unsafe.Memory use bytes_at
-from Rattle.std.specs.Owners.Arc {𝓁} use inner_type, value_in
-from Rattle.std.specs.Owners.Rc {𝓁} use fshell
+from Rattle.std.specs.Owners.Arc {𝓁} use frooms, inner_type, value_in
 from RattleAssertions.Assertion {𝓁} use Resources, emp, ◌∗◌, ◌⊢◌
 from RattleLanguage.Target use PointerSize, bits32, bits64, unsigned_word
 from RattleLanguage.Types use Concrete, Declarations, to_args
@@ -82,7 +81,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (inner 
   pub value_place : IsPlace c (value_in c p)
   value_place = field_place is_place (its_fields inner) 2 refl
 
-  cuts : mean whole_block ⊢ mean (fshell c p) ∗ mean value_bytes
+  cuts : mean whole_block ⊢ mean (frooms c p) ∗ mean value_bytes
   cuts =
       raw_room is_place
       ⨾ room_rooms p inner.variants (inner.untagged is_place.has_layout)
@@ -92,38 +91,38 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (p : Pointer) (inner 
         exact [ "owners", "observers", "rest", "value" ]
             (mono itself (assoc' _ _ _) ⨾ assoc' _ _ _)
 
-  joins_room : mean (fshell c p) ∗ mean value_bytes ⊢ room (inner_type c) p
+  joins_room : mean (frooms c p) ∗ mean value_bytes ⊢ room (inner_type c) p
   joins_room = by do
     from [ "shell", "value" ]
     have [ "shell" ] [ "owners", "observers", "rest" ] itself
     have [ "value" ] [ "value" ] (raw_room value_place)
     exact [ "owners", "observers", "value", "rest" ] (rooms_room p (its_fields inner))
 
-  joins : mean (fshell c p) ∗ mean value_bytes ⊢ mean whole_block
+  joins : mean (frooms c p) ∗ mean value_bytes ⊢ mean whole_block
   joins = joins_room ⨾ room_raw _ _
 
   mod _ {ν : Lifetime} (life : Lifetime) (τ : Token) (lasts : τ.lifetime ⊑ ν) where
     -- For `deallocate`.
     pub whole_again :
-        included ν life ∗ borrow life (fshell c p) ∗ borrow life value_bytes ∗ alive τ
+        included ν life ∗ borrow life (frooms c p) ∗ borrow life value_bytes ∗ alive τ
         ⇛ borrow life whole_block ∗ alive τ
-    whole_again = join_borrows emp life (fshell c p) value_bytes whole_block τ lasts cuts joins
+    whole_again = join_borrows emp life (frooms c p) value_bytes whole_block τ lasts cuts joins
 
     -- After `allocate`. The two halves of the token are held until the parts are filled.
     pub room_to_fill :
         included ν life ∗ borrow life whole_block ∗ alive τ
         ⇛ room (inner_type c) p
-          ∗ opened life (fshell c p) (halved τ)
+          ∗ opened life (frooms c p) (halved τ)
           ∗ opened life value_bytes (halved τ)
     room_to_fill = by do
       begin [ "within", "block", "alive" ]
       have [ "within" ] [ "within", "one", "two" ]
           (included_twice _ _ ⨾ mono itself (included_twice _ _))
       update [ "within", "block", "alive" ] [ "shell", "value", "alive" ]
-          (part_borrows emp life (fshell c p) value_bytes whole_block τ lasts cuts joins)
+          (part_borrows emp life (frooms c p) value_bytes whole_block τ lasts cuts joins)
       have [ "alive" ] [ "alive", "spare" ] (alive_split τ)
       update [ "one", "shell", "alive" ] [ "shell", "rooms" ]
-          (open_within emp life (fshell c p) (halved τ) lasts)
+          (open_within emp life (frooms c p) (halved τ) lasts)
       update [ "two", "value", "spare" ] [ "value", "bytes" ]
           (open_within emp life value_bytes (halved τ) lasts)
       have [ "rooms", "bytes" ] [ "room" ] joins_room

@@ -8,29 +8,28 @@
 
 mod Rc {𝓁} where
 from Prim.Native.Nat use suc, zero, ℕ
-from Rattle.alloc.specs.Heap use Rest, the_heap
 from Rattle.core.specs.Cells.Counting {𝓁} use fcounted, fpiece
-from Rattle.core.specs.Unsafe.Allocator.Kept {𝓁} use fkept
-from Rattle.core.specs.Unsafe.Allocator.Receipt use Heap, may_free
 from Rattle.core.specs.Unsafe.Allocator.Trait use
-    Members, heap_from, heap_of, life_of, place_at, value_in as fvalue_in
-from Rattle.core.specs.Unsafe.Memory use bytes_at, size_of
+    Members, life_of
+from Rattle.core.specs.Unsafe.Memory use bytes_at
 from Rattle.std.specs.Owners.Arc {𝓁} use
-    Address, inner_type, observers_in, owners_in, unless_empty, value_in
-from Rattle.std.specs.Owners.Handles {𝓁} use handle_to, pointer_meaning
+    Address, fkept_value, fkept_words, fright, funique, inner_type, 
+    unless_empty, value_in
+from Rattle.std.specs.Owners.Handles {𝓁} use
+    Origin, global_origin, handle_to, origin_of, pointer_meaning
 from Rattle.std.specs.Owners.SharedObject {𝓁} use FirstWords, Form, Holding, Inside, fhidden, wide
-from RattleAssertions.Shares use Share, whole
+from RattleAssertions.Shares use Share
 from RattleLanguage.Types use Concrete, Declarations
 from RattleLanguage.Value use Pointer, Value, ptr
-from RattleOwnership.Atom {𝓁} use has_remainder, has_room, is_atom_alive
+from RattleOwnership.Atom {𝓁} use is_atom_alive
 from RattleOwnership.Formula {𝓁} use
-    Definition, Formula, fatom, fbelow, fborrow, fdead, feither, fhere, fincluded, flender, fpoints,
+    Definition, Formula, fatom, fbelow, fborrow, fdead, feither, fhere, fincluded, flender, 
     fshared, fsome_name, ftrue, ◌⋆◌
 from RattleOwnership.Formula.Binders use fsome
 from RattleOwnership.Lifetime use Lifetime, meet
-from RattleOwnership.Model use Model, nil
+from RattleOwnership.Model use Model
 from RattleOwnership.Name {𝓁} use Name, concrete_of
-from RattleOwnership.Values use IsPlace, a_usize, type_align, type_size, usize_type
+from RattleOwnership.Values use IsPlace, type_size
 from RattleSpecs.Ambient {𝓁} use fkey
 from RattleSpecs.Threads {𝓁} use fthread_cell
 from std.Bool use Bool, cond
@@ -45,18 +44,6 @@ pub record Sharing : Type 0 where
   pub owners : ℕ
   pub observers : ℕ
   pub permit : ℕ
-
--- Whose a block is, and what that allocator keeps with it.
-pub record Origin : Type (𝓁 + 1) where
-  pub heap : Heap
-  pub Extra : Name
-
-abbrev pub origin_of : Members {𝓁} → (handle : Model) → Origin
-origin_of X a = record { heap = heap_of X a; Extra = X.Extra }
-
--- That of each block of `Global`'s.
-abbrev pub global_origin : Origin
-global_origin = record { heap = heap_from the_heap; Extra = Rest }
 
 abbrev pub flasts : (atom : ℕ) → Share → Formula
 flasts a r = fatom (is_atom_alive a λ _. r)
@@ -82,34 +69,9 @@ its_atom is_owner s = cond is_owner s.value_atom s.block_atom
 abbrev pub value_life : Origin → Sharing → Lifetime
 value_life o s = meet [ s.value_atom ] o.heap.life
 
-mod _ ⦃D : Declarations⦄ (c : Concrete) where
-  -- The block is lent by its heap, in two parts. This is the one round the value.
-  abbrev pub fshell : Pointer → Formula
-  fshell p =
-      fatom (has_room usize_type (owners_in c p))
-      ⋆ fatom (has_room usize_type (observers_in c p))
-      ⋆ fatom (has_remainder (inner_type c) whole p 0)
-
-  abbrev pub fwords : Pointer → (owners observers : ℕ) → Formula
-  fwords p a b =
-      fpoints usize_type whole (owners_in c p) (a_usize a)
-      ⋆ fpoints usize_type whole (observers_in c p) (a_usize b)
-      ⋆ fatom (has_remainder (inner_type c) whole p 0)
-
 mod _ ⦃D : Declarations⦄ (c : Concrete) (o : Origin) where
-  abbrev pub fkept_words : Pointer → (owners observers : ℕ) → Formula
-  fkept_words p a b = fkept o.heap.life (λ _. fwords c p a b) (fshell c p) nil
-
-  abbrev pub fkept_value : Name → Model → Pointer → Formula
-  fkept_value T m p =
-      fkept o.heap.life (place_at T (value_in c p)) (bytes_at (value_in c p) (size_of T)) m
-
-  -- The right to give the block back.
-  abbrev pub fright : Pointer → Formula
-  fright p = may_free o.Extra o.heap p (type_size (inner_type c)) (type_align (inner_type c))
-
   abbrev pub ffor_owner : Name → Model → Pointer → Sharing → Formula
-  ffor_owner T m p s = flender 0 [ s.value_atom ] (fkept_value T m p) ⋆ fpermit s
+  ffor_owner T m p s = flender 0 [ s.value_atom ] (fkept_value c o T m p) ⋆ fpermit s
 
   abbrev pub fvacated : Pointer → Sharing → Formula
   fvacated p s = fborrow o.heap.life (bytes_at (value_in c p) (type_size c)) ⋆ fpermit s
@@ -122,21 +84,13 @@ mod _ ⦃D : Declarations⦄ (c : Concrete) (o : Origin) where
 
   abbrev pub fbalance : Name → Model → Pointer → Sharing → (owners observers : ℕ) → Formula
   fbalance T m p s owners observers =
-      fwith_owners T m p s owners ⋆ fcounted (flasts s.block_atom) s.observers observers ⋆ fright p
+      fwith_owners T m p s owners ⋆ fcounted (flasts s.block_atom) s.observers observers ⋆ fright c o p
 
   abbrev pub fcounts : Name → Model → Pointer → Sharing → Formula
   fcounts T m p s =
-      feither (fsome (ℕ × ℕ) λ n. fkept_words p n.0 n.1 ⋆ fbalance T m p s n.0 n.1) (fgone s)
+      feither (fsome (ℕ × ℕ) λ n. fkept_words c o p n.0 n.1 ⋆ fbalance T m p s n.0 n.1) (fgone s)
 
   -- ---- What a pointer has, if its handle can be used during ν
-
-  -- Nobody has had a `&` to the value since the block was made, or found to have one pointer.
-  abbrev pub funique : Lifetime → Name → Model → Pointer → Formula
-  funique ν T m p =
-      fincluded ν o.heap.life
-      ⋆ fvalue_in o.heap.life T (value_in c p) m
-      ⋆ fkept_words p 1 1
-      ⋆ fright p
 
   -- The value comes back at the type that it was shared with, which may be a subtype of T.
   abbrev pub fhandle : Lifetime → Name → Model → Pointer → Sharing → Formula
@@ -150,7 +104,7 @@ mod _ ⦃D : Declarations⦄ (c : Concrete) (o : Origin) where
   fone_owner ν T m p = fsome Sharing λ s. fhandle ν T m p s ⋆ fowning s
 
   abbrev pub fan_owner : Lifetime → Name → Model → Pointer → Formula
-  fan_owner ν T m p = feither (funique ν T m p) (fone_owner ν T m p)
+  fan_owner ν T m p = feither (funique c o ν T m p) (fone_owner ν T m p)
 
   abbrev pub fone_observer : Lifetime → Name → Pointer → Formula
   fone_observer ν T p = fsome (Model × Sharing) λ (m, s). fhandle ν T m p s ⋆ fobserving s

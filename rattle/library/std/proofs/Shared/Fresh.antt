@@ -1,0 +1,96 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A block that one pointer has to itself, which is how each `Rc` and `Arc` starts.
+mod Fresh {𝓁} where
+from Prim.Native.Nat use ℕ
+from Rattle.alloc.specs.Lemmas.Blocks {𝓁} use block_may_free
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use Occupies, kept_plainly, put_in
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Trait {𝓁} use value_kept, value_put
+from Rattle.core.specs.Unsafe.Allocator.Trait use place_at
+from Rattle.core.specs.Unsafe.Memory use bytes_at
+from Rattle.std.crate.proofs.Shared.Blocks {𝓁} use IsInner, its_fields
+from Rattle.std.specs.Owners.Arc {𝓁} use fnew as arc_unique, fright, frooms, funique, fwords, inner_type, value_in
+from Rattle.std.specs.Owners.Handles {𝓁} use Origin, global_origin
+from RattleAssertions.Assertion {𝓁} use Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Shares use whole
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, to_values
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Meaning {𝓁} use mean, own, place
+from RattleOwnership.Model use Model, nil
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.Proofs.Lifetime use ⊑_static
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Setting {𝓁} use included
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use Token, halved
+from RattleOwnership.Values use a_usize, type_size
+from RattleSep.Places.Fields {𝓁} use points_fields
+from RattleSep.Places.Laws {𝓁} use points_room
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, itself, mono, same, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use choosing
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    begin, by, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Alive {𝓁} use alive_join
+from RattleTypes.Rules.Borrows {𝓁} use opened
+from RattleTypes.Rules.Inclusion {𝓁} use included_statically
+from std.List use [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub inner_to : ⦃D : Declarations⦄ (c : Concrete) → (owners observers : ℕ) → Value → Value
+inner_to c a b v = aggregate (inner_type c) 0 (to_values [ a_usize a, a_usize b, v ])
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- `Global` lends its blocks for ever.
+  pub made_globally : (ν : Lifetime) (T : Name) (m : Model) (p : Pointer)
+      → mean (arc_unique (concrete_of T) T m p)
+        ⊢ mean (funique (concrete_of T) global_origin ν T m p)
+  made_globally ν T m p = by do
+    let c = concrete_of T
+    let at = value_in c p
+    from [ "value", "owners", "observers", "rest", "block" ]
+    have [] [ "within" ] (included_statically ⊑_static)
+    have [ "value" ] [ "value" ] (kept_plainly [] (place_at T at) _ m ⨾ value_kept [] T at m)
+    have [ "owners", "observers", "rest" ] [ "words" ]
+        (kept_plainly [] (λ _. fwords c p 1 1) (frooms c p) nil)
+    have [ "block" ] [ "right" ] (block_may_free _ _ _)
+    exact [ "within", "value", "words", "right" ] itself
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (o : Origin) where
+  pub words_fill : (p : Pointer) (a b : ℕ) → Occupies (λ _. fwords c p a b) (frooms c p)
+  words_fill _ _ _ _ = mono (points_room _ _ _) (mono (points_room _ _ _) itself)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (c : Concrete) (o : Origin) (ν : Lifetime) (T : Name) (m : Model)
+    (p : Pointer) where
+  -- The block is new, and an `ArcInner` with one owner was stored in it.
+  pub just_made : (inner : IsInner c) (v : Value) (τ : Token)
+      → c ≡ concrete_of T
+      → points (inner_type c) whole p (inner_to c 1 1 v)
+          ∗ own T m v
+          ∗ opened o.heap.life (frooms c p) (halved τ)
+          ∗ opened o.heap.life (bytes_at (value_in c p) (type_size c)) (halved τ)
+          ∗ included ν o.heap.life
+          ∗ mean (fright c o p)
+        ⇛ mean (funique c o ν T m p) ∗ alive τ
+  just_made inner v τ e = by do
+    begin [ "block", "owned", "shell", "bytes", "within", "right" ]
+    let life = o.heap.life
+    have [ "block" ] [ "owners", "observers", "value", "rest" ]
+        (points_fields _ _ (its_fields inner) (a_usize 1, (a_usize 1, (v, tt))))
+    have [ "value" ] [ "value" ] (along (λ d. points d whole (value_in c p) v) e)
+    have [ "value", "owned" ] [ "value" ]
+        (choosing _ v itself ⨾ same (place T m (value_in c p)))
+    have [ "bytes" ] [ "bytes" ]
+        (along (λ d. opened life (bytes_at (value_in c p) (type_size d)) (halved τ)) e)
+    update [ "bytes", "value" ] [ "value", "alive" ]
+        (value_put emp life T (value_in c p) m (halved τ))
+    have [ "owners", "observers", "rest" ] [ "words" ] itself
+    update [ "shell", "words" ] [ "words", "spare" ] (
+        put_in emp life (λ _. fwords c p 1 1) (frooms c p) nil (halved τ) (words_fill c o p 1 1))
+    have [ "alive", "spare" ] [ "alive" ] (alive_join τ)
+    have [ "within", "value", "words", "right" ] [ "unique" ] itself
+    finish [ "unique", "alive" ] itself

@@ -1,0 +1,81 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lending on what is itself lent: a value in a heap's block is shared for its owners' lifetime.
+mod Within {𝓁} where
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use
+    included_in_both, lend_frozen, put_in, take_out
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Trait {𝓁} use place_bytes, value_out
+from Rattle.core.specs.Unsafe.Allocator.Kept {𝓁} use fkept
+from Rattle.core.specs.Unsafe.Allocator.Trait use place_at, value_in as fvalue_in
+from Rattle.core.specs.Unsafe.Memory use bytes_at, size_of
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Shares use whole
+from RattleLanguage.Value use Pointer
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Formula {𝓁} use flender
+from RattleOwnership.Formula.Forms {𝓁} use flent_place
+from RattleOwnership.Lifetime use Lifetime, meet, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean, shared
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use Name
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Setting {𝓁} use included
+from RattleOwnership.Stored.World {𝓁} use world
+from RattleOwnership.Tokens use Token
+from RattleSpecs.Proofs.SepAssertion {𝓁} use applied, assoc', comm, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Builtin.Shared {𝓁} use lent_place, place_lent
+from RattleTypes.Lifetime use meet_left, meet_right, ⊑_refl
+from RattleTypes.Rules.Borrows {𝓁} use
+    as_borrow, borrow_open, end_lending, ghost, lending_lasts, start_lending
+from RattleTypes.Rules.Inclusion {𝓁} use included_shorter, included_statically, included_twice
+from RattleTypes.Rules.Loans {𝓁} use make_loan
+from RattleTypes.Rules.Ownership {𝓁} use share, shared_included
+from std.List use [], ◌∷◌
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ {ν : Lifetime} (G : Assertion) (κ life : Lifetime)
+    (σ τ : Token) (held : σ.lifetime ⊑ κ) (lasts : τ.lifetime ⊑ ν) where
+  -- σ is a token for the sharing, and τ is one for the heap's loan.
+  pub shares_value : (T : Name) (m : Model) (at : Pointer)
+      → Update
+          (world G)
+          (included ν life ∗ mean (fvalue_in life T at m) ∗ alive σ ∗ alive τ)
+          (shared T (meet κ life) m at
+            ∗ mean (flender 0 κ (fkept life (place_at T at) (bytes_at at (size_of T)) m))
+            ∗ alive σ
+            ∗ alive τ)
+  shares_value T m at = by do
+    begin [ "within", "value", "atom", "alive" ]
+    let K = fkept life (place_at T at) (bytes_at at (size_of T)) m
+    have [ "within" ] [ "within", "one", "two" ]
+        (included_twice _ _ ⨾ mono itself (included_twice _ _))
+    update [ "within", "value", "alive" ] [ "opened", "place" ] (value_out G life T at m τ lasts)
+    update [ "opened", "place" ] [ "kept", "alive" ]
+        (put_in G life (place_at T at) (bytes_at at (size_of T)) m τ (place_bytes T at))
+    update [ "kept" ] [ "borrow", "lender" ] (ghost _ (make_loan 0 κ K))
+    have [ "borrow" ] [ "borrow" ] (as_borrow _ _)
+    update [ "borrow", "atom" ] [ "lending", "kept" ] (borrow_open G σ K held)
+    ω ← obtain "lending" (start_lending _ _ (⊑_refl {α = κ}))
+    have [ "lending" ] [ "lending", "lasts" ] (lending_lasts _ _ _ _ _ _)
+    _ ← obtain "lasts" itself
+    update [ "one", "kept", "alive" ] [ "opened", "place" ]
+        (take_out G life (place_at T at) (bytes_at at (size_of T)) m τ lasts)
+    update [ "two", "opened", "place" ] [ "content", "later", "alive" ] (
+        lend_frozen G ω life (place_at T at) (bytes_at at (size_of T)) (flent_place T whole m at) m τ
+          lasts (place_bytes T at) (place_lent m at T) (lent_place m at T))
+    update [ "lending", "later" ] [ "_", "atom" ]
+        (end_lending _ _ _ _ _ _ _ K (mono itself (second _) ⨾ comm _ _ ⨾ applied _))
+    update [ "content" ] [ "content" ] (share G _ T whole m at)
+    have [] [ "bytes last" ] (included_statically (meet_right κ life))
+    have [ "lasts", "bytes last", "content" ] [ "content" ] (
+        assoc' _ _ _
+        ⨾ mono
+            (mono (included_shorter _ (meet_left κ life)) itself
+              ⨾ included_in_both (meet κ life) ω life)
+            itself
+        ⨾ shared_included _ _ _ _ _)
+    finish [ "content", "lender", "atom", "alive" ] itself
