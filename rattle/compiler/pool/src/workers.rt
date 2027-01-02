@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 use std::thread::{self, Builder, JoinHandle};
 
+/// The threads of a pool, and the queue from which they take helpers.
 pub struct Workers {
     len: AtomicUsize,
     queue: Option<Arc<Queue>>,
@@ -43,6 +44,8 @@ impl Workers {
         }
     }
 
+    /// Starts threads until there are `wanted` workers, or until the system refuses one, and adds
+    /// their handles to `threads`. It does nothing if there is no queue.
     #[partial]
     #[never_panics]
     pub fn grow(&self, wanted: usize, threads: &mut Vec<JoinHandle<()>>) {
@@ -55,6 +58,7 @@ impl Workers {
         }
     }
 
+    /// Tells the threads to exit, and doesn't wait for them.
     #[partial]
     pub fn dismiss(&self)
         total_if { MayWait this-call.lock_limit }
@@ -65,6 +69,7 @@ impl Workers {
         }
     }
 
+    /// No threads and no queue, so that all work stays on the caller's thread.
     pub fn none() -> Self {
         Workers {
             len: AtomicUsize::new(0),
@@ -72,6 +77,7 @@ impl Workers {
         }
     }
 
+    /// How many workers were started, without the spares. `dismiss` doesn't lower this number.
     pub fn len(&self) -> usize {
         self.len.load(Relaxed)
     }
@@ -162,6 +168,9 @@ fn share_jobs<A: Agenda>(queue: &Queue, count: usize, shared: &Shared<A>, pool: 
     queue.take_place_back();
 }
 
+/// Runs jobs of the agenda on this thread until none is ready, and releases helpers for other ready
+/// jobs. The one thread that learns that all jobs have ended closes the loop and runs the helpers
+/// that are left.
 #[partial]
 fn take_jobs<A: Agenda>(queue: &Queue, id: LoopId, shared: &Shared<A>, pool: &Pool)
     requires ready { (call : _) (it : _) → A-Agenda.ready-allows call it panic → ⊥ }
@@ -183,6 +192,7 @@ fn take_jobs<A: Agenda>(queue: &Queue, id: LoopId, shared: &Shared<A>, pool: &Po
     }
 }
 
+/// Starts a worker thread on the queue, and adds its handle to `threads`.
 #[partial]
 #[never_panics]
 fn spawn(queue: Arc<Queue>, threads: &mut Vec<JoinHandle<()>>) -> io::Result<()> {
@@ -193,6 +203,7 @@ fn spawn(queue: Arc<Queue>, threads: &mut Vec<JoinHandle<()>>) -> io::Result<()>
     Ok(())
 }
 
+/// What a worker thread does: it runs one helper after another, until the queue shuts down.
 #[partial]
 #[never_panics]
 fn serve(queue: &Queue) {

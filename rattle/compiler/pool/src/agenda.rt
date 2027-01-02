@@ -21,17 +21,20 @@ pub trait Agenda: Send + Drop {
     /// The most urgent of those.
     fn take(&mut self) -> Option<Self::Job>;
 
+    /// Does one job, without the lock on the agenda. The job can use `pool` for loops of its own.
     fn run(job: Self::Job, pool: &Pool) -> Self::Done;
 
     /// This may make more jobs ready.
     fn finish(&mut self, done: Self::Done);
 }
 
+/// The agenda behind a lock, which the threads share while they work it off.
 #[derive(Drop)]
 pub(crate) struct Shared<A> {
     state: Mutex<State<A>>,
 }
 
+/// The agenda, and what its threads have to know of each other.
 #[derive(Drop)]
 struct State<A> {
     agenda: A,
@@ -42,6 +45,7 @@ struct State<A> {
 }
 
 impl<A: Agenda> Shared<A> {
+    /// Wraps `agenda`. The first thread counts as a called helper.
     pub(crate) fn new(agenda: A) -> Self
         panics_only_if { ⊥ }
     {
@@ -56,6 +60,7 @@ impl<A: Agenda> Shared<A> {
         }
     }
 
+    /// Gives the agenda back.
     pub(crate) fn into_agenda(self) -> A
         panics_only_if { ⊥ }
     {
@@ -91,6 +96,7 @@ impl<A: Agenda> Shared<A> {
     }
 }
 
+/// What a thread learns when it asks for a job.
 #[derive(Drop)]
 struct Next<J> {
     job: Option<J>,
@@ -101,6 +107,8 @@ struct Next<J> {
 }
 
 impl<A: Agenda> State<A> {
+    /// For a thread that has just joined: counts one called helper less, and gives the thread its
+    /// first job, if there is one.
     #[partial]
     fn arrive(&mut self) -> Next<A::Job>
         requires ready { (call : _) (it : _) → A-Agenda.ready-allows call it panic → ⊥ }
@@ -113,6 +121,7 @@ impl<A: Agenda> State<A> {
         self.choose()
     }
 
+    /// Gives the result of a job to the agenda, and gives this thread its next job.
     #[partial]
     fn end_job(&mut self, done: A::Done) -> Next<A::Job>
         requires ready { (call : _) (it : _) → A-Agenda.ready-allows call it panic → ⊥ }
@@ -126,6 +135,8 @@ impl<A: Agenda> State<A> {
         self.choose()
     }
 
+    /// Takes a job from the agenda, if it gives one, and counts the helpers to call for other ready
+    /// jobs. `is_last` is true only once: the first time that no job is running afterward.
     #[partial]
     fn choose(&mut self) -> Next<A::Job>
         requires ready { (call : _) (it : _) → A-Agenda.ready-allows call it panic → ⊥ }

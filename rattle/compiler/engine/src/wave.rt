@@ -24,6 +24,7 @@ use crate::store::Store;
 use crate::update::{Outcome, attempt, is_red};
 use pool::Pool;
 
+/// Schedules each key that isn't built.
 pub(crate) fn request_all<R: Rules>(store: &mut Store<R>, schedule: &mut Schedule, keys: &[R::Key])
     requires presumed { All (MayAsk R-Rules.presumes store.old) keys.now }
     requires stale { AreStale store.old schedule.old }
@@ -51,6 +52,8 @@ fn request<R: Rules>(store: &mut Store<R>, schedule: &mut Schedule, key: R::Key)
     slot
 }
 
+/// Attempts each slot that is ready and stores the outcomes. Slots that become ready meanwhile are
+/// left for the next wave.
 #[partial]
 #[never_panics]
 pub(crate) fn run_wave<R: Queries<Q>, Q: Send + Sync>(
@@ -107,6 +110,8 @@ fn settle_unless_red<R: Queries<Q>, Q: Send + Sync>(
     red
 }
 
+/// Attempts the slots on the pool's threads, and then commits the outcomes on this thread, in the
+/// order of `slots`.
 #[partial]
 #[never_panics]
 fn settle_in_parallel<R: Queries<Q>, Q: Send + Sync>(
@@ -133,6 +138,8 @@ fn settle_in_parallel<R: Queries<Q>, Q: Send + Sync>(
     }
 }
 
+/// Attempts the slots in parallel, which only reads the store. The outcomes are in the order of
+/// `slots`.
 #[partial]
 #[never_panics]
 fn attempt_all<R: Queries<Q>, Q: Send + Sync>(
@@ -167,6 +174,9 @@ fn attempt_all<R: Queries<Q>, Q: Send + Sync>(
     )
 }
 
+/// Applies the outcome of one attempt. A finished slot frees those that wait for it. A blocked slot
+/// waits for the slot of the `key` that it needs, and the keys in `later` are scheduled too. The
+/// key of a query that ran to completion goes into `executed`.
 fn commit<R: Rules>(
     store: &mut Store<R>,
     schedule: &mut Schedule,

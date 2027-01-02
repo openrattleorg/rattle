@@ -10,6 +10,7 @@ use crate::boxed::Boxed;
 use crate::key::SlotId;
 use std::marker::Model;
 
+/// Whether an engine records what its queries read.
 #[derive(Clone, Copy)]
 pub enum Mode {
     /// Skips recording reads, so an edit reruns everything.
@@ -31,6 +32,7 @@ pub(crate) struct Memo<V> {
     pub(crate) origin: Origin,
 }
 
+/// Where the value of a memo comes from.
 #[derive(Drop)]
 pub(crate) enum Origin {
     Input,
@@ -40,6 +42,7 @@ pub(crate) enum Origin {
 }
 
 impl Origin {
+    /// Records that the value is right in the revision `now`. It does nothing to an input.
     pub(crate) fn mark_verified(&mut self, now: Revision)
         ensures {
             (verified_at : ℕ) (log : _)
@@ -69,6 +72,7 @@ impl Model for ReadLog {
 }
 
 impl ReadLog {
+    /// Starts an empty log. With `Mode::OneShot` it records no reads.
     pub(crate) fn new(mode: Mode) -> ReadLog
         ensures { log_end result ≡ 0 }
     {
@@ -87,12 +91,14 @@ impl ReadLog {
         self.prefetched
     }
 
+    /// Records that the query called `Reader::prefetch`. The slots in the log stay the same.
     pub(crate) fn note_prefetch(&mut self)
         ensures { self.new ≡ self.old }
     {
         self.prefetched = true;
     }
 
+    /// Adds a slot that the query read. It does nothing if reads aren't recorded.
     pub(crate) fn push(&mut self, slot: SlotId)
         ensures { self.new ≡ option_map (λ slots. slots ++ slot ∷ []) self.old }
     {
@@ -101,6 +107,7 @@ impl ReadLog {
         }
     }
 
+    /// The slots that were read, in order, or `None` if reads aren't recorded.
     pub(crate) fn slots(&self) -> Option<&[SlotId]>
         ensures { option_copied result ≡ self.now }
     {

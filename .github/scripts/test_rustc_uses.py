@@ -92,6 +92,12 @@ class Commit(unittest.TestCase):
         self.assertEqual(ended, 1)
         self.assertIn(f"made-up/b.sh:2: {R} -O a.rs", said)
 
+    def test_the_search_leaves_out_what_a_small_clone_lacks(self):
+        """CONTRIBUTING.yaml tells of a clone without antt/mathlib; a search there has git fetch each file by itself."""
+        with unittest.mock.patch.object(U, "git", return_value=b"HEAD:antt/build.sh\0") as git:
+            self.assertEqual(U.tree("HEAD"), {})
+        self.assertIn(":(exclude)antt/mathlib", git.call_args_list[0].args)
+
     def test_a_commit_with_no_call_outside_antt_passes(self):
         self.assertEqual(self.main({"made-up/a.sh": f"# {R} -O a.rs\n", "antt/build.sh": f"{C} build\n"}), (0, ""))
 

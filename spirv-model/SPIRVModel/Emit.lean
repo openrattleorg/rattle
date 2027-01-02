@@ -4,6 +4,11 @@ import SPIRVModel.Kernel
 
 namespace SPIRVModel
 
+def IntOp.instruction : IntOp → String
+  | .iadd => "OpIAdd"
+  | .isub => "OpISub"
+  | .imul => "OpIMul"
+
 private abbrev Emitter := StateT (Array String) (Except String)
 
 /-- Each instruction defines one fresh SSA result in the guarded block. -/
@@ -20,13 +25,9 @@ private def emitExpr : Expr → Emitter String
     emit s!"OpLoad %uint {ptr}"
   | .load .. => throw "shader loads require GlobalInvocationId.x as the index"
   | .binary op lhs rhs => do
-    let name := match op with
-      | .iadd => "OpIAdd"
-      | .isub => "OpISub"
-      | .imul => "OpIMul"
     let l ← emitExpr lhs
     let r ← emitExpr rhs
-    emit s!"{name} %uint {l} {r}"
+    emit s!"{op.instruction} %uint {l} {r}"
 
 /-- The output length guards only the invocation index. Each input used by
 the shader must have at least as many words as the output. -/

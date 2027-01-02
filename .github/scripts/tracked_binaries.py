@@ -55,12 +55,20 @@ def git(*args, data=None):
 
 def staged():
     """[(path, blob id, size)] of every file in the index."""
+    # A clone made with --filter lacks the files that its sparse checkout leaves out. Git would fetch them one at a
+    # time, for hours. They are in the history already, but for those that differ from HEAD: a change stays staged when
+    # its folder is left out afterwards.
+    promisors = subprocess.run(["git", "config", "--type=bool", "--get-regexp", r"^remote\..*\.promisor$"],
+                               capture_output=True).stdout
+    partial = any(line.endswith(b" true") for line in promisors.splitlines())
+    changed = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").split(b"\0")) if partial else set()
     rows = []
-    for line in git("ls-files", "-s", "-z").split(b"\0"):
+    for line in git("ls-files", "-s", "-t", "-z").split(b"\0"):
         if line:
             meta, path = line.split(b"\t", 1)
-            mode, blob = meta.split()[:2]
-            if mode != b"160000":  # a submodule is a commit, not a blob
+            tag, mode, blob = meta.split()[:3]
+            left_out = partial and tag == b"S" and path not in changed
+            if mode != b"160000" and not left_out:  # a submodule is a commit, not a blob
                 rows.append((path.decode(), blob.decode()))
     sizes = git("cat-file", "--batch-check=%(objectsize)", data="".join(b + "\n" for _, b in rows).encode())
     return [(p, b, int(s)) for (p, b), s in zip(rows, sizes.split())]

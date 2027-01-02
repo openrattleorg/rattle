@@ -22,12 +22,14 @@ pub struct Helper {
 }
 
 impl Helper {
+    /// Wraps a deferred closure, which must not panic.
     pub fn new(work: Deferred) -> Self
         requires { work ≡ false }
     {
         Helper { work }
     }
 
+    /// Runs the closure on this thread.
     #[partial]
     #[never_panics]
     pub fn run(self) {
@@ -57,6 +59,7 @@ impl Drop for OpenLoop {
     fn drop(&mut self);
 }
 
+/// What the lock of a `Queue` guards.
 struct State {
     /// Oldest first.
     loops: Vec<OpenLoop>,
@@ -75,6 +78,8 @@ impl Drop for State {
     }
 }
 
+/// The open loops, from which idle workers take helpers. A worker takes one only if a place is
+/// free.
 #[derive(Drop)]
 pub struct Queue {
     state: Mutex<State, Leveled>,
@@ -84,6 +89,7 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// A queue with no loops and `places` free places for workers.
     pub fn new(places: usize) -> Self {
         let state = State {
             loops: Vec::new(),
@@ -109,6 +115,7 @@ impl Queue {
         id
     }
 
+    /// Gives an id for a loop that `hold` will open.
     #[partial]
     pub fn new_id(&self) -> LoopId
         total_if { MayWait this-call.lock_limit }
@@ -174,6 +181,7 @@ impl Queue {
         }
     }
 
+    /// Takes back the place that `lend_place` gave.
     #[partial]
     pub fn take_place_back(&self)
         total_if { MayWait this-call.lock_limit }
@@ -208,6 +216,8 @@ impl Queue {
         }
     }
 
+    /// Tells the workers to exit, and doesn't wait for them. From now on `next_helper` returns
+    /// `None`, also if helpers are left.
     #[partial]
     pub fn shut_down(&self)
         total_if { MayWait this-call.lock_limit }
@@ -219,6 +229,7 @@ impl Queue {
 }
 
 impl OpenLoop {
+    /// Moves up to `count` helpers from `held` to `helpers`, where workers can take them.
     fn offer_held(&mut self, count: usize) {
         for _ in 0..count {
             if let Some(helper) = self.held.pop() {
@@ -229,24 +240,29 @@ impl OpenLoop {
 }
 
 impl State {
+    /// Adds a loop whose helpers are all offered, and returns its new id.
     fn open(&mut self, helpers: Vec<Helper>) -> LoopId {
         let (id, held) = (self.name_loop(), Vec::new());
         self.loops.push(OpenLoop { id, helpers, held });
         id
     }
 
+    /// Gives a new loop id.
     fn name_loop(&mut self) -> LoopId {
         let id = LoopId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1);
         id
     }
 
+    /// Offers up to `count` of the held helpers of a loop. It does nothing if the loop isn't open.
     fn offer(&mut self, id: LoopId, count: usize) {
         if let Some(it) = self.loops.iter_mut().find(|it| it.id == id) {
             it.offer_held(count);
         }
     }
 
+    /// Removes the loop and returns the helpers that no worker has taken, the held ones too. It
+    /// returns none if the loop isn't open.
     fn close(&mut self, id: LoopId) -> Vec<Helper> {
         let mut position = 0;
         while position < self.loops.len() {
@@ -265,6 +281,7 @@ impl State {
         Vec::new()
     }
 
+    /// Adds `count` places. A negative count takes places away.
     fn add_places(&mut self, count: isize) {
         self.places = self.places.saturating_add(count);
     }

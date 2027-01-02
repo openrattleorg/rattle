@@ -112,6 +112,8 @@ impl<'a> Known<'a> {
         are_bodies(view, self.local, inherited, bodies, may_await)
     }
 
+    /// The id and the body at `index`. The bodies must have passed their tests for `inherited`
+    /// lifetimes. The contract says what the tests showed about this body.
     pub fn body_at<'b>(
         self,
         bodies: &[(ItemId, Ranged<'b>)],
@@ -134,6 +136,8 @@ impl<'a> Known<'a> {
         (id, function)
     }
 
+    /// The items as a `View`. It finds the function's own ones by the index, if there is one, and
+    /// else by a scan.
     #[inline]
     pub fn view(self) -> View<'a>
         ensures items { result.items.now ≡ self.items.now }
@@ -154,6 +158,7 @@ impl<'a> Known<'a> {
         (Snapshot::of(self.items), local)
     }
 
+    /// Whether `holder` is a well-formed impl whose witnesses each show a plain trait.
     pub(crate) fn holds_witnesses(self, holder: &'a Item) -> bool
         ensures { IsTrue result → HoldsWitnesses (seen_by self) holder.now }
     {
@@ -174,18 +179,22 @@ impl<'a> Known<'a> {
         extends(self.view(), outer, inner)
     }
 
+    /// Takes a snapshot of the marks for a contract. It takes no memory.
     pub fn marks(self) -> Snapshot<Snapshot<Vec<bool>>>
         ensures { result.value.value ≡ self.marks.now.value }
     {
         Snapshot::of(self.marks)
     }
 
+    /// The item with this id among the function's own, if there is one.
     pub fn find_local(self, id: ItemId) -> Option<&'a Item>
         ensures { option_copied result ≡ find (has_id id) self.local.now }
     {
         self.view().find_local(id)
     }
 
+    /// The item with this id, if there is one, whether it was tested or not. A caller that can
+    /// prove that it was tested, or is one of the function's own, can use `item`.
     #[inline]
     pub fn find(self, id: ItemId) -> Option<&'a Item>
         ensures found { option_copied result ≡ seen_by self id }
@@ -199,6 +208,7 @@ impl<'a> Known<'a> {
 
     // These take a proof that there is such an item.
 
+    /// The item with this id. The caller proves that it was tested or is one of the function's own.
     #[inline]
     pub fn item(self, id: ItemId) -> &'a Item
         requires { IsItem (reach_by self) id }
@@ -207,6 +217,7 @@ impl<'a> Known<'a> {
         self.find(id).unwrap()
     }
 
+    /// The struct or enum with this id, and its definition.
     pub fn data(self, id: ItemId) -> (&'a Item, &'a Definition)
         requires { IsData (reach_by self) id }
         ensures found { Describes (reach_by self) id result.0.now }
@@ -219,6 +230,7 @@ impl<'a> Known<'a> {
         (item, it)
     }
 
+    /// The trait with this id, and its declaration.
     pub fn trait_item(self, id: ItemId) -> (&'a Item, &'a Trait)
         requires { IsTrait (reach_by self) id }
         ensures found { Describes (reach_by self) id result.0.now }
@@ -231,6 +243,7 @@ impl<'a> Known<'a> {
         (item, it)
     }
 
+    /// The impl with this id, and what it declares.
     pub fn impl_item(self, id: ItemId) -> (&'a Item, &'a Impl)
         requires { IsImpl (reach_by self) id }
         ensures found { Describes (reach_by self) id result.0.now }
@@ -243,6 +256,7 @@ impl<'a> Known<'a> {
         (item, it)
     }
 
+    /// The function with this id, and its signature.
     pub fn function_item(self, id: ItemId) -> (&'a Item, &'a Signature)
         requires { IsFunction (reach_by self) id }
         ensures found { Describes (reach_by self) id result.0.now }
@@ -262,16 +276,20 @@ impl<'a> Known<'a> {
         self.items.lang(lang)
     }
 
+    /// The effort limits that the items carry.
     pub fn limits(&self) -> &'a EffortConfig {
         self.items.limits()
     }
 
+    /// The items without the function's own ones.
     pub fn items(self) -> &'a Items
         ensures { result.now ≡ self.items.now }
     {
         self.items
     }
 
+    /// The type of the field `index` in the variant `variant` of a struct or enum. The type is in
+    /// the table of `item`.
     pub fn field_type(self, item: &Item, variant: u32, index: u32) -> Ty
         requires usable { IsUsable (reach_by self) item.now }
         requires listed { ListsField item.now variant index }
@@ -284,6 +302,7 @@ impl<'a> Known<'a> {
         fields[index as usize].ty()
     }
 
+    /// How many parts the trait has.
     pub fn part_count(self, trait_id: ItemId) -> u32
         requires { IsTrait (reach_by self) trait_id }
         ensures { result ≡ parts_seen (seen_by self) trait_id }
@@ -306,6 +325,8 @@ impl<'a> Known<'a> {
         matches!(item.table().head_at(subject), Head::Parameter(0))
     }
 
+    /// The method at `index` among those of the trait. The caller proves that it is there and was
+    /// tested.
     pub fn method(self, trait_id: ItemId, index: u32) -> &'a Item
         requires listed { IsSome (method_at (seen_by self) trait_id index) }
         requires seen { SeesMethod (reach_by self) trait_id index }
@@ -321,6 +342,7 @@ impl<'a> Known<'a> {
         self.item(it.methods()[index as usize])
     }
 
+    /// The family that is the part `index` of the trait, or `None` if that part is no family.
     pub fn family(self, trait_id: ItemId, index: u32) -> Option<Family<'a>>
         requires { IsTrait (reach_by self) trait_id }
         ensures found {
@@ -334,6 +356,8 @@ impl<'a> Known<'a> {
         self.view().family(trait_id, index)
     }
 
+    /// The family that `trait_id` is, if it is one. The last inherited parameter of `trait_id` asks
+    /// for its outer trait, and the family is a part of that outer trait.
     pub fn as_family(self, trait_id: ItemId) -> Option<Family<'a>>
         requires { IsItem (reach_by self) trait_id }
         ensures {
@@ -344,6 +368,8 @@ impl<'a> Known<'a> {
         self.view().as_family(trait_id)
     }
 
+    /// For a trait that is a family with a type: the family in the next part of its outer trait,
+    /// which holds the bounds on that type. `None` otherwise.
     pub fn bounds_family(self, trait_id: ItemId) -> Option<Family<'a>>
         requires { IsItem (reach_by self) trait_id }
         ensures { IfSome result (IsFamilyOf (reach_by self)) }
@@ -359,6 +385,7 @@ impl<'a> Known<'a> {
         self.view().family_of_impl(item)
     }
 
+    /// What the header of `item` says. The item is a hidden impl of `family`.
     pub fn hidden(self, item: &'a Item, family: Family<'_>) -> Hidden<'a>
         requires { IsHidden (reach_by self) item.now family }
         ensures read { IsReadFrom (reach_by self) item.now result }

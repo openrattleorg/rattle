@@ -134,6 +134,8 @@ enforcement:
   - test:stack/postgres/src/migrate_tests.rt::a_table_put_in_the_place_of_the_trusted_one_is_refused_before_a_row_of_it_is_read
   - test:stack/migrate/src/tests.rt::a_postgres_table_of_another_role_is_neither_read_nor_written
   - gate:stack/controls.py
+  a-tag-in-raw-text-was-read-as-a-tag:
+  - test:stack/app/src/tests.rs::a_tag_in_a_title_is_text
   a-taken-change-tested-without-its-dependants:
   - test:stack/db/src/tests.rt::a_change_that_is_in_the_file_is_not_rolled_back
   - gate:stack/controls.py
@@ -437,6 +439,8 @@ enforcement:
   - gate:tools/maintainer/land-pr.sh
   panic-checks-made-programs-three-times-slower:
   - test:rattle/tests/unproved/BUILD.bazel::unwinding_size_test
+  partial-clone-fetched-file-by-file:
+  - test:.github/scripts/test_tracked_binaries.py::test_a_clone_without_some_files_fetches_none_of_them
   plan-in-three-places-and-rows-on-closed-issues:
   - test:.github/scripts/test_plan.py::test_the_real_files_pass
   - test:.github/scripts/test_plan.py::test_a_pull_request_that_closes_an_issue_settles_its_rows
@@ -842,6 +846,10 @@ lessons:
     cause: 'The migrations looked at the owner of their table and read its rows in a later statement, without a lock, so the owner of the schema could put another table in its place in between. The first repair locked the table also where no transaction was open, and PostgreSQL refuses that. The scripted servers said yes to everything, and only the run against a real server failed.'
     prevention: 'A look whose answer a later statement relies on holds a lock over both, and looks again after the lock. A scripted test names every statement in order, the BEGIN and the end of its transaction too. A change of what is sent to a server runs against a real one before it is pushed.'
     guards: ['stack/postgres/src/migrate_tests.rt', 'stack/migrate/src/tests.rt, which runs against a real server too when MIGRATE_POSTGRES names one', 'planted bugs in stack/controls.py']
+  a-tag-in-raw-text-was-read-as-a-tag:
+    cause: "A change taken from another fork taught the page scanner of app that a textarea holds text. It looks for tags inside a title too, so from then on a title that names the tag ended the search, and the scripts after it kept their plain names"
+    prevention: 'Whoever teaches a scanner of HTML one more element of raw text looks at each other element whose content is text (title, textarea, script, style) and tests one inside the other'
+    guards: [two planted bugs of app in stack/controls.py]
   a-taken-change-tested-without-its-dependants:
     cause: 'Commits for stack/ were tested with the crates that they change and not with the crates that use those. The new Date header of server broke the tests of serverless, and a review found that db could report a change as rolled back that was already in its file.'
     prevention: 'After a pick, the tests of every crate that depends on a changed one run too, and the planted bugs of the changed files. A function that can fail after it changed the file says so in its error, and the memory follows the file.'
@@ -1158,6 +1166,10 @@ lessons:
     cause: 'Unwinding added a test and a way out after each call that may panic. Its design gave no number for what that may cost, and it was built without comparing an optimized program with and without it. Functions with such code were no longer inlined, so programs ran about three times as slow, which was found only in a large program.'
     prevention: 'A change that adds code to each call gets a limit in numbers and a small program measured with and without it, in the same change.'
     guards: [rattle/tests/unproved/unwinding_size.sh refuses a program more than 1.3 times as large as without unwinding]
+  partial-clone-fetched-file-by-file:
+    cause: In a clone made with --filter and a sparse checkout, tracked_binaries.py asked git for the size of every file in the index, and git fetched each of the 11,500 files left out one at a time, so tools/check.py stood still
+    prevention: A check that reads the index skips the files that the sparse checkout of a --filter clone leaves out; its test takes the origin away, so a fetch fails
+    guards: [.github/scripts/test_tracked_binaries.py]
   plan-in-three-places-and-rows-on-closed-issues:
     cause: 'The order of work was written in three places that no check compared: PLAN.yaml, the now-next-8-weeks table of ROADMAP.yaml and the Start here issue. On 22 Dec 2026 they disagreed, and two of them named closed issues. In the same way thirteen open checklist rows pointed at closed issues: the work landed or was dropped, the issue was closed, and the row still said No, so the support tables undercounted and nobody could tell what was left. On 24 Dec 2026 seven more rows lost their issue: the closing words stood in the messages of four commits, and only the pull request''s description was read.'
     prevention: 'One place for each thing: issues say what to build, checklist rows say whether it is done, PLAN.yaml alone orders it. A pull request that closes an issue settles what points at it in the same pull request.'

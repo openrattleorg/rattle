@@ -38,6 +38,7 @@ impl<K: QueryKey, V> Model for Entries<K, V> {
 }
 
 impl<K: QueryKey, V: Drop> Entries<K, V> {
+    /// No keys yet, at revision 0. `mode` says whether queries record their reads.
     pub(crate) fn new(mode: Mode) -> Self
         ensures keys { result.keys ≡ [] }
         ensures memos { result.memos ≡ [] }
@@ -50,24 +51,28 @@ impl<K: QueryKey, V: Drop> Entries<K, V> {
         }
     }
 
+    /// Whether queries record their reads, as given to `new`.
     pub(crate) fn mode(&self) -> Mode
         panics_only_if { ⊥ }
     {
         self.mode
     }
 
+    /// The current revision.
     pub(crate) fn revision(&self) -> Revision
         ensures { result ≡ self.now.revision }
     {
         self.revision
     }
 
+    /// How many slots there are. Their indices start at 0.
     pub(crate) fn slot_count(&self) -> u32
         ensures { result ≡ length self.now.keys }
     {
         self.memos.len()
     }
 
+    /// The slot of the key, or `None` if it has none yet. A slot may still be empty.
     pub(crate) fn find(&self, key: K) -> Option<SlotId>
         ensures key { (slot : ℕ) → (result ≡ Some slot) ↔ (key_at self.now slot ≡ Some key) }
         ensures exists { IfSome result (HasSlot self.now) }
@@ -75,6 +80,7 @@ impl<K: QueryKey, V: Drop> Entries<K, V> {
         self.keys.find(key)
     }
 
+    /// The key that has this slot.
     pub(crate) fn key(&self, slot: SlotId) -> K
         requires { HasSlot self.now slot }
         ensures { key_at self.now slot ≡ Some result }
@@ -111,6 +117,7 @@ impl<K: QueryKey, V: Drop> Entries<K, V> {
         }
     }
 
+    /// Whether the slot has a memo that is known to be right in this revision.
     pub(crate) fn is_current(&self, slot: SlotId) -> bool
         requires { HasSlot self.now slot }
         ensures { IsFalse result ↔ (value_at self.now slot ≡ None) }
@@ -118,12 +125,15 @@ impl<K: QueryKey, V: Drop> Entries<K, V> {
         self.current(slot).is_some()
     }
 
+    /// Whether the key has a current value: an input, or a result that is known to be right in this
+    /// revision.
     pub(crate) fn has_result(&self, key: K) -> bool
         ensures { IsTrue result ↔ HasKey (build_of self.now).results key }
     {
         self.get(key).is_some()
     }
 
+    /// The key's current value, or `None` if it has none.
     pub(crate) fn get(&self, key: K) -> Option<&V>
         ensures {
             let results = (build_of self.now).results in
@@ -148,6 +158,8 @@ impl<K: QueryKey, V: Drop> Entries<K, V> {
         slot
     }
 
+    /// Puts `memo` in the slot, or empties it with `None`, and returns what was there. The revision
+    /// stays the same.
     pub(crate) fn replace(&mut self, slot: SlotId, memo: Option<Memo<V>>) -> Option<Memo<V>>
         requires { HasSlot self.old slot }
         ensures old { result ≡ memo_at self.old slot }
@@ -157,6 +169,8 @@ impl<K: QueryKey, V: Drop> Entries<K, V> {
         mem::replace(self.memos.at_mut(slot), memo)
     }
 
+    /// Goes to the next revision. A query's memo is then stale until it is verified or computed
+    /// again, and inputs stay current. The revision must be below `last_revision`.
     pub(crate) fn next_revision(&mut self)
         requires { self.old.revision < last_revision }
         ensures { self.new ≡ record self.old { revision = self.old.revision + 1 } }
@@ -164,6 +178,8 @@ impl<K: QueryKey, V: Drop> Entries<K, V> {
         self.revision += 1;
     }
 
+    /// Counts revisions from 0 again. The caller should first drop each query's memo and set each
+    /// input's `changed_at` to 0, since old revision numbers could match or exceed new ones.
     pub(crate) fn first_revision(&mut self)
         ensures { self.new ≡ record self.old { revision = 0 } }
     {

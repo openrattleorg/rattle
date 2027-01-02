@@ -129,9 +129,11 @@ def texts(ref, paths):
 
 
 def tree(ref):
-    """The calls of a commit, file by file; only the files that name one of the programs are read."""
+    """The calls of a commit, file by file; only the files that name one of the programs are read.
+
+    antt/ is exempt, and a clone may be without antt/mathlib (CONTRIBUTING.yaml): git would fetch its 9,700 files one by one."""
     named = git("grep", "-lIzE", "rustc|cargo|rustup|rustfmt|clippy|rules_rust|dtolnay|actions-rs|actions-rust-lang|rust-cache|setup-rust",
-                ref, ok=(0, 1)).decode("utf-8", "replace").split("\0")
+                ref, "--", ".", ":(exclude)antt/mathlib", ok=(0, 1)).decode("utf-8", "replace").split("\0")
     # antt/ is written in Rust, so a search that finds no file at all has searched nothing: it is no proof that
     # nothing starts a Rust tool.
     named = subjects.some("rustc_uses", "files of the commit that name a Rust tool, antt/ among them", [name for name in named if name])

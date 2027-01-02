@@ -363,6 +363,8 @@ impl<'a> Survey<'a> {
         self.found.louds.push(point);
     }
 
+    /// Reports whether `pointer` is a named local that must keep its identity,
+    /// not a laid-out root or a local already known to be unread.
     pub(crate) fn is_named(&self, pointer: Local) -> bool {
         let is_laid = matches!(self.roots.get(pointer as usize), Some(Some(_)));
         !is_laid && !matches!(self.unread.get(pointer as usize), Some(true))
@@ -435,6 +437,7 @@ impl<'a> Survey<'a> {
         }
     }
 
+    /// Records that `value` is stored to memory and charges its row for being copied out.
     fn stored(&mut self, value: Operand)
         requires { IsSurvey self.old }
         ensures { Keeps self.old self.new }
@@ -444,6 +447,7 @@ impl<'a> Survey<'a> {
         }
     }
 
+    /// Charges `row` for leaving memory by recording a store and one copied use at the current weight.
     fn copy_out(&mut self, row: usize)
         requires { IsSurvey self.old × (row < length self.old.found.rows) }
         ensures { Keeps self.old self.new }
@@ -454,6 +458,7 @@ impl<'a> Survey<'a> {
         uses.copied = uses.copied.saturating_add(self.weight);
     }
 
+    /// Records how a returned value leaves the function, using a direct read or return link when it fits and a memory copy otherwise.
     fn returned(&mut self, value: Operand)
         requires { IsSurvey self.old }
         ensures { Keeps self.old self.new }
@@ -472,6 +477,7 @@ impl<'a> Survey<'a> {
         }
     }
 
+    /// Records a call's argument uses. For the result local, `fill` (which sets `is_built`) is used only when `is_by_types` is true and the size fits in registers; otherwise it is written and marked `is_filled` (including a generic call whose result fits the size limit).
     fn call(&mut self, local: Local, is_by_types: bool, arguments: List<'_, Operand>)
         requires { IsSurvey self.old }
         ensures { Keeps self.old self.new }
@@ -501,6 +507,7 @@ impl<'a> Survey<'a> {
         }
     }
 
+    /// Marks an operand's row as pinned and parted so it is not treated as a movable temporary.
     fn pin(&mut self, operand: Operand)
         requires { IsSurvey self.old }
         ensures { Keeps self.old self.new }
@@ -525,6 +532,7 @@ impl<'a> Survey<'a> {
         }
     }
 
+    /// Records the effect of assigning `rvalue` into `local` by dispatching to the survey path for that rvalue kind.
     fn assign(&mut self, local: Local, rvalue: Rvalue<'_>)
         requires { IsSurvey self.old }
         ensures { Keeps self.old self.new }
@@ -547,6 +555,7 @@ impl<'a> Survey<'a> {
         }
     }
 
+    /// Records that `local` was loaded from memory, counting the load and charging the move cost for its size.
     fn loaded(&mut self, local: Local)
         requires { IsSurvey self.old }
         ensures { Keeps self.old self.new }
@@ -559,6 +568,7 @@ impl<'a> Survey<'a> {
         }
     }
 
+    /// Records taking field `index` of `variant` from `source` into `local`, using the field offset when the layout is known.
     fn extract(&mut self, local: Local, source: Operand, variant: u32, index: u32)
         requires { IsSurvey self.old }
         ensures { Keeps self.old self.new }
@@ -586,6 +596,7 @@ impl<'a> Survey<'a> {
         }
     }
 
+    /// Copies survey state from `from` into `to`. A known offset links the rows only when `to != from`; when they are the same row (or the offset is unknown) it records a write without relative information.
     fn copy(&mut self, to: usize, from: usize, offset: Option<u64>)
         requires {
             IsSurvey self.old

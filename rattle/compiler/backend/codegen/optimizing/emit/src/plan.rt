@@ -345,6 +345,7 @@ pub fn loaded_from(op: Op) -> Option<u32>
     }
 }
 
+/// How far above the stack pointer the operation stores a whole register.
 pub fn stored_to(op: Op) -> Option<u32>
     ensures { IfSome result λ distance. Stores op distance × distance < 2 ^ 31 }
 {
@@ -358,6 +359,10 @@ pub fn stored_to(op: Op) -> Option<u32>
     }
 }
 
+/// Whether a load from `distance` above the stack pointer can serve as the pop at this step.
+///
+/// The next mark decides where the pop lands: one step down a stacking run, or back to the bare
+/// frame at the frame's closing point. Rejects a move from an unchecked mark to a checked one.
 fn may_pop(items: &[Item], index: usize, distance: u32, here: Mark, next: Mark, size: u32) -> bool
     requires { index < 2 ^ 63 × distance < 2 ^ 31 }
     ensures { IsTrue result → MayPop size distance here next (closes_at items.now (index + 1)) }
@@ -375,6 +380,10 @@ fn may_pop(items: &[Item], index: usize, distance: u32, here: Mark, next: Mark, 
     }
 }
 
+/// Whether storing `op` is a valid push that reaches `next` from height `from`.
+///
+/// The store must land 8 bytes below `from`. The next stance may continue a pushing run or
+/// return to the framed stance. Rejects a move from an unchecked mark to a checked one.
 fn may_push(op: Op, from: u32, here: Mark, next: Mark) -> bool
     ensures { IsTrue result → MayPush op from here next }
 {
@@ -394,6 +403,12 @@ fn may_push(op: Op, from: u32, here: Mark, next: Mark) -> bool
     }
 }
 
+/// Whether `op` may appear at this item for the marks and frame around it.
+///
+/// Checks the operation against the current stance: framed or either-stance code may follow the
+/// plan (and framed code may also pop), bare code may close the frame before an exit, use any
+/// operation that `can_shift` accepts, or push, and a stacking run may only continue
+/// with its matching pop or push. Either-stance code rejects any operation that names `rsp`.
 fn may_operate(
     red_zone: u32,
     items: &[Item],
@@ -448,6 +463,12 @@ fn may_operate(
     }
 }
 
+/// Whether `item` at `index` is allowed by the plan and the graph around it.
+///
+/// Checks labels, jumps, calls, and instructions against the marks from `plan`, using `graph` for
+/// callee stack needs and `named` for operations that touch `rsp`. Tail calls and the `Inst::Ret`,
+/// `Inst::JmpTo` and `Inst::Ud2` variants are always accepted here; direct jumps are checked
+/// separately through `reaches`.
 fn fits(
     red_zone: u32,
     graph: &Graph,
@@ -518,6 +539,9 @@ fn stacks_well(item: &Item, stance: Stance, size: u32) -> bool
     }
 }
 
+/// Whether the item at `index` is valid for `stance` when `stance` is a stacking run.
+///
+/// Out of range means there is no item, which is only fine when not in a stacking run.
 fn stacks_well_at(items: &[Item], index: usize, stance: Stance, size: u32) -> bool
     ensures { IsTrue result → StacksWell size stance (get_elem__ items.now index) }
 {
@@ -528,6 +552,9 @@ fn stacks_well_at(items: &[Item], index: usize, stance: Stance, size: u32) -> bo
     }
 }
 
+/// Whether every item in the plan is valid for the stacking stance recorded for it.
+///
+/// Returns `false` on the first item that breaks the stacking-run rules.
 fn all_stack_well(items: &[Item], plan: &Plan, size: u32) -> bool
     ensures {
         IsTrue result

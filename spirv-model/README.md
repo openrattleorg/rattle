@@ -70,5 +70,46 @@ Bindings 0 and 1 are read-only. Binding 2 receives the result.
 The proofs concern the per-invocation semantics. They do not verify the host
 loop, [assembly emitter](SPIRVModel/Emit.lean), assembler, driver or GPU.
 The model has no binary decoder, arbitrary control flow, buffer aliasing,
-floating point, atomics, barriers or general memory model. It omits hardware
-limits on dispatch and allocation sizes.
+floating point or general memory model. It omits hardware limits on dispatch
+and allocation sizes. Atomics and barriers are in a model of their own.
+
+## Workgroup memory, barriers and atomics
+
+[Group.lean](SPIRVModel/Group.lean) models kernels whose invocations work
+together. A kernel is a list of loads, stores, atomics, barriers and branches
+without loops.
+
+- Each workgroup has shared memory of its own. It starts undefined, and a load
+  before the first store is refused.
+- All invocations of a workgroup must wait at the same barrier. It orders their
+  accesses to shared memory and to the storage buffers, as `OpControlBarrier`
+  does when its memory semantics name both. It orders nothing between two
+  workgroups.
+- The atomics work on unsigned 32-bit words: add, min, max, and, or, xor,
+  exchange and compare-and-exchange. Each gives back the value from before.
+  Their scope is the whole device, and they order no other access.
+- `check` runs the workgroups one after another and the invocations in turns,
+  from one barrier to the next. It refuses a data race and names both accesses.
+  Two atomics on one word are no race. An atomic beside a plain load or store
+  is one. A pass speaks for that dispatch, those inputs and that order only. If
+  what an atomic gives back decides about a branch or an index, another order
+  can have a race that this one doesn't have.
+
+[GroupTests.lean](SPIRVModel/GroupTests.lean) runs in `lake build`. It adds up
+each workgroup in shared memory (`groupSum`), compares the sums with plain
+ones, and has a wrong kernel for each refusal a dispatch can give.
+
+[GroupEmit.lean](SPIRVModel/GroupEmit.lean) writes such a kernel as SPIR-V. The
+shader checks nothing, so `check` has to accept a dispatch before a driver runs
+it. `cosim/run.py` does that for the kernels of
+[GroupKernels.lean](SPIRVModel/GroupKernels.lean) and compares the driver's
+output with the model's. None of their results depends on the order of the
+invocations. They ran on Mesa's driver for the processor (llvmpipe, Mesa
+25.2.8), which needs no GPU. On Ubuntu that is the package
+`mesa-vulkan-drivers`. Such a driver can't show a barrier that waits but orders
+no memory: a `#guard` holds that instruction. No GPU has run these kernels yet.
+
+```sh
+lake exe spirv-cosim group list
+lake exe spirv-cosim group emit sum-33
+```

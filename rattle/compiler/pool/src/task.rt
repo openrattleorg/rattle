@@ -28,6 +28,7 @@ pub trait Task<U> {
 
     ghost gives: { Self → U → Type 0 };
 
+    /// Does the work and returns its output. `can_run` must hold.
     fn run(&self) -> U
         requires { can_run self.now }
         ensures { gives self.now result };
@@ -72,6 +73,8 @@ fn run_as_of<T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
     run_known::<Brand, T, U>(tasks, workers)
 }
 
+/// Runs the tasks and returns their outputs, in the order of the tasks. `K` names the tasks, so
+/// that the invariants of `Slot` and `Done` can say which task gave an output.
 #[partial]
 #[never_panics]
 fn run_known<K: Drop + Known<T> + Send + Sync, T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
@@ -102,6 +105,7 @@ pub fn run_aside<T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
     run_aside_as_of(Snapshot::of(&tasks), tasks, helpers)
 }
 
+/// The same as `run_aside`, with a snapshot from which the proof picks `Brand`'s tasks.
 #[partial]
 #[never_panics]
 fn run_aside_as_of<T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
@@ -116,6 +120,7 @@ fn run_aside_as_of<T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
     run_known_aside::<Brand, T, U>(tasks, helpers)
 }
 
+/// The same as `run_known`, with up to `helpers` threads of its own in place of the pool's workers.
 #[partial]
 #[never_panics]
 fn run_known_aside<
@@ -133,6 +138,7 @@ fn run_known_aside<
     collect_outputs(slots)
 }
 
+/// Puts each task in a slot with its position.
 fn make_slots<K: Drop + Known<T>, T: Drop + Task<U>, U: Drop>(tasks: Vec<T>) -> Vec<Slot<K, T, U>>
     requires { K-Known.tasks this-call.ends ≡ tasks }
     ensures { map (λ slot. slot.task) result ≡ tasks }
@@ -145,6 +151,7 @@ fn make_slots<K: Drop + Known<T>, T: Drop + Task<U>, U: Drop>(tasks: Vec<T>) -> 
     slots
 }
 
+/// Takes the outputs out of the slots, in order. A task that has no output runs here.
 fn collect_outputs<K: Drop + Known<T>, T: Drop + Task<U>, U: Drop>(
     slots: Vec<Slot<K, T, U>>,
 ) -> Vec<U>
@@ -158,6 +165,8 @@ fn collect_outputs<K: Drop + Known<T>, T: Drop + Task<U>, U: Drop>(
     outputs
 }
 
+/// Runs the tasks on this thread and, if `workers` has a queue, on idle workers. It returns once
+/// all of them have run.
 #[partial]
 fn run_slots<K: Drop + Known<T> + Send + Sync, T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
     slots: &[Slot<K, T, U>],
@@ -307,6 +316,7 @@ struct Slot<K: Known<T>, T: Task<U>, U> {
 }
 
 impl<K: Drop + Known<T>, T: Drop + Task<U>, U: Drop> Slot<K, T, U> {
+    /// A slot for the task at position `index`, with no output yet.
     fn new(index: usize, task: T) -> Self
         requires { item_at (K-Known.tasks this-call.ends) index ≡ Some task }
         ensures { result.task ≡ task }
@@ -319,6 +329,7 @@ impl<K: Drop + Known<T>, T: Drop + Task<U>, U: Drop> Slot<K, T, U> {
         }
     }
 
+    /// Runs the task and keeps its output in the slot.
     #[partial]
     fn run(&self)
         requires { T-Task.can_run self.now.task }

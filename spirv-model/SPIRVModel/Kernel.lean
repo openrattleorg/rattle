@@ -14,6 +14,11 @@ inductive IntOp where
   | iadd | isub | imul
 deriving Repr, DecidableEq
 
+def IntOp.apply : IntOp → UInt32 → UInt32 → UInt32
+  | .iadd, l, r => l + r
+  | .isub, l, r => l - r
+  | .imul, l, r => l * r
+
 /-- A tree of SPIR-V scalar instructions. A load combines OpAccessChain
 on the single array member with OpLoad. Indices count words, not bytes. -/
 inductive Expr where
@@ -30,10 +35,7 @@ def Expr.eval (a b : Array UInt32) (x : UInt32) : Expr → Option UInt32
   | .binary op lhs rhs => do
     let l ← eval a b x lhs
     let r ← eval a b x rhs
-    return match op with
-      | .iadd => l + r
-      | .isub => l - r
-      | .imul => l * r
+    return op.apply l r
 
 def elementwise (op : IntOp) : Expr := .binary op (.load .a .globalX) (.load .b .globalX)
 
@@ -86,7 +88,7 @@ theorem vectorAdd_at (a b : Array UInt32) (n i : Nat) (hn : n < UInt32.size)
   constructor
   · unfold localSize
     omega
-  · simp [invoke, hx, hi, vectorAdd, elementwise, Expr.eval, hw, ha, hb]
+  · simp [invoke, hx, hi, vectorAdd, elementwise, Expr.eval, IntOp.apply, hw, ha, hb]
 
 theorem skip_padding (body : Expr) (a b : Array UInt32) (n group : Nat)
     (lane : Fin localSize) (h : n ≤ group * localSize + lane.val) :

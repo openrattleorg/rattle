@@ -240,7 +240,20 @@ CONTROLS = [
     # Executables pass up to the huge-file limit, so a 56 MB build output slips in.
     ("scripts/tracked_binaries.py", "if what and size > EXECUTABLE:", "if what and size > LARGEST:",
      "test_tracked_binaries", ("test_a_large_executable_is_refused", "test_a_staged_build_output_fails_and_is_named",
-                                "test_one_git_process_reads_every_large_file")),
+                                "test_a_clone_without_some_files_fetches_none_of_them", "test_one_git_process_reads_every_large_file",
+                                "test_a_whole_clone_reads_what_its_checkout_leaves_out", "test_an_index_without_a_commit_is_read")),
+    # In a clone made with --filter, git fetches each file that is not there, one at a time (MISTAKES.yaml partial-clone-fetched-file-by-file).
+    ("scripts/tracked_binaries.py", " and not left_out:", ":",
+     "test_tracked_binaries", "test_a_clone_without_some_files_fetches_none_of_them"),
+    ("scripts/tracked_binaries.py", ' and path not in changed', "",
+     "test_tracked_binaries", ("test_a_clone_without_some_files_fetches_none_of_them", "test_an_index_without_a_commit_is_read")),
+    ("scripts/tracked_binaries.py", 'any(line.endswith(b" true") for line in promisors.splitlines())', "promisors",
+     "test_tracked_binaries", "test_a_whole_clone_reads_what_its_checkout_leaves_out"),
+    ("scripts/tracked_binaries.py", '"--no-renames", "-z").split(', '"--no-renames", "-z", "HEAD").split(',
+     "test_tracked_binaries", "test_an_index_without_a_commit_is_read"),
+    ("../tools/check.py", 'path.startswith("antt/mathlib/third_party/mathlib/src/")', "False", "test_check.ShellSyntax",
+     "test_mathlibs_proofs_may_be_missing_and_a_script_may_not"),
+    ("scripts/rustc_uses.py", '"--", ".", ":(exclude)antt/mathlib", ', "", "test_rustc_uses", "test_the_search_leaves_out_what_a_small_clone_lacks"),
     # The tracked-binary check leaves the one list of quick checks, so a build output
     # committed with --no-verify lands unnoticed (MISTAKES.yaml build-output-committed).
     ("scripts/tree_checks.py", '    Check("no build output or huge file is tracked", script("tracked_binaries.py")),  # MISTAKES.yaml build-output-committed\n', "",
@@ -271,14 +284,21 @@ CONTROLS = [
      "        run: python3 -B ../.github/scripts/first_proof.py target/release/antt || true\n",
      "test_check.SameAsCi", "test_ci_runs_what_check_runs"),
     # The job that runs them can be red and ci-ok still green.
-    (ANTT, "needs: [changes, antt, cargo-rattle, libraries, repo]", "needs: [changes, antt, libraries, repo]",
+    (ANTT, "needs: [changes, antt, cargo-rattle, libraries, repo, repo-tests]", "needs: [changes, antt, libraries, repo, repo-tests]",
      "test_check.SameAsCi", "test_ci_runs_what_check_runs"),
     # A change of the test harness breaks every library, and nothing says so before the next day.
     (ANTT, "touches '^(rattle/bazel/harness/|", "touches '^(",
      "test_ci_queue", "test_a_change_of_what_the_libraries_use_runs_their_tests"),
     # The libraries' tests can be red and ci-ok still green.
-    (ANTT, "needs: [changes, antt, cargo-rattle, libraries, repo]", "needs: [changes, antt, cargo-rattle, repo]",
+    (ANTT, "needs: [changes, antt, cargo-rattle, libraries, " "repo, repo-tests]", "needs: [changes, antt, cargo-rattle, repo, repo-tests]",
      "test_ci_queue", "test_the_libraries_job_takes_their_green_main_and_is_required"),
+    # The tests of the CI scripts can be red and ci-ok still green.
+    (ANTT, "needs: [changes, antt, cargo-rattle, libraries, repo, " "repo-tests]", "needs: [changes, antt, cargo-rattle, libraries, repo]",
+     "test_ci_queue", "test_the_required_checks_always_report"),
+    # They start on a pull request whose quick checks failed.
+    (ANTT, "    name: repo checks (tests of the CI scripts)\n    needs: [changes, repo]\n",
+     "    name: repo checks (tests of the CI scripts)\n    needs: [changes]\n",
+     "test_pr_box", "test_the_long_jobs_of_a_pull_request_wait_for_the_quick_checks"),
     # The Rust code is scanned each night: without its line, or without the schedule, nothing scans it.
     ("workflows/codeql-rust.yml", "language: [rust]", "language: [python]", "test_workflow_limits", "test_the_repository_follows_the_rule"),
     ("workflows/codeql-rust.yml", "  schedule:\n    - cron: \"23 2 * * *\"\n", "", "test_workflow_limits", "test_the_repository_follows_the_rule"),
