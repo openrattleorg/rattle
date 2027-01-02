@@ -110,6 +110,8 @@ struct SkipItem {
     body_brace: bool,
     fn_sig: FnSigTracker,
     target_pending: bool,
+    after_pub: bool,
+    in_pub_vis: bool,
 }
 
 /// Result of feeding one token into [`FnSigTracker`].
@@ -128,6 +130,8 @@ struct FnSigTracker {
     bracket_base: usize,
     angle_depth: usize,
     expect_name: bool,
+    saw_params: bool,
+    expect_type_head: bool,
     pending_contract_brace: bool,
 }
 
@@ -139,12 +143,21 @@ impl FnSigTracker {
             bracket_base,
             angle_depth: 0,
             expect_name: true,
+            saw_params: false,
+            expect_type_head: false,
             pending_contract_brace: false,
         }
     }
 
     /// Advances signature tracking by one token and reports contract, body, or semicolon boundaries.
-    fn step(&mut self, tokens: &[Token], idx: usize, paren_depth: usize, bracket_depth: usize) -> FnSigEvent {
+    fn step(
+        &mut self,
+        tokens: &[Token],
+        bytes: &[u8],
+        idx: usize,
+        paren_depth: usize,
+        bracket_depth: usize,
+    ) -> FnSigEvent {
         let Some(tok) = tokens.get(idx) else {
             return FnSigEvent::Continue;
         };
@@ -153,9 +166,31 @@ impl FnSigTracker {
             self.expect_name = false;
             return FnSigEvent::Continue;
         }
-        if matches!(tok.kind, TokKind::Ident(_)) {
-            if at_base && self.angle_depth == 0 && starts_contract_clause(tokens, idx) {
-                self.pending_contract_brace = true;
+        if tok.kind == TokKind::RParen
+            && self.angle_depth == 0
+            && paren_depth == self.paren_base + 1
+            && bracket_depth == self.bracket_base
+        {
+            self.saw_params = true;
+            return FnSigEvent::Continue;
+        }
+        if let TokKind::Ident(word) = &tok.kind {
+            if at_base && self.angle_depth == 0 {
+                if self.expect_type_head {
+                    if !matches!(word.as_str(), "dyn" | "impl" | "mut" | "const" | "raw") {
+                        self.expect_type_head = false;
+                    }
+                    return FnSigEvent::Continue;
+                }
+                if word == "where" {
+                    self.expect_type_head = true;
+                    return FnSigEvent::Continue;
+                }
+            }
+            if self.saw_params {
+                if at_base && self.angle_depth == 0 && starts_contract_clause(tokens, idx) {
+                    self.pending_contract_brace = true;
+                }
             }
             return FnSigEvent::Continue;
         }
@@ -166,10 +201,32 @@ impl FnSigTracker {
             }
             TokKind::Gt if at_base => {
                 self.angle_depth = self.angle_depth.saturating_sub(1);
+                if self.angle_depth == 0 {
+                    self.expect_type_head = false;
+                }
                 FnSigEvent::Continue
             }
             TokKind::Shr if at_base => {
                 self.angle_depth = self.angle_depth.saturating_sub(2);
+                if self.angle_depth == 0 {
+                    self.expect_type_head = false;
+                }
+                FnSigEvent::Continue
+            }
+            TokKind::Arrow | TokKind::Colon | TokKind::ColonColon | TokKind::Comma
+                if at_base && self.angle_depth == 0 =>
+            {
+                self.expect_type_head = true;
+                FnSigEvent::Continue
+            }
+            TokKind::Other if at_base && self.angle_depth == 0 && bytes.get(tok.start) == Some(&b'+') => {
+                self.expect_type_head = true;
+                FnSigEvent::Continue
+            }
+            TokKind::RParen | TokKind::RBracket | TokKind::Bang | TokKind::Literal
+                if at_base && self.angle_depth == 0 =>
+            {
+                self.expect_type_head = false;
                 FnSigEvent::Continue
             }
             TokKind::LBrace => {
@@ -794,6 +851,68 @@ fn const_starts_fn(tokens: &[Token], mut i: usize) -> bool {
     matches!(tokens.get(i).map(|t| &t.kind), Some(TokKind::Ident(w)) if w == "fn")
 }
 
+/// Returns true when `tokens[idx]` starts a Rattle `ghost` declaration (`ghost {`, `ghost Name: {`, or `ghost Name = {`).
+fn starts_ghost_decl(tokens: &[Token], idx: usize) -> bool {
+    match tokens.get(idx + 1).map(|t| &t.kind) {
+        Some(TokKind::LBrace) => true,
+        Some(TokKind::Ident(_)) => matches!(
+            tokens.get(idx + 2).map(|t| &t.kind),
+            Some(TokKind::Colon | TokKind::Eq)
+        ),
+        _ => false,
+    }
+}
+
+/// Returns true when the innermost `Match` frame inside the current function is still in its pattern/guard.
+fn in_active_match_pattern(frames: &[BraceFrame]) -> bool {
+    frames
+        .iter()
+        .rev()
+        .take_while(|f| f.kind != BraceKind::FnBody)
+        .any(|f| f.kind == BraceKind::Match && f.in_pattern)
+}
+
+/// Returns true when the scanner is inside any skipped zone where `// mutants:` directives are ignored.
+fn is_skipped_zone(
+    frames: &[BraceFrame],
+    skip_item_active: bool,
+    in_decl_semi: bool,
+    fn_sig_active: bool,
+    in_decl_header: bool,
+    in_where: bool,
+    in_let_type: bool,
+    skip_macro_active: bool,
+    in_pub_vis: bool,
+    pending_cfg_test: bool,
+    turbofish_active: bool,
+    in_match_pattern: bool,
+) -> bool {
+    let top_kind = frames.last().map(|f| f.kind);
+    skip_item_active
+        || frames.iter().any(|f| f.skipped_inner)
+        || in_decl_semi
+        || fn_sig_active
+        || in_decl_header
+        || in_where
+        || in_let_type
+        || skip_macro_active
+        || in_pub_vis
+        || pending_cfg_test
+        || turbofish_active
+        || in_match_pattern
+        || matches!(
+            top_kind,
+            Some(
+                BraceKind::ExternBlock
+                    | BraceKind::TypeDef
+                    | BraceKind::DeclSkip
+                    | BraceKind::ContractSkip
+                    | BraceKind::ClosureContractSkip
+                    | BraceKind::GhostSkip
+            )
+        )
+}
+
 /// Returns true when `tokens[idx]` starts a Rattle contract clause matching `at_clause` in `parser/types.rt`.
 fn starts_contract_clause(tokens: &[Token], idx: usize) -> bool {
     let Some(TokKind::Ident(word)) = tokens.get(idx).map(|t| &t.kind) else {
@@ -945,10 +1064,10 @@ fn mark_fn_active(frames: &mut [BraceFrame]) {
     }
 }
 
-/// Pops a brace frame and records `empty_fn_bodies` if a finished `FnBody` had no active tokens.
+/// Pops a brace frame and records `empty_fn_bodies` if a live `FnBody` had no active tokens.
 fn pop_frame(frames: &mut Vec<BraceFrame>, report: &mut ScanReport) -> Option<BraceFrame> {
     let popped = frames.pop()?;
-    if popped.kind == BraceKind::FnBody && !popped.has_active_token {
+    if popped.kind == BraceKind::FnBody && !popped.has_active_token && !popped.skipped_inner {
         report.empty_fn_bodies += 1;
     }
     Some(popped)
@@ -1016,26 +1135,21 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
             break;
         }
 
-        let top_kind = frames.last().map(|f| f.kind);
         let top_skipped_mod = frames.iter().any(|f| f.skipped_inner);
-        let currently_skipped = skip_item.is_some()
-            || top_skipped_mod
-            || in_decl_semi
-            || fn_sig.is_some()
-            || in_decl_header
-            || in_where
-            || in_let_type
-            || skip_macro_depth.is_some()
-            || matches!(
-                top_kind,
-                Some(
-                    BraceKind::ExternBlock
-                        | BraceKind::TypeDef
-                        | BraceKind::DeclSkip
-                        | BraceKind::ContractSkip
-                        | BraceKind::GhostSkip
-                )
-            );
+        let currently_skipped = is_skipped_zone(
+            &frames,
+            skip_item.is_some(),
+            in_decl_semi,
+            fn_sig.is_some(),
+            in_decl_header,
+            in_where,
+            in_let_type,
+            skip_macro_depth.is_some(),
+            in_pub_vis,
+            pending_cfg_test,
+            turbofish_depth > 0,
+            in_active_match_pattern(&frames),
+        );
 
         // Evaluate directives positioned right before `tok` using the live skip state.
         while dir_idx < directives.len() && directives[dir_idx].token_pos <= idx {
@@ -1086,13 +1200,24 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
             let at_base = frames.len() == sk.brace_base
                 && paren_depth == sk.paren_base
                 && bracket_depth == sk.bracket_base;
-            if sk.target_pending && at_base {
+            if sk.target_pending && !sk.in_pub_vis && at_base {
                 if let TokKind::Ident(word) = &tok.kind {
-                    if matches!(word.as_str(), "pub" | "unsafe" | "async" | "extern") {
+                    if word == "pub" {
+                        if let Some(item) = skip_item.as_mut() {
+                            item.after_pub = true;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(word.as_str(), "unsafe" | "async" | "extern") {
+                        if let Some(item) = skip_item.as_mut() {
+                            item.after_pub = false;
+                        }
                         idx += 1;
                         continue;
                     }
                     if let Some(item) = skip_item.as_mut() {
+                        item.after_pub = false;
                         item.target_pending = false;
                         if word == "fn" {
                             item.mode = SkipMode::FnItem;
@@ -1130,14 +1255,21 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                             item.mode = SkipMode::FieldOrArm;
                         }
                     }
+                } else if tok.kind == TokKind::LParen && sk.after_pub {
+                    // Keep `target_pending` across `pub(crate)` / `pub(super)` / `pub(in path)`.
+                    if let Some(item) = skip_item.as_mut() {
+                        item.after_pub = false;
+                        item.in_pub_vis = true;
+                    }
                 } else if !matches!(tok.kind, TokKind::Attr { .. } | TokKind::Literal) {
                     if let Some(item) = skip_item.as_mut() {
+                        item.after_pub = false;
                         item.target_pending = false;
                     }
                 }
-            } else if sk.mode == SkipMode::FnItem && at_base && !sk.body_brace {
+            } else if sk.mode == SkipMode::FnItem && frames.len() == sk.brace_base && !sk.body_brace {
                 let event = if let Some(item) = skip_item.as_mut() {
-                    item.fn_sig.step(&tokens, idx, paren_depth, bracket_depth)
+                    item.fn_sig.step(&tokens, bytes, idx, paren_depth, bracket_depth)
                 } else {
                     FnSigEvent::Continue
                 };
@@ -1223,6 +1355,11 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                         skip_item = None;
                     } else {
                         paren_depth = paren_depth.saturating_sub(1);
+                        if let Some(item) = skip_item.as_mut() {
+                            if item.in_pub_vis && paren_depth == sk.paren_base {
+                                item.in_pub_vis = false;
+                            }
+                        }
                         idx += 1;
                         continue;
                     }
@@ -1314,6 +1451,8 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                         body_brace: false,
                         fn_sig: FnSigTracker::new(paren_depth, bracket_depth),
                         target_pending: false,
+                        after_pub: false,
+                        in_pub_vis: false,
                     });
                     idx += 1;
                     continue;
@@ -1376,6 +1515,8 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                 body_brace: false,
                 fn_sig: FnSigTracker::new(paren_depth, bracket_depth),
                 target_pending: !is_field_or_arm,
+                after_pub: false,
+                in_pub_vis: false,
             });
             continue;
         }
@@ -1490,7 +1631,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                     pending_fn_name = Some(name.clone());
                 }
             }
-            let event = sig.step(&tokens, idx, paren_depth, bracket_depth);
+            let event = sig.step(&tokens, bytes, idx, paren_depth, bracket_depth);
             match tok.kind {
                 TokKind::LParen => paren_depth += 1,
                 TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
@@ -1806,7 +1947,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
             if pending_extern && word == "fn" {
                 pending_extern = false;
             }
-            if word == "ghost" && (at_stmt_or_item_start || matches!(next.map(|t| &t.kind), Some(TokKind::LBrace))) {
+            if word == "ghost" && at_stmt_or_item_start && starts_ghost_decl(&tokens, idx) {
                 pending_ghost = true;
                 in_decl_semi = true;
                 decl_brace_base = frames.len();
@@ -2063,11 +2204,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
 
         // Only emit mutations inside an `fn` body and outside `match`-arm patterns.
         let enclosing_fn = frames.last().and_then(|f| f.enclosing_fn.clone());
-        let in_match_pattern = frames
-            .iter()
-            .rev()
-            .take_while(|f| f.kind != BraceKind::FnBody)
-            .any(|f| f.kind == BraceKind::Match && f.in_pattern);
+        let in_match_pattern = in_active_match_pattern(&frames);
         if enclosing_fn.is_some() && !in_match_pattern && !pending_type_def {
             let in_let_chain = let_chain_cond == Some((frames.len(), paren_depth, bracket_depth))
                 || (tok.kind == TokKind::AndAnd && has_let_ahead_in_cond(&tokens, idx + 1));
@@ -2094,14 +2231,20 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
     }
 
     // Handle trailing directives after the last token only when not inside a skipped zone.
-    let trailing_skipped = skip_item.is_some()
-        || frames.iter().any(|f| f.skipped_inner)
-        || in_decl_semi
-        || fn_sig.is_some()
-        || in_decl_header
-        || in_where
-        || in_let_type
-        || skip_macro_depth.is_some();
+    let trailing_skipped = is_skipped_zone(
+        &frames,
+        skip_item.is_some(),
+        in_decl_semi,
+        fn_sig.is_some(),
+        in_decl_header,
+        in_where,
+        in_let_type,
+        skip_macro_depth.is_some(),
+        in_pub_vis,
+        pending_cfg_test,
+        turbofish_depth > 0,
+        in_active_match_pattern(&frames),
+    );
     while dir_idx < directives.len() {
         let dir = &directives[dir_idx];
         if !trailing_skipped && !report.truncated_depth {

@@ -663,3 +663,88 @@ fn clause_words_as_values(a: bool, b: bool, c: bool, n: u8, canceled: bool, spec
         vec!["==", "&&", "==", "||", "==", "==", "==", "==", "&&", "==", "=="]
     );
 }
+
+#[test]
+fn skips_cfg_test_pub_vis_and_keeps_ghost_values_and_contract_named_types_live() {
+    let src = "\
+fn outer_with_pub_vis_cfg_test(x: usize) -> bool {
+    #[cfg(test)]
+    pub(crate) fn writes(x: usize) -> bool
+        requires { x < 10 }
+    {
+        x == 0
+    }
+    #[cfg(test)]
+    pub(crate) const X: bool = S { a: 1 }.a == 1;
+    let _ = writes(x) || X;
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn top_level_writes(x: usize) -> bool
+    requires { x < 10 }
+{
+    x == 0
+}
+
+fn ghost_value(ghost: bool, x: usize) -> bool {
+    ghost { from std.List use [] };
+    ghost Value = { List ℕ };
+    ghost Sized: { Type } = { Nat };
+    if ghost {
+        return x == 1;
+    }
+    ghost && x == 2
+}
+
+fn inner_cfg_test_fn(x: u8) -> bool {
+    #![cfg(test)]
+    x == 1
+}
+
+fn directive_inside_closure_contract(x: u8) -> bool {
+    let _g = || requires { // mutants: ignore bogus: why
+        x == 1
+    } { x == 2 };
+    _g()
+}
+
+fn return_type_named_spec(x: u8) -> spec {
+    x == 1
+}
+
+fn return_type_named_spec_with_contract(x: u8) -> spec
+    requires { x < 9 }
+{
+    x == 2
+}
+
+fn bound_named_always<T>(x: T) -> bool
+where
+    T: Eq + always Foo,
+{
+    x == x
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    assert_eq!(report.empty_fn_bodies, 0);
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("||", Some("outer_with_pub_vis_cfg_test")),
+            ("==", Some("ghost_value")),
+            ("&&", Some("ghost_value")),
+            ("==", Some("ghost_value")),
+            ("==", Some("directive_inside_closure_contract")),
+            ("==", Some("return_type_named_spec")),
+            ("==", Some("return_type_named_spec_with_contract")),
+            ("==", Some("bound_named_always")),
+        ]
+    );
+}

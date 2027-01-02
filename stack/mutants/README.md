@@ -26,9 +26,9 @@ Bare `<` and `>` require ASCII whitespace on both sides and a value-producing pr
 ## Deferred to Later Phases
 
 - Known minor token-scanner edge cases deferred to a follow-up Phase 1 PR (avoiding unbounded ad-hoc parser growth here):
-  - `stack/mutants/src/scan.rt`: malformed `// mutants:` comments inside `g::< ... >()` or match guards are still diagnosed without including `turbofish_depth` / `in_match_pattern` in `currently_skipped`.
-  - `stack/mutants/src/scan.rt`: const-generic braces inside an `impl S<{ 1 == 1 }>` declaration nested inside a function body end header skipping early.
+  - `stack/mutants/src/scan.rt`: const-generic braces inside `impl`/`trait`/`struct`/`where` declarations (both top-level with trailing `where`/trait clauses and nested inside a function body) can end header skipping early.
   - `stack/mutants/src/scan.rt`: a comma-free block match arm (`if`/`else`, `match`, `loop`, `for`, or `while`) immediately before a guarded arm does not restore `in_pattern`.
+  - `stack/mutants/src/lib.rt`: `ScanReport` JSON (`schema_version: 1`) does not yet distinguish skipped contract/`#![cfg(test)]` files from live zero-site scans with an explicit `status` / `skipped_reason` field (follow-up Phase 1 schema addition).
   - `<=` after a cast (`x as usize <= n` mutated to `x as usize < n`, e.g. `stack/compress/src/deflate.rt:126`), which Rust parses as generic arguments.
 - Diff filtering (`--diff` / `--lines` / `--fn`), outcome scorer (`score_bps`, fail-closed thresholds, ratchets), and Markdown reporting (follow-up Phase 1 PRs).
 - Mutant schemata (Phase 2, after measuring speedup on pure crates).
