@@ -136,6 +136,30 @@ class SharedFiles(unittest.TestCase):
         self.assertIsNone(S.changed_crates(TEST_SH, TEST_SH + "echo\n"))
         self.assertIsNone(S.changed_crates(TEST_SH, TEST_SH.replace(row, row + "  $(ls)\n")))
 
+    def test_only_the_changed_names_of_the_host_images_count(self):
+        old = 'set -u\nHOST_IMAGE="rattle_log rattle_tls"\n\nCRATES=()\n'
+        self.assertEqual(S.changed_images(old, old, TEST_SH), set())
+        # The list has names of crates and the answer has their folders.
+        self.assertEqual(S.changed_images(old, old.replace(" rattle_tls", ""), TEST_SH), {"tls"})
+        self.assertEqual(S.changed_images(old.replace(" rattle_tls", ""), old, TEST_SH), {"tls"})
+        self.assertIsNone(S.changed_images(old, old.replace("rattle_log", "rattle_log unknown"), TEST_SH))
+        self.assertIsNone(S.changed_images(old, old.replace(" rattle_tls", "") + "echo\n", TEST_SH))
+        # A name that no crate has, though it is in both.
+        unknown = old.replace("rattle_log", "unknown")
+        self.assertIsNone(S.changed_images(unknown, unknown.replace(" rattle_tls", ""), TEST_SH))
+        # The list moved to the empty line below it, so what stands between may read it too early.
+        self.assertIsNone(S.changed_images(old, 'set -u\n\nHOST_IMAGE="rattle_log rattle_tls"\nCRATES=()\n', TEST_SH))
+        # No list on one side, a second one, or one that the shell would work out.
+        self.assertIsNone(S.changed_images("set -u\nCRATES=()\n", old, TEST_SH))
+        self.assertIsNone(S.changed_images(old, old + 'HOST_IMAGE="rattle_log"\n', TEST_SH))
+        self.assertIsNone(S.changed_images(old, old.replace("rattle_log", "$(ls)"), TEST_SH))
+
+    def test_a_new_host_image_reaches_what_is_built_on_the_crate(self):
+        files = ["stack/log/a.rs", "stack/rattle.sh"]
+        self.assertEqual(S.scope(["stack/rattle.sh"], GRAPH, {"stack/rattle.sh": {"http"}}), {"http", "ws", "server"})
+        self.assertIsNone(S.scope(files, GRAPH, {"stack/rattle.sh": None}))
+        self.assertIsNone(S.scope(files, GRAPH))
+
     def test_a_control_adds_its_crate_and_a_crate_row_adds_its_dependents(self):
         files = ["stack/tls/src/lib.rs", "stack/controls.py", "stack/test.sh"]
         self.assertEqual(S.scope(files, GRAPH, {"stack/controls.py": {"http"}, "stack/test.sh": set()}), {"tls", "http"})
@@ -146,14 +170,16 @@ class SharedFiles(unittest.TestCase):
 
     def test_a_base_that_cannot_be_read_runs_everything(self):
         with mock.patch("sys.stderr"):
-            found = S.compare("no-such-commit", ["stack/controls.py", "stack/test.sh", "stack/log/a.rs"])
-        self.assertEqual(found, {"stack/controls.py": None, "stack/test.sh": None})
+            found = S.compare("no-such-commit", ["stack/controls.py", "stack/test.sh", "stack/rattle.sh", "stack/log/a.rs"])
+        self.assertEqual(found, {"stack/controls.py": None, "stack/test.sh": None, "stack/rattle.sh": None})
 
     def test_the_real_files_can_be_compared(self):
         controls = (ROOT / "stack/controls.py").read_text(encoding="utf-8")
         self.assertEqual(S.changed_controls(controls, controls), set())
         test_sh = (ROOT / "stack/test.sh").read_text(encoding="utf-8")
         self.assertEqual(S.changed_crates(test_sh, test_sh), set())
+        rattle_sh = (ROOT / "stack/rattle.sh").read_text(encoding="utf-8")
+        self.assertEqual(S.changed_images(rattle_sh, rattle_sh.replace(" linux\"\n", "\"\n"), test_sh), {"linux"})
 
     def test_no_crate_reads_what_no_control_can_notice(self):
         self.assertEqual(S.scope(["stack/cargo-rattle/cargo-rattle", "stack/db-proofs/BUILD.bazel", "stack/README.md"], GRAPH), set())

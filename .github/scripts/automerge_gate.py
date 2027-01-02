@@ -24,6 +24,7 @@ list, which truncates) and never runs anything from the PR.
 
 Usage: automerge_gate.py --explain   (print every reason code and its words)
 """
+import ast
 import collections
 import fnmatch
 import re
@@ -441,6 +442,17 @@ def removed_lines(f):
     return list((collections.Counter(_lines(old)) - collections.Counter(_lines(f.get("text") or ""))).elements())
 
 
+def loses_a_row(f):
+    """Whether a row of a crate's list of planted bugs is gone or changed. Both texts are read as stack/controls.py
+    reads them; a text that it could not read counts as a loss."""
+    old = f["old"].decode("utf-8", "replace") if f.get("old") is not None else ""
+    try:
+        before, after = (collections.Counter(map(repr, ast.literal_eval(f"[\n{text}\n]"))) for text in (old, f.get("text") or ""))
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        return True
+    return bool(before - after)
+
+
 def changed_line_count(f):
     return len(added_lines(f)) + len(removed_lines(f))
 
@@ -592,7 +604,7 @@ def file_reasons(f, ctx):
                 out.add("link")
         if not is_md and AXIOM.search(line):
             out.add("axiom")
-    if (path in SHARED_LISTS or OWN_LIST.fullmatch(path)) and removed_lines(f):
+    if loses_a_row(f) if OWN_LIST.fullmatch(path) else path in SHARED_LISTS and removed_lines(f):
         out.add("list")
     if path.endswith((".rs", ".rt")) and any(UNSAFE.search(line) for line in added_lines(f) + removed_lines(f)):
         out.add("unsafe")

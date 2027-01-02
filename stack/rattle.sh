@@ -103,6 +103,10 @@ if [ -e /usr/bin/rpm ]; then
 fi
 # ---------------------------------------------------------------------------------------------------------
 
+# The crates that need a host image under every program built on them: cpu, gpu, vulkan and foreign_gtk for dlopen, dlsym
+# and indirect calls of what they open, and linux for its calls of the C library. .github/scripts/stack_scope.py compares
+# this line, so that a new name runs the controls of that crate and of what is built on it, and not those of every crate.
+HOST_IMAGE="cpu gpu vulkan foreign_gtk linux"
 # folder:crate_name:dependencies (comma separated crate names), in build order: the list of test.sh
 CRATES=()
 while IFS=: read -r folder name deps; do CRATES+=("$folder:$name:$deps"); done < <(sed -n '/^CRATES=(/,/^)/p' test.sh | grep '"' | tr -d ' "')
@@ -217,11 +221,9 @@ link_program() {
   "$rattle" bodies "${common[@]}" --output "$into/$name.rtb" --export-output "$into/$name.rtg" "${opts[@]}" "$root" &&
   "$rattle" object "${common[@]}" --output "$into/$name.rto" "$into/$name.rtb" "${exports[@]}" || return
   objects+=("$into/$name.rto")
-  # Programs using cpu, gpu, vulkan, foreign_gtk or linux need a host image, for dlopen, dlsym and indirect calls of what
-  # they open, and for the C library's calls that linux makes.
-  local image=()
-  if [[ "$seen " == *" cpu "* || "$seen " == *" gpu "* || "$seen " == *" vulkan "* || "$seen " == *" foreign_gtk "* ||
-        "$seen " == *" linux "* ]]; then
+  local image=() hosted=
+  for dep in $HOST_IMAGE; do [[ "$seen " == *" $dep "* ]] && hosted=1; done
+  if [ -n "$hosted" ]; then
     "$rattle" imports "${common[@]}" --output "$into/$name.o" "${objects[@]}" || return
     "${CC:-cc}" "$into/$name.o" -pthread -ldl -o "$into/$name.image" || return
     image=(--image "$into/$name.image")
