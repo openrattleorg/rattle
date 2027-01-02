@@ -45,6 +45,7 @@ const K512: [u64; 80] = [
     0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
 ];
 
+#[total]
 fn compress512(h: &mut [u64; 8], block: &[u8])
     requires { length block.now ≡ 128 }
     ensures { h.new ≡ specs.compress h.old block.now }
@@ -86,6 +87,7 @@ fn compress512(h: &mut [u64; 8], block: &[u8])
 }
 
 /// SHA-512 of `msg` (FIPS 180-4).
+#[total]
 pub fn sha512(msg: &[u8]) -> [u8; 64]
     ensures { result ≡ specs.sha512 msg.now }
 {
@@ -93,6 +95,7 @@ pub fn sha512(msg: &[u8]) -> [u8; 64]
 }
 
 /// SHA-384 of `msg` (FIPS 180-4): SHA-512 from other starting values, the first 48 bytes.
+#[total]
 pub fn sha384(msg: &[u8]) -> [u8; 48]
     ensures { result ≡ specs.sha384 msg.now }
 {
@@ -102,6 +105,7 @@ pub fn sha384(msg: &[u8]) -> [u8; 48]
     out
 }
 
+#[total]
 fn hash512(start: [u64; 8], msg: &[u8]) -> [u8; 64]
     ensures { result ≡ specs.hash start msg.now }
 {
@@ -122,6 +126,7 @@ struct State512 {
 }
 
 impl State512 {
+    #[total]
     fn new(start: [u64; 8]) -> Self
         ensures { specs.Holds start result.state result.buf result.used result.len [] }
     {
@@ -133,6 +138,8 @@ impl State512 {
             (H m : List ℕ) → specs.Holds H self.old.state self.old.buf self.old.used self.old.len m
             → specs.Holds H self.new.state self.new.buf self.new.used self.new.len (m ++ data.now)
         }
+        total_if { ⊤ }
+        panics_only_if { (128 < self.old.used) ⊎ (2 ^ 128 ≤ self.old.len + length data.now) }
     {
         self.len += data.len() as u128;
         if self.used > 0 {
@@ -159,6 +166,8 @@ impl State512 {
         ensures {
             (H m : List ℕ) → specs.Holds H self.state self.buf self.used self.len m → result ≡ specs.hash H m
         }
+        total_if { ⊤ }
+        panics_only_if { (128 ≤ self.used) ⊎ (2 ^ 125 ≤ self.len) }
     {
         let bitlen = self.len * 8;
         self.buf[self.used] = 0x80;
@@ -185,6 +194,7 @@ impl State512 {
 pub struct Sha512(State512);
 
 impl Sha512 {
+    #[total]
     pub fn new() -> Self
         ensures { specs.Holds specs.H0_512 result.field-0.state result.field-0.buf result.field-0.used result.field-0.len [] }
     {
@@ -196,6 +206,8 @@ impl Sha512 {
             (m : List ℕ) → specs.Holds specs.H0_512 self.old.field-0.state self.old.field-0.buf self.old.field-0.used self.old.field-0.len m
             → specs.Holds specs.H0_512 self.new.field-0.state self.new.field-0.buf self.new.field-0.used self.new.field-0.len (m ++ data.now)
         }
+        total_if { ⊤ }
+        panics_only_if { (128 < self.old.field-0.used) ⊎ (2 ^ 128 ≤ self.old.field-0.len + length data.now) }
     {
         self.0.update(data);
     }
@@ -205,12 +217,15 @@ impl Sha512 {
             (m : List ℕ) → specs.Holds specs.H0_512 self.field-0.state self.field-0.buf self.field-0.used self.field-0.len m
             → result ≡ specs.sha512 m
         }
+        total_if { ⊤ }
+        panics_only_if { (128 ≤ self.field-0.used) ⊎ (2 ^ 125 ≤ self.field-0.len) }
     {
         self.0.finish()
     }
 }
 
 impl Default for Sha512 {
+    #[total]
     fn default() -> Self { Self::new() }
 }
 
@@ -220,6 +235,7 @@ impl Default for Sha512 {
 pub struct Sha384(State512);
 
 impl Sha384 {
+    #[total]
     pub fn new() -> Self
         ensures { specs.Holds specs.H0_384 result.field-0.state result.field-0.buf result.field-0.used result.field-0.len [] }
     {
@@ -231,6 +247,8 @@ impl Sha384 {
             (m : List ℕ) → specs.Holds specs.H0_384 self.old.field-0.state self.old.field-0.buf self.old.field-0.used self.old.field-0.len m
             → specs.Holds specs.H0_384 self.new.field-0.state self.new.field-0.buf self.new.field-0.used self.new.field-0.len (m ++ data.now)
         }
+        total_if { ⊤ }
+        panics_only_if { (128 < self.old.field-0.used) ⊎ (2 ^ 128 ≤ self.old.field-0.len + length data.now) }
     {
         self.0.update(data);
     }
@@ -240,6 +258,8 @@ impl Sha384 {
             (m : List ℕ) → specs.Holds specs.H0_384 self.field-0.state self.field-0.buf self.field-0.used self.field-0.len m
             → result ≡ specs.sha384 m
         }
+        total_if { ⊤ }
+        panics_only_if { (128 ≤ self.field-0.used) ⊎ (2 ^ 125 ≤ self.field-0.len) }
     {
         let full = self.0.finish();
         let mut out = [0u8; 48];
@@ -249,5 +269,6 @@ impl Sha384 {
 }
 
 impl Default for Sha384 {
+    #[total]
     fn default() -> Self { Self::new() }
 }

@@ -1,0 +1,48 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from std.List use [], ◌++◌
+from std.Path use ◌≡◌
+from Rattle.gcm.crate.given use gcm-impl-Gcm-C-apply_keystream-given, gcm-impl-Gcm-C-tag-given, ghash-impl-GHash-update_padded-given
+from Rattle.gcm.crate.proofs.Stream use Ok, ks
+from Rattle.gcm.specs use ghash_run, xor_bytes, zero_pad
+from native.List use drop, length, take
+
+-- `update_padded`: after the blocks before `i`, the state is that of the same number of blocks of the padded data.
+abbrev pub ghash-impl-GHash-update_padded {𝓁} : ghash-impl-GHash-update_padded-given {𝓁, _}
+ghash-impl-GHash-update_padded = record {
+  loop-data-measure = λ now. length now.args.data - now.i;
+  loop-data = λ now. (now.i % 16 ≡ 0) × (now.i ≤ length now.args.data.now)
+    × (now.self.old ≡ (now.args.self.old.0, ghash_run now.args.self.old.0 now.args.self.old.1
+        (now.args.data.now ++ zero_pad now.args.data.now) (now.i / 16)));
+}
+
+-- `apply_keystream`: how far the stream has been XORed into `data`.
+abbrev pub gcm-impl-Gcm-C-apply_keystream {𝓁} : (generics : _) → gcm-impl-Gcm-C-apply_keystream-given {𝓁, _} generics
+gcm-impl-Gcm-C-apply_keystream generics = record {
+  loop-i-measure = λ now. length now.data - now.i;
+  loop-k-measure = λ now. 64 - now.k;
+  loop-i = λ now. (now.i % 64 ≡ 0) × (now.i < length now.args.data.old + 64)
+    × (now.counter ≡ (2 + now.i / 16) % 2 ^ 32)
+    × Ok (generics.C-BlockCipher.key now.fields_of-self.aes) now.args.nonce.now 2 (now.i / 16)
+    × (now.data.old ≡ xor_bytes (take now.i now.args.data.old) (ks (generics.C-BlockCipher.key now.fields_of-self.aes) now.args.nonce.now 2 (now.i / 16))
+        ++ drop now.i now.args.data.old);
+  loop-k = λ now. (now.i % 64 ≡ 0) × (now.i < length now.args.data.old) × (now.k ≤ 64) × (now.i + now.k ≤ length now.args.data.old)
+    × Ok (generics.C-BlockCipher.key now.fields_of-self.aes) now.args.nonce.now 2 (now.i / 16)
+    × (now.stream ≡ ks (generics.C-BlockCipher.key now.fields_of-self.aes) now.args.nonce.now (2 + now.i / 16) 4)
+    × Ok (generics.C-BlockCipher.key now.fields_of-self.aes) now.args.nonce.now (2 + now.i / 16) 4
+    × (now.data.old ≡ xor_bytes (take now.i now.args.data.old) (ks (generics.C-BlockCipher.key now.fields_of-self.aes) now.args.nonce.now 2 (now.i / 16))
+        ++ xor_bytes (take now.k (drop now.i now.args.data.old)) now.stream ++ drop (now.i + now.k) now.args.data.old);
+}
+
+-- `tag`: the first `j` bytes of the GHASH result are XORed with those of the mask.
+abbrev pub gcm-impl-Gcm-C-tag {𝓁} : (generics : _) → gcm-impl-Gcm-C-tag-given {𝓁, _} generics
+gcm-impl-Gcm-C-tag generics = record {
+  loop-j-measure = λ now. 16 - now.j;
+  loop-j = λ now. (now.j ≤ 16)
+    × (now.tag ≡ ([] ++ xor_bytes (take now.j (drop 0 now.tag-initial)) now.mask) ++ drop (0 + now.j) now.tag-initial);
+}

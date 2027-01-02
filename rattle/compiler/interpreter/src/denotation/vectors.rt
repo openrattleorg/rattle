@@ -548,6 +548,8 @@ impl Evaluator<'_> {
         Ok(wrapped(IntTy::U64, bits))
     }
 
+    /// Builds a SIMD vector from an array's elements, keeping the array's lane type.
+    /// The source must be an array value; returns `WrongType` otherwise.
     fn from_array<level l>(&mut self, context: &Context, source: Operand) -> Result<Value, Outcome>
         logic l
         requires { (Suits {l}) self.old.types context.now }
@@ -564,6 +566,7 @@ impl Evaluator<'_> {
         Err(Outcome::Faulted(Fault::WrongType))
     }
 
+    /// Converts a SIMD vector into an array with the same lane type and element count.
     fn to_array<level l>(&mut self, context: &Context, source: Operand) -> Result<Value, Outcome>
         logic l
         requires { (Suits {l}) self.old.types context.now }
@@ -575,6 +578,8 @@ impl Evaluator<'_> {
         Ok(Value::Aggregate(ty, 0, values, 0, held))
     }
 
+    /// Reinterprets a SIMD vector's bytes as another SIMD type of the same size.
+    /// The destination type must be a SIMD type; `transmute` checks that the sizes match.
     fn reinterpret<level l>(
         &mut self,
         context: &Context,
@@ -629,6 +634,8 @@ impl Evaluator<'_> {
         Ok(Some(TypedPointer::new(pointer.offset_by(offset)?, lane.ty)))
     }
 
+    /// Loads one lane from memory, or returns `fallback` when the lane is masked off.
+    /// For contiguous loads `addresses` is the base pointer; for gathers it holds per-lane pointers.
     fn load_lane<level l>(
         &mut self,
         context: &Context,
@@ -648,6 +655,8 @@ impl Evaluator<'_> {
         }
     }
 
+    /// Stores each active lane of a vector to memory and skips lanes the mask disables.
+    /// For contiguous stores `addresses` is the base pointer; for scatters it holds per-lane pointers.
     fn store_lanes<level l>(
         &mut self,
         context: &Context,
@@ -678,6 +687,7 @@ impl Evaluator<'_> {
 
     // Steps that processors have instructions for.
 
+    /// Reads each lane as a number of type `ty` (`as_number`) and keeps its low 32 bits.
     fn read_numbers<level l>(
         &mut self,
         context: &Context,
@@ -696,6 +706,7 @@ impl Evaluator<'_> {
         Ok(numbers)
     }
 
+    /// Builds a SIMD vector of `u32` lanes from the given words, in order.
     fn just_words<level l>(&mut self, words: &[u32]) -> Result<Value, Outcome>
         logic l
         ensures { (Gives {l}) self.old.types self.new.types (Fits {l}) result }
@@ -710,6 +721,8 @@ impl Evaluator<'_> {
         Ok(Value::Aggregate(ty, 0, lanes, 0, words.len() as u64))
     }
 
+    /// Runs four SHA-256 rounds on an 8-word state and four sums, returning the updated 8-word state.
+    /// Each sum is a schedule word plus its round constant; returns `WrongType` if the inputs are not 8 and 4 words.
     fn sha256_rounds<level l>(
         &mut self,
         context: &Context,
@@ -725,6 +738,8 @@ impl Evaluator<'_> {
         self.just_words(&sha256::rounds(&state, &sums).ok_or(Fault::WrongType)?)
     }
 
+    /// Expands 16 SHA-256 message words into the next four schedule words as a `u32` vector.
+    /// Returns `WrongType` if the input is not exactly 16 `u32` words.
     fn sha256_schedule<level l>(
         &mut self,
         context: &Context,

@@ -1,0 +1,176 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! A horizontal menu bar: one row of names, each over a menu of actions.
+//! The bar moves between menus; each menu handles its own items.
+//! See the [ARIA menubar pattern](https://www.w3.org/WAI/ARIA/apg/patterns/menubar/).
+
+use crate::menu::Menu;
+use crate::part::Part;
+use crate::roving::{step_by, Orientation};
+use crate::{Key, Target};
+use ui::element::{BuildError, Element};
+
+/// The renderer's focus, or where to move it. Both indices start at zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Menu(usize),
+    Item { menu: usize, item: usize },
+}
+
+/// The result of a key or click. `chose` is a (menu, item) pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    pub focus: Option<Focus>,
+    pub chose: Option<(usize, usize)>,
+    /// Prevent the platform's default key action.
+    pub handled: bool,
+}
+
+/// A named, horizontal row of menus with at most one open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Menubar {
+    menus: Vec<(String, Menu)>,
+    current: usize,
+}
+
+impl Menubar {
+    /// Each menu has a title and an ordered slice of (label, disabled) items.
+    /// Use a unique `id` with no whitespace as the prefix for its element IDs.
+    pub fn new(id: &str, menus: &[(&str, &[(&str, bool)])]) -> Menubar {
+        let menus = menus.iter().enumerate().map(|(at, (title, items))| {
+            (title.to_string(), Menu::for_bar(&format!("{id}-menu-{at}"), items))
+        }).collect();
+        Menubar { menus, current: 0 }
+    }
+
+    /// The open menu, if any.
+    pub fn open(&self) -> Option<usize> {
+        self.menus.get(self.current).filter(|(_, menu)| menu.is_open()).map(|_| self.current)
+    }
+
+    /// Close the menu when focus moves outside or a click lands elsewhere.
+    pub fn leave(&mut self) {
+        if let Some((_, menu)) = self.menus.get_mut(self.current) {
+            menu.close();
+        }
+    }
+
+    /// Toggle a menu when its title is activated by a click.
+    pub fn click_menu(&mut self, at: usize) -> Reply {
+        if at >= self.menus.len() {
+            return Reply::default();
+        }
+        let close = self.open() == Some(at);
+        self.move_to(at, !close, false)
+    }
+
+    /// Choose an item by click. Ignore invalid, disabled or stale targets.
+    pub fn click_item(&mut self, menu: usize, item: usize) -> Reply {
+        if self.open() != Some(menu) {
+            return Reply::default();
+        }
+        let list = &mut self.menus[menu].1;
+        list.focus_item(item);
+        let reply = list.click(item);
+        item_reply(menu, reply, false)
+    }
+
+    /// Apply a key at the actual focused title or item. A stale item has no
+    /// effect. Tab and Shift+Tab leave focus to the renderer. Call `leave`
+    /// when focus goes outside the bar.
+    pub fn key(&mut self, from: Focus, key: Key) -> Reply {
+        let at = match from {
+            Focus::Menu(at) if at < self.menus.len() => at,
+            Focus::Item { menu, item } if self.open() == Some(menu) && self.menus[menu].1.focus_item(item) => menu,
+            _ => return Reply::default(),
+        };
+        let open = self.open();
+        if matches!(key, Key::Tab | Key::BackTab) {
+            // A title can receive focus without opening its menu, for
+            // example when a mouse click is cancelled. Give it the stop.
+            if matches!(from, Focus::Menu(_)) && (at != self.current || self.menus[at].1.active().is_some()) {
+                self.leave();
+                self.current = at;
+            }
+            // The focused item must stay in the Tab order until focus moves.
+            return Reply::default();
+        }
+        let across = matches!(key, Key::Left | Key::Right);
+        if across || (matches!(from, Focus::Menu(_)) && matches!(key, Key::Home | Key::End)) {
+            if let Some(next) = step_by(self.menus.len(), at, key, Orientation::Horizontal, true, |_| false) {
+                return self.move_to(next, across && open.is_some(), false);
+            }
+        }
+        match from {
+            Focus::Menu(_) => match key {
+                Key::Down | Key::Enter | Key::Space => self.move_to(at, true, false),
+                Key::Up => self.move_to(at, true, true),
+                Key::Escape => match open {
+                    Some(menu) => self.move_to(menu, false, false),
+                    None => Reply::default(),
+                },
+                _ => Reply::default(),
+            },
+            Focus::Item { .. } => {
+                let reply = self.menus[at].1.key(key);
+                let handled = matches!(key, Key::Up | Key::Down | Key::Home | Key::End | Key::Escape | Key::Enter | Key::Space)
+                    || reply.focus.is_some();
+                item_reply(at, reply, handled)
+            }
+        }
+    }
+
+    /// Leave the old menu and focus a title or a newly opened item.
+    fn move_to(&mut self, at: usize, open: bool, last: bool) -> Reply {
+        self.leave();
+        self.current = at;
+        let mut reply = Reply { focus: Some(Focus::Menu(at)), handled: true, ..Reply::default() };
+        if open {
+            let menu = &mut self.menus[at].1;
+            let opened = if last { menu.open_last() } else { menu.open_first() };
+            if let Some(Target::Item(item)) = opened.focus {
+                reply.focus = Some(Focus::Item { menu: at, item });
+            }
+        }
+        reply
+    }
+
+    /// The bar named `label`, with each popup immediately after its title.
+    /// The active popup item is the only Tab stop while it has focus;
+    /// otherwise the current title is the only stop.
+    pub fn view(&self, label: &str) -> Result<Element, BuildError> {
+        let menus = self.menus.iter().enumerate().map(|(at, (title, menu))| {
+            let title_id = menu.button_id();
+            let stop = at == self.current && menu.active().is_none();
+            Part::new("li", "entry")
+                .attr("role", "none")
+                .child(
+                    menu.trigger(&title_id, title)
+                        .attr("role", "menuitem")
+                        .attr("tabindex", if stop { "0" } else { "-1" })
+                        .build(),
+                )
+                .child(menu.list("aria-labelledby", &title_id).build())
+                .build()
+        });
+        Part::new("ul", "menubar")
+            .attr("role", "menubar")
+            .attr("aria-label", label)
+            .children(menus)
+            .build()
+    }
+}
+
+/// Give a reply from one menu the menu's index in the bar.
+fn item_reply(menu: usize, reply: crate::Reply, handled: bool) -> Reply {
+    Reply {
+        focus: reply.focus.map(|target| match target {
+            Target::Trigger => Focus::Menu(menu),
+            Target::Item(item) => Focus::Item { menu, item },
+        }),
+        chose: reply.chose.map(|item| (menu, item)),
+        handled,
+    }
+}

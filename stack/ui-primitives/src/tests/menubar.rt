@@ -1,0 +1,226 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+use super::{attr, node, text, with_role};
+use crate::menubar::{Focus, Menubar, Reply};
+use crate::Key;
+use ui::a11y::{focus_order, next_focus, Role};
+
+const FILE: &[(&str, bool)] = &[("New", false), ("Print", true), ("Quit", false)];
+const EDIT: &[(&str, bool)] = &[("Cut", false), ("Copy", false)];
+
+fn bar() -> Menubar {
+    Menubar::new("editor", &[("File", FILE), ("Edit", EDIT)])
+}
+
+fn item(menu: usize, item: usize) -> Focus {
+    Focus::Item { menu, item }
+}
+
+#[test]
+fn horizontal_arrows_wrap_and_switch_the_open_menu() {
+    let mut bar = Menubar::new("editor", &[("File", FILE), ("Edit", EDIT), ("View", EDIT)]);
+    let file = Focus::Menu(0);
+    let edit = Focus::Menu(1);
+    let view = Focus::Menu(2);
+    assert_eq!(bar.key(file, Key::Left), Reply { focus: Some(view), chose: None, handled: true });
+    assert_eq!(bar.open(), None);
+    assert_eq!(bar.key(view, Key::Right).focus, Some(file), "wrap while closed");
+    assert_eq!(bar.key(file, Key::Right).focus, Some(edit));
+    assert_eq!(bar.key(file, Key::Down), Reply { focus: Some(item(0, 0)), chose: None, handled: true });
+    assert_eq!(bar.open(), Some(0));
+    assert_eq!(
+        bar.key(item(0, 0), Key::Right), Reply { focus: Some(item(1, 0)), chose: None, handled: true }
+    );
+    assert_eq!(bar.open(), Some(1));
+    let view = bar.view("Editor commands").unwrap();
+    let shown = with_role(&view, Role::Menu);
+    assert_eq!(shown.iter().map(|menu| menu.name.as_str()).collect::<Vec<_>>(), ["Edit"]);
+    assert_eq!(bar.key(item(1, 0), Key::Left).focus, Some(item(0, 0)));
+    assert_eq!(bar.open(), Some(0));
+    assert_eq!(bar.key(item(0, 0), Key::Left).focus, Some(item(2, 0)), "wrap while open");
+    assert_eq!(bar.open(), Some(2));
+}
+
+#[test]
+fn up_and_down_open_at_opposite_ends_and_the_menu_moves_its_items() {
+    let mut bar = bar();
+    let file = Focus::Menu(0);
+    assert_eq!(bar.key(file, Key::Up).focus, Some(item(0, 2)));
+    assert_eq!(bar.key(item(0, 2), Key::Down).focus, Some(item(0, 0)), "wrap inside File");
+    assert_eq!(bar.key(item(0, 0), Key::End).focus, Some(item(0, 2)));
+    assert_eq!(bar.key(item(0, 2), Key::Home).focus, Some(item(0, 0)));
+    assert_eq!(bar.key(item(0, 0), Key::Char('q')).focus, Some(item(0, 2)));
+    let chosen = bar.key(item(0, 2), Key::Enter);
+    assert_eq!(chosen, Reply { focus: Some(file), chose: Some((0, 2)), handled: true });
+    assert_eq!(bar.open(), None);
+    assert_eq!(bar.key(file, Key::Down).focus, Some(item(0, 0)));
+}
+
+#[test]
+fn escape_restores_the_title() {
+    let mut bar = bar();
+    let edit = Focus::Menu(1);
+    assert_eq!(bar.key(edit, Key::Enter).focus, Some(item(1, 0)));
+    let close = bar.key(item(1, 0), Key::Escape);
+    assert_eq!(close, Reply { focus: Some(edit), chose: None, handled: true });
+    assert_eq!(bar.open(), None);
+}
+
+#[test]
+fn tab_from_a_popup_uses_neighboring_controls() {
+    for (key, backwards, wanted) in [(Key::Tab, false, 3), (Key::BackTab, true, 1)] {
+        let mut bar = bar();
+        let file = Focus::Menu(0);
+        assert_eq!(bar.key(file, Key::Down).focus, Some(item(0, 0)));
+        assert_eq!(bar.key(item(0, 0), Key::Down).focus, Some(item(0, 1)));
+        assert_eq!(bar.key(item(0, 1), key), Reply::default());
+        let button = |label| node("button", &[], vec![text(label)]);
+        let page = node("div", &[], vec![
+            button("First"),
+            button("Before"),
+            bar.view("Editor commands").unwrap(),
+            button("After"),
+            button("Last"),
+        ]);
+        let items = with_role(&page, Role::MenuItem);
+        assert_eq!(items[2].name, "Print");
+        assert!(items[2].states.disabled, "a disabled command can still anchor focus");
+        let active = &items[2].path;
+        let order = focus_order(&page);
+        assert_eq!(order, [vec![0], vec![1], active.clone(), vec![3], vec![4]]);
+        assert_eq!(next_focus(&order, Some(active), backwards), Some(vec![wanted]));
+        bar.leave(); // App reports focus moving outside after the default action.
+        assert_eq!(bar.open(), None);
+        let view = bar.view("Editor commands").unwrap();
+        let titles = with_role(&view, Role::MenuItem);
+        assert_eq!(focus_order(&view), [titles[0].path.clone()], "Tab re-enters at File");
+    }
+}
+
+#[test]
+fn tab_from_a_title_restores_its_anchor_before_moving_focus() {
+    // Programmatic focus or a cancelled mouse click can focus a title
+    // without activating it. The bar's remembered Tab stop may be elsewhere.
+    for (key, backwards, wanted) in [(Key::Tab, false, 3), (Key::BackTab, true, 1)] {
+        for (opened, title) in [(false, 1), (true, 1), (true, 0)] {
+            let mut bar = bar();
+            if opened {
+                assert_eq!(bar.click_menu(0).focus, Some(item(0, 0)));
+            }
+            assert_eq!(bar.key(Focus::Menu(title), key), Reply::default());
+            assert_eq!(bar.open(), None);
+            let button = |label| node("button", &[], vec![text(label)]);
+            let page = node("div", &[], vec![
+                button("First"),
+                button("Before"),
+                bar.view("Editor commands").unwrap(),
+                button("After"),
+                button("Last"),
+            ]);
+            assert!(with_role(&page, Role::Menu).is_empty(), "the old popup is closed");
+            let titles = with_role(&page, Role::MenuItem);
+            let active = &titles[title].path;
+            let order = focus_order(&page);
+            assert_eq!(order, [vec![0], vec![1], active.clone(), vec![3], vec![4]]);
+            assert_eq!(next_focus(&order, Some(active), backwards), Some(vec![wanted]));
+        }
+    }
+}
+
+#[test]
+fn title_keys_and_clicks_keep_the_bar_state_in_step() {
+    let mut bar = Menubar::new("editor", &[("Empty", &[]), ("File", FILE), ("Edit", EDIT)]);
+    let empty = Focus::Menu(0);
+    let file = Focus::Menu(1);
+    let edit = Focus::Menu(2);
+    assert_eq!(bar.key(file, Key::Home), Reply { focus: Some(empty), chose: None, handled: true });
+    assert_eq!(bar.key(file, Key::End), Reply { focus: Some(edit), chose: None, handled: true });
+    assert_eq!(bar.click_menu(0).focus, Some(empty), "an empty menu leaves focus on its title");
+    for key in [Key::Tab, Key::BackTab] {
+        assert_eq!(bar.key(empty, key), Reply::default());
+        assert_eq!(bar.open(), Some(0), "the app closes on focus leaving, not on keydown");
+    }
+    assert_eq!(bar.key(empty, Key::Escape), Reply { focus: Some(empty), chose: None, handled: true });
+    assert_eq!(bar.open(), None);
+    assert_eq!(bar.click_menu(1).focus, Some(item(1, 0)));
+    assert_eq!(bar.click_menu(2).focus, Some(item(2, 0)), "switch by click while File is open");
+    assert_eq!(bar.open(), Some(2));
+    let view = bar.view("Editor commands").unwrap();
+    let menus = with_role(&view, Role::Menu);
+    assert_eq!(menus.iter().map(|menu| menu.name.as_str()).collect::<Vec<_>>(), ["Edit"]);
+}
+
+#[test]
+fn the_tree_names_the_bar_and_one_popup_with_no_extra_tab_stops() {
+    let mut bar = bar();
+    let closed = bar.view("Editor commands").unwrap();
+    let bars = with_role(&closed, Role::Other("menubar".to_string()));
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].name, "Editor commands");
+    let titles = with_role(&closed, Role::MenuItem);
+    assert_eq!(titles.iter().map(|title| title.name.as_str()).collect::<Vec<_>>(), ["File", "Edit"]);
+    assert_eq!(titles[0].states.expanded, Some(false));
+    assert_eq!(titles[1].states.expanded, Some(false));
+    assert!(with_role(&closed, Role::Menu).is_empty());
+    assert_eq!(focus_order(&closed), [titles[0].path.clone()]);
+
+    bar.click_menu(0);
+    let open = bar.view("Editor commands").unwrap();
+    let menus = with_role(&open, Role::Menu);
+    assert_eq!(menus.len(), 1);
+    assert_eq!(menus[0].name, "File");
+    let items = with_role(&open, Role::MenuItem);
+    assert_eq!(items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["File", "New", "Print", "Quit", "Edit"]);
+    assert_eq!(items[0].states.expanded, Some(true));
+    assert_eq!(items[4].states.expanded, Some(false));
+    assert!(items[2].states.disabled);
+    assert_eq!(attr(&open, &items[0].path, "aria-haspopup").as_deref(), Some("menu"));
+    let menu_id = attr(&open, &menus[0].path, "id").unwrap();
+    let title_id = attr(&open, &items[0].path, "id").unwrap();
+    assert!(!menu_id.is_empty() && !title_id.is_empty());
+    assert_eq!(attr(&open, &items[0].path, "aria-controls").as_deref(), Some(menu_id.as_str()));
+    assert_eq!(attr(&open, &menus[0].path, "aria-labelledby").as_deref(), Some(title_id.as_str()));
+    assert_eq!(attr(&open, &items[1].path, "tabindex").as_deref(), Some("0"));
+    assert_eq!(attr(&open, &items[2].path, "tabindex").as_deref(), Some("-1"));
+    assert_eq!(focus_order(&open), [items[1].path.clone()], "only the active item is a Tab stop");
+}
+
+#[test]
+fn disabled_and_stale_items_do_not_run_a_command() {
+    let mut bar = bar();
+    assert_eq!(bar.click_item(0, 0), Reply::default(), "closed");
+    assert_eq!(bar.click_menu(0).focus, Some(item(0, 0)));
+    assert_eq!(bar.key(item(0, 0), Key::Down).focus, Some(item(0, 1)), "disabled items can be focused");
+    assert!(bar.key(item(0, 1), Key::Enter).chose.is_none());
+    assert!(bar.key(item(0, 1), Key::Space).chose.is_none());
+    assert_eq!(bar.click_item(0, 1), Reply::default(), "disabled");
+    assert_eq!(bar.click_item(1, 0), Reply::default(), "other menu");
+    assert_eq!(bar.click_item(usize::MAX, 0), Reply::default(), "bad menu index");
+    assert_eq!(bar.click_item(0, usize::MAX), Reply::default(), "bad item index");
+    assert_eq!(bar.key(item(1, 0), Key::Escape), Reply::default(), "other menu");
+    assert_eq!(bar.key(item(0, usize::MAX), Key::Enter), Reply::default(), "bad index");
+    assert_eq!(bar.open(), Some(0));
+    assert_eq!(bar.click_item(0, 0).chose, Some((0, 0)));
+    assert_eq!(bar.open(), None);
+}
+
+#[test]
+fn empty_and_all_disabled_menus_have_a_focus_target_and_can_close() {
+    let mut none = Menubar::new("none", &[]);
+    assert_eq!(none.key(Focus::Menu(0), Key::Right), Reply::default());
+    assert_eq!(none.click_menu(0), Reply::default());
+    assert!(focus_order(&none.view("Empty bar").unwrap()).is_empty());
+
+    let disabled: &[(&str, bool)] = &[("One", true), ("Two", true)];
+    let mut bar = Menubar::new("other", &[("Empty", &[]), ("Disabled", disabled)]);
+    assert_eq!(bar.click_menu(0).focus, Some(Focus::Menu(0)));
+    assert_eq!(bar.open(), Some(0));
+    assert_eq!(focus_order(&bar.view("Other").unwrap()).len(), 1);
+    assert_eq!(bar.click_menu(0).focus, Some(Focus::Menu(0)));
+    assert_eq!(bar.open(), None);
+    assert_eq!(bar.key(Focus::Menu(1), Key::Up).focus, Some(item(1, 1)));
+    assert_eq!(bar.key(item(1, 1), Key::Escape).focus, Some(Focus::Menu(1)));
+    assert_eq!(bar.open(), None);
+}

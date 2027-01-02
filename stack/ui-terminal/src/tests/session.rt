@@ -44,6 +44,7 @@ impl App for Probe {
             Event::Clipboard(_, data) => format!("={}", data.text.unwrap_or("")),
             Event::Click { x, y } if (x, y) != (0, 0) => format!("={x},{y}"),
             Event::Wheel(wheel) => format!("={}", wheel.dy),
+            Event::Mouse(_, mouse) => format!("={}/{} {},{}", mouse.button, mouse.buttons, mouse.x, mouse.y),
             _ => String::new(),
         };
         state.log.push(format!("{name}:{}{what}", event.name()));
@@ -68,6 +69,7 @@ fn press(session: &mut Session<Probe>, keys: &[&str]) {
     for key in keys {
         let (key, modifiers) = match key.split_once('+') {
             Some(("shift", key)) => (key, Modifiers { shift: true, ..Modifiers::default() }),
+            Some(("alt", key)) => (key, Modifiers { alt: true, ..Modifiers::default() }),
             Some(("ctrl", key)) => (key, Modifiers { ctrl: true, ..Modifiers::default() }),
             _ => (*key, Modifiers::default()),
         };
@@ -523,4 +525,316 @@ fn a_number_field_filters_a_paste() {
     let mut session = one(vec![input(&[("type", "number"), ("autofocus", ""), ("value", "")])]);
     session.input(Input::Paste("a1b2.3".into())).expect("it settles");
     assert_eq!(text(&mut session), "12.3");
+}
+
+/// Pages of twenty lines, "0" to "19".
+fn long() -> Vec<Element> {
+    (0..20).map(|line| el("div", &[], vec![t(&line.to_string())])).collect()
+}
+
+fn first(session: &mut Session<Probe>) -> String {
+    text(session).lines().next().unwrap_or("").to_string()
+}
+
+fn wheel(session: &mut Session<Probe>, down: bool) {
+    session.input(Input::Wheel { down, x: 1, y: 0, modifiers: Modifiers::default() }).expect("it settles");
+}
+
+/// A node that keeps its identity when the app moves it.
+fn keyed_p(key: &str, attrs: &[(&str, &str)], children: Vec<Element>) -> Element {
+    let Element::Node(node) = el("p", attrs, children) else { unreachable!() };
+    Element::node(node.key(key))
+}
+
+#[test]
+fn keys_and_the_wheel_scroll_what_nothing_else_wants() {
+    let mut session = one(long());
+    for (key, wanted) in [("PageDown", "4"), (" ", "8"), ("PageUp", "4"), ("ArrowUp", "3"), ("End", "15"), ("Escape", "15"), ("Home", "0"), ("ArrowUp", "0")] {
+        press(&mut session, &[key]);
+        assert_eq!(first(&mut session), wanted, "{key}");
+    }
+    press(&mut session, &["End"]);
+    wheel(&mut session, false);
+    assert_eq!(first(&mut session), "12");
+}
+
+#[test]
+fn the_wheel_is_told_and_can_be_prevented() {
+    let page = |handler: &str| start(vec![el("div", &[("data-on-wheel", handler)], long())]);
+    let mut session = page("w");
+    wheel(&mut session, true);
+    wheel(&mut session, false);
+    assert_eq!(session.state().log, ["w:wheel=3", "w:wheel=-3"]);
+    let mut prevented = page("prevent");
+    wheel(&mut prevented, true);
+    assert_eq!(first(&mut prevented), "0");
+}
+
+#[test]
+fn the_caret_is_shown_only_while_its_row_is() {
+    let mut children = vec![input(&[("autofocus", "")])];
+    children.extend(long());
+    let mut session = one(children);
+    assert_eq!(session.frame().cursor, Some((0, 0)));
+    wheel(&mut session, true);
+    assert_eq!(session.frame().cursor, None);
+    // Typing shows it again.
+    press(&mut session, &["a"]);
+    assert_eq!(session.frame().cursor, Some((1, 0)));
+    let mut lines = long();
+    lines.push(input(&[("autofocus", "")]));
+    let mut below = one(lines);
+    assert_eq!(below.frame().cursor, Some((0, 4)));
+    press(&mut below, &["ctrl+x"]);
+    wheel(&mut below, false);
+    assert_eq!(below.frame().cursor, None);
+}
+
+#[test]
+fn of_what_is_higher_than_the_terminal_the_top_is_shown() {
+    let mut children = vec![t("a"), el("a", &[("href", "/")], long())];
+    children.push(t("z"));
+    let mut session = one(children);
+    press(&mut session, &["Tab"]);
+    assert_eq!(first(&mut session), "0");
+}
+
+#[test]
+fn a_text_area_takes_enter_and_arrows() {
+    let area = |handler: &str| el("textarea", &[("autofocus", ""), ("data-on-input", handler), ("data-on-paste", "p")], vec![]);
+    let mut session = one(vec![area("f")]);
+    press(&mut session, &["a", "Enter", "b", "ArrowUp", "c"]);
+    assert_eq!(session.state().log, ["f:input=a", "f:input=a\n", "f:input=a\nb", "f:input=ac\nb"]);
+    assert_eq!(text(&mut session), "ac\nb");
+    session.input(Input::Paste("x\ny".into())).expect("it settles");
+    assert_eq!(session.state().log[4..], ["p:paste=x\ny", "f:input=acx\ny\nb"]);
+}
+
+#[test]
+fn enter_on_a_box_submits_and_space_checks_it() {
+    let form = |kind: &str| {
+        let control = input(&[("type", kind), ("autofocus", ""), ("data-on-input", "c"), ("data-on-change", "c")]);
+        start(vec![el("form", &[("data-on-submit", "form")], vec![control])])
+    };
+    for (kind, unchecked, checked) in [("checkbox", "[ ]", "[x]"), ("radio", "( )", "(*)")] {
+        let mut session = form(kind);
+        press(&mut session, &["Enter"]);
+        assert_eq!((session.state().log.join(" "), text(&mut session)), ("form:submit".to_string(), unchecked.to_string()));
+        press(&mut session, &[" "]);
+        assert_eq!(session.state().log[1..], ["c:input=on", "c:change=on"]);
+        assert_eq!(text(&mut session), checked);
+        press(&mut session, &[" "]);
+        // A radio button that is checked stays so, and says nothing.
+        let (shown, count) = if kind == "radio" { (checked, 3) } else { (unchecked, 5) };
+        assert_eq!((text(&mut session).as_str(), session.state().log.len()), (shown, count));
+    }
+}
+
+#[test]
+fn arrows_go_round_the_enabled_radio_buttons_of_one_name() {
+    let radio = |extra: &[(&str, &str)]| {
+        let mut attrs = vec![("type", "radio")];
+        attrs.extend(extra);
+        input(&attrs)
+    };
+    let group = [("name", "n")];
+    let mut session = one(vec![
+        radio(&[("name", "n"), ("autofocus", "")]), radio(&[("name", "n"), ("disabled", "")]), radio(&group), radio(&[("name", "other")]),
+    ]);
+    press(&mut session, &["ArrowRight"]);
+    assert_eq!(text(&mut session), "( )( )(*)( )");
+    press(&mut session, &["ArrowDown"]);
+    assert_eq!(text(&mut session), "(*)( )( )( )");
+    press(&mut session, &["ArrowUp"]);
+    assert_eq!(session.focus(), Some(&vec![2]));
+    assert_eq!(text(&mut session), "( )( )(*)( )");
+    // Without a name, each is alone.
+    for name in [&[][..], &[("name", "")][..]] {
+        let mut alone = one(vec![radio(name), radio(name)]);
+        click(&mut alone, 0, 0);
+        click(&mut alone, 3, 0);
+        assert_eq!(text(&mut alone), "(*)(*)");
+    }
+}
+
+#[test]
+fn a_select_goes_back_and_to_its_ends() {
+    let option = |name: &str, off: bool| el("option", if off { &[("disabled", "")][..] } else { &[] }, vec![t(name)]);
+    let options = vec![option("x", true), option("a", false), option("b", false), option("c", false), option("y", true)];
+    let mut session = one(vec![el("select", &[("autofocus", "")], options)]);
+    for (key, wanted) in [("End", "c"), ("ArrowRight", "c"), ("ArrowUp", "b"), ("ArrowLeft", "a"), ("ArrowLeft", "a"), ("ArrowRight", "b"), ("Home", "a")] {
+        press(&mut session, &[key]);
+        assert_eq!(text(&mut session), format!("[{wanted} \u{25be}]"), "{key}");
+    }
+}
+
+#[test]
+fn enter_follows_a_link_and_opens_a_summary() {
+    for (tag, attrs, keys) in [
+        ("a", &[("href", "/")][..], 1),
+        ("summary", &[], 2),
+        ("a", &[], 0),
+        ("div", &[], 0),
+    ] {
+        let mut attrs = attrs.to_vec();
+        attrs.extend([("autofocus", ""), ("data-on-click", "k")]);
+        let mut session = one(vec![el(tag, &attrs, vec![t("x")])]);
+        press(&mut session, &["Enter"]);
+        assert_eq!(session.state().log.len(), keys.min(1), "{tag}: Enter");
+        press(&mut session, &[" "]);
+        assert_eq!(session.state().log.len(), keys, "{tag}: Enter and the space bar");
+    }
+}
+
+#[test]
+fn a_control_belongs_to_the_form_it_names() {
+    let field = |form: &str| input(&[("autofocus", ""), ("form", form)]);
+    let form = |id: &str, children| el("form", &[("id", id), ("data-on-submit", id)], children);
+    let sent = |children| {
+        let mut session = one(children);
+        press(&mut session, &["Enter"]);
+        session.state().log.clone()
+    };
+    assert_eq!(sent(vec![field("b"), form("a", vec![]), form("b", vec![])]), ["b:submit"]);
+    assert_eq!(sent(vec![form("a", vec![field("b")]), form("b", vec![])]), ["b:submit"]);
+    assert!(sent(vec![form("a", vec![field("none")])]).is_empty());
+    // Enter never presses the button of another form.
+    let button = el("button", &[("data-on-click", "k")], vec![t("Go")]);
+    assert_eq!(sent(vec![form("a", vec![button]), form("b", vec![field("b")])]), ["b:submit"]);
+}
+
+#[test]
+fn a_reset_forgets_what_was_typed_in_its_own_form_only() {
+    let form = |handler: &str| {
+        let reset = input(&[("type", "RESET"), ("value", "r")]);
+        el("form", &[("data-on-reset", handler)], vec![input(&[("size", "2")]), reset])
+    };
+    let typed = |handler: &str| {
+        let mut session = one(vec![form(handler), form("k")]);
+        for y in [1, 0] {
+            click(&mut session, 0, y);
+            press(&mut session, &["a"]);
+        }
+        click(&mut session, 3, 0);
+        text(&mut session)
+    };
+    assert_eq!(typed("k"), "  [ r ]\na [ r ]");
+    assert_eq!(typed("prevent"), "a [ r ]\na [ r ]");
+}
+
+#[test]
+fn another_mouse_button_is_told_and_does_nothing() {
+    let told = [("data-on-mousedown", "m"), ("data-on-mouseup", "m"), ("data-on-click", "m")];
+    let mut session = one(vec![el("button", &told, vec![t("Go")])]);
+    let mut mouse = |kind, button| {
+        session.input(Input::Mouse { kind, button, x: 2, y: 0, modifiers: Modifiers::default() }).expect("it settles");
+        session.focus().is_some()
+    };
+    assert!(!mouse(MouseKind::Down, 2) && !mouse(MouseKind::Up, 2) && !mouse(MouseKind::Down, 1) && !mouse(MouseKind::Up, 1));
+    assert!(mouse(MouseKind::Down, 0) && mouse(MouseKind::Up, 0));
+    let log = ["mousedown=2/2 2,0", "mouseup=2/0 2,0", "mousedown=1/4 2,0", "mouseup=1/0 2,0", "mousedown=0/1 2,0", "mouseup=0/0 2,0", "click=2,0"];
+    assert_eq!(session.state().log, log.map(|line| format!("m:{line}")));
+}
+
+#[test]
+fn a_press_moves_focus_unless_it_is_prevented() {
+    let button = |handler: &str| el("button", &[("data-on-mousedown", handler)], vec![el("b", &[], vec![t("Go")])]);
+    let mut session = one(vec![button("m"), button("prevent"), el("p", &[("tabindex", "-1")], vec![t("text")]), el("p", &[("tabindex", "x")], vec![t("odd")])]);
+    click(&mut session, 3, 0);
+    assert_eq!(session.focus(), Some(&vec![0]));
+    click(&mut session, 9, 0);
+    assert_eq!(session.focus(), Some(&vec![0]));
+    // A click can give focus to what Tab passes by.
+    click(&mut session, 0, 2);
+    assert_eq!(session.focus(), Some(&vec![2]));
+    press(&mut session, &["shift+Tab"]);
+    assert_eq!(session.focus(), Some(&vec![1]));
+    click(&mut session, 0, 4);
+    assert_eq!(session.focus(), None);
+}
+
+#[test]
+fn a_label_for_nothing_or_for_a_disabled_control_does_nothing() {
+    let label = |id: &str| el("label", &[("for", id)], vec![t("Yes")]);
+    let mut session = one(vec![label("c"), input(&[("type", "checkbox"), ("id", "c"), ("disabled", "")]), label("none"), input(&[("type", "checkbox")])]);
+    click(&mut session, 0, 0);
+    click(&mut session, 6, 0);
+    assert_eq!((text(&mut session).as_str(), session.focus()), ("Yes[ ]Yes[ ]", None));
+}
+
+#[test]
+fn a_button_that_only_clicks_sends_no_form() {
+    let button = |attrs: &[(&str, &str)]| {
+        let mut session = start(vec![el("form", &[("data-on-submit", "form")], vec![el("button", attrs, vec![t("Go")])])]);
+        click(&mut session, 2, 0);
+        session.state().log.len()
+    };
+    assert_eq!((button(&[("type", "button")]), button(&[]), button(&[("type", "submit")])), (0, 1, 1));
+    // One that its own click disabled sends none either.
+    let form = |attrs: &[(&str, &str)]| el("form", &[("data-on-submit", "form")], vec![el("button", attrs, vec![t("Go")])]);
+    let mut once = start(vec![form(&[("data-on-click", "page 1")]), form(&[("disabled", "")])]);
+    click(&mut once, 2, 0);
+    assert_eq!(once.state().log, ["page 1:click=2,0"]);
+}
+
+#[test]
+fn focus_starts_on_the_first_enabled_element_that_asks() {
+    let field = |extra: (&str, &str)| input(&[("autofocus", ""), ("data-on-focus", "f"), ("value", "abc"), extra]);
+    let mut session = one(vec![field(("disabled", "")), field(("title", "")), field(("title", ""))]);
+    assert_eq!(session.focus(), Some(&vec![1]));
+    // It is not told, and the caret is at the end of the value.
+    assert!(session.state().log.is_empty());
+    press(&mut session, &["d"]);
+    assert!(text(&mut session).contains("abcd"));
+    // The caret goes to the end of the next one too.
+    press(&mut session, &["Home", "Tab", "e"]);
+    assert!(text(&mut session).contains("abce"));
+}
+
+#[test]
+fn focus_follows_an_element_that_moves_while_the_last_one_is_told() {
+    let button = |name: &str| el("button", &[("data-on-blur", "page 1"), ("data-on-focus", name), ("data-on-focusout", "out")], vec![t(name)]);
+    let (a, b) = (keyed_p("a", &[], vec![button("a")]), keyed_p("b", &[], vec![button("b")]));
+    let after = el("div", &[], vec![keyed_p("new", &[], vec![t("new")]), a.clone(), b.clone()]);
+    let mut session = start(vec![el("div", &[], vec![a, b]), after]);
+    press(&mut session, &["Tab", "Tab"]);
+    assert_eq!(session.focus(), Some(&vec![2, 0]));
+    assert_eq!(session.state().log, ["a:focus", "page 1:blur", "out:focusout", "b:focus"]);
+    session.set_focus(None).expect("it settles");
+    assert_eq!(session.focus(), None);
+}
+
+#[test]
+fn a_press_and_a_release_find_an_element_that_moved_between_them() {
+    let button = el("button", &[("data-on-mousedown", "page 1"), ("data-on-click", "k")], vec![t("Go")]);
+    let item = keyed_p("b", &[], vec![button]);
+    let after = el("div", &[], vec![item.clone(), keyed_p("new", &[], vec![t("new")])]);
+    let mut session = start(vec![el("div", &[], vec![keyed_p("old", &[], vec![]), item]), after]);
+    click(&mut session, 2, 0);
+    assert_eq!(session.state().log, ["page 1:mousedown=0/1 2,0", "k:click=2,0"]);
+}
+
+#[test]
+fn a_key_held_with_alt_types_nothing_and_closes_nothing() {
+    let mut session = one(vec![input(&[("autofocus", ""), ("data-on-keydown", "k")])]);
+    press(&mut session, &["alt+c", "ctrl+x"]);
+    assert_eq!(session.state().log, ["k:keydown=full c", "k:keydown=full x"]);
+    assert_eq!((text(&mut session).as_str(), session.closed()), ("", false));
+    session.close();
+    assert!(session.closed());
+}
+
+#[test]
+fn a_paste_goes_to_the_page_when_nothing_has_focus() {
+    let mut session = start(vec![el("div", &[("data-on-paste", "p")], vec![input(&[("data-on-input", "f")])])]);
+    session.input(Input::Paste("a".into())).expect("it settles");
+    assert_eq!(session.state().log, ["p:paste=a"]);
+}
+
+#[test]
+fn a_terminal_of_no_size_is_one_of_one_cell() {
+    let mut session = one(vec![t("ab")]);
+    session.resize(0, 0);
+    let frame = session.frame();
+    assert_eq!((frame.rows.len(), frame.rows[0].len(), frame.text().as_str()), (1, 1, "a"));
 }

@@ -33,7 +33,7 @@ impl Value {
 
     /// The first of C's types for the literal that holds it.
     pub fn literal(text: &str) -> Option<Value> {
-        let lower = text.to_ascii_lowercase().replace('\'', "");
+        let lower = text.to_ascii_lowercase();
         let digits = lower.trim_end_matches(|c: char| c == 'u' || c == 'l');
         let suffix = &lower[digits.len()..];
         if !matches!(suffix, "" | "u" | "l" | "ul" | "lu" | "ll" | "ull" | "llu") {
@@ -44,11 +44,15 @@ impl Value {
         } else if let Some(binary) = digits.strip_prefix("0b") {
             (binary, 2)
         } else if digits.len() > 1 && digits.starts_with('0') {
-            (&digits[1..], 8)
+            (digits, 8)
         } else {
             (digits, 10)
         };
-        let number = u64::from_str_radix(digits, radix).ok()? as i128;
+        // A separator has a digit on both sides: not the prefix, the suffix or another separator.
+        if digits.split('\'').any(str::is_empty) {
+            return None;
+        }
+        let number = u64::from_str_radix(&digits.replace('\'', ""), radix).ok()? as i128;
         let only_unsigned = suffix.contains('u');
         let only_long = suffix.contains('l');
         for (unsigned, long) in [(false, false), (true, false), (false, true), (true, true)] {

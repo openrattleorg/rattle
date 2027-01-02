@@ -767,12 +767,42 @@ CONTROLS = [
     ("scripts/proved_text.py", '        if a != b and declared(a) != b:\n', "        if False:\n",
      "test_proved_text", ("test_a_changed_line_is_named", "test_a_shipped_file_of_rattle_is_read_too",
                           "test_the_shipped_function_may_be_private_to_its_crate")),
+    # A clause or a model, which only a proof reads, counts as shipped text.
+    ("scripts/proved_text.py", "(?:requires|ensures|total_if|panics_only_if) ", "(?:requires|ensures) ",
+     "test_proved_text", ("test_the_same_text_passes", "test_the_shipped_function_may_be_private_to_its_crate",
+                          "test_a_missing_line_fails", "test_a_changed_line_is_named",
+                          "test_a_shipped_file_of_rattle_is_read_too")),
+    # A line that changes a variable with the name of a clause is passed over like a contract.
+    ("scripts/proved_text.py", "(?:\\|[^|]*\\| )?\\{", "",
+     "test_proved_text", "test_a_variable_with_the_name_of_a_clause_is_kept"),
+    ("scripts/proved_text.py", "elif MODEL.match(text)", "elif False",
+     "test_proved_text", ("test_the_same_text_passes", "test_the_shipped_function_may_be_private_to_its_crate",
+                          "test_a_brace_in_a_comment_or_a_text_is_no_brace", "test_code_after_a_model_on_its_line_is_kept")),
+    # A line inside a text of the program is passed over like a contract.
+    ("scripts/proved_text.py", """if '"' in bare(line)""", "if False",
+     "test_proved_text", "test_a_text_over_several_lines_is_refused_in_both_files"),
     # A function of one crate only, whose proved text is public, counts as changed.
+    ("scripts/proved_text.py", "KEYED.fullmatch(text)", "KEYED.match(text)",
+     "test_proved_text", "test_what_follows_an_attribute_on_its_line_is_kept"),
+    ("scripts/proved_text.py", "if rest and (", "if False and (",
+     "test_proved_text", "test_code_after_a_model_on_its_line_is_kept"),
+    ("scripts/proved_text.py", 'code = bare(line)', "code = line",
+     "test_proved_text", "test_a_brace_in_a_comment_or_a_text_is_no_brace"),
+    ("scripts/proved_text.py", " and out and not out[-1].endswith(NO_SIGNATURE)", "",
+     "test_proved_text", "test_a_value_named_like_a_clause_is_kept"),
+    # A raw text with a pair of quotation marks on its first line counts as closed there.
+    ("scripts/proved_text.py", '\'"\' if found[2] is not None else ""', '""',
+     "test_proved_text", "test_a_text_over_several_lines_is_refused_in_both_files"),
+    ("scripts/proved_text.py", r"|/\*.*?\*/", "",
+     "test_proved_text", ("test_a_text_over_several_lines_is_refused_in_both_files", "test_a_brace_in_a_comment_or_a_text_is_no_brace")),
     ("scripts/proved_text.py", ' and declared(a) != b', "",
      "test_proved_text", "test_the_shipped_function_may_be_private_to_its_crate"),
     # The words of a declaration are passed over in the middle of a line too, such as in a text of the program.
-    ("scripts/proved_text.py", 'return f"pub fn {line[len(OWN):]}" if line.startswith(OWN) else line', 'return line.replace(OWN, "pub fn ", 1)',
+    ("scripts/proved_text.py", "OWN.sub(r\"\\1pub \", line, count=1) if OWN.match(line) else line", 'line.replace("pub(crate) ", "pub ")',
      "test_proved_text", "test_the_shipped_function_may_be_private_to_its_crate"),
+    # A method without a body is another text than one whose body is to come.
+    ("scripts/proved_text.py", 'if after_clause and text == "};":', "if False:",
+     "test_proved_text", "test_a_method_without_a_body_keeps_its_semicolon"),
     # Only the Rust files are read, though new ones are .rt files.
     ("scripts/proved_text.py", "**/*.r[st]", "**/*.rs",
      "test_proved_text", "test_a_shipped_file_of_rattle_is_read_too"),

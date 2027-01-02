@@ -1,0 +1,257 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The key schedule (FIPS 197 section 5.2): SubWord through the sliced code, and the words of the expanded key one by one.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.aes.crate.proofs.Blocks use pos-lt, unslice-get
+from Rattle.aes.crate.proofs.Lane use lane-psub
+from Rattle.aes.crate.proofs.Round use sb-len, xb-get, xb-len
+from Rattle.aes.specs use pos, lane, psub, temp_of, unslice
+from Rattle.gcm.specs use key_words, next_word, rcon, rot_word, sbox, sub_bytes, sub_word, xor_bytes
+from native.Bool use eqb, ltb
+from native.List use drop, ext_get_or, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-set-ne, get_or-set_same, get_or-take, length, length-append, length-drop, length-set, length-take_of_le, set, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- A list of 4 bytes is the list of its four bytes.
+pub ext4 : (x : List ℕ) (a b c d : ℕ) → length x ≡ 4 → get_or x 0 0 ≡ a → get_or x 1 0 ≡ b → get_or x 2 0 ≡ c → get_or x 3 0 ≡ d
+    → x ≡ [ a, b, c, d ]
+ext4 [] a b c d h e0 e1 e2 e3 = absurd (grind_qf only (h))
+ext4 (x0 ∷ []) a b c d h e0 e1 e2 e3 = absurd (grind_qf only (h))
+ext4 (x0 ∷ x1 ∷ []) a b c d h e0 e1 e2 e3 = absurd (grind_qf only (h))
+ext4 (x0 ∷ x1 ∷ x2 ∷ []) a b c d h e0 e1 e2 e3 = absurd (grind_qf only (h))
+ext4 (x0 ∷ x1 ∷ x2 ∷ x3 ∷ []) a b c d h e0 e1 e2 e3 = grind_qf only (e0, e1, e2, e3)
+ext4 (x0 ∷ x1 ∷ x2 ∷ x3 ∷ x4 ∷ rest) a b c d h e0 e1 e2 e3 = absurd (grind_qf only (h))
+
+-- SubBytes of 4 bytes.
+pub sb4 : (w : List ℕ) → length w ≡ 4 → sub_bytes w ≡ [ sbox (get_or w 0 0), sbox (get_or w 1 0), sbox (get_or w 2 0), sbox (get_or w 3 0) ]
+sb4 [] h = absurd (grind_qf only (h))
+sb4 (a ∷ []) h = absurd (grind_qf only (h))
+sb4 (a ∷ b ∷ []) h = absurd (grind_qf only (h))
+sb4 (a ∷ b ∷ c ∷ []) h = absurd (grind_qf only (h))
+sb4 (a ∷ b ∷ c ∷ d ∷ []) h = refl
+sb4 (a ∷ b ∷ c ∷ d ∷ e ∷ rest) h = absurd (grind_qf only (h))
+
+-- The byte i of the output of the sliced SubBytes on bytes is the S-box of the byte i of the input.
+pub sw-get : (bytes q0 q1 out : List ℕ) (i : ℕ) → i < 16 → length q0 ≡ 8 → unslice q0 ≡ bytes → q1 ≡ psub (2 ^ 64 - 1) q0 → out ≡ unslice q1
+    → get_or out i 0 ≡ sbox (get_or bytes i 0)
+sw-get bytes q0 q1 out i hi hq e0 e1 e2 =
+    ap (λ l. get_or l i 0) e2
+    ∙ unslice-get q1 i (omega)
+    ∙ ap (λ q. lane q (pos i)) e1
+    ∙ lane-psub q0 (pos i) hq (pos-lt i (omega))
+    ∙ ap sbox (sym (unslice-get q0 i (omega)) ∙ ap (λ l. get_or l i 0) e0)
+
+-- Four bytes put at the front of a list.
+pub bytes4-0 : (r : List ℕ) (a b c d : ℕ) → 4 ≤ length r → get_or (set (set (set (set r 0 a) 1 b) 2 c) 3 d) 0 0 ≡ a
+bytes4-0 r a b c d h =
+    get_or-set-ne (set (set (set r 0 a) 1 b) 2 c) 3 0 d 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set-ne (set (set r 0 a) 1 b) 2 0 c 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set-ne (set r 0 a) 1 0 b 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set_same r 0 a 0 (omega)
+
+pub bytes4-1 : (r : List ℕ) (a b c d : ℕ) → 4 ≤ length r → get_or (set (set (set (set r 0 a) 1 b) 2 c) 3 d) 1 0 ≡ b
+bytes4-1 r a b c d h =
+    get_or-set-ne (set (set (set r 0 a) 1 b) 2 c) 3 1 d 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set-ne (set (set r 0 a) 1 b) 2 1 c 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set_same (set r 0 a) 1 b 0 (grind_qf only (h, length-set r 0 a))
+
+pub bytes4-2 : (r : List ℕ) (a b c d : ℕ) → 4 ≤ length r → get_or (set (set (set (set r 0 a) 1 b) 2 c) 3 d) 2 0 ≡ c
+bytes4-2 r a b c d h =
+    get_or-set-ne (set (set (set r 0 a) 1 b) 2 c) 3 2 d 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set_same (set (set r 0 a) 1 b) 2 c 0 (grind_qf only (h, length-set r 0 a, length-set (set r 0 a) 1 b))
+
+pub bytes4-3 : (r : List ℕ) (a b c d : ℕ) → 4 ≤ length r → get_or (set (set (set (set r 0 a) 1 b) 2 c) 3 d) 3 0 ≡ d
+bytes4-3 r a b c d h =
+    get_or-set_same (set (set (set r 0 a) 1 b) 2 c) 3 d 0 (grind_qf only (h, length-set r 0 a, length-set (set r 0 a) 1 b, length-set (set (set r 0 a) 1 b) 2 c))
+
+-- ---- Four bytes at an offset
+
+pub put4-0 : (r : List ℕ) (o a b c d : ℕ) → o + 4 ≤ length r → get_or (set (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) d) o 0 ≡ a
+put4-0 r o a b c d h =
+    get_or-set-ne (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) o d 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set-ne (set (set r o a) (o + 1) b) (o + 2) o c 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set-ne (set r o a) (o + 1) o b 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set_same r o a 0 (grind_qf only (h))
+
+pub put4-1 : (r : List ℕ) (o a b c d : ℕ) → o + 4 ≤ length r → get_or (set (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) d) (o + 1) 0 ≡ b
+put4-1 r o a b c d h =
+    get_or-set-ne (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) (o + 1) d 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set-ne (set (set r o a) (o + 1) b) (o + 2) (o + 1) c 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set_same (set r o a) (o + 1) b 0 (grind_qf only (h, length-set r o a))
+
+pub put4-2 : (r : List ℕ) (o a b c d : ℕ) → o + 4 ≤ length r → get_or (set (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) d) (o + 2) 0 ≡ c
+put4-2 r o a b c d h =
+    get_or-set-ne (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) (o + 2) d 0 (λ e. absurd (grind_qf only (e)))
+    ∙ get_or-set_same (set (set r o a) (o + 1) b) (o + 2) c 0 (grind_qf only (h, length-set r o a, length-set (set r o a) (o + 1) b))
+
+pub put4-3 : (r : List ℕ) (o a b c d : ℕ) → o + 4 ≤ length r → get_or (set (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) d) (o + 3) 0 ≡ d
+put4-3 r o a b c d h =
+    get_or-set_same (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) d 0
+      (grind_qf only (h, length-set r o a, length-set (set r o a) (o + 1) b, length-set (set (set r o a) (o + 1) b) (o + 2) c))
+
+pub put4-get : (r : List ℕ) (o a b c d k : ℕ) → k < 4 → o + 4 ≤ length r
+    → get_or (set (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) d) (o + k) 0 ≡ get_or [ a, b, c, d ] k 0
+put4-get r o a b c d zero hk h =
+    let e : o + 0 ≡ o = omega in
+    ap (λ x. get_or (set (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) d) x 0) e ∙ put4-0 r o a b c d h
+put4-get r o a b c d (suc zero) hk h =
+    let e : o + suc zero ≡ o + 1 = omega in
+    ap (λ x. get_or (set (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) d) x 0) e ∙ put4-1 r o a b c d h
+put4-get r o a b c d (suc (suc zero)) hk h =
+    let e : o + suc (suc zero) ≡ o + 2 = omega in
+    ap (λ x. get_or (set (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) d) x 0) e ∙ put4-2 r o a b c d h
+put4-get r o a b c d (suc (suc (suc zero))) hk h =
+    let e : o + suc (suc (suc zero)) ≡ o + 3 = omega in
+    ap (λ x. get_or (set (set (set (set r o a) (o + 1) b) (o + 2) c) (o + 3) d) x 0) e ∙ put4-3 r o a b c d h
+put4-get r o a b c d (suc (suc (suc (suc k)))) hk h = absurd (grind_qf only (hk))
+
+-- ---- Words of the schedule
+
+pub take4 : (ws : List ℕ) (n : ℕ) → n + 4 ≤ length ws
+    → take 4 (drop n ws) ≡ [ get_or ws n 0, get_or ws (n + 1) 0, get_or ws (n + 2) 0, get_or ws (n + 3) 0 ]
+take4 ws n h =
+    let e0 : n + 0 ≡ n = omega in
+    ext4 (take 4 (drop n ws)) (get_or ws n 0) (get_or ws (n + 1) 0) (get_or ws (n + 2) 0) (get_or ws (n + 3) 0)
+      (length-take_of_le 4 (drop n ws) (grind_qf only (h, length-drop n ws)))
+      (get_or-take 4 (drop n ws) 0 0 omega ∙ get_or-drop n ws 0 0 ∙ ap (λ x. get_or ws x 0) e0)
+      (get_or-take 4 (drop n ws) 1 0 omega ∙ get_or-drop n ws 1 0)
+      (get_or-take 4 (drop n ws) 2 0 omega ∙ get_or-drop n ws 2 0)
+      (get_or-take 4 (drop n ws) 3 0 omega ∙ get_or-drop n ws 3 0)
+
+pub lst4 : (a b c d a' b' c' d' : ℕ) → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d' → [ a, b, c, d ] ≡ [ a', b', c', d' ]
+lst4 a b c d a' b' c' d' ea eb ec ed =
+    ap₂ (λ x y. [ x, y, c, d ]) ea eb ∙ ap₂ (λ x y. [ a', b', x, y ]) ec ed
+
+pub temp-len : (prev : List ℕ) (i nk : ℕ) → length prev ≡ 4 → length (temp_of prev i nk) ≡ 4
+temp-len prev i nk hp =
+    elim (eqb (i % nk) 0) as (λ c. length (cond c (xor_bytes (sub_word (rot_word prev)) (rcon (i / nk))) (cond (eqb nk 8) (cond (eqb (i % 8) 4) (sub_word prev) prev) prev)) ≡ 4)
+      [ true ↦ xb-len (sub_word (rot_word prev)) (rcon (i / nk)) 4 (sb-len (rot_word prev)) refl
+      | false ↦
+          elim (eqb nk 8) as (λ c. length (cond c (cond (eqb (i % 8) 4) (sub_word prev) prev) prev) ≡ 4)
+            [ true ↦ elim (eqb (i % 8) 4) as (λ c. length (cond c (sub_word prev) prev) ≡ 4)
+                [ true ↦ sb-len prev ∙ hp | false ↦ hp ]
+            | false ↦ hp ] ]
+
+pub nw-len : (ws : List ℕ) (nk i : ℕ) → length ws ≡ 4 * i → 1 ≤ nk → nk ≤ i → length (next_word ws nk i) ≡ 4
+nw-len ws nk i hl h1 h2 =
+    xb-len (take 4 (drop (4 * (i - nk)) ws)) (temp_of (take 4 (drop (4 * (i - 1)) ws)) i nk) 4
+      (length-take_of_le 4 (drop (4 * (i - nk)) ws) (grind_qf only (hl, h1, h2, length-drop (4 * (i - nk)) ws)))
+      (temp-len (take 4 (drop (4 * (i - 1)) ws)) i nk
+         (length-take_of_le 4 (drop (4 * (i - 1)) ws) (grind_qf only (hl, h1, h2, length-drop (4 * (i - 1)) ws))))
+
+pub kw-len : (key : List ℕ) (nk i : ℕ) → 1 ≤ nk → 4 * nk ≤ length key → length (key_words key nk i) ≡ 4 * i
+kw-len key nk zero h1 h2 = refl
+kw-len key nk (suc i) h1 h2 =
+    let ws : List ℕ = key_words key nk i in
+    let ih : length ws ≡ 4 * i = kw-len key nk i h1 h2 in
+    let hw : length (cond (ltb i nk) (take 4 (drop (4 * i) key)) (next_word ws nk i)) ≡ 4 =
+        elim (ltb i nk) as (λ c. ltb i nk ≡ c → length (cond c (take 4 (drop (4 * i) key)) (next_word ws nk i)) ≡ 4)
+          [ true ↦ λ e. length-take_of_le 4 (drop (4 * i) key) (grind_qf only (e, h2, length-drop (4 * i) key))
+          | false ↦ λ e. nw-len ws nk i ih h1 (grind_qf only (e)) ] refl in
+    length-append ws (cond (ltb i nk) (take 4 (drop (4 * i) key)) (next_word ws nk i)) ∙ grind_qf only (ih, hw)
+
+pub kw-key : (key : List ℕ) (nk i : ℕ) → 1 ≤ nk → 4 * nk ≤ length key → i ≤ nk → (m : ℕ) → m < 4 * i
+    → get_or (key_words key nk i) m 0 ≡ get_or key m 0
+kw-key key nk zero h1 h2 h3 m hm = absurd (grind_qf only (hm))
+kw-key key nk (suc i) h1 h2 h3 m hm =
+    let ws : List ℕ = key_words key nk i in
+    let hl : length ws ≡ 4 * i = kw-len key nk i h1 h2 in
+    let eT : ltb i nk ≡ true = grind_qf only (h3) in
+    ap (λ c. get_or (ws ++ cond c (take 4 (drop (4 * i) key)) (next_word ws nk i)) m 0) eT
+    ∙ (elim (ltb m (4 * i)) as (λ c. ltb m (4 * i) ≡ c → get_or (ws ++ take 4 (drop (4 * i) key)) m 0 ≡ get_or key m 0)
+        [ true ↦ λ e. get_or-append ws (take 4 (drop (4 * i) key)) 0 m (grind_qf only (e, hl)) ∙ kw-key key nk i h1 h2 (grind_qf only (h3)) m (grind_qf only (e))
+        | false ↦ λ e.
+            get_or-append_right ws (take 4 (drop (4 * i) key)) 0 m (grind_qf only (e, hl))
+            ∙ get_or-take 4 (drop (4 * i) key) (m - length ws) 0 (grind_qf only (e, hl, hm))
+            ∙ get_or-drop (4 * i) key (m - length ws) 0
+            ∙ ap (λ x. get_or key x 0) (grind_qf only (e, hl)) ] refl)
+
+pub ks-word : (ws w a p t v : List ℕ) (nk i : ℕ) → 1 ≤ nk → nk ≤ i → length ws ≡ 4 * i
+    → ((m : ℕ) → m < 4 * i → get_or w m 0 ≡ get_or ws m 0)
+    → a ≡ [ get_or w (4 * (i - nk)) 0, get_or w (4 * (i - nk) + 1) 0, get_or w (4 * (i - nk) + 2) 0, get_or w (4 * (i - nk) + 3) 0 ]
+    → p ≡ [ get_or w (4 * i - 4) 0, get_or w (4 * i - 3) 0, get_or w (4 * i - 2) 0, get_or w (4 * i - 1) 0 ]
+    → t ≡ temp_of p i nk → v ≡ xor_bytes a t → v ≡ next_word ws nk i
+ks-word ws w a p t v nk i h1 h2 hl inv ea ep et ev =
+    let ta = take4 ws (4 * (i - nk)) (grind_qf only (hl, h1, h2)) in
+    let tp = take4 ws (4 * (i - 1)) (grind_qf only (hl, h1, h2)) in
+    let ea2 : a ≡ take 4 (drop (4 * (i - nk)) ws) =
+        ea ∙ lst4 _ _ _ _ _ _ _ _ (inv (4 * (i - nk)) omega) (inv (4 * (i - nk) + 1) omega) (inv (4 * (i - nk) + 2) omega) (inv (4 * (i - nk) + 3) omega) ∙ sym ta in
+    let c0 : 4 * i - 4 ≡ 4 * (i - 1) = omega in
+    let c1 : 4 * i - 3 ≡ 4 * (i - 1) + 1 = omega in
+    let c2 : 4 * i - 2 ≡ 4 * (i - 1) + 2 = omega in
+    let c3 : 4 * i - 1 ≡ 4 * (i - 1) + 3 = omega in
+    let ep2 : p ≡ take 4 (drop (4 * (i - 1)) ws) =
+        ep ∙ lst4 _ _ _ _ _ _ _ _ (inv (4 * i - 4) omega) (inv (4 * i - 3) omega) (inv (4 * i - 2) omega) (inv (4 * i - 1) omega)
+        ∙ lst4 _ _ _ _ _ _ _ _ (ap (λ x. get_or ws x 0) c0) (ap (λ x. get_or ws x 0) c1) (ap (λ x. get_or ws x 0) c2) (ap (λ x. get_or ws x 0) c3)
+        ∙ sym tp in
+    ev ∙ ap₂ xor_bytes ea2 (et ∙ ap (λ q. temp_of q i nk) ep2)
+
+pub ks-step : (key : List ℕ) (nk i : ℕ) (w v : List ℕ) (v0 v1 v2 v3 : ℕ) → 1 ≤ nk → nk ≤ i → 4 * nk ≤ length key → 4 * i + 4 ≤ length w
+    → ((m : ℕ) → m < 4 * i → get_or w m 0 ≡ get_or (key_words key nk i) m 0)
+    → v ≡ next_word (key_words key nk i) nk i
+    → v ≡ [ v0, v1, v2, v3 ]
+    → (m : ℕ) → m < 4 * suc i
+    → get_or (set (set (set (set w (4 * i) v0) (4 * i + 1) v1) (4 * i + 2) v2) (4 * i + 3) v3) m 0 ≡ get_or (key_words key nk (suc i)) m 0
+ks-step key nk i w v v0 v1 v2 v3 h1 h2 h3 h4 inv ev ev4 m hm =
+    let ws : List ℕ = key_words key nk i in
+    let hl : length ws ≡ 4 * i = kw-len key nk i h1 h3 in
+    let eF : ltb i nk ≡ false = grind_qf only (h2) in
+    let hn : length (next_word ws nk i) ≡ 4 = nw-len ws nk i hl h1 h2 in
+    let nw : List ℕ = next_word ws nk i in
+    let ek : get_or (key_words key nk (suc i)) m 0 ≡ get_or (ws ++ nw) m 0 =
+        ap (λ c. get_or (ws ++ cond c (take 4 (drop (4 * i) key)) nw) m 0) eF in
+    elim (ltb m (4 * i)) as (λ c. ltb m (4 * i) ≡ c
+        → get_or (set (set (set (set w (4 * i) v0) (4 * i + 1) v1) (4 * i + 2) v2) (4 * i + 3) v3) m 0 ≡ get_or (key_words key nk (suc i)) m 0)
+      [ true ↦ λ e.
+          get_or-set-ne (set (set (set w (4 * i) v0) (4 * i + 1) v1) (4 * i + 2) v2) (4 * i + 3) m v3 0 (λ x. absurd (grind_qf only (e, x)))
+          ∙ get_or-set-ne (set (set w (4 * i) v0) (4 * i + 1) v1) (4 * i + 2) m v2 0 (λ x. absurd (grind_qf only (e, x)))
+          ∙ get_or-set-ne (set w (4 * i) v0) (4 * i + 1) m v1 0 (λ x. absurd (grind_qf only (e, x)))
+          ∙ get_or-set-ne w (4 * i) m v0 0 (λ x. absurd (grind_qf only (e, x)))
+          ∙ inv m (grind_qf only (e))
+          ∙ sym (ek ∙ get_or-append ws nw 0 m (grind_qf only (e, hl)))
+      | false ↦ λ e.
+          let k : ℕ = m - 4 * i in
+          let em : 4 * i + k ≡ m = grind_qf only (e) in
+          sym (ap (λ x. get_or (set (set (set (set w (4 * i) v0) (4 * i + 1) v1) (4 * i + 2) v2) (4 * i + 3) v3) x 0) em)
+          ∙ put4-get w (4 * i) v0 v1 v2 v3 k (grind_qf only (e, hm)) h4
+          ∙ ap (λ l. get_or l k 0) (sym ev4 ∙ ev)
+          ∙ ap (λ x. get_or nw x 0) (grind_qf only (hl, e))
+          ∙ sym (get_or-append_right ws nw 0 m (grind_qf only (e, hl)))
+          ∙ sym ek ] refl
+
+pub rc-ok : (i nk : ℕ) → 4 ≤ nk → nk ≤ 8 → nk % 4 ≡ 0 → nk ≤ i → i < 4 * (nk + 7) → (1 ≤ i / nk) × (i / nk ≤ 10)
+rc-ok i nk h1 h2 h3 h4 h5 =
+    elim (eqb nk 4) as (λ c. eqb nk 4 ≡ c → (1 ≤ i / nk) × (i / nk ≤ 10))
+      [ true ↦ λ e.
+          let e4 : nk ≡ 4 = grind_qf only (e) in
+          let d : i / nk ≡ i / 4 = ap (λ x. i / x) e4 in
+          (omega (d, h4, e4), omega (d, h5, e4))
+      | false ↦ λ e.
+          let e8 : nk ≡ 8 = grind_qf only (e, h1, h2, h3) in
+          let d : i / nk ≡ i / 8 = ap (λ x. i / x) e8 in
+          (omega (d, h4, e8), omega (d, h5, e8)) ] refl
+
+pub temp-A : (prev : List ℕ) (i nk : ℕ) → eqb (i % nk) 0 ≡ true
+    → temp_of prev i nk ≡ xor_bytes (sub_word (rot_word prev)) (rcon (i / nk))
+temp-A prev i nk e0 =
+    ap (λ c. cond c (xor_bytes (sub_word (rot_word prev)) (rcon (i / nk))) (cond (eqb nk 8) (cond (eqb (i % 8) 4) (sub_word prev) prev) prev)) e0
+
+pub temp-B : (prev : List ℕ) (i nk : ℕ) → eqb (i % nk) 0 ≡ false → eqb nk 8 ≡ true → eqb (i % 8) 4 ≡ true → temp_of prev i nk ≡ sub_word prev
+temp-B prev i nk e0 e1 e2 =
+    ap (λ c. cond c (xor_bytes (sub_word (rot_word prev)) (rcon (i / nk))) (cond (eqb nk 8) (cond (eqb (i % 8) 4) (sub_word prev) prev) prev)) e0
+    ∙ ap (λ c. cond c (cond (eqb (i % 8) 4) (sub_word prev) prev) prev) e1
+    ∙ ap (λ c. cond c (sub_word prev) prev) e2
+
+pub temp-C1 : (prev : List ℕ) (i nk : ℕ) → eqb (i % nk) 0 ≡ false → eqb nk 8 ≡ false → temp_of prev i nk ≡ prev
+temp-C1 prev i nk e0 e1 =
+    ap (λ c. cond c (xor_bytes (sub_word (rot_word prev)) (rcon (i / nk))) (cond (eqb nk 8) (cond (eqb (i % 8) 4) (sub_word prev) prev) prev)) e0
+    ∙ ap (λ c. cond c (cond (eqb (i % 8) 4) (sub_word prev) prev) prev) e1
+
+pub temp-C2 : (prev : List ℕ) (i nk : ℕ) → eqb (i % nk) 0 ≡ false → eqb nk 8 ≡ true → eqb (i % 8) 4 ≡ false → temp_of prev i nk ≡ prev
+temp-C2 prev i nk e0 e1 e2 =
+    ap (λ c. cond c (xor_bytes (sub_word (rot_word prev)) (rcon (i / nk))) (cond (eqb nk 8) (cond (eqb (i % 8) 4) (sub_word prev) prev) prev)) e0
+    ∙ ap (λ c. cond c (cond (eqb (i % 8) 4) (sub_word prev) prev) prev) e1
+    ∙ ap (λ c. cond c (sub_word prev) prev) e2

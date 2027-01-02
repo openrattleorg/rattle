@@ -22,8 +22,8 @@
 //!
 //! Tested against the vectors of RFC 8439 and proved against a plain reading of RFC 8439
 //! section 2.8 (`aead/specs/Lib.antt`), over the proved ChaCha20 and Poly1305: `seal` gives
-//! `ciphertext || tag`, and `open` gives the plaintext exactly when the tag matches. Not proved: that
-//! nothing panics, and that the time does not depend on the secrets. The keys
+//! `ciphertext || tag`, and `open` gives the plaintext exactly when the tag matches. Each ends, and
+//! none panics. Not proved: that the time does not depend on the secrets. The keys
 //! and the one-time key are not wiped from memory afterwards.
 
 use crate::ct;
@@ -60,6 +60,7 @@ impl std::error::Error for Error {}
 
 /// RFC 8439 section 2.8's limit on the message: `text` bytes. The limit on the
 /// additional data is 2^64 - 1 bytes, which no slice can exceed, so it needs no check.
+#[total]
 fn check_length(text: u64) -> Result<(), Error>
     ensures within { text ≤ specs.max_plaintext → specs.is_ok result ≡ true }
     ensures beyond { specs.max_plaintext < text → result ≡ Err types.TooLong }
@@ -72,6 +73,7 @@ fn check_length(text: u64) -> Result<(), Error>
 
 /// The one-time Poly1305 key for this key and nonce: the first 32 bytes of
 /// ChaCha20 block 0 (RFC 8439 section 2.6).
+#[total]
 pub fn poly1305_key(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN]) -> [u8; poly1305::KEY_LEN]
     ensures { result ≡ specs.otk key.now nonce.now }
 {
@@ -86,6 +88,7 @@ pub fn poly1305_key(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN]) -> [u8; poly13
 /// The tag over the additional data and the ciphertext (RFC 8439 section 2.8):
 /// `aad`, zeros to 16 bytes, `ciphertext`, zeros to 16 bytes, then the two
 /// lengths as 64-bit little-endian numbers, additional data first.
+#[total]
 fn tag(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
@@ -108,6 +111,7 @@ fn tag(
 
 /// Encrypts the message in `buf` and appends the tag: `buf` becomes
 /// `ciphertext || tag`, 16 bytes longer. On an error `buf` is not changed.
+#[total]
 pub fn seal_in_place(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
@@ -139,6 +143,7 @@ pub fn seal_in_place(
 }
 
 /// Encrypts `plaintext` and returns `ciphertext || tag`.
+#[total]
 pub fn seal(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
@@ -162,6 +167,7 @@ pub fn seal(
 /// Checks the tag of the `ciphertext || tag` in `buf`; only if it is right,
 /// decrypts, removes the tag and leaves the plaintext in `buf`. On any error
 /// `buf` is exactly as it was: the ciphertext is never decrypted.
+#[total]
 pub fn open_in_place(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
@@ -186,6 +192,15 @@ pub fn open_in_place(
             (specs.is_ok result ≡ true)
               × (buf.new ≡ specs.crypt key.now nonce.now (take (length buf.old - 16) buf.old))
     }
+    ensures too_short { length buf.old < 16 → result ≡ Err types.TooShort }
+    ensures too_long {
+        16 ≤ length buf.old → specs.max_plaintext < length buf.old - 16 → result ≡ Err types.TooLong
+    }
+    ensures forged_tag {
+        16 ≤ length buf.old → length buf.old - 16 ≤ specs.max_plaintext →
+            (specs.mac key.now nonce.now aad.now (take (length buf.old - 16) buf.old) ≢ drop (length buf.old - 16) buf.old) →
+            result ≡ Err types.Forged
+    }
 {
     let text_len = match buf.len().checked_sub(TAG_LEN) {
         Some(n) => n,
@@ -208,6 +223,7 @@ pub fn open_in_place(
 }
 
 /// Checks the tag of `sealed` (`ciphertext || tag`) and returns the plaintext.
+#[total]
 pub fn open(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
@@ -228,6 +244,15 @@ pub fn open(
             (specs.mac key.now nonce.now aad.now (take (length sealed.now - 16) sealed.now) ≡ drop (length sealed.now - 16) sealed.now) →
             (specs.is_ok result ≡ true)
               × (specs.payload result ≡ specs.crypt key.now nonce.now (take (length sealed.now - 16) sealed.now))
+    }
+    ensures too_short { length sealed.now < 16 → result ≡ Err types.TooShort }
+    ensures too_long {
+        16 ≤ length sealed.now → specs.max_plaintext < length sealed.now - 16 → result ≡ Err types.TooLong
+    }
+    ensures forged_tag {
+        16 ≤ length sealed.now → length sealed.now - 16 ≤ specs.max_plaintext →
+            (specs.mac key.now nonce.now aad.now (take (length sealed.now - 16) sealed.now) ≢ drop (length sealed.now - 16) sealed.now) →
+            result ≡ Err types.Forged
     }
 {
     let mut buf = sealed.to_vec();

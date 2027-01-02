@@ -29,8 +29,10 @@ const K256: [u32; 64] = [
     0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+#[never_panics]
 fn pad(msg: &[u8], block_len: usize, bitlen: u128, len_bytes: usize) -> Vec<u8>
     requires { (0 < block_len) × (len_bytes ≤ block_len) × (len_bytes ≤ 16) }
+    total_if { 0 < len_bytes }
     ensures {
         let zeros = length result - length msg.now - 1 - len_bytes in
         (result ≡ msg.now ++ [ 128 ] ++ replicate zeros 0 ++ drop (16 - len_bytes) (big_endian 16 bitlen))
@@ -50,6 +52,7 @@ fn pad(msg: &[u8], block_len: usize, bitlen: u128, len_bytes: usize) -> Vec<u8>
     out
 }
 
+#[total]
 fn compress256(h: &mut [u32; 8], block: &[u8])
     requires { length block.now ≡ 64 }
     ensures { h.new ≡ specs.compress h.old block.now }
@@ -93,6 +96,7 @@ fn compress256(h: &mut [u32; 8], block: &[u8])
 /// The digest of a message once its whole blocks have left the hash value `h`:
 /// `rest` is the bytes after them, and `bitlen` the length of the whole
 /// message in bits. `sha256` and `Sha256::finish` both end here.
+#[total]
 fn finish256(mut h: [u32; 8], rest: &[u8], bitlen: u128) -> [u8; 32]
     ensures {
         result ≡ specs.digest (specs.hash_blocks h (specs.pad_with rest.now bitlen)
@@ -111,6 +115,7 @@ fn finish256(mut h: [u32; 8], rest: &[u8], bitlen: u128) -> [u8; 32]
 }
 
 /// SHA-256 of `msg` (FIPS 180-4).
+#[total]
 pub fn sha256(msg: &[u8]) -> [u8; 32]
     ensures { result ≡ specs.sha256 msg.now }
 {
@@ -136,6 +141,8 @@ pub struct Sha256 {
 }
 
 impl Sha256 {
+    /// A hasher that has read nothing yet.
+    #[total]
     pub fn new() -> Self
         ensures { specs.Holds result.state result.buf result.len [] }
     {
@@ -147,6 +154,8 @@ impl Sha256 {
             (m : List ℕ) → specs.Holds self.old.state self.old.buf self.old.len m
             → specs.Holds self.new.state self.new.buf self.new.len (m ++ data.now)
         }
+        total_if { ⊤ }
+        panics_only_if { (64 < length self.old.buf) ⊎ (2 ^ 128 ≤ self.old.len + length data.now) }
     {
         self.len += data.len() as u128;
         // First the block that an earlier call left unfinished.
@@ -171,12 +180,15 @@ impl Sha256 {
 
     pub fn finish(self) -> [u8; 32]
         ensures { (m : List ℕ) → specs.Holds self.state self.buf self.len m → result ≡ specs.sha256 m }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ 125 ≤ self.len }
     {
         finish256(self.state, &self.buf, self.len * 8)
     }
 }
 
 impl Default for Sha256 {
+    #[total]
     fn default() -> Self { Self::new() }
 }
 

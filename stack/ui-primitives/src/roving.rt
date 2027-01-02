@@ -26,14 +26,21 @@ pub fn last(disabled: &[bool]) -> Option<usize> {
 /// move or nothing is enabled. With `wrap`, the arrows go round the ends;
 /// without, they stop at the last enabled item.
 pub fn step(disabled: &[bool], current: usize, key: Key, orientation: Orientation, wrap: bool) -> Option<usize> {
+    step_by(disabled.len(), current, key, orientation, wrap, |at| disabled[at])
+}
+
+/// As in `step`, but compute each item's disabled state as it is needed.
+pub(crate) fn step_by(
+    count: usize, current: usize, key: Key, orientation: Orientation, wrap: bool, disabled: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let first = || (0..count).find(|&at| !disabled(at));
     let forward = match (key, orientation) {
-        (Key::Home, _) => return first(disabled),
-        (Key::End, _) => return last(disabled),
+        (Key::Home, _) => return first(),
+        (Key::End, _) => return (0..count).rfind(|&at| !disabled(at)),
         (Key::Down, Orientation::Vertical) | (Key::Right, Orientation::Horizontal) => true,
         (Key::Up, Orientation::Vertical) | (Key::Left, Orientation::Horizontal) => false,
         _ => return None,
     };
-    let count = disabled.len();
     let mut at = current.min(count.checked_sub(1)?);
     for _ in 0..count {
         at = match (forward, wrap) {
@@ -41,9 +48,9 @@ pub fn step(disabled: &[bool], current: usize, key: Key, orientation: Orientatio
             (false, _) if at > 0 => at - 1,
             (true, true) => 0,
             (false, true) => count - 1,
-            (_, false) => return (!disabled[current.min(count - 1)]).then_some(current).or(first(disabled)),
+            (_, false) => return (!disabled(current.min(count - 1))).then_some(current).or_else(first),
         };
-        if !disabled[at] {
+        if !disabled(at) {
             return Some(at);
         }
     }
@@ -53,9 +60,14 @@ pub fn step(disabled: &[bool], current: usize, key: Key, orientation: Orientatio
 /// The next enabled item after `current` whose label starts with `c`,
 /// case ignored, going round; `None` if there is none.
 pub fn typeahead(labels: &[&str], disabled: &[bool], current: usize, c: char) -> Option<usize> {
+    typeahead_by(labels, current, c, |at| disabled[at])
+}
+
+/// As in `typeahead`, but compute each item's disabled state as it is needed.
+pub(crate) fn typeahead_by(labels: &[&str], current: usize, c: char, disabled: impl Fn(usize) -> bool) -> Option<usize> {
     let count = labels.len();
     let wanted: String = c.to_lowercase().collect();
     (1..=count)
         .map(|offset| (current + offset) % count)
-        .find(|&at| !disabled[at] && labels[at].trim_start().to_lowercase().starts_with(&wanted))
+        .find(|&at| !disabled(at) && labels[at].trim_start().to_lowercase().starts_with(&wanted))
 }

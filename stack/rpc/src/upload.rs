@@ -169,6 +169,8 @@ fn hand(parts: &SyncSender<Piece>, mut piece: Piece) -> Option<Result<(), ()>> {
             Err(TrySendError::Disconnected(_)) => return None,
             Err(TrySendError::Full(back)) if Instant::now() < deadline => {
                 piece = back;
+                #[cfg(test)]
+                tests::waits(&piece);
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(TrySendError::Full(_)) => return Some(Err(())),
