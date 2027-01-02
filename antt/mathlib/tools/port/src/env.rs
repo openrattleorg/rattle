@@ -180,6 +180,31 @@ fn flat(cells: &[Cell]) -> &[u32] { unsafe { std::slice::from_raw_parts(cells.as
 fn bytes(words: &[u32]) -> &[u8] { unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) } }
 extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
 
+/// Whether each node of a term's segment names only nodes before it as its parts, and the root is one of them.
+fn ordered(s: &[Cell]) -> bool {
+    let mut node = vec![false; s.len()];
+    let mut i = 1;
+    while i < s.len() {
+        let (tag, a) = split(s[i]);
+        let next = i + width(tag, a);
+        if next > s.len() { return false }
+        let earlier = |part: u32| node.get(part as usize) == Some(&true);
+        let well = match tag {
+            APP | LMAX | LIMAX => earlier(a) && earlier(s[i][1]),
+            LAM | PI => earlier(a) && earlier(s[i][1]),
+            LET => earlier(a) && earlier(s[i][1]) && earlier(s[i + 1][0]),
+            CONST => earlier(s[i][1]),
+            PROJ | SORT | LSUCC => earlier(a),
+            LIST => (1..=a as usize).all(|k| earlier(s[i + k / 2][k % 2])),
+            _ => true,
+        };
+        if !well { return false }
+        node[i] = true;
+        i = next;
+    }
+    node.get(s[0][0] as usize) == Some(&true)
+}
+
 struct Words(&'static [u32]);
 impl Words {
     fn w(&mut self) -> u32 { let x = self.0[0]; self.0 = &self.0[1..]; x }
@@ -962,7 +987,21 @@ impl Env {
             let m = env.decls[c as usize].as_ref().unwrap().module;
             env.modules[m as usize].decls.push(c);
         }
+        for d in env.decls.iter().flatten() {
+            env.ordered(d.ty, path);
+            match &d.kind {
+                Kind::Thm(v) | Kind::Def(v, _) | Kind::Opaque(v) => env.ordered(*v, path),
+                Kind::Rec(r) => for u in &r.rules { env.ordered(u.rhs, path) },
+                _ => {}
+            }
+        }
         env
+    }
+    /// The dump writes each part of a term before the node that has it. Every walk over a term rests on that: with a part that isn't
+    /// an earlier node, a walk could come round to where it was, and never end.
+    fn ordered(&self, e: Raw, path: &str) {
+        let s = self.segment(e);
+        assert!(ordered(s), "{path}: a term names a part that isn't an earlier node of it");
     }
     #[inline] fn segment(&self, e: Raw) -> &[Cell] {
         let s = if (e as usize) < self.cells.len() { &self.cells[e as usize..] } else { &self.more[e as usize - self.cells.len()..] };
@@ -1320,5 +1359,29 @@ impl Cx {
         if a == b || self.ln(b) == LN::Zero || self.ln(a) == LN::Zero { return b }
         if let LN::Succ(z) = self.ln(a) { if self.ln(z) == LN::Zero { return b } }
         self.lmk(LN::IMax(a, b))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A segment with these nodes and this root.
+    fn segment(root: u32, nodes: &[Cell]) -> Vec<Cell> {
+        std::iter::once([root, nodes.len() as u32 + 1]).chain(nodes.iter().copied()).collect()
+    }
+
+    #[test]
+    fn parts_stand_before_their_node() {
+        // Sort 0, a list of one level, a constant, a binder's type and the binder: Π (x : C) → Sort 0
+        let good = [[LZERO << 28, 0], [SORT << 28 | 1, 0], [LIST << 28 | 1, 1], [CONST << 28, 3], [PI << 28 | 4, 2], [0, 0]];
+        assert!(ordered(&segment(5, &good)));
+        // a PI whose body is itself, one whose body comes later, and a part that is the middle of a node
+        assert!(!ordered(&segment(2, &[[LZERO << 28, 0], [PI << 28 | 1, 2], [0, 0]])));
+        assert!(!ordered(&segment(2, &[[LZERO << 28, 0], [PI << 28 | 1, 4], [0, 0], [APP << 28 | 2, 1]])));
+        assert!(!ordered(&segment(4, &[[LZERO << 28, 0], [PI << 28 | 1, 1], [PI << 28 | 1, 2], [APP << 28 | 3, 1]])));
+        // a root that is no node, and a node that runs past the end
+        assert!(!ordered(&segment(0, &[[LZERO << 28, 0]])));
+        assert!(!ordered(&segment(1, &[[LAM << 28, 0]])));
     }
 }

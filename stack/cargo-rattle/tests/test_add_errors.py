@@ -142,6 +142,14 @@ class AddErrorTests(unittest.TestCase):
         self.assertNotIn("Traceback", err)
         self.assert_nothing_written()
 
+    def test_a_long_version_of_a_stranger_is_cut_short_in_the_message(self):
+        version = "0." + "1" * 55
+        path = self.archive([("evil-%s/Rattle.json" % version, manifest(version=version))])
+        _, err = self.add(path.as_uri(), 1)
+        self.assertIn("three numbers", err)
+        self.assertNotIn("1" * 50, err)
+        self.assert_nothing_written()
+
     def test_an_entry_that_was_there_stays_when_the_new_archive_is_refused(self):
         (self.prog / "Rattle.json").write_text('{"packages": {"keep": {"version": "1.0.0", '
                                                '"path": "../keep"}}}\n', encoding="utf-8")

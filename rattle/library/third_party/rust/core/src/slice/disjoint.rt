@@ -153,6 +153,33 @@ impl<'a, T> MutSlice<'a, T> {
         }
         Ok(step_through([(); N], Lending::new(&indices, len, Lender::new(self))))
     }
+
+    /// # Safety
+    ///
+    /// Each index is in bounds, and no two overlap, as `get_disjoint_mut` tests them.
+    ///
+    /// Unlike Rust's, it still tests them: it takes the time of `get_disjoint_mut`, and its abort
+    /// is proved out of reach for a caller that meets the `requires`.
+    #[inline]
+    pub unsafe fn get_disjoint_unchecked_mut<I: GetDisjointMutIndex<'a, T>, const N: usize>(
+        self,
+        indices: [I; N],
+    ) -> [I::Output; N]
+        requires {
+            specs.disjoint.AreDisjoint (λ (index : I). I-GetDisjointMutIndex.fits index (length self.old))
+              I-GetDisjointMutIndex.span indices N
+        }
+        ensures lends {
+            let span = I-GetDisjointMutIndex.span in
+            specs.disjoint.Show span self.old self.new I-GetDisjointMutIndex.shows indices result
+            × specs.disjoint.KeepOthers span self.old self.new indices
+        }
+    {
+        match self.get_disjoint_mut(indices) {
+            Ok(parts) => parts,
+            Err(_) => crate::panicking::abort("get_disjoint_unchecked_mut: out of bounds or overlapping"),
+        }
+    }
 }
 
 /// Each index is tested against the length, and then against those before it.

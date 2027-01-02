@@ -21,7 +21,9 @@ if [ $# -eq 0 ]; then
   python3 "$here/link.py" held "$top" out > held.txt
 else
   echo "== dump"
-  lean/dump lean.dump -i Mathlib -i Batteries -i Final -f tables/roots.txt $(printf -- '-r %s ' "$@")
+  # (one '-r NAME' for each name, whatever the name holds)
+  given=(); for n; do given+=(-r "$n"); done
+  lean/dump lean.dump -i Mathlib -i Batteries -i Final -f tables/roots.txt "${given[@]}"
   echo "== translate"
   roots=$(IFS=,; echo "$*")
   # first which of the new definitions can unfold everywhere, then their casts

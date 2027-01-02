@@ -10,6 +10,7 @@ use foreign::Crossing;
 use limits::{BLOCKS_PER_LOAD, CompilationConfig, MAX_SKIPPED_BYTES};
 use link_prune::{Choice, Kept};
 use link_versions::Versions;
+use mir_library::Bodies;
 use object::{
     Batch, Contents, Declaration, Definition, FOOTER_BYTES, Import, Linkable, Object, Place,
     StoredObject, Symbol,
@@ -121,6 +122,28 @@ pub fn imported_items(inputs: &[Input]) -> HashSet<ItemId> {
                 ids.reserve(it.object.imports().len());
                 ids.extend(it.object.imports().iter().filter_map(|it| it.symbol.item()));
             }
+        }
+    }
+    ids
+}
+
+/// What a link takes apart or calls to join foreign code: the functions at the border, and the types,
+/// statics and impls of their crates.
+pub fn crossing_items(crates: &[Bodies]) -> Vec<ItemId> {
+    let mut ids = Vec::new();
+    for bodies in crates {
+        let mut declared = HashSet::new();
+        for it in bodies.declarations() {
+            declared.insert(it.id);
+        }
+        let before = ids.len();
+        for it in bodies.functions() {
+            if declared.contains(&Crossing::constant_of(it.id)) {
+                ids.push(it.id);
+            }
+        }
+        if ids.len() > before {
+            ids.extend(declared.iter().copied());
         }
     }
     ids

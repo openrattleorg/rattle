@@ -1,0 +1,469 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Doubling and adding with the x-coordinate alone, on the curve Y² = X³ + dAX² + d²X, over a field where d ≠ 0, 2 ≠ 0
+-- and x² + Axz + z² is 0 only if z is. With x = X / d and y = Y / d² that is dy² = x³ + Ax² + x: the Montgomery curve
+-- for d = 1, and its twist where d isn't a square.
+-- `Shows x z P` says that x / z is that coordinate of P, or that z is 0 and P is the point at infinity.
+from mathlib.Algebra.Arithmetic.NatCast use #◌
+from mathlib.Algebra.Field.Defs use Field
+from mathlib.Algebra.Group.Basic use sub-ne-zero
+from mathlib.Algebra.Group.Monoid use add-zero, zero-add
+from mathlib.Algebra.GroupWithZero.Basic use mul-ne-zero, pow-ne-zero
+from mathlib.Algebra.GroupWithZero.Defs use mul_left_cancel₀
+from mathlib.Algebra.GroupWithZero.Units.Basic use div-mul_cancel₀
+from mathlib.Algebra.NeZero use one-ne-zero
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve use Affine
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine use Nonsingular
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Formula.WeierstrassCurve.Affine use
+    Y-eq_of_X-eq, add_x, add_y, neg_y, slope, slope_of_X-ne, slope_of_Y-ne
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use
+    Point, add_comm_group, coded, has_add, has_zero, some, zero
+from mathlib.Base.Notation use ◌≢◌
+from mathlib.Core.Prelude use DecidableEq
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, by_em, or_elim, 𝟘, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^ₙ◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from std.Logic use inl, inr, ◌∨₁◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+mod NeZero where
+  pub from mathlib.Algebra.GroupWithZero.NeZero.NeZero use one
+mod Smooth where
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine.Nonsingular use
+      iff
+mod Curve where
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine.Equation use
+      iff
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine.Nonsingular use
+      «unfold»
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Formula.WeierstrassCurve.Affine.Nonsingular use
+      add, neg
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use
+      add_of_X-ne, add_of_Y-eq, add_of_Y-ne, neg-some, neg-zero, some-ne-zero
+
+-- Equations in any commutative ring. a is the constant a24 of RFC 7748, and A = 4a + 2.
+mod _ {ℓ} {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ where
+  abbrev pub big : R → R
+  big a = # 4 * a + # 2
+
+  abbrev pub quadratic : (a x z : R) → R
+  quadratic a x z = x ^ₙ 2 + big a * x * z + z ^ₙ 2
+
+  abbrev pub cubic : (a d x : R) → R
+  cubic a d x = x ^ₙ 3 + d * big a * x ^ₙ 2 + d ^ₙ 2 * x
+
+  -- What the ladder computes for 2P, and for P + Q from the x-coordinate u of Q - P.
+  abbrev pub twice_x : (x z : R) → R
+  twice_x x z = (x + z) ^ₙ 2 * (x - z) ^ₙ 2
+
+  abbrev pub twice_z : (a x z : R) → R
+  twice_z a x z = ((x + z) ^ₙ 2 - (x - z) ^ₙ 2) * ((x + z) ^ₙ 2 + a * ((x + z) ^ₙ 2 - (x - z) ^ₙ 2))
+
+  abbrev pub sum_x : (x z x' z' : R) → R
+  sum_x x z x' z' = ((x' - z') * (x + z) + (x' + z') * (x - z)) ^ₙ 2
+
+  abbrev pub sum_z : (u x z x' z' : R) → R
+  sum_z u x z x' z' = u * ((x' - z') * (x + z) - (x' + z') * (x - z)) ^ₙ 2
+
+  twice_z-is : (a x z : R) → twice_z a x z ≡ # 4 * x * z * quadratic a x z
+  twice_z-is a x z = by_ring (reify terms) tt
+
+  -- d³ twice_z and d⁴ twice_x, if dx = zX.
+  scaled_z : (a d x z X : R) → d * x ≡ z * X → d ^ₙ 3 * twice_z a x z ≡ # 4 * z ^ₙ 4 * cubic a d X
+  scaled_z a d x z X h =
+      let f : R → R = λ t. # 4 * t * z * (t ^ₙ 2 + big a * d * t * z + d ^ₙ 2 * z ^ₙ 2) in
+      let e : d ^ₙ 3 * twice_z a x z ≡ f (d * x) = by_ring (reify terms) tt in
+      e ∙ ap f h ∙ by_ring (reify terms) tt
+
+  scaled_x : (d x z X : R) → d * x ≡ z * X → d ^ₙ 4 * twice_x x z ≡ z ^ₙ 4 * (X ^ₙ 2 - d ^ₙ 2) ^ₙ 2
+  scaled_x d x z X h =
+      let f : R → R = λ t. (t ^ₙ 2 - d ^ₙ 2 * z ^ₙ 2) ^ₙ 2 in
+      let e : d ^ₙ 4 * twice_x x z ≡ f (d * x) = by_ring (reify terms) tt in
+      e ∙ ap f h ∙ by_ring (reify terms) tt
+
+  -- The same for a sum, if also dx' = z'X'.
+  scaled_sum_x : (d x z X x' z' X' : R)
+      → d * x ≡ z * X
+      → d * x' ≡ z' * X'
+      → d ^ₙ 4 * sum_x x z x' z' ≡ # 4 * z ^ₙ 2 * z' ^ₙ 2 * (X * X' - d ^ₙ 2) ^ₙ 2
+  scaled_sum_x d x z X x' z' X' h h' =
+      let f : R → R → R = λ s t. # 4 * (s * t - d ^ₙ 2 * z * z') ^ₙ 2 in
+      let e : d ^ₙ 4 * sum_x x z x' z' ≡ f (d * x) (d * x') = by_ring (reify terms) tt in
+      e ∙ ap₂ f h h' ∙ by_ring (reify terms) tt
+
+  scaled_sum_z : (d u x z X x' z' X' : R)
+      → d * x ≡ z * X
+      → d * x' ≡ z' * X'
+      → d ^ₙ 2 * sum_z u x z x' z' ≡ # 4 * z ^ₙ 2 * z' ^ₙ 2 * u * (X' - X) ^ₙ 2
+  scaled_sum_z d u x z X x' z' X' h h' =
+      let f : R → R → R = λ s t. # 4 * u * (t * z - s * z') ^ₙ 2 in
+      let e : d ^ₙ 2 * sum_z u x z x' z' ≡ f (d * x) (d * x') = by_ring (reify terms) tt in
+      e ∙ ap₂ f h h' ∙ by_ring (reify terms) tt
+
+  -- The tangent: (3X² + 2dAX + d²)² - 4Y²(dA + 2X), for a point of the curve.
+  tangent : (a d X Y : R)
+      → Y ^ₙ 2 ≡ cubic a d X
+      → (# 3 * X ^ₙ 2 + # 2 * (d * big a) * X + d ^ₙ 2) ^ₙ 2 - (# 2 * Y) ^ₙ 2 * (d * big a + X + X)
+        ≡ (X ^ₙ 2 - d ^ₙ 2) ^ₙ 2
+  tangent a d X Y h =
+      let f : R → R =
+        λ t. (# 3 * X ^ₙ 2 + # 2 * (d * big a) * X + d ^ₙ 2) ^ₙ 2 - # 4 * t * (d * big a + X + X) in
+      let e : _ ≡ f (Y ^ₙ 2) = by_ring (reify terms) tt in e ∙ ap f h ∙ by_ring (reify terms) tt
+
+  -- The chords of P + Q and Q - P: the product of their x-coordinates.
+  chords : (a d X Y X' Y' : R)
+      → Y ^ₙ 2 ≡ cubic a d X
+      → Y' ^ₙ 2 ≡ cubic a d X'
+      → ((Y' - Y) ^ₙ 2 - (X' - X) ^ₙ 2 * (d * big a + X' + X))
+          * ((Y' + Y) ^ₙ 2 - (X' - X) ^ₙ 2 * (d * big a + X' + X))
+        ≡ (X' - X) ^ₙ 2 * (X * X' - d ^ₙ 2) ^ₙ 2
+  chords a d X Y X' Y' h h' =
+      let f : R → R → R = λ s t.
+        (t - s) ^ₙ 2
+        - (X' - X) ^ₙ 2 * (d * big a + X' + X) * (# 2 * (s + t))
+        + ((X' - X) ^ₙ 2 * (d * big a + X' + X)) ^ₙ 2 in
+      let e : _ ≡ f (Y ^ₙ 2) (Y' ^ₙ 2) = by_ring (reify terms) tt in
+      e ∙ ap₂ f h h' ∙ by_ring (reify terms) tt
+
+mod _ {ℓ} {F : Type ℓ} ⦃cF : Coded F⦄ ⦃fF : Field F⦄ ⦃dF : DecidableEq F⦄ (a d : F) where
+  abbrev pub curve : Affine F
+  curve = record { a₁ = 𝟘; a₂ = d * big a; a₃ = 𝟘; a₄ = d ^ₙ 2; a₆ = 𝟘 }
+
+  abbrev pub Shows : F → F → Point curve → Type ℓ
+  Shows x z zero = (x ≢ 𝟘) × (z ≡ 𝟘)
+  Shows x z (some X _ _) = (d * x ≡ z * X) × (z ≢ 𝟘)
+
+  pub on_curve : (X Y : F) → Nonsingular curve X Y → Y ^ₙ 2 ≡ cubic a d X
+  on_curve X Y h =
+      let e = (Curve.iff X Y).0 (Curve.«unfold» h).0 in
+      let apart : Y ^ₙ 2 ≡ Y ^ₙ 2 + 𝟘 * X * Y + 𝟘 * Y = by_ring (reify terms) tt in
+      apart ∙ e ∙ by_ring (reify terms) tt
+
+  first : Point curve → F
+  first zero = 𝟘
+  first (some X _ _) = X
+
+  same_place : (X Y X' Y' : F) (h : Nonsingular curve X Y) (h' : Nonsingular curve X' Y')
+      → X ≡ X'
+      → Y ≡ Y'
+      → some X Y h ≡ some X' Y' h'
+  same_place X Y X' Y' h h' ex ey =
+      subst (λ (p : F × F). (k : Nonsingular curve p.0 p.1) → some X Y h ≡ some p.0 p.1 k)
+        {x = (X, Y)} {y = (X', Y')} (λ i. (ex i, ey i)) (λ k. refl) h'
+
+  -- The line of slope s = l / (X₁ - X₂).
+  line : (X₁ X₂ s l : F)
+      → s * (X₁ - X₂) ≡ l
+      → (X₂ - X₁) ^ₙ 2 * add_x curve X₁ X₂ s ≡ l ^ₙ 2 - (X₂ - X₁) ^ₙ 2 * (d * big a + X₂ + X₁)
+  unfolding add_x
+  line X₁ X₂ s l h =
+      let e : (X₂ - X₁) ^ₙ 2 * add_x curve X₁ X₂ s
+          ≡ (s * (X₁ - X₂)) ^ₙ 2 - (X₂ - X₁) ^ₙ 2 * (d * big a + X₂ + X₁) =
+        by_ring (reify terms) tt in
+      e ∙ ap (λ t. t ^ₙ 2 - (X₂ - X₁) ^ₙ 2 * (d * big a + X₂ + X₁)) h
+
+  tangent_line : (X Y s l : F)
+      → s * (# 2 * Y) ≡ l
+      → (# 2 * Y) ^ₙ 2 * add_x curve X X s ≡ l ^ₙ 2 - (# 2 * Y) ^ₙ 2 * (d * big a + X + X)
+  unfolding add_x
+  tangent_line X Y s l h =
+      let e : (# 2 * Y) ^ₙ 2 * add_x curve X X s
+          ≡ (s * (# 2 * Y)) ^ₙ 2 - (# 2 * Y) ^ₙ 2 * (d * big a + X + X) =
+        by_ring (reify terms) tt in
+      e ∙ ap (λ t. t ^ₙ 2 - (# 2 * Y) ^ₙ 2 * (d * big a + X + X)) h
+
+  mod _ (d0 : d ≢ 𝟘) (two : # 2 ≢ 𝟘 {α = F})
+      (no_flat : (x z : F) → z ≢ 𝟘 → quadratic a x z ≢ 𝟘) where
+    four : # 4 ≢ 𝟘 {α = F}
+    four e =
+        let k : ◌≡◌ {A = F} (# 2 * # 2) (# 4) = by_ring (reify terms) tt in
+        mul-ne-zero two two (k ∙ e)
+
+    vanishes : (c t : F) → c ≢ 𝟘 → c * t ≡ 𝟘 → t ≡ 𝟘
+    vanishes c t n e = mul_left_cancel₀ n (e ∙ by_ring (reify terms) tt)
+
+    survives : (c t k : F) → k ≢ 𝟘 → c * t ≡ k → t ≢ 𝟘
+    survives c t k n e z = n (sym e ∙ ap (λ s. c * s) z ∙ by_ring (reify terms) tt)
+
+    not_opposite : (X Y : F) → Y ≢ 𝟘 → Y ≢ neg_y curve X Y
+    not_opposite X Y n e =
+        let k : # 2 * Y ≡ Y - neg_y curve X Y = by_ring (reify terms) tt in
+        mul-ne-zero two n (k ∙ ap (λ t. t - neg_y curve X Y) e ∙ by_ring (reify terms) tt)
+
+    -- The x-coordinate of 2P.
+    twice_point : (X Y : F) (h : Nonsingular curve X Y)
+        → Y ≢ 𝟘
+        → (X₂ Y₂ : F) × (h₂ : Nonsingular curve X₂ Y₂) × (some X Y h + some X Y h ≡ some X₂ Y₂ h₂)
+          × ((# 2 * Y) ^ₙ 2 * X₂ ≡ (X ^ₙ 2 - d ^ₙ 2) ^ₙ 2)
+    twice_point X Y h n =
+        let o = not_opposite X Y n in
+        let l = # 3 * X ^ₙ 2 + # 2 * (d * big a) * X + d ^ₙ 2 in
+        let bottom : Y - neg_y curve X Y ≡ # 2 * Y = by_ring (reify terms) tt in
+        let top : l - 𝟘 * Y ≡ l = by_ring (reify terms) tt in
+        let steep : slope curve X X Y Y * (# 2 * Y) ≡ l =
+          ap (λ t. t * (# 2 * Y)) (slope_of_Y-ne refl o ∙ ap₂ ◌/◌ top bottom)
+          ∙ div-mul_cancel₀ _ (mul-ne-zero two n) in
+        (add_x curve X X (slope curve X X Y Y), add_y curve X X Y (slope curve X X Y Y),
+          Curve.add h h λ c. o c.1, Curve.add_of_Y-ne {h₁ = h} {h₂ = h} o,
+          tangent_line X Y _ l steep ∙ tangent a d X Y (on_curve X Y h))
+
+    pub twice :
+        (x z : F) (P : Point curve) → Shows x z P → Shows (twice_x x z) (twice_z a x z) (P + P)
+    twice x z zero (n, e) =
+        let ex : twice_x x 𝟘 ≡ x ^ₙ 4 = by_ring (reify terms) tt in
+        let ez : twice_z a x 𝟘 ≡ 𝟘 = by_ring (reify terms) tt in
+        subst (Shows _ _) (sym (zero-add {M = Point curve} zero))
+          (λ k. pow-ne-zero 4 n (sym ex ∙ ap (twice_x x) (sym e) ∙ k), ap (twice_z a x) e ∙ ez)
+    twice x z (some X Y h) (e, n) = by_em (Y ≡ 𝟘) flat steep
+      where
+        in_z : d ^ₙ 3 * twice_z a x z ≡ # 4 * z ^ₙ 4 * Y ^ₙ 2
+        in_z = scaled_z a d x z X e ∙ ap (λ t. # 4 * z ^ₙ 4 * t) (sym (on_curve X Y h))
+
+        flat : Y ≡ 𝟘 → Shows (twice_x x z) (twice_z a x z) (some X Y h + some X Y h)
+        flat y0 =
+            let gone : twice_z a x z ≡ 𝟘 =
+              vanishes (d ^ₙ 3) _ (pow-ne-zero 3 d0)
+                (in_z ∙ ap (λ t. # 4 * z ^ₙ 4 * t ^ₙ 2) y0 ∙ by_ring (reify terms) tt) in
+            let at_zero : x ≡ 𝟘 =
+              by_em (x ≡ 𝟘) (λ k. k)
+                λ k. absurd (
+                  mul-ne-zero (mul-ne-zero (mul-ne-zero four k) n) (no_flat x z n)
+                    (sym (twice_z-is a x z) ∙ gone)) in
+            let ex : twice_x 𝟘 z ≡ z ^ₙ 4 = by_ring (reify terms) tt in
+            let back : 𝟘 ≡ neg_y curve X 𝟘 = by_ring (reify terms) tt in
+            subst (Shows _ _)
+              (sym (
+                Curve.add_of_Y-eq {h₁ = h} {h₂ = h} refl (y0 ∙ back ∙ ap (neg_y curve X) (sym y0))))
+              (λ k. pow-ne-zero 4 n (sym ex ∙ ap (λ t. twice_x t z) (sym at_zero) ∙ k), gone)
+
+        steep : Y ≢ 𝟘 → Shows (twice_x x z) (twice_z a x z) (some X Y h + some X Y h)
+        steep y0 =
+            let (X₂, Y₂, h₂, is, at) = twice_point X Y h y0 in
+            let left : d ^ₙ 3 * (d * twice_x x z) ≡ d ^ₙ 4 * twice_x x z =
+              by_ring (reify terms) tt in
+            let middle : z ^ₙ 4 * ((# 2 * Y) ^ₙ 2 * X₂) ≡ # 4 * z ^ₙ 4 * Y ^ₙ 2 * X₂ =
+              by_ring (reify terms) tt in
+            let right : d ^ₙ 3 * twice_z a x z * X₂ ≡ d ^ₙ 3 * (twice_z a x z * X₂) =
+              by_ring (reify terms) tt in
+            subst (Shows _ _) (sym is)
+              (mul_left_cancel₀ (pow-ne-zero 3 d0) (
+                  left
+                  ∙ scaled_x d x z X e
+                  ∙ ap (λ t. z ^ₙ 4 * t) (sym at)
+                  ∙ middle
+                  ∙ ap (λ t. t * X₂) (sym in_z)
+                  ∙ right),
+                survives (d ^ₙ 3) _ _
+                  (mul-ne-zero (mul-ne-zero four (pow-ne-zero 4 n)) (pow-ne-zero 2 y0)) in_z)
+
+    -- What two points of different x and their sum have in common with their difference.
+    sum_point :
+        (X Y X' Y' X₁ Y₁ : F) (h : Nonsingular curve X Y) (h' : Nonsingular curve X' Y')
+        (h₁ : Nonsingular curve X₁ Y₁)
+        → X ≢ X'
+        → some X' Y' h' + - some X Y h ≡ some X₁ Y₁ h₁
+        → (X₂ Y₂ : F) × (h₂ : Nonsingular curve X₂ Y₂) × (some X Y h + some X' Y' h'
+            ≡ some X₂ Y₂ h₂)
+          × ((X' - X) ^ₙ 2 * (X₂ * X₁) ≡ (X * X' - d ^ₙ 2) ^ₙ 2)
+    unfolding first
+    sum_point X Y X' Y' X₁ Y₁ h h' h₁ n is =
+        let n' : X' ≢ X = λ e. n (sym e) in
+        let g = X' - X in
+        let g0 : g ≢ 𝟘 = sub-ne-zero.1 n' in
+        let c = g ^ₙ 2 * (d * big a + X' + X) in
+        let s = slope curve X X' Y Y' in
+        let steep : s * (X - X') ≡ Y - Y' =
+          ap (λ t. t * (X - X')) (slope_of_X-ne n) ∙ div-mul_cancel₀ _ (sub-ne-zero.1 n) in
+        let Yₙ = neg_y curve X Y in
+        let hₙ = (Curve.neg X Y).1 h in
+        let s' = slope curve X' X Y' Yₙ in
+        let steep' : s' * g ≡ Y' - Yₙ = ap (λ t. t * g) (slope_of_X-ne n') ∙ div-mul_cancel₀ _ g0 in
+        let X₂ = add_x curve X X' s in
+        let D = add_x curve X' X s' in
+        let up : g ^ₙ 2 * X₂ ≡ (Y' - Y) ^ₙ 2 - c = line X X' s _ steep ∙ by_ring (reify terms) tt in
+        let turn : (X - X') ^ₙ 2 * D ≡ (Y' - Yₙ) ^ₙ 2 - (X - X') ^ₙ 2 * (d * big a + X + X') =
+          line X' X s' _ steep' in
+        let flip : g ^ₙ 2 * D ≡ (X - X') ^ₙ 2 * D = by_ring (reify terms) tt in
+        let down : g ^ₙ 2 * D ≡ (Y' + Y) ^ₙ 2 - c = flip ∙ turn ∙ by_ring (reify terms) tt in
+        let same : D ≡ X₁ = ap first (
+          sym (Curve.add_of_X-ne {h₁ = h'} {h₂ = hₙ} n')
+          ∙ ap (λ t. some X' Y' h' + t) (sym (Curve.neg-some h))
+          ∙ is) in
+        let split : g ^ₙ 2 * (g ^ₙ 2 * (X₂ * D)) ≡ g ^ₙ 2 * X₂ * (g ^ₙ 2 * D) =
+          by_ring (reify terms) tt in
+        (X₂, add_y curve X X' Y s, Curve.add h h' λ k. n k.0,
+          Curve.add_of_X-ne {h₁ = h} {h₂ = h'} n,
+          ap (λ t. g ^ₙ 2 * (X₂ * t)) (sym same)
+            ∙ mul_left_cancel₀ (pow-ne-zero 2 g0) (
+                split
+                ∙ ap₂ ◌*◌ up down
+                ∙ chords a d X Y X' Y' (on_curve X Y h) (on_curve X' Y' h')))
+
+    -- If one of the points is at infinity, the sum is the other one, whose x-coordinate is u.
+    alone : (m u x z X : F)
+        → d * u ≡ X
+        → d * x ≡ z * X
+        → d * (# 4 * m ^ₙ 2 * x ^ₙ 2) ≡ # 4 * u * m ^ₙ 2 * z ^ₙ 2 * X
+    alone m u x z X at e =
+        let k : z * (d * u) ≡ d * (z * u) = by_ring (reify terms) tt in
+        let is : x ≡ z * u = mul_left_cancel₀ d0 (e ∙ ap (λ t. z * t) (sym at) ∙ k) in
+        ap (λ t. d * (# 4 * m ^ₙ 2 * t ^ₙ 2)) is
+        ∙ by_ring (reify terms) tt
+        ∙ ap (λ t. # 4 * u * m ^ₙ 2 * z ^ₙ 2 * t) at
+
+    product_not_zero : (m u z : F) → m ≢ 𝟘 → u ≢ 𝟘 → z ≢ 𝟘 → # 4 * u * m ^ₙ 2 * z ^ₙ 2 ≢ 𝟘
+    product_not_zero m u z m0 u0 z0 =
+        mul-ne-zero (mul-ne-zero (mul-ne-zero four u0) (pow-ne-zero 2 m0)) (pow-ne-zero 2 z0)
+
+    -- Two points of the same x, and not equal: Q = - P.
+    sum_opposite :
+        (u x z x' z' X Y X' Y' : F) (h : Nonsingular curve X Y) (h' : Nonsingular curve X' Y')
+        (X₁ Y₁ : F) (h₁ : Nonsingular curve X₁ Y₁)
+        → X₁ ≢ 𝟘
+        → some X' Y' h' + - some X Y h ≡ some X₁ Y₁ h₁
+        → Shows x z (some X Y h)
+        → Shows x' z' (some X' Y' h')
+        → X ≡ X'
+        → Shows (sum_x x z x' z') (sum_z u x z x' z') (some X Y h + some X' Y' h')
+    unfolding first
+    sum_opposite u x z x' z' X Y X' Y' h h' X₁ Y₁ h₁ X₁0 is (e, n) (e', n') same =
+        let hₙ = (Curve.neg X Y).1 h in
+        let back : Y ≡ neg_y curve X (neg_y curve X Y) = by_ring (reify terms) tt in
+        let differ : Y' ≢ Y = λ k. Curve.some-ne-zero h₁ (
+          sym is
+          ∙ ap (λ t. some X' Y' h' + t) (Curve.neg-some h)
+          ∙ Curve.add_of_Y-eq {h₁ = h'} {h₂ = hₙ} (sym same) (k ∙ back)) in
+        let turned : Y' ≡ neg_y curve X Y =
+          or_elim (Y-eq_of_X-eq (Curve.«unfold» h').0 (Curve.«unfold» h).0 (sym same))
+            (λ k. absurd (differ k)) λ k. k in
+        let Y'0 : Y' ≢ 𝟘 = λ k.
+          let half : Y ≡ - neg_y curve X Y = by_ring (reify terms) tt in
+          let none : - 𝟘 {α = F} ≡ 𝟘 = by_ring (reify terms) tt in
+          differ (k ∙ sym none ∙ ap (λ t. - t) (sym k ∙ turned) ∙ sym half) in
+        let (X₂, Y₂, h₂, sum, at) = twice_point X' Y' h' Y'0 in
+        let minus : - some X Y h ≡ some X' Y' h' =
+          Curve.neg-some h ∙ same_place X (neg_y curve X Y) X' Y' hₙ h' same (sym turned) in
+        let X₂-is : X₂ ≡ X₁ = ap first (sym sum ∙ ap (λ t. some X' Y' h' + t) (sym minus) ∙ is) in
+        let gap0 : X' ^ₙ 2 - d ^ₙ 2 ≢ 𝟘 = λ k.
+          mul-ne-zero (pow-ne-zero 2 (mul-ne-zero two Y'0)) (λ o. X₁0 (sym X₂-is ∙ o))
+            (at ∙ ap (λ t. t ^ₙ 2) k ∙ by_ring (reify terms) tt) in
+        let opposite : Y ≡ neg_y curve X' Y' =
+          let k : neg_y curve X (neg_y curve X Y) ≡ neg_y curve X' (neg_y curve X Y) =
+            by_ring (reify terms) tt in
+          back ∙ k ∙ ap (neg_y curve X') (sym turned) in
+        let m0 = mul-ne-zero (mul-ne-zero four (pow-ne-zero 2 n)) (pow-ne-zero 2 n') in
+        let square : X' * X' - d ^ₙ 2 ≡ X' ^ₙ 2 - d ^ₙ 2 = by_ring (reify terms) tt in
+        let xs = scaled_sum_x d x z X x' z' X' e e' in
+        let zs = scaled_sum_z d u x z X x' z' X' e e' in
+        subst (Shows _ _) (sym (Curve.add_of_Y-eq {h₁ = h} {h₂ = h'} same opposite))
+          (survives (d ^ₙ 4) _ _ (mul-ne-zero m0 (pow-ne-zero 2 gap0)) (
+              xs
+              ∙ ap (λ t. # 4 * z ^ₙ 2 * z' ^ₙ 2 * t ^ₙ 2)
+                  (ap (λ t. t * X' - d ^ₙ 2) same ∙ square)),
+            vanishes (d ^ₙ 2) _ (pow-ne-zero 2 d0) (
+              zs
+              ∙ ap (λ t. # 4 * z ^ₙ 2 * z' ^ₙ 2 * u * (X' - t) ^ₙ 2) same
+              ∙ by_ring (reify terms) tt))
+
+    -- (x : z) shows P, and (x' : z') shows Q; u is the x-coordinate of Q - P, and not 0.
+    pub sum : (u x z x' z' : F) (P Q : Point curve) (X₁ Y₁ : F) (h₁ : Nonsingular curve X₁ Y₁)
+        → u ≢ 𝟘
+        → d * u ≡ X₁
+        → Q + - P ≡ some X₁ Y₁ h₁
+        → Shows x z P
+        → Shows x' z' Q
+        → Shows (sum_x x z x' z') (sum_z u x z x' z') (P + Q)
+    unfolding first
+    sum u x z x' z' zero Q X₁ Y₁ h₁ u0 at is (x0, z0) q =
+        let same : Q ≡ some X₁ Y₁ h₁ =
+          sym (add-zero {M = Point curve} Q) ∙ ap (λ t. Q + t) (sym Curve.neg-zero) ∙ is in
+        let (e', n') : Shows x' z' (some X₁ Y₁ h₁) = subst (Shows x' z') same q in
+        let ex : sum_x x 𝟘 x' z' ≡ # 4 * x ^ₙ 2 * x' ^ₙ 2 = by_ring (reify terms) tt in
+        let ez : sum_z u x 𝟘 x' z' ≡ # 4 * u * x ^ₙ 2 * z' ^ₙ 2 = by_ring (reify terms) tt in
+        let ex' = ap (λ t. sum_x x t x' z') z0 ∙ ex in
+        let ez' = ap (λ t. sum_z u x t x' z') z0 ∙ ez in
+        subst (Shows _ _) (sym (zero-add {M = Point curve} Q ∙ same))
+          (ap (λ t. d * t) ex' ∙ alone x u x' z' X₁ at e' ∙ ap (λ t. t * X₁) (sym ez'),
+            λ k. product_not_zero x u z' x0 u0 n' (sym ez' ∙ k))
+    sum u x z x' z' (some X Y h) zero X₁ Y₁ h₁ u0 at is (e, n) (x'0, z'0) =
+        let minus = zero-add {M = Point curve} (- some X Y h) in
+        let same : X ≡ X₁ = ap first (sym (Curve.neg-some h) ∙ sym minus ∙ is) in
+        let ex : sum_x x z x' 𝟘 ≡ # 4 * x' ^ₙ 2 * x ^ₙ 2 = by_ring (reify terms) tt in
+        let ez : sum_z u x z x' 𝟘 ≡ # 4 * u * x' ^ₙ 2 * z ^ₙ 2 = by_ring (reify terms) tt in
+        let ex' = ap (λ t. sum_x x z x' t) z'0 ∙ ex in
+        let ez' = ap (λ t. sum_z u x z x' t) z'0 ∙ ez in
+        subst (Shows _ _) (sym (add-zero {M = Point curve} (some X Y h)))
+          (ap (λ t. d * t) ex' ∙ alone x' u x z X (at ∙ sym same) e ∙ ap (λ t. t * X) (sym ez'),
+            λ k. product_not_zero x' u z x'0 u0 n (sym ez' ∙ k))
+    sum u x z x' z' (some X Y h) (some X' Y' h') X₁ Y₁ h₁ u0 at is (e, n) (e', n') =
+        by_em (X ≡ X')
+          (sum_opposite u x z x' z' X Y X' Y' h h' X₁ Y₁ h₁ (λ o. mul-ne-zero d0 u0 (at ∙ o)) is
+            (e, n) (e', n'))
+          λ k.
+            let (X₂, Y₂, h₂, sum, both) = sum_point X Y X' Y' X₁ Y₁ h h' h₁ k is in
+            let X₁0 : X₁ ≢ 𝟘 = λ o. mul-ne-zero d0 u0 (at ∙ o) in
+            let m = # 4 * z ^ₙ 2 * z' ^ₙ 2 in
+            let m0 : m ≢ 𝟘 = mul-ne-zero (mul-ne-zero four (pow-ne-zero 2 n)) (pow-ne-zero 2 n') in
+            let zs = scaled_sum_z d u x z X x' z' X' e e' in
+            let xs = scaled_sum_x d x z X x' z' X' e e' in
+            let left : d ^ₙ 3 * (d * sum_x x z x' z') ≡ d ^ₙ 4 * sum_x x z x' z' =
+              by_ring (reify terms) tt in
+            let middle : m * ((X' - X) ^ₙ 2 * (X₂ * (d * u))) ≡ d * (m * u * (X' - X) ^ₙ 2) * X₂ =
+              by_ring (reify terms) tt in
+            let right : d * (d ^ₙ 2 * sum_z u x z x' z') * X₂ ≡ d ^ₙ 3 * (sum_z u x z x' z' * X₂) =
+              by_ring (reify terms) tt in
+            subst (Shows _ _) (sym sum)
+              (mul_left_cancel₀ (pow-ne-zero 3 d0) (
+                  left
+                  ∙ xs
+                  ∙ ap (λ t. m * t) (sym both)
+                  ∙ ap (λ t. m * ((X' - X) ^ₙ 2 * (X₂ * t))) (sym at)
+                  ∙ middle
+                  ∙ ap (λ t. d * t * X₂) (sym zs)
+                  ∙ right),
+                survives (d ^ₙ 2) _ _
+                  (mul-ne-zero (mul-ne-zero m0 u0) (pow-ne-zero 2 (sub-ne-zero.1 λ i. k (sym i))))
+                  zs)
+
+    -- Every x whose value is right is that of a point.
+    pub lifted : (u Y : F) → Y ^ₙ 2 ≡ d ^ₙ 3 * (u * quadratic a u 𝟙) → Nonsingular curve (d * u) Y
+    lifted u Y h =
+        let e : Y ^ₙ 2 + 𝟘 * (d * u) * Y + 𝟘 * Y ≡ Y ^ₙ 2 = by_ring (reify terms) tt in
+        let on = (Curve.iff (d * u) Y).1 (e ∙ h ∙ by_ring (reify terms) tt) in
+        (Smooth.iff (d * u) Y).1 (on, by_em (Y ≡ 𝟘) flat λ n. ∣ inr (not_opposite (d * u) Y n) ∣₁)
+      where
+        flat :
+            Y ≡ 𝟘
+            → (𝟘 * Y ≢ # 3 * (d * u) ^ₙ 2 + # 2 * (d * big a) * (d * u) + d ^ₙ 2)
+              ∨₁ (Y ≢ - Y - 𝟘 * (d * u) - 𝟘)
+        flat y0 =
+            let gone : u * quadratic a u 𝟙 ≡ 𝟘 =
+              vanishes (d ^ₙ 3) _ (pow-ne-zero 3 d0)
+                (sym h ∙ ap (λ t. t ^ₙ 2) y0 ∙ by_ring (reify terms) tt) in
+            let at_zero : u ≡ 𝟘 =
+              by_em (u ≡ 𝟘) (λ k. k)
+                λ k. absurd (mul-ne-zero k (no_flat u 𝟙 (one-ne-zero ⦃h = NeZero.one⦄)) gone) in
+            let left : 𝟘 * Y ≡ 𝟘 = by_ring (reify terms) tt in
+            let right : # 3 * (d * 𝟘) ^ₙ 2 + # 2 * (d * big a) * (d * 𝟘) + d ^ₙ 2 ≡ d ^ₙ 2 =
+              by_ring (reify terms) tt in
+            ∣ inl (λ k. pow-ne-zero 2 d0 (
+              sym right
+              ∙ ap (λ t. # 3 * (d * t) ^ₙ 2 + # 2 * (d * big a) * (d * t) + d ^ₙ 2) (sym at_zero)
+              ∙ sym k
+              ∙ left)) ∣₁
+
+-- If x² + Axz + z² is 0 for a z that isn't, then A² - 4 is a square.
+mod _ {ℓ} {F : Type ℓ} ⦃cF : Coded F⦄ ⦃fF : Field F⦄ (a : F) where
+  pub flat_square : (x z : F) → z ≢ 𝟘 → quadratic a x z ≡ 𝟘 → (w : F) × (big a ^ₙ 2 - # 4 ≡ w * w)
+  flat_square x z n h =
+      let t = # 2 * x + big a * z in
+      let w = t / z in
+      let wz : w * z ≡ t = div-mul_cancel₀ _ n in
+      let gap = big a ^ₙ 2 - # 4 in
+      let e : z ^ₙ 2 * gap ≡ t * t - # 4 * quadratic a x z = by_ring (reify terms) tt in
+      let k : t * t - # 4 * 𝟘 ≡ t * t = by_ring (reify terms) tt in
+      let g : (w * z) * (w * z) ≡ z ^ₙ 2 * (w * w) = by_ring (reify terms) tt in
+      (w,
+        mul_left_cancel₀ (pow-ne-zero 2 n)
+          (e ∙ ap (λ s. t * t - # 4 * s) h ∙ k ∙ sym (ap (λ s. s * s) wz) ∙ g))

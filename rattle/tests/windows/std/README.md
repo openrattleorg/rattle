@@ -1,6 +1,6 @@
 # The standard library's program tests, run on Windows
 
-`library/std/tests` has 56 programs that Bazel runs on Linux (`program_test`): each ends with a status and prints an expected
+`library/std/tests` has 59 programs that Bazel runs on Linux (`program_test`): each ends with a status and prints an expected
 output. This folder links each of them for Windows, runs it on a Windows machine and compares it with the same status and
 output. It needs the compiler's objects of `std` for Windows, which `../build_check.sh` writes.
 
@@ -11,7 +11,7 @@ output. It needs the compiler's objects of `std` for Windows, which `../build_ch
     # anywhere with Python 3:
     python3 compare.py out/manifest.json results.txt ../../../library/std/tests
 
-`compare.py` ends with `56 of 56 programs as they should be`. Two programs print something else on Windows, and it names why
+`compare.py` ends with `59 of 59 programs as they should be`. Three programs print something else on Windows, and it names why
 (`DIFFERENT` in `compare.py`). A program that Linux limits is limited here too where Windows can: `ulimit -v` of a test is a
 limit on committed memory of a job object (the two thread tests that release memory), and `table_space` is passed to the link.
 `ulimit -s` and `ulimit -n` have no Windows equivalent; `deep_join` and `large_swap` pass without them, and `no_descriptors`

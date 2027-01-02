@@ -11,7 +11,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 compiler=$(realpath "$1"); lib=$(realpath "$2"); out=$(realpath -m "$3"); linker=$(realpath "$4")
 libs=core,os,access,heap,global,alloc,std
 options=(); for name in ${libs//,/ }; do options+=(--interface "$lib/$name.interface" --codegen-interface "$lib/$name.codegen-interface"); done
-# The runtime's own 13 functions are in every program (`check_mapped.py` names them). `--uses` is the rest, what the
+# The runtime's own 14 functions are in every program (`check_mapped.py` names them). `--uses` is the rest, what the
 # code of the program reaches in `std`'s Windows layer, in any order: `println!` and the panic message use the
 # console, a file, a pipe or a socket (so `ws2_32.dll` as well), `process::exit` uses `ExitProcess`, and the clock and
 # the timers of `sleep` and `park_timeout` use the rest. `exit_code` prints nothing and imports no more than the runtime.
@@ -24,15 +24,25 @@ mkdir -p "$out"
 for source in "$here"/src/*.rt; do
   name=$(basename "$source" .rt)
   "$compiler" object --library-crates $libs --crate-name app --output "$out/$name.object" --baseline "${options[@]}" "$source"
-  "$linker" link --unproved --target x86_64-windows --library-crates $libs --crate-name app --output "$out/$name.exe" "$out/$name.object" "$lib"/*.object
+  # `stack_size` needs more stack than the default.
+  stack=$((8 << 20)); extra=()
+  if [ "$name" = stack_size ]; then stack=$((64 << 20)); extra=(--stack-size $stack); fi
+  "$linker" link --unproved --target x86_64-windows "${extra[@]}" --library-crates $libs --crate-name app --output "$out/$name.exe" "$out/$name.object" "$lib"/*.object
   case $name in
     exit_code|main_threads) uses="";;
     exit_threads|memory|pingpong|threads) uses=$printing,${k}ExitProcess;;
     park_timeout) uses=$printing,$timing;;
     *) uses=$printing;;
   esac
-  python3 -B "$here/check_mapped.py" "$out/$name.exe" --uses "$uses" --entry "$entry"
+  python3 -B "$here/check_mapped.py" "$out/$name.exe" --uses "$uses" --entry "$entry" --stack $stack
   if [ "$name" = threads ]; then python3 -B "$here/check_shim.py" "$out/$name.exe"; fi
+done
+
+# A size is rounded up to a page, and to the smallest that a thread gets.
+for sizes in "1 262144" "2000001 2002944"; do
+  read -r asked stack <<< "$sizes"
+  "$linker" link --unproved --target x86_64-windows --stack-size "$asked" --library-crates $libs --crate-name app --output "$out/small_stack.exe" "$out/hello.object" "$lib"/*.object
+  python3 -B "$here/check_mapped.py" "$out/small_stack.exe" --stack "$stack"
 done
 
 # A section whose size is an exact multiple of 4,096 bytes gets a page of padding in the file and in memory, and the next section starts

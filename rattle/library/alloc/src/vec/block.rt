@@ -2,63 +2,80 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A vector's buffer on its own.
-//!
-//! A `size_of` whose result isn't used shows the logic that the type has a layout.
 
 use core::marker::Owns;
-use core::mem;
 use core::ptr::NonNull;
 use core::slice;
 use core::slot::Slot;
-use crate::alloc::{AllocError, Global, allocate, deallocate, max_count, try_reallocate_bytes};
+use crate::alloc::{AllocError, Allocator, Global, allocate, out_of_memory};
 use crate::intrinsics;
-use crate::vec::buffer::dangling_address;
+use crate::vec::buffer::{dangling_address, deallocate_in, reallocate_at};
+use crate::vec::in_place::replace_with;
 use crate::vec::{Header, Vec};
 
-/// A block of slots on the heap, in two words. A contract sees their list. It never drops a value.
-pub struct Slots<T> {
-    start: NonNull<Slot<T>>,
+/// A block of slots on the heap: two words, and the allocator that it came from. A contract sees the list of its
+/// slots. It never drops a value.
+#[repr(C)]
+pub struct Slots<T, A: Allocator = Global> {
+    block: Block<Slot<T>>,
+    alloc: A,
+}
+
+/// It comes first and its layout doesn't depend on `A`, so a cast reaches its fields with no lookup.
+struct Block<S> {
+    start: NonNull<S>,
     capacity: usize,
 }
 
-unsafe impl<T> Owns for Slots<T> {
+impl<S> Copy for Block<S> {}
+
+impl<S> Clone for Block<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+unsafe impl<T, A: Allocator> Owns for Slots<T, A> {
     ghost Value = { List (Option T) };
     ghost decode = { specs.vec.decode_list (specs.slots.decode T-decode) };
     ghost agrees = { true };
     ghost facts = { λ slots. specs.vec.All {0} (specs.slot.contents slots) T-facts };
-    ghost definition = { specs.slots.definition Self-mir T-name };
+    ghost definition = { specs.slots.definition Self-mir A-Allocator.heap A-Allocator.Extra T-name A-name };
 }
 
-unsafe impl<T: Send> Send for Slots<T> {}
-unsafe impl<T: Sync> Sync for Slots<T> {}
+unsafe impl<T: Send, A: Allocator + Send> Send for Slots<T, A> {}
+unsafe impl<T: Sync, A: Allocator + Sync> Sync for Slots<T, A> {}
 
-unsafe impl<#[may_dangle] T> Drop for Slots<T> {
+unsafe impl<#[may_dangle] T, A: Allocator + Drop> Drop for Slots<T, A> {
     fn drop(&mut self) {
-        unsafe { deallocate_if_any::<T>(intrinsics::retype(self.start), self.capacity) }
+        let block = self.block;
+        unsafe {
+            let moved = intrinsics::load(&raw const self.alloc);
+            deallocate_in(&moved, block.start, block.capacity);
+            intrinsics::store(&raw mut self.alloc, moved);
+        }
     }
-}
-
-#[inline]
-unsafe fn deallocate_if_any<#[may_dangle] T>(start: NonNull<T>, count: usize)
-    requires* { specs.rooms_at T-name start count }
-    requires* { specs.vec.allocation_if_any T-name start count }
-{
-    if count == 0 {
-        return;
-    }
-    unsafe { deallocate(start, count) }
 }
 
 impl<T> Slots<T> {
     pub fn try_with_capacity(capacity: usize) -> Result<Slots<T>, AllocError>
         ensures { (slots : List (Option T)) → result ≡ Ok slots → slots ≡ specs.slot.vacant capacity }
     {
-        // A refusal leaves the capacity at 0.
-        let mut values = Vec::new();
-        let _ = values.set_capacity(capacity);
+        let mut slots = Slots::new();
+        slots.try_grow(capacity)?;
+        Ok(slots)
+    }
+}
 
-        let slots = Slots::from_vec(values);
-        if slots.capacity() == capacity { Ok(slots) } else { Err(AllocError) }
+impl<T, A: Allocator> Slots<T, A> {
+    pub fn with_capacity_in(capacity: usize, alloc: A) -> Slots<T, A>
+        ensures { result ≡ specs.slot.vacant capacity }
+    {
+        let slots = Slots::new_in(alloc).resized(capacity);
+        if slots.capacity() != capacity {
+            out_of_memory();
+        }
+        slots
     }
 
     /// Adds empty slots, in place if the allocator can.
@@ -72,7 +89,15 @@ impl<T> Slots<T> {
             ]
         }
     {
-        *self = mem::replace(self, Slots::new()).grown(capacity);
+        replace_with(
+            self,
+            move |slots: Slots<T, A>| -> Slots<T, A>
+                requires { length slots ≤ capacity }
+                ensures {
+                    (result ≡ slots) ⊎ (result ≡ slots ++ specs.slot.vacant (capacity - length slots))
+                }
+            { slots.resized(capacity) },
+        );
         if self.capacity() == capacity {
             Ok(())
         } else {
@@ -80,59 +105,81 @@ impl<T> Slots<T> {
         }
     }
 
-    /// If there is no memory, it gives the slots as they were.
+    /// Drops the slots after the first `capacity`, and any value in one leaks. Or it adds empty ones. If the
+    /// allocator refuses, it has as many slots as before.
     #[inline]
-    fn grown(self, capacity: usize) -> Slots<T>
-        requires { length self ≤ capacity }
-        ensures { (result ≡ self) ⊎ (result ≡ self ++ specs.slot.vacant (capacity - length self)) }
+    pub fn resized(self, capacity: usize) -> Slots<T, A>
+        ensures slots {
+            result ≡ take capacity self ++ specs.slot.vacant (length result - length (take capacity self))
+        }
+        ensures size { (length result ≡ capacity) ⊎ (length result ≡ length self) }
+        spec {
+            λ run. limited_to
+                (λ this-call _ _.
+                    specs.vec.allocating (A-Allocator.allocate-allows this-call) (A-Allocator.deallocate-allows this-call)
+                        (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call))
+                this-clauses run
+        }
     {
-        if capacity > max_count::<T>() {
-            return self;
-        }
-        let start = self.start;
-        let old_capacity = self.capacity;
-        let size = intrinsics::size_of::<Slot<T>>();
-        let align = intrinsics::align_of::<Slot<T>>();
-
-        let block = unsafe { intrinsics::retype(start) };
-        let moved = unsafe {
-            try_reallocate_bytes(block, old_capacity * size, capacity * size, align)
-        };
-        if intrinsics::addr(moved) == 0 {
-            return self;
-        }
+        let Block { start, capacity: old } = unsafe { intrinsics::load(&raw const self.block) };
+        let mut alloc = unsafe { intrinsics::load(&raw const self.alloc) };
         intrinsics::forget(self);
-        Slots {
-            start: unsafe { intrinsics::retype(moved) },
-            capacity,
+
+        match unsafe { reallocate_at(&raw mut alloc, start, old, capacity) } {
+            Ok(start) => Slots { block: Block { start, capacity }, alloc },
+            Err(_) => Slots { block: Block { start, capacity: old }, alloc },
         }
     }
 
     /// Its elements come first, and the rest of its capacity is empty.
-    pub fn from_vec(values: Vec<T>) -> Slots<T>
+    pub fn from_vec(values: Vec<T, A>) -> Slots<T, A>
         ensures {
             result ≡ specs.slot.filled values ++ specs.slot.vacant (length result - length values)
         }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
-        let buffer = values.header.buffer;
-        let capacity = values.header.capacity;
-        intrinsics::forget(values);
+        Slots::from_slots(values.into_slots())
+    }
 
-        intrinsics::size_of::<Slot<T>>();
-        Slots { start: unsafe { intrinsics::retype(buffer) }, capacity }
+    #[inline]
+    fn from_slots(slots: Vec<Slot<T>, A>) -> Slots<T, A>
+        ensures { result ≡ slots ++ specs.slot.vacant (length result - length slots) }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
+    {
+        let Header { buffer, capacity, len: _ } = unsafe { intrinsics::load(&raw const slots.header) };
+        let alloc = unsafe { intrinsics::load(&raw const slots.alloc) };
+        intrinsics::forget(slots);
+
+        Slots { block: Block { start: buffer, capacity }, alloc }
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[Slot<T>]
         ensures { result.now ≡ self.now }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
-        unsafe { slice::from_raw_parts(intrinsics::retype(self.start), self.capacity) }
+        let block = self as *const Slots<T, A> as *const Block<Slot<T>>;
+        unsafe { slice::from_raw_parts(intrinsics::retype((*block).start), (*block).capacity) }
+    }
+
+    #[inline]
+    pub fn allocator(&self) -> &A {
+        &self.alloc
     }
 
     #[inline]
     pub fn put(&mut self, index: usize, value: T)
         requires { index < length self.old }
         ensures { self.new ≡ specs.slot.set self.old index (Some value) }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
         self.as_mut_slice()[index].put(value)
     }
@@ -141,6 +188,9 @@ impl<T> Slots<T> {
     pub fn at(&self, index: usize) -> &T
         requires { specs.slot.IsFullAt self.now index }
         ensures { specs.slot.get_elem? self.now index ≡ Some (Some result.now) }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
         self.as_slice()[index].get()
     }
@@ -150,6 +200,9 @@ impl<T> Slots<T> {
         requires { specs.slot.IsFullAt self.old index }
         ensures value { specs.slot.get_elem? self.old index ≡ Some (Some result.old) }
         ensures writes_back { self.new ≡ specs.slot.set self.old index (Some result.new) }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
         self.as_mut_slice()[index].get_mut()
     }
@@ -160,43 +213,75 @@ impl<#[may_dangle] T> Slots<T> {
     pub const fn new() -> Slots<T>
         ensures { result ≡ [] }
     {
-        let address = dangling_address::<T>();
-        let start = unsafe { intrinsics::retype(intrinsics::with_addr(0 as *const u8, address)) };
-        Slots { start, capacity: 0 }
+        Slots::new_in(Global)
     }
 
     pub const fn with_capacity(capacity: usize) -> Slots<T>
         ensures { result ≡ specs.slot.vacant capacity }
     {
-        let buffer = allocate::<T>(capacity);
-        intrinsics::size_of::<Slot<T>>();
-        Slots { start: unsafe { intrinsics::retype(buffer) }, capacity }
+        Slots { block: Block { start: allocate(capacity), capacity }, alloc: Global }
+    }
+}
+
+impl<#[may_dangle] T, A: Allocator> Slots<T, A> {
+    #[inline]
+    pub const fn new_in(alloc: A) -> Slots<T, A>
+        ensures { result ≡ [] }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
+    {
+        let address = dangling_address::<Slot<T>>();
+        let start = unsafe { intrinsics::retype(intrinsics::with_addr(0 as *const u8, address)) };
+        Slots { block: Block { start, capacity: 0 }, alloc }
     }
 
     #[inline]
     pub fn capacity(&self) -> usize
         ensures { result ≡ length self.now }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
-        self.capacity
+        let block = self as *const Slots<T, A> as *const Block<Slot<T>>;
+        unsafe { (*block).capacity }
     }
 
     /// Any value after the first `len` leaks.
-    pub fn into_vec(self, len: usize) -> Vec<T>
+    pub fn into_vec(self, len: usize) -> Vec<T, A>
         requires inside { len ≤ length self }
         requires full { specs.slot.AreFull (take len self) }
         ensures { take len self ≡ specs.slot.filled result }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
-        let start = self.start;
-        let capacity = self.capacity;
+        let mut slots = self.into_slots();
+        slots.set_slot_count(len);
+        slots.into_values()
+    }
+
+    #[inline]
+    fn into_slots(self) -> Vec<Slot<T>, A>
+        ensures { result ≡ self }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
+    {
+        let Block { start, capacity } = unsafe { intrinsics::load(&raw const self.block) };
+        let alloc = unsafe { intrinsics::load(&raw const self.alloc) };
         intrinsics::forget(self);
 
-        Vec { header: Header { buffer: unsafe { intrinsics::retype(start) }, capacity, len }, alloc: Global }
+        Vec { header: Header { buffer: start, capacity, len: capacity }, alloc }
     }
 
     /// Its values leak.
     #[inline]
-    pub fn vacated(self) -> Slots<T>
+    pub fn vacated(self) -> Slots<T, A>
         ensures { result ≡ specs.slot.vacant (length self) }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
         self
     }
@@ -206,6 +291,9 @@ impl<#[may_dangle] T> Slots<T> {
         requires { specs.slot.IsFullAt self.old index }
         ensures value { specs.slot.get_elem? self.old index ≡ Some (Some result) }
         ensures empties { self.new ≡ specs.slot.set self.old index None }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
         self.as_mut_slice()[index].take()
     }
@@ -214,8 +302,11 @@ impl<#[may_dangle] T> Slots<T> {
     pub fn as_mut_slice(&mut self) -> &mut [Slot<T>]
         ensures before { result.old ≡ self.old }
         ensures after { self.new ≡ result.new }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
     {
-        intrinsics::size_of::<[Slot<T>; 0]>();
-        unsafe { slice::from_raw_parts_mut(intrinsics::retype(self.start), self.capacity) }
+        let block = self as *mut Slots<T, A> as *mut Block<Slot<T>>;
+        unsafe { slice::from_raw_parts_mut(intrinsics::retype((*block).start), (*block).capacity) }
     }
 }

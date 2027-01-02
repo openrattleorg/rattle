@@ -14,6 +14,7 @@ use mir::{Constant, Declaration};
 use mir_library::{Bodies, Declared, Library};
 use mir_optimizer::Budget;
 use pool::Pool;
+use std::collections::HashMap;
 
 /// The oldest processor the driver may compile this module for.
 #[derive(Clone, Copy)]
@@ -38,6 +39,20 @@ pub fn compile(
     limits: CompilationConfig,
     pool: &Pool,
     target: Target,
+) -> Result<String, String> {
+    compile_with_lines(crate_name, crates, limits, pool, target, &HashMap::new(), |_| {})
+}
+
+/// Like `compile`, with a file, line and column for each named function in the kernel crate.
+/// A function without a source position (for example, a macro expansion) is reported to `missing` and gets no line record.
+pub fn compile_with_lines(
+    crate_name: &str,
+    crates: Vec<Bodies>,
+    limits: CompilationConfig,
+    pool: &Pool,
+    target: Target,
+    locations: &HashMap<String, (String, u32, u32)>,
+    missing: impl Drop + Fn(&str),
 ) -> Result<String, String> {
     let Some(own) = crates.first() else {
         return Err(String::from("there is no crate to compile"));
@@ -71,6 +86,8 @@ pub fn compile(
     );
 
     let mut module = Module::new(names, library.declarations().items(), &program[0], &rewrite, target);
+    let mut files = String::new();
+    let mut numbers = HashMap::new();
     let mut texts = String::new();
     for (symbol, id) in &kernels {
         let refused = |reason: String| refused(symbol, &reason);
@@ -78,7 +95,26 @@ pub fn compile(
             return Err(refused(String::from("its MIR is missing")));
         };
         texts.push('\n');
-        texts.push_str(&kernel::kernel(symbol, &function.get(), &mut module).map_err(refused)?);
+        let mut location = String::new();
+        if let Some((file, line, column)) = locations.get(module.names.of(*id)) {
+            let number = match numbers.get(file) {
+                Some(n) => *n,
+                None => {
+                    // ptxas takes quotes literally and treats backslashes as path separators.
+                    if file.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+                        return Err(refused(String::from("cannot represent the source path in PTX")));
+                    }
+                    let n = numbers.len() + 1;
+                    numbers.insert(file.clone(), n);
+                    files.push_str(&format!(".file {n} \"{file}\"\n"));
+                    n
+                }
+            };
+            location = format!("    .loc {number} {line} {column}\n");
+        } else {
+            missing(symbol);
+        }
+        texts.push_str(&kernel::kernel(symbol, &function.get(), &mut module, &location).map_err(refused)?);
     }
     // Its size is that of the launch's `sharedMemBytes`.
     let shared = if module.uses_shared_memory {
@@ -91,7 +127,7 @@ pub fn compile(
         Target::Sm80 => "sm_80",
         Target::Sm90 => "sm_90",
     };
-    Ok(format!("{HEADER}.target {arch}\n.address_size 64\n{shared}{}{texts}", module.text))
+    Ok(format!("{HEADER}.target {arch}\n.address_size 64\n{files}{shared}{}{texts}", module.text))
 }
 
 fn refused(symbol: &str, reason: &str) -> String {

@@ -591,6 +591,53 @@ impl<'a> Seen<'a> {
         Row::of(row)
     }
 
+    /// Keep a direct line after leaving anonymous blocks only if none of its
+    /// arguments uses a parameter from the blocks just left.
+    pub(crate) fn line_after_block(
+        &self,
+        passes: &crate::ast::Passes,
+        here: &super::ModulePrefix,
+    ) -> crate::ast::Passes {
+        let [antt_text::show::Step::Terms(line)] = passes.steps() else {
+            return Default::default();
+        };
+        let row = self.row(GlobalId(*line));
+        let KernelRef::Def(d) = row.kernel else {
+            return Default::default();
+        };
+        let Some(body) = self.def_body_read(d).and_then(|b| b.term()) else {
+            return Default::default();
+        };
+        let shared = row.module.shared_with(here).unwrap_or_default().1;
+        if self
+            .line_body(body, row.module.parameters(), shared)
+            .is_some()
+        {
+            passes.clone()
+        } else {
+            Default::default()
+        }
+    }
+
+    fn line_body(&self, mut body: TmId, count: u32, shared: u32) -> Option<TmId> {
+        use antt_terms::syntax::Tm;
+        let ts = self.terms();
+        for _ in 0..count {
+            let (Tm::Lam(_, under) | Tm::ILam(_, under) | Tm::CLam(_, under)) = ts.get(body) else {
+                return None;
+            };
+            body = under;
+        }
+        if shared < count {
+            let mut lost = false;
+            super::derived::free_levels(ts, body, count, &mut |level| lost |= level >= shared);
+            if lost {
+                return None;
+            }
+        }
+        Some(body)
+    }
+
     /// What a name of `gl` that passes `passes` stands applied to, in a context of `depth` entries inside `blocks`, where the level parameters have `bounds`: levels and terms. `Ok(None)`: the item takes nothing of it, or a level is not given or too large.
     /// `Err`: the row of a line that was not admitted, or that is no such line.
     pub(crate) fn passed<S: super::termmap::Steps>(
@@ -626,7 +673,7 @@ impl<'a> Seen<'a> {
             };
             let row = self.row(line);
             // (the nearest line stands in blocks around the place, or in none)
-            let (levels, terms) = so_far.unwrap_or_else(|| {
+            let (levels, mut terms) = so_far.unwrap_or_else(|| {
                 let (levels, terms) = row.module.shared_with(blocks).unwrap_or((0, 0));
                 let variable = |k| ts.add(Tm::Var(Ix(depth - 1 - k)));
                 (
@@ -638,22 +685,24 @@ impl<'a> Seen<'a> {
                 KernelRef::Def(d) => self.def_body_read(d).and_then(|body| body.term()),
                 _ => None,
             };
-            let mut body = body.ok_or(line)?;
-            // (it may stand in a block further out than the one that was applied)
-            let takes = (row.level_names.len(), row.module.parameters() as usize);
+            let body = body.ok_or(line)?;
+            let count = row.module.parameters();
             let small = |it: &&[Level]| it.iter().all(Level::is_small);
-            let (Some(levels), Some(terms)) =
-                (levels.get(..takes.0).filter(small), terms.get(..takes.1))
-            else {
+            let Some(levels) = levels.get(..row.level_names.len()).filter(small) else {
                 return Ok(None);
             };
-            for _ in terms {
-                let (Tm::Lam(_, under) | Tm::ILam(_, under) | Tm::CLam(_, under)) = ts.get(body)
-                else {
-                    return Err(line);
-                };
-                body = under;
+            let missing = terms.len() < count as usize;
+            if missing && !matches!(passes.steps(), [Step::Terms(_)]) {
+                return Ok(None);
             }
+            let Some(mut body) = self.line_body(body, count, terms.len() as u32) else {
+                return if missing { Ok(None) } else { Err(line) };
+            };
+            // Only unused innermost slots are missing. Keep outer indices stable.
+            if missing {
+                terms.resize(count as usize, ts.add(Tm::Prf));
+            }
+            let terms = &terms[..count as usize];
             // TODO: along a written path of modules, and through sets of sets, terms that name two of the step before still double
             let mut given = Vec::new();
             while let Tm::App(f, u) = ts.get(body) {

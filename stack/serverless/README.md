@@ -26,6 +26,48 @@ Each event is written as an HTTP/1.1 request, answered by `server::handle` in me
 | A request id that could change the runtime URL gets nothing posted | The id is part of the path we post to |
 | A bad event is posted to the invocation's `error` path, and the loop goes on | One bad event never stops the function |
 
+## A function without a router
+
+For a function that only computes something, `run_json` reads the event itself as the input and answers with the output, both as JSON:
+
+```rust
+use serverless::HandlerError;
+
+json::record! {
+    pub struct Panel {
+        pub tilt: f64, // degrees
+        pub diffuse: f64, // W/m²
+    }
+}
+
+json::record! {
+    pub struct Sky {
+        pub on_panel: f64,
+    }
+}
+
+/// Diffuse light on a tilted panel, from a sky that is equally bright everywhere.
+fn sky(panel: Panel) -> Result<Sky, HandlerError> {
+    if panel.diffuse < 0.0 {
+        return Err(HandlerError("diffuse must not be negative"));
+    }
+    Ok(Sky { on_panel: panel.diffuse * (1.0 + panel.tilt.to_radians().cos()) * 0.5 })
+}
+
+fn main() {
+    serverless::run_json(sky).expect("the runtime API failed");
+}
+```
+
+`{"tilt":0,"diffuse":100}` gives `{"on_panel":100}`. This is for `aws lambda invoke` and calls from other services. Behind a function URL, use `run` with a router.
+
+| What happens | What the caller gets |
+|---|---|
+| The event is not JSON, or does not fit the input type | An error of type `BadEvent`. In a type declared with `record!` or `wire_struct!`, a field that is missing or does not fit is named, the innermost one. An unknown key is not named, and at the top level the error has no field |
+| The handler returns `Err(HandlerError(reason))` | An error of type `HandlerError` with the reason, so keep internal details out of it |
+| A number in the output is NaN or infinite | `null`, as `json::encode` writes it everywhere. A reader takes it back with an `Option<f64>` field. If you want an error instead, check `is_finite()` and return `Err` |
+| The handler panics | The process ends, so return `Err` instead |
+
 ## The other clouds
 
 The router stays the same; only the loop differs. Each cloud has a module whose `run` takes the router and serves until it fails.
@@ -136,13 +178,16 @@ The tests send events in the form that AWS documents, also through Node.js and t
 | Limit | Meaning |
 |---|---|
 | A request body has at most 1 MiB, the limit of `server` | On Azure without forwarding, that is the whole JSON event |
-| An answer made from an event has at most 6 MiB | A larger one is a 500 |
+| An answer made from an event has at most 6 MiB | A larger one is a 500, except on Lambda |
+| On Lambda those 6 MiB are the whole JSON answer, headers included | Base64 makes a body that is not UTF-8 a third longer, so it has at most about 4.5 MiB. A larger answer goes to the invocation's `error` path |
 | At the edge an answer has at most 40 KB near the person and 1 MB near the origin, headers included | CloudFront takes no more |
 | A batch of CloudEvents is refused | Set the trigger to send one event per request |
 | JSON data inside a JSON CloudEvent is written anew, its numbers as 64-bit floats | A whole number over 2^53 can change; events with their attributes in headers keep every byte |
 | No loop acts on the platform's stop signal | A call that runs at that moment is cut |
 
 Cloudflare Workers run wasm, not a native binary. A stack app can run there once the wasm build in [`ui-web`](../ui-web/README.md) can host it.
+
+## Tests
 
 ```sh
 stack/test.sh serverless

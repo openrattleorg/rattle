@@ -1,0 +1,47 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a thread leaves for whoever joins it. With `--panic unwind` another file stands in for this.
+
+use core::convert::Infallible;
+use core::marker::Unconditional;
+use crate::sync::Mutex;
+
+/// It is always `Ok`, since a panic aborts.
+pub type Result<T> = core::result::Result<T, Infallible>;
+
+/// Who hears of a panic that is not joined. There is none.
+#[derive(Drop)]
+pub(super) struct Owner;
+
+impl Owner {
+    pub(super) fn none() -> Owner {
+        Owner
+    }
+
+    /// The scope with this count.
+    pub(super) fn of(_threads: &crate::thread::Scope<'_>) -> Owner {
+        Owner
+    }
+}
+
+#[derive(Drop)]
+pub(super) struct Packet<T>(Mutex<Option<T>>);
+
+impl<T: Drop> Packet<T> {
+    pub(super) fn new(_owner: Owner) -> Packet<T> {
+        Packet(Mutex::new(None))
+    }
+
+    /// Calls the thread's closure and keeps what it returns.
+    #[partial]
+    pub(super) fn fill<F: FnOnce() -> T + Unconditional>(&self, work: F) {
+        self.0.exchange(Some(work()));
+    }
+
+    /// For the only one who joins, once the thread has ended.
+    #[partial]
+    pub(super) fn take(&self) -> Result<T> {
+        Ok(self.0.exchange(None).unwrap())
+    }
+}

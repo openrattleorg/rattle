@@ -1,0 +1,330 @@
+#![dialect(Rust)]
+
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The keys of the role that a container on AWS runs as.
+//!
+//! Owns: finding the address that gives them out, asking it, and replacing the keys before they run out. A container
+//! of ECS finds the address in `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`; one of EKS, or behind another agent, in
+//! `AWS_CONTAINER_CREDENTIALS_FULL_URI`, with a token to show in `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` or
+//! `AWS_CONTAINER_AUTHORIZATION_TOKEN`. See "Container credential provider" in the AWS SDKs and Tools Reference Guide.
+//! Never absorbs: other places for keys (a file in the home directory, the metadata service of an EC2 machine).
+//!
+//! The properties it keeps, tested in `tests/role.rt`: over plain http only this machine and the addresses of ECS and
+//! EKS are asked; clones of the credentials share one set of keys, and one thread at a time asks for the next; keys that
+//! still work are used on when the next ones don't come; and no key, token or text of an answer is printed.
+
+use crate::sigv4::Credentials;
+use client::request::Request;
+use client::url::Url;
+use client::{Options, Roots};
+use datetime::DateTime;
+use std::fmt;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const RELATIVE: &str = "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI";
+const FULL: &str = "AWS_CONTAINER_CREDENTIALS_FULL_URI";
+const TOKEN_FILE: &str = "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE";
+const TOKEN: &str = "AWS_CONTAINER_AUTHORIZATION_TOKEN";
+
+/// Where ECS gives out keys. The address belongs to the machine and no router passes it on.
+const ECS: Ipv4Addr = Ipv4Addr::new(169, 254, 170, 2);
+/// Where the agent of EKS does.
+const EKS: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::new(169, 254, 170, 23)), IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23))];
+
+/// Keys with this many seconds left or fewer are replaced.
+pub const RENEW: u64 = 5 * 60;
+
+/// After one question, the next waits this long, unless there are no keys and no error to give.
+pub(crate) const PAUSE: Duration = Duration::from_secs(5);
+
+/// How long one question may take, connecting included.
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The largest answer that is read.
+const MAX_ANSWER: usize = 64 * 1024;
+
+/// The longest token that is taken, of a session or to show.
+const MAX_TOKEN: usize = 16 * 1024;
+
+/// Why there are no keys. It never holds a key, a token or text of an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Neither variable with an address is set: this is no container with a role.
+    NoAddress,
+    /// The address was not asked: it is none, or not one that may be.
+    BadAddress(&'static str),
+    /// The token to show could not be read, or is none.
+    BadToken(&'static str),
+    /// The address answered with this status.
+    Refused(u16),
+    /// The address did not answer.
+    Client(client::Error),
+    /// The answer has no keys that can be used.
+    BadAnswer(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::NoAddress => write!(f, "no keys of a role: neither {RELATIVE} nor {FULL} is set; ECS sets the first for a task that has a task role"),
+            Error::BadAddress(why) => write!(f, "the address for the role's keys was not asked: {why}"),
+            Error::BadToken(why) => write!(f, "the role's keys were not asked for, the token to show is unusable: {why}"),
+            Error::Refused(status) => write!(f, "the address for the role's keys refused with status {status}"),
+            Error::Client(error) => write!(f, "the address for the role's keys did not answer: {error:?}"),
+            Error::BadAnswer(why) => write!(f, "the answer with the role's keys was refused: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl Credentials {
+    /// The keys of the role that this container runs as, asked for now. Use one value, or clones of it, for all
+    /// clients: they share the keys, which `current` replaces before they run out.
+    ///
+    /// `roots` are only for an address that is `https://`, which neither ECS nor EKS has.
+    pub fn of_task_role(roots: Option<Arc<Roots>>) -> Result<Credentials, Error> {
+        Credentials::of_task_role_with(roots, |name| std::env::var(name).ok())
+    }
+
+    /// The same with the environment variables that `variable` gives, for a test with a server on this machine.
+    pub fn of_task_role_with(roots: Option<Arc<Roots>>, variable: impl Fn(&str) -> Option<String>) -> Result<Credentials, Error> {
+        of(roots, variable, PAUSE)
+    }
+
+    /// The keys to sign with now: these, or the role's of this moment. A client calls it for
+    /// each request. Keys that are signed with directly are the first ones, and stop working after some hours.
+    pub fn current(&self) -> Result<Credentials, Error> {
+        match &self.role {
+            Some(role) => role.current(),
+            None => Ok(self.clone()),
+        }
+    }
+}
+
+/// The keys of the role that the environment names; `variable` reads it, and `pause` is the least time between two questions after an error.
+pub(crate) fn of(roots: Option<Arc<Roots>>, variable: impl Fn(&str) -> Option<String>, pause: Duration) -> Result<Credentials, Error> {
+    let set = |name| variable(name).filter(|value| !value.is_empty());
+    let role = Role(Arc::new(Inside {
+        address: address(set(RELATIVE), set(FULL), roots.is_some())?,
+        token: match (set(TOKEN_FILE), set(TOKEN)) {
+            (Some(path), _) if !Path::new(&path).is_absolute() => return Err(Error::BadToken("the path of its file is not absolute")),
+            (Some(path), _) => Token::File(path),
+            (None, Some(value)) => Token::Value(value),
+            (None, None) => Token::None,
+        },
+        options: Options { timeout: TIMEOUT, max_body: MAX_ANSWER, tls: roots, ..Options::default() },
+        pause,
+        held: Mutex::new(Held { keys: None, asked: None }),
+        turn: Mutex::new(()),
+    }));
+    let mut credentials = role.current()?;
+    credentials.role = Some(role);
+    Ok(credentials)
+}
+
+/// The address to ask. A path goes to ECS and wins, as AWS documents it.
+pub(crate) fn address(relative: Option<String>, full: Option<String>, roots: bool) -> Result<String, Error> {
+    if let Some(path) = relative {
+        // Without the slash, it could go on with the host's name.
+        if !path.starts_with('/') {
+            return Err(Error::BadAddress("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI does not start with a slash"));
+        }
+        return Ok(format!("http://{ECS}{path}"));
+    }
+    let full = full.ok_or(Error::NoAddress)?;
+    let url = Url::parse(&full).map_err(|_| Error::BadAddress("AWS_CONTAINER_CREDENTIALS_FULL_URI is not an http or https address"))?;
+    if url.secure && !roots {
+        return Err(Error::BadAddress("it is https, and no roots to trust were given"));
+    }
+    if !url.secure && !is_near(&url.host) {
+        return Err(Error::BadAddress("plain http is only for this machine and the addresses of ECS and EKS"));
+    }
+    Ok(full)
+}
+
+/// Whether what is sent to `host` stays on this machine or its own link.
+fn is_near(host: &str) -> bool {
+    let near = |ip: IpAddr| ip.is_loopback() || ip == IpAddr::V4(ECS) || EKS.contains(&ip);
+    host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(near)
+}
+
+/// What the address wants to see in `Authorization`.
+enum Token {
+    None,
+    Value(String),
+    /// Read for every question: EKS replaces what is in it.
+    File(String),
+}
+
+impl Token {
+    /// The token to send, if one is set.
+    fn read(&self) -> Result<Option<String>, Error> {
+        let token = match self {
+            Token::None => return Ok(None),
+            Token::Value(value) => value.clone(),
+            Token::File(path) => {
+                let mut text = String::new();
+                let file = std::fs::File::open(path).map_err(|_| Error::BadToken("its file cannot be opened"))?;
+                file.take(MAX_TOKEN as u64 + 1).read_to_string(&mut text).map_err(|_| Error::BadToken("its file cannot be read as text"))?;
+                text
+            }
+        };
+        let token = token.trim_end_matches(['\r', '\n']);
+        // A line break would start a header of its own.
+        if token.is_empty() || token.len() > MAX_TOKEN || !token.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+            return Err(Error::BadToken("it is empty, too long or has characters that no token has"));
+        }
+        Ok(Some(token.to_string()))
+    }
+}
+
+/// One role's keys, shared by all clones.
+#[derive(Clone)]
+pub(crate) struct Role(Arc<Inside>);
+
+/// Where the keys are asked for, and what came back.
+struct Inside {
+    address: String,
+    token: Token,
+    options: Options,
+    pause: Duration,
+    held: Mutex<Held>,
+    /// Taken by the thread that asks. `held` stays free meanwhile, so that the others go on with keys that still work.
+    turn: Mutex<()>,
+}
+
+/// What is known of the role's keys.
+struct Held {
+    /// The last keys, and the second (since 1970) they end.
+    keys: Option<(Credentials, u64)>,
+    /// When the last question ended, and its error.
+    asked: Option<(Instant, Option<Error>)>,
+}
+
+/// What to do for one request.
+enum Next {
+    Use(Credentials),
+    /// Ask, or use these if another thread does or the question fails.
+    Renew(Credentials),
+    Ask,
+    Fail(Error),
+}
+
+impl PartialEq for Role {
+    fn eq(&self, other: &Role) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Role {}
+
+impl Role {
+    /// The keys of this moment. Asks for new ones only when the old ones run low.
+    fn current(&self) -> Result<Credentials, Error> {
+        let _turn = match self.next()? {
+            Next::Use(keys) => return Ok(keys),
+            Next::Fail(error) => return Err(error),
+            Next::Ask => self.0.turn.lock().unwrap_or_else(PoisonError::into_inner),
+            Next::Renew(keys) => match self.0.turn.try_lock() {
+                Ok(turn) => turn,
+                Err(TryLockError::Poisoned(turn)) => turn.into_inner(),
+                Err(TryLockError::WouldBlock) => return Ok(keys),
+            },
+        };
+        // Another thread may have asked while this one waited.
+        let old = match self.next()? {
+            Next::Use(keys) => return Ok(keys),
+            Next::Fail(error) => return Err(error),
+            Next::Renew(keys) => Some(keys),
+            Next::Ask => None,
+        };
+        let answer = self.ask();
+        let mut held = self.held();
+        held.asked = Some((Instant::now(), answer.as_ref().err().cloned()));
+        match (answer, old) {
+            (Ok((keys, end)), _) => {
+                held.keys = Some((keys.clone(), end));
+                Ok(keys)
+            }
+            (Err(error), old) => {
+                // The question took a while, and the old keys may have ended meanwhile.
+                let works = |(_, end): &(Credentials, u64)| now().is_ok_and(|now| *end > now);
+                old.filter(|_| held.keys.as_ref().is_some_and(works)).ok_or(error)
+            }
+        }
+    }
+
+    /// Locks what is known.
+    fn held(&self) -> MutexGuard<'_, Held> {
+        // Only whole values are put in, so a panic elsewhere leaves nothing half done.
+        self.0.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the next request has to do, by the keys at hand, the time and the last error.
+    fn next(&self) -> Result<Next, Error> {
+        let (held, now) = (self.held(), now()?);
+        let paused = held.asked.as_ref().filter(|(at, _)| at.elapsed() < self.0.pause);
+        Ok(match (&held.keys, paused) {
+            (Some((keys, end)), _) if *end > now + RENEW => Next::Use(keys.clone()),
+            (Some((keys, end)), Some(_)) if *end > now => Next::Use(keys.clone()),
+            (Some((keys, end)), None) if *end > now => Next::Renew(keys.clone()),
+            (_, Some((_, Some(error)))) => Next::Fail(error.clone()),
+            _ => Next::Ask,
+        })
+    }
+
+    /// One question to the address, and the keys with the second (since 1970) they end.
+    fn ask(&self) -> Result<(Credentials, u64), Error> {
+        let mut request = Request::new("GET", &self.0.address).map_err(|_| Error::BadAddress("it is not an address with a path"))?;
+        if let Some(token) = self.0.token.read()? {
+            request = request.header("Authorization", &token).map_err(|_| Error::BadToken("it cannot stand in a header"))?;
+        }
+        let response = client::send(&request, &self.0.options).map_err(Error::Client)?;
+        if response.status != 200 {
+            return Err(Error::Refused(response.status));
+        }
+        let (keys, end) = read(&response.body)?;
+        if end <= now()? {
+            return Err(Error::BadAnswer("the keys have run out already; is this machine's clock right?"));
+        }
+        Ok((keys, end))
+    }
+}
+
+/// `{"AccessKeyId": .., "SecretAccessKey": .., "Token": .., "Expiration": "2026-12-23T18:00:00Z", ..}`
+fn read(body: &[u8]) -> Result<(Credentials, u64), Error> {
+    let answer = std::str::from_utf8(body).ok().and_then(|text| json::decode(text).ok()).ok_or(Error::BadAnswer("it is not JSON"))?;
+    let field = |name, most, why| {
+        let text = answer.get(name).and_then(|value| value.as_str()).unwrap_or("");
+        // All three go into headers or the signature. Their form is not documented further.
+        let good = (1..=most).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_graphic());
+        if good { Ok(text) } else { Err(Error::BadAnswer(why)) }
+    };
+    let id = field("AccessKeyId", 128, "it has no usable AccessKeyId")?;
+    let secret = field("SecretAccessKey", 1024, "it has no usable SecretAccessKey")?;
+    let token = field("Token", MAX_TOKEN, "it has no usable Token")?;
+    let end = answer.get("Expiration").and_then(|value| value.as_str()).and_then(DateTime::parse_rfc3339);
+    let end = end.and_then(|end| u64::try_from(end.unix()).ok()).ok_or(Error::BadAnswer("it has no usable Expiration"))?;
+    Ok((Credentials::new(id, secret).with_session_token(token), end))
+}
+
+/// Makes the keys that `credentials` share run out now, and any pause end.
+#[cfg(test)]
+pub(crate) fn run_out_for_test(credentials: &Credentials) {
+    let mut held = credentials.role.as_ref().unwrap().held();
+    held.keys.as_mut().unwrap().1 = 0;
+    held.asked = None;
+}
+
+/// The seconds since 1970.
+fn now() -> Result<u64, Error> {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map(|time| time.as_secs()).map_err(|_| Error::BadAnswer("this machine's clock is before 1970"))
+}

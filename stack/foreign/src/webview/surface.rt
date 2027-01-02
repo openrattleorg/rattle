@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+//! Where a picture is drawn: memory of this program, or a surface that the graphics card reads as well (issue 346).
+//!
+//! Owns `Surface`, an `IOSurface` that the host program made and gave by its number, and `draw`, which writes an image
+//! over memory. A Metal texture made from a surface has the same memory, so nothing is copied to the card. Never
+//! absorbs when a picture is taken, which is `webview`. The frameworks are opened with `dlopen`, as there.
+
+use super::{Id, Point, RTLD_LAZY, Rect, dlopen, dlsym, sel, send};
+use std::ffi::{CStr, c_void};
+use std::mem::transmute;
+use std::ptr::null_mut;
+
+/// The bytes of a pixel in their order. The colours are multiplied by the opacity.
+pub(crate) const RGBA: u32 = 1; // kCGImageAlphaPremultipliedLast
+pub(crate) const BGRA: u32 = 2 | 2 << 12; // kCGImageAlphaPremultipliedFirst, kCGBitmapByteOrder32Little
+
+/// A function or a constant of a framework of the system.
+fn find(framework: &CStr, name: &CStr) -> Option<*mut c_void> {
+    // SAFETY: both are C strings, and null is checked. A framework is never closed, so what is found stays.
+    unsafe {
+        let library = dlopen(framework.as_ptr(), RTLD_LAZY);
+        if library.is_null() { None } else { Some(dlsym(library, name.as_ptr())).filter(|found| !found.is_null()) }
+    }
+}
+
+/// Memory for `height` rows of `row` bytes, each with `width` pixels in this `order`.
+pub(crate) struct Memory {
+    pub(crate) start: *mut u8,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) row: usize,
+    pub(crate) order: u32,
+}
+
+/// Draws an image over all of `memory` in sRGB, whatever its own size and colours are. What was there does not shine
+/// through. `None` leaves the memory as it was.
+///
+/// # Safety
+/// `image` is a live `CGImage`, and the memory is there and nobody else's while this runs.
+pub(crate) unsafe fn draw(image: Id, memory: &Memory) -> Option<()> {
+    const CORE_GRAPHICS: &CStr = c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
+    const COPY: i32 = 17; // kCGBlendModeCopy
+    type Named = unsafe extern "C" fn(Id) -> Id;
+    type Create = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, Id, u32) -> Id;
+    type Blend = unsafe extern "C" fn(Id, i32);
+    type Draw = unsafe extern "C" fn(Id, Rect, Id);
+    type Release = unsafe extern "C" fn(Id);
+    let &Memory { start, width, height, row, order } = memory;
+    // SAFETY: each name is a function with the type it is given here, or a constant that holds a string. The context
+    // writes into the memory of the contract only, and is released before this returns. It is null if a row is too short.
+    unsafe {
+        let named = transmute::<*mut c_void, Named>(find(CORE_GRAPHICS, c"CGColorSpaceCreateWithName")?);
+        let create = transmute::<*mut c_void, Create>(find(CORE_GRAPHICS, c"CGBitmapContextCreate")?);
+        let blend = transmute::<*mut c_void, Blend>(find(CORE_GRAPHICS, c"CGContextSetBlendMode")?);
+        let draw = transmute::<*mut c_void, Draw>(find(CORE_GRAPHICS, c"CGContextDrawImage")?);
+        let release_context = transmute::<*mut c_void, Release>(find(CORE_GRAPHICS, c"CGContextRelease")?);
+        let release_space = transmute::<*mut c_void, Release>(find(CORE_GRAPHICS, c"CGColorSpaceRelease")?);
+        let space = named(*find(CORE_GRAPHICS, c"kCGColorSpaceSRGB")?.cast::<Id>());
+        let context = create(start, width, height, 8, row, space, order);
+        release_space(space);
+        if context.is_null() {
+            return None;
+        }
+        blend(context, COPY);
+        let all = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Point { x: width as f64, y: height as f64 } };
+        draw(context, all, image);
+        release_context(context);
+    }
+    Some(())
+}
+
+/// The functions of `IOSurface.framework` that are used here.
+#[derive(Clone, Copy)]
+struct Calls {
+    lookup: unsafe extern "C" fn(u32) -> Id,
+    width: unsafe extern "C" fn(Id) -> usize,
+    height: unsafe extern "C" fn(Id) -> usize,
+    row: unsafe extern "C" fn(Id) -> usize,
+    format: unsafe extern "C" fn(Id) -> u32,
+    start: unsafe extern "C" fn(Id) -> *mut u8,
+    lock: unsafe extern "C" fn(Id, u32, *mut u32) -> i32,
+    unlock: unsafe extern "C" fn(Id, u32, *mut u32) -> i32,
+}
+
+impl Calls {
+    /// Opens the framework and finds all of them, or none.
+    fn new() -> Option<Self> {
+        const SURFACE: &CStr = c"/System/Library/Frameworks/IOSurface.framework/IOSurface";
+        type Get = unsafe extern "C" fn(Id) -> usize;
+        type Lock = unsafe extern "C" fn(Id, u32, *mut u32) -> i32;
+        // SAFETY: each name is a function of the framework with the type it is given here.
+        unsafe {
+            Some(Self {
+                lookup: transmute::<*mut c_void, unsafe extern "C" fn(u32) -> Id>(find(SURFACE, c"IOSurfaceLookup")?),
+                width: transmute::<*mut c_void, Get>(find(SURFACE, c"IOSurfaceGetWidth")?),
+                height: transmute::<*mut c_void, Get>(find(SURFACE, c"IOSurfaceGetHeight")?),
+                row: transmute::<*mut c_void, Get>(find(SURFACE, c"IOSurfaceGetBytesPerRow")?),
+                format: transmute::<*mut c_void, unsafe extern "C" fn(Id) -> u32>(
+                    find(SURFACE, c"IOSurfaceGetPixelFormat")?,
+                ),
+                start: transmute::<*mut c_void, unsafe extern "C" fn(Id) -> *mut u8>(
+                    find(SURFACE, c"IOSurfaceGetBaseAddress")?,
+                ),
+                lock: transmute::<*mut c_void, Lock>(find(SURFACE, c"IOSurfaceLock")?),
+                unlock: transmute::<*mut c_void, Lock>(find(SURFACE, c"IOSurfaceUnlock")?),
+            })
+        }
+    }
+}
+
+/// A surface of the host program, kept alive while this is.
+pub(crate) struct Surface {
+    surface: Id,
+    order: u32,
+    calls: Calls,
+}
+
+impl Surface {
+    /// The surface with this number (`IOSurfaceGetID`), if there is one of this size whose pixels are `BGRA` or `RGBA`
+    /// with eight bits for each colour.
+    pub(crate) fn find(number: u32, (width, height): (usize, usize)) -> Option<Self> {
+        let calls = Calls::new()?;
+        // SAFETY: any number may be looked up. The answer is null, or has a count that `Drop` gives back.
+        unsafe {
+            let surface = (calls.lookup)(number);
+            if surface.is_null() {
+                return None;
+            }
+            let order = match &(calls.format)(surface).to_be_bytes() {
+                b"BGRA" => BGRA,
+                b"RGBA" => RGBA,
+                _ => 0,
+            };
+            let found = Self { surface, order, calls };
+            let size = ((calls.width)(surface), (calls.height)(surface));
+            Some(found).filter(|found| found.order != 0 && size == (width, height))
+        }
+    }
+
+    /// Draws an image over all of it. `None` leaves it as it was.
+    ///
+    /// # Safety
+    /// `image` is a live `CGImage`.
+    pub(crate) unsafe fn show(&self, image: Id) -> Option<()> {
+        let &Self { surface, order, calls } = self;
+        // SAFETY: the surface is live. Its memory is there while it is locked: `height` rows of `row` bytes. The lock
+        // waits for the card and for others who lock it.
+        unsafe {
+            if (calls.lock)(surface, 0, null_mut()) != 0 {
+                return None;
+            }
+            let (width, height) = ((calls.width)(surface), (calls.height)(surface));
+            let memory = Memory { start: (calls.start)(surface), width, height, row: (calls.row)(surface), order };
+            let drawn = draw(image, &memory);
+            (calls.unlock)(surface, 0, null_mut());
+            drawn
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // SAFETY: the count that `find` got is given back once.
+        unsafe { send(self.surface, sel(c"release")) };
+    }
+}

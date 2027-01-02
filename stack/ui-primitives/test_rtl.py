@@ -97,7 +97,7 @@ def use(chrome, direction):
 
 def run(directory):
     wasm = directory / "rtl.wasm"
-    build(HERE / "examples/rtl.rs", wasm, also=["datetime", "ui-primitives"])
+    build(HERE / "examples/rtl.rt", wasm, also=["datetime", "ui-primitives"])
     if str(HERE.parent).encode() in wasm.read_bytes():
         raise SystemExit("rtl.wasm includes the local checkout path")
     page = directory / "rtl.html"

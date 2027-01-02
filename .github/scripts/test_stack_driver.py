@@ -21,11 +21,11 @@ class Driver(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
         self.stack, self.package, self.out = (self.root / name for name in ("stack", "package", "out"))
-        for path in (self.stack, self.package / "std", self.out):
+        for path in (self.stack, self.package / "std-unwind", self.out):
             path.mkdir(parents=True)
         (self.package / "rattle").write_text("#!/bin/sh\n")
         (self.package / "rattle").chmod(0o755)
-        (self.package / "std/std.rti").write_text("")
+        (self.package / "std-unwind/std.rti").write_text("")
         for name in ("test.sh", "compiler.sh"):
             (self.stack / name).write_bytes((STACK / name).read_bytes())
         (self.stack / "rattle.sh").write_text(RATTLE_SH)

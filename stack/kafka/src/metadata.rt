@@ -1,0 +1,118 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::Error;
+use crate::messages::{ErrorCode, Request};
+use crate::wire::{Reader, Writer};
+
+/// Select topics for broker and partition discovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataRequest {
+    /// None selects all topics. An empty list selects no topics.
+    pub topics: Option<Vec<String>>,
+    pub allow_auto_topic_creation: bool,
+}
+
+/// A broker's node id and advertised address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Broker {
+    pub node_id: i32,
+    pub host: String,
+    pub port: i32,
+    pub rack: Option<String>,
+}
+
+/// The leader and replica assignments for a partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataPartition {
+    pub error: ErrorCode,
+    pub partition: i32,
+    pub leader_id: i32,
+    pub leader_epoch: i32,
+    pub replicas: Vec<i32>,
+    pub in_sync_replicas: Vec<i32>,
+    pub offline_replicas: Vec<i32>,
+}
+
+/// Metadata and partition assignments for one topic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataTopic {
+    pub error: ErrorCode,
+    pub name: String,
+    pub internal: bool,
+    pub partitions: Vec<MetadataPartition>,
+}
+
+/// Brokers, controller and topics returned by the broker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataResponse {
+    pub throttle_ms: i32,
+    pub brokers: Vec<Broker>,
+    pub cluster_id: Option<String>,
+    pub controller_id: i32,
+    pub topics: Vec<MetadataTopic>,
+}
+
+impl Request for MetadataRequest {
+    const API_KEY: i16 = 3;
+    const VERSION: i16 = 9;
+    type Response = MetadataResponse;
+
+    fn write_body(&self, writer: &mut Writer) -> Result<(), Error> {
+        writer.nullable_array(self.topics.as_deref(), |out: &mut Writer, name: &String| {
+            out.string(name)?;
+            out.no_tags();
+            Ok(())
+        })?;
+        writer.boolean(self.allow_auto_topic_creation);
+        writer.boolean(false); // Include cluster authorized operations.
+        writer.boolean(false); // Include topic authorized operations.
+        writer.no_tags();
+        Ok(())
+    }
+
+    fn read_body(reader: &mut Reader<'_>) -> Result<MetadataResponse, Error> {
+        let throttle_ms = reader.i32()?;
+        let brokers = reader.array(11, read_broker)?;
+        let cluster_id = reader.nullable_string()?.map(|id: &str| id.to_owned());
+        let controller_id = reader.i32()?;
+        let topics = reader.array(10, read_topic)?;
+        reader.i32()?; // Cluster authorized operations.
+        reader.skip_tags()?;
+        Ok(MetadataResponse { throttle_ms, brokers, cluster_id, controller_id, topics })
+    }
+}
+
+/// Read a broker entry with its nullable rack name.
+fn read_broker(reader: &mut Reader<'_>) -> Result<Broker, Error> {
+    let node_id = reader.i32()?;
+    let host = reader.string()?.to_owned();
+    let port = reader.i32()?;
+    let rack = reader.nullable_string()?.map(|rack: &str| rack.to_owned());
+    reader.skip_tags()?;
+    Ok(Broker { node_id, host, port, rack })
+}
+
+/// Read a topic and its partition assignments.
+fn read_topic(reader: &mut Reader<'_>) -> Result<MetadataTopic, Error> {
+    let error = ErrorCode(reader.i16()?);
+    let name = reader.string()?.to_owned();
+    let internal = reader.boolean()?;
+    let partitions = reader.array(18, read_partition)?;
+    reader.i32()?; // Topic authorized operations.
+    reader.skip_tags()?;
+    Ok(MetadataTopic { error, name, internal, partitions })
+}
+
+/// Read a partition's leader and its three replica lists.
+fn read_partition(reader: &mut Reader<'_>) -> Result<MetadataPartition, Error> {
+    let error = ErrorCode(reader.i16()?);
+    let partition = reader.i32()?;
+    let leader_id = reader.i32()?;
+    let leader_epoch = reader.i32()?;
+    let replicas = reader.array(4, Reader::i32)?;
+    let in_sync_replicas = reader.array(4, Reader::i32)?;
+    let offline_replicas = reader.array(4, Reader::i32)?;
+    reader.skip_tags()?;
+    Ok(MetadataPartition { error, partition, leader_id, leader_epoch, replicas, in_sync_replicas, offline_replicas })
+}

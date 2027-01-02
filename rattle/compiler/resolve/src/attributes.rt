@@ -7,6 +7,7 @@ use crate::collect::Kind;
 use crate::collect::options::is_option;
 use crate::error::Outcome;
 use crate::resolver::{declares_form, refuse_form};
+use crate::scope::no_arguments;
 use crate::{Error, Feature, ForeignError};
 use base::Span;
 use syntax::escapes::bytes_of;
@@ -326,6 +327,17 @@ pub(crate) fn paths<'s>(attributes: Attributes<'s>, name: &str) -> Outcome<Vec<P
     Ok(paths)
 }
 
+/// The paths in each `#[derive(..)]` or `#[derive_where(..)]`. None of them takes generic arguments.
+pub(crate) fn derive_paths<'s>(attributes: Attributes<'s>, name: &str) -> Outcome<Vec<Path<'s>>> {
+    let found = paths(attributes, name)?;
+    for path in &found {
+        for index in 0..path.segments().len() {
+            no_arguments(path.segments().element(index))?;
+        }
+    }
+    Ok(found)
+}
+
 /// What the `repr`s say.
 #[derive(Drop)]
 pub(crate) struct Reprs<'s> {
@@ -611,6 +623,9 @@ fn check_target_feature(attribute: Attribute<'_>) -> Outcome<()> {
     Ok(())
 }
 
+/// Checks that a `#[should_panic]` attribute is well-formed.
+/// Accepts no message, `= "text"`, or `(expected = "text")`; returns
+/// `Error::MalformedAttribute` for any other shape.
 fn check_should_panic(attribute: Attribute<'_>) -> Outcome<()> {
     if expected_message(attribute).is_some() {
         Ok(())
@@ -619,10 +634,15 @@ fn check_should_panic(attribute: Attribute<'_>) -> Outcome<()> {
     }
 }
 
+/// Reports whether an attribute named `#[non_exhaustive]` is present.
+/// It checks only the name, not the attribute's shape.
 pub(crate) fn is_non_exhaustive(attributes: Attributes<'_>) -> bool {
     find(attributes, "non_exhaustive").is_some()
 }
 
+/// Reads an integer literal expression as a `u64`.
+/// Returns `None` for non-integer literals, float-suffixed literals, or values
+/// that do not fit in `u64`.
 pub(crate) fn integer_in(value: Expr<'_>) -> Option<u64> {
     if let ExprKind::Literal(token) = value.kind()
         && let Ok(Literal::Integer { value, suffix }) = token.value()
@@ -633,6 +653,9 @@ pub(crate) fn integer_in(value: Expr<'_>) -> Option<u64> {
     None
 }
 
+/// Checks that a ghost `use` item is valid: it must have no attributes and must
+/// be private. Returns the matching error for a misplaced attribute or invalid
+/// visibility.
 pub(crate) fn check_ghost_use(item: Item<'_>) -> Outcome<()> {
     if item.attributes().len() > 0 {
         return Err((item.span(), Error::MisplacedAttribute));

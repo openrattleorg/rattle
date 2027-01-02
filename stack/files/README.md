@@ -10,7 +10,7 @@ let router = Files::new("public", "/static")?.mount(Router::new());
 server::serve(std::net::TcpListener::bind("127.0.0.1:8080")?, router)?;
 ```
 
-`GET /static/app.css` sends `public/app.css`. `Files::new(folder, prefix)` takes `""` for the whole site or a prefix such as `/static`; a prefix that starts with `//` or `/\` is refused. `serve_dotfiles(true)` turns the dotfile rule off. `precompressed(true)` sends `app.js.br` or `app.js.gz` in place of `app.js` to a client that prefers it ([below](#files-that-were-compressed-beforehand)). `mount` routes `GET` for the prefix and up to 16 names below it. `respond(&request)` is the same without a router, for a caller that wants to route itself.
+`GET /static/app.css` sends `public/app.css`. `Files::new(folder, prefix)` takes `""` for the whole site or a prefix such as `/static`; a prefix that starts with `//` or `/\`, or holds `%`, `?`, `#`, `:` or `*`, is refused. `serve_dotfiles(true)` turns the dotfile rule off. `precompressed(true)` sends `app.js.br` or `app.js.gz` in place of `app.js` to a client that prefers it ([below](#files-that-were-compressed-beforehand)). `mount` routes `GET` for the prefix and every path below it; add narrower routes under the prefix before it. `respond(&request)` is the same without a router, for a caller that wants to route itself.
 
 The decisions are pure, in modules that never see the file system or the clock, and the part that touches the disk is small:
 
@@ -35,7 +35,8 @@ The decisions are pure, in modules that never see the file system or the clock, 
 | `If-Match` or `If-Unmodified-Since` that fails | 412 |
 | One range, `bytes=2-5`, `bytes=2-` or `bytes=-3` | 206 with `Content-Range: bytes 2-5/20` and only those bytes. With `If-Range`, only if it still matches, else 200 with the whole file |
 | A range that starts past the end, or `bytes=-0` | 416 with `Content-Range: bytes */20` |
-| Several ranges, a malformed one, another unit, `Range` on `HEAD` | The whole file, 200 (section 14.2 lets a server ignore `Range`). Several ranges would need a multipart answer, and overlapping ones are a known way to make a server work hard |
+| Several ranges | 206 with `multipart/byteranges`; ranges that touch or overlap are joined, an unsatisfiable range is ignored when others are, and more than 100 ranges or 8 MiB of parts fall back to the whole file, 200 |
+| A malformed range, another unit, `Range` on `HEAD` | The whole file, 200 (section 14.2 lets a server ignore `Range`) |
 | Any other method | 405 with `Allow: GET, HEAD` from `respond`. Through `mount`, only `GET` is routed, so `server` answers 405 with `Allow: GET` |
 | A path that ends in `/` | The `index.html` below it. A folder without one is 404 unless `list_directories(true)` is on. `/folder` without the slash is 404 by default; with `redirect(true)` it answers 301 to `/folder/` when the folder has an `index.html` |
 | A folder, a device, something that does not resolve | 404. A file the process may not read is 403 |
@@ -69,7 +70,7 @@ The tag is made from the length and the modification time in nanoseconds: `"2710
 
 A file is never read whole. The head comes from the open handle (length and time are those of the file that is sent, not of another one put in its place after a `stat`), and the body goes out in pieces of at most 64 KiB.
 
-`Response::streaming` is chunked and has no length. A file has a known length, so `stack/http` has a second constructor, `Response::streaming_sized(status, length, pieces)`: the head has `Content-Length: length`, the pieces are written as they are, also for HTTP/1.0 and for `HEAD`, and `server` checks that the pieces add up to exactly `length`. That is the whole change to `http` and `server`, with their tests and controls.
+`Response::streaming` is chunked and has no length. A file has a known length, so `stack/http` has a second constructor, `Response::streaming_sized(status, length, pieces)`: the head has `Content-Length: length`, also for HTTP/1.0 and for `HEAD`. When there is a body, the pieces are written as they are, with no chunks, and `server` checks that they add up to exactly `length`. For `HEAD`, no piece is read or written. That is the whole change to `http` and `server`, with their tests and controls.
 
 What if the file changes while it is sent? The 200 and its head are out by then, so nothing can be said in words. Instead the body is cut and the connection closed:
 
@@ -110,11 +111,11 @@ An index file has forms like any other file. Redirects and listings do not, and 
 
 Names are sorted by their UTF-8 spelling. A link for a folder ends in a slash. The same path and root rules apply to the entries. Listings omit dotfiles, `.well-known` too, and links to them, even with `serve_dotfiles(true)`; a folder whose name starts with a dot has no listing. Names that the server cannot address, including those without valid UTF-8, are omitted, and so are files and folders whose link would be refused. The page percent-encodes names in links and escapes their labels in HTML.
 
-A folder with more than 1,000 disk entries gets a page saying it is too large to list, with no entries shown. The cap includes names that the listing would omit, so work stays bounded even when most names are hidden or unusable. Listing links also respect the mounted router's depth limit of 16 names. Generated listings do not use the file validators, range responses or immutable caching. The folder is read on the thread that answers the request, so on a slow disk a listing can keep other requests waiting.
+A folder with more than 1,000 disk entries gets a page saying it is too large to list, with no entries shown. The cap includes names that the listing would omit, so work stays bounded even when most names are hidden or unusable. Generated listings do not use the file validators, range responses or immutable caching. The folder is read on the thread that answers the request, so on a slow disk a listing can keep other requests waiting.
 
 ## Not here
 
-Compression (files that a build step compressed are [above](#files-that-were-compressed-beforehand)), `Cache-Control` for an ordinary folder (set none: a browser may then cache for a tenth of the age that `Last-Modified` shows, and revalidates with the tag; `immutable(true)` below is for a folder whose names change with their bytes), and multipart `Range` answers. A middleware crate ([#276](https://github.com/openrattleorg/rattle/issues/276)) is the place for the first two.
+Compression (files that a build step compressed are [above](#files-that-were-compressed-beforehand)), and `Cache-Control` for an ordinary folder (set none: a browser may then cache for a tenth of the age that `Last-Modified` shows, and revalidates with the tag; `immutable(true)` below is for a folder whose names change with their bytes). A middleware crate ([#276](https://github.com/openrattleorg/rattle/issues/276)) is the place for the first.
 
 ## Checklist row
 
@@ -127,7 +128,7 @@ Compression (files that a build step compressed are [above](#files-that-were-com
 | Methods | `only_get_and_head_are_served_everything_else_is_405_with_allow` |
 | Conditions and dates | `preconditions_are_evaluated_in_the_order_of_13_2_2`, `etags_compare_strongly_for_if_match_and_if_range_and_weakly_for_if_none_match`, `if_range_with_a_date_needs_an_exact_match_while_the_file_is_strong`, `http_dates_are_read_in_all_three_formats_and_written_in_one` |
 | `ETag` | `a_file_changed_a_moment_ago_has_a_weak_etag_and_a_settled_one_a_strong_one`, `last_modified_is_never_later_than_now_or_before_the_epoch` |
-| `Range` | `ranges_pick_the_bytes_the_standard_says`, `several_ranges_bad_ranges_and_other_units_get_the_whole_file`, `numbers_that_overflow_do_not_wrap_or_panic`, `one_range_is_206_with_content_range_and_an_unsatisfiable_one_416`, `range_is_for_get_only_and_comes_after_the_preconditions` |
+| `Range` | `ranges_pick_the_bytes_the_standard_says`, `bad_ranges_and_other_units_get_the_whole_file`, `several_ranges_are_selected_joined_and_limited`, `numbers_that_overflow_do_not_wrap_or_panic`, `one_range_is_206_with_content_range_and_an_unsatisfiable_one_416`, `several_ranges_are_answered_as_multipart_and_bad_ones_as_whole_file`, `range_is_for_get_only_and_comes_after_the_preconditions` |
 | Large files | `a_file_is_sent_in_pieces_and_never_read_whole`, `a_file_that_shrinks_while_it_is_sent_is_an_error_and_one_that_grows_is_cut_at_its_length`, `a_file_that_shrinks_on_the_wire_gives_fewer_bytes_than_its_length_and_a_closed_connection` |
 | `immutable(true)` | `an_immutable_folder_says_so_on_each_answer_with_the_file_and_only_there` |
 | `precompressed(true)` | `a_compressed_file_is_not_used_unless_it_is_turned_on`, `accept_encoding_chooses_the_form_and_every_answer_says_vary`, `a_compressed_file_older_than_its_original_is_not_used`, `a_time_that_was_cut_to_whole_seconds_is_not_older`, `a_time_before_1970_is_compared_as_it_is_and_sent_as_1970`, `each_form_has_its_own_etag_and_the_conditions_are_about_the_form_that_is_sent`, `a_range_counts_in_the_form_that_is_sent`, `what_beside_the_original_may_not_be_served_is_no_form_and_the_original_has_to_be_there`, `an_index_has_forms_and_a_redirect_and_a_listing_are_as_before`, `over_a_real_socket_head_says_what_get_says_of_the_form` |

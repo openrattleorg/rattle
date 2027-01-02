@@ -12,6 +12,7 @@
 // "LICENSE" at the root of this distribution.
 // -----------------------------------------------------------------------------
 // Modified by Anthropic, 2026-12-14
+// Modified by the Open Rattle contributors, 2026.
 
 //! A heap, which only its own thread uses. Other threads just push to its stack of delayed frees.
 
@@ -25,7 +26,7 @@ use crate::mapping;
 use crate::page::{self, Page};
 use crate::queue::{self, Link};
 use crate::recent::{self, Recent};
-use crate::run::{self, Run};
+use crate::run::{self, Run, Runs};
 use crate::segment::{self, Segment, lending};
 use crate::shared;
 use crate::size::{
@@ -76,7 +77,7 @@ pub struct Local {
     plain: usize,
 
     lent: Lent,
-    run: Run,
+    runs: Runs,
 }
 
 pub fn new() -> *mut Local
@@ -112,8 +113,9 @@ pub fn new() -> *mut Local
             gains: 0,
         };
         let run = Run { page: 0 as *mut Page, count: 0, first: delayed, last: delayed };
+        let runs = Runs { held: 0, slots: [run; run::RUNS] };
         let empty =
-            Local { pages, unfilled: none, filled: none, delayed, id, recent, until_sweep: 0, plain: 0, lent, run };
+            Local { pages, unfilled: none, filled: none, delayed, id, recent, until_sweep: 0, plain: 0, lent, runs };
         operations::store(local, empty);
         local
     }
@@ -194,7 +196,7 @@ unsafe fn allocate_generic(local: *mut Local, bin: usize) -> *mut Block
             }
             recent::open(&raw mut (*local).recent, bin);
         }
-        run::end(&raw mut (*local).run);
+        run::end_all(&raw mut (*local).runs);
         let is_first = operations::addr((*local).pages[bin]) == 0;
         let block = reuse(local, bin, is_first);
         if operations::addr(block) != 0 {
@@ -433,7 +435,7 @@ unsafe fn free_slowly(local: *mut Local, page: *mut Page, block: *mut Block, siz
             }
         }
 
-        if run::join(&raw mut (*local).run, page, block, size <= MAX_SMALL) {
+        if page::owner(page) == page::NO_OWNER && run::join_at(&raw mut (*local).runs, page, block, size <= MAX_SMALL) {
             return;
         }
         free_block(local, segment::of(block as *mut u8), page, block, MEDIUM_PAGE_SHIFT);
@@ -533,7 +535,7 @@ unsafe fn free_recent(local: *mut Local)
     ensures* { specs.ready h }
 {
     unsafe {
-        run::end(&raw mut (*local).run);
+        run::end_all(&raw mut (*local).runs);
         let mut bin = 0;
         while bin < recent::BINS {
             free_kept(local, recent::take(&raw mut (*local).recent, bin));
@@ -763,7 +765,7 @@ pub unsafe fn give_back(local: *mut Local, most: usize)
     ensures* { specs.ready h }
 {
     unsafe {
-        run::end(&raw mut (*local).run);
+        run::end_all(&raw mut (*local).runs);
         lent::hand_back(&raw mut (*local).lent, most);
     }
 }

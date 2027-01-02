@@ -761,6 +761,9 @@ The text of the prelude `Prim` is `crates/antt-elab/prelude/Prim.antt`.
 The text of `Prim.Axiom` is `Axiom.antt` beside it.
 It has the axioms `lem` and `ac` (`from Prim.Axiom use lem`), their types `Lem` and `Ac`, and `resize`, which is proved from `lem`.
 A name with a type and no definition is `axiom f : A`. It is not proved: a check of the file that declares it, or of anything that rests on it, lists it.
+Its statement, and the parameters of a `mod _` block that leads it, refuse two things:
+tactic calls other than `cap` (`tactic-in-axiom-statement`), and omitted instance lookups (`instance-search-in-axiom-statement`).
+Its statement also refuses `unfold … in` (`unfold-in-axiom-statement`); block parameters already do (`unfold-in-outside-a-definition`).
 The check is refused unless `antt-project.json` has the whole name in its list `"axioms"`, or `--allow-axioms` names it.
 The verdict is then `accepted:with-axioms`. The whole name begins with the library's own name, wherever it is mounted.
 The list goes by names: an accepted axiom whose type changes stays accepted. `antt type FILE NAME`, at the file that declares it, prints what it states.
@@ -773,7 +776,7 @@ A declaration that needs the clauses says `unfolding f` (or `unfolding f g`) on 
 Its body is then read with `f` unfolded.
 Its signature is not, ever.
 `unfold f g in e` opens `f` and `g` for the one expression `e`.
-`unfold f g in e` can be used in a signature too.
+`unfold f g in e` can be used in a signature too, except in an `axiom` statement (or the parameters of a `mod _` block).
 For example, take a shut `plus` that matches on its first argument.
 `lemma : (n : ℕ) (e : D n) → unfold plus in (◌≡◌ {A = D (plus zero n)} e e)` is a statement that is well formed only where `plus` computes.
 The whole equals `e` only where `f` and `g` unfold; elsewhere it is a stuck constant, shown as `lemma.@unfold-1 n e`, which no text can write.

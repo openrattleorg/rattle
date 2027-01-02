@@ -1,0 +1,538 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AES-128-GCM and AES-256-GCM as the standards define them: AES in FIPS 197 (May 2023, "Advanced Encryption
+-- Standard") and the Galois/Counter Mode in NIST SP 800-38D (November 2007), for a 96-bit nonce and a 128-bit tag
+-- only, which is all that TLS 1.3 (RFC 9846 section 5.3 and appendix B.4) uses. Section numbers are those of the
+-- standard that the comment names.
+--
+-- A key, a nonce, a message and a tag are lists of bytes, each below 256. A 128-bit block of GHASH is a number below
+-- 2^128 whose big-endian bytes are the block. Nothing here is code, and nothing here is fast: the functions say
+-- what is computed, the tests at the end evaluate them on the published examples, and the contracts in src/ say
+-- that the code computes these functions.
+
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleGenerated.Prelude use Option, None, Some, Result, Ok, Err
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ---- Bytes and blocks
+
+-- A number as `count` bytes, the most significant first ("big-endian").
+abbrev pub be_bytes : (count n : ℕ) → List ℕ
+be_bytes zero _ = []
+be_bytes (suc count) n = n / 256 ^ count % 256 ∷ be_bytes count n
+
+-- Bytes as a number, the first one the most significant, from the number `acc` that the bytes before them make.
+abbrev pub be_num_from : ℕ → List ℕ → ℕ
+be_num_from acc [] = acc
+be_num_from acc (byte ∷ rest) = be_num_from (acc * 256 + byte) rest
+
+-- Bytes as a number, the first one the most significant.
+abbrev pub be_num : List ℕ → ℕ
+be_num bytes = be_num_from 0 bytes
+
+-- Two byte strings XORed byte by byte, as long as the shorter one.
+abbrev pub xor_bytes : List ℕ → List ℕ → List ℕ
+xor_bytes (a ∷ rest_a) (b ∷ rest_b) = bit_xor a b ∷ xor_bytes rest_a rest_b
+xor_bytes _ _ = []
+
+-- The bytes 16 i to 16 i + 15 of a string, or those of them that it has: block number i, counted from 0.
+abbrev pub block : List ℕ → ℕ → List ℕ
+block x i = take 16 (drop (16 * i) x)
+
+-- ---- FIPS 197: AES
+
+-- 4.2: "xtime", the product of a byte and x, in GF(2^8) with the polynomial x^8 + x^4 + x^3 + x + 1 (0x11b): the byte
+-- shifted left by one place, and 0x1b XORed in if a bit was shifted out.
+abbrev pub xtime : ℕ → ℕ
+xtime a = bit_xor (a * 2 % 256) (a / 128 * 0x1b)
+
+-- 4.2: the product of two bytes in GF(2^8), the sum of a times x^i over the places i where b has a bit, `n` places of b.
+abbrev pub gmul_from : (a b n : ℕ) → ℕ
+gmul_from _ _ zero = 0
+gmul_from a b (suc n) = bit_xor (b % 2 * a) (gmul_from (xtime a) (b / 2) n)
+
+-- 4.2: the product of two bytes in GF(2^8).
+abbrev pub gmul : ℕ → ℕ → ℕ
+gmul a b = gmul_from a b 8
+
+-- 4.2: a^e in GF(2^8), by repeated multiplication.
+abbrev pub gpow : (a e : ℕ) → ℕ
+gpow _ zero = 1
+gpow a (suc e) = gmul a (gpow a e)
+
+-- 5.1.1: the inverse of a byte in GF(2^8), and 0 for 0. The 255 bytes other than 0 form a group of order 255, so the
+-- inverse of a is a^254.
+abbrev pub ginv : ℕ → ℕ
+ginv a = gpow a 254
+
+-- 5.1.1: a byte turned left by n places inside its 8 bits.
+abbrev pub rotl8 : (n a : ℕ) → ℕ
+rotl8 n a = (a * 2 ^ n + a / 2 ^ (8 - n)) % 256
+
+-- 5.1.1, equation (5.1) and (5.2): the S-box. Bit i of the result is b_i + b_(i+4) + b_(i+5) + b_(i+6) + b_(i+7) + c_i
+-- (indices mod 8, c = 0x63) for b the inverse of the byte: that is the inverse XORed with its own turns by 1, 2, 3 and
+-- 4 places and with 0x63.
+abbrev pub sbox : ℕ → ℕ
+sbox a =
+    let b : ℕ = ginv a in
+    bit_xor (bit_xor (bit_xor b (rotl8 1 b)) (bit_xor (rotl8 2 b) (rotl8 3 b))) (bit_xor (rotl8 4 b) 0x63)
+
+-- 5.1.1: SubBytes on a state, which is the 16 bytes of a block in their order (byte i is row i % 4, column i / 4).
+abbrev pub sub_bytes : List ℕ → List ℕ
+sub_bytes [] = []
+sub_bytes (a ∷ rest) = sbox a ∷ sub_bytes rest
+
+-- 5.1.2: ShiftRows: row r is turned left by r places, so the byte that ends in row r and column c is the one that
+-- was in row r and column (c + r) mod 4.
+abbrev pub shift_rows : List ℕ → List ℕ
+shift_rows s =
+    [ get_or s 0 0, get_or s 5 0, get_or s 10 0, get_or s 15 0,
+      get_or s 4 0, get_or s 9 0, get_or s 14 0, get_or s 3 0,
+      get_or s 8 0, get_or s 13 0, get_or s 2 0, get_or s 7 0,
+      get_or s 12 0, get_or s 1 0, get_or s 6 0, get_or s 11 0 ]
+
+-- 5.1.3, equation (5.6): one column times the matrix with the rows (2 3 1 1), (1 2 3 1), (1 1 2 3), (3 1 1 2).
+abbrev pub mix_column : List ℕ → List ℕ
+mix_column col =
+    let a0 : ℕ = get_or col 0 0 in
+    let a1 : ℕ = get_or col 1 0 in
+    let a2 : ℕ = get_or col 2 0 in
+    let a3 : ℕ = get_or col 3 0 in
+    [ bit_xor (bit_xor (gmul 2 a0) (gmul 3 a1)) (bit_xor a2 a3),
+      bit_xor (bit_xor a0 (gmul 2 a1)) (bit_xor (gmul 3 a2) a3),
+      bit_xor (bit_xor a0 a1) (bit_xor (gmul 2 a2) (gmul 3 a3)),
+      bit_xor (bit_xor (gmul 3 a0) a1) (bit_xor a2 (gmul 2 a3)) ]
+
+-- 5.1.3: MixColumns on the four columns of a state.
+abbrev pub mix_columns : List ℕ → List ℕ
+mix_columns s =
+    mix_column (take 4 s) ++ mix_column (take 4 (drop 4 s)) ++ mix_column (take 4 (drop 8 s))
+    ++ mix_column (take 4 (drop 12 s))
+
+-- 5.2: Rcon[j] = (x^(j-1), 0, 0, 0) as a word.
+abbrev pub rcon : ℕ → List ℕ
+rcon j = [ gpow 2 (j - 1), 0, 0, 0 ]
+
+-- 5.2: SubWord: the S-box on each of the four bytes of a word.
+abbrev pub sub_word : List ℕ → List ℕ
+sub_word w = sub_bytes w
+
+-- 5.2: RotWord: (a0, a1, a2, a3) becomes (a1, a2, a3, a0).
+abbrev pub rot_word : List ℕ → List ℕ
+rot_word w = [ get_or w 1 0, get_or w 2 0, get_or w 3 0, get_or w 0 0 ]
+
+-- 5.2, Algorithm 2 and 3: word i of the expanded key, for i >= nk, given the words before it as a flat list of bytes
+-- `ws` (4 bytes a word). `nk` is the number of words of the key: 4 for AES-128 and 8 for AES-256 (AES-192 is not here).
+--    temp = w[i-1]
+--    if i mod nk = 0:                  temp = SubWord(RotWord(temp)) xor Rcon[i/nk]
+--    else if nk > 6 and i mod nk = 4:  temp = SubWord(temp)
+--    w[i] = w[i-nk] xor temp
+abbrev pub next_word : (ws : List ℕ) (nk i : ℕ) → List ℕ
+next_word ws nk i =
+    let prev : List ℕ = take 4 (drop (4 * (i - 1)) ws) in
+    let temp : List ℕ =
+        cond (eqb (i % nk) 0) (xor_bytes (sub_word (rot_word prev)) (rcon (i / nk)))
+          (cond (eqb nk 8) (cond (eqb (i % 8) 4) (sub_word prev) prev) prev) in
+    xor_bytes (take 4 (drop (4 * (i - nk)) ws)) temp
+
+-- 5.2: the first n words of the expanded key as a flat list of bytes: the key itself for the first nk, then `next_word`.
+abbrev pub key_words : (key : List ℕ) (nk n : ℕ) → List ℕ
+key_words key nk zero = []
+key_words key nk (suc i) =
+    key_words key nk i
+    ++ cond (ltb i nk) (take 4 (drop (4 * i) key)) (next_word (key_words key nk i) nk i)
+
+-- 5.2: the 16 bytes of round key r: the words 4r to 4r + 3.
+abbrev pub round_key : List ℕ → ℕ → List ℕ
+round_key words r = take 16 (drop (16 * r) words)
+
+-- 5.1: the number of rounds: 10 for a 16-byte key and 14 for a 32-byte one, nk + 6.
+abbrev pub rounds_of : List ℕ → ℕ
+rounds_of key = length key / 4 + 6
+
+-- 5.1: the rounds 1 to n (each of SubBytes, ShiftRows, MixColumns and AddRoundKey) on a state, from round 1.
+abbrev pub full_rounds : (words : List ℕ) (s : List ℕ) → ℕ → List ℕ
+full_rounds words s zero = s
+full_rounds words s (suc n) =
+    xor_bytes (mix_columns (shift_rows (sub_bytes (full_rounds words s n)))) (round_key words (n + 1))
+
+-- 5.1, Algorithm 1: Cipher(in, Nr, w), the encryption of one 16-byte block: AddRoundKey with round key 0, then Nr - 1 full
+-- rounds, then a last round without MixColumns.
+abbrev pub aes_encrypt : (key : List ℕ) (block : List ℕ) → List ℕ
+aes_encrypt key input =
+    let words : List ℕ = key_words key (length key / 4) (4 * (rounds_of key + 1)) in
+    let start : List ℕ = xor_bytes input (round_key words 0) in
+    xor_bytes (shift_rows (sub_bytes (full_rounds words start (rounds_of key - 1)))) (round_key words (rounds_of key))
+
+-- ---- SP 800-38D: GCM
+
+-- The `n` low bits of `x` in the opposite order: bit i of x becomes bit n - 1 - i. A block of GHASH is read this way
+-- (6.3: bit 0 is the left bit), so that the bit of x^i is bit i.
+abbrev pub reverse_low : (n x : ℕ) → ℕ
+reverse_low zero _ = 0
+reverse_low (suc n) x = bit_or (x % 2 * 2 ^ n) (reverse_low n (x / 2))
+
+-- A 64-bit word with its bits in the opposite order.
+abbrev pub reverse64 : ℕ → ℕ
+reverse64 x = reverse_low 64 x
+
+-- The carry-less product of the low `n` bits of `x` and `y`: `y` moved up by the place of each bit that is set in `x`, all
+-- of them XORed instead of added. It is the product of the polynomials over GF(2) that the numbers stand for. With
+-- x = x0 + 2 x', the product is x0 y XOR 2 (x' y).
+abbrev pub clm : (x y n : ℕ) → ℕ
+clm _ _ zero = 0
+clm x y (suc n) = bit_xor (cond (eqb (x % 2) 1) y 0) (clm (x / 2) y n * 2)
+
+-- The low 64 bits of the carry-less product of two 64-bit words.
+abbrev pub clm_low : (x y : ℕ) → ℕ
+clm_low x y = clm x y 64 % 2 ^ 64
+
+-- The high 64 bits of that product: bits 64 to 127, of which bit 127 is 0.
+abbrev pub clm_high : (x y : ℕ) → ℕ
+clm_high x y = clm x y 64 / 2 ^ 64
+
+-- 6.3, Algorithm 1: the product of two blocks in GF(2^128) with the polynomial 1 + x + x^2 + x^7 + x^128. Bit 0 is the
+-- left bit of the block, so a block is the number whose big-endian bytes it is and bit i is bit 127 - i of the number.
+-- Z starts at 0 and V at Y; for each bit i of X from the left, Z gets V if that bit is 1, and V moves one place to the
+-- right (towards bit 127 of the standard) with R = 11100001 || 0^120 XORed in if the bit that left was 1.
+abbrev pub mul_from : (x z v n : ℕ) → ℕ
+mul_from _ z _ zero = z
+mul_from x z v (suc n) =
+    mul_from (x * 2 % 2 ^ 128) (bit_xor z (x / 2 ^ 127 * v)) (bit_xor (v / 2) (v % 2 * (0xe1 * 2 ^ 120))) n
+
+-- 6.3: X • Y, the 128 steps of Algorithm 1.
+abbrev pub mulh : ℕ → ℕ → ℕ
+mulh x y = mul_from x 0 y 128
+
+-- A block of GHASH, as a number whose bit 127 - i is bit i of the block, in the two words that `mul` of ghash.rt takes: the
+-- first holds bits 0 to 63, with bit i of the block as its bit i, and the second bits 64 to 127.
+abbrev pub words_of_block : ℕ → List ℕ
+words_of_block n = reverse64 (n / 2 ^ 64) ∷ reverse64 (n % 2 ^ 64) ∷ []
+
+-- The block that two such words stand for.
+abbrev pub block_of_words : List ℕ → ℕ
+block_of_words w = reverse64 (get_or w 0 0) * 2 ^ 64 + reverse64 (get_or w 1 0)
+
+-- 6.4: the first i blocks of GHASH_H(X) for the key H and X a string of whole blocks: Y_0 = 0 and
+-- Y_i = (Y_(i-1) xor X_i) • H.
+abbrev pub ghash_blocks : (h : ℕ) (x : List ℕ) → ℕ → ℕ
+ghash_blocks h x zero = 0
+ghash_blocks h x (suc i) = mulh (bit_xor (ghash_blocks h x i) (be_num (block x i))) h
+
+-- One step of that: the state `y` after some blocks and the next block `x`, for the key `h`.
+abbrev pub ghash_step : (h y x : ℕ) → ℕ
+ghash_step h y x = mulh (bit_xor y x) h
+
+-- The state after the first i blocks of `x`, which has whole blocks, when the state before them is `y`: the steps of 6.4 from
+-- Y_0 = y.
+abbrev pub ghash_run : (h y : ℕ) (x : List ℕ) → ℕ → ℕ
+ghash_run h y x zero = y
+ghash_run h y x (suc i) = ghash_step h (ghash_run h y x i) (be_num (block x i))
+
+-- The first `n` blocks of `x`, each encrypted by itself under `key`: what a block cipher does to blocks that are side by side.
+abbrev pub ecb : (key x : List ℕ) → ℕ → List ℕ
+ecb key x zero = []
+ecb key x (suc j) = ecb key x j ++ aes_encrypt key (block x j)
+
+-- `count` bytes of 0.
+abbrev pub zeros : ℕ → List ℕ
+zeros zero = []
+zeros (suc count) = 0 ∷ zeros count
+
+-- 7.1, "pad": the bytes 0 that fill a string up to a multiple of 16 bytes: v bits for the additional data A, u bits for
+-- the ciphertext C.
+abbrev pub zero_pad : List ℕ → List ℕ
+zero_pad x = zeros ((16 - length x % 16) % 16)
+
+-- 7.1, step 5: the string that GHASH takes, A || 0^v || C || 0^u || [len(A)]_64 || [len(C)]_64, the lengths in bits.
+abbrev pub ghash_input : (aad ciphertext : List ℕ) → List ℕ
+ghash_input aad ciphertext =
+    aad ++ zero_pad aad ++ ciphertext ++ zero_pad ciphertext
+    ++ be_bytes 8 (8 * length aad) ++ be_bytes 8 (8 * length ciphertext)
+
+-- 6.4: GHASH_H(A || pad || C || pad || lengths) for the 16-byte hash key H, as 16 bytes.
+abbrev pub ghash : (h : List ℕ) (aad ciphertext : List ℕ) → List ℕ
+ghash h aad ciphertext =
+    let x : List ℕ = ghash_input aad ciphertext in
+    be_bytes 16 (ghash_blocks (be_num h) x (length x / 16))
+
+-- 7.1: the counter block, the 96-bit nonce and a 32-bit counter, which wraps by inc_32 (6.2: "the rightmost 32 bits").
+abbrev pub counter_block : (nonce : List ℕ) (i : ℕ) → List ℕ
+counter_block nonce i = nonce ++ be_bytes 4 (i % 2 ^ 32)
+
+-- 6.5, GCTR: the first n blocks of the keystream applied to x, starting at counter i: block j of x XORed with the
+-- encryption of the counter block i + j. The XOR is as long as the block of x, so a last short block keeps that many
+-- bytes of the keystream (the "MSB" of the standard).
+abbrev pub gctr_blocks : (key nonce : List ℕ) (i : ℕ) (x : List ℕ) → ℕ → List ℕ
+gctr_blocks key nonce i x zero = []
+gctr_blocks key nonce i x (suc j) =
+    gctr_blocks key nonce i x j ++ xor_bytes (block x j) (aes_encrypt key (counter_block nonce (i + j)))
+
+-- 6.5: GCTR_K(ICB, X) with the counter block of the nonce and the counter i.
+abbrev pub gctr : (key nonce : List ℕ) (i : ℕ) (x : List ℕ) → List ℕ
+gctr key nonce i x = gctr_blocks key nonce i x ((length x + 15) / 16)
+
+-- 7.1, step 1: the hash key H, the encryption of the block of zeros.
+abbrev pub hash_key : List ℕ → List ℕ
+hash_key key = aes_encrypt key (zeros 16)
+
+-- The hash key that a `Gcm` holds is that of its key: what its type invariant says.
+abbrev pub hashed : (key h : List ℕ) → Type 0
+hashed key h = h ≡ hash_key key
+
+-- 7.1, steps 5 and 6: the tag T = GCTR_K(J0, GHASH_H(A, C)) with J0 = nonce || 0^31 || 1, which is the
+-- encryption of J0 XORed with the hash.
+abbrev pub gcm_tag : (key nonce aad ciphertext : List ℕ) → List ℕ
+gcm_tag key nonce aad ciphertext = gctr key nonce 1 (ghash (hash_key key) aad ciphertext)
+
+-- 7.1, GCM-AE_K(IV, P, A): C = GCTR_K(inc_32(J0), P), that is from the counter 2, and the tag T. The result is
+-- C || T here, as TLS and RFC 5116 write it.
+abbrev pub gcm_seal : (key nonce aad plaintext : List ℕ) → List ℕ
+gcm_seal key nonce aad plaintext =
+    let c : List ℕ = gctr key nonce 2 plaintext in
+    c ++ gcm_tag key nonce aad c
+
+-- Whether two lists of bytes are the same, byte by byte: the comparison of the tag in 7.2.
+abbrev pub bytes_eq : List ℕ → List ℕ → Bool
+bytes_eq [] [] = true
+bytes_eq [] (_ ∷ _) = false
+bytes_eq (_ ∷ _) [] = false
+bytes_eq (a ∷ x) (b ∷ y) = cond (eqb a b) (bytes_eq x y) false
+
+-- 7.2, GCM-AD_K(IV, C, A, T): "FAIL" if the tag is not the one that 7.1 gives for C and A, else P = GCTR_K(inc_32(J0), C).
+-- The argument is C || T. A string shorter than the tag is a failure too.
+abbrev pub gcm_open : (key nonce aad sealed : List ℕ) → Option (List ℕ)
+gcm_open key nonce aad sealed =
+    let c : List ℕ = take (length sealed - 16) sealed in
+    cond (ltb (length sealed) 16) None
+      (cond (bytes_eq (drop (length sealed - 16) sealed) (gcm_tag key nonce aad c))
+        (Some (gctr key nonce 2 c)) None)
+
+-- A string shorter than the tag does not open.
+pub gcm_open-short : (key nonce aad s : List ℕ) → length s < 16 → gcm_open key nonce aad s ≡ None
+gcm_open-short key nonce aad s h = grind_qf
+
+-- ---- What the code takes and gives
+
+-- The longest message in bytes: 2^36 - 32 (section 5.2.1.1), so that the counter blocks stay below 2^32.
+abbrev pub max_plaintext : ℕ
+max_plaintext = 2 ^ 36 - 32
+
+-- The longest additional data in bytes: below 2^64 bits (section 5.2.1.1).
+abbrev pub max_aad : ℕ
+max_aad = 2 ^ 61 - 1
+
+-- The two key sizes of AES that GCM is used with here: 16 and 32 bytes, AES-128 and AES-256.
+abbrev pub key_ok : List ℕ → Bool
+key_ok key = cond (eqb (length key) 16) true (eqb (length key) 32)
+
+-- Whether a `Result` is an `Ok`.
+abbrev pub is_ok : {A B : Type 0} → Result A B → Bool
+is_ok (Ok _) = true
+is_ok (Err _) = false
+
+-- ---- The published examples. AnTT checks each by computing both sides.
+
+-- FIPS 197 4.2: {57} * {83} = {c1}, and 4.2.1: {57} * {02} = {ae}.
+pub fips-4-2 : gmul 0x57 0x83 ≡ 0xc1
+fips-4-2 = refl
+
+pub fips-4-2-1 : xtime 0x57 ≡ 0xae
+fips-4-2-1 = refl
+
+-- FIPS 197 4.2: the inverse of {53} is {ca} (the product is {01}), so the S-box of {53} is {ed} (Figure 7, 5.1.1).
+pub fips-inverse : gmul 0x53 (ginv 0x53) ≡ 1
+fips-inverse = refl
+
+pub fips-5-1-1 : sbox 0x53 ≡ 0xed
+fips-5-1-1 = refl
+
+-- The S-box of {00} is {63}: 0 has no inverse, and 5.1.1 takes 0 for it.
+pub fips-sbox-0 : sbox 0x00 ≡ 0x63
+fips-sbox-0 = refl
+
+-- FIPS 197 5.1.3: MixColumns turns the column {db 13 53 45} into {8e 4d a1 bc}.
+pub fips-5-1-3 : mix_column [ 0xdb, 0x13, 0x53, 0x45 ] ≡ [ 0x8e, 0x4d, 0xa1, 0xbc ]
+fips-5-1-3 = refl
+
+-- FIPS 197 appendix B, the first round of the worked example: the state after SubBytes, after ShiftRows and after
+-- MixColumns.
+pub fips-b-shift : shift_rows (be_bytes 16 0xd42711aee0bf98f1b8b45de51e415230) ≡ be_bytes 16 0xd4bf5d30e0b452aeb84111f11e2798e5
+fips-b-shift = refl
+
+pub fips-b-mix : mix_columns (be_bytes 16 0xd4bf5d30e0b452aeb84111f11e2798e5) ≡ be_bytes 16 0x046681e5e0cb199a48f8d37a2806264c
+fips-b-mix = refl
+
+pub fips-b-sub : sub_bytes (be_bytes 16 0x193de3bea0f4e22b9ac68d2ae9f84808) ≡ be_bytes 16 0xd42711aee0bf98f1b8b45de51e415230
+fips-b-sub = refl
+
+-- FIPS 197 appendix A.1: the key expansion of 2b7e151628aed2a6abf7158809cf4f3c: w4 is a0fafe17 and w43, the last word,
+-- b6630ca6.
+pub fips-a-1-w4 : take 4 (drop 16 (key_words (be_bytes 16 0x2b7e151628aed2a6abf7158809cf4f3c) 4 44)) ≡ be_bytes 4 0xa0fafe17
+fips-a-1-w4 = refl
+
+pub fips-a-1-w43 : drop 172 (key_words (be_bytes 16 0x2b7e151628aed2a6abf7158809cf4f3c) 4 44) ≡ be_bytes 4 0xb6630ca6
+fips-a-1-w43 = refl
+
+-- FIPS 197 appendix A.3: the key expansion of the 256-bit key 603deb10...: w8 is 9ba35411 and w59, the last word, 706c631e.
+pub fips-a-3-w8 :
+  take 4 (drop 32 (key_words (be_bytes 32 0x603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4) 8 60))
+  ≡ be_bytes 4 0x9ba35411
+fips-a-3-w8 = refl
+
+pub fips-a-3-w59 :
+  drop 236 (key_words (be_bytes 32 0x603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4) 8 60)
+  ≡ be_bytes 4 0x706c631e
+fips-a-3-w59 = refl
+
+-- FIPS 197 appendix B and C.1: AES-128 encrypts 3243f6a8885a308d313198a2e0370734 under 2b7e1516... to
+-- 3925841d02dc09fbdc118597196a0b32, and 00112233445566778899aabbccddeeff under 000102...0f to 69c4e0d86a7b0430d8cdb78070b4c55a.
+pub fips-b : aes_encrypt (be_bytes 16 0x2b7e151628aed2a6abf7158809cf4f3c) (be_bytes 16 0x3243f6a8885a308d313198a2e0370734) ≡ be_bytes 16 0x3925841d02dc09fbdc118597196a0b32
+fips-b = refl
+
+pub fips-c-1 : aes_encrypt (be_bytes 16 0x000102030405060708090a0b0c0d0e0f) (be_bytes 16 0x00112233445566778899aabbccddeeff) ≡ be_bytes 16 0x69c4e0d86a7b0430d8cdb78070b4c55a
+fips-c-1 = refl
+
+-- FIPS 197 appendix C.3: AES-256, key 000102...1f, to 8ea2b7ca516745bfeafc49904b496089.
+pub fips-c-3 :
+  aes_encrypt (be_bytes 32 0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f) (be_bytes 16 0x00112233445566778899aabbccddeeff)
+  ≡ be_bytes 16 0x8ea2b7ca516745bfeafc49904b496089
+fips-c-3 = refl
+
+-- The GCM test cases of the specification by McGrew and Viega, which SP 800-38D takes over: 1 to 4 (AES-128) and 13 to
+-- 16 (AES-256), the ones with a 96-bit nonce. The hash key and the GHASH of case 2: H = 66e94bd4ef8a2c3b884cfa59ca342b2e, and
+-- GHASH(H, {}, C) = f38cbb1ad69223dcc3457ae5b6b0f885 (T xor the encryption of J0, 58e2fccefa7e3061367f1d57a4e7455a).
+pub gcm-2-h : hash_key (be_bytes 16 0x0) ≡ be_bytes 16 0x66e94bd4ef8a2c3b884cfa59ca342b2e
+gcm-2-h = refl
+
+pub gcm-2-ghash :
+  ghash (be_bytes 16 0x66e94bd4ef8a2c3b884cfa59ca342b2e) [] (be_bytes 16 0x0388dace60b6a392f328c2b971b2fe78)
+  ≡ be_bytes 16 0xf38cbb1ad69223dcc3457ae5b6b0f885
+gcm-2-ghash = refl
+
+-- Case 3 and 4: H = b83b533708bf535d0aa6e52980d53b78; the GHASH of case 3 is 7f1b32b81b820d02614f8895ac1d4eac and the one of
+-- case 4 (with 20 bytes of additional data) 698e57f70e6ecc7fd9463b7260a9ae5f; the tags of the standard minus the encryption of J0.
+pub gcm-3-ghash :
+  ghash (be_bytes 16 0xb83b533708bf535d0aa6e52980d53b78) []
+    (be_bytes 64 0x42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985)
+  ≡ be_bytes 16 0x7f1b32b81b820d02614f8895ac1d4eac
+gcm-3-ghash = refl
+
+pub gcm-4-ghash :
+  ghash (be_bytes 16 0xb83b533708bf535d0aa6e52980d53b78) (be_bytes 20 0xfeedfacedeadbeeffeedfacedeadbeefabaddad2)
+    (be_bytes 60 0x42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091)
+  ≡ be_bytes 16 0x698e57f70e6ecc7fd9463b7260a9ae5f
+gcm-4-ghash = refl
+
+-- Case 1: no data, the tag is the encryption of J0.
+pub gcm-1 : gcm_seal (be_bytes 16 0x0) (be_bytes 12 0x0) [] [] ≡ be_bytes 16 0x58e2fccefa7e3061367f1d57a4e7455a
+gcm-1 = refl
+
+pub gcm-2 :
+  gcm_seal (be_bytes 16 0x0) (be_bytes 12 0x0) [] (be_bytes 16 0x0)
+  ≡ be_bytes 32 0x0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf
+gcm-2 = refl
+
+-- Case 3: four blocks, no additional data.
+pub gcm-3 :
+  gcm_seal (be_bytes 16 0xfeffe9928665731c6d6a8f9467308308) (be_bytes 12 0xcafebabefacedbaddecaf888) []
+    (be_bytes 64 0xd9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255)
+  ≡ be_bytes 80 0x42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f59854d5c2af327cd64a62cf35abd2ba6fab4
+gcm-3 = refl
+
+-- Case 4: 60 bytes of data, which ends in a part block, and 20 bytes of additional data.
+pub gcm-4 :
+  gcm_seal (be_bytes 16 0xfeffe9928665731c6d6a8f9467308308) (be_bytes 12 0xcafebabefacedbaddecaf888)
+    (be_bytes 20 0xfeedfacedeadbeeffeedfacedeadbeefabaddad2)
+    (be_bytes 60 0xd9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39)
+  ≡ be_bytes 76 0x42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47
+gcm-4 = refl
+
+-- Case 13 to 16 of AES-256: no data, one block of zeros, four blocks, and 60 bytes with additional data.
+pub gcm-13 : gcm_seal (be_bytes 32 0x0) (be_bytes 12 0x0) [] [] ≡ be_bytes 16 0x530f8afbc74536b9a963b4f1c4cb738b
+gcm-13 = refl
+
+pub gcm-14 :
+  gcm_seal (be_bytes 32 0x0) (be_bytes 12 0x0) [] (be_bytes 16 0x0)
+  ≡ be_bytes 32 0xcea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919
+gcm-14 = refl
+
+pub gcm-15 :
+  gcm_seal (be_bytes 32 0xfeffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308) (be_bytes 12 0xcafebabefacedbaddecaf888) []
+    (be_bytes 64 0xd9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255)
+  ≡ be_bytes 80 0x522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015adb094dac5d93471bdec1a502270e3cc6c
+gcm-15 = refl
+
+pub gcm-16 :
+  gcm_seal (be_bytes 32 0xfeffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308) (be_bytes 12 0xcafebabefacedbaddecaf888)
+    (be_bytes 20 0xfeedfacedeadbeeffeedfacedeadbeefabaddad2)
+    (be_bytes 60 0xd9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39)
+  ≡ be_bytes 76 0x522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b
+gcm-16 = refl
+
+-- Opening gives the message back, and a changed tag, a changed message and a string without room for a tag fail.
+pub gcm-4-open :
+  gcm_open (be_bytes 16 0xfeffe9928665731c6d6a8f9467308308) (be_bytes 12 0xcafebabefacedbaddecaf888)
+    (be_bytes 20 0xfeedfacedeadbeeffeedfacedeadbeefabaddad2)
+    (be_bytes 76 0x42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47)
+  ≡ Some (be_bytes 60 0xd9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39)
+gcm-4-open = refl
+
+pub gcm-4-open-bad-tag :
+  gcm_open (be_bytes 16 0xfeffe9928665731c6d6a8f9467308308) (be_bytes 12 0xcafebabefacedbaddecaf888)
+    (be_bytes 20 0xfeedfacedeadbeeffeedfacedeadbeefabaddad2)
+    (be_bytes 76 0x42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a46)
+  ≡ None
+gcm-4-open-bad-tag = refl
+
+pub gcm-4-open-bad-text :
+  gcm_open (be_bytes 16 0xfeffe9928665731c6d6a8f9467308308) (be_bytes 12 0xcafebabefacedbaddecaf888)
+    (be_bytes 20 0xfeedfacedeadbeeffeedfacedeadbeefabaddad2)
+    (be_bytes 76 0x43831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47)
+  ≡ None
+gcm-4-open-bad-text = refl
+
+pub gcm-open-short : gcm_open (be_bytes 16 0x0) (be_bytes 12 0x0) [] (be_bytes 15 0x0) ≡ None
+gcm-open-short = refl
+
+pub reverse64-0 : reverse64 0 ≡ 0
+reverse64-0 = refl
+
+pub reverse64-1 : reverse64 1 ≡ 0x8000000000000000
+reverse64-1 = refl
+
+pub reverse64-2 : reverse64 0x0123456789abcdef ≡ 0xf7b3d591e6a2c480
+reverse64-2 = refl
+
+-- A block whose first 64 bits are 1 and the last 64 are 0 has the words 2^64 - 1 and 0; a block with bits that differ from
+-- those of its mirror image shows the order inside each word, and the two functions undo each other.
+pub words_of_block-halves : words_of_block 0xffffffffffffffff0000000000000000 ≡ 0xffffffffffffffff ∷ 0 ∷ []
+words_of_block-halves = refl
+
+pub words_of_block-mixed : words_of_block 0x0123456789abcdef0011223344556677 ≡ 0xf7b3d591e6a2c480 ∷ 0xee66aa22cc448800 ∷ []
+words_of_block-mixed = refl
+
+pub block_of_words-mixed : block_of_words (0xf7b3d591e6a2c480 ∷ 0xee66aa22cc448800 ∷ []) ≡ 0x0123456789abcdef0011223344556677
+block_of_words-mixed = refl
+
+-- (1 + x)(1 + x) = 1 + x^2 in GF(2)[x], and (1 + x + ... + x^7)^2 = 1 + x^2 + ... + x^14.
+pub clm-3-3 : clm 3 3 64 ≡ 5
+clm-3-3 = refl
+
+pub clm-ff-ff : clm 0xff 0xff 64 ≡ 0x5555
+clm-ff-ff = refl
+
+-- (1 + x^63)^2 = 1 + x^126: the low half is 1.
+pub clm_low-top : clm_low 0x8000000000000001 0x8000000000000001 ≡ 1
+clm_low-top = refl
+
+pub clm-top : clm 0x8000000000000001 0x8000000000000001 64 ≡ 0x40000000000000000000000000000001
+clm-top = refl
+
+pub clm_high-top : clm_high 0x8000000000000001 0x8000000000000001 ≡ 0x4000000000000000
+clm_high-top = refl

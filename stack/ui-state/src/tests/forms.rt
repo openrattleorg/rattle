@@ -1,0 +1,230 @@
+#![dialect(Rust)]
+
+use crate::events::{Control, Event};
+use crate::forms::{Errors, Form, Input, Value, Values};
+use crate::runtime::{App, Outbox, Runtime};
+use ui::diff::apply;
+use ui::element::Element;
+use ui::render::render_to_string;
+
+struct Ticket {
+    form: Form<'static>,
+    sent: Vec<Values>,
+}
+
+impl Ticket {
+    fn open() -> Runtime<Self> {
+        let form = Form::new(
+            "ticket",
+            [
+                ("name", "Name", Input::Text("")),
+                ("reply", "Reply", Input::Checkbox(false)),
+                (
+                    "size",
+                    "Size",
+                    Input::Radio("s", &[("s", "Small"), ("l", "Large")]),
+                ),
+                (
+                    "color",
+                    "Color",
+                    Input::Select("red", &[("red", "Red"), ("blue", "Blue")]),
+                ),
+                ("note", "Details", Input::Textarea("")),
+            ],
+        )
+        .unwrap()
+        .validate_with(
+            |name, value| match (name, value) {
+                ("name", Value::Text(s)) if s.is_empty() => Some("Enter <name>".into()),
+                _ => None,
+            },
+            |values| {
+                let mut errors = Errors::new();
+                if values["reply"] == Value::Checked(true)
+                    && values["note"] == Value::Text(String::new())
+                {
+                    errors.insert("note".into(), "Add a question".into());
+                }
+                errors
+            },
+        );
+        Runtime::new(Self {
+            form,
+            sent: Vec::new(),
+        })
+    }
+}
+
+impl App for Ticket {
+    type State = Self;
+    type Msg = ();
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+    fn update(_: &mut Self, _: (), _: &mut Outbox<()>) {}
+    fn view(state: &Self) -> Element {
+        Element::node(state.form.node().unwrap())
+    }
+    fn on_event(
+        state: &mut Self,
+        name: &str,
+        event: Event<'_>,
+        control: &mut Control,
+        _: &mut Outbox<()>,
+    ) {
+        if let Some(values) = state.form.handle(name, event, control) {
+            state.sent.push(values);
+        }
+    }
+}
+
+fn dispatch(page: &mut Runtime<Ticket>, path: &[usize], event: Event<'_>) {
+    let mut screen = page.shown().clone();
+    let result = page.event_at(path, event);
+    assert_eq!(result.control.default_prevented(), event == Event::Submit);
+    apply(&mut screen, &result.patches.unwrap()).unwrap();
+    assert_eq!(&screen, page.shown());
+}
+
+#[test]
+fn editing_then_submitting_collects_all_five_controls_by_name() {
+    let mut page = Ticket::open();
+    for (path, value) in [
+        (&[0, 0, 1][..], "Zoë & 李"),
+        (&[1, 0, 1], "true"),
+        (&[2, 2, 0], "l"),
+        (&[3, 0, 1], "blue"),
+        (&[4, 0, 1], "Line 1\nLine 2"),
+    ] {
+        dispatch(&mut page, path, Event::Input { value });
+    }
+    assert!(page.state().sent.is_empty());
+    dispatch(&mut page, &[], Event::Submit);
+    dispatch(&mut page, &[1, 0, 1], Event::Input { value: "false" });
+    dispatch(&mut page, &[], Event::Submit);
+    let mut values = Values::from([
+        ("name".into(), Value::Text("Zoë & 李".into())),
+        ("reply".into(), Value::Checked(true)),
+        ("size".into(), Value::Text("l".into())),
+        ("color".into(), Value::Text("blue".into())),
+        ("note".into(), Value::Text("Line 1\nLine 2".into())),
+    ]);
+    assert_eq!(page.state().sent[0], values);
+    values.insert("reply".into(), Value::Checked(false));
+    assert_eq!(page.state().sent[1], values);
+}
+
+#[test]
+fn invalid_submit_shows_field_and_cross_field_errors_without_sending() {
+    let mut page = Ticket::open();
+    dispatch(&mut page, &[1, 0, 1], Event::Input { value: "true" });
+    dispatch(&mut page, &[], Event::Submit);
+    let html = render_to_string(page.shown());
+    assert!(html.contains(r#"aria-describedby="ticket:error:0""#));
+    assert!(html.contains(
+        r#"</label><span role="alert" id="ticket:error:0">Enter &lt;name&gt;</span></div>"#
+    ));
+    assert!(html.contains(r#"id="ticket:error:4">Add a question</span></div>"#));
+    assert!(page.state().sent.is_empty());
+    dispatch(&mut page, &[0, 0, 1], Event::Input { value: "Li" });
+    assert!(!render_to_string(page.shown()).contains("ticket:error:0"));
+    dispatch(&mut page, &[], Event::Submit);
+    assert!(page.state().sent.is_empty());
+    dispatch(&mut page, &[1, 0, 1], Event::Input { value: "false" });
+    assert!(!render_to_string(page.shown()).contains("aria-invalid"));
+    dispatch(&mut page, &[], Event::Submit);
+    assert_eq!(page.state().sent.len(), 1);
+}
+
+#[test]
+fn typed_edits_wake_only_their_readers_and_stay_in_one_form() {
+    let mut form = Form::new(
+        "a",
+        [
+            ("terms", "Terms", Input::Checkbox(false)),
+            (
+                "size",
+                "Size",
+                Input::Select("s", &[("s", "Small"), ("l", "Large")]),
+            ),
+        ],
+    )
+    .unwrap();
+    form.read("terms", 1);
+    form.read("size", 2);
+    let mut control = Control::default();
+    form.handle(
+        "another:terms",
+        Event::Input { value: "true" },
+        &mut control,
+    );
+    form.handle("another", Event::Submit, &mut control);
+    assert!(!control.default_prevented());
+    assert!(!form.set("terms", Value::Text("true".into())));
+    assert!(!form.set("size", Value::Text("xl".into())));
+    assert!(form.set("terms", Value::Checked(false)));
+    assert!(form.take_woken().is_empty());
+    assert!(form.set("terms", Value::Checked(true)));
+    assert_eq!(form.take_woken(), [1]);
+    assert_eq!(form.get("terms"), Some(&Value::Checked(true)));
+    form.unsubscribe(2);
+    assert!(form.set("size", Value::Text("l".into())));
+    assert!(form.take_woken().is_empty());
+}
+
+#[test]
+fn ambiguous_names_and_choices_are_refused() {
+    let field = ("name", "Name", Input::Text(""));
+    assert!(Form::new("f", [field, field]).is_err());
+    for id in ["", "ticket:error:0", "two words"] {
+        assert!(Form::new(id, [field]).is_err());
+    }
+    let duplicate = Input::Radio("a", &[("a", "One"), ("a", "Two")]);
+    assert!(Form::new("f", [("level", "Level", duplicate)]).is_err());
+    assert!(Form::new("f", [("region", "Region", Input::Select("us", &[]))]).is_err());
+}
+
+#[test]
+fn a_form_error_can_require_an_initially_empty_radio_group() {
+    let mut form = Form::new(
+        "size",
+        [("pick", "Pick", Input::Radio("", &[("m", "Medium")]))],
+    )
+    .unwrap()
+    .validate_with(
+        |_, _| None,
+        |values| {
+            let mut errors = Errors::new();
+            if values["pick"] == Value::Text(String::new()) {
+                errors.insert(String::new(), "Choose a size".into());
+            }
+            errors
+        },
+    );
+    let mut control = Control::default();
+    assert!(form.handle("size", Event::Submit, &mut control).is_none());
+    let html = render_to_string(&Element::node(form.node().unwrap()));
+    assert!(html.contains(r#"<p role="alert">Choose a size</p>"#));
+    assert!(!html.contains("checked"));
+    assert!(form.set("pick", Value::Text("m".into())));
+    assert!(form.handle("size", Event::Submit, &mut control).is_some());
+}
+
+#[test]
+fn an_empty_value_is_reserved_for_an_unselected_radio_group() {
+    let choices = &[("", "Empty"), ("m", "Medium")];
+    for initial in ["", "m"] {
+        assert!(
+            matches!(
+                Form::new("f", [("pick", "Pick", Input::Radio(initial, choices))]),
+                Err("pick")
+            ),
+            "an empty radio choice would collide with no selection"
+        );
+    }
+
+    let mut form = Form::new("f", [("pick", "Pick", Input::Select("", choices))]).unwrap();
+    assert!(form.set("pick", Value::Text("m".into())));
+    assert!(form.set("pick", Value::Text(String::new())));
+    assert_eq!(form.get("pick"), Some(&Value::Text(String::new())));
+}

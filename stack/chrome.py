@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Headless Chrome for the stack's browser tests, driven over
 --remote-debugging-pipe with the standard library alone. Set CHROME to pick
-the executable and CHROME_DEBUG=1 to see its own output."""
+the executable and CHROME_DEBUG=1 to see its own output.
+
+Run as a program, it tests that `stop` lets Chrome end by itself, and kills it
+only if it doesn't: python3 -B stack/chrome.py"""
 
 import json
 import os
@@ -22,6 +25,17 @@ def browser():
         if path := shutil.which(name):
             return path
     raise SystemExit("Set CHROME to a Chrome or Chromium executable.")
+
+
+def stop(process, timeout=10):
+    """End Chrome so that its profile can be removed. A killed Chrome leaves processes of its own that still write there
+    for a moment, so it is asked to close them first, and killed only if it hasn't ended within timeout seconds."""
+    process.terminate()
+    try:
+        process.wait(timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 class Chrome:
@@ -95,5 +109,53 @@ class Chrome:
         raise SystemExit(f"FAIL {what}: {expression} gave {got!r}, wanted {want!r}")
 
     def close(self):
-        self.process.kill()
-        self.process.wait()
+        stop(self.process)
+
+
+def stop_tests():
+    """The tests of `stop`. A small program takes the place of Chrome: asked to
+    end, it says so in a file, or takes no notice."""
+    import signal
+    import sys
+    import tempfile
+    import unittest
+    from pathlib import Path
+
+    STAND_IN = """\
+import pathlib, signal, sys, time
+def end(*_):
+    if sys.argv[2] == "ends":
+        time.sleep(0.2)
+        pathlib.Path(sys.argv[1]).write_text("ended")
+        sys.exit(0)
+signal.signal(signal.SIGTERM, end)
+print("ready", flush=True)
+for _ in range(200):
+    time.sleep(0.05)
+"""
+
+    @unittest.skipIf(sys.platform == "win32", "Windows has no SIGTERM to answer")
+    class Stop(unittest.TestCase):
+        def stop(self, how, timeout):
+            """How the program ended, and what it wrote."""
+            with tempfile.TemporaryDirectory() as folder:
+                note = Path(folder, "note")
+                with subprocess.Popen([sys.executable, "-c", STAND_IN, note, how], stdout=subprocess.PIPE) as process:
+                    self.addCleanup(process.kill)
+                    self.assertEqual(process.stdout.readline(), b"ready\n")
+                    stop(process, timeout)
+                    return process.returncode, note.read_text() if note.exists() else None
+
+        def test_it_ends_by_itself(self):
+            self.assertEqual(self.stop("ends", 30), (0, "ended"))
+
+        def test_it_is_killed_if_it_does_not(self):
+            self.assertEqual(self.stop("stays", 0.5), (-signal.SIGKILL, None))
+
+    return unittest.defaultTestLoader.loadTestsFromTestCase(Stop)
+
+
+if __name__ == "__main__":
+    import unittest
+
+    raise SystemExit(not unittest.TextTestRunner().run(stop_tests()).wasSuccessful())

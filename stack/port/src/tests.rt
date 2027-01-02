@@ -1,0 +1,444 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unit tests covering every property claimed in `stack/port/README.md`.
+
+use crate::advise::{self, Strategy};
+use crate::bench::{self, NoisePolicy, Verdict};
+use crate::render;
+use crate::scan::{self, Risk, SourceLang};
+use crate::verify::{self, Case, FloatPolicy, Outcome};
+
+#[test]
+fn scan_python_classifies_pure_loops_and_host_risks() {
+    let source = concat!(
+        "\"\"\"Example:\n",
+        "def fake(x: int) -> int:\n",
+        "    return x\n",
+        "\"\"\"\n",
+        "from time import time\n",
+        "label = f\"{1:#x}\"\n",
+        "label2 = f\"{1:=#10x}\"\n",
+        "def dot(a: list[float], b: list[float]) -> float:\n",
+        "    total = 0.0\n",
+        "    for i in range(len(a)):\n",
+        "        total += a[i] * b[i]\n",
+        "    return total\n",
+        "\n",
+        "def load_cfg(path):\n",
+        "    # eval mentioned only in comment\n",
+        "    with open(path) as f:\n",
+        "        return f.read()\n",
+        "\n",
+        "def pure_doc(x: int) -> int: # note (x)\n",
+        "    \"\"\"Increment without print or eval.\"\"\"\n",
+        "    return x + 1  # eval\n",
+        "\n",
+        "def quoted_default(x: str = \",\", /, y: int = 0) -> str:\n",
+        "    return x\n",
+        "\n",
+        "def col0_comment() -> str:\n",
+        "# Read configuration.\n",
+        "    return open(\"config\").read()\n",
+        "\n",
+        "def inline_env() -> str: return os.environ[\"HOME\"]\n",
+        "\n",
+        "def multi_loop(xs: list[int]) -> int:\n",
+        "    t = 0\n",
+        "    for x in xs:\n",
+        "        t += x\n",
+        "    return t\n",
+        "\n",
+        "def clock_now() -> float:\n",
+        "    return time.time()\n",
+        "\n",
+        "def untyped_colon(x = \":\") -> str:\n",
+        "    return x\n",
+        "\n",
+        "def step_with_time_var(x: float, time: float) -> float:\n",
+        "    return x * time\n",
+        "\n",
+        "def fstring_io(path: str) -> str:\n",
+        "    return f\"{open(path).read()}\"\n",
+        "\n",
+        "def fstring_eval(x: str) -> str:\n",
+        "    return f\"{eval(x)}\"\n",
+        "\n",
+        "def fstring_escaped() -> str:\n",
+        "    return f\"{{eval(x)}}\"\n",
+        "\n",
+        "def continued_code(path: str) -> str:\n",
+        "    label = \"prefix\\\n",
+        "    suffix\"; return open(path).read()\n",
+        "\n",
+        "def continued_literal(x: int) -> str:\n",
+        "    return 'hello \\\n",
+        "    open time eval'\n",
+        "\n",
+        "def triple_default(x: str = '''can't )''') -> str:\n",
+        "    return x\n",
+        "\n",
+        "def triple_default_dq(x: str = \"\"\"a\"b,c\"\"\") -> str:\n",
+        "    return x\n",
+        "\n",
+        "def multiline_for(xs: list[int]) -> int:\n",
+        "    total = 0\n",
+        "    for x in (\n",
+        "        xs\n",
+        "    ):\n",
+        "        total += x\n",
+        "    return total\n",
+        "\n",
+        "def col0_in_parens(path: str) -> str:\n",
+        "    data = (\n",
+        "0\n",
+        ")\n",
+        "    return open(path).read()\n",
+        "\n",
+        "def comprehension_then_add(xs: list[int], n: int) -> int:\n",
+        "    ys = [x for x in xs]\n",
+        "    return n + 1\n",
+        "\n",
+        "def inline_loop_then_add(xs: list[int], n: int) -> int:\n",
+        "    for x in xs: pass\n",
+        "    return n + 1\n",
+        "\n",
+        "def imported_time_call() -> float:\n",
+        "    return time()\n",
+        "\n",
+        "def escaped_utf8_then_io(path: str) -> str:\n",
+        "    label = r\"\\é\"; return open(path).read()\n",
+        "\n",
+        "def fstring_format_spec_expr(x: int, s: str) -> str:\n",
+        "    return f\"{x:{eval(s)}}\"\n",
+        "\n",
+        "def inline_loop_multiline_call(xs: list[int], a: int, b: int) -> int:\n",
+        "    for x in xs: foo(\n",
+        "        x)\n",
+        "    return a + b\n",
+        "\n",
+        "def slice_colon_continued_loop(a: list[int]) -> int:\n",
+        "    total = 0\n",
+        "    for x in a[1:2] \\\n",
+        "        + a[2:3]:\n",
+        "        total += x\n",
+        "    return total\n",
+        "\n",
+        "def compact_loop_delims(xs: list[int]) -> int:\n",
+        "    total = 0\n",
+        "    for[x]in xs:\n",
+        "        total += x\n",
+        "    return total\n",
+        "\n",
+        "def compact_while_delim(n: int) -> int:\n",
+        "    while~n:\n",
+        "        n = n + 1\n",
+        "    return n\n",
+        "\n",
+        "def continued_range_header(n: int) -> int:\n",
+        "    for x in (\n",
+        "        range(n)\n",
+        "    ):\n",
+        "        pass\n",
+        "    return n\n",
+        "\n",
+        "def multiline_loop_inline_suite(xs: list[int], n: int) -> int:\n",
+        "    for x in (\n",
+        "        xs\n",
+        "    ): pass\n",
+        "    return n + 1\n",
+        "\n",
+        "def walrus_loop(n: int) -> int:\n",
+        "    total = 0\n",
+        "    while n := step(n):\n",
+        "        total += n\n",
+        "    return total\n",
+        "\n",
+        "def walrus_slice_loop(xs: list[int]) -> int:\n",
+        "    total = 0\n",
+        "    while xs := xs[1:]:\n",
+        "        total += xs[0]\n",
+        "    return total\n",
+        "\n",
+        "def lambda_loop(n: int) -> int:\n",
+        "    while lambda: True:\n",
+        "        n += 1\n",
+        "    return n\n",
+        "\n",
+        "def inline_suite_continued_math(xs: list[int], n: int) -> int:\n",
+        "    for x in xs: n = (\n",
+        "        n + x)\n",
+        "    return n\n",
+    );
+    let found = scan::scan_python(source);
+    assert_eq!(found.len(), 34);
+    assert_eq!(found[0].name, "dot");
+    assert_eq!(found[0].line, 8);
+    assert!(found[0].risks.contains(&Risk::NumericLoop));
+    assert!(!found[0].risks.contains(&Risk::Io));
+    assert!(!found[0].risks.contains(&Risk::Untyped));
+    assert_eq!(found[1].name, "load_cfg");
+    assert!(found[1].risks.contains(&Risk::Io));
+    assert!(found[1].risks.contains(&Risk::Untyped));
+    assert!(!found[1].risks.contains(&Risk::DynamicCode));
+
+    assert_eq!(found[2].name, "pure_doc");
+    assert_eq!(found[2].return_type.as_deref(), Some("int"));
+    assert!(!found[2].risks.contains(&Risk::Untyped));
+    assert!(!found[2].risks.contains(&Risk::Io));
+    assert!(!found[2].risks.contains(&Risk::DynamicCode));
+
+    assert_eq!(found[3].name, "quoted_default");
+    assert_eq!(found[3].params.len(), 2);
+    assert!(!found[3].risks.contains(&Risk::Untyped));
+
+    assert_eq!(found[4].name, "col0_comment");
+    assert!(found[4].risks.contains(&Risk::Io));
+
+    assert_eq!(found[5].name, "inline_env");
+    assert_eq!(found[5].return_type.as_deref(), Some("str"));
+    assert!(found[5].risks.contains(&Risk::Io));
+
+    assert_eq!(found[6].name, "multi_loop");
+    assert!(found[6].risks.contains(&Risk::NumericLoop));
+
+    assert_eq!(found[7].name, "clock_now");
+    assert!(found[7].risks.contains(&Risk::Io));
+
+    assert_eq!(found[8].name, "untyped_colon");
+    assert!(found[8].risks.contains(&Risk::Untyped));
+
+    assert_eq!(found[9].name, "step_with_time_var");
+    assert!(!found[9].risks.contains(&Risk::Io));
+
+    assert_eq!(found[10].name, "fstring_io");
+    assert!(found[10].risks.contains(&Risk::Io));
+    assert_eq!(advise::recommend(&found[10]).strategy, Strategy::KeepInHost);
+
+    assert_eq!(found[11].name, "fstring_eval");
+    assert!(found[11].risks.contains(&Risk::DynamicCode));
+    assert_eq!(advise::recommend(&found[11]).strategy, Strategy::KeepInHost);
+
+    assert_eq!(found[12].name, "fstring_escaped");
+    assert!(!found[12].risks.contains(&Risk::DynamicCode));
+
+    assert_eq!(found[13].name, "continued_code");
+    assert!(found[13].risks.contains(&Risk::Io));
+
+    assert_eq!(found[14].name, "continued_literal");
+    assert!(found[14].risks.is_empty());
+
+    assert_eq!(found[15].name, "triple_default");
+    assert_eq!(found[15].params.len(), 1);
+    assert!(!found[15].risks.contains(&Risk::Untyped));
+
+    assert_eq!(found[16].name, "triple_default_dq");
+    assert_eq!(found[16].params.len(), 1);
+    assert!(!found[16].risks.contains(&Risk::Untyped));
+
+    assert_eq!(found[17].name, "multiline_for");
+    assert!(found[17].risks.contains(&Risk::NumericLoop));
+    assert_eq!(advise::recommend(&found[17]).strategy, Strategy::BridgeTotalAbi3);
+
+    assert_eq!(found[18].name, "col0_in_parens");
+    assert!(found[18].risks.contains(&Risk::Io));
+
+    assert_eq!(found[19].name, "comprehension_then_add");
+    assert!(!found[19].risks.contains(&Risk::NumericLoop));
+    assert_eq!(advise::recommend(&found[19]).strategy, Strategy::PortPureRattle);
+
+    assert_eq!(found[20].name, "inline_loop_then_add");
+    assert!(!found[20].risks.contains(&Risk::NumericLoop));
+
+    assert_eq!(found[21].name, "imported_time_call");
+    assert!(found[21].risks.contains(&Risk::Io));
+    assert_eq!(advise::recommend(&found[21]).strategy, Strategy::KeepInHost);
+
+    assert_eq!(found[22].name, "escaped_utf8_then_io");
+    assert!(found[22].risks.contains(&Risk::Io));
+
+    assert_eq!(found[23].name, "fstring_format_spec_expr");
+    assert!(found[23].risks.contains(&Risk::DynamicCode));
+
+    assert_eq!(found[24].name, "inline_loop_multiline_call");
+    assert!(!found[24].risks.contains(&Risk::NumericLoop));
+
+    assert_eq!(found[25].name, "slice_colon_continued_loop");
+    assert!(found[25].risks.contains(&Risk::NumericLoop));
+
+    assert_eq!(found[26].name, "compact_loop_delims");
+    assert!(found[26].risks.contains(&Risk::NumericLoop));
+    assert_eq!(advise::recommend(&found[26]).strategy, Strategy::BridgeTotalAbi3);
+
+    assert_eq!(found[27].name, "compact_while_delim");
+    assert!(found[27].risks.contains(&Risk::NumericLoop));
+    assert_eq!(advise::recommend(&found[27]).strategy, Strategy::BridgeTotalAbi3);
+
+    assert_eq!(found[28].name, "continued_range_header");
+    assert!(found[28].risks.contains(&Risk::NumericLoop));
+    assert_eq!(advise::recommend(&found[28]).strategy, Strategy::BridgeTotalAbi3);
+
+    assert_eq!(found[29].name, "multiline_loop_inline_suite");
+    assert!(!found[29].risks.contains(&Risk::NumericLoop));
+    assert_eq!(advise::recommend(&found[29]).strategy, Strategy::PortPureRattle);
+
+    assert_eq!(found[30].name, "walrus_loop");
+    assert!(found[30].risks.contains(&Risk::NumericLoop));
+    assert_eq!(advise::recommend(&found[30]).strategy, Strategy::BridgeTotalAbi3);
+
+    assert_eq!(found[31].name, "walrus_slice_loop");
+    assert!(found[31].risks.contains(&Risk::NumericLoop));
+    assert_eq!(advise::recommend(&found[31]).strategy, Strategy::BridgeTotalAbi3);
+
+    assert_eq!(found[32].name, "lambda_loop");
+    assert!(found[32].risks.contains(&Risk::NumericLoop));
+
+    assert_eq!(found[33].name, "inline_suite_continued_math");
+    assert!(found[33].risks.contains(&Risk::NumericLoop));
+}
+
+#[test]
+fn scan_panics_delegates_to_no_panic_crate() {
+    let dirty = "fn f(x: Option<u8>, xs: &[u8]) -> u8 { x.unwrap() + xs[0] }";
+    let report = scan::scan_panics(SourceLang::Rust, dirty);
+    assert_eq!(report.sites.len(), 2);
+    let clean = "fn f(x: Option<u8>, xs: &[u8]) -> u8 { x.unwrap_or(0) + xs.first().copied().unwrap_or(0) }";
+    assert!(scan::scan_panics(SourceLang::Rattle, clean).sites.is_empty());
+    assert!(scan::scan_panics(SourceLang::Python, dirty).sites.is_empty());
+}
+
+#[test]
+fn advise_selects_expected_strategy_and_notes() {
+    let source = concat!(
+        "def dot(a: list[float], b: list[float]) -> float:\n",
+        "    total = 0.0\n",
+        "    for i in range(len(a)):\n",
+        "        total += a[i] * b[i]\n",
+        "    return total\n",
+        "def read_file(p: str) -> str:\n",
+        "    return open(p).read()\n",
+        "def helper(x: int) -> int:\n",
+        "    return x + 1\n",
+        "def parse_num(s: str) -> int:\n",
+        "    raise ValueError('bad')\n",
+    );
+    let candidates = scan::scan_python(source);
+    let dot_adv = advise::recommend(&candidates[0]);
+    assert_eq!(dot_adv.strategy, Strategy::BridgeTotalAbi3);
+    assert!(dot_adv.notes.iter().any(|n| n.contains("#108")));
+    assert!(dot_adv.notes.iter().any(|n| n.contains("H4")));
+
+    assert_eq!(advise::recommend(&candidates[1]).strategy, Strategy::KeepInHost);
+    assert_eq!(advise::recommend(&candidates[2]).strategy, Strategy::PortPureRattle);
+    assert_eq!(advise::recommend(&candidates[3]).strategy, Strategy::PortRustDialect);
+
+    assert_eq!(advise::advise_panic_sites("clean", 0).strategy, Strategy::BridgeTotalAbi3);
+    assert_eq!(advise::advise_panic_sites("dirty", 3).strategy, Strategy::PortRustDialect);
+}
+
+#[test]
+fn verify_handles_bit_exact_nan_signed_zero_and_mismatch() {
+    let cases = vec![
+        Case { label: "int".to_string(), reference: Outcome::Int(7), candidate: Outcome::Int(7) },
+        Case { label: "err".to_string(), reference: Outcome::ErrorCode(1), candidate: Outcome::ErrorCode(1) },
+        Case { label: "zero".to_string(), reference: Outcome::F64(0.0), candidate: Outcome::F64(-0.0) },
+    ];
+    let strict = verify::compare_cases(&cases, FloatPolicy::bit_exact());
+    assert_eq!(strict.total, 3);
+    assert_eq!(strict.passed, 2);
+    assert_eq!(strict.mismatches, 1);
+    assert_eq!(strict.first_mismatch.unwrap().label, "zero");
+
+    let loose = FloatPolicy {
+        canonical_nan: true,
+        distinguish_signed_zero: false,
+        max_ulp: 1,
+    };
+    assert_eq!(verify::compare_cases(&cases, loose).mismatches, 0);
+    assert!(verify::outcomes_match(&Outcome::F32(f32::NAN), &Outcome::F32(f32::NAN), loose).is_ok());
+    assert!(verify::outcomes_match(&Outcome::F32(1.0), &Outcome::F32(2.0), loose).is_err());
+    // Ordered ULP across zero for both f64 and f32.
+    assert!(verify::outcomes_match(&Outcome::F64(-f64::from_bits(1)), &Outcome::F64(0.0), loose).is_ok());
+    assert!(verify::outcomes_match(&Outcome::F64(-f64::from_bits(1)), &Outcome::F64(-0.0), loose).is_ok());
+    assert!(verify::outcomes_match(&Outcome::F64(-f64::from_bits(1)), &Outcome::F64(f64::from_bits(1)), loose).is_err());
+    assert!(verify::outcomes_match(&Outcome::F32(-f32::from_bits(1)), &Outcome::F32(0.0), loose).is_ok());
+    assert!(verify::outcomes_match(&Outcome::F32(-f32::from_bits(1)), &Outcome::F32(f32::from_bits(1)), loose).is_err());
+}
+
+#[test]
+fn bench_filters_noise_and_computes_stats() {
+    let base = vec![1000, 1010, 1005, 995, 1002];
+    let fast = vec![500, 505, 498, 502, 501];
+    let cmp = bench::compare(&base, &fast, NoisePolicy::strict()).unwrap();
+    assert_eq!(cmp.verdict, Verdict::Faster);
+    assert!(cmp.speedup > 1.9);
+    assert!(cmp.baseline.min_ns == 995);
+    assert!(cmp.baseline.p95_ns >= cmp.baseline.median_ns);
+
+    let two = bench::summarize(&[1, 100]).unwrap();
+    assert_eq!(two.median_ns, 50);
+    assert_eq!(two.p95_ns, 100);
+    assert!(two.p95_ns >= two.median_ns);
+
+    // Exact 5.0% gain passes without floating-point shortfall.
+    let exact = bench::compare(&[100, 100, 100, 100, 100], &[95, 95, 95, 95, 95], NoisePolicy::strict()).unwrap();
+    assert_eq!(exact.verdict, Verdict::Faster);
+
+    // Slower regression respects min_gain_pct.
+    let slower = bench::compare(&[100, 100, 100, 100, 100], &[106, 106, 106, 106, 106], NoisePolicy::strict()).unwrap();
+    assert_eq!(slower.verdict, Verdict::Slower);
+    let inside = bench::compare(&[100, 100, 100, 100, 100], &[98, 98, 98, 98, 98], NoisePolicy::strict()).unwrap();
+    assert_eq!(inside.verdict, Verdict::Inconclusive);
+
+    let noisy = vec![100, 900, 200, 800, 300];
+    assert_eq!(bench::compare(&noisy, &fast, NoisePolicy::strict()).unwrap().verdict, Verdict::Inconclusive);
+    assert_eq!(bench::compare(&[1000, 1000], &[500, 500], NoisePolicy::strict()).unwrap().verdict, Verdict::Inconclusive);
+    let nan_policy = NoisePolicy {
+        min_samples: 5,
+        max_cv_pct: f64::NAN,
+        min_gain_pct: 5.0,
+    };
+    assert_eq!(bench::compare(&base, &fast, nan_policy).unwrap().verdict, Verdict::Inconclusive);
+    let nan_gain = NoisePolicy {
+        min_samples: 5,
+        max_cv_pct: 10.0,
+        min_gain_pct: f64::NAN,
+    };
+    assert_eq!(bench::compare(&base, &fast, nan_gain).unwrap().verdict, Verdict::Inconclusive);
+
+    let zero_gain = NoisePolicy {
+        min_samples: 5,
+        max_cv_pct: 10.0,
+        min_gain_pct: 0.0,
+    };
+    assert_eq!(bench::compare(&[100, 100, 100, 100, 100], &[100, 100, 100, 100, 100], zero_gain).unwrap().verdict, Verdict::Inconclusive);
+    assert_eq!(bench::compare(&[100, 100, 100, 100, 100], &[99, 99, 99, 99, 99], zero_gain).unwrap().verdict, Verdict::Faster);
+    assert_eq!(bench::compare(&[100, 100, 100, 100, 100], &[101, 101, 101, 101, 101], zero_gain).unwrap().verdict, Verdict::Slower);
+}
+
+#[test]
+fn render_includes_a1_disclosure_card_and_sections() {
+    let adv = vec![advise::advise_panic_sites("dot", 0)];
+    let verify = verify::compare_cases(
+        &[Case { label: "ok".to_string(), reference: Outcome::Int(1), candidate: Outcome::Int(1) }],
+        FloatPolicy::bit_exact(),
+    );
+    let cmp = bench::compare(&[100, 100, 100, 100, 100], &[50, 50, 50, 50, 50], NoisePolicy::strict()).unwrap();
+    let doc = render::summary("fast", &adv, Some(&verify), Some(&cmp));
+    assert!(doc.contains("# Port report: fast"));
+    assert!(doc.contains("## Advice"));
+    assert!(doc.contains("## Verification"));
+    assert!(doc.contains("## Benchmark"));
+    assert!(doc.contains("Guarantee level: A1"));
+    assert!(doc.contains("only if its exported Rattle MIR is proved and H1-H8 hold"));
+    for h in render::HYPOTHESES {
+        assert!(doc.contains(h), "missing shared hypothesis: {h}");
+    }
+    assert!(doc.contains("other thread calls into Rattle"));
+    assert!(doc.contains("at entry to the Rattle export"));
+
+    let zero_cmp = bench::compare(&[100, 100, 100, 100, 100], &[0, 0, 0, 0, 0], NoisePolicy::strict()).unwrap();
+    let zero_doc = render::summary("zero", &adv, None, Some(&zero_cmp));
+    assert!(zero_doc.contains("- speedup: unavailable"), "zero_doc={zero_doc}");
+    assert!(!zero_doc.contains("- speedup: 0.00x"), "zero_doc={zero_doc}");
+}

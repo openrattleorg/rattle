@@ -249,11 +249,11 @@ impl Arguments<Start> {
 /// Defines a wrapper that shows a value by one of the other traits, and the method that adds its hole.
 macro_rules! hole_for {
     ($trait_name:ident, $wrapper:ident, $method:ident) => {
-        pub struct $wrapper<'a, T> {
+        pub struct $wrapper<'a, T: $trait_name> {
             pub value: &'a T,
         }
 
-        unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T> Drop<m> for $wrapper<'a, T> {
+        unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T: $trait_name> Drop<m> for $wrapper<'a, T> {
             #[inline]
             fn drop(&mut self);
         }
@@ -286,6 +286,25 @@ hole_for!(UpperHex, ByUpperHex, upper_hex);
 hole_for!(LowerExp, ByLowerExp, lower_exp);
 hole_for!(UpperExp, ByUpperExp, upper_exp);
 hole_for!(Pointer, ByPointer, pointer);
+
+/// This is for `format_args!`, which calls no method. Its bound is what refuses a value with no `Display`.
+#[derive(Drop)]
+pub struct ByDisplay<'a, T: Display> {
+    pub value: &'a T,
+}
+
+impl<T: Display> Display for ByDisplay<'_, T> {
+    ghost shows = { λ it. T-Display.shows it.value.now };
+
+    #[inline]
+    fn fmt_to<W: Write>(&self, f: &mut Formatter<'_, W>) -> Result {
+        T::fmt_to(self.value, f)
+    }
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        T::fmt(self.value, f)
+    }
+}
 
 impl<T: Debug> Display for ByDebug<'_, T> {
     ghost shows = { λ it. T-Debug.shows.text it.value.now };

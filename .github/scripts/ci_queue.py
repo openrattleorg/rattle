@@ -46,6 +46,7 @@ GITHUB_RUN_ID (this run, never cancelled), GITHUB_STEP_SUMMARY (optional).
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
 import os
 import re
@@ -96,7 +97,10 @@ QUEUE_BRANCH = "gh-readonly-queue/"
 QUEUE_ENTRIES = """query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) { mergeQueue(branch: "main") { entries(first: 100) { nodes {
     enqueuer { login } headCommit { oid } pullRequest { number } } } } } }"""
-BRANCH_GATES = (".github/workflows/antt.yml", ".github/workflows/trusted-base.yml")
+# The two required checks the merge queue runs. The landing gate is a PR gate
+# that trusted-base carries; the queue does not start it for every entry.
+REQUIRED_GATES = (".github/workflows/antt.yml", ".github/workflows/trusted-base.yml")
+BRANCH_GATES = REQUIRED_GATES + (".github/workflows/landing.yml",)
 
 
 def when(stamp: str) -> dt.datetime:
@@ -437,12 +441,14 @@ def main(argv):
     if len(argv) == 3 and argv[1] == "passed-base":
         import automerge_gate as G
         # Most finished runs of main are ones a newer push replaced while
-        # they waited; read on until a run that says something.
+        # they waited; read on until a run has a verdict. The reader is
+        # cached because passed_base reads the same runs' jobs again.
+        jobs_of = functools.cache(lambda run_id: (gh(
+            f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", check=False) or {}).get("jobs", []))
         runs = G.main_runs(lambda page: (gh(
             f"repos/{repo}/actions/workflows/{argv[2]}/runs?branch=main&status=completed"
-            f"&per_page=100&page={page}", check=False) or {}).get("workflow_runs", []), repo)
-        sha = passed_base(runs, repo, lambda run_id: (gh(
-            f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", check=False) or {}).get("jobs", []))
+            f"&per_page=100&page={page}", check=False) or {}).get("workflow_runs", []), repo, jobs_of)
+        sha = passed_base(runs, repo, jobs_of)
         if not sha:
             return 1
         print(sha)

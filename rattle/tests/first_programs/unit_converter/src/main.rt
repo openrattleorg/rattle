@@ -1,0 +1,180 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::fmt;
+
+trait Unit {
+    const SYMBOL: &'static str;
+    fn value(&self) -> i64;
+}
+
+trait Convert<To> {
+    fn convert(self) -> To;
+}
+
+#[derive(Clone, Copy)]
+struct Meters(i64);
+
+#[derive(Clone, Copy)]
+struct Centimeters(i64);
+
+#[derive(Clone, Copy)]
+struct Millimeters(i64);
+
+#[derive(Clone, Copy)]
+struct Kilograms(i64);
+
+#[derive(Clone, Copy)]
+struct Grams(i64);
+
+#[derive(Clone, Copy)]
+struct Celsius(i64);
+
+#[derive(Clone, Copy)]
+struct Fahrenheit(i64);
+
+#[derive(Clone, Copy)]
+struct Kelvin(i64);
+
+impl Unit for Meters {
+    const SYMBOL: &'static str = "m";
+    fn value(&self) -> i64 { self.0 }
+}
+
+impl Unit for Centimeters {
+    const SYMBOL: &'static str = "cm";
+    fn value(&self) -> i64 { self.0 }
+}
+
+impl Unit for Millimeters {
+    const SYMBOL: &'static str = "mm";
+    fn value(&self) -> i64 { self.0 }
+}
+
+impl Unit for Kilograms {
+    const SYMBOL: &'static str = "kg";
+    fn value(&self) -> i64 { self.0 }
+}
+
+impl Unit for Grams {
+    const SYMBOL: &'static str = "g";
+    fn value(&self) -> i64 { self.0 }
+}
+
+impl Unit for Celsius {
+    const SYMBOL: &'static str = "C";
+    fn value(&self) -> i64 { self.0 }
+}
+
+impl Unit for Fahrenheit {
+    const SYMBOL: &'static str = "F";
+    fn value(&self) -> i64 { self.0 }
+}
+
+impl Unit for Kelvin {
+    const SYMBOL: &'static str = "K";
+    fn value(&self) -> i64 { self.0 }
+}
+
+impl Convert<Centimeters> for Meters {
+    fn convert(self) -> Centimeters { Centimeters(self.0 * 100) }
+}
+
+impl Convert<Millimeters> for Centimeters {
+    fn convert(self) -> Millimeters { Millimeters(self.0 * 10) }
+}
+
+impl Convert<Millimeters> for Meters {
+    fn convert(self) -> Millimeters {
+        let cm: Centimeters = self.convert();
+        cm.convert()
+    }
+}
+
+impl Convert<Grams> for Kilograms {
+    fn convert(self) -> Grams { Grams(self.0 * 1000) }
+}
+
+impl Convert<Fahrenheit> for Celsius {
+    fn convert(self) -> Fahrenheit { Fahrenheit(self.0 * 9 / 5 + 32) }
+}
+
+impl Convert<Kelvin> for Celsius {
+    fn convert(self) -> Kelvin { Kelvin(self.0 + 273) }
+}
+
+impl From<Meters> for Centimeters {
+    fn from(m: Meters) -> Self { m.convert() }
+}
+
+fn show_conversion<A, B>(input: A)
+where
+    A: Unit + Copy + Convert<B>,
+    B: Unit,
+{
+    let output: B = input.convert();
+    println!("{}{} = {}{}", input.value(), A::SYMBOL, output.value(), B::SYMBOL);
+}
+
+fn show_chain<A, B, C>(input: A)
+where
+    A: Unit + Copy + Convert<B>,
+    B: Unit + Copy + Convert<C>,
+    C: Unit,
+{
+    let mid: B = input.convert();
+    let end: C = mid.convert();
+    println!(
+        "{}{} -> {}{} -> {}{}",
+        input.value(),
+        A::SYMBOL,
+        mid.value(),
+        B::SYMBOL,
+        end.value(),
+        C::SYMBOL
+    );
+}
+
+struct Reading {
+    label: &'static str,
+    temp: Celsius,
+}
+
+impl fmt::Display for Reading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let deg_f: Fahrenheit = self.temp.convert();
+        let kelvin: Kelvin = self.temp.convert();
+        write!(
+            f,
+            "{:<10} {:>4}C | {:>4}F | {:>4}K",
+            self.label, self.temp.0, deg_f.0, kelvin.0
+        )
+    }
+}
+
+fn main() {
+    println!("lengths:");
+    for value in [1, 3, 12] {
+        show_chain::<Meters, Centimeters, Millimeters>(Meters(value));
+    }
+    let direct = Centimeters::from(Meters(7));
+    println!("from: {}cm", direct.value());
+
+    println!("masses:");
+    for kg in [2, 5, 15] {
+        show_conversion::<Kilograms, Grams>(Kilograms(kg));
+    }
+
+    println!("temperatures:");
+    let readings = [
+        Reading { label: "freezer", temp: Celsius(-20) },
+        Reading { label: "ice", temp: Celsius(0) },
+        Reading { label: "room", temp: Celsius(20) },
+        Reading { label: "boil", temp: Celsius(100) },
+    ];
+    for reading in &readings {
+        println!("  {reading}");
+    }
+}

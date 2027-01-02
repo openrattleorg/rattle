@@ -5,6 +5,8 @@
 
 use crate::fmt::{self, Debug, Display, Formatter};
 
+ghost { from Rattle.core.specs.Numbers.Int use shifted_right };
+
 /// The word that `wait4` writes: for a child that exited, its code is in bits 8 to 15 and bits 0 to 6 are zero. For
 /// one that a signal ended, the signal is in bits 0 to 6 and bit 7 says that it dumped core. A stopped child has
 /// 0x7f there and the signal in bits 8 to 15, and 0xffff is a child that continued.
@@ -21,7 +23,12 @@ impl ExitStatus {
         self.0
     }
 
-    fn exited(self) -> bool {
+    fn exited(self) -> bool
+        ensures {
+            let low = specs.operators.on_bits bit_and 32 self.field-0 (pos 0x7f) in
+            result ≡ specs.cmp.is_eq (specs.cmp.int_cmp low (pos 0))
+        }
+    {
         self.0 & 0x7f == 0
     }
 
@@ -32,12 +39,21 @@ impl ExitStatus {
 
     /// True only for the word 0, as in Rust. A word that sets bits above the 16 that Linux uses isn't success, though
     /// its `code` is 0.
-    pub fn success(&self) -> bool {
+    pub fn success(&self) -> bool
+        ensures { result ≡ specs.cmp.is_eq (specs.cmp.int_cmp self.now.field-0 (pos 0)) }
+    {
         self.0 == 0
     }
 
     /// The code that the child passed to `exit`, if it exited. A child that a signal ended has none.
-    pub fn code(&self) -> Option<i32> {
+    pub fn code(&self) -> Option<i32>
+        ensures {
+            let raw = self.now.field-0 in
+            let low = specs.operators.on_bits bit_and 32 raw (pos 0x7f) in
+            let code = specs.operators.on_bits bit_and 32 (shifted_right raw 8) (pos 0xff) in
+            result ≡ cond (specs.cmp.is_eq (specs.cmp.int_cmp low (pos 0))) (Some code) None
+        }
+    {
         if self.exited() {
             Some((self.0 >> 8) & 0xff)
         } else {

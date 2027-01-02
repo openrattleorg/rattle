@@ -14,9 +14,10 @@ A test runner executes the assertions someone wrote. Red testing shows that a sp
 
 | What | Where |
 |---|---|
-| AnTT tests | `cargo test -p CRATE` in `antt/`; the full gate is `FMT_CHECK=1 ./devloop.sh --landing` (Linux) |
 | Rattle tests | [Testing](../../rattle/README.md#testing) |
-| Unsafe code | Miri; each checked crate keeps a `miri-checked` record that must match its tree |
+| `stack/` tests | `stack/test.sh`, built with Rattle by `stack/rattle.sh` |
+| Unsafe code | In `rattle/` a contract and its proof; some `antt/` crates still keep a `miri-checked` record, which `devloop.sh` compares with the tree |
+| AnTT tests | `FMT_CHECK=1 ./devloop.sh --landing` in `antt/` (Linux): the last part that is not built with Rattle yet |
 | CI | `ci-ok` (everything) and `trusted-base` (a trusted-path change must have a `## Soundness` section) |
 | Lessons | `MISTAKES.yaml`: each lesson names the check that fails if the mistake returns |
 | Open work | `TODO.yaml`, GitHub issues |
@@ -72,12 +73,12 @@ Use controlled completion and barriers, not sleeps: finish B before A, cancel be
 
 ## 8. Catch defects before execution
 
-Every failure class a type or lint could have caught gets a static check in the same fix, strongest first: a type that makes the state impossible, a `cfg` split, a compile-time assertion, a configured lint (`clippy.toml` `disallowed-methods`), and only last a source scan with a fixture that proves it fires. Standing obligations:
+Every failure class a type or lint could have caught gets a static check in the same fix, strongest first: a type that makes the state impossible, a `cfg` split, a compile-time assertion, and only last a source scan with a fixture that proves it fires. Standing obligations:
 
 - Platform-only calls stay in one boundary module per platform (see the Windows ports in `antt-appendvec` and `antt-process-sys`).
 - No panics in code that cannot unwind (`extern "C"`, FFI callbacks, `Drop` during unwinding).
 - `include_bytes!` and fixture paths name tracked files.
-- Every crate and target builds its tests (`cargo test --no-run`).
+- Every crate and target builds its tests.
 - Paths stay checkout-able on Windows (`.github/scripts/windows_paths.py`).
 
 A static check is not behavioral proof, and a behavioral test does not replace the static check.

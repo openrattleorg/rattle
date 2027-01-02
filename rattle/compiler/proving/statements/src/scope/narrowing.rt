@@ -97,7 +97,7 @@ impl<'a> Terms<'a> {
         Ok(())
     }
 
-    /// The lifetimes of the bound that is passed for the one which leaves this associated type open.
+    /// How long the bound lives that is passed for the one which leaves this associated type open.
     fn given_to_owner(
         &mut self,
         callee: &Scope<'a>,
@@ -109,9 +109,19 @@ impl<'a> Terms<'a> {
             && let [owner @ .., _] = slot.path.as_slice()
             && owner.len() > 0
         {
-            return Ok(self.scope.follow(owner, at)?.regions().to_vec());
+            let bound = self.scope.follow(owner, at)?;
+            return self.lives_in_bound(&bound);
         }
         Ok(Vec::new())
+    }
+
+    /// The lifetimes of a bound, and those of its types.
+    fn lives_in_bound(&mut self, witness: &Value<'a>) -> Result<Vec<Region>, Error> {
+        let mut lives = witness.regions().to_vec();
+        for ty in witness.others() {
+            lives.append(&mut self.life_of(ty)?);
+        }
+        Ok(lives)
     }
 
     fn reach(
@@ -323,10 +333,7 @@ impl<'a> Terms<'a> {
 
             let mut ends = self.span_of(witness)?.unwrap_or(vec![self.the_call]);
             ends.push(self.lifetime_of_self(witness)?);
-            let mut lives = witness.regions().to_vec();
-            for ty in witness.others() {
-                lives.append(&mut self.life_of(ty)?);
-            }
+            let lives = self.lives_in_bound(witness)?;
             for end in ends {
                 if self.may_end_first(end, &lives) {
                     brief.push((witness.clone(), end));

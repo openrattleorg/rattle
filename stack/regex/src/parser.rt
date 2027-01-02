@@ -1,0 +1,531 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Reads a pattern into a tree. What isn't supported is refused by name and never taken for something else.
+
+use crate::fold::add_cases;
+use crate::{MAX_DEPTH, Refused};
+use std::collections::HashSet;
+
+/// A class of characters that has a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// `\d`, ASCII only.
+    Digit,
+    /// `\w`, ASCII only.
+    Word,
+    /// `\s`, ASCII only.
+    Space,
+    Alphabetic,
+    Lowercase,
+    Uppercase,
+    /// The general category `N`: digits of all scripts, numbers such as `Ⅳ` and fractions such as `½`.
+    Number,
+    WhiteSpace,
+}
+
+impl Kind {
+    /// Whether the character is of this kind.
+    fn has(self, character: char) -> bool {
+        match self {
+            Kind::Digit => character.is_ascii_digit(),
+            Kind::Word => character.is_ascii_alphanumeric() || character == '_',
+            Kind::Space => matches!(character, '\t'..='\r' | ' '),
+            Kind::Alphabetic => character.is_alphabetic(),
+            Kind::Lowercase => character.is_lowercase(),
+            Kind::Uppercase => character.is_uppercase(),
+            Kind::Number => character.is_numeric(),
+            Kind::WhiteSpace => character.is_whitespace(),
+        }
+    }
+}
+
+/// A set of characters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Set {
+    /// Ranges in order that don't overlap. Both ends belong to a range.
+    ranges: Vec<(char, char)>,
+    /// Kinds that belong to the set as well. With `false` it is all characters that are not of the kind.
+    kinds: Vec<(Kind, bool)>,
+    /// The set is everything else instead.
+    negated: bool,
+}
+
+/// Puts ranges in order and joins those that overlap.
+fn join(mut ranges: Vec<(char, char)>) -> Vec<(char, char)> {
+    ranges.sort();
+    let mut joined: Vec<(char, char)> = Vec::new();
+    for (from, to) in ranges {
+        match joined.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => joined.push((from, to)),
+        }
+    }
+    joined
+}
+
+impl Set {
+    /// A set of these characters in any order, or of all others.
+    fn new(ranges: Vec<(char, char)>, kinds: Vec<(Kind, bool)>, negated: bool) -> Set {
+        Set { ranges: join(ranges), kinds, negated }
+    }
+
+    /// Whether the character is in the set.
+    pub(crate) fn has(&self, character: char) -> bool {
+        let after = self.ranges.partition_point(|range: &(char, char)| range.0 <= character);
+        let named = after > 0 && character <= self.ranges[after - 1].1
+            || self.kinds.iter().any(|&(kind, belongs): &(Kind, bool)| kind.has(character) == belongs);
+        named != self.negated
+    }
+}
+
+/// A place in a text where a way may have to be.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Place {
+    /// The start of the text.
+    Start,
+    /// The end of the text.
+    End,
+    /// The start of the text or right behind a line feed.
+    LineStart,
+    /// The end of the text or right before a line feed.
+    LineEnd,
+    /// Between a character of `\w` and another one or an end of the text.
+    Border,
+    /// Anywhere else.
+    NoBorder,
+}
+
+/// How a part of a pattern is read.
+#[derive(Clone, Copy, Debug)]
+struct Flags {
+    /// `i`: characters match in either case.
+    cases: bool,
+    /// `m`: `^` and `$` match at each line.
+    lines: bool,
+    /// `s`: `.` matches a line feed too.
+    all: bool,
+}
+
+/// A part of a pattern.
+#[derive(Clone, Debug)]
+pub(crate) enum Node {
+    /// Matches without reading anything. Every other part has a step at least, so a part that is repeated takes no
+    /// more work than the steps it gets. So this one is never in a sequence and never repeated.
+    Empty,
+    /// One character of the set with this number.
+    One(usize),
+    /// Nothing, at this kind of place only.
+    At(Place),
+    /// A group whose place is kept, with its number. The first has the number 1.
+    Group(usize, Box<Node>),
+    /// One after the other.
+    Sequence(Vec<Node>),
+    /// The first that fits, in this order of preference.
+    Either(Vec<Node>),
+    /// The same again and again, `most` times at most if that is set.
+    Repeat { node: Box<Node>, least: u32, most: Option<u32>, greedy: bool },
+}
+
+/// A pattern as it was written, with the sets that its parts name and the names of its groups.
+#[derive(Debug)]
+pub(crate) struct Pattern {
+    pub(crate) root: Node,
+    pub(crate) sets: Vec<Set>,
+    /// One for each group whose place is kept.
+    pub(crate) names: Vec<Option<String>>,
+}
+
+/// Reads a whole pattern.
+pub(crate) fn parse(pattern: &str) -> Result<Pattern, Refused> {
+    let flags = Flags { cases: false, lines: false, all: false };
+    let mut parser = Parser { pattern, at: 0, depth: 0, flags, sets: Vec::new(), names: Vec::new(), known: HashSet::new() };
+    let root = parser.either()?;
+    // Only a parenthesis that closes nothing ends the alternatives before the end.
+    if parser.at < pattern.len() {
+        return Err(Refused { at: parser.at, why: "this `)` closes no group" });
+    }
+    Ok(Pattern { root, sets: parser.sets, names: parser.names })
+}
+
+/// The place in the pattern and what was found so far.
+struct Parser<'a> {
+    pattern: &'a str,
+    at: usize,
+    depth: usize,
+    /// As the part before this leaves them. A group gives them back at its end.
+    flags: Flags,
+    sets: Vec<Set>,
+    names: Vec<Option<String>>,
+    /// The names that are taken.
+    known: HashSet<String>,
+}
+
+impl Parser<'_> {
+    /// The next character, which stays there.
+    fn peek(&self) -> Option<char> {
+        self.pattern[self.at..].chars().next()
+    }
+
+    /// Takes the next character.
+    fn next(&mut self) -> Option<char> {
+        let next = self.peek()?;
+        self.at += next.len_utf8();
+        Some(next)
+    }
+
+    /// Takes this text if it comes next.
+    fn takes(&mut self, text: &str) -> bool {
+        let found = self.pattern[self.at..].starts_with(text);
+        if found {
+            self.at += text.len();
+        }
+        found
+    }
+
+    /// A part that matches one character of a set.
+    fn one(&mut self, set: Set) -> Node {
+        // A long text has few different characters, but looking through many sets for each would take too long.
+        let number = match self.sets.iter().take(64).position(|known: &Set| *known == set) {
+            Some(number) => number,
+            None => {
+                self.sets.push(set);
+                self.sets.len() - 1
+            }
+        };
+        Node::One(number)
+    }
+
+    /// Alternatives up to the end of the group or of the pattern.
+    fn either(&mut self) -> Result<Node, Refused> {
+        let first = self.sequence()?;
+        if self.peek() != Some('|') {
+            return Ok(first);
+        }
+        let mut nodes = vec![first];
+        while self.takes("|") {
+            nodes.push(self.sequence()?);
+        }
+        Ok(Node::Either(nodes))
+    }
+
+    /// Parts that follow each other, up to the next `|` or `)`.
+    fn sequence(&mut self) -> Result<Node, Refused> {
+        let mut nodes = Vec::new();
+        while let Some(next) = self.peek() {
+            if next == '|' || next == ')' {
+                break;
+            }
+            let Some(node) = self.part()? else { continue };
+            let node = self.repeated(node)?;
+            if !matches!(node, Node::Empty) {
+                nodes.push(node);
+            }
+        }
+        Ok(match nodes.len() {
+            0 => Node::Empty,
+            1 => nodes.remove(0),
+            _ => Node::Sequence(nodes),
+        })
+    }
+
+    /// One part without its repetition, or `None` for flags, which match nothing and can't be repeated.
+    fn part(&mut self) -> Result<Option<Node>, Refused> {
+        let at = self.at;
+        let places = [("\\A", Place::Start), ("\\z", Place::End), ("\\b", Place::Border), ("\\B", Place::NoBorder)];
+        for (written, place) in places {
+            if self.takes(written) {
+                return Ok(Some(Node::At(place)));
+            }
+        }
+        if let Some(kind) = self.kind()? {
+            return Ok(Some(self.one(Set::new(Vec::new(), vec![kind], false))));
+        }
+        let character = match self.next() {
+            Some('(') => return self.group(at),
+            Some('[') => return Ok(Some(self.class(at)?)),
+            Some('.') if self.flags.all => return Ok(Some(self.one(Set::new(Vec::new(), Vec::new(), true)))),
+            Some('.') => return Ok(Some(self.one(Set::new(vec![('\n', '\n')], Vec::new(), true)))),
+            Some('^') => return Ok(Some(Node::At(if self.flags.lines { Place::LineStart } else { Place::Start }))),
+            Some('$') => return Ok(Some(Node::At(if self.flags.lines { Place::LineEnd } else { Place::End }))),
+            Some('*' | '+' | '?' | '{') => {
+                return Err(Refused { at, why: "there is nothing to repeat here; write `\\` before it to mean the character" });
+            }
+            Some('\\') => self.escape(at)?,
+            Some(character) => character,
+            None => return Ok(None),
+        };
+        let set = self.set(vec![(character, character)], Vec::new(), false);
+        Ok(Some(self.one(set)))
+    }
+
+    /// The set of these characters as the flags have it.
+    fn set(&self, mut ranges: Vec<(char, char)>, kinds: Vec<(Kind, bool)>, negated: bool) -> Set {
+        if self.flags.cases {
+            // Joined first, so that no range gets its other cases twice.
+            ranges = join(ranges);
+            add_cases(&mut ranges);
+        }
+        Set::new(ranges, kinds, negated)
+    }
+
+    /// A named class such as `\d`, if one comes next, and whether its characters are meant or all others.
+    fn kind(&mut self) -> Result<Option<(Kind, bool)>, Refused> {
+        let at = self.at;
+        for (small, large, kind) in
+            [("\\d", "\\D", Kind::Digit), ("\\w", "\\W", Kind::Word), ("\\s", "\\S", Kind::Space)] {
+            if self.takes(small) {
+                return Ok(Some((kind, true)));
+            }
+            if self.takes(large) {
+                return Ok(Some((kind, false)));
+            }
+        }
+        let belongs = self.takes("\\p");
+        if !belongs && !self.takes("\\P") {
+            return Ok(None);
+        }
+        for (name, kind) in [("{Alphabetic}", Kind::Alphabetic), ("{Lowercase}", Kind::Lowercase),
+            ("{Uppercase}", Kind::Uppercase), ("{N}", Kind::Number), ("{White_Space}", Kind::WhiteSpace)] {
+            if self.takes(name) {
+                return Ok(Some((kind, belongs)));
+            }
+        }
+        Err(Refused { at, why: "the known classes are `\\p{Alphabetic}`, `{Lowercase}`, `{Uppercase}`, `{N}` and `{White_Space}`" })
+    }
+
+    /// The rest of a group whose `(` is at `at`, or `None` for flags that go for what comes after them.
+    fn group(&mut self, at: usize) -> Result<Option<Node>, Refused> {
+        let outer = self.flags;
+        let mut kept = true;
+        let mut name = None;
+        if self.takes("?") {
+            for start in ["=", "!", "<=", "<!"] {
+                if self.takes(start) {
+                    return Err(Refused { at, why: "looking ahead or behind can't be done in linear time" });
+                }
+            }
+            if self.takes("P<") || self.takes("<") {
+                name = Some(self.name()?);
+            } else {
+                kept = false;
+                let plain = self.peek() == Some(':');
+                let complete = self.switches() || plain;
+                if complete && !plain && self.takes(")") {
+                    return Ok(None);
+                }
+                if !complete || !self.takes(":") {
+                    return Err(Refused { at: self.at, why: "the flags are `i`, `m` and `s`, and a `:` or `)` ends them" });
+                }
+            }
+        }
+        if self.depth == MAX_DEPTH {
+            return Err(Refused { at, why: "the groups are nested too deep" });
+        }
+        // Groups are numbered in the order of their opening parentheses.
+        if kept {
+            self.names.push(name);
+        }
+        let number = self.names.len();
+        self.depth += 1;
+        let node = self.either()?;
+        self.depth -= 1;
+        self.flags = outer;
+        if !self.takes(")") {
+            return Err(Refused { at, why: "this group is never closed" });
+        }
+        Ok(Some(if kept { Node::Group(number, Box::new(node)) } else { node }))
+    }
+
+    /// Takes flags such as `i` or `i-s`, where those after the `-` are switched off. Gives whether a flag came last.
+    fn switches(&mut self) -> bool {
+        let (mut on, mut last) = (true, false);
+        loop {
+            match self.peek() {
+                Some('i') => self.flags.cases = on,
+                Some('m') => self.flags.lines = on,
+                Some('s') => self.flags.all = on,
+                Some('-') if on => {
+                    on = false;
+                    last = false;
+                    self.at += 1;
+                    continue;
+                }
+                _ => return last,
+            }
+            last = true;
+            self.at += 1;
+        }
+    }
+
+    /// The name of a group, with the `>` after it.
+    fn name(&mut self) -> Result<String, Refused> {
+        let at = self.at;
+        while self.peek().is_some_and(|next: char| next == '_' || next.is_ascii_alphanumeric()) {
+            self.at += 1;
+        }
+        let name = self.pattern[at..self.at].to_string();
+        if name.is_empty() || name.starts_with(|first: char| first.is_ascii_digit()) || !self.takes(">") {
+            return Err(Refused { at, why: "a name has letters, digits and `_`, starts with no digit and ends with `>`" });
+        }
+        if !self.known.insert(name.clone()) {
+            return Err(Refused { at, why: "another group has this name" });
+        }
+        Ok(name)
+    }
+
+    /// The character that an escape stands for. Its `\` is at `at`.
+    fn escape(&mut self, at: usize) -> Result<char, Refused> {
+        let why = match self.next() {
+            Some('n') => return Ok('\n'),
+            Some('r') => return Ok('\r'),
+            Some('t') => return Ok('\t'),
+            Some('v') => return Ok('\x0b'),
+            Some('f') => return Ok('\x0c'),
+            Some(letter @ ('x' | 'u')) => return self.number(at, letter == 'x'),
+            Some(character) if character.is_ascii_punctuation() => return Ok(character),
+            // Only a class gets here with these.
+            Some('d' | 'D' | 'w' | 'W' | 's' | 'S' | 'p' | 'P') => "a range needs a character at both ends",
+            Some('A' | 'z' | 'b' | 'B') => "this matches a place and no character, so a class can't have it",
+            Some('1'..='9' | 'k') => "a reference to what a group matched can't be searched in linear time",
+            Some(_) => "this escape has no meaning",
+            None => "a `\\` needs a character after it",
+        };
+        Err(Refused { at, why })
+    }
+
+    /// The character of `\x41`, `\x{1F600}` or `\u{1F600}`, from its digits on.
+    fn number(&mut self, at: usize, short: bool) -> Result<char, Refused> {
+        let braces = self.takes("{");
+        let most = if braces { 6 } else { 2 };
+        let (mut value, mut digits) = (0, 0);
+        while digits < most {
+            let Some(digit) = self.peek().and_then(|next: char| next.to_digit(16)) else { break };
+            self.at += 1;
+            value = value * 16 + digit;
+            digits += 1;
+        }
+        let closed = if braces { digits > 0 && self.takes("}") } else { short && digits == 2 };
+        if !closed {
+            return Err(Refused { at, why: "write two hexadecimal digits as in `\\x41`, or up to six in braces" });
+        }
+        char::from_u32(value).ok_or(Refused { at, why: "there is no character with this number" })
+    }
+
+    /// The rest of a class whose `[` is at `open`.
+    fn class(&mut self, open: usize) -> Result<Node, Refused> {
+        let negated = self.takes("^");
+        let first = self.at;
+        let (mut ranges, mut kinds) = (Vec::new(), Vec::new());
+        loop {
+            let at = self.at;
+            if self.takes("]") {
+                if at == first {
+                    return Err(Refused { at, why: "an empty class matches nothing; write `\\]` to mean the character" });
+                }
+                break;
+            }
+            if let Some(kind) = self.kind()? {
+                // Each once, however often it is written: a search asks all of them about each character.
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+                continue;
+            }
+            let from = self.member(open, first)?;
+            let mut to = from;
+            // A `-` before the closing bracket is the character itself.
+            if self.peek() == Some('-') && !self.pattern[self.at..].starts_with("-]") {
+                self.at += 1;
+                to = self.member(open, self.at)?;
+                if to < from {
+                    return Err(Refused { at, why: "this range runs backwards" });
+                }
+            }
+            ranges.push((from, to));
+        }
+        let set = self.set(ranges, kinds, negated);
+        Ok(self.one(set))
+    }
+
+    /// One character of a class whose members start at `first`.
+    fn member(&mut self, open: usize, first: usize) -> Result<char, Refused> {
+        let at = self.at;
+        for operator in ["[", "&&", "--", "~~"] {
+            if self.pattern[at..].starts_with(operator) {
+                return Err(Refused { at, why: "other tools calculate with classes here; write `\\` before it to mean the character" });
+            }
+        }
+        match self.next() {
+            Some('\\') => self.escape(at),
+            Some('-') if at != first && self.peek() != Some(']') => {
+                Err(Refused { at, why: "a `-` stands first or last in a class, or after a `\\`" })
+            }
+            Some(character) => Ok(character),
+            None => Err(Refused { at: open, why: "this class is never closed" }),
+        }
+    }
+
+    /// Adds the repetition that follows a part, if there is one.
+    fn repeated(&mut self, node: Node) -> Result<Node, Refused> {
+        let Some((least, most)) = self.times()? else { return Ok(node) };
+        let greedy = !self.takes("?");
+        let at = self.at;
+        if let Some('*' | '+' | '?' | '{') = self.peek() {
+            return Err(Refused { at, why: "a repetition of a repetition needs a group" });
+        }
+        if most == Some(0) || matches!(node, Node::Empty) {
+            return Ok(Node::Empty);
+        }
+        Ok(Node::Repeat { node: Box::new(node), least, most, greedy })
+    }
+
+    /// How often the part before this is repeated, at least and at most.
+    fn times(&mut self) -> Result<Option<(u32, Option<u32>)>, Refused> {
+        let at = self.at;
+        if self.takes("*") {
+            return Ok(Some((0, None)));
+        }
+        if self.takes("+") {
+            return Ok(Some((1, None)));
+        }
+        if self.takes("?") {
+            return Ok(Some((0, Some(1))));
+        }
+        if !self.takes("{") {
+            return Ok(None);
+        }
+        let wrong = Refused { at, why: "a count is written `{2}`, `{2,}` or `{2,5}`, with numbers below a million" };
+        let least = self.count().ok_or(wrong)?;
+        let most = if !self.takes(",") {
+            Some(least)
+        } else if self.peek() == Some('}') {
+            None
+        } else {
+            Some(self.count().ok_or(wrong)?)
+        };
+        if !self.takes("}") {
+            return Err(wrong);
+        }
+        if most.is_some_and(|most: u32| most < least) {
+            return Err(Refused { at, why: "the larger count comes second" });
+        }
+        Ok(Some((least, most)))
+    }
+
+    /// A number below a million.
+    fn count(&mut self) -> Option<u32> {
+        let mut value = None;
+        while let Some(digit) = self.peek().and_then(|next: char| next.to_digit(10)) {
+            self.at += 1;
+            let larger = value.unwrap_or(0) * 10 + digit;
+            if larger >= 1_000_000 {
+                return None;
+            }
+            value = Some(larger);
+        }
+        value
+    }
+}

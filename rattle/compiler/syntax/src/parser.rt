@@ -478,6 +478,9 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// End the parse: give back the scratch's task list, close the nodes, and return them with
+    /// the errors collected. If the parse has failed, its one error is added and an absent end
+    /// token is placed at the end so every file still has a complete tree.
     fn finish(self, scratch: &mut Scratch) -> (Vec<Node>, Vec<(Span, Error)>)
         requires root { (state_of self).has_failed ≡ false → 0 < length (state_of self).stack }
         requires spans { HasPieces self }
@@ -516,12 +519,17 @@ impl<'src> Parser<'src> {
         limit > 0
     }
 
+    /// Place an error at the next token, rewriting it when the token itself is the problem
+    /// (a reserved word, an unknown byte, an unclosed comment) and noting whether it touches
+    /// the previous token.
     fn here(&self, error: Error) -> (Span, Error) {
         let span = self.tokens.span();
         let touches = self.tokens.previous_end() == span.start();
         (span, error.at_token(self.peek(), self.tokens.before(), self.tokens.front(), touches))
     }
 
+    /// Record an error at the next token and carry on, unless the parse has already failed;
+    /// this keeps the errors in source order without stopping the parse.
     #[cold]
     fn report(&mut self, error: Error)
         ensures { Parses report self.old self.new }
@@ -531,6 +539,9 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// Stop the parse at the next token with this error, unless one is already kept, and skip
+    /// the rest of the input so no later rule reads more until recovery restores the lexer
+    /// checkpoint and parsing can go on with a later item.
     #[cold]
     fn fail(&mut self, error: Error)
         ensures parses { Parses fail self.old self.new }
@@ -543,6 +554,8 @@ impl<'src> Parser<'src> {
         self.tokens.advance(self.tokens.unread());
     }
 
+    /// Reject a file that contains a forbidden character, with that error at the given byte
+    /// offset, without parsing any items.
     fn refuse_file(&mut self, index: usize)
         requires { index ≤ MAX_FILE_BYTES }
         ensures { Parses refusal self.old self.new }

@@ -1,0 +1,281 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A statement, the values beside it, and the pages of its answer.
+
+use crate::client::{is_location, word, Warehouse};
+use crate::value::{cells, columns, is_name, object, string, Column, Value};
+use crate::Error;
+use json::Value as Json;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+/// A statement in GoogleSQL, and what it needs.
+pub struct Query {
+    sql: &'static str,
+    parameters: Vec<(String, Value)>,
+    page: u32,
+    wait: Duration,
+    most_bytes: Option<u64>,
+}
+
+impl Query {
+    /// The SQL is a part of the program: text that is put together while it runs does not compile here. What changes
+    /// stands in it as `@name`, and comes with `with`.
+    pub fn new(sql: &'static str) -> Query {
+        Query { sql, parameters: Vec::new(), page: 1000, wait: Duration::from_secs(60), most_bytes: None }
+    }
+
+    /// The value of `@name`.
+    pub fn with(mut self, name: &str, value: Value) -> Query {
+        self.parameters.push((name.to_string(), value));
+        self
+    }
+
+    /// The most rows of a page, instead of 1000. The service may send fewer.
+    pub fn page(mut self, rows: u32) -> Query {
+        self.page = rows;
+        self
+    }
+
+    /// How long to wait for the statement to end, instead of a minute. It is asked once more when that time
+    /// is over, and like any request this one may take as long as the connection allows.
+    pub fn wait(mut self, time: Duration) -> Query {
+        self.wait = time;
+        self
+    }
+
+    /// The service refuses the statement, and bills nothing, if it would read more than this.
+    pub fn at_most_bytes(mut self, bytes: u64) -> Query {
+        self.most_bytes = Some(bytes);
+        self
+    }
+
+    /// The request that starts the query.
+    fn body(&self, location: Option<&str>, wait: u64) -> Result<String, Error> {
+        let mut parameters: Vec<Json> = Vec::with_capacity(self.parameters.len());
+        let mut names = HashSet::new();
+        for (name, value) in &self.parameters {
+            if !is_name(name, 128) {
+                return Err(Error::BadParameter("not the name of a parameter"));
+            }
+            if !names.insert(name.to_ascii_lowercase()) {
+                return Err(Error::BadParameter("two parameters have the same name"));
+            }
+            let (kind, value) = value.parameter().map_err(Error::BadParameter)?;
+            parameters.push(object(vec![("name", string(name)), ("parameterType", kind), ("parameterValue", value)]));
+        }
+        let mut body = vec![
+            ("query", string(self.sql)),
+            ("useLegacySql", Json::Bool(false)),
+            ("maxResults", Json::Number(f64::from(self.page))),
+            ("timeoutMs", Json::Number(wait as f64)),
+            ("formatOptions", object(vec![("useInt64Timestamp", Json::Bool(true))])),
+        ];
+        if !parameters.is_empty() {
+            body.extend([("parameterMode", string("NAMED")), ("queryParameters", Json::Array(parameters))]);
+        }
+        body.extend(location.map(|location| ("location", string(location))));
+        body.extend(self.most_bytes.map(|bytes| ("maximumBytesBilled", Json::String(bytes.to_string()))));
+        Ok(json::encode(&object(body)))
+    }
+}
+
+/// The answer to a query that has ended. Its rows come page by page.
+pub struct Answer<'a> {
+    warehouse: &'a Warehouse,
+    job: Job,
+    columns: Vec<Column>,
+    total: Option<u64>,
+    changed: Option<u64>,
+    warnings: Vec<String>,
+    page: u32,
+    /// Rows of the pages that were read.
+    seen: u64,
+    /// The page that came with the end of the query.
+    first: Option<Vec<Vec<Value>>>,
+    /// Names the next page.
+    next: Option<String>,
+    /// The names of all pages until then.
+    named: HashSet<String>,
+}
+
+/// Where the service keeps the answer.
+struct Job {
+    id: String,
+    location: Option<String>,
+}
+
+impl Warehouse {
+    /// Runs the statement and waits for its end.
+    ///
+    /// After `Connection`, `Unreadable` and `StillRunning` a statement that changes rows may have done so, or do so
+    /// later: nothing is sent a second time here.
+    pub fn query(&self, query: &Query) -> Result<Answer<'_>, Error> {
+        let start = Instant::now();
+        let body = query.body(self.location.as_deref(), self.patience(query.wait))?;
+        let mut answer = self.send(&self.url("queries"), Some(&body))?;
+        let job = self.job(&answer).ok_or(Error::Unreadable)?;
+        let mut pause = Duration::from_millis(100);
+        while !is_done(&answer)? {
+            let left = query.wait.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(Error::StillRunning);
+            }
+            // The service waits as well, but does not have to.
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_secs(2));
+            let left = query.wait.saturating_sub(start.elapsed());
+            answer = self.send(&self.results(&job, query.page, self.patience(left), None), None)?;
+        }
+        let schema = match answer.get("schema") {
+            Some(schema) => columns(schema).ok_or(Error::Unreadable)?,
+            None => Vec::new(),
+        };
+        let mut read = Answer {
+            warehouse: self,
+            job,
+            columns: schema,
+            total: count(&answer, "totalRows")?,
+            changed: count(&answer, "numDmlAffectedRows")?,
+            warnings: warnings(&answer),
+            page: query.page,
+            seen: 0,
+            first: None,
+            next: None,
+            named: HashSet::new(),
+        };
+        read.first = Some(read.take(&answer)?).filter(|rows| !rows.is_empty());
+        Ok(read)
+    }
+
+    /// How many milliseconds the service may wait with its answer: less than this side waits for it.
+    fn patience(&self, left: Duration) -> u64 {
+        let most = (self.options.timeout / 2).min(Duration::from_secs(10));
+        u64::try_from(left.min(most).as_millis()).unwrap_or(0)
+    }
+
+    /// The job of an answer, if it is one of this project.
+    fn job(&self, answer: &Json) -> Option<Job> {
+        let job = answer.get("jobReference")?;
+        let id = job.get("jobId")?.as_str()?;
+        let known = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        if job.get("projectId")?.as_str()? != self.project || !(1..=1024).contains(&id.len()) || !id.bytes().all(known) {
+            return None;
+        }
+        let location = match job.get("location") {
+            Some(location) => Some(location.as_str().filter(|text| is_location(text))?.to_string()),
+            None => self.location.clone(),
+        };
+        Some(Job { id: id.to_string(), location })
+    }
+
+    /// The address of a page of the answer.
+    fn results(&self, job: &Job, rows: u32, wait: u64, page: Option<&str>) -> String {
+        let mut url = self.url(&format!("queries/{}?maxResults={rows}&timeoutMs={wait}&formatOptions.useInt64Timestamp=true", job.id));
+        for (name, value) in [("location", job.location.as_deref()), ("pageToken", page)] {
+            if let Some(value) = value {
+                url.push_str(&format!("&{name}={}", encoded(value)));
+            }
+        }
+        url
+    }
+}
+
+impl Answer<'_> {
+    /// The columns of the answer, in the order of the cells.
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// How many rows all pages have together, if the service says so.
+    pub fn total(&self) -> Option<u64> {
+        self.total
+    }
+
+    /// How many rows an `INSERT`, `UPDATE`, `DELETE` or `MERGE` changed.
+    pub fn changed(&self) -> Option<u64> {
+        self.changed
+    }
+
+    /// The reasons, in one word each, for which the service found something wrong and yet answered.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// The rows of the next page, each with a value for each column, or `None` after the last one. A page may be empty.
+    ///
+    /// After an error the same page can be asked for again. `Incomplete` means that rows are missing or too many: what
+    /// was read so far is not the answer.
+    pub fn next_page(&mut self) -> Result<Option<Vec<Vec<Value>>>, Error> {
+        if let Some(rows) = self.first.take() {
+            return Ok(Some(rows));
+        }
+        let Some(page) = &self.next else { return Ok(None) };
+        let warehouse = self.warehouse;
+        let answer = warehouse.send(&warehouse.results(&self.job, self.page, warehouse.patience(Duration::MAX), Some(page)), None)?;
+        if !is_done(&answer)? {
+            return Err(Error::Unreadable);
+        }
+        self.take(&answer).map(Some)
+    }
+
+    /// The rows of this page. Changes nothing if they cannot be read.
+    fn take(&mut self, answer: &Json) -> Result<Vec<Vec<Value>>, Error> {
+        let rows = match answer.get("rows") {
+            Some(Json::Array(rows)) => {
+                rows.iter().map(|row| cells(&self.columns, row)).collect::<Option<Vec<_>>>().ok_or(Error::Unreadable)?
+            }
+            Some(_) => return Err(Error::Unreadable),
+            None => Vec::new(),
+        };
+        let next = match answer.get("pageToken") {
+            Some(token) => Some(token.as_str().ok_or(Error::Unreadable)?.to_string()).filter(|token| !token.is_empty()),
+            None => None,
+        };
+        // The pages from the one that it names on would come again, without an end.
+        if next.as_ref().is_some_and(|next| self.named.contains(next)) {
+            return Err(Error::Unreadable);
+        }
+        let seen = self.seen.saturating_add(rows.len() as u64);
+        // A statement without columns has no rows to count.
+        if let Some(total) = self.total.filter(|_| !self.columns.is_empty()) {
+            if seen > total || (next.is_none() && seen != total) {
+                return Err(Error::Incomplete);
+            }
+        }
+        self.named.extend(next.clone());
+        (self.seen, self.next) = (seen, next);
+        Ok(rows)
+    }
+}
+
+/// Whether the service has finished the query.
+fn is_done(answer: &Json) -> Result<bool, Error> {
+    match answer.get("jobComplete") {
+        Some(Json::Bool(done)) => Ok(*done),
+        _ => Err(Error::Unreadable),
+    }
+}
+
+/// The service writes these numbers as text, since JSON's own do not carry 64 bits.
+fn count(answer: &Json, name: &str) -> Result<Option<u64>, Error> {
+    match answer.get(name) {
+        Some(number) => number.as_str().and_then(|text| text.parse().ok()).map(Some).ok_or(Error::Unreadable),
+        None => Ok(None),
+    }
+}
+
+/// The words of what the service found odd in the query.
+fn warnings(answer: &Json) -> Vec<String> {
+    let Some(Json::Array(errors)) = answer.get("errors") else { return Vec::new() };
+    errors.iter().map(|error| word(error.get("reason"))).collect()
+}
+
+/// As one value of a query, whatever is in it.
+fn encoded(text: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.~".contains(&b);
+    text.bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}

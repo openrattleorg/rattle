@@ -38,6 +38,7 @@ fn map_errno(b: &mut CodeBuf) {
     b.bind(done);
 }
 
+/// Leaves successful X0 results intact and turns -1 into negative Linux errno via libSystem's errno pointer.
 fn check_posix_error(b: &mut CodeBuf) {
     let ok = b.new_label();
     b.emit(cmn_imm(X0, 1));
@@ -57,6 +58,7 @@ fn check_int_error(b: &mut CodeBuf) {
 
 // ---- Memory management routines
 
+/// Emits anonymous read-write mapping code taking a byte count in X0 and returning an address or null in X0.
 pub fn emit_map_pages() -> CodeBuf {
     let mut b = CodeBuf::new();
     let nz = b.new_label();
@@ -83,6 +85,7 @@ pub fn emit_map_pages() -> CodeBuf {
     b
 }
 
+/// Emits munmap of X0 and X1, skipping it when the length in X1 is zero.
 pub fn emit_unmap_pages() -> CodeBuf {
     let mut b = CodeBuf::new();
     let done = b.new_label();
@@ -98,6 +101,7 @@ pub fn emit_unmap_pages() -> CodeBuf {
     b
 }
 
+/// Emits allocate-copy-unmap for X0 with old and new sizes in X1 and X2, returning null on failure or shrink requests.
 pub fn emit_remap_pages() -> CodeBuf {
     let mut b = CodeBuf::new();
     let fail = b.new_label();
@@ -149,6 +153,7 @@ pub fn emit_remap_pages() -> CodeBuf {
 
 // ---- Synchronization (os_sync_wait_on_address / os_sync_wake_by_address)
 
+/// Emits a wait on the 32-bit word at X0 for value X1, using X2 to select timeout mode and X3 for its duration.
 pub fn emit_wait() -> CodeBuf {
     let mut b = CodeBuf::new();
     let forever = b.new_label();
@@ -187,6 +192,7 @@ pub fn emit_wait() -> CodeBuf {
     b
 }
 
+/// Emits a wake on the word at X0, choosing wake-any for a low-32-bit count of one in X1 and wake-all otherwise.
 pub fn emit_wake() -> CodeBuf {
     let mut b = CodeBuf::new();
     let wake_one = b.new_label();
@@ -216,6 +222,7 @@ pub fn emit_wake() -> CodeBuf {
 
 // ---- Thread spawning (`pthread_create` + ARM64 trampoline + per-thread TLS)
 
+/// Emits pthread launch and TLS setup using the entry descriptor, argument, and stack size in X0..X2, returning success in X0.
 pub fn emit_spawn() -> CodeBuf {
     let mut b = CodeBuf::new();
     let fail_early = b.new_label();
@@ -376,6 +383,7 @@ pub fn emit_spawn() -> CodeBuf {
 
 // ---- SystemCall adapters
 
+/// Normalizes a directory descriptor in place and maps Linux AT_FDCWD to Darwin's value, using X9 and NZCV.
 fn fix_dirfd(b: &mut CodeBuf, r: u32) {
     let ok = b.new_label();
     b.emit(uxt(Width::B32, r, r));
@@ -386,6 +394,7 @@ fn fix_dirfd(b: &mut CodeBuf, r: u32) {
     b.bind(ok);
 }
 
+/// Tests a Linux flag in X9 and adds its Darwin bit to X10, using X11, X12, and NZCV.
 fn map_flag(b: &mut CodeBuf, lbit: u64, dbit: u64) {
     let skip = b.new_label();
     b.load_imm(X11, lbit);
@@ -397,6 +406,7 @@ fn map_flag(b: &mut CodeBuf, lbit: u64, dbit: u64) {
     b.bind(skip);
 }
 
+/// Adapts X0..X3 for Apple openat, placing the variadic mode at SP and returning the converted result in X0.
 fn emit_openat_body(b: &mut CodeBuf) {
     b.emit(sub_imm(SP, SP, 32));
     b.emit(stp_off(FP, LR, SP, 2));
@@ -422,6 +432,7 @@ fn emit_openat_body(b: &mut CodeBuf) {
     b.emit(RET);
 }
 
+/// Copies selected Darwin stat fields from X19 into the zeroed 144-byte Rattle buffer at X20 using X9 as scratch.
 #[partial]
 fn emit_translate_stat_buf(b: &mut CodeBuf) {
     // Zero 144 bytes at X20
@@ -1198,6 +1209,7 @@ pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
 
 // ---- LC_MAIN Entrypoint (`Start`)
 
+/// Emits the dyld entry that consumes argv and envp in X1 and X2, initializes Rattle's reserved registers, and exits with main's X0.
 pub fn emit_start(main_key: ItemKey) -> CodeBuf {
     let mut b = CodeBuf::new();
     let mmap_ok = b.new_label();

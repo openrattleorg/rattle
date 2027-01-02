@@ -3,7 +3,49 @@
 
 //! A `main` that returns an `ExitCode` proves its status.
 
-use std::process::{ExitCode, Termination};
+use std::process::{ExitCode, ExitStatus, Termination};
+
+ghost { from RattleIntegers.Integer use negsuc };
+
+/// The return code of the child and the success flag agree for raw zero.
+pub fn wait_zero(status: &ExitStatus) -> (bool, Option<i32>)
+    requires { status.now.field-0 ≡ pos 0 }
+    ensures { (result.0 ≡ true) × (result.1 ≡ Some (pos 0)) }
+{
+    (status.success(), status.code())
+}
+
+/// Exit codes occupy the eight bits above the low status byte.
+pub fn wait_ordinary_code(status: &ExitStatus) -> (bool, Option<i32>)
+    requires { status.now.field-0 ≡ pos 0xff00 }
+    ensures { (result.0 ≡ false) × (result.1 ≡ Some (pos 255)) }
+{
+    (status.success(), status.code())
+}
+
+/// A terminating signal has no normal exit code.
+pub fn wait_signal(status: &ExitStatus) -> (bool, Option<i32>)
+    requires { status.now.field-0 ≡ pos 9 }
+    ensures { (result.0 ≡ false) × (result.1 ≡ None) }
+{
+    (status.success(), status.code())
+}
+
+/// High bits are ignored by code, but not by success.
+pub fn wait_high_bits(status: &ExitStatus) -> (bool, Option<i32>)
+    requires { status.now.field-0 ≡ pos 0x10000 }
+    ensures { (result.0 ≡ false) × (result.1 ≡ Some (pos 0)) }
+{
+    (status.success(), status.code())
+}
+
+/// The signed word -32768 still has exit code 128 in bits 8 to 15.
+pub fn wait_negative_word(status: &ExitStatus) -> (bool, Option<i32>)
+    requires { status.now.field-0 ≡ negsuc 32767 }
+    ensures { (result.0 ≡ false) × (result.1 ≡ Some (pos 128)) }
+{
+    (status.success(), status.code())
+}
 
 /// Reporting an error prints it, so a `main` that returns a `Result` promises nothing.
 #[partial]

@@ -1,0 +1,201 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A real global shortcut owner and a second app to keep focus outside it.
+
+use super::node;
+use ui::element::Element;
+use ui_desktop::{Config, WindowEvent, shortcuts, this};
+use ui_state::events::data::Modifiers;
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+use ui_state::shortcuts::Shortcut;
+
+/// Runs a shortcut owner or a second app that can hold keyboard focus.
+struct Check;
+
+/// Tracks the app's role and how many shortcut presses it received.
+struct State {
+    observer: bool,
+    count: u32,
+}
+
+/// Grabs the fixture chord and marks the window ready for shortcut input.
+fn bind() {
+    let held = Modifiers { ctrl: true, shift: true, ..Modifiers::default() };
+    shortcuts::register("find", &Shortcut::new("F9", held)).unwrap();
+    this().unwrap().set_title("X11 shortcut bound");
+}
+
+impl App for Check {
+    type State = State;
+    type Msg = ();
+
+    fn update(_: &mut State, _: (), _: &mut Outbox<()>) {}
+    fn message(_: &str) -> Option<()> { None }
+
+    fn on_event(state: &mut State, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        let window = this().unwrap();
+        match name {
+            "ready" if state.observer => window.set_title("X11 shortcut observer"),
+            "ready" | "bind" => bind(),
+            "release" => {
+                shortcuts::unregister("find");
+                window.set_title("X11 shortcut released");
+            }
+            "press" => shortcuts::press("find"),
+            "replace" => {
+                window.close();
+                ui_desktop::open::<Check>(&config(), || State { observer: false, count: 0 }).unwrap();
+            }
+            "result" => match WindowEvent::read(&event) {
+                Some(WindowEvent::Shortcut { name }) => {
+                    assert_eq!(name, "find");
+                    state.count += 1;
+                    println!("shortcut {}", state.count);
+                    window.set_title(&format!("X11 shortcut heard {}", state.count));
+                }
+                Some(WindowEvent::ShortcutRefused { name, why }) => {
+                    assert_eq!(name, "find");
+                    assert_eq!(why, shortcuts::Refusal::Taken);
+                    println!("shortcut taken");
+                    window.set_title("X11 shortcut taken");
+                }
+                _ => {}
+            },
+            "quit" => ui_desktop::quit(),
+            _ => {}
+        }
+    }
+
+    fn view(_: &State) -> Element {
+        node("main", &[("data-on-ready", "ready"), ("data-on-bind", "bind"),
+            ("data-on-release", "release"), ("data-on-press", "press"), ("data-on-replace", "replace"),
+            ("data-on-shortcut", "result"), ("data-on-shortcut-refused", "result"),
+            ("data-on-quit", "quit")], vec![])
+    }
+}
+
+/// Builds the shortcut fixture page so the initial and replacement windows share the same key bindings.
+fn config() -> Config {
+    Config::new("X11 shortcut loading").head(r#"
+      <script>
+        const report = name => globalThis.__app(name, {}, false);
+        addEventListener("DOMContentLoaded", () => report("ready"));
+        addEventListener("keydown", event => {
+            const command = ({r:"bind", u:"release", p:"press", n:"replace", q:"quit"})[event.key];
+            if (command) report(command);
+        });
+      </script>
+    "#)
+}
+
+/// Starts an owner or observer for the driver's cross-window shortcut checks.
+pub(crate) fn run(observer: bool) {
+    ui_desktop::run::<Check>(&config(), move || State { observer, count: 0 }).unwrap();
+    println!("shortcut run returned");
+}
+
+/// Checks that queued presses and the repeats of a held key keep their registration when a chord is reassigned.
+pub(crate) fn check_queue() {
+    use foreign_gtk::{Act, Happened, Program, Request, Response, Window, hotkey, menu};
+    use std::io::Write;
+
+    const RELEASED: u64 = 1;
+    const RETAINED: u64 = 2;
+    const REPLACEMENT: u64 = 3;
+    const LAST: u64 = 4;
+    const ENDS: u64 = 5;
+    // Shortcuts are the program's: any window may end one, also a window that isn't open.
+    const ELSEWHERE: u64 = 9;
+
+    /// Tells the driver to send keys, and waits until it has.
+    fn driver(says: &str, answer: &str) {
+        println!("{says}");
+        std::io::stdout().flush().unwrap();
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).unwrap();
+        assert_eq!(input.trim_end(), answer);
+    }
+
+    /// Builds the raw shortcut action used to install or replace a test registration.
+    fn grab(number: u64, key: char) -> Act {
+        Act::Hold(hotkey::Hotkey {
+            number, key, held: menu::Held { control: true, shift: true, ..menu::Held::default() },
+        })
+    }
+
+    /// Drives grab replacement while the fixture has queued X11 input.
+    struct Queue {
+        step: u8,
+        received: Vec<u64>,
+    }
+
+    impl Program for Queue {
+        fn serve(&mut self, _: u64, _: &Request<'_>) -> Response {
+            Response { status: 200, content_type: "text/html".to_owned(), body: Vec::new() }
+        }
+        fn happened(&mut self, _: u64, _: Happened) {}
+        fn chosen(&mut self, _: u64) {}
+        fn refused(&mut self, number: u64, why: hotkey::Refusal) {
+            panic!("fixture shortcut {number} was refused: {why:?}");
+        }
+        fn pressed(&mut self, number: u64) {
+            self.received.push(number);
+            println!("shortcut {number} delivered");
+            std::io::stdout().flush().unwrap();
+            if number == ENDS {
+                // The driver presses it once more, and no program hears of a press after it asked to stop.
+                driver("press once more", "pressed");
+                foreign_gtk::quit();
+            }
+        }
+        fn next(&mut self) -> Option<(u64, Act)> {
+            let mut window = 1;
+            let act = match self.step {
+                0 => Act::Open(Window {
+                    title: "X11 shortcut queue".to_owned(), size: (320.0, 200.0), min_size: (1.0, 1.0),
+                    resizable: true, title_bar: true, visible: true, parent: None,
+                }),
+                1 => grab(RELEASED, '\u{f70c}'), // F9.
+                2 => grab(RETAINED, '\u{f70d}'), // F10.
+                3 => {
+                    // Stay inside the apply pass while the driver presses F9 once and F10 twice.
+                    driver("shortcut grabs installed", "replace");
+                    window = ELSEWHERE;
+                    Act::LetGo(RELEASED)
+                }
+                4 => {
+                    window = ELSEWHERE;
+                    grab(REPLACEMENT, '\u{f70c}')
+                }
+                // The second press of F10 still waits when its shortcut ends.
+                5 if self.received == [RETAINED] => Act::LetGo(RETAINED),
+                6 => {
+                    // The driver holds F9 down from here on.
+                    driver("press and hold", "held");
+                    Act::LetGo(REPLACEMENT)
+                }
+                7 => grab(LAST, '\u{f70c}'),
+                8 => grab(ENDS, '\u{f70d}'),
+                9 => {
+                    println!("shortcut reassigned");
+                    std::io::stdout().flush().unwrap();
+                    Act::Title("X11 shortcut reassigned".to_owned())
+                }
+                _ => return None,
+            };
+            self.step += 1;
+            Some((window, act))
+        }
+    }
+
+    let app = foreign_gtk::App {
+        title: "Shortcut queue", visible: true, scheme: "fixture", url: "fixture://queue/",
+        follow: |_, _| foreign_gtk::Follow::Here,
+    };
+    foreign_gtk::run(&app, Box::new(Queue { step: 0, received: Vec::new() })).unwrap();
+    println!("shortcut queue run returned");
+}

@@ -106,10 +106,11 @@ RFC_URL = "https://github.com/openrattleorg/rattle/blob/main/rfcs/0554-package-i
 MAIN_URL = "https://openrattle.org/"
 INDEX_REPO_URL = "https://github.com/openrattleorg/crates-index"  # true wherever the site is hosted
 CARGO_RATTLE_URL = "https://github.com/openrattleorg/rattle/tree/main/stack/cargo-rattle"
-# What the page says of a version that has `requires`. rattle/bazel/crates.bzl line 53 is `_LATER = ["requires"]` ("The
-# RFC has this, and no code reads it yet"), and `_check_keys` (lines 66 and 67) refuses a manifest that has a key of
-# it: "has `requires`, which cargo rattle does not support yet". When that changes, change this sentence.
-REQUIRES_NOTE = "This version depends on other packages. Rattle's Bazel rules cannot build such a package yet."
+PUBLISH_URL = "https://github.com/openrattleorg/rattle/blob/main/stack/cargo-rattle/GUIDE.md#publish-a-package"
+DISCORD_URL = "https://discord.gg/gbQxNXMdR2"
+GITHUB_URL = "https://github.com/openrattleorg/rattle"
+# What the page says of a version that has `requires` (rattle/bazel/crates.bzl, `_check_listed`).
+REQUIRES_NOTE = "This version depends on other packages. List each of them in your `packages` too."
 REL = "noopener noreferrer nofollow"
 # The main page's own font files, each with its licence, copied into the site: no page asks another host for one.
 FONTS_FROM = os.path.join(HERE, "..", "..", "site", "fonts")
@@ -584,7 +585,7 @@ def _page(title, description, body, *, policy, root, home, inline_css=None, scri
 <header class="bar">
   <div class="wrap">
     <a class="brand" href="{home}"{data_home}>{logo}Rattle crates</a>{search}
-    <a class="more" href="{guide}" rel="{rel}">Docs</a>
+    <nav class="more"><a href="{guide}" rel="{rel}">Docs</a><a href="{discord}" rel="{rel}">Join our Discord</a><a href="{github}" rel="{rel}">Join our GitHub</a></nav>
   </div>
 </header>
 <main id="main" class="wrap">
@@ -604,7 +605,7 @@ def _page(title, description, body, *, policy, root, home, inline_css=None, scri
 </body>
 </html>
 """.format(policy=E(policy), title=E(title), description=E(description), icon=icon, faces=faces, stylesheet=stylesheet,
-           home=E(home), data_home=data_home, logo=logo, search=search, guide=CARGO_RATTLE_URL, rfc=RFC_URL, rel=REL, main=MAIN_URL,
+           home=E(home), data_home=data_home, logo=logo, search=search, guide=CARGO_RATTLE_URL, rfc=RFC_URL, rel=REL, main=MAIN_URL, discord=DISCORD_URL, github=GITHUB_URL,
            body=body, index_repo=INDEX_REPO_URL, tail=tail)
 
 
@@ -661,8 +662,15 @@ def home_page(packages, decl):
     body = """<div class="lead">
   <h1>Rattle packages</h1>
   <p class="muted num" id="status" role="status">%s</p>
+  <p>Anyone can add a package.</p>
 </div>
-%s""" % (count, listing)
+<div class="submit">
+  <p><a class="button" href="%s" rel="%s">Submit a crate</a></p>
+  <p>Or paste this to your agent:</p>
+  <pre class="code">Publish my crate to the Open Rattle package index. Follow %s</pre>
+  <p class="muted">Approval usually takes 3 days. Not approved after 3 days? <a href="%s" rel="%s">Message us on Discord</a> and we will look into it.</p>
+</div>
+%s""" % (count, PUBLISH_URL, REL, PUBLISH_URL, DISCORD_URL, REL, listing)
     return shell("Rattle crates", "The packages of Open Rattle, a language whose compiler checks proofs.", body, "")
 
 

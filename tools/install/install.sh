@@ -53,7 +53,7 @@ EOF
 # The line stays one line, with nothing after the closing quote: release.yml
 # reads it, and install.yml, release.yml's trial of the package and
 # test_install.py put their own key in its place.
-RELEASE_KEY=''
+RELEASE_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBGv+uoZz/4DZSEKtF8DjIi3KB/21ogM8qqCwOxfhnga openrattle-release'
 SIGNER='openrattle-release'
 NAMESPACE='openrattle-release'
 REPOSITORY='https://github.com/openrattleorg/rattle'

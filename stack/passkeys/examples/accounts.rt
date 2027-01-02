@@ -1,0 +1,261 @@
+// Accounts with passkeys and no passwords: the page and its server in one
+// file. Build it twice, once for each side. Run it with the page's WebAssembly file
+// and a database file:
+//
+//     server page.wasm accounts.db
+
+#![dialect(Rust)]
+#![conditional]
+
+#[cfg(target_arch = "wasm32")]
+mod page {
+    use ui::element::{Element, Node};
+    use ui_state::events::{Control, Event};
+    use ui_state::runtime::{App, Outbox};
+    use ui_web::{js, passkey};
+
+    /// The page: four buttons and the last answer.
+    pub struct Accounts;
+
+    /// A button that is named after what it does.
+    fn button(name: &str) -> Element {
+        let button = Node::new("button").unwrap().attr("data-on-click", name).unwrap().attr("id", name).unwrap();
+        Element::node(button.child(Element::text(name)).unwrap())
+    }
+
+    impl App for Accounts {
+        type State = String;
+        type Msg = ();
+
+        fn update(_: &mut String, _: (), _: &mut Outbox<()>) {}
+
+        fn on_event(answer: &mut String, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+            let queued = match (name, event) {
+                ("join", _) => js::fetch("fetched", "/join", "POST", None).is_ok(),
+                ("leave", _) => js::fetch("fetched", "/leave", "POST", None).is_ok(),
+                ("add", _) => passkey::register("passkey", "/passkey/start", "/passkey/finish").is_ok(),
+                ("sign-in", _) => passkey::sign_in("passkey", "/sign-in/start", "/sign-in/finish").is_ok(),
+                ("passkey", Event::Custom { detail, .. }) => {
+                    *answer = format!("{:?}", passkey::Outcome::read(detail));
+                    return;
+                }
+                ("fetched", Event::Custom { detail, .. }) => {
+                    *answer = match js::Answer::read(detail) {
+                        Some(js::Answer::Done(value)) => match js::Response::read(&value) {
+                            Some(response) => format!("the server answered {}", response.status),
+                            None => "no answer".to_owned(),
+                        },
+                        Some(js::Answer::Failed(why)) => why,
+                        _ => return,
+                    };
+                    return;
+                }
+                _ => return,
+            };
+            *answer = if queued { "asked" } else { "not asked" }.to_owned();
+        }
+
+        fn view(answer: &String) -> Element {
+            let output = Node::new("output").unwrap().attr("id", "answer").unwrap().child(Element::text(answer)).unwrap();
+            let root = Node::new("div").unwrap().attr("data-on-passkey", "passkey").unwrap().attr("data-on-fetched", "fetched").unwrap();
+            let children = ["join", "add", "leave", "sign-in"].map(button).into_iter().chain([Element::node(output)]);
+            Element::node(root.with_children(children).unwrap())
+        }
+
+        fn message(_: &str) -> Option<()> {
+            None
+        }
+    }
+}
+
+/// Starts the app in the page.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_start() -> usize {
+    ui_web::start::<page::Accounts>("none".to_owned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod site {
+    use db::store::Database;
+    use db::value::Value;
+    use http::request::Request;
+    use http::response::Response;
+    use http::router::Router;
+    use passkeys::{Account, Passkeys, Site, Store, Table};
+    use server::{Call, Handler};
+    use session::base64url;
+    use session::cookie::{Cookies, SetCookie};
+    use session::store::{Memory, Store as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const SESSION: &str = "__Host-session";
+    const HOUR: u64 = 3600;
+
+    /// What the server keeps.
+    struct App {
+        db: Arc<Mutex<Database>>,
+        passkeys: Passkeys<Table>,
+        sessions: Memory,
+    }
+
+    /// Why a request was not done: what the browser gets.
+    type Answer = Result<Response, Response>;
+
+    /// Seconds since 1970.
+    fn now() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs())
+    }
+
+    /// Logs a fault of the server's own and hides it from the browser.
+    fn broken<E: std::fmt::Debug>(error: E) -> Response {
+        eprintln!("failed: {error:?}");
+        Response::text(500, "It did not work. Try again later.")
+    }
+
+    /// The reason is for the log. The browser gets the same answer for each.
+    fn refused(error: passkeys::Error) -> Response {
+        eprintln!("refused: {error:?}");
+        error.answer()
+    }
+
+    impl App {
+        /// The handle of the account that is signed in.
+        fn who(&self, request: &Request) -> Result<Vec<u8>, Response> {
+            let session = Cookies::from_request(request).get(SESSION).and_then(|id| self.sessions.get(id, now()));
+            session.and_then(|session| base64url::decode(&session.user).ok()).ok_or_else(|| Response::text(401, "Sign in first."))
+        }
+
+        fn name(&self, handle: &[u8]) -> Result<String, Response> {
+            let mut db = self.db.lock().map_err(broken)?;
+            let found = db.execute("SELECT name FROM account WHERE handle = ?", &[Value::Text(base64url::encode(handle))]).map_err(broken)?;
+            match found.rows.first().map(Vec::as_slice) {
+                Some([Value::Text(name)]) => Ok(name.clone()),
+                _ => Err(broken("a handle without an account")),
+            }
+        }
+
+        /// Starts a session under a new id.
+        fn welcome(&self, handle: &[u8], name: &str) -> Answer {
+            let id = self.sessions.create(&base64url::encode(handle), now(), HOUR).map_err(broken)?;
+            SetCookie::new(SESSION, &id).max_age(HOUR).add_to(Response::text(200, name)).map_err(broken)
+        }
+
+        /// Makes an account for whoever asks. A real app asks for an email address and checks it.
+        fn join(&self) -> Answer {
+            let handle = passkeys::new_handle().map_err(refused)?;
+            let name = {
+                let mut db = self.db.lock().map_err(broken)?;
+                let name = format!("visitor {}", db.execute("SELECT handle FROM account", &[]).map_err(broken)?.rows.len() + 1);
+                let row = [Value::Text(base64url::encode(&handle)), Value::Text(name.clone())];
+                db.execute("INSERT INTO account (handle, name) VALUES (?, ?)", &row).map_err(broken)?;
+                name
+            };
+            self.welcome(&handle, &name)
+        }
+
+        /// Signs out.
+        fn leave(&self, request: &Request) -> Answer {
+            if let Some(id) = Cookies::from_request(request).get(SESSION) {
+                self.sessions.delete(id);
+            }
+            SetCookie::delete(SESSION).add_to(Response::new(204)).map_err(broken)
+        }
+
+        /// The account that is signed in and what is stored of its passkeys.
+        fn me(&self, request: &Request) -> Answer {
+            let handle = self.who(request)?;
+            let mut lines = vec![self.name(&handle)?];
+            for passkey in self.passkeys.store().of(&handle).map_err(broken)? {
+                let kept = passkey.credential;
+                lines.push(format!(
+                    "{} key {} count {} may be backed up {} is backed up {}",
+                    base64url::encode(&kept.id),
+                    base64url::encode(&kept.public_key),
+                    kept.sign_count,
+                    kept.backup_eligible,
+                    kept.backed_up
+                ));
+            }
+            Ok(Response::text(200, &lines.join("\n")))
+        }
+
+        /// The challenge for a new passkey of whoever is signed in.
+        fn add_start(&self, request: &Request) -> Answer {
+            let handle = self.who(request)?;
+            let name = self.name(&handle)?;
+            self.passkeys.register_start(request, &Account { handle: &handle, name: &name, display_name: &name }, now()).map_err(refused)
+        }
+
+        /// Checks and stores the new passkey.
+        fn add_finish(&self, call: &Call) -> Answer {
+            let handle = self.who(call.request)?;
+            self.passkeys.register_finish(call.request, call.body, &handle, now()).map_err(refused)?;
+            Ok(Response::text(200, "added"))
+        }
+
+        /// Checks the answer and starts a session.
+        fn sign_in_finish(&self, call: &Call) -> Answer {
+            let person = self.passkeys.sign_in_finish(call.request, call.body, now()).map_err(refused)?;
+            if person.counter_stuck {
+                eprintln!("a passkey may have been copied");
+            }
+            self.welcome(&person.handle, &self.name(&person.handle)?)
+        }
+    }
+
+    /// Serves the page and the routes until the process ends.
+    pub fn run() {
+        let mut arguments = std::env::args_os().skip(1);
+        let (Some(wasm), Some(file)) = (arguments.next(), arguments.next()) else {
+            panic!("usage: server PAGE.wasm DATABASE");
+        };
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        // The site's address is a setting. Here it is the port that was free.
+        let origin = format!("http://localhost:{}", socket.local_addr().unwrap().port());
+        let mut db = Database::open(file.as_ref()).unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS account (handle TEXT PRIMARY KEY, name TEXT NOT NULL)", &[]).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let site = Site { rp_id: "localhost".into(), name: "Accounts".into(), origins: vec![origin.clone()] };
+        let passkeys = Passkeys::new(site, Table::open(db.clone()).unwrap()).unwrap();
+        let app = Arc::new(App { db, passkeys, sessions: Memory::with_default_max() });
+
+        type Route = fn(&App, &Call) -> Answer;
+        let routes: [(&str, &str, Route); 7] = [
+            ("POST", "/join", |app, _| app.join()),
+            ("POST", "/leave", |app, call| app.leave(call.request)),
+            ("GET", "/me", |app, call| app.me(call.request)),
+            ("POST", "/passkey/start", |app, call| app.add_start(call.request)),
+            ("POST", "/passkey/finish", App::add_finish),
+            ("POST", "/sign-in/start", |app, call| app.passkeys.sign_in_start(call.request, now()).map_err(refused)),
+            ("POST", "/sign-in/finish", App::sign_in_finish),
+        ];
+        let mut router = Router::<Handler>::new();
+        for (method, path, answer) in routes {
+            let app = app.clone();
+            router = router.route(method, path, Box::new(move |call| answer(&app, call).unwrap_or_else(|refused| refused)));
+        }
+        let boot = "import {mount} from '/ui.js';
+const {instance} = await WebAssembly.instantiateStreaming(fetch('/page.wasm'));
+mount(document.querySelector('main'), instance.exports);";
+        for (path, kind, bytes) in [
+            ("/", "text/html; charset=utf-8", b"<!doctype html><title>Accounts</title><main></main><script type=module src=/boot.js></script>".to_vec()),
+            ("/boot.js", "text/javascript", boot.into()),
+            ("/ui.js", "text/javascript", ui_web::UI.into()),
+            ("/page.wasm", "application/wasm", std::fs::read(wasm).unwrap()),
+        ] {
+            let mut asset = Response::new(200).header("Content-Type", kind).unwrap();
+            asset.body = bytes;
+            router = router.route("GET", path, Box::new(move |_| asset.clone()));
+        }
+        println!("{origin}/");
+        server::serve(socket, router).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    site::run();
+}

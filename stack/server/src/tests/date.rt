@@ -1,0 +1,62 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! The `Date` of answers (RFC 9110 section 6.6.1), over HTTP/1.1. `asynch.rt` and `h2.rs` check theirs.
+
+use super::Pipe;
+use crate::{date_of, dated, handle, Handler};
+use http::response::Response;
+use http::router::Router;
+use std::io::Cursor;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const OWN: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
+
+pub(super) fn router() -> Router<Handler> {
+    Router::new()
+        .route("POST", "/hi", Box::new(|_: &crate::Call| Response::text(200, "hi")) as Handler)
+        .route("GET", "/own", Box::new(|_: &crate::Call| Response::text(200, "mine").header("date", OWN).unwrap()) as Handler)
+}
+
+/// Whether `value` is an HTTP date of about now.
+pub(super) fn is_now(value: &str) -> bool {
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap();
+    datetime::http::parse(value, now).is_some_and(|then| (now - then).abs() < 60)
+}
+
+/// The values of the `Date` lines of `answer`, whatever their case.
+pub(super) fn dates(answer: &str) -> Vec<&str> {
+    answer.split("\r\n").filter_map(|line| line.split_once(": ")).filter(|(name, _)| name.eq_ignore_ascii_case("date")).map(|(_, value)| value).collect()
+}
+
+#[test]
+fn each_final_answer_has_one_date_and_an_interim_one_none() {
+    let request = b"POST /hi HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\nokGET /own HTTP/1.1\r\nHost: a\r\n\r\nGET /none HTTP/1.1\r\nHost: a\r\n\r\n";
+    // A byte at a time, so that the head is in before the body: the server then sends `100 Continue`.
+    let mut pipe = Pipe { step: 1, input: Cursor::new(request.to_vec()), output: Vec::new() };
+    handle(&mut pipe, &router()).unwrap();
+    let out = String::from_utf8(pipe.output).unwrap();
+    let parts: Vec<&str> = out.split("HTTP/1.1 ").skip(1).collect();
+    let [interim, ok, own, missing] = parts[..] else { panic!("{out}") };
+    assert!(interim.starts_with("100 ") && dates(interim).is_empty(), "{out}");
+    assert!(ok.starts_with("200 ") && matches!(dates(ok)[..], [date] if is_now(date)), "{out}");
+    assert_eq!(dates(own), [OWN], "{out}");
+    assert!(missing.starts_with("404 ") && matches!(dates(missing)[..], [date] if is_now(date)), "{out}");
+    // A request that is refused is answered with a date too.
+    let mut pipe = Pipe { step: usize::MAX, input: Cursor::new(b"nonsense\r\n\r\n".to_vec()), output: Vec::new() };
+    handle(&mut pipe, &router()).unwrap();
+    let out = String::from_utf8(pipe.output).unwrap();
+    assert!(out.starts_with("HTTP/1.1 400 ") && matches!(dates(&out)[..], [date] if is_now(date)), "{out}");
+}
+
+#[test]
+fn a_date_is_written_once_a_second() {
+    let mut cache = (u64::MAX, String::new());
+    assert_eq!(date_of(&mut cache, 0), "Thu, 01 Jan 1970 00:00:00 GMT");
+    cache.1 = "the same second".to_string();
+    assert_eq!(date_of(&mut cache, 0), "the same second");
+    assert_eq!(date_of(&mut cache, 86_400), "Fri, 02 Jan 1970 00:00:00 GMT");
+    // An interim answer gets none, whoever sends it.
+    assert!(dated(Response::new(103)).headers().is_empty());
+}

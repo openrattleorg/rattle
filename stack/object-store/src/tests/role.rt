@@ -1,0 +1,370 @@
+#![dialect(Rust)]
+
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The keys of a container's role, against a server on this machine that plays the one of ECS.
+
+use super::*;
+use crate::role::{self, address, Error as NoKeys, PAUSE, RENEW};
+use datetime::zone::Offset;
+use datetime::DateTime;
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+const SESSION: &str = "EXAMPLE+SESSION/TOKEN==";
+const SHOWN: &str = "EXAMPLE-SHOWN-TOKEN";
+const AT_ONCE: Duration = Duration::ZERO;
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// A 200 answer with the keys `id`, which end in `left` seconds.
+fn keys(id: &str, left: u64) -> (u16, String) {
+    let end = DateTime::from_unix((now() + left) as i64, 0, Offset::UTC).unwrap().rfc3339();
+    (200, format!(r#"{{"RoleArn":"arn","AccessKeyId":"{id}","SecretAccessKey":"{SECRET}","Token":"{SESSION}","Expiration":"{end}"}}"#))
+}
+
+/// Gives out keys. It lives until the test program ends.
+struct Keeper {
+    address: String,
+    /// The head of each request.
+    heads: Arc<Mutex<Vec<String>>>,
+}
+
+impl Keeper {
+    /// `answer` gets the number of the question, from 0.
+    fn new(answer: impl Fn(usize) -> (u16, String) + Send + 'static) -> Keeper {
+        let (listener, address) = bind();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&heads);
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let (mut stream, mut head, mut byte) = (stream.unwrap(), Vec::new(), [0u8; 1]);
+                while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                    head.push(byte[0]);
+                }
+                seen.lock().unwrap().push(String::from_utf8(head).unwrap());
+                let (status, body) = answer(n);
+                let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        Keeper { address: format!("http://{address}/keys?of=me"), heads }
+    }
+
+    fn asked(&self) -> usize {
+        self.heads.lock().unwrap().len()
+    }
+
+    /// The credentials from here, with these variables more.
+    fn credentials(&self, more: &[(&str, &str)], pause: Duration) -> Result<Credentials, NoKeys> {
+        let full = [("AWS_CONTAINER_CREDENTIALS_FULL_URI", self.address.as_str())];
+        role::of(None, variables(&[&full, more].concat()), pause)
+    }
+}
+
+fn variables(set: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    let set: Vec<(String, String)> = set.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+    move |name| set.iter().find(|(n, _)| n == name).map(|(_, value)| value.clone())
+}
+
+fn id(credentials: &Credentials) -> String {
+    credentials.current().unwrap().access_key
+}
+
+#[test]
+fn plain_http_goes_to_this_machine_ecs_and_eks_only() {
+    let full = |text: &str| address(None, Some(text.to_string()), false);
+    for good in [
+        "http://127.0.0.1:8080/keys",
+        "http://127.9.9.9/keys",
+        "http://localhost/keys",
+        "http://LOCALHOST:1/keys",
+        "http://[::1]:8080/keys",
+        "http://169.254.170.2/keys",
+        "http://169.254.170.23/v1/credentials",
+        "http://[fd00:ec2::23]/v1/credentials",
+    ] {
+        assert_eq!(full(good).as_deref(), Ok(good));
+    }
+    for bad in [
+        "http://example.com/keys",
+        "http://localhost.example.com/keys",
+        "http://127.0.0.1.example.com/keys",
+        "http://169.254.169.254/keys",
+        "http://169.254.170.3/keys",
+        "http://10.0.0.1/keys",
+        "http://0.0.0.0/keys",
+        "http://[fd00:ec2::24]/keys",
+        "http://[::ffff:10.0.0.1]/keys",
+        "http://localhost@example.com/keys",
+        "ftp://127.0.0.1/keys",
+        "/keys",
+        "https://example.com/keys", // no roots
+    ] {
+        assert!(matches!(full(bad), Err(NoKeys::BadAddress(_))), "{bad}");
+    }
+    assert_eq!(address(None, Some("https://example.com/keys".into()), true).as_deref(), Ok("https://example.com/keys"));
+}
+
+#[test]
+fn a_path_goes_to_ecs_and_wins() {
+    let path = |text: &str| address(Some(text.to_string()), Some("http://127.0.0.1/other".into()), false);
+    assert_eq!(path("/v2/credentials/1-2").as_deref(), Ok("http://169.254.170.2/v2/credentials/1-2"));
+    // Each would be another host, were it put behind the address.
+    for bad in [".example.com/keys", "@example.com/keys", "9/keys", ":80@example.com/", "http://127.0.0.1/keys"] {
+        assert!(matches!(path(bad), Err(NoKeys::BadAddress(_))), "{bad}");
+    }
+}
+
+#[test]
+fn without_an_address_the_error_names_the_variables() {
+    for set in [&[][..], &[("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", ""), ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "")]] {
+        let error = Credentials::of_task_role_with(None, variables(set)).unwrap_err();
+        assert_eq!(error, NoKeys::NoAddress);
+        assert!(error.to_string().contains("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"), "{error}");
+    }
+}
+
+#[test]
+fn the_token_to_show_is_read_for_every_question() {
+    let keeper = Keeper::new(|_| keys("AKIDEXAMPLE", 60));
+    let shown = |n: usize| {
+        let heads = keeper.heads.lock().unwrap();
+        assert!(heads[n].starts_with("GET /keys?of=me HTTP/1.1\r\n"), "{}", heads[n]);
+        heads[n].lines().find_map(|line| line.strip_prefix("Authorization: ").map(str::to_string))
+    };
+    keeper.credentials(&[], PAUSE).unwrap();
+    assert_eq!(shown(0), None);
+    keeper.credentials(&[("AWS_CONTAINER_AUTHORIZATION_TOKEN", "Basic abc=")], PAUSE).unwrap();
+    assert_eq!(shown(1).as_deref(), Some("Basic abc="));
+
+    let path = std::env::temp_dir().join(format!("role-token-{}-{}", std::process::id(), line!()));
+    let file = [("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", path.to_str().unwrap()), ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "unused")];
+    std::fs::write(&path, "first\n").unwrap();
+    let credentials = keeper.credentials(&file, AT_ONCE).unwrap();
+    assert_eq!(shown(2).as_deref(), Some("first"));
+    std::fs::write(&path, "second").unwrap();
+    credentials.current().unwrap();
+    assert_eq!(shown(3).as_deref(), Some("second"));
+    let long = "a".repeat(16 * 1024 + 1);
+    for bad in ["", "\n", "a\r\nX-Other: b", "é", long.as_str()] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(matches!(keeper.credentials(&file, PAUSE), Err(NoKeys::BadToken(_))), "{bad:?}");
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(keeper.credentials(&file, PAUSE), Err(NoKeys::BadToken(_))));
+    let relative = keeper.credentials(&[("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "Cargo.toml")], PAUSE);
+    assert_eq!(relative.unwrap_err(), NoKeys::BadToken("the path of its file is not absolute"));
+    assert_eq!(keeper.asked(), 4);
+}
+
+#[test]
+fn an_answer_without_good_keys_is_refused_and_never_printed() {
+    let good = keys("AKIDEXAMPLE", 3600).1;
+    let mut printed = String::new();
+    for (status, body) in [
+        (403, good.clone()),
+        (302, good.clone()),
+        (200, good.replace('}', "")),
+        (200, good.replace("AccessKeyId", "Other")),
+        (200, good.replace("AKIDEXAMPLE", "AKID EXAMPLE")),
+        (200, good.replace(SECRET, "")),
+        (200, good.replace(SECRET, &format!("{SECRET}\\n"))),
+        (200, good.replace(SESSION, &format!("{SESSION}\\r\\nX-Other: b"))),
+        (200, good.replace("\"Token\"", "\"Other\"")),
+        (200, good.replace("Expiration", "Other")),
+        (200, good.replace("Expiration\":\"", "Expiration\":\"on ")),
+        (200, keys("AKIDEXAMPLE", 0).1),
+        (200, format!("{good}{}", " ".repeat(64 * 1024))),
+    ] {
+        let sent = body.clone();
+        let keeper = Keeper::new(move |_| (status, sent.clone()));
+        let error = keeper.credentials(&[("AWS_CONTAINER_AUTHORIZATION_TOKEN", SHOWN)], PAUSE).unwrap_err();
+        match status {
+            200 => assert!(matches!(error, NoKeys::BadAnswer(_) | NoKeys::Client(client::Error::TooLarge(_))), "{body}: {error:?}"),
+            _ => assert_eq!(error, NoKeys::Refused(status)),
+        }
+        printed += &format!("{error} {error:?} {}\n", Error::Keys(error.clone()));
+    }
+    let keeper = Keeper::new(|_| keys("AKIDEXAMPLE", 3600));
+    let credentials = keeper.credentials(&[("AWS_CONTAINER_AUTHORIZATION_TOKEN", SHOWN)], PAUSE).unwrap();
+    printed += &format!("{credentials:?} {:#?}", credentials.current());
+    for secret in [SECRET, SESSION, SHOWN] {
+        assert!(!printed.contains(secret), "{printed}");
+    }
+    // Nobody listens on port 1, and no test is ever given it.
+    let nobody = Keeper { address: "http://127.0.0.1:1/keys".to_string(), heads: Arc::default() };
+    assert!(matches!(nobody.credentials(&[], PAUSE), Err(NoKeys::Client(client::Error::Connect(_)))));
+}
+
+#[test]
+fn keys_are_kept_until_they_run_low() {
+    let keeper = Keeper::new(|n| keys(&format!("KEY{n}"), if n == 0 { RENEW + 60 } else { RENEW - 60 }));
+    let credentials = keeper.credentials(&[], AT_ONCE).unwrap();
+    for _ in 0..5 {
+        assert_eq!(id(&credentials), "KEY0");
+    }
+    assert_eq!(keeper.asked(), 1);
+
+    // These run low from the start, so each request asks, and all clones get what one of them was given.
+    let keeper = Keeper::new(|n| keys(&format!("KEY{n}"), if n < 2 { RENEW - 60 } else { RENEW + 60 }));
+    let (credentials, pausing) = (keeper.credentials(&[], AT_ONCE).unwrap(), keeper.credentials(&[], Duration::from_secs(3600)).unwrap());
+    let clone = credentials.clone();
+    assert_eq!((id(&credentials), id(&clone), id(&credentials)), ("KEY2".into(), "KEY2".into(), "KEY2".into()));
+    // Within the pause nobody asks again.
+    assert_eq!((id(&pausing), id(&pausing)), ("KEY1".into(), "KEY1".into()));
+    assert_eq!(keeper.asked(), 3);
+}
+
+#[test]
+fn keys_that_still_work_outlive_a_failed_renewal() {
+    let keeper = Keeper::new(|n| if n == 0 { keys("KEY0", 60) } else { (500, String::new()) });
+    let credentials = keeper.credentials(&[], AT_ONCE).unwrap();
+    assert_eq!((id(&credentials), id(&credentials)), ("KEY0".into(), "KEY0".into()));
+    assert_eq!(keeper.asked(), 3);
+    role::run_out_for_test(&credentials);
+    assert_eq!(credentials.current(), Err(NoKeys::Refused(500)));
+}
+
+#[test]
+fn keys_that_end_during_a_failed_renewal_are_not_used() {
+    let (asked, questions) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let keeper = Keeper::new(move |n| {
+        if n == 0 {
+            return keys("KEY0", 60);
+        }
+        asked.send(()).unwrap();
+        let _ = released.recv_timeout(Duration::from_secs(20));
+        (500, String::new())
+    });
+    let credentials = keeper.credentials(&[], AT_ONCE).unwrap();
+    std::thread::scope(|scope| {
+        let asking = scope.spawn(|| credentials.current());
+        questions.recv_timeout(Duration::from_secs(20)).unwrap();
+        role::run_out_for_test(&credentials);
+        release.send(()).unwrap();
+        assert_eq!(asking.join().unwrap(), Err(NoKeys::Refused(500)));
+    });
+}
+
+#[test]
+fn many_threads_ask_once() {
+    // The next keys take a while to come.
+    let keeper = Keeper::new(|n| {
+        if n > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        keys(&format!("KEY{n}"), 3600)
+    });
+    let credentials = keeper.credentials(&[], PAUSE).unwrap();
+    role::run_out_for_test(&credentials);
+    let start = Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                start.wait();
+                assert_eq!(id(&credentials), "KEY1");
+            });
+        }
+    });
+    assert_eq!(keeper.asked(), 2);
+}
+
+#[test]
+fn nobody_waits_for_new_keys_while_the_old_ones_work() {
+    let (asked, questions) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let keeper = Keeper::new(move |n| {
+        if n > 0 {
+            asked.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(20));
+        }
+        keys(&format!("KEY{n}"), if n == 0 { 60 } else { 3600 })
+    });
+    let credentials = keeper.credentials(&[], AT_ONCE).unwrap();
+    std::thread::scope(|scope| {
+        let asking = scope.spawn(|| id(&credentials));
+        questions.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(id(&credentials), "KEY0");
+        release.send(()).unwrap();
+        assert_eq!(asking.join().unwrap(), "KEY1");
+    });
+    assert_eq!((id(&credentials), keeper.asked()), ("KEY1".into(), 2));
+}
+
+#[test]
+fn a_failure_is_not_asked_about_again_at_once() {
+    let keeper = Keeper::new(|n| if n == 0 { keys("KEY0", 3600) } else { (500, String::new()) });
+    let credentials = keeper.credentials(&[], Duration::from_secs(3600)).unwrap();
+    role::run_out_for_test(&credentials);
+    for _ in 0..3 {
+        assert_eq!(credentials.current(), Err(NoKeys::Refused(500)));
+    }
+    assert_eq!(keeper.asked(), 2);
+}
+
+#[test]
+fn an_https_address_is_asked_when_its_certificate_is_trusted() {
+    let (listener, address) = bind();
+    let tls = https::Tls::new(vec![certificates::server([127, 0, 0, 1])], certificates::key(9)).unwrap();
+    let running = https::server(listener, tls).unwrap();
+    let stopper = running.stopper();
+    let answer = |_: &server::Call| http::response::Response::text(200, &keys("AKIDEXAMPLE", 3600).1);
+    let router = http::router::Router::new().route("GET", "/keys", Box::new(answer) as server::Handler);
+    let served = std::thread::spawn(move || running.serve(router));
+    let of = |root| {
+        let full = format!("https://{address}/keys");
+        Credentials::of_task_role_with(Some(certificates::roots(root)), variables(&[("AWS_CONTAINER_CREDENTIALS_FULL_URI", &full)]))
+    };
+    assert_eq!(id(&of(1).unwrap()), "AKIDEXAMPLE");
+    assert!(matches!(of(2), Err(NoKeys::Client(client::Error::Tls(_)))));
+    stopper.stop(Duration::from_secs(5));
+    served.join().unwrap().unwrap();
+}
+
+#[test]
+fn the_store_signs_with_the_keys_of_the_moment_and_their_token() {
+    let keeper = Keeper::new(|n| keys(&format!("KEY{n}"), if n == 0 { 60 } else { 3600 }));
+    let credentials = keeper.credentials(&[], AT_ONCE).unwrap();
+    assert_eq!(credentials.access_key, "KEY0");
+    let (address, server) = fake_server(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+    let store = Store::plain_http(Config { credentials, ..test_config(address.to_string()) });
+    store.get("a", &example_date()).unwrap();
+    let head = String::from_utf8(server.join().unwrap()).unwrap();
+    let (new, token) = (Credentials::new("KEY1", SECRET), Header::new("x-amz-security-token", SESSION));
+    let signed = sigv4::sign(&new, "GET", "/my-bucket/a", "", &[token], b"", &example_date(), "us-east-1", "s3", &address.to_string());
+    assert!(signed.authorization.contains(";x-amz-security-token,"), "{}", signed.authorization);
+    assert!(head.contains(&format!("Authorization: {}\r\n", signed.authorization)), "{head}");
+    assert!(head.contains(&format!("x-amz-security-token: {SESSION}\r\n")), "{head}");
+}
+
+#[test]
+fn a_presigned_address_carries_the_token_and_signs_it() {
+    // The signature was computed by a second implementation, in Python.
+    let credentials = example_credentials().with_session_token(SESSION);
+    let store = Store::new(Config { credentials, ..test_config("bucket.example.com".to_string()) }, certificates::roots(1));
+    let url = store.presign_get("a", &example_date(), 60).unwrap();
+    assert!(url.contains("&X-Amz-Security-Token=EXAMPLE%2BSESSION%2FTOKEN%3D%3D&"), "{url}");
+    assert!(url.contains("X-Amz-Signature=1394201369241912b3bca39d623a3ada1796e289932816744f3902b33cfd6653"), "{url}");
+}
+
+#[test]
+fn a_store_without_keys_sends_nothing() {
+    let keeper = Keeper::new(|n| if n == 0 { keys("KEY0", 3600) } else { (403, String::new()) });
+    let credentials = keeper.credentials(&[], AT_ONCE).unwrap();
+    role::run_out_for_test(&credentials);
+    // Nothing listens there, which would be another error.
+    let store = Store::plain_http(Config { credentials, ..test_config("127.0.0.1:1".to_string()) });
+    assert_eq!(store.get("a", &example_date()), Err(Error::Keys(NoKeys::Refused(403))));
+    assert_eq!(store.presign_get("a", &example_date(), 60), Err(Error::Keys(NoKeys::Refused(403))));
+}
+
+#[test]
+fn keys_that_stay_are_their_own_current_ones() {
+    let credentials = example_credentials();
+    assert_eq!(credentials.current(), Ok(credentials.clone()));
+}

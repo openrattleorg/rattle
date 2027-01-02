@@ -79,6 +79,7 @@ struct Cache {
 }
 
 impl Cache {
+    /// Starts an empty cache and the canonical numbering shared by its compiled pieces.
     fn new() -> Self {
         Cache {
             canon: Canon::new(),
@@ -93,10 +94,12 @@ impl Cache {
     }
 }
 
+/// Looks up an occupied dense-ID cache entry, allowing holes from invalidation.
 fn slot<T>(pieces: &[Option<T>], id: u32) -> Option<&T> {
     pieces.get(id as usize)?.as_ref()
 }
 
+/// Extends the dense cache with empty slots before storing a piece under its ID.
 #[partial]
 fn fill<T: Drop>(pieces: &mut Vec<Option<T>>, id: u32, piece: T) {
     while pieces.len() <= id as usize {
@@ -108,6 +111,7 @@ fn fill<T: Drop>(pieces: &mut Vec<Option<T>>, id: u32, piece: T) {
 }
 
 impl Linker {
+    /// Binds a linker to an OS and CPU and starts with direct calls enabled.
     pub(crate) fn new(os: Arm64Os, cpu: Arm64Cpu) -> Self {
         Linker { os, cpu, short_branches: true, cache: Cache::new() }
     }
@@ -210,10 +214,12 @@ struct Worklist {
 }
 
 impl Worklist {
+    /// Starts a traversal with no queued or previously reached targets.
     fn new() -> Self {
         Worklist { items: Vec::new(), seen: TargetMap::new() }
     }
 
+    /// Schedules a reachable target only on its first encounter.
     #[partial]
     fn add(&mut self, target: CanonTarget) {
         if self.seen.insert(target, 0) {
@@ -221,6 +227,7 @@ impl Worklist {
         }
     }
 
+    /// Schedules a piece's dependencies in encounter order without revisiting earlier targets.
     #[partial]
     fn add_all(&mut self, targets: &[CanonTarget]) {
         for &target in targets {
@@ -240,6 +247,7 @@ struct Reached {
 }
 
 impl Reached {
+    /// Starts empty section lists for one traversal of the program.
     fn new() -> Self {
         Reached {
             code: Vec::new(),
@@ -250,6 +258,7 @@ impl Reached {
         }
     }
 
+    /// Records a reached data target under its assigned file or zero-fill section.
     fn add_data(&mut self, target: CanonTarget, section: DataSection) {
         match section {
             DataSection::Constants => self.constants.push(target),
@@ -308,6 +317,7 @@ impl<'a, 'c> Round<'a, 'c> {
         Ok(())
     }
 
+    /// Compiles or reuses one reached piece, assigns its section, and queues any dependencies.
     #[partial]
     fn visit(&mut self, target: CanonTarget) -> Result<(), String> {
         match target {
@@ -380,6 +390,7 @@ impl<'a, 'c> Round<'a, 'c> {
         Ok(())
     }
 
+    /// Limits the number of reached instantiations of a source function, including cached copies.
     #[partial]
     fn count_copy(&mut self, callee: u32) -> Result<(), String> {
         let Some(id) = self.cache.canon.function(callee) else {
@@ -397,6 +408,7 @@ impl<'a, 'c> Round<'a, 'c> {
         Ok(())
     }
 
+    /// Lowers one canonical instantiation and names its fixups, emitting an overflow routine for excessive type depth.
     #[partial]
     fn compile_function(&mut self, callee: u32) -> Result<Code, String> {
         let Some(id) = self.cache.canon.function(callee) else {
@@ -418,11 +430,13 @@ impl<'a, 'c> Round<'a, 'c> {
             self.index.adapters(),
             matches!(self.cpu, Arm64Cpu::Armv80A),
             self.short_branches,
+            self.index.optimize_integers,
         )?;
         let mentions = self.cache.canon.mentions(&interner, &self.types, &mut self.known)?;
         Code::of_function(&buf, mentions)
     }
 
+    /// Encodes a canonical dispatch witness and translates its references into persistent names.
     #[partial]
     fn encode_table(&mut self, id: u32) -> Result<Data, String> {
         let table: Concrete = self.cache.canon.concrete(id, &mut self.types, &mut self.known)?;
@@ -432,6 +446,7 @@ impl<'a, 'c> Round<'a, 'c> {
         Data::new(encoded, mentions)
     }
 
+    /// Encodes an indexed static initializer and translates its references into persistent names.
     #[partial]
     fn encode_static(&mut self, id: u64) -> Result<Data, String> {
         let Some(Declaration::Static(item)) = self.index.data(self.units, id).map(|it| it.get()) else {
@@ -443,6 +458,7 @@ impl<'a, 'c> Round<'a, 'c> {
         Data::new(encoded, mentions)
     }
 
+    /// Returns the allocation size and alignment of a thread-local, with both at least one.
     #[partial]
     fn local_extent(&mut self, id: u64) -> Result<(u64, u64), String> {
         let Some(Declaration::ThreadLocal(item)) = self.index.data(self.units, id).map(|it| it.get())
@@ -479,6 +495,7 @@ impl<'a, 'c> Round<'a, 'c> {
         }
     }
 
+    /// Selects the foreign crossing and caches its bridge for this link's import slot.
     #[partial]
     fn add_adapter(&mut self, adapter: u64) -> Result<(), String> {
         let crossing = match self.verdicts.get(&adapter) {
@@ -505,6 +522,7 @@ impl<'a, 'c> Round<'a, 'c> {
         }
     }
 
+    /// Finds the compiled text for a reached routine, using the current import slot for adapters.
     fn code_of(&self, target: CanonTarget) -> Result<&Code, String> {
         let code = match target {
             CanonTarget::Function(callee) => slot(&self.cache.functions, callee),
@@ -532,6 +550,7 @@ impl<'a, 'c> Round<'a, 'c> {
         extent.ok_or_else(|| String::from("arm64: a reached item has no size"))
     }
 
+    /// Computes aligned section offsets for the reached targets in traversal order.
     #[partial]
     fn section(&self, targets: &[CanonTarget]) -> Result<Section, String> {
         let mut section = Section::new();
@@ -614,6 +633,7 @@ impl<'a, 'c> Round<'a, 'c> {
     }
 }
 
+/// Looks up the cached bytes and fixups for a reached descriptor, table, or static.
 fn data_of(cache: &Cache, target: CanonTarget) -> Result<&Data, String> {
     let data = match target {
         CanonTarget::Descriptor(callee) => slot(&cache.descriptors, callee),

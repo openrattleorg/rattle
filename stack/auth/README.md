@@ -51,11 +51,12 @@ match id_token::verify(&keys, &id_token, now, &expected) {
 - **Find the account by issuer and `subject()`, never by the email address.** An address can change hands, and not every provider checks it.
 - **Use a nonce once.** Make it from `crypto::random` for each sign-in, tie it to the browser's session, and forget it once a token was taken. This crate does not remember nonces.
 - **What is refused:** any `alg` but RS256 and ES256, any `crit` header, a `typ` other than `JWT`, a second audience, and an `azp` that is not this client or one listed in `authorized_parties`. A key inside the token's header is never looked at.
+- **A key of another issuer** is refused: when the key set says whose tokens a key signs (Microsoft's does, in the `issuer` member of a key), that has to fit the token's `iss`.
 - **Not checked:** `at_hash`, `c_hash` and `acr`; read them with `claim(name)` if you need them. Encrypted ID tokens are not read.
 
 ### Which provider
 
-`providers` holds the settings as constants; your own `client_id`, secret and redirect address come from the provider's console. The crate makes no request. Read the notes above each constant in `src/providers.rs`: they name what is unusual about that provider.
+`providers` holds the settings as constants; your own `client_id`, secret and redirect address come from the provider's console. The crate makes no request. Read the notes above each constant in `src/providers.rt`: they name what is unusual about that provider.
 
 | Provider | Who signed in | Unusual |
 |---|---|---|
@@ -96,7 +97,7 @@ let signed_in = passkey::sign_in(&credential, &client_data_json, &authenticator_
 // store signed_in.sign_count and signed_in.backed_up; the account is the one the credential was stored with
 ```
 
-In the browser, ask with `attestation: "none"`, `userVerification: "required"` and the two algorithms of `passkey::ALGORITHMS`. This crate has no code for the page.
+In the browser, ask with `attestation: "none"`, `userVerification: "required"` and the two algorithms of `passkey::ALGORITHMS`. This crate has no code for the page and none for the routes: [`passkeys`](../passkeys/README.md) has both, and keeps the challenges and the credentials.
 
 - **Use a challenge once.** Make 16 bytes or more with `crypto::random` for each request, keep them with the browser's session on the server, and forget them at the first answer, right or wrong. This crate does not remember challenges.
 - **One credential, one account.** Refuse a registration whose `id` is stored already. At a sign-in check that the credential belongs to the account that was named, or to the one in `userHandle`.
@@ -230,5 +231,5 @@ For an OpenID Connect sign-in, put `openid` in the scope and give a `Nonce`, mad
 - **Not Argon2.** Passwords use PBKDF2-HMAC-SHA-256, which needs only the hash this stack already has. Argon2id is memory-hard and better against GPUs; it needs BLAKE2b and is open work. The stored text names its algorithm, so a second one can be added beside it.
 - **HS256 only, for the server's own tokens.** `token` signs and reads with a shared key. `id_token` checks RS256 and ES256 but signs nothing, and EdDSA is not read. In `token`, a token with any other `alg`, with `none`, or with a `crit` header is refused.
 - **Client side only.** The `oauth` module builds requests and reads responses; it does not serve the authorization or token endpoints, and it does no network I/O.
-- **Tested, not proved.** The tests are in `src/tests.rs`, `src/recovery_tests.rs` and the `tests.rs` of `oauth`, `jwk`, `id_token`, `discovery`, `providers`, `passkey` and `cbor` (`stack/test.sh auth`), with the vectors of RFC 7515 (appendices A.1 to A.3 and E), RFC 7517 (appendix A.1), the signed ID tokens of OpenID Connect Core 1.0 (appendix A), six of the registrations and sign-ins of WebAuthn Level 3 (section 16), all of RFC 4226 appendix D and RFC 6238 appendix B (the three hashes, each with its own seed), RFC 7636 appendix B, RFC 4648 section 10, and hashes from Python's `hashlib`. `stack/controls.py auth` plants a bug in each guard and requires that its test fails, except in `recovery` and in parts of `oauth`, such as `check_redirect`. No theorem covers any of it, and nothing checks by machine that the time it takes does not depend on secrets.
+- **Tested, not proved.** The tests are in `src/tests.rt`, `src/recovery_tests.rt` and the `tests.rt` of `oauth`, `jwk`, `id_token`, `discovery`, `providers`, `passkey` and `cbor` (`stack/test.sh auth`), with the vectors of RFC 7515 (appendices A.1 to A.3 and E), RFC 7517 (appendix A.1), the signed ID tokens of OpenID Connect Core 1.0 (appendix A), six of the registrations and sign-ins of WebAuthn Level 3 (section 16), all of RFC 4226 appendix D and RFC 6238 appendix B (the three hashes, each with its own seed), RFC 7636 appendix B, RFC 4648 section 10, and hashes from Python's `hashlib`. `stack/controls.py auth` plants a bug in each guard and requires that its test fails, except in `recovery` and in parts of `oauth`, such as `check_redirect`. No theorem covers any of it, and nothing checks by machine that the time it takes does not depend on secrets.
 Reading a token or a password field that a client sent never panics: a program built with Rattle aborts on a panic, so one bad token would end the whole server. `no_part_of_the_auth_code_can_panic_by_construction` scans `src/` with [`no-panic`](../no-panic/README.md); the one index that stays carries its reason.

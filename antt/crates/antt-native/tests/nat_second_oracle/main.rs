@@ -31,7 +31,7 @@ fn answer(name: &str, x: &[u8], y: &[u8]) -> Produced {
         (1..u64::MAX).contains(&charge),
         "`{name}` charged {charge} steps; expected at least 1 and below u64::MAX"
     );
-    nat().reduce(op, &[x, y])
+    nat().reduce(op, &[x, y]).expect("the extension answers")
 }
 
 /// A number, and how it was made: that is what a failure prints, since the digits would fill pages.
@@ -581,7 +581,9 @@ fn shifts_and_the_highest_digit() {
     }
     all.extend((0..200).map(two_to_the));
     for x in all.iter().filter(|x| !x.is.is_zero()) {
-        let answer = nat().reduce(log2.expect("bound"), &[&x.is.to_bytes()]);
+        let answer = nat()
+            .reduce(log2.expect("bound"), &[&x.is.to_bytes()])
+            .expect("the extension answers");
         let Produced::Lit(k) = answer else {
             panic!("a number")
         };

@@ -1,0 +1,62 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- How many bits of a register or stack slot count. The rows of WinUser give values only, so this file
+-- adds the widths of the types on Microsoft's pages.
+from Prim.Native.Nat use ℕ
+from WinUser.Api use Api
+from WinUser.Bytes use has, top32
+from WinUser.Signature use Param, Returns
+from native.Bool use leb, ltb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+-- The width of a type with this many values.
+unfoldable pub bitsFor : (limit : ℕ) → ℕ
+bitsFor limit =
+    cond (leb limit 0x100) 8 (cond (leb limit 0x10000) 16 (cond (leb limit top32) 32 64))
+
+-- The parameters with a list of values (`oneOf`) that have 32 bits.
+unfoldable pub narrow : Api → List ℕ
+narrow Api.GetStdHandle = [ 0 ]
+narrow Api.VirtualAlloc = [ 2, 3 ]
+narrow Api.VirtualFree = [ 2 ]
+narrow Api.CreateThread = [ 4 ]
+narrow Api.CompareStringOrdinal = [ 4 ]
+narrow Api.CreateWaitableTimerExW = [ 2 ]
+narrow Api.CreateFileW = [ 4 ]
+narrow Api.SetFilePointerEx = [ 3 ]
+narrow Api.GetFileInformationByHandleEx = [ 1 ]
+narrow Api.SetFileInformationByHandle = [ 1 ]
+narrow Api.LockFileEx = [ 2 ]
+narrow Api.UnlockFileEx = [ 1 ]
+narrow Api.MoveFileExW = [ 2 ]
+narrow Api.DeviceIoControl = [ 1, 3 ]
+narrow Api.DuplicateHandle = [ 5, 6 ]
+narrow Api.WSASocketW = [ 4 ]
+narrow Api.shutdown = [ 1 ]
+narrow Api.ioctlsocket = [ 1 ]
+narrow Api.WSAIoctl = [ 1, 5 ]
+narrow _ = []
+
+-- A parameter that is not listed counts with all 64 bits, which asks more of the program, not less.
+unfoldable pub listedBits : Api → (index : ℕ) → ℕ
+listedBits Api.WSAStartup _ = 16
+listedBits api k = cond (has k (narrow api)) 32 64
+
+unfoldable pub paramBits : Api → (index : ℕ) → Param → ℕ
+paramBits _ _ (Param.below limit) = bitsFor limit
+paramBits _ _ (Param.flags _) = 32
+paramBits api k (Param.oneOf _) = listedBits api k
+paramBits _ _ _ = 64
+
+unfoldable pub resultBits : Returns → ℕ
+resultBits Returns.nothing = 0
+resultBits Returns.never = 0
+resultBits (Returns.any limit) = bitsFor limit
+resultBits (Returns.nonzero limit) = bitsFor limit
+resultBits (Returns.unless limit _) = bitsFor limit
+resultBits (Returns.among _ bad) = cond (ltb bad top32) 32 64
+resultBits (Returns.count _ _) = 32
+resultBits Returns.code = 32
+resultBits (Returns.wait _) = 32

@@ -45,12 +45,11 @@ pub const FLAGS_CODE: u32 = SCN_CODE | SCN_EXECUTE | SCN_READ;
 pub const FLAGS_CONSTANTS: u32 = SCN_DATA | SCN_READ;
 pub const FLAGS_VARIABLES: u32 = SCN_DATA | SCN_READ | SCN_WRITE;
 
-/// The stack of the first thread: 8 MiB, like Linux's, all of it committed except for the two pages at the
-/// bottom that Windows keeps as guards. Rattle's code checks its stack pointer against a limit and never probes
-/// a page, so every page above that limit has to be there. Go's linker sets the same number for the same reason
-/// (`cmd/link/internal/ld/pe.go`: "account for 2 guard pages").
-pub const STACK_RESERVE_BYTES: u64 = 8 * 1024 * 1024;
-pub const STACK_COMMIT_BYTES: u64 = STACK_RESERVE_BYTES - 2 * PAGE_BYTES;
+/// The pages at the bottom of the first thread's stack that Windows keeps as guards. The rest of it is committed:
+/// Rattle's code checks its stack pointer against a limit and never probes a page, so every page above that limit has
+/// to be there. Go's linker does the same for the same reason (`cmd/link/internal/ld/pe.go`: "account for 2 guard
+/// pages").
+pub const STACK_GUARD_BYTES: u64 = 2 * PAGE_BYTES;
 
 /// Where the import address table is, relative to its start, for function number `function` of DLL number `dll`.
 /// Each DLL's entries are followed by a zero.
@@ -158,7 +157,7 @@ pub fn debug_directory(relocations: u64) -> u64 {
 const RELOCATION_TABLE_BYTES: u64 = 12;
 
 /// The headers, in a page. `entry` is the first instruction's address. `tables_rva` is where [`tables`] was
-/// written.
+/// written. `stack_bytes` is the size of the first thread's stack: whole pages, and more than [`STACK_GUARD_BYTES`].
 pub fn write_headers(
     sections: &[Section],
     entry: u64,
@@ -166,6 +165,7 @@ pub fn write_headers(
     imports: &[Dll],
     tables_rva: u64,
     relocations: u64,
+    stack_bytes: u64,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     headers::write_dos_stub(&mut out);
@@ -198,7 +198,7 @@ pub fn write_headers(
     put_u16s(&mut out, &[MAJOR_VERSION, 0, 0, 0, MAJOR_VERSION, 0]);
     put_u32s(&mut out, &[0, image_size as u32, PAGE_BYTES as u32, 0]);
     put_u16s(&mut out, &[SUBSYSTEM_CONSOLE, DLL_CHARACTERISTICS]);
-    put_u64s(&mut out, &[STACK_RESERVE_BYTES, STACK_COMMIT_BYTES, HEAP_RESERVE, HEAP_COMMIT]);
+    put_u64s(&mut out, &[stack_bytes, stack_bytes - STACK_GUARD_BYTES, HEAP_RESERVE, HEAP_COMMIT]);
     put_u32s(&mut out, &[0, DIRECTORY_COUNT]);
 
     let mut directories = [(0u32, 0u32); 16];

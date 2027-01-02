@@ -147,19 +147,6 @@ impl std::fmt::Display for Said {
     }
 }
 
-/// A sentence on the budget.
-pub const fn budget(words: &'static str) -> Said {
-    Said {
-        at: "the budget",
-        words,
-    }
-}
-
-pub const NO_LOOP_UNCOUNTED: Said = budget(
-    "no recursion or loop in the kernel runs for a number of iterations that VALUES decide […] \
-     without passing `step()` once per iteration (or charging the count ahead)",
-);
-
 /// Runs `body` on a thread of its own and gives it five minutes, far longer than it needs. For work
 /// whose answer is the same however it is done, so that only the time tells. `suspect` says what to
 /// look at if no answer comes.

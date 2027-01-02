@@ -19,7 +19,7 @@ NO_LLM = "\n- [x] No LLM was used.\n"
 LLM = "\n- [x] An LLM helped. Model(s): Claude Code (claude-opus-5-5) and what it did: code\n"
 
 
-def pr(body, created=AFTER, kind="User", commits=(SHA,), files=("stack/ui/src/lib.rs",), started_by=(), login="someone"):
+def pr(body, created=AFTER, kind="User", commits=(SHA,), files=("stack/ui/src/lib.rt",), started_by=(), login="someone"):
     return {"body": body, "created_at": created, "user": {"type": kind, "login": login},
             "commits": list(commits), "files": list(files), "started_by": list(started_by)}
 
@@ -153,7 +153,7 @@ class Protected(unittest.TestCase):
 
     def test_it_waits_for_the_owner_or_a_core_maintainer(self):
         for path in self.FILES:
-            self.assertIn(path, B.waits(pr("", files=["stack/ui/src/lib.rs", path])) or "", path)
+            self.assertIn(path, B.waits(pr("", files=["stack/ui/src/lib.rt", path])) or "", path)
 
     def test_a_word_from_the_owner_or_a_core_maintainer_starts_it(self):
         for who in ("noler-projects", "privacyonion", "DavidNiessen"):
@@ -166,7 +166,7 @@ class Protected(unittest.TestCase):
         self.assertIsNone(B.waits(pr("", files=self.FILES, login="PrivacyOnion")))
 
     def test_open_files_wait_for_nobody(self):
-        self.assertIsNone(B.waits(pr("", files=["stack/ui/src/lib.rs", "REDTEST-CHECKLIST.yaml"])))
+        self.assertIsNone(B.waits(pr("", files=["stack/ui/src/lib.rt", "REDTEST-CHECKLIST.yaml"])))
 
     def test_a_file_list_github_cut_short_waits(self):
         self.assertIsNotNone(B.waits(pr("", files=[f"stack/{n}.rs" for n in range(B.LISTED)])))

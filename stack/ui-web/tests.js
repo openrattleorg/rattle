@@ -486,6 +486,21 @@ function controlled_profile(host, wasm) {
     check(text.value === "old" && !box.checked && a.checked && !b.checked &&
           select.value === "A" && area.value === "old", "refused edits restored");
     stop();
+
+    // A radio group is the whole form, not the fieldset a radio sits in: a
+    // refused edit restores the group's choice wherever its radios are.
+    stop = mount(host, {
+        memory, ui_bytes: () => 0, ui_stop() {},
+        ui_start: () => put(["form", {}, [
+            ["fieldset", {}, [["input", {...radio, value: "first", checked: ""}, []]]],
+            ["fieldset", {}, [["input", {...radio, value: "second"}, []]]],
+        ]]),
+        ui_event: () => put([false, false, []]),
+    });
+    const [before, after] = host.firstChild.elements;
+    after.click();
+    check(!after.checked && before.checked, "a refused radio edit restored the whole group");
+    stop();
 }
 
 // Issue #351: an app uses a third-party custom element and its custom event,

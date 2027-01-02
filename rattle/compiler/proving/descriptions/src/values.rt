@@ -21,7 +21,7 @@ use antt::Term;
 use base::{ItemId, checked};
 use drafts::Writer;
 use limits::Limit;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use types::{
     Access, ClosedItems, FloatTy, Head, HeadRef, IntTy, ItemRef, LangItem, Level, Lifetime, Scalar,
@@ -186,16 +186,20 @@ pub struct Values<'a> {
     pub chosen: Vec<(Value<'a>, String)>,
     /// In a type's declaration, the variable for the invariants of itself and of each type that it holds.
     pub kept: Vec<(Value<'a>, String)>,
-    /// The variable for each law that an `Unconditional` bound adds.
-    pub laws: Vec<String>,
+    /// Each law added by `Unconditional` or `ExactClone`, with the witness it is about.
+    pub laws: Vec<(String, Value<'a>)>,
     /// Each bound that has an earlier one's members, with that one.
     pub shared: Vec<(Value<'a>, Value<'a>)>,
     /// The impls that bounds may take their members from.
     pub known: Vec<Value<'a>>,
     /// The lifetimes of the item's type variables and bounds, which a pick is given too.
     pub lives: Vec<String>,
+    /// Its associated types that take lifetimes, each with the one that it lasts for apart from those.
+    pub families: Vec<(String, Region)>,
     /// The variables for its types that take lifetimes, which a pick is passed too.
     pub wholes: Vec<String>,
+    /// Whether these are in the header of a pick that a real type shows. Its impls' members mention that type.
+    pub in_shown_pick: bool,
     /// The bounds whose names stand for their default members.
     pub defaulted: Vec<Value<'a>>,
     /// A struct's or an enum's inner parts, each after its witness and its index there.
@@ -209,6 +213,8 @@ pub struct Values<'a> {
     next_id: u64,
     /// Each witness that has gained a part since it was added, by its id.
     extended: BTreeMap<u64, Node<'a>>,
+    /// The witnesses that were fitted to their bounds, by their ids. A part that is taken from one is fitted too.
+    fitted: BTreeSet<u64>,
     /// In a trait's definitions, the name of its own bound, which they don't bind. Otherwise it is empty.
     pub own_bound: String,
     /// The item whose header these are in.
@@ -225,7 +231,9 @@ impl<'a> Values<'a> {
             kept: Vec::new(),
             laws: Vec::new(),
             lives: Vec::new(),
+            families: Vec::new(),
             wholes: Vec::new(),
+            in_shown_pick: false,
             defaulted: Vec::new(),
             inner: Vec::new(),
             applied: Vec::new(),
@@ -233,6 +241,7 @@ impl<'a> Values<'a> {
             in_group_of: None,
             next_id: 0,
             extended: BTreeMap::new(),
+            fitted: BTreeSet::new(),
             own_bound: String::new(),
             described,
         }
@@ -430,6 +439,7 @@ fn draft_tuple<'a>(id: ItemId, parts: Vec<Draft<'a>>) -> Draft<'a> {
 }
 
 impl<'a> Arguments<'a> {
+    /// Returns an empty set of arguments, with no regions, values, levels, or captured regions.
     pub fn none() -> Self {
         Arguments {
             regions: Vec::new(),
@@ -447,6 +457,9 @@ impl<'a> Arguments<'a> {
         inside
     }
 
+    /// Resolves `lifetime` to the region it names in these arguments.
+    ///
+    /// If that region was captured as an argument, this returns the matching argument slot instead.
     pub fn region(&self, lifetime: Lifetime) -> Result<Region, Error> {
         let region = self.written_region(lifetime)?;
         Ok(match self.taken.iter().position(|it| *it == region) {
@@ -455,6 +468,8 @@ impl<'a> Arguments<'a> {
         })
     }
 
+    /// Resolves `lifetime` to the region it names in these arguments, without remapping a captured
+    /// region to an argument slot.
     fn written_region(&self, lifetime: Lifetime) -> Result<Region, Error> {
         match lifetime {
             Lifetime::Static => Ok(Region::Static),
@@ -494,6 +509,9 @@ impl<'a> Arguments<'a> {
         levels
     }
 
+    /// Resolves a written level against the levels supplied by these arguments.
+    ///
+    /// Returns `None` when the level depends on a declared level that is not known here.
     fn level(&self, written: Level) -> Option<Level> {
         for (index, given) in self.levels.iter().enumerate() {
             if given.is_none() && written.above_declared(checked::to_u32(index)).is_some() {
@@ -512,6 +530,7 @@ impl<'a> Arguments<'a> {
         own
     }
 
+    /// Returns these argument levels as AnTT levels, using a blank level for any level that is unknown.
     pub fn describe_levels(&self) -> Vec<antt::Level> {
         self.levels
             .iter()
@@ -519,6 +538,7 @@ impl<'a> Arguments<'a> {
             .collect()
     }
 
+    /// Returns these argument regions as proof terms, in the same order they were given.
     pub fn describe_regions(&self) -> Vec<Term> {
         self.regions
             .iter()
@@ -528,6 +548,7 @@ impl<'a> Arguments<'a> {
 }
 
 impl Region {
+    /// Returns this region as the proof term used in descriptions.
     pub fn describe(&self) -> Term {
         match self {
             Region::Static | Region::Unknown => word("static"),
@@ -559,6 +580,7 @@ pub fn fixed_part<'a>(bound: TypeRef<'a>, index: usize) -> Option<TypeRef<'a>> {
     None
 }
 
+/// Returns the proof term that names a built-in scalar type.
 fn describe_scalar(scalar: Scalar) -> Term {
     let format = |it: FloatTy| {
         word(if it == FloatTy::Binary32 {
@@ -599,6 +621,8 @@ pub struct Trail {
 }
 
 impl Trail {
+    /// Creates a trail for walking implied bounds, allowing at most `items`' maximum number of
+    /// non-marker bounds to be visited across the whole walk.
     pub fn new(items: ClosedItems<'_>) -> Self {
         Trail {
             traits: Vec::new(),

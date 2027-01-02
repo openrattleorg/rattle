@@ -1,0 +1,164 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from PTXEmitted.ElementwiseCheck use Certificate, check
+use PTXEmitted.ElementwiseLaunch as FamilyLaunch
+use PTXEmitted.ElementwiseSchedule as Family
+use PTXEmitted.ElementwiseSecond as Second
+from PTXEmitted.ElementwiseState.Expr use input, sum
+from PTXEmitted.ElementwiseStep use Abi
+from PTXEmitted.ElementwiseVectorAdd use vector-abi
+from PTXEmitted.Emitted use Floats, Instr
+from PTXEmitted.Emitted.Instr use addF32, braUnless, cvtU64U32, ldF32, movSpecial, ret, setpLt32, stF32
+from PTXEmitted.Emitted.Special use ctaid
+use PTXEmitted.EmittedVectorAdd as Vector
+from PTXEmitted.EmittedVectorAdd use emitted-code
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use drop, set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.List.Memᴰ use head
+from std.Option use Option, bind, none, pbind, some
+from std.Path use refl, ◌≡◌
+
+abbrev second-abi : Abi
+second-abi = record {
+  pointer = λ slot. ltb slot 3;
+  float = λ _. false;
+  length-slot = 3;
+  private-bytes = Second.values-bytes;
+}
+
+abbrev second-result : Certificate
+second-result = record {
+  inputs = [ 0, 1 ];
+  output = record { pc = 20; slot = 2; expr = sum (sum (input 0) (input 1)) (input 0) };
+  active-turns = 22;
+  inactive-turns = 12;
+}
+
+pub vector-add-again-accepted : check second-abi Second.emitted-code ≡ some second-result
+unfolding bind pbind
+vector-add-again-accepted = refl
+
+-- Recompute the wide index just before calculating the store address.
+-- The insertion moves the return up by one instruction.
+abbrev recompute-store-index : Instr → List Instr
+recompute-store-index insn =
+    take 41 (set emitted-code 21 (braUnless 0 45)) ++ [ insn ] ++ drop 41 emitted-code
+
+abbrev recomputed-result : Certificate
+recomputed-result = record {
+  inputs = [ 0, 1 ];
+  output = record { pc = 44; slot = 2; expr = sum (input 0) (input 1) };
+  active-turns = 46;
+  inactive-turns = 23;
+}
+
+pub recomputed-index-accepted :
+    check vector-abi (recompute-store-index (cvtU64U32 8 5)) ≡ some recomputed-result
+unfolding bind pbind
+recomputed-index-accepted = refl
+
+pub store-uses-lane-only : check vector-abi (recompute-store-index (cvtU64U32 8 4)) ≡ none
+unfolding bind pbind
+store-uses-lane-only = refl
+
+pub reversed-guard : check vector-abi (set emitted-code 20 (setpLt32 0 0 5)) ≡ none
+unfolding bind pbind
+reversed-guard = refl
+
+pub repeated-write :
+    check vector-abi (take 44 (set emitted-code 21 (braUnless 0 45)) ++ [ stF32 22 2, ret ]) ≡ none
+unfolding bind pbind
+repeated-write = refl
+
+pub uninitialized-source : check vector-abi (set emitted-code 36 (addF32 2 0 2)) ≡ none
+unfolding bind pbind
+uninitialized-source = refl
+
+pub backward-jump : check vector-abi (set emitted-code 21 (braUnless 0 20)) ≡ none
+unfolding bind pbind
+backward-jump = refl
+
+-- Move the only guard past the store. Its operand stays initialized.
+pub store-before-guard :
+    check vector-abi (take 44 (set emitted-code 21 (movSpecial 1 ctaid)) ++ [ braUnless 0 45, ret ])
+    ≡ none
+unfolding bind pbind
+store-before-guard = refl
+
+-- The store goes to the first input. Both reads come before it.
+abbrev in-place-result : Certificate
+in-place-result = record {
+  inputs = [ 0, 1 ];
+  output = record { pc = 43; slot = 0; expr = sum (input 0) (input 1) };
+  active-turns = 45;
+  inactive-turns = 23;
+}
+
+pub input-is-output :
+    check vector-abi (set emitted-code 43 (stF32 12 2)) ≡ some in-place-result
+unfolding bind pbind
+input-is-output = refl
+
+-- One more read of the array after the store.
+pub read-after-store :
+    check vector-abi (take 44 (set emitted-code 21 (braUnless 0 45)) ++ [ ldF32 0 12, ret ]) ≡ none
+unfolding bind pbind
+read-after-store = refl
+
+pub vector-add-again-schedules :
+    {F : Type 0} (l : FamilyLaunch.Launch F) (floats : Floats F) (valid : ℕ → Bool)
+    (order : List Vector.Point)
+    → FamilyLaunch.InGrid order l
+    → l.blocks * l.threads ≤ 4294967296
+    → l.param32 3 < 4294967296
+    → Family.Aligned l second-abi second-result
+    → Family.Mapped l second-abi second-result valid
+    → Family.NoWrap l second-abi second-result
+    → Family.Separate l second-abi second-result
+    → Family.Scheduled l second-abi second-result floats Second.emitted-code valid order
+vector-add-again-schedules l floats =
+    Family.schedules-no-wrap l second-abi second-result floats Second.emitted-code
+      vector-add-again-accepted
+
+abbrev repeat : ℕ → List Vector.Point → List Vector.Point
+repeat zero points = []
+repeat (suc n) points = points ++ repeat n points
+
+abbrev numbers : Floats ℕ
+numbers = record { add = ◌+◌; mul = ◌*◌; param = λ _. 0 }
+
+abbrev same-input : FamilyLaunch.Launch ℕ
+same-input = record {
+  blocks = 1;
+  threads = 2;
+  param64 = λ k. cond (eqb k 2) 8 0;
+  param32 = λ _. 2;
+  memory = λ x. cond (eqb x 8) 7 (cond (eqb x 12) 7 x);
+}
+
+abbrev observed : Option (Vector.Config ℕ) → Option (ℕ × ℕ × ℕ)
+observed none = none
+observed (some final) = some (final.mem 8, final.mem 12, final.mem 16)
+
+-- Both outputs start as 7. So each thread has to store its sum.
+pub paused-thread-shared-input :
+    observed (
+      FamilyLaunch.run numbers Second.emitted-code second-abi same-input
+        (λ _. true)
+        ((0, 0) ∷ (repeat 22 [ (0, 1) ] ++ repeat 21 [ (0, 0) ]))
+        (Vector.start same-input.memory))
+    ≡ some (0, 12, 16)
+paused-thread-shared-input = refl
+
+abbrev overlaps : FamilyLaunch.Launch ℕ
+overlaps = record same-input { param64 = λ k. cond (eqb k 2) 4 0 }
+
+pub overlapping-cells : (FamilyLaunch.cell overlaps 2 0 ≡ 4) × (FamilyLaunch.cell overlaps 0 1 ≡ 4)
+overlapping-cells = (refl, refl)
+
+pub overlap-breaks-separation : Family.Separate overlaps second-abi second-result → ⊥
+overlap-breaks-separation separate = separate 0 (head refl) 0 1 omega omega omega refl

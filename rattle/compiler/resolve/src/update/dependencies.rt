@@ -3,21 +3,23 @@
 
 //! Applying a change in the dependencies' interfaces.
 
+use crate::definitions::index::listing_of;
 use crate::macros::known::KnownMacro;
 use crate::names::Binding;
 use crate::update::difference::{Difference, Place, missing_bindings};
 use crate::{Changes, Definitions, Interface};
 use base::ItemId;
 use expansion::SavedMacro;
+use std::collections::HashSet;
 use std::sync::Arc;
-use types::Item;
+use types::{Item, ItemKind};
 
 impl Definitions {
     /// `old` is what the crate resolved against, with no errors.
     ///
     /// If one of the crate's own headers might change, this changes nothing and returns `None`.
     pub fn update_dependencies(&mut self, old: &[Interface], new: &[Interface]) -> Option<Changes> {
-        if old.len() != new.len() {
+        if old.len() != new.len() || may_change_passing_on(self, old, new) {
             return None;
         }
 
@@ -51,6 +53,38 @@ impl Definitions {
             self.paths.push_unclaimed(path.as_str(), added);
         }
         (self.paths.claim_interface(new) && self.colliding_item().is_none()).then_some(())
+    }
+}
+
+/// Whether a trait gained or lost a method or a constant with the name of a method of this crate.
+///
+/// Which methods only pass a call on depends on how many traits have a member of that name.
+fn may_change_passing_on(definitions: &Definitions, old: &[Interface], new: &[Interface]) -> bool {
+    let mut names = HashSet::new();
+    for (before, after) in old.iter().zip(new.iter()) {
+        if before.is_shared_with(after) {
+            continue;
+        }
+        for &id in &different_items(before.items(), after.items()) {
+            let was = before.item(id).and_then(trait_member);
+            let is = after.item(id).and_then(trait_member);
+            if was != is {
+                names.extend(was);
+                names.extend(is);
+            }
+        }
+    }
+    !names.is_empty()
+        && definitions.items().added().iter().any(|it| {
+            matches!(it.kind(), ItemKind::Function(_)) && names.contains(&ItemId::root(it.name()))
+        })
+}
+
+/// The hash of its name, if it is a method or a constant of a trait.
+fn trait_member(item: &Item) -> Option<ItemId> {
+    match item.kind() {
+        ItemKind::Impl(_) => None,
+        _ => Some(listing_of(item)?.0),
     }
 }
 

@@ -4,7 +4,7 @@ Search engines ignore (or penalize) FAQ markup that isn't on the page, so
 every Question in the JSON-LD must be a visible question with the same
 answer text, and the other way round.
 
-Usage: site_faq.py [PAGE]   (default site/index.html)
+Usage: site_faq.py [PAGE]   (default site/faq/index.html, the page of questions)
 """
 import html
 import json
@@ -38,7 +38,7 @@ def problems(page):
 
 
 def main(argv):
-    rel = argv[0] if argv else "site/index.html"
+    rel = argv[0] if argv else "site/faq/index.html"
     bad = problems((ROOT / rel).read_text(encoding="utf-8"))
     for msg in bad:
         print(f"::error file={rel}::FAQ {msg}")

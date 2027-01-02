@@ -61,6 +61,7 @@ All four are infective, so a library that sets one anywhere in a root's closure 
 `emit` and `port` require `--out`, and `residue` and `prune` require `--root`.
 The folder above `--out SRC`, which is `--root`'s TREE, must hold the `antt-project.json` that names SRC as its library's `src`: `emit`, `port` and `prune` take the AnTT library's name from it, because every path that they write in a header begins with that name (`from cubical.Cubical.Foundations.Prelude use …`).
 They look for it first, so `port` tells of a missing file before it runs Agda.
+A symbolic link anywhere under `--out` (or `--root`'s `src`) is refused before anything there is written or removed.
 A hand-written override begins its `use` paths with that name too.
 `--header-note "TEXT"` is what each generated module says, under its first line and after the libraries' names, of how to regenerate it (default "Do not edit by hand: regenerate."); `port/cubical/regen.sh` passes the port's own sentence about regeneration, pruning and the residue tables.
 `--support MODULE` (default `Cubical.Core.Everything`) names the hand-written AnTT module that generated modules import the path types and interval fillers from; a library that uses none of them never imports it.

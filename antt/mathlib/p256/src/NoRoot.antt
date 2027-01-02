@@ -1,0 +1,220 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- x³ - 3x + b has no root modulo the prime of P-256, so no point of the curve has the y 0, and none has order 2.
+-- A root x would have x ^ p = x. Powers of x are computed as c₀ + c₁x + c₂x², with x³ = 3x - b, and `inverse` is a
+-- number of that kind whose product with x ^ p - x is 1.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Algebra.Group.Monoid use pow-mul, pow-succ, pow-two, pow-zero
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.Base.Notation use ◌≢◌
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Nat.Prime.Defs.Nat use Prime, Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+use mathlib.Prelude.Base as M
+from mathlib.Prelude.Base use Coded, 𝟘, 𝟙
+from mathlib.Solve.Omega use nat_arith
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from native.Bool use eqb
+from package.p256.Modulus use modulus, modulus-is_prime
+from package.p256.Primes use below_one, halves, same_mod
+from std.Bool use cond
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+mod Fact where
+  pub from mathlib.Basic.Logic.Basic.Fact use mk
+mod Nat where
+  pub from mathlib.Data.Nat.Cast.Basic.Nat use cast-mul
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-add, cast-one, cast-zero
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-eq-nat_cast_iff', nat_cast-mod, nat_cast_self
+  pub from mathlib.FieldTheory.Finite.Basic.ZMod use pow-card
+
+abbrev pub Terms : Type 0
+Terms = ℕ × ℕ × ℕ
+
+-- The product, with x³ = 3x + c.
+abbrev pub times : (p c : ℕ) → Terms → Terms → Terms
+times p c (a₀, a₁, a₂) (b₀, b₁, b₂) = ((a₀ * b₀ + c * (a₁ * b₂ + a₂ * b₁)) % p,
+    (a₀ * b₁ + a₁ * b₀ + 3 * (a₁ * b₂ + a₂ * b₁) + c * (a₂ * b₂)) % p,
+    (a₀ * b₂ + a₁ * b₁ + a₂ * b₀ + 3 * (a₂ * b₂)) % p)
+
+abbrev pub one : Terms
+one = (1, 0, 0)
+
+abbrev pub the_x : Terms
+the_x = (0, 1, 0)
+
+abbrev pub plus_one : ℕ → Terms → Terms
+plus_one p (a₀, a₁, a₂) = ((a₀ + 1) % p, a₁, a₂)
+
+-- s ^ e, by squaring; the first number bounds the steps.
+abbrev pub to_power : (p c : ℕ) → ℕ → Terms → ℕ → Terms
+to_power p c zero s e = one
+to_power p c (suc f) s e =
+    times p c (to_power p c f (times p c s s) (e / 2)) (cond (eqb (e % 2) 0) one s)
+
+mod _ {ℓ} {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ where
+  product_of : (k c x a₀ a₁ a₂ b₀ b₁ b₂ : R)
+      → x M.* (x M.* x) ≡ k M.* x M.+ c
+      → (a₀ M.* b₀ M.+ c M.* (a₁ M.* b₂ M.+ a₂ M.* b₁))
+          M.+ (a₀ M.* b₁ M.+ a₁ M.* b₀ M.+ k M.* (a₁ M.* b₂ M.+ a₂ M.* b₁) M.+ c M.* (a₂ M.* b₂))
+            M.* x
+          M.+ (a₀ M.* b₂ M.+ a₁ M.* b₁ M.+ a₂ M.* b₀ M.+ k M.* (a₂ M.* b₂)) M.* (x M.* x)
+        ≡ (a₀ M.+ a₁ M.* x M.+ a₂ M.* (x M.* x)) M.* (b₀ M.+ b₁ M.* x M.+ b₂ M.* (x M.* x))
+  product_of k c x a₀ a₁ a₂ b₀ b₁ b₂ h =
+      let q = a₁ M.* b₂ M.+ a₂ M.* b₁ M.+ a₂ M.* b₂ M.* x in
+      let whole =
+        (a₀ M.+ a₁ M.* x M.+ a₂ M.* (x M.* x)) M.* (b₀ M.+ b₁ M.* x M.+ b₂ M.* (x M.* x)) in
+      let apart : _ ≡ whole M.+ (k M.* x M.+ c) M.* q M.- x M.* (x M.* x) M.* q =
+        by_ring (reify terms) tt in
+      apart
+      ∙ ap (λ t. whole M.+ t M.* q M.- x M.* (x M.* x) M.* q) (sym h)
+      ∙ by_ring (reify terms) tt
+
+  power_twice : (y : R) (e : ℕ) → (y M.* y) M.^ e ≡ y M.^ (2 * e)
+  power_twice y e = ap (λ t. t M.^ e) (sym (pow-two y)) ∙ sym (pow-mul y 2 e)
+
+same_add : (m n : ℕ) → m + n ≡ m M.+ n
+same_add m n = omega nat_arith
+
+same_mul : (m n : ℕ) → m * n ≡ m M.* n
+same_mul m n = simp nat_arith
+
+mod _ (p c : ℕ) (x : ZMod p) where
+  -- The value at x.
+  abbrev pub at : Terms → ZMod p
+  at (a₀, a₁, a₂) = ℕ↑ a₀ M.+ ℕ↑ a₁ M.* x M.+ ℕ↑ a₂ M.* (x M.* x)
+
+  add_up : (m n : ℕ) → ℕ↑ {R = ZMod p} (m + n) ≡ ℕ↑ m M.+ ℕ↑ n
+  add_up m n = ap ℕ↑ (same_add m n) ∙ Nat.cast-add m n
+
+  multiply : (m n : ℕ) → ℕ↑ {R = ZMod p} (m * n) ≡ ℕ↑ m M.* ℕ↑ n
+  multiply m n = ap ℕ↑ (same_mul m n) ∙ Nat.cast-mul m n
+
+  reduce : (n : ℕ) → ℕ↑ {R = ZMod p} (n % p) ≡ ℕ↑ n
+  reduce n = ap ℕ↑ (same_mod n p) ∙ ZMod.nat_cast-mod n p
+
+  pub at-times :
+      x M.* (x M.* x) ≡ ℕ↑ 3 M.* x M.+ ℕ↑ c → (s t : Terms) → at (times p c s t) ≡ at s M.* at t
+  at-times h (a₀, a₁, a₂) (b₀, b₁, b₂) =
+      rw (reduce (a₀ * b₀ + c * (a₁ * b₂ + a₂ * b₁)),
+          reduce (a₀ * b₁ + a₁ * b₀ + 3 * (a₁ * b₂ + a₂ * b₁) + c * (a₂ * b₂)),
+          reduce (a₀ * b₂ + a₁ * b₁ + a₂ * b₀ + 3 * (a₂ * b₂)))
+        (simp (add_up, multiply)
+          (product_of (ℕ↑ 3) (ℕ↑ c) x (ℕ↑ a₀) (ℕ↑ a₁) (ℕ↑ a₂) (ℕ↑ b₀) (ℕ↑ b₁) (ℕ↑ b₂) h))
+
+  at-one : at one ≡ 𝟙
+  at-one = rw (Nat.cast-one, Nat.cast-zero) (by_ring (reify terms) tt)
+
+  at-x : at the_x ≡ x
+  at-x = rw (Nat.cast-one, Nat.cast-zero) (by_ring (reify terms) tt)
+
+  at-plus_one : (s : Terms) → at (plus_one p s) ≡ at s M.+ 𝟙
+  at-plus_one (a₀, a₁, a₂) =
+      rw (reduce (a₀ + 1), add_up a₀ 1, Nat.cast-one) (by_ring (reify terms) tt)
+
+  pub at-power :
+      x M.* (x M.* x) ≡ ℕ↑ 3 M.* x M.+ ℕ↑ c
+      → (f : ℕ) (s : Terms) (e : ℕ) → e < 2 N.^ f
+      → at (to_power p c f s e) ≡ at s M.^ e
+  at-power h zero s e l =
+      at-one ∙ sym (pow-zero (at s)) ∙ ap (λ t. at s M.^ t) (sym (below_one e l))
+  at-power h (suc f) s e l =
+      at-times h (to_power p c f (times p c s s) (e / 2)) (cond (eqb (e % 2) 0) one s)
+      ∙ ap (λ t. t M.* at (cond (eqb (e % 2) 0) one s))
+          (at-power h f (times p c s s) (e / 2) (halves f e l)
+            ∙ ap (λ t. t M.^ (e / 2)) (at-times h s s)
+            ∙ power_twice (at s) (e / 2))
+      ∙ last (e % 2) refl
+    where
+      last : (r : ℕ) → e % 2 ≡ r → at s M.^ (2 * (e / 2)) M.* at (cond (eqb r 0) one s) ≡ at s M.^ e
+      last zero z =
+          ap (λ t. at s M.^ (2 * (e / 2)) M.* t) at-one
+          ∙ by_ring (reify terms) tt
+          ∙ ap (λ t. at s M.^ t) even
+        where
+          even : 2 * (e / 2) ≡ e
+          even = omega
+      last (suc zero) z = sym (pow-succ (at s) (2 * (e / 2))) ∙ ap (λ t. at s M.^ t) odd
+        where
+          odd : suc (2 * (e / 2)) ≡ e
+          odd = omega
+      last (suc (suc r)) z = absurd omega
+
+pub no_root_by : (p c : ℕ) (inverse : Terms)
+    → Prime p
+    → p < 2 N.^ 256
+    → 1 M.% p ≡ 1
+    → 0 M.% p ≡ 0
+    → times p c inverse (to_power p c 256 the_x p) ≡ plus_one p (times p c inverse the_x)
+    → (x : ZMod p) → x M.* (x M.* x) ≢ ℕ↑ 3 M.* x M.+ ℕ↑ c
+no_root_by p c inverse hp small one_mod zero_mod known x h =
+    let instance prime : Fact (Primeᵖ p) = Fact.mk hp in
+    let v = at p c x (times p c inverse the_x) in
+    let fermat : at p c x (to_power p c 256 the_x p) ≡ at p c x the_x =
+      at-power p c x h 256 the_x p small
+      ∙ ap (λ t. t M.^ p) (at-x p c x)
+      ∙ ZMod.pow-card x
+      ∙ sym (at-x p c x) in
+    let same : v ≡ v M.+ 𝟙 =
+      at-times p c x h inverse the_x
+      ∙ ap (λ t. at p c x inverse M.* t) (sym fermat)
+      ∙ sym (at-times p c x h inverse (to_power p c 256 the_x p))
+      ∙ ap (at p c x) known
+      ∙ at-plus_one p c x (times p c inverse the_x) in
+    let nothing : ℕ↑ {R = ZMod p} 1 ≡ ℕ↑ 0 = Nat.cast-one ∙ cancel v same ∙ sym Nat.cast-zero in
+    absurd (differ (sym one_mod ∙ (ZMod.nat_cast-eq-nat_cast_iff' 1 0 p).0 nothing ∙ zero_mod))
+  where
+    cancel : (v : ZMod p) → v ≡ v M.+ 𝟙 → 𝟙 {α = ZMod p} ≡ 𝟘
+    cancel v e = by_ring (reify terms) tt ∙ ap (λ t. t M.- v) (sym e) ∙ by_ring (reify terms) tt
+
+    differ : ◌≡◌ {A = ℕ} 1 0 → ⊥
+    differ e = omega
+
+-- The b of the curve (FIPS 186-5, D.1.2.3), and p - b.
+abbrev pub b256 : ℕ
+b256 = 41058363725152142129326129780047268409114441015993725554835256314039467401291
+
+abbrev pub c256 : ℕ
+c256 = 74733725485204106633371317169360305120971702399296588640698374994827630452660
+
+b-and-c : b256 + c256 ≡ modulus
+b-and-c = refl
+
+inverse256 : Terms
+inverse256 = (76626890310466861426869089647039036757962535851890885406097439786770458211455,
+    74462945259064871768191128030512052509059297803194871526163573358218695456204,
+    34768139465301476436978405170953382516735956999154666452188405812258086013549)
+
+known256 :
+    times modulus c256 inverse256 (to_power modulus c256 256 the_x modulus)
+    ≡ plus_one modulus (times modulus c256 inverse256 the_x)
+unfolding inverse256
+known256 = refl
+
+no_root_c : (x : ZMod modulus) → x M.* (x M.* x) ≢ ℕ↑ 3 M.* x M.+ ℕ↑ c256
+no_root_c = no_root_by modulus c256 inverse256 modulus-is_prime omega refl refl known256
+
+-- In any ring, a root of x³ - 3x + b has x³ = 3x + c where b + c = 0.
+mod _ {ℓ} {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ where
+  other_side : (x k b c : R)
+      → b M.+ c ≡ 𝟘
+      → x M.* (x M.* x) M.- k M.* x M.+ b ≡ 𝟘
+      → x M.* (x M.* x) ≡ k M.* x M.+ c
+  other_side x k b c h r =
+      let apart : x M.* (x M.* x)
+          ≡ (x M.* (x M.* x) M.- k M.* x M.+ b) M.+ k M.* x M.+ c M.- (b M.+ c) =
+        by_ring (reify terms) tt in
+      apart
+      ∙ ap (λ t. t M.+ k M.* x M.+ c M.- (b M.+ c)) r
+      ∙ ap (λ t. 𝟘 M.+ k M.* x M.+ c M.- t) h
+      ∙ by_ring (reify terms) tt
+
+sum_is_zero : ℕ↑ {R = ZMod modulus} b256 M.+ ℕ↑ c256 ≡ 𝟘
+sum_is_zero = sym (add_up modulus c256 𝟘 b256 c256) ∙ ap ℕ↑ b-and-c ∙ ZMod.nat_cast_self modulus
+
+pub no_root : (x : ZMod modulus) → x M.* (x M.* x) M.- ℕ↑ 3 M.* x M.+ ℕ↑ b256 ≢ 𝟘
+no_root x r = no_root_c x (other_side x (ℕ↑ 3) (ℕ↑ b256) (ℕ↑ c256) sum_is_zero r)

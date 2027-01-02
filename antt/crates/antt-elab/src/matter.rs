@@ -1178,11 +1178,9 @@ impl Added {
                 members,
                 and_more,
             } => {
-                let text = |quoted: &Quoted| quoted.text().unwrap_or("…").to_string();
-                let members = members.iter().map(text).collect();
                 message.append(crate::elab::what_the_set_stands_for(
-                    &text(set),
-                    members,
+                    set.text().unwrap_or("…"),
+                    members.iter().map(|member| member.text().unwrap_or("…")),
                     *and_more,
                 ));
             }

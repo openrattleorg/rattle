@@ -1,0 +1,105 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `extract` and `expand` never stop the program: no HMAC here is ever near the longest message that it takes.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Ends {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+use Rattle.hkdf.crate.needs {𝓁} as needs
+from Rattle.core.specs.Traits.Clone use all_equal, same
+from Rattle.hmac.specs use Holds
+from Rattle.hmac.specs.Sizes use holds-sizes
+from native.List use length, length-append, length-take, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub extract-update-allowed : needs.extract-update-allowed-goal
+extract-update-allowed known bad =
+    let sizes = holds-sizes known.args.salt.now [] known.new-mac.ensures.value in
+    absurd (elim bad [
+      | inl full ↦ omega (full, sizes.0)
+      | inr long ↦ omega (long, sizes.1, known.ranges.ikm-length, known.wide_words.address_space)
+    ])
+
+pub extract-finish-allowed : needs.extract-finish-allowed-goal
+extract-finish-allowed known long =
+    let ikm = known.args.ikm.now in
+    let sizes = holds-sizes known.args.salt.now ikm (known.update.ensures.value known.args.salt.now [] known.new-mac.ensures.value) in
+    absurd (omega (long, sizes.1, known.ranges.ikm-length, known.wide_words.address_space))
+
+-- Each block of `expand` reads at most 32 bytes of the block before, `info`, which is a slice, and one byte.
+pub expand-update-allowed : needs.expand-update-allowed-goal
+expand-update-allowed known bad =
+    let same-mac : known.clone-mac.result ≡ known.new-base.result =
+      known.clone-mac.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+    let holds0 = subst
+      (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer.state m.outer.buf m.outer.len known.args.prk.now [])
+      (sym same-mac)
+      known.new-base.ensures.value in
+    let piece : length known.checked_subslice.result.now ≤ 32 =
+      rw known.checked_subslice.ensures.picks
+        (rw (length-take known.loop-i.previous_len known.loop-i.previous) (omega (known.ranges-loop-i.previous-length))) in
+    let sizes = holds-sizes known.args.prk.now [] holds0 in
+    absurd (elim bad [ inl full ↦ omega (full, sizes.0) | inr long ↦ omega (long, sizes.1, piece) ])
+
+pub expand-update-2-allowed : needs.expand-update-2-allowed-goal
+expand-update-2-allowed known bad =
+    let same-mac : known.clone-mac.result ≡ known.new-base.result =
+      known.clone-mac.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+    let holds0 = subst
+      (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer.state m.outer.buf m.outer.len known.args.prk.now [])
+      (sym same-mac)
+      known.new-base.ensures.value in
+    let piece : length known.checked_subslice.result.now ≤ 32 =
+      rw known.checked_subslice.ensures.picks
+        (rw (length-take known.loop-i.previous_len known.loop-i.previous) (omega (known.ranges-loop-i.previous-length))) in
+    let holds1 = known.update.ensures.value known.args.prk.now [] holds0 in
+    let sizes = holds-sizes known.args.prk.now known.checked_subslice.result.now holds1 in
+    absurd (elim bad [
+      | inl full ↦ omega (full, sizes.0)
+      | inr long ↦ omega (long, sizes.1, piece, known.ranges.info-length, known.wide_words.address_space)
+    ])
+
+pub expand-update-3-allowed : needs.expand-update-3-allowed-goal
+expand-update-3-allowed known bad =
+    let same-mac : known.clone-mac.result ≡ known.new-base.result =
+      known.clone-mac.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+    let holds0 = subst
+      (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer.state m.outer.buf m.outer.len known.args.prk.now [])
+      (sym same-mac)
+      known.new-base.ensures.value in
+    let piece : length known.checked_subslice.result.now ≤ 32 =
+      rw known.checked_subslice.ensures.picks
+        (rw (length-take known.loop-i.previous_len known.loop-i.previous) (omega (known.ranges-loop-i.previous-length))) in
+    let holds1 = known.update.ensures.value known.args.prk.now [] holds0 in
+    let holds2 = known.update-2.ensures.value known.args.prk.now known.checked_subslice.result.now holds1 in
+    let read2 = length-append known.checked_subslice.result.now known.args.info.now in
+    let sizes = holds-sizes known.args.prk.now (known.checked_subslice.result.now ++ known.args.info.now) holds2 in
+    absurd (elim bad [
+      | inl full ↦ omega (full, sizes.0)
+      | inr long ↦ omega (long, sizes.1, read2, piece, known.ranges.info-length, known.wide_words.address_space)
+    ])
+
+pub expand-finish-previous-allowed : needs.expand-finish-previous-allowed-goal
+expand-finish-previous-allowed known long =
+    let same-mac : known.clone-mac.result ≡ known.new-base.result =
+      known.clone-mac.ensures.value.1 (λ _ _ fields. fields.1 (all_equal same)) in
+    let holds0 = subst
+      (λ m. Holds m.inner.state m.inner.buf m.inner.len m.outer.state m.outer.buf m.outer.len known.args.prk.now [])
+      (sym same-mac)
+      known.new-base.ensures.value in
+    let piece : length known.checked_subslice.result.now ≤ 32 =
+      rw known.checked_subslice.ensures.picks
+        (rw (length-take known.loop-i.previous_len known.loop-i.previous) (omega (known.ranges-loop-i.previous-length))) in
+    let holds1 = known.update.ensures.value known.args.prk.now [] holds0 in
+    let holds2 = known.update-2.ensures.value known.args.prk.now known.checked_subslice.result.now holds1 in
+    let read2 = length-append known.checked_subslice.result.now known.args.info.now in
+    let read = known.checked_subslice.result.now ++ known.args.info.now in
+    let holds3 = known.update-3.ensures.value known.args.prk.now read holds2 in
+    let last = [ (known.in-Some.field-0.0 + 1) % (2 ^ 8) ] in
+    let sizes = holds-sizes known.args.prk.now (read ++ last) holds3 in
+    absurd (omega (long, sizes.1, length-append read last, read2, piece, known.ranges.info-length,
+      known.wide_words.address_space))

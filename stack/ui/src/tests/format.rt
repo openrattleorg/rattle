@@ -1,0 +1,220 @@
+//! The markup formatter: golden files, idempotence over every file that
+//! uses `markup!`, and markup it cannot read left alone.
+
+use crate::format::{Kind, WIDTH, format, tokenize};
+
+/// Every token but separating commas: what the macro sees.
+fn tokens(source: &str) -> Vec<&str> {
+    tokenize(source).into_iter().map(|t| t.text(source)).filter(|t| *t != ",").collect()
+}
+
+#[test]
+fn golden_files_format_to_their_expected_layout() {
+    let input = include_str!("golden/page.in.rt");
+    let wanted = include_str!("golden/page.out.rt");
+    let formatted = format(input);
+    assert_eq!(formatted.skipped, Vec::<usize>::new());
+    assert_eq!(formatted.text, wanted, "\n{}", formatted.text);
+    assert_eq!(tokens(input), tokens(wanted));
+    assert_eq!(format(wanted).text, wanted);
+}
+
+/// Every `.rt` and `.rs` file under `dir` that calls `markup!`.
+fn examples(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            examples(&path, found);
+        } else if path.extension().is_some_and(|e| e == "rt" || e == "rs")
+            && std::fs::read_to_string(&path).unwrap().contains("markup!(")
+        {
+            found.push(path);
+        }
+    }
+}
+
+#[test]
+fn formatting_every_example_twice_changes_nothing_and_keeps_its_tokens() {
+    // test.sh runs the tests from stack/, the folder of every crate.
+    let mut found = Vec::new();
+    examples(std::path::Path::new("."), &mut found);
+    assert!(found.len() >= 4, "only {found:?}");
+    for path in found {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let once = format(&source);
+        assert_eq!(once.skipped, Vec::<usize>::new(), "{}", path.display());
+        assert_eq!(tokens(&source), tokens(&once.text), "{}", path.display());
+        assert_eq!(format(&once.text).text, once.text, "{} is not stable", path.display());
+    }
+}
+
+#[test]
+fn markup_it_cannot_read_is_left_as_written() {
+    let source = "fn f() {\n    let a = markup!(div { else });\n    let b = \"markup!(p{  })\";\n    let c = r#\"markup!(p{\"x\"})\"#;\n    let d = '{';\n    let e = markup!(p{ \"x\" });\n}\n";
+    let formatted = format(source);
+    assert_eq!(formatted.skipped, [2]);
+    assert_eq!(formatted.text, source.replace("markup!(p{ \"x\" })", "markup!(p { \"x\" })"));
+    let kinds: Vec<Kind> = tokenize("'a 'b' b'c' r#type // x\n/* y /* z */ */ 1.5e-3").into_iter().map(|t| t.kind).collect();
+    assert_eq!(kinds, [Kind::Ident, Kind::Literal, Kind::Literal, Kind::Ident, Kind::Comment, Kind::Comment, Kind::Literal]);
+}
+
+#[test]
+fn skipped_lines_refer_to_the_input_even_when_formatting_adds_lines() {
+    let input = concat!(
+        "markup!(div { else }); markup!(div { else });\n",
+        "    markup!(ul { li{\"α\"} li{\"β\"} });\n",
+        "    markup!(div {\n        else\n    });\n",
+        "    markup!(p{\"end\"});\n",
+    );
+    let formatted = format(input);
+    assert_eq!(formatted.skipped, vec![1, 1, 3]);
+    let expected = input
+        .replace("ul { li{\"α\"} li{\"β\"} }", "ul {\n        li { \"α\" }\n        li { \"β\" }\n    }")
+        .replace("p{\"end\"}", "p { \"end\" }");
+    assert_eq!(formatted.text, expected);
+}
+
+#[test]
+fn text_beyond_ascii_is_read_whole_in_comments_strings_and_names() {
+    let source = "/* λ → ✓ */ fn é() { markup!(p{ \"día ✓\" }) } // ü\n";
+    let texts: Vec<&str> = tokenize(source).iter().map(|t| t.text(source)).collect();
+    assert_eq!(texts[..3], ["/* λ → ✓ */", "fn", "é"]);
+    assert_eq!(texts.last(), Some(&"// ü"));
+    assert_eq!(format(source).text, source.replace("p{ \"día ✓\" }", "p { \"día ✓\" }"));
+}
+
+#[test]
+fn markup_nested_past_the_limit_is_left_as_written() {
+    let nested = |n: usize| format!("fn f() {{ markup!({}{}) }}\n", "div { ".repeat(n), "}".repeat(n));
+    assert!(format(&nested(128)).skipped.is_empty());
+    for n in [129, 100_000] {
+        let source = nested(n);
+        let out = format(&source);
+        assert_eq!((out.text == source, out.skipped), (true, vec![1]), "{n}");
+    }
+}
+
+/// What is written inside `markup!( )`, laid out from the first column.
+fn laid_out(markup: &str) -> String {
+    let source = format!("markup!({markup})");
+    let formatted = format(&source);
+    assert_eq!(formatted.skipped, [], "{markup}");
+    assert_eq!(format(&formatted.text), formatted, "{markup} is not stable");
+    formatted.text
+}
+
+#[test]
+fn each_part_of_markup_has_its_layout() {
+    for (markup, wanted) in [
+        ("p{}", "markup!(p {})"),
+        ("p{id:\"a\"}", "markup!(p { id: \"a\" })"),
+        ("p{id:\"a\",,..rest,{x}}", "markup!(p { id: \"a\", ..rest, { x } })"),
+        ("div{p{b{\"x\"}}}", "markup!(div {\n    p { b { \"x\" } }\n})"),
+        ("p{\"a\",\"b\"}", "markup!(p {\n    \"a\"\n    \"b\"\n})"),
+        ("p{if a{}else{\"x\"}for b in c{}}", "markup!(p {\n    if a {} else { \"x\" }\n    for b in c {}\n})"),
+        ("p{match a{1=>{},2 if b=>{\"x\"}}}", "markup!(p {\n    match a {\n        1 => {}\n        2 if b => { \"x\" }\n    }\n})"),
+        ("p{// why\nid:\"a\",..rest,\"x\"}", "markup!(p {\n    // why\n    id: \"a\",\n    ..rest,\n    \"x\"\n})"),
+        ("p{/* why */id:\"a\"}", "markup!(p {\n    /* why */\n    id: \"a\",\n})"),
+        ("p{id:\"a\"// why\n}", "markup!(p { id: \"a\",\n    // why\n})"),
+        ("p{id:[1,\n2],{f(1,\n2)}}", "markup!(p {\n    id: [1,\n2],\n    { f(1,\n2) }\n})"),
+    ] {
+        assert_eq!(laid_out(markup), wanted, "{markup}");
+    }
+}
+
+#[test]
+fn a_line_comment_never_takes_the_brace_or_arrow_after_it() {
+    for body in ["{ x // why\n }", "if y // why\n { \"z\" }", "for a in b // why\n { \"z\" }",
+        "match y // why\n { _ => { \"z\" } }", "match y { _ // why\n => { \"z\" } }"]
+    {
+        let source = format!("fn a() {{\n    markup!(div {{ {body} }});\n}}\n");
+        let formatted = format(&source);
+        assert_eq!((formatted.text.as_str(), formatted.skipped), (source.as_str(), vec![2]), "{body}");
+    }
+    // Where no brace follows on its line, the comment stays and the markup is laid out.
+    let fine = format("fn a() { markup!(div { { /* why */ x /* too */ } }); }");
+    assert!(fine.skipped.is_empty() && fine.text.contains("{ /* why */ x /* too */ }"), "{}", fine.text);
+}
+
+#[test]
+fn a_quote_and_a_backslash_with_nothing_or_a_long_character_after_them_are_read() {
+    for source in ["'\\", "'\\é'", "b'\\", "'\\''", "'\\\\' x", "'\\é"] {
+        let tokens = tokenize(source);
+        assert_eq!(tokens.last().map(|t| t.end), Some(source.len()), "{source:?}");
+    }
+    assert_eq!(tokenize("'\\''").len(), 1);
+}
+
+#[test]
+fn a_line_is_broken_when_it_would_pass_the_width() {
+    let text = |count: usize| "a".repeat(count);
+    assert_eq!(WIDTH, 100);
+    // Twenty more columns: `markup!(p { id: "`, the closing quote and ` }`.
+    let line = format!("markup!(p {{ id: \"{}\" }})", text(80));
+    assert_eq!(line.len(), WIDTH + 1, "the bracket of the macro is not counted");
+    assert_eq!(laid_out(&format!("p{{id:\"{}\"}}", text(80))), line);
+    assert_eq!(laid_out(&format!("p{{id:\"{}\"}}", text(81))), format!("markup!(p {{\n    id: \"{}\",\n}})", text(81)));
+    // A child counts with the brace that closes after it.
+    assert_eq!(laid_out(&format!("p{{\"{}\"}}", text(84))), format!("markup!(p {{ \"{}\" }})", text(84)));
+    assert_eq!(laid_out(&format!("p{{\"{}\"}}", text(85))), format!("markup!(p {{\n    \"{}\"\n}})", text(85)));
+}
+
+#[test]
+fn what_is_no_markup_is_left_and_reported() {
+    for markup in [
+        "p{\"x\" id:\"a\"}",
+        "p{\"x\" ..rest}",
+        "p{id:}",
+        "p{..}",
+        "p{{}}",
+        "p{if{\"x\"}}",
+        "p{if a{id:\"x\"}}",
+        "p{if a{\"x\"}else if b{\"y\"}}",
+        "p{match a{1=>\"x\"}}",
+        "p{match a{=>{}}}",
+        "p{match a{/* c */1=>{}}}",
+        "p{} q{}",
+        "\"x\"",
+        "",
+    ] {
+        let source = format!("\n  markup!({markup});\nmarkup!(b{{}});");
+        let formatted = format(&source);
+        assert_eq!(formatted.skipped, [2], "{markup}");
+        assert_eq!(formatted.text, source.replace("b{}", "b {}"), "{markup}");
+    }
+    let macro_rule = "$crate::markup!(p{\"x\"})";
+    assert_eq!(format(macro_rule), crate::format::Formatted { text: macro_rule.to_string(), skipped: vec![] });
+}
+
+#[test]
+fn a_line_comment_never_swallows_what_the_layout_puts_after_it() {
+    for markup in ["p{{x // why\n}}", "p{if a // why\n{}}", "p{for a in b // why\n{}}", "p{match a // why\n{}}", "p{match a{1 // why\n=>{}}}"] {
+        let source = format!("markup!({markup})");
+        let formatted = format(&source);
+        assert_eq!((formatted.text.as_str(), &formatted.skipped[..]), (source.as_str(), &[1][..]));
+    }
+}
+
+#[test]
+fn a_file_that_is_still_being_written_is_left_as_it_is() {
+    for source in ["fn f() {\n    markup!(p {", "'\\", "'\\é'", "\"a\\", "b", "b'", "/* a /* b */", "r#\"a\"", "'", "1e"] {
+        let formatted = format(source);
+        assert_eq!(formatted.text, source);
+        assert_eq!(formatted.skipped.first(), source.contains("markup!").then_some(&2), "{source}");
+    }
+}
+
+#[test]
+fn each_token_is_read_to_its_end() {
+    let words = [
+        "'\\n'", "'\\''", "'\\\\'", "'\\u{41}'", "'é'", "b'\\n'", "b\"x\"", "c\"x\"", "\"a\\\"b\"", "br#\"a\"b\"#", "cr\"z\"",
+        "r##\"a\"#\"##", "0x1e", "-", "2", "1e+5", "1E-5", "1_0u8", "1.5", "a", ".", ".", "3", "::", "=>", "=", ">", "r#type",
+        "'static", "_x", "/*a*/", "b", "// end",
+    ];
+    let source = words.join(" ");
+    let read: Vec<&str> = tokenize(&source).iter().map(|t| t.text(&source)).collect();
+    assert_eq!(read, words);
+    let joined = "0x1e-2 1.max(0..3) a:::b";
+    let read: Vec<&str> = tokenize(joined).iter().map(|t| t.text(joined)).collect();
+    assert_eq!(read, ["0x1e", "-", "2", "1", ".", "max", "(", "0", ".", ".", "3", ")", "a", "::", ":", "b"]);
+}

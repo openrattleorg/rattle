@@ -1,0 +1,85 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Packed FP32 matrix products with the compiler's three-term kernel.
+
+use crate::{Buffer, Error, Gpu, Module};
+use gpu_core::{Arg, Dim3, Launch, MatmulShape};
+use std::ops::Range;
+
+/// The compiler-emitted kernel read by the PTX model.
+const PTX: &str = include_str!("matmul.ptx");
+
+impl Gpu {
+    /// Loads the built-in three-term matrix product for this CUDA context.
+    pub fn matmul3(&self) -> Result<Matmul3<'_>, Error> {
+        Ok(Matmul3(self.load(PTX)?))
+    }
+}
+
+/// A reusable packed FP32 matrix product with an inner dimension of three.
+pub struct Matmul3<'g>(Module<'g>);
+
+impl Matmul3<'_> {
+    /// Overwrites the output with the row-major product and waits for completion.
+    /// All three buffers must match the shape exactly and belong to this CUDA
+    /// context. Empty products do no driver work. A nonempty product can have at
+    /// most 1,024 columns.
+    pub fn multiply(
+        &self, shape: &MatmulShape, left: &Buffer<'_, f32>, right: &Buffer<'_, f32>, output: &mut Buffer<'_, f32>,
+    ) -> Result<(), Error> {
+        let gpu = self.0.gpu;
+        for context in [left.gpu.context, right.gpu.context, output.gpu.context] {
+            if context != gpu.context {
+                return Err(Error::WrongContext);
+            }
+        }
+
+        let [rows, columns] = shape.output().dimensions();
+        let empty = rows == 0 || columns == 0;
+        let left_len = shape.left().elements();
+        let right_len = shape.right().elements();
+        let output_len = shape.output().elements();
+        if !empty && [left_len, right_len, output_len].into_iter().any(|len| u32::try_from(len).is_err()) {
+            return Err(Error::TooLarge);
+        }
+        let left_bytes = left.matching(left_len)?;
+        let right_bytes = right.matching(right_len)?;
+        let output_bytes = output.matching(output_len)?;
+        if empty {
+            return Ok(());
+        }
+
+        // MatmulShape bounds both dimensions by i32::MAX.
+        let (rows, columns) = (rows as u32, columns as u32);
+        let launch = Launch { grid: Dim3::line(rows), block: Dim3::line(columns), shared_bytes: 0 };
+        launch.check()?;
+
+        let left_range = buffer_range(left, left_bytes)?;
+        let right_range = buffer_range(right, right_bytes)?;
+        let output_range = buffer_range(output, output_bytes)?;
+        let overlaps = |input: Range<u64>| input.start < output_range.end && output_range.start < input.end;
+        if overlaps(left_range) || overlaps(right_range) {
+            return Err(Error::OverlappingBuffers);
+        }
+
+        let arguments = [left.arg(), right.arg(), output.arg(), Arg::U32(rows), Arg::U32(columns)];
+        // SAFETY: the same-context allocations exactly fit the checked, aligned ranges.
+        // The output is disjoint from both inputs. One 1D block per row, with one
+        // thread per column, covers the product without wrapping any element index.
+        // The borrows last through the wait, even if start reports an error.
+        let started = unsafe { self.0.start("matmul", &launch, &arguments, std::ptr::null_mut()) };
+        let waited = gpu.synchronize();
+        started?;
+        waited
+    }
+}
+
+/// Checks the alignment and exclusive end of a nonempty FP32 device range.
+fn buffer_range(buffer: &Buffer<'_, f32>, bytes: usize) -> Result<Range<u64>, Error> {
+    if buffer.address % 4 != 0 {
+        return Err(Error::MisalignedBuffer);
+    }
+    let end = buffer.address.checked_add(bytes as u64).ok_or(Error::TooLarge)?;
+    Ok(buffer.address..end)
+}

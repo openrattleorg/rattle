@@ -39,14 +39,84 @@
 #    `extern "win64"` blocks of `os/windows/` declare, so a new declaration without its row in the list fails here.
 set -euo pipefail
 
+# std_windows.sh --on-windows BUILD WORK [--plant] is another use: it runs on a Windows machine, in the bash that comes
+# with git, and runs the programs of `std_windows/files/` and `std_windows/windows/`, which the rest of this script only
+# compiles. BUILD holds rattle.exe, rattle_host.dll and std/, as rattle/bootstrap/windows.sh writes them; WORK is a new
+# folder. rattle.exe builds each program, and it runs in an empty folder of its own. A program exits with the number of
+# its first check that failed, 0 if none, and names the check in a text file or on its output. A program that waits for
+# ever is ended after two minutes and counts as failed. --plant turns one check of descriptors around, so the run must
+# fail.
+if [[ ${1:-} == --on-windows ]]; then
+    shift
+    [[ $# == 2 || ($# == 3 && $3 == --plant) ]] ||
+        { echo "usage: std_windows.sh --on-windows BUILD WORK [--plant]" >&2; exit 2; }
+    sources=$(cd "$(dirname "$0")/std_windows" && pwd)
+    build=$(cd "$1" && pwd)
+    [[ ! -e $2 ]] || { echo "std_windows.sh: $2 is there already" >&2; exit 2; }
+    mkdir -p "$2/std"
+    work=$(cd "$2" && pwd)
+
+    libraries=core,os,access,heap,global,alloc,std
+    built=()
+    for crate in core os access heap global alloc std; do
+        cp "$build/std/$crate.interface" "$work/std/$crate.rti"
+        cp "$build/std/$crate.codegen-interface" "$work/std/$crate.rtc"
+        cp "$build/std/$crate.object" "$work/std/$crate.rto"
+        built+=("$crate=../std/$crate.rti")
+    done
+
+    programs=(files/calls files/public files/positional files/offsets files/stream_vectored files/metadata files/sockets
+        files/status files/control files/socketcalls files/descriptors
+        windows/net/calls windows/net/inherit windows/net/join windows/net/options windows/net/tcp windows/os_names)
+    [[ $# == 2 ]] || programs=(files/descriptors)
+
+    failed=()
+    for program in "${programs[@]}"; do
+        folder=$work/${program//\//-}
+        mkdir -p "$folder/empty"
+        if [[ -f $sources/$program.rt ]]; then
+            cp "$sources/$program.rt" "$folder/app.rt"
+        else
+            cat "$sources/$program.rtpart" "$sources/files/common.rtpart" > "$folder/app.rt"
+        fi
+        if [[ $# == 3 ]]; then
+            sed -i 's/r.check(1, "and has the same inode", /&!/' "$folder/app.rt"
+            grep -q '"and has the same inode", !' "$folder/app.rt" || { echo "std_windows.sh: the check to turn around is gone" >&2; exit 2; }
+        fi
+        if ! (cd "$folder" && "$build/rattle.exe" build --unproved --baseline --target x86_64-windows --library-crates "$libraries" \
+            --crate-name app --output app.exe "${built[@]}" "app=app.rt,$libraries") > "$folder/build.log" 2>&1; then
+            echo "FAIL $program does not build"
+            tail -n 20 "$folder/build.log"
+            failed+=("$program")
+            continue
+        fi
+        status=0
+        (cd "$folder/empty" && timeout 120 ../app.exe) > "$folder/output.log" 2>&1 || status=$?
+        if [[ $status == 0 ]]; then
+            echo "ok   $program"
+        else
+            echo "FAIL $program: exit code $status"
+            cat "$folder/output.log"
+            for report in calls public positional offsets stream metadata sockets status control socketcalls descriptors; do
+                [[ ! -f $folder/empty/$report.txt ]] || cat "$folder/empty/$report.txt"
+            done
+            failed+=("$program")
+        fi
+    done
+    echo "$((${#programs[@]} - ${#failed[@]})) of ${#programs[@]} programs passed"
+    [[ ${#failed[@]} == 0 ]]
+    exit
+fi
+
 rattle=$(realpath -s "$RATTLE")
 here=$(realpath -s "$(dirname "$0")")
 library=$here/../../library
 work=$1
+checker=$(realpath -s "${@: -1}")
 mkdir -p "$work"
 cd "$work"
 
-python3 -B "$here/../../compiler/backend/windows/check/windows_imports.py" --check "$here/../.."
+"$checker" --check "$here/../.."
 
 crates=(core global os access heap alloc std)
 list=$(IFS=,; echo "${crates[*]}")
@@ -249,7 +319,8 @@ if app linux program app.rt 2> errors; then
 fi
 grep -q 'windows' errors || { echo "the error for a Linux program that uses std::os::windows does not name it"; cat errors; exit 1; }
 
-# The programs that run on Windows (`std_windows/files/`) compile for it. Nothing here runs them.
+# The programs that run on Windows (`std_windows/files/`) compile for it. They run on Windows,
+# with --on-windows.
 for program in calls public positional offsets stream_vectored status control socketcalls descriptors metadata; do
     rm -rf "program-$program"
     mkdir "program-$program"

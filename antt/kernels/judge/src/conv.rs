@@ -298,6 +298,8 @@ pub struct State<'h> {
     pub trees: (u64, u64),
     /// what `clauses` found, and under `*` how far `holds_under` reads a long face
     pub clauses: Pairs,
+    /// how many more formers `equivalent` may look at in this task, to find the same operands on both sides
+    pub cof_factor_probe_left: u32,
     /// of record types, whether they were seen to have one element; types that were not cheap
     units: Pairs,
     /// fields of calls that were met applied: the application's place, or ⊥ once they have been tried as functions
@@ -355,6 +357,7 @@ impl State<'_> {
             self.equal.taken = 0;
         }
         (self.grounding, self.trees) = (false, (0, 0));
+        self.cof_factor_probe_left = 4096;
         self.types_to_make.clear();
         self.types_to_make.shrink_to(FEW);
         self.goals.clear();

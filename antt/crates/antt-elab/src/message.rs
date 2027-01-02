@@ -59,8 +59,6 @@ pub enum Notion {
 impl Notion {
     /// one line that imports
     pub const IMPORT_LINE: Notion = Notion::ImportLine { plural: false };
-    /// lines that import
-    pub const IMPORT_LINES: Notion = Notion::ImportLine { plural: true };
 
     /// antt's own words for it.
     pub fn words(self) -> &'static str {

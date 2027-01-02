@@ -1,5 +1,7 @@
 # Replay A64 instructions and functions
 
+`inputs.py` generates cases independently for the hardware harness; its extend/shift rule is a deliberate copy of the model's `extendReg`.
+
 From `arm64-model/`, on any host with the pinned Lean toolchain:
 
 ```sh

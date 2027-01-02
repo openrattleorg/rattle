@@ -280,6 +280,7 @@ class Bot(unittest.TestCase):
                 queue_entries=lambda: seen["order"].append("queue") or [entry(n, by_bot=by_bot) for n in waiting], time=mock.DEFAULT,
                 gh_pages=lambda path: [{"filename": "antt/x.rs"}], dispatch_main_gates=dispatch,
                 say=lambda number, text, mark=B.MARK: seen["said"].append((mark, text)),
+                tell_holds=lambda: None,
                 subprocess=mock.Mock(run=run, CalledProcessError=subprocess.CalledProcessError)), \
                 mock.patch.object(B.G, "is_reconcile", lambda facts: False), \
                 mock.patch.object(B.G, "judge", judge):

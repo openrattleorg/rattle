@@ -1,0 +1,749 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Snowflake, through its SQL API: each statement is one request, signed in with the key pair of a user.
+
+use crate::client::{decoded, safe_address, word};
+use crate::load::{Loaded, Row, Stopped};
+use crate::redshift::{is_plain, number, refusal};
+use crate::value::{is_name, object, string, utc, Column, Type, Value};
+use crate::Error;
+use ::client::request::Request;
+use ::client::{Options, Response, Roots};
+use aws::base64;
+use crypto::rsa::{Hash, PublicKey};
+use crypto::rsa_sign::PrivateKey;
+use google_storage::{Token, Tokens};
+use json::Value as Json;
+use session::base64url;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How long a token lasts, in seconds. The service takes none that is older than an hour.
+const LASTS: u64 = 3500;
+/// A token is dated this many seconds back, for a service whose clock is a little behind.
+const BEHIND: u64 = 10;
+/// The largest part of an answer, also after it was unpacked.
+const MOST_ANSWER: usize = 64 << 20;
+
+/// One account, for a user with a key pair.
+pub struct Snowflake {
+    address: String,
+    /// The user's tokens, which are signed here.
+    tokens: Tokens,
+    options: Options,
+    /// The fields that each statement is sent with.
+    place: Vec<(&'static str, String)>,
+    most_rows: usize,
+    most_bytes: usize,
+    wait: Duration,
+}
+
+impl Snowflake {
+    /// The account is `ORGANIZATION-ACCOUNT`, and `key` is the text of the user's private RSA key (PEM), not encrypted.
+    /// The user has to know its public half: `ALTER USER .. SET RSA_PUBLIC_KEY`.
+    pub fn new(account: &str, user: &str, key: &str, roots: Arc<Roots>) -> Result<Snowflake, Error> {
+        Snowflake::at(&address(account), account, user, key, roots)
+    }
+
+    /// The same at another address: that of a private link over `https`, or a server on this machine.
+    pub fn at(address: &str, account: &str, user: &str, key: &str, roots: Arc<Roots>) -> Result<Snowflake, Error> {
+        let known = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        if account.len() > 63 || !account.starts_with(|c: char| c.is_ascii_alphabetic()) || !account.bytes().all(known) {
+            return Err(Error::BadName("an account is named ORGANIZATION-ACCOUNT"));
+        }
+        if !is_plain(user, 255) {
+            return Err(Error::BadName("not the name of a user"));
+        }
+        let address = safe_address(address)?;
+        let key = tls::pem::rsa_key(key).map_err(|why| Error::NoToken(google_storage::Error::BadKeyFile(why.to_string())))?;
+        let name = format!("{account}.{user}").to_uppercase();
+        let tokens = Tokens::new(move || {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let now = now.map_err(|_| google_storage::Error::NoToken("this machine's clock is before 1970".into()))?;
+            Ok((Token::new(&signed(&key, &name, now.as_secs())?)?, Duration::from_secs(LASTS - BEHIND)))
+        });
+        Ok(Snowflake {
+            address,
+            tokens,
+            // The service answers after 45 seconds at the latest, if only that the statement runs still.
+            options: Options { timeout: Duration::from_secs(75), max_body: MOST_ANSWER, tls: Some(roots), ..Options::default() },
+            place: Vec::new(),
+            most_rows: 100,
+            most_bytes: 1_000_000,
+            wait: Duration::from_secs(60),
+        })
+    }
+
+    /// Statements run in this database, instead of the user's own. Its name is as the service keeps it: `SHOP` for one
+    /// that was made as `shop` without quotes. The same holds for the next two.
+    pub fn in_database(self, name: &str) -> Result<Snowflake, Error> {
+        self.in_place("database", name)
+    }
+
+    /// The warehouse that does the work, and is billed for it.
+    pub fn with_warehouse(self, name: &str) -> Result<Snowflake, Error> {
+        self.in_place("warehouse", name)
+    }
+
+    /// The role whose rights are used.
+    pub fn as_role(self, name: &str) -> Result<Snowflake, Error> {
+        self.in_place("role", name)
+    }
+
+    /// Sets what the service uses where the SQL names none.
+    fn in_place(mut self, field: &'static str, name: &str) -> Result<Snowflake, Error> {
+        if !is_plain(name, 255) {
+            return Err(Error::BadName("not the name of a database, a warehouse or a role"));
+        }
+        self.place.retain(|(known, _)| *known != field);
+        self.place.push((field, name.to_string()));
+        Ok(self)
+    }
+
+    /// The largest statement of a load, instead of 100 rows and 1 000 000 bytes of SQL and values.
+    pub fn in_batches_of(mut self, rows: usize, bytes: usize) -> Snowflake {
+        self.most_rows = rows;
+        self.most_bytes = bytes;
+        self
+    }
+
+    /// How long to wait for each statement of a load, instead of a minute.
+    pub fn wait(mut self, time: Duration) -> Snowflake {
+        self.wait = time;
+        self
+    }
+
+    /// Runs the statement and waits for its end. Its session is in UTC.
+    ///
+    /// After `Connection`, `Unreadable`, `StillRunning` and `Service` with 408 or from 500 on, a statement that changes rows
+    /// may have done so, or do so later: nothing is sent a second time here.
+    pub fn query(&self, statement: &Statement) -> Result<Answer<'_>, Error> {
+        match self.run(statement.sql, statement.bindings()?, statement.wait) {
+            Ok(End::Done(first)) => Answer::new(self, &first),
+            Ok(End::Failed { id, .. }) => Err(Error::Failed(id)),
+            Err(broken) => Err(broken.error),
+        }
+    }
+
+    /// Puts the rows into the table. Rows that follow each other and have the same columns, with values of the same
+    /// types, go together in one `INSERT`. All names are as the service keeps them.
+    ///
+    /// A bad row stops no other: a statement that fails is sent again in halves until the bad row is alone, which is
+    /// then in `refused` with its place in `rows`. If the service takes none of the several rows of a statement, the load
+    /// ends after it with `Failed`, since the table or a right may be missing. `Stopped` says from where to go on.
+    pub fn load(&self, schema: &str, table: &str, rows: &[Row]) -> Result<Loaded, Stopped> {
+        let mut loaded = Loaded::default();
+        if !is_name(schema, 255) || !is_name(table, 255) {
+            return Err(loaded.stop(0, 0, Error::BadName("not the name of a schema or a table")));
+        }
+        let into = format!("INSERT INTO \"{schema}\".\"{table}\" (");
+        let mut batch = Batch::default();
+        for (place, row) in rows.iter().enumerate() {
+            let insert = match Insert::new(place, row, self.most_bytes.saturating_sub(into.len())) {
+                Ok(insert) => insert,
+                Err(reason) => {
+                    loaded.refused.push(refusal(place, reason));
+                    continue;
+                }
+            };
+            let full = batch.rows.len() >= self.most_rows || into.len() + batch.size + insert.size > self.most_bytes;
+            if full || !batch.is_like(&insert) {
+                self.insert(&into, std::mem::take(&mut batch).rows, &mut loaded)?;
+            }
+            batch.push(insert);
+        }
+        self.insert(&into, batch.rows, &mut loaded)?;
+        loaded.refused.sort_by_key(|refused| refused.row);
+        Ok(loaded)
+    }
+
+    /// One statement, and again in halves for as long as it fails.
+    fn insert(&self, into: &str, rows: Vec<Insert>, loaded: &mut Loaded) -> Result<(), Stopped> {
+        let (before, several, end) = (loaded.inserted, rows.len() > 1, rows.last().map_or(0, |last| last.place + 1));
+        let mut failed = String::new();
+        // The last one is the next to go, so that the rows before it are settled.
+        let mut parts = vec![rows];
+        while let Some(mut rows) = parts.pop() {
+            let (Some(first), Some(last)) = (rows.first(), rows.last()) else { continue };
+            let (next, many) = (first.place, last.place + 1 - first.place);
+            let (sql, bindings) = written(into, &rows);
+            match self.run(&sql, bindings, self.wait) {
+                Ok(End::Done(answer)) => {
+                    // The service says how many it put there, if it does say so.
+                    if !matches!(changed(&answer), Ok(count) if count.is_none_or(|count| count == rows.len() as u64)) {
+                        return Err(loaded.stop(next, many, Error::Unreadable));
+                    }
+                    loaded.inserted += rows.len();
+                }
+                // Nothing of a statement that failed is in the table.
+                Ok(End::Failed { id, code, state }) => {
+                    failed = id;
+                    // Class 42 of the SQL standard is about names, rights and the text of the statement, which are the
+                    // same for each of these rows.
+                    if rows.len() == 1 || state.starts_with("42") {
+                        let reason = if code.is_empty() { "failed" } else { &code };
+                        loaded.refused.extend(rows.iter().map(|row| refusal(row.place, reason)));
+                    } else {
+                        let rest = rows.split_off(rows.len() / 2);
+                        parts.push(rest);
+                        parts.push(rows);
+                    }
+                }
+                Err(broken) => return Err(loaded.stop(next, if broken.unknown { many } else { 0 }, broken.error)),
+            }
+        }
+        if several && loaded.inserted == before {
+            return Err(loaded.stop(end, 0, Error::Failed(failed)));
+        }
+        Ok(())
+    }
+
+    /// Sends a statement once, and asks for its end for as long as `wait`.
+    fn run(&self, sql: &str, bindings: Vec<Json>, wait: Duration) -> Result<End, Broken> {
+        let start = Instant::now();
+        let mut fields = vec![("statement", string(sql))];
+        if !bindings.is_empty() {
+            let numbered = bindings.into_iter().enumerate().map(|(number, value)| ((number + 1).to_string(), value));
+            fields.push(("bindings", Json::Object(numbered.collect())));
+        }
+        fields.extend(self.place.iter().map(|(field, name)| (*field, string(name))));
+        // Without it, a time without a zone would mean what the account or the user is set to.
+        fields.push(("parameters", object(vec![("timezone", string("UTC"))])));
+        let (status, answer) = self.send("", Some(&json::encode(&object(fields)))).map_err(|error| {
+            let unknown = matches!(error, Error::Connection(_) | Error::Unreadable | Error::Service(408 | 500.., _));
+            Broken { error, unknown }
+        })?;
+        if status != 202 {
+            return ended(status, answer);
+        }
+        // It is there now, so that no error from here on says that it did nothing.
+        let broken = |error| Broken { error, unknown: true };
+        let id = handle(&answer).ok_or(broken(Error::Unreadable))?;
+        let mut pause = Duration::from_millis(100);
+        loop {
+            let left = wait.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(broken(Error::StillRunning));
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_secs(2));
+            match self.send(&format!("/{id}"), None) {
+                // 429: asked too often.
+                Ok((202, _)) | Err(Error::Service(429, _)) => {}
+                Ok((_, answer)) if handle(&answer).as_ref() != Some(&id) => return Err(broken(Error::Unreadable)),
+                Ok((status, answer)) => return ended(status, answer),
+                Err(error) => return Err(broken(error)),
+            }
+        }
+    }
+
+    /// Sends `body`, or asks for what is there if there is none. Gives the answers that are about a statement.
+    ///
+    /// Only a request whose token was refused goes out a second time: the service did nothing with it.
+    fn send(&self, path: &str, body: Option<&str>) -> Result<(u16, Json), Error> {
+        let url = format!("{}/api/v2/statements{path}", self.address);
+        for _ in 0..2 {
+            let token = self.tokens.get().map_err(Error::NoToken)?;
+            let request = match body {
+                Some(body) => Request::new("POST", &url)
+                    .and_then(|r| r.header("Content-Type", "application/json"))
+                    .map(|r| r.body(body.as_bytes())),
+                None => Request::new("GET", &url),
+            };
+            let request = request
+                .and_then(|r| r.header("Accept", "application/json"))
+                .and_then(|r| r.header("User-Agent", "open-rattle-warehouse/1"))
+                .and_then(|r| r.header("X-Snowflake-Authorization-Token-Type", "KEYPAIR_JWT"))
+                .and_then(|r| r.header("Authorization", &token.header()))
+                .map_err(Error::Connection)?;
+            let response = ::client::send(&request, &self.options).map_err(Error::Connection)?;
+            match response.status {
+                status @ (200 | 202 | 422) => return Ok((status, unpacked(&response).ok_or(Error::Unreadable)?)),
+                401 => self.tokens.forget(&token),
+                403 => return Err(Error::Forbidden),
+                404 => return Err(Error::NotFound),
+                status => return Err(Error::Service(status, code(unpacked(&response).as_ref()))),
+            }
+        }
+        Err(Error::TokenRefused)
+    }
+}
+
+/// The address of an account. No host name has an underscore, and the service takes a hyphen for it.
+pub(crate) fn address(account: &str) -> String {
+    format!("https://{}.snowflakecomputing.com", account.to_ascii_lowercase().replace('_', "-"))
+}
+
+/// How a statement ended.
+enum End {
+    Done(Json),
+    /// The service's names for the statement and for what was wrong, and the class and kind of that in SQL.
+    Failed { id: String, code: String, state: String },
+}
+
+/// Why the end of a statement is not known, or why it did not start.
+struct Broken {
+    error: Error,
+    /// The statement may have run, or run later.
+    unknown: bool,
+}
+
+/// What an answer says about a statement: done, failed, or nothing that can be trusted.
+fn ended(status: u16, answer: Json) -> Result<End, Broken> {
+    let code = code(Some(&answer));
+    match (status, handle(&answer)) {
+        (200, Some(_)) => Ok(End::Done(answer)),
+        (422, Some(id)) => Ok(End::Failed { id, code, state: word(answer.get("sqlState")) }),
+        (422, None) => Err(Broken { error: Error::Service(status, code), unknown: false }),
+        _ => Err(Broken { error: Error::Unreadable, unknown: true }),
+    }
+}
+
+/// The service's name for a statement. It becomes a part of an address.
+fn handle(answer: &Json) -> Option<String> {
+    let id = answer.get("statementHandle")?.as_str()?;
+    let known = id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    ((1..=64).contains(&id.len()) && known).then(|| id.to_string())
+}
+
+/// The number that the service gives its answer.
+fn code(answer: Option<&Json>) -> String {
+    word(answer.and_then(|answer| answer.get("code")))
+}
+
+/// The service packs all parts of an answer but the first.
+fn unpacked(response: &Response) -> Option<Json> {
+    match response.header("Content-Encoding") {
+        None => decoded(&response.body),
+        Some(coding) if coding.eq_ignore_ascii_case("gzip") => decoded(&compress::gunzip(&response.body, MOST_ANSWER).ok()?),
+        Some(_) => None,
+    }
+}
+
+/// The token (a JWT) that says who asks, at `now` in seconds since 1970. Whoever has it is that user for an hour.
+pub(crate) fn signed(key: &PrivateKey, name: &str, now: u64) -> Result<String, google_storage::Error> {
+    let from = now.saturating_sub(BEHIND);
+    let claims = object(vec![
+        ("iss", string(&format!("{name}.SHA256:{}", fingerprint(key.public_key())))),
+        ("sub", string(name)),
+        ("iat", Json::Number(from as f64)),
+        ("exp", Json::Number(from.saturating_add(LASTS) as f64)),
+    ]);
+    let text = [r#"{"alg":"RS256","typ":"JWT"}"#, &json::encode(&claims)].map(|part| base64url::encode(part.as_bytes())).join(".");
+    let signature = key.sign_pkcs1_v15(Hash::Sha256, text.as_bytes());
+    let signature = signature.map_err(|_| google_storage::Error::NoToken("the key could not sign".into()))?;
+    Ok(format!("{text}.{}", base64url::encode(&signature)))
+}
+
+/// Of the key as a `SubjectPublicKeyInfo` (RFC 5280), which is what `DESCRIBE USER` shows as `RSA_PUBLIC_KEY_FP`.
+fn fingerprint(key: &PublicKey) -> String {
+    /// `rsaEncryption` with its empty parameters (RFC 3279).
+    const RSA: [u8; 15] = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
+    let (modulus, exponent) = key.components();
+    let numbers = [integer(&modulus), integer(&exponent)].concat();
+    let bits = [vec![0], der(0x30, &numbers)].concat();
+    base64::encode(&crypto::sha256(&der(0x30, &[RSA.to_vec(), der(0x03, &bits)].concat())))
+}
+
+/// A number above zero, which has a zero byte in front where its first bit would say that it is below.
+fn integer(number: &[u8]) -> Vec<u8> {
+    let sign: &[u8] = if number.first().is_some_and(|&b| b >= 0x80) { &[0] } else { &[] };
+    der(0x02, &[sign, number].concat())
+}
+
+/// A part of DER, with its length in the shortest form.
+fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+    let length: Vec<u8> = body.len().to_be_bytes().into_iter().skip_while(|&b| b == 0).collect();
+    let mut part = vec![tag];
+    if body.len() >= 0x80 {
+        part.push(0x80 | length.len() as u8);
+    }
+    part.extend(length);
+    part.extend(body);
+    part
+}
+
+/// A statement in the SQL of Snowflake, and what it needs.
+pub struct Statement {
+    sql: &'static str,
+    values: Vec<Value>,
+    wait: Duration,
+}
+
+impl Statement {
+    /// The SQL is a part of the program: text that is put together while it runs does not compile here. What changes
+    /// stands in it as `?`, and comes with `with`.
+    pub fn new(sql: &'static str) -> Statement {
+        Statement { sql, values: Vec::new(), wait: Duration::from_secs(60) }
+    }
+
+    /// The value of the next `?`.
+    pub fn with(mut self, value: Value) -> Statement {
+        self.values.push(value);
+        self
+    }
+
+    /// How long to wait for the statement to end, instead of a minute. It is asked once more when that time
+    /// is over, and like any request this one may take as long as the connection allows.
+    pub fn wait(mut self, time: Duration) -> Statement {
+        self.wait = time;
+        self
+    }
+
+    /// The values of the statement in the form of the service.
+    fn bindings(&self) -> Result<Vec<Json>, Error> {
+        let one = |value: &Value| match bound(value) {
+            Ok((kind, text)) => Ok(binding(kind, &text)),
+            Err("null") => Err(Error::BadParameter("a parameter is not null: write IS NULL in the SQL")),
+            Err("outOfRange") => Err(Error::BadParameter("a timestamp is of the years 1 to 9999")),
+            Err(_) => Err(Error::BadParameter("a parameter of this service is a single value, and not JSON")),
+        };
+        self.values.iter().map(one).collect()
+    }
+}
+
+/// The answer to a statement that has ended. Its rows come part by part.
+pub struct Answer<'a> {
+    snowflake: &'a Snowflake,
+    id: String,
+    columns: Vec<Column>,
+    changed: Option<u64>,
+    /// How many rows each part has.
+    parts: Vec<u64>,
+    /// The first part, which came with the columns.
+    first: Option<Vec<Vec<Value>>>,
+    /// The number of the next part.
+    next: usize,
+}
+
+impl Answer<'_> {
+    /// The answer whose first part is `first`. Nothing if only a piece of it is there.
+    fn new<'a>(snowflake: &'a Snowflake, first: &Json) -> Result<Answer<'a>, Error> {
+        // The answer was too large, and only a piece of it is there.
+        if code(Some(first)) == "391908" {
+            return Err(Error::Incomplete);
+        }
+        let about = first.get("resultSetMetaData").ok_or(Error::Unreadable)?;
+        let total = number(about, "numRows")?.ok_or(Error::Unreadable)?;
+        let parts = match about.get("partitionInfo") {
+            Some(Json::Array(parts)) if !parts.is_empty() => {
+                let rows = |part: &Json| number(part, "rowCount")?.ok_or(Error::Unreadable);
+                parts.iter().map(rows).collect::<Result<Vec<u64>, _>>()?
+            }
+            Some(Json::Array(_)) | None => vec![total],
+            Some(_) => return Err(Error::Unreadable),
+        };
+        if parts.iter().try_fold(0u64, |sum, rows| sum.checked_add(*rows)) != Some(total) {
+            return Err(Error::Incomplete);
+        }
+        let mut answer = Answer {
+            snowflake,
+            id: handle(first).ok_or(Error::Unreadable)?,
+            columns: columns(about).ok_or(Error::Unreadable)?,
+            changed: changed(first)?,
+            parts,
+            first: None,
+            next: 0,
+        };
+        answer.first = answer.take(first)?.filter(|rows| !rows.is_empty());
+        Ok(answer)
+    }
+
+    /// The columns of the answer, in the order of the cells.
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// How many rows all parts have together.
+    pub fn total(&self) -> u64 {
+        self.parts.iter().sum()
+    }
+
+    /// How many rows the statement put in, changed or deleted, if the service says so. Such a statement has an answer
+    /// with these numbers as well.
+    pub fn changed(&self) -> Option<u64> {
+        self.changed
+    }
+
+    /// The rows of the next part, each with a value for each column, or `None` after the last one. The service decides
+    /// how many there are in one.
+    ///
+    /// After an error the same part can be asked for again. `Incomplete` means that rows are missing or too many: what
+    /// was read so far is not the answer.
+    pub fn next_page(&mut self) -> Result<Option<Vec<Vec<Value>>>, Error> {
+        if let Some(rows) = self.first.take() {
+            return Ok(Some(rows));
+        }
+        if self.next >= self.parts.len() {
+            return Ok(None);
+        }
+        match self.snowflake.send(&format!("/{}?partition={}", self.id, self.next), None)? {
+            (200, part) => self.take(&part),
+            (202, _) => Err(Error::Unreadable),
+            (status, answer) => Err(Error::Service(status, code(Some(&answer)))),
+        }
+    }
+
+    /// The rows of the next part, from the answer that has them. Changes nothing if they cannot be read.
+    fn take(&mut self, part: &Json) -> Result<Option<Vec<Vec<Value>>>, Error> {
+        let Some(Json::Array(rows)) = part.get("data") else { return Err(Error::Unreadable) };
+        if self.parts.get(self.next) != Some(&(rows.len() as u64)) {
+            return Err(Error::Incomplete);
+        }
+        let rows = rows.iter().map(|row| cells(&self.columns, row)).collect::<Result<Vec<_>, _>>()?;
+        self.next += 1;
+        Ok(Some(rows))
+    }
+}
+
+/// One row on its way.
+struct Insert {
+    /// Its place in what the caller gave.
+    place: usize,
+    /// The names of its columns, in quotes.
+    columns: String,
+    /// The type and the text of each value, or `None` for null.
+    cells: Vec<Option<(&'static str, String)>>,
+    /// At most its bytes in a request, without the names.
+    size: usize,
+}
+
+impl Insert {
+    /// Only names that were looked at stand in the SQL. The error is the reason in one word.
+    fn new(place: usize, row: &Row, most: usize) -> Result<Insert, &'static str> {
+        if row.id.is_some() {
+            return Err("idNotKept");
+        }
+        if row.columns.is_empty() {
+            return Err("noColumns");
+        }
+        let (mut names, mut cells) = (Vec::new(), Vec::new());
+        for (name, value) in &row.columns {
+            if !is_name(name, 255) {
+                return Err("badColumnName");
+            }
+            // In quotes, `Name` is another column than `name`.
+            let name = format!("\"{name}\"");
+            if names.contains(&name) {
+                return Err("repeatedColumn");
+            }
+            names.push(name);
+            cells.push(match value {
+                Value::Null => None,
+                value => Some(bound(value)?),
+            });
+        }
+        let columns = names.join(", ");
+        // `(` and `), `, then `NULL, ` or `?, ` and `"1234567":{..},` for each value.
+        let size = |cell: &Option<(&str, String)>| cell.as_ref().map_or(6, |(kind, text)| 14 + json::encode(&binding(kind, text)).len());
+        let size = 4 + cells.iter().map(size).sum::<usize>();
+        if columns.len() + VALUES.len() + size > most { Err("tooLarge") } else { Ok(Insert { place, columns, cells, size }) }
+    }
+}
+
+const VALUES: &str = ") VALUES ";
+
+/// Rows for one statement.
+#[derive(Default)]
+struct Batch {
+    rows: Vec<Insert>,
+    /// The type of each column, for those that have had a value.
+    kinds: Vec<Option<&'static str>>,
+    size: usize,
+}
+
+impl Batch {
+    /// The service takes the type of a column from the first row. A text that looks like a number would lose its zeros
+    /// in front, and nobody would be told.
+    fn is_like(&self, insert: &Insert) -> bool {
+        let Some(first) = self.rows.first() else { return true };
+        let same = |(kind, cell): (&Option<&str>, &Option<(&str, String)>)| match (kind, cell) {
+            (Some(kind), Some((other, _))) => kind == other,
+            _ => true,
+        };
+        first.columns == insert.columns && self.kinds.iter().zip(&insert.cells).all(same)
+    }
+
+    /// Puts one more row in the statement.
+    fn push(&mut self, insert: Insert) {
+        if self.rows.is_empty() {
+            self.size = insert.columns.len() + VALUES.len();
+            self.kinds = vec![None; insert.cells.len()];
+        }
+        for (kind, cell) in self.kinds.iter_mut().zip(&insert.cells) {
+            *kind = kind.or(cell.as_ref().map(|(kind, _)| *kind));
+        }
+        self.size += insert.size;
+        self.rows.push(insert);
+    }
+}
+
+/// The statement that puts these rows into the table, and its values.
+fn written(into: &str, rows: &[Insert]) -> (String, Vec<Json>) {
+    let mut bindings = Vec::new();
+    let mut lines = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut places = Vec::with_capacity(row.cells.len());
+        for cell in &row.cells {
+            places.push(if cell.is_some() { "?" } else { "NULL" });
+            bindings.extend(cell.as_ref().map(|(kind, text)| binding(kind, text)));
+        }
+        lines.push(format!("({})", places.join(", ")));
+    }
+    let columns = rows.first().map_or("", |row| &row.columns);
+    (format!("{into}{columns}{VALUES}{}", lines.join(", ")), bindings)
+}
+
+/// One value beside the SQL.
+fn binding(kind: &str, text: &str) -> Json {
+    object(vec![("type", string(kind)), ("value", string(text))])
+}
+
+/// The type and the text of a value beside the SQL. The error is the reason in one word.
+fn bound(value: &Value) -> Result<(&'static str, String), &'static str> {
+    let text = || value.text().ok_or("outOfRange");
+    Ok(match value {
+        Value::Null => return Err("null"),
+        // As text, JSON would arrive as a piece of text and nobody would be told.
+        Value::Json(_) | Value::Array(..) | Value::Record(_) | Value::Other(_) => return Err("unknownType"),
+        Value::Bool(_) => ("BOOLEAN", text()?),
+        Value::Int(_) => ("FIXED", text()?),
+        Value::Float(number) if number.is_infinite() => ("REAL", if *number > 0.0 { "inf" } else { "-inf" }.to_string()),
+        Value::Float(_) => ("REAL", text()?),
+        Value::Bytes(bytes) => ("BINARY", bytes.iter().map(|b| format!("{b:02X}")).collect()),
+        // In nanoseconds, if the year is one that the service has.
+        Value::Timestamp(micros) => ("TIMESTAMP_LTZ", text().map(|_| (i128::from(*micros) * 1000).to_string())?),
+        // The service has no type for decimal numbers here: it reads them from text, and dates and times as well.
+        Value::Text(_) | Value::Numeric(_) | Value::BigNumeric(_) | Value::Date(_) | Value::Time(_) | Value::DateTime(_) => {
+            ("TEXT", text()?)
+        }
+    })
+}
+
+/// How many rows a statement changed, if the service says so. Its documentation has two places for that.
+fn changed(answer: &Json) -> Result<Option<u64>, Error> {
+    let about = answer.get("resultSetMetaData").and_then(|about| about.get("stats"));
+    let Some(stats) = answer.get("stats").or(about).filter(|stats| **stats != Json::Null) else { return Ok(None) };
+    let mut sum = None;
+    for name in ["numRowsInserted", "numRowsUpdated", "numRowsDeleted"] {
+        if let Some(count) = number(stats, name)? {
+            sum = Some(count.saturating_add(sum.unwrap_or(0)));
+        }
+    }
+    Ok(sum)
+}
+
+/// The columns that the service names.
+fn columns(about: &Json) -> Option<Vec<Column>> {
+    let Json::Array(columns) = about.get("rowType")? else { return None };
+    let one = |column: &Json| {
+        let kind = kind(&column.get("type")?.as_str()?.to_ascii_lowercase(), column.get("scale").and_then(Json::as_f64));
+        Some(Column { name: column.get("name")?.as_str()?.to_string(), kind, list: false, fields: Vec::new() })
+    };
+    columns.iter().map(one).collect()
+}
+
+/// The type that the service calls `name`; a number with no digits behind the point is whole.
+fn kind(name: &str, scale: Option<f64>) -> Type {
+    match name {
+        "fixed" if scale == Some(0.0) => Type::Int,
+        "fixed" | "decfloat" => Type::Numeric,
+        "real" => Type::Float,
+        "text" => Type::Text,
+        "binary" => Type::Bytes,
+        "boolean" => Type::Bool,
+        "date" => Type::Date,
+        "time" => Type::Time,
+        "timestamp_ntz" => Type::DateTime,
+        "timestamp_ltz" | "timestamp_tz" => Type::Timestamp,
+        "variant" | "object" | "array" => Type::Json,
+        _ => Type::Other,
+    }
+}
+
+/// One row of an answer.
+fn cells(columns: &[Column], row: &Json) -> Result<Vec<Value>, Error> {
+    let Json::Array(cells) = row else { return Err(Error::Unreadable) };
+    if cells.len() != columns.len() {
+        return Err(Error::Unreadable);
+    }
+    columns.iter().zip(cells).map(|(column, cell)| read(column.kind, cell)).collect()
+}
+
+/// A cell, which is a text of any type, or null.
+fn read(kind: Type, cell: &Json) -> Result<Value, Error> {
+    if *cell == Json::Null {
+        return Ok(Value::Null);
+    }
+    let text = cell.as_str().ok_or(Error::Unreadable)?;
+    let owned = || text.to_string();
+    let value = match kind {
+        Type::Int => match text.parse() {
+            Ok(number) => Some(Value::Int(number)),
+            // A column of the type `INT` can hold 38 digits.
+            Err(_) if digits(text.strip_prefix('-').unwrap_or(text)) => return Err(Error::Inexact),
+            Err(_) => None,
+        },
+        Type::Float => text.parse().ok().map(Value::Float),
+        Type::Bool => text.parse().ok().map(Value::Bool),
+        Type::Bytes => from_hex(text).map(Value::Bytes),
+        Type::Date => date(text).map(Value::Date),
+        Type::Time => time(text).map(Value::Time),
+        Type::DateTime => moment(text).and_then(|(seconds, nanos)| utc(seconds, nanos)).map(|time| Value::DateTime(time.replace('Z', ""))),
+        Type::Timestamp => {
+            // A zone of its own stands behind the time, which is in UTC all the same.
+            let (time, zone) = text.split_once(' ').unwrap_or((text, "0"));
+            let (seconds, nanos) = moment(time).filter(|_| digits(zone)).ok_or(Error::Unreadable)?;
+            if !nanos.is_multiple_of(1000) {
+                return Err(Error::Inexact);
+            }
+            let micros = seconds.checked_mul(1_000_000).and_then(|micros| micros.checked_add(i64::from(nanos / 1000)));
+            micros.map(Value::Timestamp)
+        }
+        Type::Text => Some(Value::Text(owned())),
+        Type::Numeric => Some(Value::Numeric(owned())),
+        Type::Json => Some(Value::Json(owned())),
+        _ => Some(Value::Other(owned())),
+    };
+    value.ok_or(Error::Unreadable)
+}
+
+/// Whether `text` is nothing but digits.
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Days since 1970.
+fn date(text: &str) -> Option<String> {
+    let days: i64 = text.parse().ok()?;
+    utc(days.checked_mul(86_400)?, 0)?.split_once('T').map(|(date, _)| date.to_string())
+}
+
+/// Seconds since midnight.
+fn time(text: &str) -> Option<String> {
+    let (seconds, nanos) = moment(text).filter(|(seconds, _)| (0..86_400).contains(seconds))?;
+    utc(seconds, nanos)?.split_once('T').map(|(_, time)| time.replace('Z', ""))
+}
+
+/// `1616173619.000000000`: seconds since 1970 as a decimal number, in whole seconds and the nanoseconds after those.
+///
+/// The documentation shows a number without a point as well, and calls it nanoseconds: what it is cannot be told, so it
+/// is none.
+fn moment(text: &str) -> Option<(i64, u32)> {
+    let (whole, fraction) = text.split_once('.')?;
+    if !digits(whole.strip_prefix('-').unwrap_or(whole)) || !digits(fraction) || fraction.len() > 9 {
+        return None;
+    }
+    let (seconds, nanos): (i64, u32) = (whole.parse().ok()?, format!("{fraction:0<9}").parse().ok()?);
+    if whole.starts_with('-') && nanos > 0 { Some((seconds.checked_sub(1)?, 1_000_000_000 - nanos)) } else { Some((seconds, nanos)) }
+}
+
+/// The bytes that `text` writes in hexadecimal.
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digit = |b: &u8| char::from(*b).to_digit(16).and_then(|digit| u8::try_from(digit).ok());
+    let pairs = text.as_bytes().chunks(2);
+    pairs.map(|pair| if let [high, low] = pair { Some(digit(high)? * 16 + digit(low)?) } else { None }).collect()
+}

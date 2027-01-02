@@ -96,19 +96,25 @@ pub fn call(plan: &Plan, callee: Option<ItemId>) -> Option<Code> {
 }
 
 /// C calls this, and it calls a Rattle function. For an `extern "win64"` export, `shim` calls this.
-pub fn entry(plan: &Plan, function: ItemId) -> Option<Code> {
+/// If `enters`, `enter` readies the thread first. The caller of an import that we export ourselves is on
+/// such a thread.
+pub fn entry(plan: &Plan, function: ItemId, enters: bool) -> Option<Code> {
     let mut adapter = Adapter::new(plan, Direction::FromC);
     adapter.save_arguments();
     if let Abi::Win64 = plan.abi {
         // `enter` returns to the caller of the code that it calls, and `rsp` has moved since this
         // was called, so it is called and returns here, where `rsp` is put back.
         adapter.steps.push(Step::LoadContinuation);
-        adapter.refer(Call, crate::enter().symbol());
+        if enters {
+            adapter.refer(Call, crate::enter().symbol());
+        } else {
+            adapter.emit(CallIndirect(R11));
+        }
         adapter.emit(Alu(Add, Rsp, Imm(EARLY_FRAME)));
         adapter.emit(Ret);
         adapter.steps.push(Step::Continue);
         adapter.emit(Alu(Add, R10, Imm(EARLY_FRAME + 8)));
-    } else {
+    } else if enters {
         adapter.emit(Relative(LoadAddress(R11), JUMP_BYTES));
         adapter.refer(Jump, crate::enter().symbol());
     }

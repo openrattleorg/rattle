@@ -12,9 +12,10 @@ from Prim.Native.Nat use
     bit_and, bit_or, bit_xor, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use Rattle.flat.crate.needs {𝓁} as goal
 from Rattle.flat.specs.Lemmas.Fine.Adding use
-    any_side, makes_after, makes_by, makes_nothing, makes_of_three, may_follow
+    any_side, makes_after, makes_by, makes_nothing, makes_of_three, may_follow, side_stays
 from Rattle.flat.specs.Lemmas.Fine.Parts use
-    compares_as_asked, extended_word, inserted_words, shifted_word, source_word, under_extend
+    adds_words, compares_as_asked, compares_words, extended_word, inserted_words, shifted_word,
+    source_word, under_extend
 from Rattle.flat.specs.Lemmas.Folds.Converting use
     extend_is_no_float, low_in_itself, low_in_source, same_reading
 from Rattle.flat.specs.Lemmas.Folds.Extracting use
@@ -22,7 +23,8 @@ from Rattle.flat.specs.Lemmas.Folds.Extracting use
     inserts_everything, inserts_nothing, inside_insert, is_its_bits, moves_down, pushes_insert,
     puts_back, source_is_there, through_extend, through_shift
 from Rattle.flat.specs.Lemmas.Folds.Keeping use
-    Pushed, computes_last, in_program, is_constant, keeps_then, same_kind
+    Pushed, computes_last, has_after, in_program, is_constant, keeps_then, same_kind
+from Rattle.flat.specs.Lemmas.Folds.Overflowing use adds_there, tests_carry
 from Rattle.flat.specs.Lemmas.Folds.Testing use pushes_answer, tests_as_it_is
 from Rattle.flat.specs.Parts use as_asked, unmoved, unwrapped
 from Rattle.flat.specs.View use program_of
@@ -87,15 +89,66 @@ fold-bytes-bytes_around-returns known = elim known.if-is_top.branch [
           refl))
 ]
 
-pub fold-bytes-compare-returns-clause-meaning : goal.fold-bytes-compare-returns-clause-meaning-goal
-fold-bytes-compare-returns-clause-meaning known = λ has has_right.
-    let tests =
-      known.settled.ensures.meaning _ _ _ _ (known.test_or_answer-folded.ensures.meaning has has_right) in
-    let pushed : Pushed known.args.b.old known.args.b.new known.settled.result known.push.result =
+pub fold-bytes-compare-returns-in-Some-clause-meaning :
+    goal.fold-bytes-compare-returns-in-Some-clause-meaning-goal
+fold-bytes-compare-returns-in-Some-clause-meaning known = λ has has_right.
+    let old = known.args.b.old in
+    let sum = known.in-Some.field-0 in
+    let tells = rw known.in-Some.is at known.unsigned.ensures.meaning in
+    let there =
+      adds_there old known.args.condition known.args.width known.args.left known.args.right sum
+        (has, has_right) tells in
+    let (adds, _) = known.alu-sum.ensures.meaning there.0 there.1 in
+    let pushed : Pushed known.borrow-alu.new known.args.b.new known.op.result known.push.result =
       record {
         value = known.push.ensures.value;
         pushes = known.push.ensures.pushes;
         keeps = known.push.ensures.keeps;
+      } in
+    let still = has_after known.args.left adds has in
+    let ((keeps, yields), made) =
+      computes_last pushed known.args.left still (inl (rw known.op.ensures.value))
+        (pushes_answer (in_program pushed) (has_any _ known.args.left still)
+          (rw known.op.ensures.value (inr refl, refl))
+          (rw known.op.ensures.value
+            (tests_as_it_is (program_of known.borrow-alu.new) sum.condition known.args.width
+              known.alu-sum.result sum.by))) in
+    ((keeps_then old known.borrow-alu.new known.args.b.new adds.0 keeps,
+        tests_carry old known.args.condition known.args.width known.args.left known.args.right sum
+          (has, has_right) tells known.alu-sum.result adds.1 yields),
+      made)
+
+pub fold-bytes-compare-returns-in-Some-clause-fine :
+    goal.fold-bytes-compare-returns-in-Some-clause-fine-goal
+fold-bytes-compare-returns-in-Some-clause-fine known = λ fine are.
+    let sum = known.in-Some.field-0 in
+    let tells = rw known.in-Some.is at known.unsigned.ensures.meaning in
+    let (words, small, wide) =
+      adds_words known.args.b.old fine known.args.condition known.args.width known.args.left
+        known.args.right sum are tells in
+    let (makes, side) = known.alu-sum.ensures.fine fine (words, (refl, wide)) in
+    let (may, _, _) =
+      compares_words known.borrow-alu.new makes.are_fine known.args.width sum.condition
+        known.alu-sum.result sum.by (side, side_stays makes words.1) (small, grind_qf only wide)
+        λ byte. absurd (omega only (byte, tells.is_wide)) in
+    let pushed : Pushed known.borrow-alu.new known.args.b.new _ known.push.result = record {
+      value = known.push.ensures.value;
+      pushes = rw known.op.ensures.value at known.push.ensures.pushes;
+      keeps = known.push.ensures.keeps;
+    } in
+    makes_after makes
+      (makes_by pushed makes.are_fine may false (λ never. cc only never) (inl refl) refl)
+
+pub fold-bytes-compare-returns-clause-meaning : goal.fold-bytes-compare-returns-clause-meaning-goal
+fold-bytes-compare-returns-clause-meaning known = λ has has_right.
+    let tests =
+      known.settled.ensures.meaning _ _ _ _
+        (known.test_or_answer-folded.ensures.meaning has has_right) in
+    let pushed : Pushed known.args.b.old known.args.b.new known.settled.result known.push-2.result =
+      record {
+        value = known.push-2.ensures.value;
+        pushes = known.push-2.ensures.pushes;
+        keeps = known.push-2.ensures.keeps;
       } in
     computes_last pushed known.args.left has
       (elim tests.kind [ inl constant ↦ inr (inl constant.0) | inr test ↦ inl (rw test.0) ])
@@ -107,11 +160,11 @@ pub fold-bytes-compare-returns-clause-fine : goal.fold-bytes-compare-returns-cla
 fold-bytes-compare-returns-clause-fine known = λ fine are.
     let (may, kind, class) =
       known.settled.ensures.fine fine (known.test_or_answer-folded.ensures.fine fine are) in
-    let pushed : Pushed known.args.b.old known.args.b.new known.settled.result known.push.result =
+    let pushed : Pushed known.args.b.old known.args.b.new known.settled.result known.push-2.result =
       record {
-        value = known.push.ensures.value;
-        pushes = known.push.ensures.pushes;
-        keeps = known.push.ensures.keeps;
+        value = known.push-2.ensures.value;
+        pushes = known.push-2.ensures.pushes;
+        keeps = known.push-2.ensures.keeps;
       } in
     makes_by pushed fine may false (grind_qf only kind)
       (elim kind [ inl compares ↦ inl (rw compares) | inr constant ↦ inr (inl constant) ])

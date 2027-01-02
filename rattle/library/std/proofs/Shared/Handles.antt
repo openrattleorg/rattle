@@ -1,0 +1,304 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Making a pointer that has an allocator's handle beside its address, taking one apart, and looking through
+-- a `&` to one. `Laws` says what a kind of pointer has to show.
+from RattleGenerated.Prelude use ThisTarget
+mod Handles {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use
+    end_nest, kept, nest_kept, nest_part, start_nest
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Trait {𝓁} use life_below, place_bytes, value_kept
+from Rattle.core.specs.Unsafe.Allocator.Trait use Members, life_of, place_at, value_in as fvalue_in
+from Rattle.core.specs.Unsafe.Memory use bytes_at, size_of
+from Rattle.std.specs.Collections.Ring use position
+from Rattle.std.specs.Owners.Handles {𝓁} use handle_to, pointer_meaning
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Quantifiers use exists
+from RattleAssertions.Shares use half
+from RattleDescriptions.DataType {𝓁} use fixed_in, parameter_in, variance_at, without_mark
+from RattleDescriptions.Heads use TypeHead, Variance, covariant, unvarying
+from RattleGenerated.Logic.Members {𝓁} use kept_members
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, Mut, field_names, name_at
+from RattleOwnership.Formula {𝓁} use Definition, Formula, by_value, fpoints
+from RattleOwnership.Formula.Forms {𝓁} use flent_place
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use defining, mean, own, place, shared
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use
+    Name, Subtype, a_function, a_witness, arg_1, args, concrete_of, datum, fixed, item, sub_args,
+    sub_fixed, sub_nothing
+from RattleOwnership.Observations.Observing use observed
+from RattleOwnership.Place {𝓁} use lent_points
+from RattleOwnership.Proofs.Lifetime use ⊑_trans
+from RattleOwnership.References use mut, reference
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Setting {𝓁} use Defines, included
+from RattleOwnership.Stored.World {𝓁} use world, ◌⇛◌
+from RattleOwnership.Tokens use Token, halved
+from RattleOwnership.Values use IsVariant, field_pointer, pointer_of
+from RattleSep.Obtaining use learn
+from RattleSep.Place {𝓁} use field_share
+from RattleSep.Places.Fields {𝓁} use lent_in, lent_out
+from RattleSep.Places.Laws {𝓁} use lent_read, points_place
+from RattleSep.Script {𝓁} use both_twice
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, applied, comm, first, itself, mono, same, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Alive {𝓁} use alive_join, alive_split
+from RattleTypes.Builtin.Mutable {𝓁} use only_part, opened_mut
+from RattleTypes.Builtin.Shared {𝓁} use both_included, some_twice
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Name {𝓁} use same_concrete
+from RattleTypes.Rules.Borrows {𝓁} use
+    borrow_open, end_lending, fracture, fractured_included, fractured_twice, lend_part, opened,
+    start_lending
+from RattleTypes.Rules.Ownership {𝓁} use
+    Shares, look, pack, share, shared_included, shared_subtype, shared_twice, subtype, unpack
+from RattleTypes.Setting {𝓁} use borrow
+from RattleTypes.Tracking {𝓁} use follows_ends
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌≡◌
+use Rattle.core.contracts {𝓁} as core_contracts
+
+abbrev pub OwnOf : Type (𝓁 + 1)
+OwnOf =
+    Declarations → Members {𝓁} → (T A : Name) → (handle value : Model) → Pointer → Formula
+
+abbrev pub ViewOf : Type (𝓁 + 1)
+ViewOf =
+    Declarations → Members {𝓁} → (T A : Name) → (handle : Model) → Lifetime → (value : Model) → Pointer → Formula
+
+-- As the compiler names it.
+abbrev pub handle_arguments : (Self : Concrete) → Members {𝓁} → (T A : Name) → Name
+handle_arguments Self X T A =
+    args (fixed (field_names [ datum (a_witness Self) ]))
+      (field_names [ T, A, fixed (kept_members [ datum (a_function X.heap), X.Extra ]) ])
+
+-- Each pointer is covariant in both its types.
+abbrev pub pointer_variances : List Variance
+pointer_variances = [ covariant, covariant, unvarying ]
+
+abbrev pub as_pointer : OwnOf → ViewOf → Declarations → (arguments : Name) → Definition
+as_pointer Own View D a =
+    let parameter : ℕ → Name = λ position.
+      without_mark (variance_at pointer_variances position) (name_at (arg_1 a) position) in
+    let kept = core_contracts.alloc-allocator-Allocator-kept_in Model (parameter 2) in
+    let X : Members {𝓁} = record { heap = kept.heap; Extra = kept.Extra } in
+    pointer_meaning ⦃D = D⦄ (fixed_in a).self (parameter 1)
+      (Own D X (parameter 0) (parameter 1))
+      (View D X (parameter 0) (parameter 1))
+
+for_subtypes {ℓ} : (Law : Name → Type ℓ) (Self : Concrete) (X : Members {𝓁}) (T A : Name)
+    → ((U B : Name) → Subtype U T → Subtype B A → Law (handle_arguments Self X U B))
+    → (b : Name) → Subtype b (handle_arguments Self X T A)
+    → Law b
+for_subtypes _ _ _ _ _ each _
+      (sub_args sub_fixed (sub_args s (sub_args t (sub_args sub_fixed sub_nothing)))) =
+    each _ _ s t
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  pub record Laws (Own : OwnOf) (View : ViewOf) : Type (𝓁 + 2) where
+    pub defined : (X : Members {𝓁}) (T A : Name) (a m : Model) (p : Pointer)
+        → mean (Own S.declarations X T A a m p) ⊢ defining (Own S.declarations X T A a m p)
+    pub below : {U B : Name} (X : Members {𝓁}) (T A : Name) (a m : Model) (p : Pointer)
+        → Subtype U T
+        → Subtype B A
+        → mean (Own S.declarations X U B a m p) ⊢ mean (Own S.declarations X T A a m p)
+    -- While a pointer is lent, Lent is lent on, Kept waits for it, and Seen is for whoever looks.
+    pub Choice : Type 0
+    pub Lent : Choice → Formula
+    pub Kept : (X : Members {𝓁}) (T A : Name) (a m : Model) (p : Pointer) → Choice → Assertion
+    pub Seen : (X : Members {𝓁}) (T A : Name) (a m : Model) (p : Pointer) → Choice → Assertion
+    pub apart : (G : Assertion) (X : Members {𝓁}) (T A : Name) (a m : Model) (p : Pointer) (σ : Token)
+        → σ.lifetime ⊑ life_of A
+        → Update
+            (world G)
+            (mean (Own S.declarations X T A a m p) ∗ alive σ)
+            (exists λ z. mean (Lent z) ∗ Kept X T A a m p z ∗ Seen X T A a m p z ∗ alive σ)
+    pub together : (X : Members {𝓁}) (T A : Name) (a m : Model) (p : Pointer) (z : Choice)
+        → mean (Lent z) ∗ Kept X T A a m p z ⊢ mean (Own S.declarations X T A a m p)
+    pub seen :
+        (G : Assertion) (β : Lifetime) (X : Members {𝓁}) (T A : Name) (a m : Model) (p : Pointer)
+        (z : Choice)
+        → Update
+            (world G)
+            (borrow β (Lent z) ∗ Seen X T A a m p z)
+            (mean (View S.declarations X T A a β m p))
+    pub twice : (β : Lifetime) (X : Members {𝓁}) (T A : Name) (a m : Model) (p : Pointer)
+        → mean (View S.declarations X T A a β m p) ⊢ mean (View S.declarations X T A a β m p) ∗ mean (View S.declarations X T A a β m p)
+    pub shortens :
+        {U B : Name} (κ β : Lifetime) (X : Members {𝓁}) (T A : Name) (a m : Model) (p : Pointer)
+        → Subtype U T
+        → Subtype B A
+        → included κ β ∗ mean (View S.declarations X U B a β m p) ⊢ mean (View S.declarations X T A a κ m p)
+
+  mod _ {id : ℕ} {Own : OwnOf} {View : ViewOf} (laws : Laws Own View)
+      (it : Defines id (as_pointer Own View S.declarations)) (Self : Concrete)
+      (X : Members {𝓁}) where
+    abbrev pub Handle : (T A : Name) → Name
+    Handle T A = item Self id (handle_arguments Self X T A)
+
+    abbrev pub handle_meaning : (T A : Name) → Definition
+    handle_meaning T A = pointer_meaning Self A (Own S.declarations X T A) (View S.declarations X T A)
+
+    pub handle_in : (T A : Name) (a m : Model) (p : Pointer) (alloc : Value)
+        → own A a alloc ∗ mean (Own S.declarations X T A a m p) ⊢ own (Handle T A) m (handle_to Self p alloc)
+    handle_in T A a m p alloc =
+        choosing _ (p, a, alloc, refl) (mono itself (laws.defined X T A a m p))
+        ⨾ same (defining ((handle_meaning T A).owned m (handle_to Self p alloc)))
+        ⨾ pack m (handle_to Self p alloc) it Self (handle_arguments Self X T A)
+
+    pub handle_out : (T A : Name) (m : Model) (v : Value)
+        → own (Handle T A) m v ⊢ mean ((handle_meaning T A).owned m v)
+    handle_out T A m v = unpack Self m v it (handle_arguments Self X T A) (
+        for_subtypes
+          (λ b.
+            mean ((as_pointer Own View S.declarations b).owned m v)
+            ⊢ mean ((handle_meaning T A).owned m v))
+          Self X T A
+          λ U B s t.
+            for_each λ z. choosing _ z (
+                mono (subtype z.1 (by_value z.2) t) (laws.below X T A z.1 m z.0 s t)))
+
+    handle_shares : (T A U B : Name) (ϝ κ β : Lifetime) (m : Model) (l : Pointer)
+        → IsVariant Self false 0 [ reference, concrete_of B ]
+        → ϝ ⊑ life_of B
+        → Subtype U T
+        → Subtype B A
+        → Shares (Handle U B) (handle_meaning U B) ϝ κ β m l (mean ((handle_meaning T A).lent κ m l))
+    handle_shares T A U B ϝ κ β m l fields inside s t = record {
+      begins = λ r G σ lasts caller. by do
+        begin [ "borrow", "alive" ]
+        let P = flent_place (Handle U B) r m l
+        let at_0 = field_pointer Self 0 0 l
+        let at_1 = field_pointer Self 0 1 l
+        let r_0 = field_share Self 0 0 reference r
+        let r_1 = field_share Self 0 1 (concrete_of B) r
+        have [ "alive" ] [ "alive", "spare" ] (alive_split σ)
+        update [ "borrow", "alive" ] [ "lending", "place" ] (borrow_open G (halved σ) P lasts)
+        ω ← obtain "lending" (start_lending _ _ (⊑_refl {α = β}))
+        v ← obtain "place" itself
+        have [ "place" ] [ "cell", "pointer" ] itself
+        is_place ← learn [ "cell" ] (lent_read _ _ _ _ ⨾ first _ ⨾ points_place _ _ _ _)
+        z ← obtain "pointer" (handle_out U B m v)
+        have [ "pointer" ] [ "handle", "own" ] itself
+        have [ "cell" ] [ "cell", "alloc", "rest" ]
+            (along (lent_points Self r l) (sym z.3) ⨾ lent_out r l fields (ptr z.0, (z.2, tt)))
+        have [ "cell" ] [ "cell", "back" ] (lent_read _ _ _ _)
+        have [ "alloc", "handle" ] [ "alloc" ]
+            (choosing _ z.2 itself ⨾ same (mean (flent_place B r_1 z.1 at_1)))
+        update [ "own", "spare" ] [ "own" ]
+            (laws.apart G X U B z.1 m z.0 (halved σ) (⊑_trans caller inside))
+        y ← obtain "own" itself
+        have [ "own" ] [ "token", "kept", "seen", "spare" ] itself
+        update [ "lending", "alloc" ] [ "lending", "alloc" ]
+            (lend_part _ _ _ _ _ _ _ (flent_place B r_1 z.1 at_1))
+        update [ "lending", "cell" ] [ "lending", "cell" ]
+            (lend_part _ _ _ _ _ _ _ (fpoints reference (half r_0) at_0 (ptr z.0)))
+        update [ "lending", "token" ] [ "lending", "token" ]
+            (lend_part _ _ _ _ _ _ _ (laws.Lent y))
+        update [ "lending", "back", "rest", "kept" ] [ "_", "alive" ] (
+            end_lending _ _ _ _ _ _ _ P (
+              by do
+                from [ "_", "lent", "back", "rest", "kept" ]
+                have [ "lent" ] [ "token", "cell", "alloc", "_" ] itself
+                w ← obtain "alloc" itself
+                have [ "alloc" ] [ "alloc", "handle" ] itself
+                have [ "back", "cell" ] [ "cell" ] (applied _)
+                have [ "cell", "alloc", "rest" ] [ "cell" ] (lent_in r l fields (ptr z.0, (w, tt)))
+                have [ "token", "kept" ] [ "own" ] (laws.together X U B z.1 m z.0 y)
+                exact [ "cell", "handle", "own" ]
+                    (choosing _ (handle_to Self z.0 w) (mono itself (handle_in U B z.1 m z.0 w)))))
+        update [ "cell" ] [ "cell" ]
+            (fracture _ _ (λ q. fpoints reference q at_0 (ptr z.0)) (half r_0))
+        update [ "alloc" ] [ "alloc" ] (share _ _ B r_1 z.1 at_1)
+        update [ "token", "seen" ] [ "view" ] (laws.seen G β X U B z.1 m z.0 y)
+        have [ "cell", "alloc", "view" ] [ "lent" ] itself
+        finish [ "lent", "alive", "spare" ]
+            (mono (choosing _ (z.0, z.1, is_place) itself) (alive_join σ));
+      begins_pinned = tt;
+      twice = some_twice λ (p, a, _).
+          both_twice (fractured_twice _ _)
+            (both_twice (shared_twice _ _ _ _) (laws.twice β X U B a m p));
+      shortens =
+          comm _ _
+          ⨾ for_each_beside _ _ λ z. choosing _ z (
+              comm _ _
+              ⨾ both_included _ _ _ _ (fractured_included _ _ _) (
+                  both_included _ _ _ _ (shared_included _ _ _ _ _ ⨾ shared_subtype _ _ _ t)
+                    (laws.shortens κ β X T A z.1 m z.0 s t)));
+    }
+
+    pub look_handle : {κ : Lifetime} (T A : Name) (τ : Token) (m : Model) (l : Pointer)
+        → IsVariant Self false 0 [ reference, concrete_of A ]
+        → τ.lifetime ⊑ κ
+        → τ.lifetime ⊑ life_of A
+        → shared (Handle T A) κ m l ∗ alive τ ⇛ mean ((handle_meaning T A).lent κ m l) ∗ alive τ
+    look_handle {κ} T A τ m l fields lasts inside =
+        let Q = mean ((handle_meaning T A).lent κ m l) in
+        look Self τ m l Q it (handle_arguments Self X T A) lasts λ b β.
+          for_subtypes
+            (λ a.
+              Shares (item Self id a) (as_pointer Own View S.declarations a) τ.lifetime κ β
+                m l Q)
+            Self X T A
+            (λ U B s t.
+              handle_shares T A U B τ.lifetime κ β m l
+                (subst (λ d. IsVariant Self false 0 [ reference, d ]) (sym (same_concrete t)) fields)
+                (⊑_trans inside (life_below B A t)) s t)
+            b
+
+  -- A `&mut` to the value that a pointer is alone with. Rest is what the pointer has besides.
+  mod _ ⦃B : HasBuiltins⦄ where
+    -- F gives the owner's model.
+    pub lend_value_as :
+        (κ life : Lifetime) (σ ρ : Token) (T Owner : Name) (γ : ℕ) (self : Value) (x : Model)
+        (p : Pointer) (F : Model → Model) (Rest : Assertion)
+        → ρ.lifetime ⊑ κ
+        → ((w : Model) → mean (fvalue_in life T p w) ∗ Rest ⊢ place Owner (F w) (pointer_of self))
+        → opened_mut κ Owner γ self σ
+            ∗ Rest
+            ∗ included κ life
+            ∗ place T x p
+            ∗ opened life (bytes_at p (size_of T)) ρ
+          ⇛ exists λ ε.
+            own (Mut κ T) (mut ε x) (ptr p) ∗ observed (λ π. π γ ≡ F (π ε)) ∗ alive σ ∗ alive ρ
+    lend_value_as κ life σ ρ T Owner γ self x p F Rest lasts rebuild = by do
+      begin [ "nest", "rest", "included", "place", "opened" ]
+      let Bytes = bytes_at p (size_of T)
+      have [ "nest" ] [ "nest" ] (start_nest Owner γ self σ F (⊑_refl {α = κ}))
+      have [ "nest", "rest" ] [ "nest" ] (
+          nest_part _ _ (λ w. kept life (place_at T p) Bytes w) _ Rest
+            λ w. mono (value_kept life T p w) itself ⨾ rebuild w)
+      update [ "nest", "included", "opened", "place" ] [ "nest", "place" ] (
+          nest_kept emp κ life _ (place_at T p) Bytes x ρ (λ w. w) lasts (place_bytes T p))
+      update [ "nest", "place" ] [ "all" ] (end_nest _ _ _ γ T x p)
+      z ← obtain "all" itself
+      have [ "all" ] [ "result", "outer", "spare" ] itself
+      have [ "outer" ] [ "link", "_", "alive" ] itself
+      have [ "link" ] [ "link" ] (
+          follows_ends γ [ z.0 ] (λ xs. F (only_part xs)) λ π ρ agrees. ap F (agrees z.0 z.1))
+      finish [ "result", "link", "alive", "spare" ] (choosing _ z.0 itself)
+
+    pub lend_value :
+        (κ life : Lifetime) (σ ρ : Token) (T Owner : Name) (γ : ℕ) (self : Value) (x : Model)
+        (p : Pointer) (Rest : Assertion)
+        → ρ.lifetime ⊑ κ
+        → ((w : Model) → mean (fvalue_in life T p w) ∗ Rest ⊢ place Owner w (pointer_of self))
+        → opened_mut κ Owner γ self σ
+            ∗ Rest
+            ∗ included κ life
+            ∗ place T x p
+            ∗ opened life (bytes_at p (size_of T)) ρ
+          ⇛ exists λ ε.
+            own (Mut κ T) (mut ε x) (ptr p) ∗ observed (λ π. π γ ≡ π ε) ∗ alive σ ∗ alive ρ
+    lend_value κ life σ ρ T Owner γ self x p =
+        lend_value_as κ life σ ρ T Owner γ self x p (λ w. w)

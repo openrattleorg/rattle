@@ -36,6 +36,7 @@ pub(crate) struct KnownTypes {
 }
 
 impl KnownTypes {
+    /// Starts an empty cache of translations between one layout table and the persistent numbering.
     pub(crate) fn new() -> Self {
         KnownTypes { concrete: HashMap::new(), canonical: HashMap::new() }
     }
@@ -49,6 +50,7 @@ pub(crate) struct Mentions {
 }
 
 impl Mentions {
+    /// Converts a piece's reference to its persistent name, with runtime IDs already in canonical form.
     pub(crate) fn target(&self, key: ItemKey) -> Result<CanonTarget, String> {
         if key.kind == KIND_RUNTIME {
             return Ok(CanonTarget::Runtime(key.id));
@@ -68,6 +70,7 @@ pub(crate) struct Canon {
 }
 
 impl Canon {
+    /// Starts the persistent number tables used across compatible link rounds.
     pub(crate) fn new() -> Self {
         Canon {
             types: CanonTypes::new(),
@@ -81,6 +84,7 @@ impl Canon {
         self.callees.intern(id, Vec::new())
     }
 
+    /// Looks up the source item ID shared by all instantiations of a canonical callee.
     pub(crate) fn function(&self, callee: u32) -> Option<ItemId> {
         Some(self.callees.items.get(callee as usize)?.id)
     }
@@ -93,6 +97,7 @@ impl Canon {
         }
     }
 
+    /// Looks up the original system-call name for a canonical call number.
     pub(crate) fn syscall(&self, call: u32) -> Option<&str> {
         Some(self.syscalls.names.get(call as usize)?.as_str())
     }
@@ -144,6 +149,7 @@ impl Canon {
         Ok(Mentions { order, names })
     }
 
+    /// Translates a worklist key using the interner and layout table that produced it.
     #[partial]
     fn name(
         &mut self,
@@ -179,6 +185,7 @@ impl Canon {
         )
     }
 
+    /// Interns an instantiated function under its item ID and table-independent argument IDs.
     #[partial]
     fn callee(&mut self, callee: &CalleeKey, types: &Types<'_>, known: &mut KnownTypes) -> u32 {
         let mut arguments = Vec::with_capacity(callee.args.len());
@@ -211,6 +218,7 @@ struct CanonTypes {
 }
 
 impl CanonTypes {
+    /// Starts an empty structural type table with a parallel depth cache.
     fn new() -> Self {
         CanonTypes {
             map: HashMap::new(),
@@ -219,6 +227,7 @@ impl CanonTypes {
         }
     }
 
+    /// Deduplicates a structural type and caches its nesting depth for instantiation limits.
     fn intern(&mut self, node: CanonNode) -> u32 {
         if let Some(&id) = self.map.get(&node) {
             return id;
@@ -241,6 +250,7 @@ impl CanonTypes {
         id
     }
 
+    /// Finds the maximum cached argument depth, using zero for empty or missing entries.
     fn deepest(&self, ids: &[u32]) -> u32 {
         let mut deepest: u32 = 0;
         for &id in ids {
@@ -249,6 +259,7 @@ impl CanonTypes {
         deepest
     }
 
+    /// Recursively names a layout type or witness and caches the layout handle for later lookups.
     #[partial]
     fn from_concrete(
         &mut self,
@@ -296,6 +307,7 @@ impl CanonTypes {
         id
     }
 
+    /// Rebuilds a canonical type or witness as MIR terms, sharing subterms within the buffer.
     #[partial]
     fn emit_term(
         &self,
@@ -350,6 +362,7 @@ impl CanonTypes {
         Ok(tidx)
     }
 
+    /// Instantiates a canonical type or witness in the active layout table and caches both directions.
     #[partial]
     fn to_concrete(
         &self,
@@ -389,6 +402,7 @@ struct CanonCalleeKey {
     args: Vec<u32>,
 }
 
+/// Stores stable indices for each distinct function and canonical argument list.
 #[derive(Drop)]
 struct CanonCallees {
     map: HashMap<CanonCalleeKey, u32>,
@@ -396,6 +410,7 @@ struct CanonCallees {
 }
 
 impl CanonCallees {
+    /// Starts the table of function instantiations used by the persistent linker.
     fn new() -> Self {
         CanonCallees {
             map: HashMap::new(),
@@ -403,6 +418,7 @@ impl CanonCallees {
         }
     }
 
+    /// Returns the existing dense callee number or assigns the next one for a new instantiation.
     fn intern(&mut self, id: ItemId, args: Vec<u32>) -> u32 {
         let key = CanonCalleeKey { id, args };
         if let Some(&ccid) = self.map.get(&key) {
@@ -423,6 +439,7 @@ struct CanonSyscalls {
 }
 
 impl CanonSyscalls {
+    /// Starts the table that preserves system-call names between link rounds.
     fn new() -> Self {
         CanonSyscalls {
             map: HashMap::new(),
@@ -430,6 +447,7 @@ impl CanonSyscalls {
         }
     }
 
+    /// Returns a stable dense number for a system-call name, assigning it on first encounter.
     fn intern(&mut self, name: &str) -> u32 {
         let s = String::from(name);
         if let Some(&sid) = self.map.get(&s) {

@@ -32,6 +32,8 @@ class OneList(unittest.TestCase):
         own = programs()
         # What a caller runs for another reason: the bot and the landing regenerate this file.
         own.remove(".github/scripts/redtest_checklist.py")
+        # The list only asks it whether the stack's planted bugs fit; planting those of CI is a step of its own.
+        own.remove(".github/scripts/ci_controls.py")
         repo = jobs(workflow_texts()["antt.yml"])["repo"]
         self.assertRegex(repo, r'(?m)^ +python3 -B \.github/scripts/tree_checks\.py --all --base "\$BASE" --upstream refs/upstream/main$')
         self.assertIn("PR_BODY: ${{ github.event.pull_request.body }}", repo)
@@ -148,8 +150,8 @@ class Code(unittest.TestCase):
     def test_the_scripts_load_no_code_from_elsewhere(self):
         """The merge bot takes T.CODE from main; code that is not named there would run as a pull request wrote it."""
         self.assertEqual(self.watched(T.CODE), [])
-        # The watch sees what it looks for.
-        self.assertEqual(len(self.watched(T.CODE[:1])), 3)
+        # The watch sees what it looks for. (How many scripts it sees depends on the files there are: a planted bug's copy has few.)
+        self.assertTrue(self.watched(T.CODE[:1]))
 
 
 class Merged(unittest.TestCase):
@@ -205,6 +207,23 @@ class Merged(unittest.TestCase):
         self.assertEqual(T.on_merge("main", head, self.root)[0], True)
         passed, said = T.on_merge("main", head, self.root, reviewed=True)
         self.assertEqual((passed, "mine" in said), (False, True))
+
+    def test_a_reviewed_head_is_compared_with_the_base_and_another_runs_only_the_scripts_of_the_base(self):
+        from unittest import mock
+        real, asked = subprocess.run, []
+
+        def run(cmd, *args, **kwargs):
+            asked.append(cmd)
+            return real(cmd, *args, **kwargs)
+
+        base = self.git("rev-parse", "main")
+        with mock.patch.object(T.subprocess, "run", run):
+            T.on_merge("main", self.topic, self.root, reviewed=True)
+            T.on_merge("main", self.topic, self.root)
+        reviewed, other = [cmd[cmd.index(next(a for a in cmd if a.endswith("tree_checks.py"))) + 1:]
+                           for cmd in asked if cmd[0] != "git" and any(a.endswith("tree_checks.py") for a in cmd)]
+        # Without the base the checks that compare a change with it find nothing to compare, and pass.
+        self.assertEqual((reviewed, other), (["--base", base], ["--scripts-only"]))
 
     def test_only_a_reviewed_head_brings_the_code_its_scripts_load(self):
         # The reader of the YAML documents lies outside the folder of the scripts.

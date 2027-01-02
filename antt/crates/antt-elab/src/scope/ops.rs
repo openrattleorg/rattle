@@ -13,8 +13,9 @@ pub(super) const QUALIFIED: u32 = 1 << 31;
 pub(super) struct Qualified {
     /// `X.◌*◌`
     pub(super) name: String,
-    /// the same as a host may refuse it; none behind `package`
-    path: Option<String>,
+    /// the refusal of the name if a host refuses it or lends a path of its spelling. Said if the operator is read, by what the names
+    /// meant where it was written: a later binder of the sequence may hide the first one
+    refused: Option<ScopeError>,
     /// with the first part as it is written, `X.*`
     pub(super) pattern: Vec<fixity::PatElem>,
     pub(super) info: OpInfo,
@@ -109,12 +110,18 @@ impl<'a, 't> Scoper<'a, 't> {
                 site: it.site,
                 item: it.item,
             };
+            let refused = match name.rooted {
+                true => None,
+                false => {
+                    self.refusal_beside_a_host(&text, &format!("{before}{}", row.spelling), span)
+                }
+            };
             let mut pattern = fixity::pattern(&row.spelling);
             let at = usize::from(pattern[0] == fixity::PatElem::Hole);
             pattern[at] = fixity::PatElem::Part(text.clone());
             self.qualified.0.push(Qualified {
                 name: format!("{module}{}", row.spelling),
-                path: (!name.rooted).then(|| format!("{before}{}", row.spelling)),
+                refused,
                 pattern,
                 info: OpInfo {
                     head,
@@ -136,6 +143,7 @@ impl<'a, 't> Scoper<'a, 't> {
             locals: &self.locals,
             pending: &self.pending,
             frames: &self.frames,
+            hidden: &self.hidden,
             opened: &self.opened,
             qualified: &self.qualified.0[self.qualified.1..],
             globals: self.globals.looks().for_words_and_the_editor(),
@@ -196,6 +204,32 @@ impl<'a, 't> Scoper<'a, 't> {
         }
     }
 
+    /// In front of its arguments `M.◌+◌` may be a path that a host lends. Then the infix form is refused where it is read as the
+    /// module's operator: it would pass the lent path by. A host lends nothing in a pattern.
+    #[inline(never)]
+    fn refuse_an_infix_name_that_is_lent(
+        &self,
+        written: &str,
+        in_front: &str,
+        at: Span,
+    ) -> SResult<()> {
+        let lent = |it: LentAs<'_, '_>| it.read > 1 && !matches!(it.means, Lent::Refused(_));
+        if self.pattern_mode || !self.lent_as(in_front).is_some_and(lent) {
+            return Ok(());
+        }
+        self.finds_cold(at, |_| crate::matter::scope::Finding::InfixNameIsLentToo {
+            written: Self::dotted_name(Dotted::plain(written)),
+            in_front: Self::dotted_name(Dotted::plain(in_front)),
+        })
+    }
+
+    /// Why the operator `written`, which is `in_front` in front of its arguments, can't be the module's beside what a host lends.
+    fn refusal_beside_a_host(&self, written: &str, in_front: &str, at: Span) -> Option<ScopeError> {
+        self.refuse_for_the_host(Dotted::plain(in_front), at)
+            .and_then(|()| self.refuse_an_infix_name_that_is_lent(written, in_front, at))
+            .err()
+    }
+
     /// Resolve a classified sequence that began at `watermark` (spec §2.4), recording each
     /// applied operator's name parts against its declaration site(s).
     pub(super) fn resolve_seq(
@@ -225,6 +259,7 @@ impl<'a, 't> Scoper<'a, 't> {
             locals: &self.locals,
             pending: &self.pending,
             frames: &self.frames,
+            hidden: &self.hidden,
             opened: &self.opened,
             qualified: &self.qualified.0[self.qualified.1..],
             globals: self.globals.looks().for_words_and_the_editor(),
@@ -242,7 +277,16 @@ impl<'a, 't> Scoper<'a, 't> {
         // an opened name applied as an operator: the field projected from the opened value
         // (docs/surface-syntax.md §2.2 "record", open). Also after a refusal: a probe leaves its nodes in the arena
         self.rewrite_opened(first_new);
-        let r = r.map_err(|e| self.with_the_name_that_the_part_hides(e))?;
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(op) = e.barred {
+                    let ops = self.ops_at(watermark);
+                    self.refuse_barred(ops.index.name(op), e.span)?;
+                }
+                return Err(self.with_the_name_that_the_part_hides(e));
+            }
+        };
         if !behind.is_empty() {
             let later = r.uses.iter().flat_map(|(_, parts)| parts.iter().skip(1));
             let later: crate::hash::Set<&Span> = later.collect();
@@ -284,17 +328,12 @@ impl<'a, 't> Scoper<'a, 't> {
                     }
                 });
             }
-            if in_scope && !matches!(ops.winner(*op), Winner::Local(..)) {
-                let (name, at) = (ops.index.name(*op), parts.first().copied().unwrap_or(span));
-                self.refuse_hidden(name, name, at)?;
-                // (a nearer module has the name)
-                if self.frames.means(name).is_none() && self.lookup_pending(name).is_none() {
-                    return self.err(at, self.is_not_in_scope(name));
-                }
-            }
-            if let Some(path) = ops.qualified(*op).and_then(|it| it.path.as_deref()) {
-                let at = parts.first().copied().unwrap_or(span);
-                self.refuse_for_the_host(Dotted::plain(path), at)?;
+            if ops.qualified(*op).is_some_and(|it| it.refused.is_some()) {
+                let at = self.qualified.1 + (op.0 - QUALIFIED) as usize;
+                // (one refusal is kept for the operator, made where it was first looked up: it is told at this use)
+                let mut refused = self.qualified.0[at].refused.take().expect("just seen");
+                refused.span = parts.first().copied().unwrap_or(refused.span);
+                return Err(refused);
             }
             if let Head::Global(g, _) = fixity::Operators::info(&ops, *op).head {
                 self.refuse_a_bundle(g, parts.first().copied().unwrap_or(span))?;
@@ -309,6 +348,19 @@ impl<'a, 't> Scoper<'a, 't> {
             self.record(p, site, ResKind::OperatorPart);
         }
         Ok(r.tm)
+    }
+
+    /// The refusal of the operator `name`, which is barred here ([`Lookup::Barred`]) and of which a part, or a section, is written at `at`.
+    #[cold]
+    #[inline(never)]
+    fn refuse_barred(&self, name: &str, at: Span) -> SResult<()> {
+        // (a host refuses a name by its whole spelling)
+        let written = (self.src.get(at.start as usize..at.end as usize))
+            .filter(|_| !self.the_host_refuses(name))
+            .unwrap_or(name);
+        self.refuse_hidden(name, written, at)?;
+        // (a nearer module has the name, or the file declares it further down)
+        self.err(at, self.is_not_in_scope_at(name, at))
     }
 
     /// The name parts among `items` that could also be read as names (spec §2.4, R1), by where each begins, each with whether the name can be used here. A name that
@@ -421,7 +473,7 @@ impl<'a, 't> Scoper<'a, 't> {
     }
 
     /// Is `name`, an operator-shaped spelling, bound right here as an operator, by the layers alone: a
-    /// local, a pending member of the group, a block, or imports that denote one global or constructors
+    /// local, a pending member of the group, a name that is hidden, a block, or imports that denote one global or constructors
     /// (not an ambiguous set)? [`Scoper::check_all_ops`] works out the same for every spelling at once;
     /// change the two, and [`OpIndex`], together.
     pub(super) fn binds_operator(&self, name: &str) -> bool {
@@ -432,6 +484,8 @@ impl<'a, 't> Scoper<'a, 't> {
         };
         self.lookup_local(name).is_some()
             || self.lookup_pending(name).is_some()
+            || self.hidden.why(name).is_some()
+            || self.hidden.offered(name).is_some()
             || self.frames.outward().any(binds)
     }
 
@@ -440,7 +494,7 @@ impl<'a, 't> Scoper<'a, 't> {
     /// the innermost local, and, if the part maps changed for it, with them. When [`OPS_CHECK_SHARE`]
     /// times the items counted since the previous walk reaches both what that walk was charged and a
     /// count of what this walk visits (imported spellings, the names of the text's own block, locals,
-    /// pending members, index entries), [`Scoper::check_all_ops`] runs too. Not listed here is what
+    /// pending members, hidden names, index entries), [`Scoper::check_all_ops`] runs too. Not listed here is what
     /// each check can miss.
     pub(super) fn check_ops(&mut self, items: usize) {
         for (id, relisted) in self.ops.take_changed() {
@@ -461,6 +515,7 @@ impl<'a, 't> Scoper<'a, 't> {
             + self.frames[FILE].names.len()
             + self.locals.len()
             + self.pending.len()
+            + self.hidden.len()
             + self.ops.len();
         if self.ops_read.saturating_mul(OPS_CHECK_SHARE) >= self.ops_walked.max(at_least as u64) {
             self.check_all_ops("before an expression");
@@ -492,6 +547,10 @@ impl<'a, 't> Scoper<'a, 't> {
         for p in self.pending.iter() {
             steps += cost(&p.name);
             bound.extend(Some(p.name.as_str()).filter(|n| is_op(n)));
+        }
+        for name in self.hidden.counted() {
+            steps += cost(name);
+            bound.extend(Some(name).filter(|n| is_op(n)));
         }
         for f in self.frames.iter() {
             steps += 1 + f.names.sum(|n, _| cost(n)) + f.lines.imports.sum(cost);

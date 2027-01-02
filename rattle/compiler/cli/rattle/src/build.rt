@@ -8,6 +8,7 @@
 
 mod crates;
 mod executable;
+mod failure;
 mod fresh;
 mod incremental;
 mod jobs;
@@ -27,6 +28,7 @@ use cli::exports::Export;
 use cli::{disk, messages, steps, stored};
 use crates::Crate;
 use debug_info::DebugInfo;
+pub use failure::Failure;
 use jobs::Compiled;
 use limits::CRATES_PER_OPENING_THREAD;
 use link_versions::Versions;
@@ -47,10 +49,10 @@ pub fn build(
     pool: &Pool,
     started: &Started,
     most_threads: usize,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let listed = crates::parse(&arguments.inputs, arguments)?;
     if arguments.is_incremental {
-        return incremental::run(arguments, &listed, pool);
+        return incremental::run(arguments, &listed, pool).map_err(Failure::from);
     }
     lend_together(arguments, &listed, pool, started, most_threads)
 }
@@ -64,7 +66,7 @@ fn lend_together(
     pool: &Pool,
     started: &Started,
     most_threads: usize,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     build_listed(arguments, &*listed, pool, &*started, most_threads)
 }
 
@@ -76,12 +78,19 @@ fn build_listed<'a>(
     pool: &Pool,
     started: &'a Started,
     most_threads: usize,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
+    if arguments.debug_picks_baseline {
+        disk::note("-g builds with the baseline generator, so that a debugger can unwind")?;
+    }
+    if arguments.debugs_without_frames() {
+        disk::note("at this level some code has no unwind tables, so a backtrace may stop early")?;
+    }
     let schedule = Schedule::new(
         arguments.limits,
         arguments.effort(),
         config::level_of_build(arguments),
         arguments.has_debug_info,
+        arguments.json_diagnostics,
     );
     let mut build = Build::new();
     if pool.threads() == 1 {
@@ -101,14 +110,15 @@ fn build_listed<'a>(
             // This compiles the built crates too, so the size of the source doesn't tell its work.
             pool.grow(most_threads, started);
             pool.set_brief(false);
-            if arguments.platform.is_windows() {
+            // A build that unwinds has no proof to keep, and only the objects' optimizer leaves out its needless tests.
+            if arguments.platform.is_windows() || arguments.unwinds {
                 link_optimized(arguments, listed, build, pool)?;
             } else {
                 whole::write_executable(arguments, &build.bodies, &build.debug_info, pool)?;
             }
         }
     }
-    note_unproved(arguments)
+    note_unproved(arguments).map_err(Failure::from)
 }
 
 /// The sources share their copies.
@@ -122,7 +132,9 @@ fn specialize(
 ) -> Result<Object, String> {
     let (name, limits) = (arguments.crate_name, arguments.limits);
     let (own, below) = build.shelve_and_read(pool)?;
-    let (imported, afterward) = (stored::imported_items(&build.objects), Afterward::Exits);
+    let mut imported = stored::imported_items(&build.objects);
+    imported.extend(stored::crossing_items(&build.bodies));
+    let afterward = Afterward::Exits;
     match objects::compile_shelved(name, imported, own, &below, policy, limits, afterward, pool) {
         Ok(compiled) => bodies::noted(compiled, arguments.wants_notes()),
         Err(error) => Err(format!("error: {}", messages::build_error(&error, "main"))),
@@ -153,7 +165,7 @@ fn link(
     steps::link_inputs(arguments, objects, &debug_info, pool)
 }
 
-/// Compiles every crate at O3 and links the objects, since only that link can write a Windows program.
+/// Compiles every crate at O3 and links the objects. Only that link can write a Windows program.
 #[never_panics]
 #[unconfined]
 fn link_optimized(
@@ -251,6 +263,7 @@ impl Build {
         Ok((own, below))
     }
 
+    /// Starts an empty build collection for direct objects, crate versions, MIR inputs, and debug information.
     #[never_panics]
     fn new() -> Self {
         Build {
@@ -273,7 +286,7 @@ impl Build {
         mut schedule: Schedule<'a>,
         listed: &'a [Crate<'a>],
         pool: &Pool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failure> {
         for it in listed {
             schedule.add(it);
             schedule = pool.work_off(schedule, STEPS_PER_CRATE);
@@ -292,7 +305,7 @@ impl Build {
         pool: &Pool,
         started: &'a Started,
         most_threads: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failure> {
         let steps = listed.len().saturating_mul(STEPS_PER_CRATE);
         let opening = most_threads.min(listed.len() / CRATES_PER_OPENING_THREAD);
         pool.grow(opening, started);
@@ -308,7 +321,7 @@ impl Build {
     }
 
     #[never_panics]
-    fn keep_all(&mut self, outcomes: Vec<Result<Compiled, String>>) -> Result<(), String> {
+    fn keep_all(&mut self, outcomes: Vec<Result<Compiled, Failure>>) -> Result<(), Failure> {
         for outcome in outcomes {
             self.keep(outcome?);
         }

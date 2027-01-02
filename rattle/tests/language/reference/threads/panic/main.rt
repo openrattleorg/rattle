@@ -1,0 +1,58 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// A thread that panics, for docs/language/threads.md. The hook runs, and then the whole program stops with
+// the status of a panic. In Rust it also prints `dropping the thread's value` and `after`, and ends with 0.
+
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+struct Loud;
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        println!("dropping the thread's value");
+    }
+}
+
+static ASKED: AtomicBool = AtomicBool::new(false);
+static ANSWERED: AtomicBool = AtomicBool::new(false);
+
+fn wait_for(flag: &AtomicBool) {
+    while !flag.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+}
+
+fn work(count: i32) {
+    if count > 0 {
+        panic!("the count is {}", count);
+    }
+}
+
+fn main() {
+    panic::set_hook(Box::new(|_| {
+        println!("the hook runs in {:?}", thread::current().name());
+        ASKED.store(true, Ordering::Release);
+        wait_for(&ANSWERED);
+        println!("another thread answered");
+    }));
+    thread::spawn(|| {
+        wait_for(&ASKED);
+        ANSWERED.store(true, Ordering::Release);
+    });
+
+    println!("before");
+    // reference: thread.panic
+    let caught = panic::catch_unwind(AssertUnwindSafe(|| {
+        let handle = thread::Builder::new().name("worker".to_string()).spawn(|| {
+            let _held = Loud;
+            work(1);
+        });
+        handle.unwrap().join().is_err()
+    }));
+    println!("after {:?}", caught.ok());
+}

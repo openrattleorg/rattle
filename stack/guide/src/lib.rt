@@ -1,0 +1,370 @@
+#![dialect(Rust)]
+
+//! `guide`: the app that `stack/GUIDE.md` builds: a page, a JSON API, a
+//! form, a login with a session, and data in PostgreSQL. `ui` renders the
+//! pages, `json` reads and writes the API, `http` routes, `session` and
+//! `auth` log people in, and `postgres` keeps the data.
+//!
+//! Owns: the routes, the rules for a name, a password and a note, and how a
+//! login becomes a session. Never absorbs: the socket (`main.rt`), the
+//! clock and the random source (they come in through `Settings`), and the
+//! storage (`Store`, with `Memory` and `Database`).
+//!
+//! The properties it keeps, tested in `tests.rt`:
+//!
+//! - A note shows on the page exactly as typed, escaped, so it can never add
+//!   markup or script. A note has 1 to `MAX_NOTE` characters and no U+0000
+//!   (no page can show it); anything else is refused with 400 and changes
+//!   nothing. The list keeps the newest `MAX_NOTES`, the oldest goes first.
+//! - Reading is open. Adding a note, by the form or by the API, needs a
+//!   session: without one the form goes to `/login` and the API answers 401.
+//!   A cookie that was changed, or is older than `SESSION_SECONDS`, is no
+//!   session.
+//! - A name is 3 to 32 letters, digits and `_`; a password is 8 to 200
+//!   bytes. A password is stored only as its `auth` hash, never as typed.
+//! - A wrong password and an unknown name get the same answer, so the
+//!   login does not tell who has an account. A name that is taken gets 409.
+//! - The session cookie is `HttpOnly`, `SameSite=Lax` and, unless the
+//!   settings turn it off for plain-HTTP development, `Secure` with the
+//!   `__Host-` prefix. Signing out deletes it.
+//! - A POST that comes from another site (an `Origin` that is not our
+//!   `Host`, or `Sec-Fetch-Site` other than `same-origin` and `none`) gets
+//!   403 and changes nothing.
+//! - A store that fails gives 500 with no detail, and the app goes on.
+//!
+//! Not here: a limit on login tries (a hash costs the server real time, so
+//! put a limit in front), a way to end a session on the server before its
+//! time (the cookie is signed, not looked up), and TLS (see `server`).
+
+pub mod database;
+pub mod form;
+pub mod pages;
+pub mod store;
+
+use auth::password;
+use http::response::Response;
+use http::router::Router;
+use json::Value;
+use server::{Call, Handler};
+use session::cookie::{Cookies, SetCookie};
+use session::signed::{self, Keys, Policy};
+use std::sync::{Arc, Mutex, MutexGuard};
+use store::Store;
+
+pub const MAX_NOTE: usize = 500;
+pub const MAX_NOTES: usize = 100;
+/// How long a login lasts.
+pub const SESSION_SECONDS: u64 = 3600;
+/// The most iterations a stored hash may ask of one login check.
+const MAX_ITERATIONS: u32 = 1_000_000;
+
+/// What the app takes from outside: keys, the clock, the random source.
+pub struct Settings {
+    /// 32 bytes or more each, newest first.
+    pub keys: Keys,
+    /// `true` for the `Secure` cookie, which browsers send only over HTTPS
+    /// (a proxy that ends TLS is enough). `false` only for plain-HTTP
+    /// development.
+    pub secure: bool,
+    /// PBKDF2 iterations for a new password: `password::RECOMMENDED_ITERATIONS`.
+    pub iterations: u32,
+    /// Seconds since 1970.
+    pub now: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// Fills the buffer with random bytes; `false` when it cannot.
+    pub random: Box<dyn Fn(&mut [u8]) -> bool + Send + Sync>,
+}
+
+/// The running app: its store, its settings and what a login needs.
+struct App {
+    store: Mutex<Box<dyn Store>>,
+    settings: Settings,
+    /// The hash that an unknown name is checked against, so that it costs
+    /// the same as a known one.
+    decoy: String,
+}
+
+const LOGIN_FAILED: &str = "wrong name or password";
+
+/// The app's routes over a store.
+pub fn app(store: Box<dyn Store>, settings: Settings) -> Result<Router<Handler>, String> {
+    let decoy = new_hash(&settings, "a password nobody has")?;
+    let app = Arc::new(App { store: Mutex::new(store), settings, decoy });
+    let router = Router::new();
+    let router = route(router, "GET", "/", &app, home);
+    let router = route(router, "GET", "/login", &app, |_, _| login_page(200, None));
+    let router = route(router, "POST", "/login", &app, log_in);
+    let router = route(router, "POST", "/signup", &app, sign_up);
+    let router = route(router, "POST", "/logout", &app, log_out);
+    let router = route(router, "POST", "/notes", &app, add_from_form);
+    let router = route(router, "GET", "/api/notes", &app, api_list);
+    let router = route(router, "POST", "/api/notes", &app, api_add);
+    Ok(router.route("GET", "/health", Box::new(|_: &Call| Response::text(200, "ok")) as Handler))
+}
+
+/// `router` with one more route, whose handler gets the app as well as the call.
+fn route(router: Router<Handler>, method: &str, path: &str, app: &Arc<App>, run: fn(&App, &Call) -> Response) -> Router<Handler> {
+    let app = app.clone();
+    router.route(method, path, Box::new(move |call: &Call| run(&app, call)) as Handler)
+}
+
+impl App {
+    /// The store, locked. A panic while it was held does not lock everyone out.
+    fn store(&self) -> MutexGuard<'_, Box<dyn Store>> {
+        self.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The name of the session cookie. A browser takes a `__Host-` cookie only over HTTPS.
+    fn cookie_name(&self) -> &'static str {
+        if self.settings.secure { "__Host-sid" } else { "sid" }
+    }
+
+    /// Who is signed in: the name in a valid session cookie.
+    fn user(&self, call: &Call) -> Option<String> {
+        let cookies = Cookies::from_request(call.request);
+        let now = (self.settings.now)();
+        let verified = signed::read(&self.settings.keys, self.cookie_name(), &cookies, now, &Policy::new(SESSION_SECONDS)).ok()?;
+        String::from_utf8(verified.payload).ok()
+    }
+
+    /// `response` with a new session for `name`, going back to the home page.
+    fn start_session(&self, name: &str) -> Response {
+        let now = (self.settings.now)();
+        let issued = signed::issue(&self.settings.keys, self.cookie_name(), name.as_bytes(), now, &Policy::new(SESSION_SECONDS));
+        let response = redirect("/");
+        match issued.and_then(|cookie| cookie.secure(self.settings.secure).add_to(response)) {
+            Ok(response) => response,
+            Err(_) => server_error(),
+        }
+    }
+}
+
+/// Sends the browser to `to` with a GET, also after a POST.
+fn redirect(to: &str) -> Response {
+    Response::new(303).header("Location", to).expect("a constant header")
+}
+
+/// The answer to a fault of ours: it says no more than that there was one.
+fn server_error() -> Response {
+    Response::text(500, "something went wrong")
+}
+
+/// Logs what failed, and tells the browser nothing about it.
+fn store_failed(why: store::StoreError) -> Response {
+    eprintln!("guide: the store failed: {}", why.0);
+    server_error()
+}
+
+/// `response` with `body`, whose content type is `kind`.
+fn with_type(mut response: Response, kind: &str, body: String) -> Response {
+    response.body = body.into_bytes();
+    response.header("Content-Type", kind).expect("constant header")
+}
+
+/// A page as a response.
+fn html(status: u16, page: String) -> Response {
+    with_type(Response::new(status), "text/html; charset=utf-8", page)
+}
+
+/// The page with the sign-in and sign-up forms, and `message` above them.
+fn login_page(status: u16, message: Option<&str>) -> Response {
+    html(status, pages::login(message))
+}
+
+/// A request that a browser sent for another site. Browsers say so in
+/// `Origin` (the page that sent it) and `Sec-Fetch-Site`. `curl` sends
+/// neither, and is let through.
+fn cross_site(app: &App, call: &Call) -> bool {
+    let request = call.request;
+    if let Some(site) = request.header("Sec-Fetch-Site") {
+        if site != "same-origin" && site != "none" {
+            return true;
+        }
+    }
+    // With a `Secure` cookie the app is reached over TLS, and an `http://` page of its name is another site.
+    match (request.header("Origin"), request.header("Host")) {
+        (Some(origin), Some(host)) => !http::origin::is_this_site(origin, host, app.settings.secure),
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// `GET /`: the notes, and the form for a new one when signed in.
+fn home(app: &App, call: &Call) -> Response {
+    let notes = match app.store().notes() {
+        Ok(notes) => notes,
+        Err(why) => return store_failed(why),
+    };
+    html(200, pages::home(&notes, app.user(call).as_deref()))
+}
+
+/// `GET` of the API: every note, as JSON.
+fn api_list(app: &App, _: &Call) -> Response {
+    match app.store().notes() {
+        Ok(notes) => {
+            let items = notes.into_iter().map(Value::String).collect();
+            with_type(Response::new(200), "application/json", json::encode(&Value::Object(vec![("notes".into(), Value::Array(items))].into())))
+        }
+        Err(why) => store_failed(why),
+    }
+}
+
+/// `POST` of the API: adds the note of a JSON body, and answers how many there are.
+fn api_add(app: &App, call: &Call) -> Response {
+    if cross_site(app, call) {
+        return Response::text(403, "cross-site request");
+    }
+    if app.user(call).is_none() {
+        return Response::text(401, "sign in first");
+    }
+    let note = match read_note(call.body) {
+        Ok(note) => note,
+        Err(why) => return Response::text(400, why),
+    };
+    let mut store = app.store();
+    let counted = store.add_note(&note).and_then(|()| store.notes());
+    match counted {
+        Ok(notes) => {
+            let count = Value::Object(vec![("count".into(), Value::Number(notes.len() as f64))].into());
+            with_type(Response::new(201), "application/json", json::encode(&count))
+        }
+        Err(why) => store_failed(why),
+    }
+}
+
+/// Adds the note of the home page's form, and goes back to that page.
+fn add_from_form(app: &App, call: &Call) -> Response {
+    if cross_site(app, call) {
+        return Response::text(403, "cross-site request");
+    }
+    if app.user(call).is_none() {
+        return redirect("/login");
+    }
+    let fields = match form::parse(call.body) {
+        Ok(fields) => fields,
+        Err(why) => return Response::text(400, why),
+    };
+    let note = match check_note(form::get(&fields, "text").unwrap_or("")) {
+        Ok(note) => note,
+        Err(why) => return Response::text(400, why),
+    };
+    match app.store().add_note(note) {
+        Ok(()) => redirect("/"),
+        Err(why) => store_failed(why),
+    }
+}
+
+/// `{"text": "..."}` and nothing else.
+fn read_note(body: &[u8]) -> Result<String, &'static str> {
+    let text = std::str::from_utf8(body).map_err(|_| "the body is not UTF-8")?;
+    let value = json::decode(text).map_err(|_| "the body is not JSON")?;
+    let Value::Object(entries) = value else { return Err("send {\"text\": \"...\"}") };
+    let [(key, Value::String(note))] = entries.as_slice() else { return Err("send {\"text\": \"...\"}") };
+    if key != "text" {
+        return Err("send {\"text\": \"...\"}");
+    }
+    check_note(note).map(str::to_string)
+}
+
+/// `note` when it may be stored, else why not.
+fn check_note(note: &str) -> Result<&str, &'static str> {
+    // No page can show U+0000: a parser drops it (see `ui::render`).
+    if note.contains('\0') {
+        return Err("the note has a NUL character");
+    }
+    match note.chars().count() {
+        0 => Err("the note is empty"),
+        n if n > MAX_NOTE => Err("the note is longer than 500 characters"),
+        _ => Ok(note),
+    }
+}
+
+/// Whether `name` may be the name of an account.
+fn valid_name(name: &str) -> bool {
+    (3..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether `password` has a length that an account may use.
+fn valid_password(password: &str) -> bool {
+    (8..=200).contains(&password.len())
+}
+
+/// The `name` and `password` of a sign-in or sign-up form.
+fn credentials(call: &Call) -> Result<(String, String), Response> {
+    let fields = form::parse(call.body).map_err(|why| login_page(400, Some(why)))?;
+    let name = form::get(&fields, "name").unwrap_or("").to_string();
+    let password = form::get(&fields, "password").unwrap_or("").to_string();
+    Ok((name, password))
+}
+
+/// The hash of `password` that is stored, with a new random salt.
+fn new_hash(settings: &Settings, password: &str) -> Result<String, String> {
+    let mut salt = [0u8; 16];
+    if !(settings.random)(&mut salt) {
+        return Err("no random bytes for a salt".to_string());
+    }
+    password::hash(password.as_bytes(), &salt, settings.iterations).map_err(|why| format!("cannot hash a password: {why:?}"))
+}
+
+/// Makes an account and signs it in.
+fn sign_up(app: &App, call: &Call) -> Response {
+    if cross_site(app, call) {
+        return Response::text(403, "cross-site request");
+    }
+    let (name, password) = match credentials(call) {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    if !valid_name(&name) {
+        return login_page(400, Some("a name is 3 to 32 letters, digits or _"));
+    }
+    if !valid_password(&password) {
+        return login_page(400, Some("a password is 8 to 200 bytes"));
+    }
+    let Ok(hash) = new_hash(&app.settings, &password) else { return server_error() };
+    match app.store().add_user(&name, &hash) {
+        Ok(true) => app.start_session(&name),
+        Ok(false) => login_page(409, Some("that name is taken")),
+        Err(why) => store_failed(why),
+    }
+}
+
+/// Checks a name and a password, and starts a session. The answer never tells which was wrong.
+fn log_in(app: &App, call: &Call) -> Response {
+    if cross_site(app, call) {
+        return Response::text(403, "cross-site request");
+    }
+    let (name, password) = match credentials(call) {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    if !valid_name(&name) || !valid_password(&password) {
+        return login_page(401, Some(LOGIN_FAILED));
+    }
+    let stored = match app.store().hash_of(&name) {
+        Ok(stored) => stored,
+        Err(why) => return store_failed(why),
+    };
+    // An unknown name is checked against the decoy, so it takes as long.
+    let known = stored.is_some();
+    let hash = stored.as_deref().unwrap_or(&app.decoy);
+    match password::verify(password.as_bytes(), hash, MAX_ITERATIONS) {
+        Ok(true) if known => app.start_session(&name),
+        Ok(_) => login_page(401, Some(LOGIN_FAILED)),
+        Err(why) => {
+            eprintln!("guide: a stored hash is not usable: {why:?}");
+            server_error()
+        }
+    }
+}
+
+/// Signs out: the browser is told to delete its cookie.
+fn log_out(app: &App, call: &Call) -> Response {
+    if cross_site(app, call) {
+        return Response::text(403, "cross-site request");
+    }
+    let gone = SetCookie::delete(app.cookie_name()).secure(app.settings.secure).add_to(redirect("/"));
+    gone.unwrap_or_else(|_| server_error())
+}
+
+#[cfg(test)]
+mod tests;

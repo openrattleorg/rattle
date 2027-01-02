@@ -1,0 +1,64 @@
+//! The signal half of a clean stop (issue #279): SIGTERM, which a container host sends before it kills a program, and
+//! SIGINT (Ctrl+C) can start `Stopper::stop`.
+//!
+//! No handler runs. The signals are blocked and a thread reads them (`std::signal`), so what it does then is ordinary
+//! code. This also works for the first process of a container, for which Linux drops a SIGTERM that has no handler,
+//! unless it is blocked.
+
+#![dialect(Rust)]
+
+use std::io;
+use std::signal::{Signal, Signals};
+use std::sync::mpsc::channel;
+use std::thread;
+
+/// SIGTERM and SIGINT, which from now on end the program only through `on_first`.
+pub struct StopSignals(Signals);
+
+impl StopSignals {
+    /// Call it first in `main`: a thread that runs already would still be ended by the signals, so it fails once the
+    /// program has started one. Where the system has no SIGTERM (Windows) it fails with `ErrorKind::Unsupported`.
+    pub fn new() -> io::Result<StopSignals> {
+        Signals::new(&[Signal::Terminate, Signal::Interrupt]).map(StopSignals)
+    }
+
+    /// Calls `stop` at the first signal, on a thread of its own: there `Stopper::stop` ends a server, and `serve`
+    /// returns. A second signal ends the program at once, with the status that a shell gives for it (143 for SIGTERM,
+    /// 130 for SIGINT).
+    ///
+    /// Whoever sends the signal kills the program when it takes too long, so the deadline of a stop has to be shorter.
+    ///
+    /// It fails when the system has no thread to give. The signals stay blocked then and nobody reads them, so end the
+    /// program.
+    pub fn on_first(self, stop: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let signals = self.0;
+        watch(move || signals.wait(), stop, |status| std::process::exit(status))
+    }
+}
+
+/// `StopSignals::on_first`, with the signals and the end of the program left open for the tests.
+pub(crate) fn watch(
+    wait: impl Fn() -> io::Result<Signal> + Send + 'static,
+    stop: impl FnOnce() + Send + 'static,
+    exit: impl FnOnce(i32) + Send + 'static,
+) -> io::Result<()> {
+    // Both threads start now, since the system may have none to give when the signal comes. Two, so that a second signal
+    // is seen while `stop` waits for the open requests.
+    let (first, came) = channel();
+    let stopping = move || {
+        if came.recv().is_ok() {
+            stop();
+        }
+    };
+    let watching = move || {
+        // If the signals can't be read, none could stop the server later: it stops now, while it still can.
+        let _ = wait();
+        let _ = first.send(());
+        if let Ok(signal) = wait() {
+            exit(128 + signal.number() as i32);
+        }
+    };
+    thread::Builder::new().spawn(stopping)?;
+    thread::Builder::new().spawn(watching)?;
+    Ok(())
+}

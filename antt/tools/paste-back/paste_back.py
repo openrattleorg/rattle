@@ -69,6 +69,7 @@ import multiprocessing
 import os
 import re
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -493,6 +494,9 @@ def lay(source, edits):
     after the last, owner) is returned: antt's spans count bytes."""
     out, ranges, at, size = [], [], 0, 0
     for start, end, parts in sorted(edits, key=lambda e: (e[0], e[1])):
+        # (an edit that runs backward, or over another, would write the text's own pieces again and again)
+        if type(start) is not int or type(end) is not int or not at <= start <= end <= len(source):  # fmt: skip
+            raise ValueError("an edit lies outside the text, or over another edit")
         for owner, piece in [(None, source[at:start])] + parts:
             length = len(piece.encode("utf8"))
             if owner is not None:
@@ -812,18 +816,47 @@ def said(error):
 # ---------------------------------------------------------------------------------------------------------------
 
 
+# Far above any text of a library, and any row of a run.
+MOST_SOURCE, MOST_ROW = 64 << 20, 256 << 20
+# Far above the projects that one project mounts, at any depth.
+MOST_PROJECTS = 1000
+
+
+def regular(path):
+    """The file, opened to be read as text. It has to be a regular one: a link to a device never ends."""
+    # (O_NONBLOCK, so that the open of a named pipe does not wait for its writer)
+    number = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    if not stat.S_ISREG(os.fstat(number).st_mode):
+        os.close(number)
+        raise OSError(f"{path} is no regular file")
+    return open(number, encoding="utf8")
+
+
+def read_text(path, most=MOST_SOURCE):
+    with regular(path) as f:
+        text = f.read(most + 1)
+    if len(text) > most:
+        raise ValueError(f"{path} is longer than {most} characters")
+    return text
+
+
 def projects_of(tree, project):
     """The project's folder and those of all the projects that it mounts, each with its source root."""
-    found, waiting = {}, [project]
+    found, waiting, followed = {}, [project], set()
     while waiting:
         at = os.path.normpath(waiting.pop(0))
         if at not in found:
-            with open(
-                os.path.join(tree, at, "antt-project.json"), encoding="utf8"
-            ) as f:
-                said = json.load(f)
+            if len(found) == MOST_PROJECTS:
+                called_incorrectly(
+                    f"{project} mounts more than {MOST_PROJECTS} projects"
+                )
+            said = json.loads(read_text(os.path.join(tree, at, "antt-project.json")))
             found[at] = os.path.normpath(os.path.join(at, said.get("src", "src")))
-            waiting += [os.path.join(at, m) for m in said.get("mounts", {}).values()]
+            # (a folder's mounts are followed once: links can spell one folder in ever more ways)
+            real = os.path.realpath(os.path.join(tree, at))
+            if real not in followed:
+                followed.add(real)
+                waiting += [os.path.join(at, m) for m in said.get("mounts", {}).values()]  # fmt: skip
     return found
 
 
@@ -874,6 +907,8 @@ def project_above(tree, folder):
 
 def linked_copy(source, target):
     """A copy that shares its files with the source by hard links; a plain copy where the file system gives no links."""
+    # (a source that is itself a link would be copied as one, and the links "in the copy" removed below would be the source's own)
+    source = os.path.realpath(source)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     if (
         subprocess.run(
@@ -898,6 +933,7 @@ class Farm:
     def __init__(self, options, number):
         self.options = options
         self.root = os.path.join(options.out, "work", f"farm-{number}")
+        self.path = None
         self.cache = os.path.join(options.out, "work", f"cache-{number}")
         need = set()
         for project in options.all_projects:
@@ -936,7 +972,9 @@ class Farm:
 
     def end(self):
         """After it: the file as the tree has it."""
-        self.put(None)
+        # (a file that could not be read was never begun: there is none to put back)
+        if self.path is not None:
+            self.put(None)
         shutil.rmtree(self.cache, ignore_errors=True)
 
     def put(self, text):
@@ -3040,9 +3078,8 @@ def work(job):
     in this tool, one row for each program says what."""
     maker, project, path, spans = job
     farms = [FARM, BESIDE] if BESIDE else [FARM]
-    with open(os.path.join(FARM.options.tree, path), encoding="utf8") as f:
-        source = f.read()
     try:
+        source = read_text(os.path.join(FARM.options.tree, path))
         for farm in farms:
             farm.begin(path)
         if Text(source).pairs is None:
@@ -3389,8 +3426,15 @@ def summary(rows):
 
 
 def read_rows(path):
-    with open(path, encoding="utf8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+    rows = []
+    with regular(path) as f:
+        # (a line is bounded as it is read: without an end it would fill the memory before json saw it)
+        while line := f.readline(MOST_ROW + 1):
+            if len(line) > MOST_ROW:
+                raise ValueError(f"{path}: a line is longer than {MOST_ROW} characters")
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
 
 
 KEY = ("maker", "project", "file", "declaration", "line", "column", "what", "entry")
@@ -6672,6 +6716,67 @@ else:
     )
 
 
+def hostile_cases(expect):
+    """Inputs that no run of this tool writes: each has to stop it early, and nothing outside its copy may change."""
+
+    def refused(what, kind, call):
+        try:
+            call()
+        except kind:
+            return expect(what, True)
+        expect(what, False)
+
+    for edits in ([(3, 0, [])], [(0, 3, []), (1, 2, [])], [(0, 4, [])], [(0.0, 1, [])]):
+        refused(
+            f"an edit that no text has is refused: {edits}",
+            ValueError,
+            lambda e=edits: lay("abc", e),
+        )
+    with tempfile.TemporaryDirectory() as d:
+        rows = os.path.join(d, "rows.jsonl")
+        with open(rows, "w", encoding="utf8") as f:
+            f.write('{"a": "0123456789"}\n')
+        kept, globals()["MOST_ROW"] = MOST_ROW, 10
+        try:
+            refused(
+                "a row over the bound is refused", ValueError, lambda: read_rows(rows)
+            )
+        finally:
+            globals()["MOST_ROW"] = kept
+        refused(
+            "a text over the bound is refused", ValueError, lambda: read_text(rows, 10)
+        )
+        try:
+            os.symlink(".", os.path.join(d, "a"), target_is_directory=True)
+        except OSError:  # (a system that gives this user no links: the cases below have nothing to try)
+            return
+        os.symlink(".", os.path.join(d, "b"), target_is_directory=True)
+        with open(os.path.join(d, "antt-project.json"), "w", encoding="utf8") as f:
+            f.write('{"name": "p", "mounts": {"a": "a", "b": "b"}}')
+        expect(
+            "mounts that lead back through links are followed once",
+            sorted(projects_of(d, ".")) == [".", "a", "b"],
+        )
+        source = os.path.join(d, "source")
+        os.makedirs(source)
+        os.symlink(rows, os.path.join(source, "f"))
+        os.symlink(source, os.path.join(d, "link"), target_is_directory=True)
+        linked_copy(os.path.join(d, "link"), os.path.join(d, "copy"))
+        expect(
+            "a copy of a link to a folder leaves the folder as it was",
+            os.path.islink(os.path.join(source, "f"))
+            and not os.path.islink(os.path.join(d, "copy"))
+            and not os.path.islink(os.path.join(d, "copy", "f")),
+        )
+        if os.path.exists("/dev/zero"):
+            os.symlink("/dev/zero", os.path.join(d, "endless"))
+            refused(
+                "a link to a device is refused",
+                OSError,
+                lambda: read_rows(os.path.join(d, "endless")),
+            )
+
+
 def cases():
     wrong = []
 
@@ -7156,6 +7261,12 @@ def cases():
             "the copy holds the libraries that the project names",
             os.path.exists(os.path.join(farm.root, "q", "src", "Lib.antt")),
         )
+        fresh = Farm(options, 1)
+        try:
+            fresh.end()
+            expect("a farm that began no file can end", True)
+        except AttributeError:
+            expect("a farm that began no file can end", False)
         farm.begin("p/src/Lib.antt")
         farm.put("something else")
         with open(os.path.join(tree, "p/src/Lib.antt"), encoding="utf8") as f:
@@ -7174,6 +7285,7 @@ def cases():
                 "after a file's work the copy has the tree's text again",
                 f.read() == "f : A\nf = a\n",
             )
+    hostile_cases(expect)
     for w in wrong:
         print("paste_back.py --cases: WRONG: " + w)
     print(

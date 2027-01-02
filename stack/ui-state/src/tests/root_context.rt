@@ -1,0 +1,131 @@
+#![dialect(Rust)]
+
+use crate::components::{Scope, Tree};
+use crate::context::{Context, Missing};
+use std::any::type_name;
+use std::cell::Cell;
+use std::rc::Rc;
+use ui::element::{Element, Node};
+use ui::render::render_to_string;
+
+/// Not Clone, so only handles to it are shared.
+struct Notice(&'static str);
+
+fn tag(name: &str, children: Vec<Element>) -> Element {
+    Element::node(Node::new(name).unwrap().with_children(children).unwrap())
+}
+
+#[derive(PartialEq)]
+struct PageProps {
+    turn: u32,
+    notice: &'static str,
+}
+
+fn page(props: &PageProps, cx: &mut Scope) -> Element {
+    let before = cx.child(None, reader, props.turn);
+    let section = cx.child(None, section, props.notice);
+    let after = cx.child(None, reader, props.turn);
+    tag("main", vec![before, section, after])
+}
+
+fn section(notice: &&'static str, cx: &mut Scope) -> Element {
+    let inner = cx.child(None, provider, *notice);
+    tag("section", vec![inner])
+}
+
+fn provider(notice: &&'static str, cx: &mut Scope) -> Element {
+    let notice = cx.context().provide_root(Notice(*notice));
+    tag("b", vec![Element::text(notice.0)])
+}
+
+fn reader(turn: &u32, cx: &mut Scope) -> Element {
+    let found = cx.context().find::<Notice>().map_or("none", |notice| notice.0);
+    tag("i", vec![Element::text(&format!("{turn} {found}"))])
+}
+
+#[test]
+fn a_nested_component_provides_for_the_root_its_siblings_and_live_components() {
+    let mut tree = Tree::new();
+    let first = tree.render(page, PageProps { turn: 1, notice: "saved" });
+    assert_eq!(
+        render_to_string(&first.view),
+        "<main><i>1 none</i><section><b>saved</b></section><i>1 saved</i></main>",
+        "the first reader ran before the provider"
+    );
+    assert_eq!(tree.context().find::<Notice>().ok().map(|notice| notice.0), Some("saved"));
+
+    // The first reader is the same instance, and the provider stays asleep.
+    let second = tree.render(page, PageProps { turn: 2, notice: "saved" });
+    assert_eq!(second.reran, ["/page", "/page/reader[0]", "/page/reader[2]"]);
+    assert_eq!(
+        render_to_string(&second.view),
+        "<main><i>2 saved</i><section><b>saved</b></section><i>2 saved</i></main>"
+    );
+}
+
+#[test]
+fn each_tree_has_its_own_root_values() {
+    let (mut first, mut second) = (Tree::new(), Tree::new());
+    first.render(page, PageProps { turn: 1, notice: "one" });
+    assert!(second.context().find::<Notice>().is_err());
+    second.render(page, PageProps { turn: 1, notice: "two" });
+    assert_eq!(first.context().find::<Notice>().unwrap().0, "one");
+    assert_eq!(second.context().find::<Notice>().unwrap().0, "two");
+
+    let weak = Rc::downgrade(&first.context().find::<Notice>().unwrap());
+    drop(first);
+    assert!(weak.upgrade().is_none(), "a root value leaves with its tree");
+}
+
+#[test]
+fn an_ancestor_hides_the_root_value_and_get_reads_only_ancestors() {
+    let app = Context::new();
+    let sibling = app.provide(1_u32);
+    let panel = app.provide(Notice("near"));
+    let button = panel.provide(2_u32);
+    button.provide_root(Notice("root"));
+
+    for scope in [&panel, &button] {
+        assert_eq!(scope.find::<Notice>().unwrap().0, "near");
+        assert_eq!(scope.get::<Notice>().unwrap().0, "near");
+    }
+    for scope in [&app, &sibling] {
+        assert_eq!(scope.find::<Notice>().unwrap().0, "root");
+        assert_eq!(scope.get::<Notice>().err(), Some(Missing(type_name::<Notice>())));
+    }
+    assert_eq!(app.find::<String>().err(), Some(Missing(type_name::<String>())));
+}
+
+#[test]
+fn a_new_root_value_replaces_the_old_one_but_not_a_held_handle() {
+    let app = Context::new();
+    let first = app.provide_root(Notice("first"));
+    assert!(Rc::ptr_eq(&first, &app.find::<Notice>().unwrap()));
+    app.provide(1_u32).provide_root(Notice("second"));
+    assert_eq!(first.0, "first");
+    assert_eq!(app.find::<Notice>().unwrap().0, "second");
+}
+
+#[test]
+fn a_replaced_value_can_use_the_context_as_it_drops() {
+    struct Leaving {
+        context: Option<Context>,
+        seen: Rc<Cell<u32>>,
+    }
+    impl Drop for Leaving {
+        fn drop(&mut self) {
+            if let Some(context) = &self.context {
+                self.seen.set(*context.find::<u32>().unwrap());
+                context.provide_root(Notice("left"));
+            }
+        }
+    }
+    let app = Context::new();
+    let seen = Rc::new(Cell::new(0));
+    app.provide_root(3_u32);
+    app.provide_root(Leaving { context: Some(app.clone()), seen: Rc::clone(&seen) });
+    assert_eq!(seen.get(), 0);
+    app.provide_root(Leaving { context: None, seen: Rc::clone(&seen) });
+    assert_eq!(seen.get(), 3);
+    assert_eq!(app.find::<Notice>().unwrap().0, "left");
+}

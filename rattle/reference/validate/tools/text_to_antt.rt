@@ -1,0 +1,88 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `text_to_antt FILE.rt NAME OUT.antt` writes the bytes of FILE.rt as the AnTT
+//! definition `NAME : Text` (a list of bytes, which is what the grammar reads).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::process::ExitCode;
+
+#[unconfined]
+fn main() -> ExitCode {
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match &arguments[..] {
+        [src, name, out] => {
+            let src = src.clone();
+            let out = out.clone();
+            let name = match name.clone().into_string() {
+                Ok(value) => value,
+                Err(_) => {
+                    eprintln!("error: NAME must be UTF-8");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match run(src, name, out) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: text_to_antt FILE.rt NAME OUT.antt");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[unconfined]
+fn run(src: OsString, name: String, out: OsString) -> Result<(), String> {
+    let data = std::fs::read(&src).map_err(|error| format!("{}", error))?;
+    if data.contains(&b'\r') {
+        return Err(String::from("the compiler reads LF files"));
+    }
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&out)
+        .map_err(|error| format!("{}", error))?;
+
+    file.write_all(b"-- Copyright 2026 Open Rattle contributors\n")
+        .map_err(|error| format!("{}", error))?;
+    file.write_all(b"-- SPDX-License-Identifier: Apache-2.0\n\n")
+        .map_err(|error| format!("{}", error))?;
+    file.write_all(format!("-- Written by tools/text_to_antt.rt from {}.\n", src.to_string_lossy()).as_bytes())
+        .map_err(|error| format!("{}", error))?;
+    file.write_all(b"from Rattle.base.specs.Text use Text\n")
+        .map_err(|error| format!("{}", error))?;
+    file.write_all(b"from std.List use [], \xe2\x97\x8c\xe2\x88\xb7\xe2\x97\x8c\n\n")
+        .map_err(|error| format!("{}", error))?;
+    file.write_all(format!("abbrev pub {} : Text\n{} =\n", name, name).as_bytes())
+        .map_err(|error| format!("{}", error))?;
+
+    let mut index = 0;
+    while index < data.len() {
+        let end = (index + 24).min(data.len());
+        let mut chunk = String::new();
+        for (position, byte) in data[index..end].iter().enumerate() {
+            if position > 0 {
+                chunk.push_str(" ∷ ");
+            }
+            chunk.push_str(&byte.to_string());
+        }
+        file.write_all(format!("    {} ∷\n", chunk).as_bytes())
+            .map_err(|error| format!("{}", error))?;
+        index = end;
+    }
+    file.write_all(b"    []\n").map_err(|error| format!("{}", error))?;
+    file.flush().map_err(|error| format!("{}", error))?;
+    Ok(())
+}

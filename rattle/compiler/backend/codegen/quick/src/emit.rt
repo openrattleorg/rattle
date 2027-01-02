@@ -32,6 +32,7 @@ ghost { from RattleLemmas.Tests use IsTrue };
 ghost { from RattleTables.Table use IsIn };
 
 mod accesses;
+mod carries;
 mod choosing;
 mod floats;
 pub mod frame;
@@ -85,7 +86,8 @@ struct Walk {
     /// The call whose words are yet to be put away, `NONE` for the start, or zero.
     call: u32,
     /// The values whose product has its low half in `rax`. The first is `ANY` if there are none. If
-    /// the second is `NONE`, `rax` has the first itself.
+    /// the second is `NONE`, `rax` has the first itself, and if it is `CARRY`, the flags have the
+    /// carry of the first, a sum.
     left: Value,
     right: Value,
 }
@@ -269,6 +271,16 @@ impl<'a> Emitter<'a> {
         } else if let Some(head) = turns::head_for(self, first, *op, position) {
             turns::turn(self, *op, position, head);
             return walking(false, 0);
+        } else if carries::is_known(self, *op, walk.left, walk.right) {
+            self.out.jump(op.x, op.c);
+            return walking(true, 0);
+        } else if carries::is_tested(self, first, *op, position) {
+            carries::add(self, *op, position);
+            return Walk {
+                left: position,
+                right: carries::CARRY,
+                ..walking(true, 0)
+            };
         }
 
         self.operation(op, position);

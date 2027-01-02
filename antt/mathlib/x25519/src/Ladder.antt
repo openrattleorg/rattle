@@ -1,0 +1,315 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ladder of RFC 7748 on a point D: after the bits of m, its two pairs show mD and (m + 1)D.
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from mathlib.Algebra.Arithmetic.NatCast use #◌
+from mathlib.Algebra.Group.Basic use neg-sub
+from mathlib.Algebra.Group.Defs use AddCommGroup, add-neg_cancel_comm
+from mathlib.Algebra.Group.DivInvMonoid use sub-eq-add-neg
+from mathlib.Algebra.Group.Monoid use add-zero, zero-add
+from mathlib.Algebra.Group.Semigroup use add_assoc
+from mathlib.Algebra.GroupWithZero.Defs use mul-zero, zero-mul
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve use Affine
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine use Nonsingular
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use
+    Point, add_comm_group, coded, has_add, has_zero, some
+from mathlib.Base.Notation use ◌≢◌
+from mathlib.Instances.Ring use all_rings
+use mathlib.Prelude.Base as M
+from mathlib.Prelude.Base use Coded, 𝟘, 𝟙, -◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from specs use State, a24, cswap, ladderStep, loop, start, turn
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+from package.x25519.Field use prime
+from package.x25519.Numbers use
+    Field, at, at-one, at-zero, one-not_zero, step_x, step_x', step_z, step_z'
+from package.x25519.XOnly use Shows, curve, quadratic, sum, sum_x, sum_z, twice, twice_x, twice_z
+
+-- P - Q is the opposite of Q - P.
+turned_around {ℓ} :
+    {G : Type ℓ} ⦃cG : Coded G⦄ ⦃gG : AddCommGroup G⦄ (P Q D : G) → Q M.+ - P ≡ D → P M.+ - Q ≡ - D
+turned_around P Q D h =
+    sym (sub-eq-add-neg P Q) ∙ sym (neg-sub Q P) ∙ ap (λ t. - t) (sub-eq-add-neg Q P ∙ h)
+
+one_times {ℓ} : {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ (X s : R) → s ≡ 𝟙 → X ≡ s M.* X
+one_times X s h = let e : X ≡ 𝟙 M.* X = by_ring (reify terms) tt in e ∙ ap (λ t. t M.* X) (sym h)
+
+next_quotient : (k t : ℕ) → k / 2 ^ t ≡ k / 2 ^ suc t * 2 + k / 2 ^ t % 2
+next_quotient k t = grind
+
+abbrev pub Bit : ℕ → Type 0
+Bit b = (b ≡ 0) ⊎ (b ≡ 1)
+
+is_bit : (n : ℕ) → Bit (n % 2)
+is_bit n = go (n % 2) omega
+  where
+    go : (r : ℕ) → r < 2 → Bit r
+    go zero _ = inl refl
+    go (suc zero) _ = inr refl
+    go (suc (suc r)) h = absurd omega
+
+-- Two swaps in a row, as the ladder joins them.
+swap_none : (w p q : ℕ) → Bit w → cswap (bit_xor w 0) p q ≡ cswap w p q
+swap_none w p q (inl e) =
+    ap (λ (t : ℕ). cswap (bit_xor t 0) p q) e ∙ ap (λ (t : ℕ). cswap t p q) (sym e)
+swap_none w p q (inr e) =
+    ap (λ (t : ℕ). cswap (bit_xor t 0) p q) e ∙ ap (λ (t : ℕ). cswap t p q) (sym e)
+
+swap_again : (w p q : ℕ) → Bit w → cswap (bit_xor w 1) p q ≡ ((cswap w p q).1, (cswap w p q).0)
+swap_again w p q (inl e) =
+    ap (λ (t : ℕ). cswap (bit_xor t 1) p q) e
+    ∙ ap (λ (t : ℕ). ((cswap t p q).1, (cswap t p q).0)) (sym e)
+swap_again w p q (inr e) =
+    ap (λ (t : ℕ). cswap (bit_xor t 1) p q) e
+    ∙ ap (λ (t : ℕ). ((cswap t p q).1, (cswap t p q).0)) (sym e)
+
+abbrev pub turn_by : (u b : ℕ) → State → State
+turn_by u b s =
+    let X = cswap (bit_xor s.swap b) s.x_2 s.x_3 in
+    let Z = cswap (bit_xor s.swap b) s.z_2 s.z_3 in
+    let new = ladderStep u X.0 Z.0 X.1 Z.1 in
+    record { x_2 = new.0; z_2 = new.1; x_3 = new.2; z_3 = new.3; swap = b }
+
+turn-is : (u k t : ℕ) (s : State) → turn u k t s ≡ turn_by u (k / 2 ^ t % 2) s
+unfolding turn
+turn-is u k t s = refl
+
+mod Curve where
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Formula.WeierstrassCurve.Affine.Nonsingular use
+      neg
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Formula.WeierstrassCurve.Affine use neg_y
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use
+      neg-some
+
+mod _ (d : Field) where
+  abbrev pub C : Affine Field
+  C = curve (at a24) d
+
+  -- nD, by adding.
+  unfoldable pub multiple : Point C → ℕ → Point C
+  multiple D zero = 𝟘
+  multiple D (suc n) = multiple D n M.+ D
+
+  multiple-add : (D : Point C) (m n : ℕ) → multiple D (m + n) ≡ multiple D m M.+ multiple D n
+  unfolding multiple
+  multiple-add D m zero = ap (multiple D) omega ∙ sym (add-zero (multiple D m))
+  multiple-add D m (suc n) =
+      ap (multiple D) step
+      ∙ ap (λ t. t M.+ D) (multiple-add D m n)
+      ∙ add_assoc (multiple D m) (multiple D n) D
+    where
+      step : m + suc n ≡ suc (m + n)
+      step = omega
+
+  -- The pairs of a state, after the swap that it still owes.
+  abbrev pub Both : State → Point C → Point C → Type 0
+  Both s P Q =
+      let X = cswap s.swap s.x_2 s.x_3 in
+      let Z = cswap s.swap s.z_2 s.z_3 in
+      Shows (at a24) d (at X.0) (at Z.0) P × Shows (at a24) d (at X.1) (at Z.1) Q
+
+  mod _ (d0 : d ≢ 𝟘) (two : # 2 ≢ 𝟘 {α = Field})
+      (no_flat : (x z : Field) → z ≢ 𝟘 → quadratic (at a24) x z ≢ 𝟘) (u : ℕ) (u0 : at u ≢ 𝟘) where
+    step : (x z x' z' : ℕ) (P Q : Point C) (X₁ Y₁ : Field) (h₁ : Nonsingular C X₁ Y₁)
+        → d M.* at u ≡ X₁
+        → Q M.+ - P ≡ some X₁ Y₁ h₁
+        → Shows (at a24) d (at x) (at z) P
+        → Shows (at a24) d (at x') (at z') Q
+        → let new = ladderStep u x z x' z' in
+          Shows (at a24) d (at new.0) (at new.1) (P M.+ P)
+          × Shows (at a24) d (at new.2) (at new.3) (P M.+ Q)
+    step x z x' z' P Q X₁ Y₁ h₁ e is p q =
+        (subst (λ (t : Field × Field). Shows (at a24) d t.0 t.1 (P M.+ P))
+            (λ i. (sym (step_x u x z x' z') i, sym (step_z u x z x' z') i))
+            (twice (at a24) d d0 two no_flat (at x) (at z) P p),
+          subst (λ (t : Field × Field). Shows (at a24) d t.0 t.1 (P M.+ Q))
+            (λ i. (sym (step_x' u x z x' z') i, sym (step_z' u x z x' z') i))
+            (sum (at a24) d d0 two no_flat (at u) (at x) (at z) (at x') (at z') P Q X₁ Y₁ h₁ u0 e is
+              p q))
+
+    mod _ (X₁ Y₁ : Field) (h₁ : Nonsingular C X₁ Y₁) (e : d M.* at u ≡ X₁) where
+      abbrev pub D : Point C
+      D = some X₁ Y₁ h₁
+
+      -- A turn for a bit 0, and for a bit 1.
+      turn_none : (s : State) (P Q : Point C)
+          → Bit s.swap
+          → Q M.+ - P ≡ some X₁ Y₁ h₁
+          → Both s P Q
+          → Both (turn_by u 0 s) (P M.+ P) (P M.+ Q)
+      turn_none s P Q w is b =
+          subst
+            (λ (t : (ℕ × ℕ) × (ℕ × ℕ)).
+              let new = ladderStep u t.0.0 t.1.0 t.0.1 t.1.1 in
+              Shows (at a24) d (at new.0) (at new.1) (P M.+ P)
+              × Shows (at a24) d (at new.2) (at new.3) (P M.+ Q))
+            (λ i. (sym (swap_none s.swap s.x_2 s.x_3 w) i, sym (swap_none s.swap s.z_2 s.z_3 w) i))
+            (step _ _ _ _ P Q X₁ Y₁ h₁ e is b.0 b.1)
+
+      turn_one : (s : State) (P Q : Point C)
+          → Bit s.swap
+          → Q M.+ - P ≡ some X₁ Y₁ h₁
+          → Both s P Q
+          → Both (turn_by u 1 s) (Q M.+ P) (Q M.+ Q)
+      turn_one s P Q w is b =
+          let back : P M.+ - Q ≡ some X₁ (Curve.neg_y C X₁ Y₁) ((Curve.neg X₁ Y₁).1 h₁) =
+            turned_around P Q (some X₁ Y₁ h₁) is ∙ Curve.neg-some h₁ in
+          let both =
+            subst
+              (λ (t : (ℕ × ℕ) × (ℕ × ℕ)).
+                let new = ladderStep u t.0.0 t.1.0 t.0.1 t.1.1 in
+                Shows (at a24) d (at new.0) (at new.1) (Q M.+ Q)
+                × Shows (at a24) d (at new.2) (at new.3) (Q M.+ P))
+              (λ i.
+                (sym (swap_again s.swap s.x_2 s.x_3 w) i, sym (swap_again s.swap s.z_2 s.z_3 w) i))
+              (step _ _ _ _ Q P X₁ _ _ e back b.1 b.0) in
+          (both.1, both.0)
+
+      apart : (m : ℕ) → multiple D (suc m) M.+ - multiple D m ≡ some X₁ Y₁ h₁
+      unfolding multiple
+      apart m = add-neg_cancel_comm (multiple D m) (some X₁ Y₁ h₁)
+
+      after : (t b m n : ℕ) (s : State)
+          → Bit b
+          → Bit s.swap
+          → n ≡ m * 2 + b
+          → Both s (multiple D m) (multiple D (suc m))
+          → Both (turn_by u b s) (multiple D n) (multiple D (suc n))
+      after t b m n s (inl z) w is b' =
+          subst (λ (p : Point C × Point C). Both (turn_by u b s) p.0 p.1)
+            (λ i. (sym twice_m i, sym next_m i))
+            (subst (λ (t : ℕ). Both (turn_by u t s) (P M.+ P) (P M.+ Q)) (sym z)
+              (turn_none s P Q w (apart m) b'))
+        where
+          P : Point C
+          P = multiple D m
+
+          Q : Point C
+          Q = multiple D (suc m)
+
+          twice_m : multiple D n ≡ multiple D m M.+ multiple D m
+          twice_m = ap (multiple D) (omega (is, z)) ∙ multiple-add D m m
+
+          next_m : multiple D (suc n) ≡ multiple D m M.+ multiple D (suc m)
+          next_m = ap (multiple D) (omega (is, z)) ∙ multiple-add D m (suc m)
+      after t b m n s (inr z) w is b' =
+          subst (λ (p : Point C × Point C). Both (turn_by u b s) p.0 p.1)
+            (λ i. (sym twice_m i, sym next_m i))
+            (subst (λ (t : ℕ). Both (turn_by u t s) (Q M.+ P) (Q M.+ Q)) (sym z)
+              (turn_one s P Q w (apart m) b'))
+        where
+          P : Point C
+          P = multiple D m
+
+          Q : Point C
+          Q = multiple D (suc m)
+
+          twice_m : multiple D n ≡ multiple D (suc m) M.+ multiple D m
+          twice_m = ap (multiple D) (omega (is, z)) ∙ multiple-add D (suc m) m
+
+          next_m : multiple D (suc n) ≡ multiple D (suc m) M.+ multiple D (suc m)
+          next_m = ap (multiple D) (omega (is, z)) ∙ multiple-add D (suc m) (suc m)
+
+      all_turns : (k count : ℕ) (s : State)
+          → Bit s.swap
+          → Both s (multiple D (k / 2 ^ count)) (multiple D (suc (k / 2 ^ count)))
+          → Both (loop u k count s) (multiple D k) (multiple D (suc k))
+      unfolding loop
+      all_turns k zero s w b =
+          subst (λ (n : ℕ). Both s (multiple D n) (multiple D (suc n))) (whole k) b
+        where
+          whole : (k : ℕ) → k / 2 ^ 0 ≡ k
+          whole k = omega
+      all_turns k (suc t) s w b =
+          let bit = is_bit (k / 2 ^ t) in
+          all_turns k t (turn u k t s)
+            (subst (λ (s : State). Bit s.swap) (sym (turn-is u k t s)) bit)
+            (subst (λ (s : State). Both s (multiple D (k / 2 ^ t)) (multiple D (suc (k / 2 ^ t))))
+              (sym (turn-is u k t s))
+              (after t (k / 2 ^ t % 2) (k / 2 ^ suc t) (k / 2 ^ t) s bit w (next_quotient k t) b))
+
+      -- The start is right for no bits.
+      at_start : Both (start u) (multiple D 0) (multiple D 1)
+      unfolding multiple
+      at_start = ((one-not_zero, at-zero),
+          subst (Shows (at a24) d (at u) (at 1)) (sym (zero-add {M = Point C} (some X₁ Y₁ h₁)))
+            (e ∙ one_times X₁ (at 1) at-one, one-not_zero))
+
+      pub ladder : (k count : ℕ)
+          → k < 2 ^ count
+          → Both (loop u k count (start u)) (multiple D k) (multiple D (suc k))
+      ladder k count h = all_turns k count (start u) (inl refl) (
+          subst (λ (n : ℕ). Both (start u) (multiple D n) (multiple D (suc n))) (sym (none h))
+            at_start)
+        where
+          none : k < 2 ^ count → k / 2 ^ count ≡ 0
+          none h = grind
+
+-- For the u-coordinate 0, each pair keeps a 0.
+mod _ {ℓ} {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ where
+  null_twice : (a x z : R) → x M.* z ≡ 𝟘 → twice_x x z M.* twice_z a x z ≡ 𝟘
+  null_twice a x z h =
+      let e : twice_x x z M.* twice_z a x z
+          ≡ # 4 M.* (x M.* z) M.* (twice_x x z M.* quadratic a x z) =
+        by_ring (reify terms) tt in
+      e ∙ ap (λ t. # 4 M.* t M.* (twice_x x z M.* quadratic a x z)) h ∙ by_ring (reify terms) tt
+
+  null_sum : (u x z x' z' : R) → u ≡ 𝟘 → sum_x x z x' z' M.* sum_z u x z x' z' ≡ 𝟘
+  null_sum u x z x' z' h =
+      ap (λ t. sum_x x z x' z' M.* sum_z t x z x' z') h ∙ by_ring (reify terms) tt
+
+abbrev pub Null : State → Type 0
+Null s =
+    let X = cswap s.swap s.x_2 s.x_3 in
+    let Z = cswap s.swap s.z_2 s.z_3 in (at X.0 M.* at Z.0 ≡ 𝟘) × (at X.1 M.* at Z.1 ≡ 𝟘)
+
+mod _ (u : ℕ) (u0 : at u ≡ 𝟘) where
+  null_step : (x z x' z' : ℕ)
+      → at x M.* at z ≡ 𝟘
+      → let new = ladderStep u x z x' z' in
+        (at new.0 M.* at new.1 ≡ 𝟘) × (at new.2 M.* at new.3 ≡ 𝟘)
+  null_step x z x' z' h =
+      (ap₂ M.◌*◌ (step_x u x z x' z') (step_z u x z x' z') ∙ null_twice (at a24) (at x) (at z) h,
+        ap₂ M.◌*◌ (step_x' u x z x' z') (step_z' u x z x' z')
+          ∙ null_sum (at u) (at x) (at z) (at x') (at z') u0)
+
+  NullNew : (ℕ × ℕ) × (ℕ × ℕ) → Type 0
+  NullNew t =
+      let new = ladderStep u t.0.0 t.1.0 t.0.1 t.1.1 in
+      (at new.0 M.* at new.1 ≡ 𝟘) × (at new.2 M.* at new.3 ≡ 𝟘)
+
+  null_turn : (b : ℕ) (s : State) → Bit b → Bit s.swap → Null s → Null (turn_by u b s)
+  unfolding NullNew
+  null_turn b s (inl z) w n =
+      subst (λ (t : ℕ). Null (turn_by u t s)) (sym z)
+        (subst NullNew
+          (λ i. (sym (swap_none s.swap s.x_2 s.x_3 w) i, sym (swap_none s.swap s.z_2 s.z_3 w) i))
+          (null_step _ _ _ _ n.0))
+  null_turn b s (inr z) w n =
+      let both =
+        subst NullNew
+          (λ i. (sym (swap_again s.swap s.x_2 s.x_3 w) i, sym (swap_again s.swap s.z_2 s.z_3 w) i))
+          (null_step _ _ _ _ n.1) in
+      subst (λ (t : ℕ). Null (turn_by u t s)) (sym z) (both.1, both.0)
+
+  null_turns : (k count : ℕ) (s : State) → Bit s.swap → Null s → Null (loop u k count s)
+  unfolding loop
+  null_turns k zero s w n = n
+  null_turns k (suc t) s w n =
+      let bit = is_bit (k / 2 ^ t) in
+      null_turns k t (turn u k t s) (subst (λ (s : State). Bit s.swap) (sym (turn-is u k t s)) bit)
+        (subst Null (sym (turn-is u k t s)) (null_turn (k / 2 ^ t % 2) s bit w n))
+
+  pub null_ladder : (k count : ℕ) → Null (loop u k count (start u))
+  null_ladder k count =
+      null_turns k count (start u) (inl refl)
+        (times_nothing (at 1) (at 0) at-zero, nothing_times (at u) (at 1) u0)
+    where
+      times_nothing : (s t : Field) → t ≡ 𝟘 → s M.* t ≡ 𝟘
+      times_nothing s t h = ap (λ t. s M.* t) h ∙ mul-zero s
+
+      nothing_times : (s t : Field) → s ≡ 𝟘 → s M.* t ≡ 𝟘
+      nothing_times s t h = ap (λ s. s M.* t) h ∙ zero-mul t

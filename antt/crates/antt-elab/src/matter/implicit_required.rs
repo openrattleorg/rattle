@@ -18,6 +18,8 @@ pub enum Finding in ImplicitRequired {
     },
     /// An `open` line opens a name, or a projection of one, whose instance argument is left out.
     InstanceOfAnOpenedName = "instance-of-an-opened-name" { binder: NamedItem, head: NamedItem },
+    /// An instance argument is left out directly inside an `axiom` statement or the parameters of a `mod _` block that leads one, where synthesized instance lookups are forbidden.
+    InstanceSearchInAxiomStatement = "instance-search-in-axiom-statement" { binder: NamedItem, head: NamedItem },
     /// An instance argument is left out, and the look-up does not fill it.
     InstanceIsNotFilled = "instance-is-not-filled" {
         binder: NamedItem,
@@ -90,6 +92,17 @@ impl Worded for Finding {
                     .words("` right after `")
                     .name(head)
                     .words("`, with both in brackets if a projection follows");
+            }
+            Finding::InstanceSearchInAxiomStatement { binder, head } => {
+                to.words("`")
+                    .braced(binder)
+                    .words("` of `")
+                    .name(head)
+                    .words("` is left out inside an `axiom` statement: synthesized instance lookups are forbidden in `axiom` statements")
+                    .advice()
+                    .words("write `")
+                    .braced_given(binder)
+                    .words("` explicitly");
             }
             Finding::InstanceIsNotFilled {
                 binder,

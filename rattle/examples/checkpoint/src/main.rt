@@ -1,0 +1,84 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A sender can retry from a previous offset after losing an acknowledgement.
+//! It must send the same bytes at the same positions. No payload is stored here.
+use std::marker::Model;
+
+/// How many bytes of the stream have come, and how many may come.
+#[derive(Drop)]
+struct Checkpoint {
+    seen: usize,
+    limit: usize,
+    ghost fits: { seen ≤ limit },
+}
+
+impl Model for Checkpoint {
+    ghost Value = { ℕ × ℕ };
+    ghost Checkpoint = { λ seen limit. (seen, limit) };
+}
+
+impl Checkpoint {
+    /// Takes up a stream of which `seen` bytes came before. More than `limit` is refused.
+    #[total]
+    fn resume(seen: usize, limit: usize) -> Option<Self>
+        ensures valid { seen ≤ limit → result ≡ Some (seen, limit) }
+        ensures invalid { limit < seen → result ≡ None }
+    {
+        if seen <= limit { Some(Self { seen, limit }) } else { None }
+    }
+
+    /// Reject gaps and oversize records. A duplicate succeeds with an empty suffix.
+    #[total]
+    fn accept<'a>(&mut self, start: usize, data: &'a [u8]) -> Option<&'a [u8]>
+        ensures limit { self.new.1 ≡ self.old.1 }
+        ensures progress { self.old.0 ≤ self.new.0 }
+        ensures decision {
+            elim result [
+              | None ↦ ((self.old.0 < start) ⊎ (self.old.1 < start + length data.now)) × (self.new ≡ self.old)
+              | Some tail ↦ (start ≤ self.old.0) × (start + length data.now ≤ self.old.1)
+                  × (tail.now ≡ drop (min (self.old.0 - start) (length data.now)) data.now)
+                  × (self.new.0 ≡ max self.old.0 (start + length data.now))
+            ]
+        }
+    {
+        if start > self.seen || data.len() > self.limit - start {
+            return None;
+        }
+        let skip = (self.seen - start).min(data.len());
+        self.seen = self.seen.max(start + data.len());
+        Some(data.split_at(skip).1)
+    }
+}
+
+#[unconfined]
+fn main() {
+    let mut state = Checkpoint::resume(2, 7).unwrap();
+    for (start, bytes) in [(4, b"efg"), (1, b"bcd"), (1, b"bcd"), (5, b"fgh"), (4, b"efg")] {
+        match state.accept(start, bytes) {
+            Some(tail) => println!("{}: {:?}", state.seen, tail),
+            None => println!("{}: refused", state.seen),
+        }
+    }
+}
+
+#[test]
+fn replay_after_restart() {
+    let mut state = Checkpoint::resume(0, 6).unwrap();
+    assert_eq!(state.accept(0, b"abcd").unwrap(), b"abcd");
+    let mut restored = Checkpoint::resume(state.seen, state.limit).unwrap();
+    assert!(restored.accept(0, b"abc").unwrap().is_empty());
+    assert_eq!(restored.accept(2, b"cdef").unwrap(), b"ef");
+    assert_eq!(restored.seen, 6);
+}
+
+#[test]
+fn no_gap_or_wraparound() {
+    assert!(Checkpoint::resume(4, 3).is_none());
+    let mut state = Checkpoint::resume(usize::MAX - 1, usize::MAX).unwrap();
+    assert!(state.accept(usize::MAX, b"").is_none());
+    assert!(state.accept(usize::MAX - 1, b"xy").is_none());
+    assert_eq!(state.seen, usize::MAX - 1);
+    assert_eq!(state.accept(usize::MAX - 1, b"x").unwrap(), b"x");
+    assert!(state.accept(usize::MAX, b"").unwrap().is_empty());
+}

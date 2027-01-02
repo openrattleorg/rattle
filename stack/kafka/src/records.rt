@@ -1,0 +1,309 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Uncompressed Kafka record batches with magic 2.
+
+use crate::Error;
+use crate::wire::{Reader, Writer, utf8};
+
+// From the partition leader epoch through the record count.
+const BATCH_HEADER: usize = 49;
+const ATTR_TIMESTAMP: i16 = 1 << 3;
+const ATTR_CONTROL: i16 = 1 << 5;
+const ATTR_DELETE_HORIZON: i16 = 1 << 6;
+
+/// Where the record timestamp comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimestampType {
+    CreateTime,
+    LogAppendTime,
+}
+
+/// A string key and a nullable byte value attached to a record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordHeader {
+    pub key: String,
+    pub value: Option<Vec<u8>>,
+}
+
+/// A record with batch-relative positions and nullable data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub offset_delta: i32,
+    pub timestamp_delta: i64,
+    pub key: Option<Vec<u8>>,
+    pub value: Option<Vec<u8>>,
+    pub headers: Vec<RecordHeader>,
+}
+
+/// The positions and records in a magic-2 data batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordBatch {
+    pub base_offset: i64,
+    pub partition_leader_epoch: i32,
+    /// May represent the deletion horizon in a compacted batch.
+    pub base_timestamp: i64,
+    pub max_timestamp: i64,
+    pub timestamp_type: TimestampType,
+    pub has_delete_horizon: bool,
+    /// Written by the broker itself, such as the end of a transaction. Its entries aren't data, so `records` is empty.
+    pub control: bool,
+    /// Retained even when compaction drops the last record.
+    pub last_offset_delta: i32,
+    pub records: Vec<Record>,
+}
+
+impl RecordBatch {
+    /// The offset to fetch after this batch. A batch without records moves it forward too.
+    pub fn next_offset(&self) -> Result<i64, Error> {
+        self.base_offset.checked_add(i64::from(self.last_offset_delta) + 1).ok_or(Error::RecordOffset)
+    }
+
+    /// Compute a record's absolute offset and check the batch range.
+    pub fn offset(&self, record: &Record) -> Result<i64, Error> {
+        if record.offset_delta < 0 || record.offset_delta > self.last_offset_delta {
+            return Err(Error::RecordOffset);
+        }
+        self.base_offset.checked_add(i64::from(record.offset_delta)).ok_or(Error::RecordOffset)
+    }
+
+    /// Compute a record timestamp using the batch's timestamp type.
+    pub fn timestamp(&self, record: &Record) -> Result<i64, Error> {
+        match self.timestamp_type {
+            TimestampType::CreateTime => {
+                self.base_timestamp.checked_add(record.timestamp_delta).ok_or(Error::RecordTimestamp)
+            }
+            TimestampType::LogAppendTime => Ok(self.max_timestamp),
+        }
+    }
+}
+
+/// Encode one batch with no compression and no producer identity.
+pub fn encode_batch(batch: &RecordBatch) -> Result<Vec<u8>, Error> {
+    let mut payload = Writer::new();
+    let mut attributes = 0i16;
+    if batch.timestamp_type == TimestampType::LogAppendTime {
+        attributes |= ATTR_TIMESTAMP;
+    }
+    if batch.has_delete_horizon {
+        attributes |= ATTR_DELETE_HORIZON;
+    }
+    if batch.control {
+        attributes |= ATTR_CONTROL;
+    }
+    payload.i16(attributes);
+    payload.i32(batch.last_offset_delta);
+    payload.i64(batch.base_timestamp);
+    payload.i64(batch.max_timestamp);
+    payload.i64(-1); // Producer id.
+    payload.i16(-1); // Producer epoch.
+    payload.i32(-1); // Base sequence.
+    payload.i32(signed_length(batch.records.len())?);
+    for record in &batch.records {
+        batch.offset(record)?;
+        batch.timestamp(record)?;
+        write_record(&mut payload, record)?;
+    }
+
+    let length = payload.data.len().checked_add(9).ok_or(Error::LengthOverflow)?;
+    let mut out = Writer::new();
+    out.i64(batch.base_offset);
+    out.i32(signed_length(length)?);
+    out.i32(batch.partition_leader_epoch);
+    out.i8(2);
+    out.i32(crc32c(&payload.data) as i32);
+    out.raw(&payload.data);
+    Ok(out.into_bytes())
+}
+
+/// Convert a size to a signed length field without narrowing.
+fn signed_length(length: usize) -> Result<i32, Error> {
+    i32::try_from(length).map_err(|_: std::num::TryFromIntError| Error::LengthOverflow)
+}
+
+/// Write one length-delimited record.
+fn write_record(out: &mut Writer, record: &Record) -> Result<(), Error> {
+    let mut body = Writer::new();
+    body.i8(0); // Record attributes.
+    body.varlong(record.timestamp_delta);
+    body.varint(record.offset_delta);
+    write_nullable(&mut body, record.key.as_deref())?;
+    write_nullable(&mut body, record.value.as_deref())?;
+    body.varint(signed_length(record.headers.len())?);
+    for header in &record.headers {
+        body.varint(signed_length(header.key.len())?);
+        body.raw(header.key.as_bytes());
+        write_nullable(&mut body, header.value.as_deref())?;
+    }
+    out.varint(signed_length(body.data.len())?);
+    out.raw(&body.data);
+    Ok(())
+}
+
+/// Write a nullable record field using its signed byte count.
+fn write_nullable(out: &mut Writer, data: Option<&[u8]>) -> Result<(), Error> {
+    match data {
+        Some(bytes) => {
+            out.varint(signed_length(bytes.len())?);
+            out.raw(bytes);
+        }
+        None => out.varint(-1),
+    }
+    Ok(())
+}
+
+/// Read complete batches in order. A final partial batch is consumed and omitted.
+/// A control batch is returned without its entries, since a reader has to fetch past it.
+pub fn decode_batches(bytes: &[u8], elements: usize) -> Result<Vec<RecordBatch>, Error> {
+    let mut reader = Reader::new(bytes, elements);
+    read_batches(&mut reader)
+}
+
+/// Read a batch set using the enclosing message's element budget.
+pub(crate) fn read_batches(reader: &mut Reader<'_>) -> Result<Vec<RecordBatch>, Error> {
+    let mut batches = Vec::new();
+    while reader.remaining() >= 12 {
+        let base_offset = reader.i64()?;
+        let length = nonnegative(reader.i32()?)?;
+        if length > reader.remaining() {
+            break;
+        }
+        if length < BATCH_HEADER {
+            return Err(Error::InvalidLength);
+        }
+        reader.count(1, BATCH_HEADER)?;
+        let bytes = reader.take(length)?;
+        batches.push(reader.within(bytes, |batch_reader: &mut Reader<'_>| {
+            read_batch(batch_reader, base_offset)
+        })?);
+    }
+    reader.take(reader.remaining())?;
+    Ok(batches)
+}
+
+/// Verify the batch prefix and CRC before opening the payload.
+fn read_batch(reader: &mut Reader<'_>, base_offset: i64) -> Result<RecordBatch, Error> {
+    let partition_leader_epoch = reader.i32()?;
+    let magic = reader.i8()?;
+    if magic != 2 {
+        return Err(Error::RecordMagic(magic));
+    }
+    let expected_crc = reader.i32()? as u32;
+    let payload = reader.take(reader.remaining())?;
+    if crc32c(payload) != expected_crc {
+        return Err(Error::RecordCrc);
+    }
+    reader.within(payload, |body: &mut Reader<'_>| {
+        read_batch_payload(body, base_offset, partition_leader_epoch)
+    })
+}
+
+/// Read the batch fields and the uncompressed data records, and skip what a control batch holds.
+fn read_batch_payload(
+    reader: &mut Reader<'_>,
+    base_offset: i64,
+    partition_leader_epoch: i32,
+) -> Result<RecordBatch, Error> {
+    let attributes = reader.i16()?;
+    let codec = (attributes & 7) as u8;
+    if codec != 0 {
+        return Err(Error::Compression(codec));
+    }
+    let mut batch = RecordBatch {
+        base_offset,
+        partition_leader_epoch,
+        last_offset_delta: reader.i32()?,
+        base_timestamp: reader.i64()?,
+        max_timestamp: reader.i64()?,
+        timestamp_type: if attributes & ATTR_TIMESTAMP == 0 {
+            TimestampType::CreateTime
+        } else {
+            TimestampType::LogAppendTime
+        },
+        has_delete_horizon: attributes & ATTR_DELETE_HORIZON != 0,
+        control: attributes & ATTR_CONTROL != 0,
+        records: Vec::new(),
+    };
+    if batch.last_offset_delta < 0 {
+        return Err(Error::RecordOffset);
+    }
+    batch.next_offset()?;
+    if batch.control {
+        reader.take(reader.remaining())?;
+        return Ok(batch);
+    }
+    reader.take(14)?; // Producer id, epoch and base sequence.
+    let count = nonnegative(reader.i32()?)?;
+    reader.count(count, 7)?;
+    for _ in 0..count {
+        let length = nonnegative(reader.varint()?)?;
+        let bytes = reader.take(length)?;
+        let record = reader.within(bytes, read_record)?;
+        batch.offset(&record)?;
+        batch.timestamp(&record)?;
+        batch.records.push(record);
+    }
+    Ok(batch)
+}
+
+/// Convert a signed length or count to a nonnegative size.
+fn nonnegative(length: i32) -> Result<usize, Error> {
+    usize::try_from(length).map_err(|_: std::num::TryFromIntError| Error::InvalidLength)
+}
+
+/// Read the signed length and bytes of a nullable record field.
+fn read_nullable(reader: &mut Reader<'_>) -> Result<Option<Vec<u8>>, Error> {
+    let length = reader.varint()?;
+    if length == -1 {
+        return Ok(None);
+    }
+    Ok(Some(reader.take(nonnegative(length)?)?.to_vec()))
+}
+
+/// Read the fields of one length-delimited record.
+fn read_record(reader: &mut Reader<'_>) -> Result<Record, Error> {
+    reader.i8()?; // Record attributes are reserved.
+    let timestamp_delta = reader.varlong()?;
+    let offset_delta = reader.varint()?;
+    let key = read_nullable(reader)?;
+    let value = read_nullable(reader)?;
+    let count = nonnegative(reader.varint()?)?;
+    reader.count(count, 2)?;
+    let mut headers = Vec::new();
+    for _ in 0..count {
+        let length = nonnegative(reader.varint()?)?;
+        let key = utf8(reader.take(length)?)?.to_owned();
+        let value = read_nullable(reader)?;
+        headers.push(RecordHeader { key, value });
+    }
+    Ok(Record { offset_delta, timestamp_delta, key, value, headers })
+}
+
+const CRC_TABLE: [u32; 256] = crc_table();
+
+/// Build the Castagnoli lookup table at compile time.
+const fn crc_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut word = byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            word = if word & 1 == 0 { word >> 1 } else { (word >> 1) ^ 0x82f6_3b78 };
+            bit += 1;
+        }
+        table[byte] = word;
+        byte += 1;
+    }
+    table
+}
+
+/// CRC-32C (Castagnoli), as used by record batches.
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in data {
+        let index = ((crc & 0xff) as u8) ^ byte;
+        crc = (crc >> 8) ^ CRC_TABLE[usize::from(index)];
+    }
+    !crc
+}

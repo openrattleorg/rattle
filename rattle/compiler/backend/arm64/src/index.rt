@@ -22,8 +22,10 @@ struct Place {
     position: usize,
 }
 
+/// Maps item IDs to positions in the caller's units and holds the types and foreign imports used during linking.
 #[derive(Drop)]
 pub(crate) struct Index {
+    pub(crate) optimize_integers: bool,
     limits: CompilationConfig,
     functions: HashMap<u64, Place>,
     /// Statics and thread-locals.
@@ -35,8 +37,10 @@ pub(crate) struct Index {
 }
 
 impl Index {
+    /// Starts an empty unit index with the supplied type limits and optional integer rewrites disabled.
     pub(crate) fn new(limits: CompilationConfig) -> Self {
         Index {
+            optimize_integers: false,
             limits,
             functions: HashMap::new(),
             data: HashMap::new(),
@@ -70,6 +74,7 @@ impl Index {
         }
     }
 
+    /// Drops all code and data positions before replacing the unit list.
     pub(crate) fn forget_items(&mut self) {
         self.functions.clear();
         self.data.clear();
@@ -86,6 +91,7 @@ impl Index {
         }
     }
 
+    /// Recreates the type and impl map under the original compilation limits.
     pub(crate) fn forget_types(&mut self) {
         self.types = ItemMap::new(self.limits);
     }
@@ -109,11 +115,13 @@ impl Index {
         self.adapters.insert(adapter);
     }
 
+    /// Clears both imported crossings and the set of known adapter IDs for a rebuild.
     pub(crate) fn forget_crossings(&mut self) {
         self.crossings.clear();
         self.adapters.clear();
     }
 
+    /// Fetches packed code by item ID from the same ordered units that populated the index.
     pub(crate) fn function<'a>(&self, units: &[&'a Unit], id: ItemId) -> Option<&'a PackedFunction> {
         let place = self.functions.get(&id.to_bits())?;
         Some(units.get(place.unit)?.functions().get(place.position)?.item())
@@ -131,25 +139,30 @@ impl Index {
         self.limits.max_type_depth().saturating_mul(2)
     }
 
+    /// Exposes the combined type and impl declarations used to create a layout table.
     pub(crate) fn types(&self) -> &ItemMap {
         &self.types
     }
 
+    /// Looks up an imported foreign crossing by the ID of its ABI adapter.
     pub(crate) fn crossing(&self, adapter: u64) -> Option<&Crossing> {
         self.crossings.get(&adapter)
     }
 
+    /// Returns the known adapter IDs, including any with no indexed crossing.
     pub(crate) fn adapters(&self) -> &HashSet<u64> {
         &self.adapters
     }
 }
 
+/// Erases a position only if it still belongs to the unit being replaced.
 fn remove(places: &mut HashMap<u64, Place>, id: u64, unit: usize) {
     if matches!(places.get(&id), Some(place) if place.unit == unit) {
         places.remove(&id);
     }
 }
 
+/// Selects declarations that contribute an addressable static or thread-local item.
 pub(crate) fn is_data(it: &PackedDeclaration) -> bool {
     matches!(it.get(), Declaration::Static(_) | Declaration::ThreadLocal(_))
 }

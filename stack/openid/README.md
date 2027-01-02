@@ -43,6 +43,8 @@ They fill in an `App`; everything after that is the same sign-in. Register the a
 
 Register a **public native client** with your OpenID Connect provider. The provider must accept a loopback redirect with an OS-assigned port and PKCE with S256. Give the app the issuer, authorization endpoint, token endpoint and JWKS URL from the provider's configuration. Copy its `authorization_response_iss_parameter_supported` setting to `issuer_in_response`. All four provider URLs use HTTPS. Give each issuer in the app a distinct registered callback path.
 
+The task below shows the worker and cancellation wiring with the built-in opener. On the current Rattle Linux target, use the `sign_in_with` handoff shown below.
+
 ```rust
 use openid::desktop::{self, App, Cancel, Registration};
 
@@ -81,7 +83,9 @@ impl Drop for SignIn {
 
 Handle `data-on-sign-in-done` on the root element and call `task.take()` once. Other apps can call `sign_in` on their own worker. Use `(person.id.issuer(), person.id.subject())` to identify the account. The app owns the tokens and chooses whether to store a refresh token in its platform credential store.
 
-On macOS or Linux, `sign_in` launches `/usr/bin/open` or `/usr/bin/gio` directly. A missing executable, handler or failed launch returns `Error::Browser`. These platforms also support `sign_in_with`. A program needs `sign_in_with` today, because Rattle's standard library cannot launch a subprocess yet. Both entry points return `Error::Unsupported` on Windows.
+The built-in `sign_in` launcher uses `ShellExecuteW` on Windows, `/usr/bin/open` on macOS and `/usr/bin/gio` on Linux. A missing executable, handler or failed launch returns `Error::Browser`. Both entry points bind to loopback, with an exclusive port on Windows. In the current Linux Rattle build, `sign_in` returns `Error::Unsupported` because the standard library cannot launch a subprocess yet. Rattle's macOS and Windows targets are still waiting.
+
+`open` and `gio` get the address as a process argument. An app that wants to hand it over in another way uses `sign_in_with`.
 
 An app using `sign_in_with` can ask its UI to display the checked HTTPS link for the person to open in their system browser. The opener returns promptly with `true` when it has handed off the address. Return `false` to report a launch failure.
 
@@ -97,7 +101,7 @@ let worker = std::thread::spawn(move || {
 
 The app listens on a free port at `127.0.0.1`, falling back to `[::1]`. The first valid code or provider error closes the listener. Favicon requests and invalid answers leave it open. Eight connections can be read in parallel, with a 16 KiB request head and an 8 KiB query limit. Extra connections wait in the OS queue while slots are full. Every accepted connection has one second, including one that sends nothing. The browser has five minutes overall. The return page renders the app's words as plain text. The app sees `Error::Denied` for `access_denied` and `Error::Provider` for other authorization errors.
 
-Cancellation closes the listener and cleans up the built-in opener process once startup returns control. A caller's opener also runs synchronously. The attempt checks cancellation and the deadline when it returns. An HTTPS request already in flight keeps the provider client's ten-second timeout. The attempt checks cancellation again when the request returns before doing more work or returning tokens. If a system name lookup outlasts the client deadline, `client` lets that lookup finish separately.
+Cancellation closes the listener. The built-in subprocess opener is cleaned up once startup returns control. A Windows shell call already running on its worker can finish. A caller's opener runs synchronously, and the attempt checks cancellation and the deadline when it returns. An HTTPS request already in flight keeps the provider client's ten-second timeout. The attempt checks cancellation again when the request returns before doing more work or returning tokens. If a system name lookup outlasts the client deadline, `client` lets that lookup finish separately.
 
 **Desktop discovery.** The app supplies the registration settings. `auth::discovery::read` refuses discovery documents that advertise only the public token authentication method `none`. For those providers, copy the four URLs and issuer response setting from their published metadata.
 

@@ -1,0 +1,55 @@
+// A page that fills the screen, with a bar at the bottom that stays above the
+// on-screen keyboard.
+
+#![dialect(Rust)]
+
+use ui::element::{Element, Node};
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+use ui_web::safe_area::{self, CLEAR, Covered};
+
+/// A screen with a bar at its end.
+struct Screen;
+
+impl App for Screen {
+    type State = String;
+    type Msg = ();
+
+    fn update(_: &mut String, _: (), _: &mut Outbox<()>) {}
+
+    fn on_event(answer: &mut String, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        match (name, event) {
+            ("watch", _) => {
+                if let Err(error) = safe_area::watch("covered") {
+                    *answer = format!("{error:?}");
+                }
+            }
+            ("covered", Event::Custom { detail, .. }) => {
+                if let Some(Covered { top, right, bottom, left, keyboard }) = Covered::read(detail) {
+                    *answer = format!("{top} {right} {bottom} {left}, keyboard {keyboard}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn view(answer: &String) -> Element {
+        let node = |tag: &str, id: &str| Node::new(tag).unwrap().attr("id", id).unwrap();
+        let text = |node: Node, text: &str| Element::node(node.child(Element::text(text)).unwrap());
+        let screen = node("div", "screen").attr("data-on-covered", "covered").unwrap();
+        let screen = screen.attr("style", &format!("position:fixed;inset:0;display:flex;flex-direction:column;{CLEAR}")).unwrap();
+        let answer = text(node("output", "answer").attr("style", "flex:1").unwrap(), answer);
+        let bar = text(node("button", "bar").attr("data-on-click", "watch").unwrap(), "Watch");
+        Element::node(screen.with_children([answer, bar]).unwrap())
+    }
+
+    fn message(_: &str) -> Option<()> {
+        None
+    }
+}
+
+/// Starts the app in the page.
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_start() -> usize {
+    ui_web::start::<Screen>("none".to_owned())
+}

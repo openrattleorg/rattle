@@ -5,35 +5,30 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Object {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
-use Rattle.core.contracts {𝓁} as core_contracts
-from Rattle.core.specs.Lemmas.Unsafe.Allocator.Numbers {𝓁} use usize_quotient
+from Rattle.alloc.specs.Heap use Rest, the_heap
+from Rattle.core.specs.Lemmas.Numbers.Widening {𝓁} use is_ref_dyn, words_of
+from Rattle.core.specs.Lemmas.Objects.ObjectSteps {𝓁} use past_words
+from Rattle.core.specs.Lemmas.Objects.Tails.References {𝓁} use
+    ref_tail_in, tail_marks, tail_out, tail_shares
 from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use
     callee_floor, calls_down, naming_pointer, nth_pointer, rewriting_latest, with_plain
 from Rattle.core.specs.Lemmas.Steps.Entering {𝓁} use entered, passed_on
 from Rattle.core.specs.Lemmas.Steps.Invoking use invoking
-from Rattle.core.specs.Lemmas.Objects.ObjectSteps {𝓁} use past_words
-from Rattle.core.specs.Lemmas.Objects.Tails.References {𝓁} use
-    ref_tail_in, tail_marks, tail_out, tail_shares
-from Rattle.core.specs.Lemmas.Numbers.Widening {𝓁} use is_ref_dyn, words_of
+from Rattle.core.specs.Lemmas.Steps.Listed {𝓁} use implementing_listed
 from Rattle.core.specs.Lemmas.Steps.Wrappers {𝓁} use the_row
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Numbers {𝓁} use usize_quotient
 from Rattle.core.specs.Lemmas.Written use fact_among, with_clause
 from Rattle.core.specs.Objects.Tail {𝓁} use Found
-use Rattle.core.types {𝓁} as core_types
-from Rattle.core.specs.Lemmas.Steps.Listed {𝓁} use implementing_listed
-use Rattle.std.contracts {𝓁} as contracts
-use Rattle.std.crate.contracts {𝓁} as private_contracts
-use Rattle.std.crate.goals {𝓁} as goals
+from Rattle.core.specs.Unsafe.Allocator.Trait use Members
 from Rattle.std.crate.proofs.Rc.Laws {𝓁} use observer_out, rc_out
 from Rattle.std.crate.proofs.Rc.ObjectLaws {𝓁} use ObserverDyn, OwnerDyn, as_observers, as_owners
 from Rattle.std.crate.proofs.Shared.ArcParts {𝓁} use atomics_of
 from Rattle.std.crate.proofs.Shared.ObjectLaws {𝓁} use concretes, look_wide, wide_of
 from Rattle.std.crate.proofs.Shared.ObjectLayout {𝓁} use block_bounds, is_block, value_layout
 from Rattle.std.crate.proofs.Shared.ObjectLending {𝓁} use plain
-use Rattle.std.crate.src
 from Rattle.std.specs.Owners.Arc {𝓁} use value_in
 from Rattle.std.specs.Owners.SharedObject {𝓁} use
     Form, count_size, fcell_table, rounded, value_offset
-use Rattle.std.types {𝓁} as types
 from RattleAssertions.Assertion {𝓁} use Resources, emp
 from RattleContracts.Forms.Facts use by_fact
 from RattleContracts.Objects {𝓁} use with_tag
@@ -85,6 +80,14 @@ from RattleTyping.Givens use use_among
 from std.List use [], ◌∷◌
 from std.Option use none
 from std.Path use ap, refl, subst, sym
+use Rattle.alloc.types {𝓁} as alloc_types
+use Rattle.core.contracts {𝓁} as core_contracts
+use Rattle.core.types {𝓁} as core_types
+use Rattle.std.contracts {𝓁} as contracts
+use Rattle.std.crate.contracts {𝓁} as private_contracts
+use Rattle.std.crate.goals {𝓁} as goals
+use Rattle.std.crate.src
+use Rattle.std.types {𝓁} as types
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
   pub rc-object-counts-impl-Owner-D-C-O-new-by_hand : goals.rc-object-counts-impl-Owner-D-C-O-new
@@ -134,19 +137,23 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           have [ "table", "tail" ] [ "table" ] (
               choosing₁ _ (x.T.name, found) (mono itself (give free ⨾ give listed))
               ⨾ same (mean (fcell_table T D tag table)))
+          let A = alloc_types.alloc-Global-name
+          let X : Members {𝓁} = record { heap = λ _. the_heap; Extra = Rest }
           z ←
               obtain "block"
-                (rc_out (used contracts.rc-Rc-ownership refl) T m (first_value g.0.values))
+                (rc_out (used contracts.rc-Rc-ownership refl) _ X T A m (first_value g.0.values))
+          have [ "block" ] [ "_", "block" ] itself
+          is_place ← obtain "block" itself
           let p = z.0
           let defined = K.has_types types.sync-arc-ArcInner-head.id _ refl
-          let it = is_block c p defined refl (declared_variants defined (to_args [ c ]) refl) z.1
-          rewriting 0 refl (sym z.2)
+          let it = is_block c p defined refl (declared_variants defined (to_args [ c ]) refl) is_place
+          rewriting 0 refl (sym z.3)
           assigning refl
           converting refl as_raw refl
           past_copies refl
-          addressing refl z.1
+          addressing refl is_place
           rewriting_latest refl (ap ptr (sym it.owners))
-          converting refl (λ _. place_non_null z.1) refl
+          converting refl (λ _. place_non_null is_place) refl
           past_words refl
           returning refl
           leaving [ "table", "block" ] refl (
@@ -224,6 +231,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
 
   pub rc-object-counts-impl-Owner-D-C-O-2-cell-by_hand :
       goals.rc-object-counts-impl-Owner-D-C-O-2-cell
+  unfolding RattleOwnership.Lifetime.meet
   rc-object-counts-impl-Owner-D-C-O-2-cell-by_hand G B x uses _ _ =
       let all_uses = goals.rc-object-counts-impl-Owner-D-C-O-2-cell-uses in
       let used = use_among G B.callees all_uses uses in
@@ -319,13 +327,14 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
               choosing _ nil (
                 choosing₁ _ (V, (tag, m, found))
                   (mono itself (
-                    mono itself (mono itself (second _) ⨾ shared_included _ _ _ _ _)
+                    mono itself (mono itself (second _ ⨾ first _) ⨾ shared_included _ _ _ _ _)
                     ⨾ tail_shares T V D.1 D.2 κ m (value_in c p)))
                 ⨾ ref_tail_in (used core_contracts.object-tail-RefTail-ownership refl) κ D.0 D.1 nil
                     (value_in c p) table
                 ⨾ with_plain λ _. tt))
 
   pub rc-object-counts-impl-Owner-D-D-as_ref-by_hand : goals.rc-object-counts-impl-Owner-D-D-as_ref
+  unfolding RattleOwnership.Lifetime.meet
   rc-object-counts-impl-Owner-D-D-as_ref-by_hand G B x uses _ _ =
       let all_uses = goals.rc-object-counts-impl-Owner-D-D-as_ref-uses in
       let used = use_among G B.callees all_uses uses in
@@ -410,7 +419,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           leaving [ "table", "tail", "lent", "handle" ] refl (
               choosing _ (left_of g.0.models) (
                 mono itself (
-                  mono itself (mono itself (second _) ⨾ shared_included _ _ _ _ _)
+                  mono itself (mono itself (second _ ⨾ first _) ⨾ shared_included _ _ _ _ _)
                   ⨾ tail_shares T V D.1 D.2 κ m (value_in c p))
                 ⨾ close_object (is_ref_dyn (used core_contracts.object-RefDyn-ownership refl))
                     (words_of core_types.object-RefDyn-head.id D.0) κ D.0 (left_of g.0.models) V

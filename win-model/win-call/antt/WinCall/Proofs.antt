@@ -1,0 +1,418 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What the caller may rely on across a call: memory that the call may not write, and that no other
+-- thread writes, reads the same after it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from WinCall.After use isKept
+from WinCall.Before use argumentWord, argumentsEnd, isScratch, spans
+from WinCall.Call use Returns
+from WinCall.During use During, LeftAlone, NotMade, Quiet, Rely, hits, inWritten, mayWrite, written
+from WinCall.Machine use Assumed, Moment, Program, bytesAt, gpr, seen, wordAt
+from WinUser.Api use Api
+from WinUser.Bytes use number
+from WinUser.Signature use Arg, Reply
+from X86.Base.Address use
+    ByteUpdate, Bytes, Bytes-loc, Contents-write, Loc, PAddr, byteAfter, newBytes, overlap
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use eqBits, ◌==◌
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, BufferEntry-passes, Internal, MemEvent, Memory, Serve,
+    addPrefetched, enqueue, eqAgent, land, noteWrites, overwrite, pending, setBuffer, setPrefetched,
+    view
+from X86.Proofs.Basics use
+    and_left, and_right, beq_false_of_ne, beq_self, by_cases, eq_of_beq, false_of_not,
+    get_set_other, get_set_same
+from X86.Proofs.Bytes use Contents-get_write, written_outside
+from X86.State.Regs use Gpr, UserRegs
+from X86.Std.List use all, contains, foldl
+from X86.Std.Nat use eqNat
+from std.Bool use false, false≢true, not, true, ◌||◌
+from std.List use List, [], map, map-map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## One byte of memory, at `a`
+
+mod _ (a : PAddr) where
+  abbrev through : Byte → List BufferEntry → Byte
+  through b q = foldl (byteAfter a) b (map BufferEntry-bytes q)
+
+  abbrev value : Memory ℕ → Agent ℕ → Byte
+  value m i = Table.get (view m i) a
+
+  value_eq : (m : Memory ℕ) (i : Agent ℕ)
+      → value m i ≡ through (Table.get m.contents a) (Table.get m.buffer i)
+  unfolding view pending
+  value_eq m i = Table.get_ofFn _ a
+
+  hits_append : (q r : List BufferEntry) → hits a (q ++ r) ≡ (hits a q || hits a r)
+  unfolding hits
+  hits_append [] r = refl
+  hits_append (e ∷ q) r = grind_qf (hits_append q r)
+
+  through_append :
+      (b : Byte) (q r : List BufferEntry) → through b (q ++ r) ≡ through (through b q) r
+  through_append b [] r = refl
+  through_append b (e ∷ q) r = through_append (byteAfter a b (BufferEntry-bytes e)) q r
+
+  through_miss : (b : Byte) (q : List BufferEntry) → hits a q ≡ false → through b q ≡ b
+  unfolding hits
+  through_miss b [] h = refl
+  through_miss b (e ∷ q) h =
+      ap (λ c. through c q) (written_outside (BufferEntry-bytes e) a b grind_qf)
+      ∙ through_miss b q grind_qf
+
+  -- Writing the same bytes twice is writing them once.
+  hit_forgets : (bytes : Bytes) (b c : Byte)
+      → contains (Bytes-loc bytes) a ≡ true
+      → byteAfter a b bytes ≡ byteAfter a c bytes
+  unfolding Bytes-loc byteAfter
+  hit_forgets [] b c h = absurd (false≢true h)
+  hit_forgets (x ∷ bytes) b c h =
+      by_cases (a == x.0) (λ e. rw e refl) λ e. rw e (hit_forgets bytes b c (rw e at h))
+
+  -- What passes the older entries shares no byte with them.
+  overlap_of : (l m : Loc) → contains l a ≡ true → contains m a ≡ true → overlap l m ≡ true
+  unfolding overlap
+  overlap_of [] m h k = absurd (false≢true h)
+  overlap_of (x ∷ l) m h k =
+      by_cases (a == x)
+        (λ e.
+          let there : contains m x ≡ true = subst (λ y. contains m y ≡ true) (eq_of_beq a x e) k in
+          rw there refl)
+        λ e. let rest = overlap_of l m (rw e at h) k in grind_qf
+
+  passed_miss : (p : Profile) (e : BufferEntry) (older : List BufferEntry)
+      → contains (Bytes-loc (BufferEntry-bytes e)) a ≡ true
+      → all older (BufferEntry-passes p e) ≡ true
+      → hits a older ≡ false
+  unfolding hits BufferEntry-passes
+  passed_miss p e [] h k = refl
+  passed_miss p e (o ∷ older) h k =
+      let apart : not (overlap (Bytes-loc (BufferEntry-bytes e)) (Bytes-loc (BufferEntry-bytes o)))
+          ≡ true =
+        and_right _ _ (and_left _ _ k) in
+      let first : contains (Bytes-loc (BufferEntry-bytes o)) a ≡ false =
+        false_of_not _ λ c. false≢true (rw (overlap_of _ _ h c) at apart) in
+      rw first (passed_miss p e older h (and_right _ _ k))
+
+  -- An entry that may leave the buffer does not change what its own thread sees, whether it stays
+  -- there or not.
+  leaves_same : (p : Profile) (b : Byte) (older newer : List BufferEntry) (e : BufferEntry)
+      → all older (BufferEntry-passes p e) ≡ true
+      → (through (byteAfter a b (BufferEntry-bytes e)) (older ++ newer)
+          ≡ through b (older ++ e ∷ newer))
+        × (through (byteAfter a b (BufferEntry-bytes e)) (older ++ e ∷ newer)
+            ≡ through b (older ++ e ∷ newer))
+  leaves_same p b older newer e h =
+      let w = BufferEntry-bytes e in
+      by_cases (contains (Bytes-loc w) a)
+        (λ c.
+          let miss = passed_miss p e older c h in
+          let late : through b (older ++ e ∷ newer) ≡ through (byteAfter a b w) newer =
+            through_append b older (e ∷ newer)
+            ∙ ap (λ x. through (byteAfter a x w) newer) (through_miss b older miss) in
+          (through_append _ older newer
+              ∙ ap (λ x. through x newer) (through_miss _ older miss)
+              ∙ sym late,
+            through_append _ older (e ∷ newer)
+              ∙ ap (λ x. through (byteAfter a x w) newer) (through_miss _ older miss)
+              ∙ ap (λ x. through x newer) (hit_forgets w _ _ c)
+              ∙ sym late))
+        λ c.
+          let none : (d : Byte) → byteAfter a d w ≡ d = λ d. written_outside w a d c in
+          (through_append _ older newer
+              ∙ ap (λ x. through (through x older) newer) (none b)
+              ∙ ap (λ x. through x newer) (sym (none (through b older)))
+              ∙ sym (through_append b older (e ∷ newer)),
+            ap (λ x. through x (older ++ e ∷ newer)) (none b))
+
+  -- After a step of agent `j` that does not write the byte, memory has the same byte and the buffers
+  -- have no new entry that writes it.
+  record Untouched (m : Memory ℕ) (j : Agent ℕ) (n : Memory ℕ) : Type 0 where
+    contents : Table.get n.contents a ≡ Table.get m.contents a
+    others : (k : Agent ℕ) → k ≢ j → Table.get n.buffer k ≡ Table.get m.buffer k
+    added : List BufferEntry
+    misses : hits a added ≡ false
+    own : Table.get n.buffer j ≡ Table.get m.buffer j ++ added
+
+  append_nil : (q : List BufferEntry) → q ≡ q ++ []
+  append_nil [] = refl
+  append_nil (e ∷ q) = ap (e ∷◌) (append_nil q)
+
+  -- Only the copies of code that were fetched early have changed.
+  same_data : {m n : Memory ℕ} {j : Agent ℕ}
+      → n.contents ≡ m.contents
+      → n.buffer ≡ m.buffer
+      → Untouched m j n
+  unfolding hits
+  same_data {m} {n} {j} c b = record {
+    contents = ap (λ t. Table.get t a) c;
+    others = λ k _. ap (λ t. Table.get t k) b;
+    added = [];
+    misses = refl;
+    own = ap (λ t. Table.get t j) b ∙ append_nil _;
+  }
+
+  queued : {m n : Memory ℕ} {j : Agent ℕ} (e : BufferEntry)
+      → n.contents ≡ m.contents
+      → n.buffer ≡ Table.set m.buffer j (Table.get m.buffer j ++ [ e ])
+      → contains (Bytes-loc (BufferEntry-bytes e)) a ≡ false
+      → Untouched m j n
+  unfolding hits
+  queued {m} {n} {j} e c b h = record {
+    contents = ap (λ t. Table.get t a) c;
+    others =
+        λ k d. ap (λ t. Table.get t k) b ∙ get_set_other m.buffer j k _ (beq_false_of_ne k j d);
+    added = [ e ];
+    misses = rw h refl;
+    own = ap (λ t. Table.get t j) b ∙ get_set_same m.buffer j _;
+  }
+
+  landed : {m n : Memory ℕ} {j : Agent ℕ} (bytes : Bytes)
+      → n.contents ≡ Contents-write m.contents bytes
+      → n.buffer ≡ m.buffer
+      → contains (Bytes-loc bytes) a ≡ false
+      → Untouched m j n
+  unfolding hits
+  landed {m} {n} {j} bytes c b h = record {
+    contents =
+        ap (λ t. Table.get t a) c
+        ∙ Contents-get_write m.contents bytes a
+        ∙ written_outside bytes a _ h;
+    others = λ k _. ap (λ t. Table.get t k) b;
+    added = [];
+    misses = refl;
+    own = ap (λ t. Table.get t j) b ∙ append_nil _;
+  }
+
+  new_loc : (changes : List ByteUpdate) → Bytes-loc (newBytes changes) ≡ map (λ c. c.addr) changes
+  unfolding Bytes-loc newBytes
+  new_loc changes = map-map _ _ changes
+
+  served : {p : Profile} {m : Memory ℕ} {j : Agent ℕ} {n : Memory ℕ} {e : MemEvent}
+      → Serve p m j e n
+      → contains (written e) a ≡ false
+      → Untouched m j n
+  unfolding written enqueue setBuffer setPrefetched noteWrites land overwrite addPrefetched
+      BufferEntry-bytes Bytes-loc
+  served (Serve.load _ _ _) h = same_data refl refl
+  served (Serve.store kind bytes) h = queued (BufferEntry.write kind bytes) refl refl h
+  served (Serve.rmw _ changes _ _) h = landed (newBytes changes) refl refl (rw (new_loc changes) h)
+  served (Serve.buffered k) h = queued (BufferEntry.fence k) refl refl refl
+  served (Serve.lfence _) h = same_data refl refl
+  served (Serve.drain _) h = same_data refl refl
+  served Serve.discardPrefetch h = same_data refl refl
+  served Serve.discardRewritten h = same_data refl refl
+  served (Serve.fetch _) h = same_data refl refl
+  served (Serve.fetchEarly _ _ _ _ _ _ _) h = same_data refl refl
+  served (Serve.fetchKeeping _ _) h = same_data refl refl
+  served (Serve.fetchPatched _ _ _) h = same_data refl refl
+  served (Serve.fetchRewritten _ _ _) h = same_data refl refl
+  served (Serve.fetchUnsettled _ _ _) h = same_data refl refl
+  served (Serve.prefetch _) h = same_data refl refl
+  served (Serve.walkRead _ _) h = same_data refl refl
+  served (Serve.walkReadPastBuffer _ _ _) h = same_data refl refl
+  served (Serve.walkUpdate changes _ _) h =
+      landed (newBytes changes) refl refl (rw (new_loc changes) h)
+
+  same_agent : (j k : Agent ℕ) {A : Type 0} → (j ≡ k → A) → (j ≢ k → A) → A
+  same_agent j k f g =
+      by_cases (j == k) (λ c. f (eq_of_beq j k c))
+        λ c. g λ e. false≢true (sym c ∙ subst (λ x. (j == x) ≡ true) e (beq_self j))
+
+  untouched_value :
+      {m n : Memory ℕ} {j : Agent ℕ} (i : Agent ℕ) → Untouched m j n → value n i ≡ value m i
+  untouched_value {m} {n} {j} i h =
+      value_eq n i
+      ∙ same_agent i j
+          (λ e.
+            subst
+              (λ k.
+                through (Table.get n.contents a) (Table.get n.buffer k)
+                ≡ through (Table.get m.contents a) (Table.get m.buffer k))
+              (sym e)
+              (ap (through (Table.get n.contents a)) h.own
+                ∙ through_append _ (Table.get m.buffer j) h.added
+                ∙ through_miss _ h.added h.misses
+                ∙ ap (λ b. through b (Table.get m.buffer j)) h.contents))
+          (λ d.
+            ap (through (Table.get n.contents a)) (h.others i d)
+            ∙ ap (λ b. through b (Table.get m.buffer i)) h.contents)
+      ∙ sym (value_eq m i)
+
+  untouched_quiet :
+      {m n : Memory ℕ} {j : Agent ℕ} (t : ℕ) → Untouched m j n → Quiet a t m → Quiet a t n
+  untouched_quiet {m} {n} {j} t h q i d =
+      same_agent i j
+        (λ e.
+          subst (λ k. hits a (Table.get n.buffer k) ≡ false) (sym e)
+            (ap (hits a) h.own
+              ∙ hits_append (Table.get m.buffer j) h.added
+              ∙ grind_qf (q j (subst (λ k. k ≢ Agent.processor t) e d), h.misses)))
+        λ c. ap (hits a) (h.others i c) ∙ q i d
+
+  middle_miss : (older newer : List BufferEntry) (e : BufferEntry)
+      → hits a (older ++ e ∷ newer) ≡ false
+      → contains (Bytes-loc (BufferEntry-bytes e)) a ≡ false
+  unfolding hits
+  middle_miss [] newer e h = grind_qf
+  middle_miss (o ∷ older) newer e h = middle_miss older newer e grind_qf
+
+  without : (older newer : List BufferEntry) (e : BufferEntry)
+      → hits a (older ++ e ∷ newer) ≡ false
+      → hits a (older ++ newer) ≡ false
+  unfolding hits
+  without [] newer e h = grind_qf
+  without (o ∷ older) newer e h = grind_qf (without older newer e grind_qf)
+
+  -- What both ways for a store to land have in common: `kept` is what stays in the buffer.
+  lands_at :
+      {p : Profile} {m n : Memory ℕ} {j : Agent ℕ} (t : ℕ) (e : BufferEntry)
+      (older newer kept : List BufferEntry)
+      → Table.get m.buffer j ≡ older ++ e ∷ newer
+      → n.contents ≡ Contents-write m.contents (BufferEntry-bytes e)
+      → ((k : Agent ℕ) → k ≢ j → Table.get n.buffer k ≡ Table.get m.buffer k)
+      → Table.get n.buffer j ≡ kept
+      → through (byteAfter a (Table.get m.contents a) (BufferEntry-bytes e)) kept
+        ≡ through (Table.get m.contents a) (older ++ e ∷ newer)
+      → (hits a (older ++ e ∷ newer) ≡ false → hits a kept ≡ false)
+      → Quiet a t m
+      → (value n (Agent.processor t) ≡ value m (Agent.processor t)) × Quiet a t n
+  unfolding hits
+  lands_at {p} {m} {n} {j} t e older newer kept held c others own same fewer q =
+      let i = Agent.processor t in
+      let now : Table.get n.contents a
+          ≡ byteAfter a (Table.get m.contents a) (BufferEntry-bytes e) =
+        ap (λ x. Table.get x a) c ∙ Contents-get_write m.contents (BufferEntry-bytes e) a in
+      (value_eq n i
+          ∙ same_agent i j
+              (λ d.
+                subst
+                  (λ k.
+                    through (Table.get n.contents a) (Table.get n.buffer k)
+                    ≡ through (Table.get m.contents a) (Table.get m.buffer k))
+                  (sym d)
+                  (ap (through (Table.get n.contents a)) own
+                    ∙ ap (λ b. through b kept) now
+                    ∙ same
+                    ∙ ap (through (Table.get m.contents a)) (sym held)))
+              (λ d.
+                let quiet : hits a (older ++ e ∷ newer) ≡ false =
+                  ap (hits a) (sym held) ∙ q j λ x. d (sym x) in
+                let one : contains (Bytes-loc (BufferEntry-bytes e)) a ≡ false =
+                  middle_miss older newer e quiet in
+                ap (through (Table.get n.contents a)) (others i d)
+                ∙ ap (λ b. through b (Table.get m.buffer i))
+                    (now ∙ written_outside (BufferEntry-bytes e) a _ one))
+          ∙ sym (value_eq m i),
+        λ k d.
+          same_agent k j
+            (λ x.
+              ap (λ y. hits a (Table.get n.buffer y)) x
+              ∙ ap (hits a) own
+              ∙ fewer (ap (hits a) (sym held) ∙ q j (subst (λ y. y ≢ i) x d)))
+            λ x. ap (hits a) (others k x) ∙ q k d)
+
+  lands_same : {p : Profile} {m : Memory ℕ} {j : Agent ℕ} {n : Memory ℕ} (t : ℕ)
+      → Internal p m j n
+      → Quiet a t m
+      → (value n (Agent.processor t) ≡ value m (Agent.processor t)) × Quiet a t n
+  unfolding setBuffer land overwrite
+  lands_same {p} {m} {j = j} t (Internal.propagate older e newer held ready) q =
+      lands_at {p = p} t e older newer (older ++ newer) held refl
+        (λ k d. get_set_other m.buffer j k _ (beq_false_of_ne k j d)) (get_set_same m.buffer j _)
+        (leaves_same p _ older newer e ready).0 (without older newer e) q
+  lands_same {p} {m} {j = j} t (Internal.repeatStore older e newer held ready _ _) q =
+      lands_at {p = p} t e older newer (older ++ e ∷ newer) held refl (λ _ _. refl) held
+        (leaves_same p _ older newer e ready).1 (λ h. h) q
+
+-- ## The call
+
+mod _ {P : Program} {p : Profile} {rely : Rely} {t : ℕ} {x : Moment} {args : List Arg} (la : ℕ)
+    (own : P.own la ≡ true) (outside : mayWrite P t x args la ≡ false)
+    (others : (j : Agent ℕ) (e : MemEvent)
+      → rely j e
+      → contains (written e) (P.place la) ≡ false) where
+  during_same : {m n : Memory ℕ}
+      → During P p rely t x args m n
+      → Quiet (P.place la) t m
+      → (value (P.place la) n (Agent.processor t) ≡ value (P.place la) m (Agent.processor t))
+        × Quiet (P.place la) t n
+  during_same During.done q = (refl, q)
+  during_same (During.call j e allowed step rest) q =
+      let h =
+        served (P.place la) step
+          (false_of_not _ λ c. false≢true (sym outside ∙ allowed la own c)) in
+      let r = during_same rest (untouched_quiet (P.place la) t h q) in
+      (r.0 ∙ untouched_value (P.place la) (Agent.processor t) h, r.1)
+  during_same (During.other j e _ relied step rest) q =
+      let h = served (P.place la) step (others j e relied) in
+      let r = during_same rest (untouched_quiet (P.place la) t h q) in
+      (r.0 ∙ untouched_value (P.place la) (Agent.processor t) h, r.1)
+  during_same (During.lands j step rest) q =
+      let h = lands_same (P.place la) t step q in let r = during_same rest h.1 in (r.0 ∙ h.0, r.1)
+
+relied :
+    {rely : Rely} (made : Option ℕ) (j : Agent ℕ) (e : MemEvent) → NotMade made rely j e → rely j e
+relied none j e r = r
+relied (some _) j e r = r.1
+
+mod _ {P : Program} {A : Assumed} {p : Profile} {rely : Rely} {t : ℕ} {made : Option ℕ} {api : Api}
+    {args : List Arg} {reply : Reply} {x y : Moment}
+    (returns : Returns P A p rely t made api args reply x y) where
+  -- A byte of the program that the call may not write, and that nobody else writes, is as before.
+  pub byte_kept : (la : ℕ)
+      → P.own la ≡ true
+      → mayWrite P t x args la ≡ false
+      → LeftAlone P rely t x.memory la
+      → seen P t y.memory la ≡ seen P t x.memory la
+  unfolding seen
+  byte_kept la own outside alone =
+      let first =
+        during_same la own outside (λ j e r. alone.1 j e (relied made j e r)) returns.first
+          alone.0 in
+      ap toNat ((during_same la own outside alone.1 returns.second first.1).0 ∙ first.0)
+
+  bytes_kept : (a n : ℕ)
+      → ((la : ℕ) → a ≤ la → la < a + n → seen P t y.memory la ≡ seen P t x.memory la)
+      → bytesAt (seen P t y.memory) a n ≡ bytesAt (seen P t x.memory) a n
+  unfolding bytesAt
+  bytes_kept a zero h = refl
+  bytes_kept a (suc n) h =
+      λ i. h a omega omega i ∷ bytes_kept (suc a) n (λ la l u. h la omega omega) i
+
+  -- So is a word of the caller's frame above the shadow space and the arguments, unless it lies in a
+  -- buffer that the call writes.
+  pub word_kept : (a : ℕ)
+      → argumentsEnd x args ≤ a
+      → ((la : ℕ)
+          → a ≤ la
+          → la < a + 8
+          → (P.own la ≡ true)
+            × (inWritten (spans P t x args) la ≡ false)
+            × LeftAlone P rely t x.memory la)
+      → wordAt (seen P t y.memory) a ≡ wordAt (seen P t x.memory) a
+  unfolding wordAt mayWrite isScratch
+  word_kept a above h = ap number (
+      bytes_kept a 8 λ la l u. let f = h la l u in byte_kept la f.0 (scratch_ends la omega f.1) f.2)
+    where
+      scratch_ends : (la : ℕ)
+          → argumentsEnd x args ≤ la
+          → inWritten (spans P t x args) la ≡ false
+          → mayWrite P t x args la ≡ false
+      scratch_ends la over k = grind k
+
+  pub rbx_kept : gpr y.user Gpr.rbx ≡ gpr x.user Gpr.rbx
+  unfolding gpr isKept
+  rbx_kept = ap toNat (returns.registers.kept Gpr.rbx refl)
+
+-- The fifth argument lies at `rsp + 32` at the call, where `rsp` is 8 more than after it.
+pub fifth_argument :
+    (see : ℕ → ℕ) (u : UserRegs) → argumentWord see u 4 ≡ wordAt see ((gpr u Gpr.rsp + 8) + 32)
+unfolding argumentWord
+fifth_argument see u = ap (wordAt see) omega

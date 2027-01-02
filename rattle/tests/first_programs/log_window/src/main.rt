@@ -1,0 +1,153 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "INFO" => Some(Level::Info),
+            "WARN" => Some(Level::Warn),
+            "ERROR" => Some(Level::Error),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Level::Info => "INFO",
+            Level::Warn => "WARN",
+            Level::Error => "ERROR",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Entry<'a> {
+    level: Level,
+    service: &'a str,
+    message: String,
+}
+
+fn parse_line(line: &str) -> Option<Entry<'_>> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    match parts.as_slice() {
+        [level, service, rest @ ..] if !rest.is_empty() => Some(Entry {
+            level: Level::parse(level)?,
+            service,
+            message: rest.join(" "),
+        }),
+        _ => None,
+    }
+}
+
+/// Groups consecutive items sharing the same key produced by `key_fn`.
+struct Runs<I, K>
+where
+    I: Iterator,
+{
+    iter: I,
+    pending: Option<(K, I::Item, usize)>,
+    key_fn: fn(&I::Item) -> K,
+}
+
+impl<I, K> Runs<I, K>
+where
+    I: Iterator,
+{
+    fn new(iter: I, key_fn: fn(&I::Item) -> K) -> Self {
+        Runs { iter, pending: None, key_fn }
+    }
+}
+
+impl<I, K: PartialEq> Iterator for Runs<I, K>
+where
+    I: Iterator,
+{
+    type Item = (K, I::Item, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (key, sample, mut count) = match self.pending.take() {
+            Some(state) => state,
+            None => {
+                let first = self.iter.next()?;
+                let key = (self.key_fn)(&first);
+                (key, first, 1)
+            }
+        };
+
+        for item in self.iter.by_ref() {
+            let next_key = (self.key_fn)(&item);
+            if next_key == key {
+                count += 1;
+            } else {
+                self.pending = Some((next_key, item, 1));
+                return Some((key, sample, count));
+            }
+        }
+        Some((key, sample, count))
+    }
+}
+
+fn entry_key<'a>(entry: &Entry<'a>) -> (&'a str, Level) {
+    (entry.service, entry.level)
+}
+
+fn count_errors_in_windows(entries: &[Entry<'_>], width: usize) -> Vec<usize> {
+    if entries.len() < width {
+        return Vec::new();
+    }
+    let mut counts = Vec::new();
+    for start in 0..=entries.len() - width {
+        let window = &entries[start..start + width];
+        let errors = window.iter().filter(|e| e.level == Level::Error).count();
+        counts.push(errors);
+    }
+    counts
+}
+
+fn main() {
+    let lines = [
+        "INFO auth started listener",
+        "INFO auth accepted session",
+        "WARN db slow query 120ms",
+        "ERROR db connection reset",
+        "ERROR db retry failed",
+        "malformed line",
+        "ERROR api upstream timeout",
+        "INFO api recovered",
+        "INFO api served request",
+    ];
+
+    let mut entries = Vec::new();
+    let mut skipped = 0usize;
+    for line in lines {
+        match parse_line(line) {
+            Some(entry) => entries.push(entry),
+            None => skipped += 1,
+        }
+    }
+
+    println!("parsed: {}, skipped: {}", entries.len(), skipped);
+    println!("runs:");
+    let grouped = entries.clone();
+    for ((service, level), sample, count) in Runs::new(grouped.into_iter(), entry_key) {
+        println!(
+            "  {:<4} {:<5} x{} (first: {})",
+            service,
+            level.label(),
+            count,
+            sample.message
+        );
+    }
+
+    let windows = count_errors_in_windows(&entries, 3);
+    println!("error windows (size 3): {windows:?}");
+}

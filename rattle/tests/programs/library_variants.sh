@@ -384,11 +384,11 @@ check_collections() {
     edit $folder/vec_deque/search.rt '{ Ordering::Less } else { Ordering::Greater }' '{ Ordering::Greater } else { Ordering::Less }'
     edit $folder/vec_deque.rt 'if test(self.front_mut()?)' 'if test(self.front_mut().unwrap())'
     refuses std collections-binary_heap-impl-BinaryHeap-T-A-{peek,peek-returns-clause-greatest} \
-        collections-vec_deque-search-impl-VecDeque-T-{binary_search_by-loop-low-preserved,partition_point-closure-1-FnMut-call_mut} \
-        collections-vec_deque-impl-VecDeque-T-pop_front_if \
+        collections-vec_deque-search-impl-VecDeque-T-A-{binary_search_by-loop-low-preserved,partition_point-closure-1-FnMut-call_mut} \
+        collections-vec_deque-impl-VecDeque-T-A-pop_front_if \
         collections-hash_map-disjoint-is_among \
         slice-copies-impl-Repeat-for-a-T-repeat lang-rust-collections-binary_heap-impl-BinaryHeap-T-3-pop \
-        lang-rust-queues-impl-LoosePartialOrd-for-{VecDeque,LinkedList}-T-partial_cmp \
+        lang-rust-queues-impl-LoosePartialOrd-for-{VecDeque-T-A,LinkedList-T}-partial_cmp \
         collections-btree_map-methods-impl-RawMap-K-V-2-get_key_value{,-returns,-returns-clause-key} \
         collections-btree_set-methods-impl-BTreeSet-K-{get,2-take,2-replace-returns-clause-replaces} \
         collections-hash_map-map-impl-HashMap-K-V-S-2-get_key_value \

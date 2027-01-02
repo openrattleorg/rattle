@@ -1,0 +1,31 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! How `main` ends, and how a panic starts to unwind once its message is written.
+
+use crate::boxed::Box;
+use crate::io::shared_stream::OUTPUT;
+use core::any::Any;
+use core::unwinding;
+
+#[lang = "leave_main"]
+#[partial]
+#[unconfined]
+pub fn leave_main(status: u8) -> u8 {
+    OUTPUT.stop_buffering();
+    status
+}
+
+#[partial]
+#[unconfined]
+pub(crate) fn end_with<M: Any + Drop + Send>(payload: M) -> ! {
+    resume(Box::new(payload))
+}
+
+/// It returns, and so does each of its callers, up to `catch_unwind`.
+#[partial]
+#[unconfined]
+pub(crate) fn resume(payload: Box<dyn Any + Drop + Send>) -> ! {
+    unwinding::begin(Box::into_raw(Box::new(payload)) as *mut u8);
+    loop {}
+}

@@ -213,7 +213,7 @@ def pull_to_refresh(phone):
 
 def run(directory):
     wasm = directory / "touch.wasm"
-    build(HERE / "examples/touch.rs", wasm, also=["datetime", "ui-primitives"])
+    build(HERE / "examples/touch.rt", wasm, also=["datetime", "ui-primitives"])
     if str(HERE.parent).encode() in wasm.read_bytes():
         raise SystemExit("touch.wasm includes the local checkout path")
     page = directory / "touch.html"

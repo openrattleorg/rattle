@@ -18,8 +18,9 @@ pub enum Error {
     FamilyInLangItem,
     /// With the name of the other item that the error is about, if there is one.
     Traits(traits::Error, Option<Name>),
-    /// It is worded at once, since it names types that don't outlive the check.
-    Types(String),
+    /// It is worded at once, since it names types that don't outlive the check. The code is as in
+    /// [`Error::code`].
+    Types(String, Option<&'static str>),
     Elaborate(elaborate::Error, Option<Name>),
     /// Elaboration's error of this name, with the variants in words.
     MissingVariants { names: String, is_nested: bool },
@@ -126,16 +127,19 @@ impl Error {
         match error {
             Overlap(id) | MissingMethod(id) | SignatureMismatch(id) | SkippedSupertrait(id) =>
                 Error::Traits(error, Some(name_of(items, &[], id))),
-            traits::Error::UnmetTypeBound(id, Some(needed)) => Error::Types(format!(
-                "`{}` has a bound of `{}`, which doesn't hold here",
-                name_of(items, &[], id).as_str(),
-                name_of(items, &[], needed).as_str()
-            )),
+            traits::Error::UnmetTypeBound(id, Some(needed)) => Error::Types(
+                format!(
+                    "`{}` has a bound of `{}`, which doesn't hold here",
+                    name_of(items, &[], id).as_str(),
+                    name_of(items, &[], needed).as_str()
+                ),
+                None,
+            ),
             traits::Error::UnmetTypeBound(id, None) => Error::Traits(
                 error,
                 Some(name_of(items, &[], id)),
             ),
-            traits::Error::Mixed(mixing) => Error::Types(typeck::mixed(items, mixing)),
+            traits::Error::Mixed(mixing) => Error::Types(typeck::mixed(items, mixing), None),
             _ => Error::Traits(error, None),
         }
     }
@@ -177,7 +181,13 @@ impl Error {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             Error::Borrows(error) => error.code(),
+            Error::Types(_, code) => *code,
             Error::Elaborate(elaborate::Error::LosesLinear, _) => Some("lost-value"),
+            Error::Resolve(resolve::Error::MalformedAttribute) => Some("malformed-attribute"),
+            Error::Syntax(syntax::Error::ChainedComparison) => Some("chained-comparison"),
+            Error::Elaborate(elaborate::Error::NotExhaustive, _) | Error::MissingVariants { .. } =>
+                Some("missing-arm"),
+            Error::Elaborate(elaborate::Error::Refutable, _) => Some("refutable-pattern"),
             _ => None,
         }
     }
@@ -277,7 +287,7 @@ impl Error {
                 error,
                 Some(Name::new(lang.name())),
             ),
-            elaborate::Error::Mixed(mixing) => Error::Types(typeck::mixed(items, mixing)),
+            elaborate::Error::Mixed(mixing) => Error::Types(typeck::mixed(items, mixing), None),
             elaborate::Error::MissingVariants { missing, is_nested } => Error::MissingVariants {
                 names: missing.words(items),
                 is_nested,

@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+
+//! Fonts and the favicon, linked from the page head. See issue #325.
+//!
+//! Owns: `favicon`, `Font` (its preload and its `@font-face` rule) and
+//! the file types each accepts. Never absorbs: the head itself
+//! (`head.rt`), hashing or copying files (the asset pipeline, #323) or
+//! the declaration checks (`style.rt`).
+//!
+//! ```ignore
+//! let font = Font::new("/fonts/inter.woff2")?;
+//! page(vec![page_assets::favicon("/favicon.svg")?, font.preload(),
+//!           head::style(&font.face("Inter", "400")?)])
+//! ```
+//!
+//! A preload starts fetching the font while the page is read, and the
+//! face says `font-display: swap`, so text shows at once in a fallback
+//! font and changes when the font arrives: no invisible text.
+//!
+//! The properties it keeps, tested in `tests/page_assets.rt`: the built
+//! head entries link the favicon and preload the font; a file of the wrong type is refused; a family name
+//! that could break out of the rule is refused.
+
+use crate::element::Element;
+use crate::head;
+use crate::style::StyleError;
+
+/// Why an asset was refused.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AssetError {
+    /// A favicon that is not `.ico`, `.png` or `.svg`.
+    NotAnIcon(String),
+    /// A font that is not `.woff2`, `.woff`, `.ttf` or `.otf`.
+    NotAFont(String),
+    /// A family name or weight that could end the rule.
+    BadFace(String),
+    /// A declaration `style` refused.
+    Style(StyleError),
+}
+
+/// The extension of the path part of `href`, lower case.
+fn extension(href: &str) -> String {
+    let path = href.split(['?', '#']).next().unwrap_or(href);
+    let file = path.rsplit('/').next().unwrap_or(path);
+    match file.rsplit_once('.') {
+        Some((_, ext)) => ext.to_ascii_lowercase(),
+        None => String::new(),
+    }
+}
+
+/// The favicon: `<link rel="icon">` with the type its file has.
+pub fn favicon(href: &str) -> Result<Element, AssetError> {
+    let kind = match extension(href).as_str() {
+        "ico" => "image/x-icon",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        _ => return Err(AssetError::NotAnIcon(href.to_string())),
+    };
+    Ok(head::link_with(&[("rel", "icon"), ("href", href), ("type", kind)]))
+}
+
+/// A font file the page uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Font {
+    href: String,
+    format: &'static str,
+}
+
+impl Font {
+    /// A font at `href`; its type comes from the extension.
+    pub fn new(href: &str) -> Result<Font, AssetError> {
+        if href.chars().any(|c| matches!(c, '"' | '\'' | '(' | ')' | '\\') || c.is_whitespace() || c.is_control()) {
+            return Err(AssetError::NotAFont(href.to_string()));
+        }
+        let format = match extension(href).as_str() {
+            "woff2" => "woff2",
+            "woff" => "woff",
+            "ttf" => "truetype",
+            "otf" => "opentype",
+            _ => return Err(AssetError::NotAFont(href.to_string())),
+        };
+        Ok(Font { href: href.to_string(), format })
+    }
+
+    /// The MIME type of the file.
+    pub fn mime(&self) -> String {
+        match self.format {
+            "truetype" => "font/ttf".to_string(),
+            "opentype" => "font/otf".to_string(),
+            other => format!("font/{other}"),
+        }
+    }
+
+    /// A head entry that fetches the font early. Fonts are always fetched
+    /// in CORS mode, so the preload says `crossorigin` or the browser
+    /// fetches the file twice.
+    pub fn preload(&self) -> Element {
+        let mime = self.mime();
+        head::link_with(&[("rel", "preload"), ("href", &self.href), ("as", "font"), ("type", &mime), ("crossorigin", "")])
+    }
+
+    /// The `@font-face` rule naming this file `family` at `weight`, shown
+    /// in a fallback font until it loads.
+    pub fn face(&self, family: &str, weight: &str) -> Result<String, AssetError> {
+        let plain = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '_');
+        if !plain(family) {
+            return Err(AssetError::BadFace(family.to_string()));
+        }
+        if weight.is_empty() || !weight.chars().all(|c| c.is_ascii_digit() || c == ' ') {
+            return Err(AssetError::BadFace(weight.to_string()));
+        }
+        let src = format!("url(\"{}\") format(\"{}\")", self.href, self.format);
+        let decls = crate::style::declarations(&[
+            ("font-family", &format!("\"{family}\"")),
+            ("src", &src),
+            ("font-weight", weight),
+            ("font-display", "swap"),
+        ])
+        .map_err(AssetError::Style)?;
+        Ok(format!("@font-face {{ {decls} }}"))
+    }
+}

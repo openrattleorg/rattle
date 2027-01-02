@@ -20,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 
+import subjects
+
 EXECUTABLE = 64 * 1024
 LARGEST = 8 * 1024 * 1024
 MAGIC = {b"\x7fELF": "an ELF executable", b"\xcf\xfa\xed\xfe": "a Mach-O executable",
@@ -87,7 +89,7 @@ def heads(blobs):
 
 def main():
     bad = []
-    files = [row for row in staged() if row[2] > EXECUTABLE]
+    files = [row for row in subjects.some("tracked-binaries", "files in git's index", staged()) if row[2] > EXECUTABLE]
     head = heads([blob for _, blob, size in files if size <= LARGEST])
     for path, blob, size in files:
         reason = why_refused(size, head.get(blob, b""))

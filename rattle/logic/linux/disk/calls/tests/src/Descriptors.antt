@@ -1,0 +1,203 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which descriptor an `fsync` gets matters, and what isn't described is refused.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Platform use Exchange
+from RattleDisk.Disk use Bytes, read
+from RattleDisk.Lemmas use crash_with_none
+from RattleDiskCalls.Effect use Handle, Paths, System, ask
+from RattleDiskCalls.Program use called
+from RattleDiskTests.Losses use start
+from RattleIntegers.Integer use negsuc
+from native.Bool use eqb
+from native.List use replicate
+from std.Bool use cond, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- Each path is a name in folder 0, but for the empty one, which is that folder.
+abbrev paths : Paths
+paths = record {
+  place = λ path. some (0, path);
+  folder = λ path. elim path [ [] ↦ some 0 | _ ↦ none ];
+}
+
+-- 3 is the file with the name 1, and 4 another file.
+abbrev now : System
+now = record {
+  disk = start;
+  handles = λ descriptor.
+      cond (eqb 3 descriptor) (some (Handle.to_file 0 0 false))
+        (cond (eqb 4 descriptor) (some (Handle.to_file 5 0 false)) none);
+}
+
+abbrev write_it : Exchange
+write_it = called "write" [ 3, 1 ] [ [ 8 ] ] 1
+
+-- What the name 1 gives after the calls and the worst crash.
+abbrev left_after : List Exchange → Option (Option Bytes)
+left_after calls = elim (ask paths now calls) [
+  | none ↦ none
+  | some it ↦ some (read (crash_with_none it.after.disk) 0 [ 1 ])
+]
+
+pub the_right_descriptor : left_after [ write_it, called "fsync" [ 3 ] [] 0 ] ≡ some (some [ 8 ])
+unfolding crash_with_none replicate
+the_right_descriptor = refl
+
+pub another_descriptor : left_after [ write_it, called "fsync" [ 4 ] [] 0 ] ≡ some (some [ 7 ])
+unfolding crash_with_none replicate
+another_descriptor = refl
+
+pub the_folder :
+    left_after [ write_it, called "open" [ 0x1_0000, 0 ] [ [] ] 6, called "fsync" [ 6 ] [] 0 ]
+    ≡ some (some [ 7 ])
+unfolding crash_with_none replicate
+the_folder = refl
+
+pub close_flushes_nothing : left_after [ write_it, called "close" [ 3 ] [] 0 ] ≡ some (some [ 7 ])
+unfolding crash_with_none replicate
+close_flushes_nothing = refl
+
+pub fdatasync_flushes : left_after [ write_it, called "fdatasync" [ 3 ] [] 0 ] ≡ some (some [ 8 ])
+unfolding crash_with_none replicate
+fdatasync_flushes = refl
+
+-- A `write` that took one byte of two wrote that one.
+pub a_short_write :
+    left_after [ called "write" [ 3, 2 ] [ [ 8, 9 ] ] 1, called "fsync" [ 3 ] [] 0 ]
+    ≡ some (some [ 8 ])
+unfolding crash_with_none replicate
+a_short_write = refl
+
+-- ---- A write of no bytes, behind the end of the file, leaves the size as it is
+
+pub no_bytes_at_a_place :
+    left_after [ called "pwrite64" [ 3, 0, 3 ] [] 0, called "fsync" [ 3 ] [] 0 ] ≡ some (some [ 7 ])
+unfolding crash_with_none replicate
+no_bytes_at_a_place = refl
+
+-- The offset is still 2 after the file was cut.
+pub no_bytes_at_the_offset :
+    left_after [ called "write" [ 3, 2 ] [ [ 8, 9 ] ] 2, called "ftruncate" [ 3, 0 ] [] 0,
+      called "write" [ 3, 0 ] [] 0, called "fsync" [ 3 ] [] 0 ]
+    ≡ some (some [])
+unfolding crash_with_none replicate
+no_bytes_at_the_offset = refl
+
+pub one_byte_leaves_a_gap :
+    left_after [ called "pwrite64" [ 3, 1, 3 ] [ [ 8 ] ] 1, called "fsync" [ 3 ] [] 0 ]
+    ≡ some (some [ 7, 0, 0, 8 ])
+unfolding crash_with_none replicate
+one_byte_leaves_a_gap = refl
+
+-- ---- No answer, and not that nothing happened
+
+pub no_such_descriptor : ask paths now [ called "fsync" [ 9 ] [] 0 ] ≡ none
+no_such_descriptor = refl
+
+pub after_a_close : ask paths now [ called "close" [ 3 ] [] 0, called "fsync" [ 3 ] [] 0 ] ≡ none
+after_a_close = refl
+
+pub a_failed_fsync :
+    ask paths now [ record (called "fsync" [ 3 ] [] 0) { result = negsuc 4 } ] ≡ none
+a_failed_fsync = refl
+
+-- 5 is EIO.
+pub a_rename_that_fails_with_an_error_of_the_disk :
+    ask paths now [ record (called "rename" [] [ [ 1 ], [ 2 ] ] 0) { result = negsuc 4 } ] ≡ none
+a_rename_that_fails_with_an_error_of_the_disk = refl
+
+-- 13 is EACCES. Then nothing happened, and that is an answer.
+pub a_rename_that_is_refused :
+    left_after [ record (called "rename" [] [ [ 1 ], [ 2 ] ] 0) { result = negsuc 12 } ]
+    ≡ some (some [ 7 ])
+unfolding crash_with_none
+a_rename_that_is_refused = refl
+
+-- What is in the folder has other paths afterwards.
+pub a_folder_renamed : ask paths now [ called "rename" [] [ [], [ 2 ] ] 0 ] ≡ none
+a_folder_renamed = refl
+
+pub a_file_renamed :
+    left_after [ called "rename" [] [ [ 1 ], [ 2 ] ] 0, called "open" [ 0x1_0000, 0 ] [ [] ] 6,
+      called "fsync" [ 6 ] [] 0 ]
+    ≡ some none
+unfolding crash_with_none
+a_file_renamed = refl
+
+pub another_call : ask paths now [ called "truncate" [ 0 ] [ [ 1 ] ] 0 ] ≡ none
+another_call = refl
+
+-- ---- The calls about a file's mode and owner
+
+-- They change no byte, and the one before them is lost all the same.
+pub a_mode_flushes_nothing :
+    left_after [ write_it, called "fchmod" [ 3, 0o600 ] [] 0 ] ≡ some (some [ 7 ])
+unfolding crash_with_none replicate
+a_mode_flushes_nothing = refl
+
+pub an_owner_flushes_nothing :
+    left_after [ write_it, called "fchown" [ 3, 0xffffffff, 0 ] [] 0 ] ≡ some (some [ 7 ])
+unfolding crash_with_none replicate
+an_owner_flushes_nothing = refl
+
+pub a_look_flushes_nothing : left_after [ write_it, called "fstat" [ 3 ] [] 0 ] ≡ some (some [ 7 ])
+unfolding crash_with_none replicate
+a_look_flushes_nothing = refl
+
+-- So the flush may come after them.
+pub a_flush_after_them :
+    left_after [ write_it, called "fchown" [ 3, 0xffffffff, 0 ] [] 0,
+      called "fchmod" [ 3, 0o600 ] [] 0, called "fsync" [ 3 ] [] 0 ]
+    ≡ some (some [ 8 ])
+unfolding crash_with_none replicate
+a_flush_after_them = refl
+
+pub a_mode_of_what_isnt_open_is_unknown : left_after [ called "fchmod" [ 5, 0o600 ] [] 0 ] ≡ none
+a_mode_of_what_isnt_open_is_unknown = refl
+
+-- EPERM leaves the file as it was. After EIO nothing is claimed.
+abbrev fails_with : (name : String) (error : ℕ) → Exchange
+fails_with name error = record (called name [ 3, 0, 0 ] [] 0) { result = negsuc error }
+
+pub a_refused_owner_does_nothing :
+    left_after [ write_it, fails_with "fchown" 0, called "fsync" [ 3 ] [] 0 ] ≡ some (some [ 8 ])
+unfolding crash_with_none replicate
+a_refused_owner_does_nothing = refl
+
+pub a_refused_mode_does_nothing :
+    left_after [ write_it, fails_with "fchmod" 0, called "fsync" [ 3 ] [] 0 ] ≡ some (some [ 8 ])
+unfolding crash_with_none replicate
+a_refused_mode_does_nothing = refl
+
+pub a_refused_status_does_nothing :
+    left_after [ write_it, fails_with "fstat" 0, called "fsync" [ 3 ] [] 0 ] ≡ some (some [ 8 ])
+unfolding crash_with_none replicate
+a_refused_status_does_nothing = refl
+
+pub a_failed_owner_is_unknown : left_after [ fails_with "fchown" 4 ] ≡ none
+a_failed_owner_is_unknown = refl
+
+pub a_failed_mode_is_unknown : left_after [ fails_with "fchmod" 4 ] ≡ none
+a_failed_mode_is_unknown = refl
+
+pub a_failed_status_is_unknown : left_after [ fails_with "fstat" 4 ] ≡ none
+a_failed_status_is_unknown = refl
+
+-- The same calls of a descriptor that isn't open: EBADF.
+abbrev fails_elsewhere : (name : String) → Exchange
+fails_elsewhere name = record (called name [ 5, 0, 0 ] [] 0) { result = negsuc 8 }
+
+pub a_refused_owner_elsewhere_is_unknown : left_after [ fails_elsewhere "fchown" ] ≡ none
+a_refused_owner_elsewhere_is_unknown = refl
+
+pub a_refused_mode_elsewhere_is_unknown : left_after [ fails_elsewhere "fchmod" ] ≡ none
+a_refused_mode_elsewhere_is_unknown = refl
+
+pub a_refused_status_elsewhere_is_unknown : left_after [ fails_elsewhere "fstat" ] ≡ none
+a_refused_status_elsewhere_is_unknown = refl

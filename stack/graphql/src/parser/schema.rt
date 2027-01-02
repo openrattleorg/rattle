@@ -1,0 +1,178 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{Kind, Parser};
+use crate::schema::{
+    DirectiveDefinition, DirectiveLocation, EnumValueDefinition, FieldDefinition, InputDefinition,
+    RootOperation, SchemaDefinition, TypeDefinition, TypeKind,
+};
+use crate::Error;
+
+impl<'a> Parser<'a> {
+    /// Reads one definition, rejecting extensions and executable definitions.
+    pub(super) fn schema_definition(&mut self) -> Result<SchemaDefinition<'a>, Error> {
+        let description = self.description()?;
+        match self.token.kind {
+            Kind::Name("schema") => {
+                self.take()?;
+                let directives = self.directives(0, false)?;
+                self.need(b'{', "{")?;
+                let operations = self.schema_entries(b'}', Self::root_operation)?;
+                Ok(SchemaDefinition::Schema { description, directives, operations })
+            }
+            Kind::Name("directive") => {
+                self.take()?;
+                Ok(SchemaDefinition::Directive(self.directive_definition(description)?))
+            }
+            Kind::Name(kind @ ("scalar" | "type" | "interface" | "union" | "enum" | "input")) => {
+                self.take()?;
+                let name = self.name()?;
+                let interfaces = if matches!(kind, "type" | "interface") && self.eat_word("implements")? {
+                    self.name_list(b'&')?
+                } else {
+                    Vec::new()
+                };
+                let directives = self.directives(0, false)?;
+                let kind = match kind {
+                    "scalar" => TypeKind::Scalar,
+                    "type" => TypeKind::Object { interfaces, fields: self.schema_body(Self::field_definition)? },
+                    "interface" => TypeKind::Interface { interfaces, fields: self.schema_body(Self::field_definition)? },
+                    "union" if self.eat(b'=')? => TypeKind::Union(self.name_list(b'|')?),
+                    "union" => TypeKind::Union(Vec::new()),
+                    "enum" => TypeKind::Enum(self.schema_body(Self::enum_value_definition)?),
+                    "input" => TypeKind::InputObject(self.schema_body(Self::input_definition)?),
+                    _ => return Err(self.expected("a type definition")),
+                };
+                Ok(SchemaDefinition::Type(TypeDefinition { description, name, directives, kind }))
+            }
+            Kind::Name("extend") => Err(self.expected("a type-system definition (extensions are not supported)")),
+            _ => Err(self.expected("a type-system definition")),
+        }
+    }
+
+    /// Consumes a contextual word without treating it as globally reserved.
+    fn eat_word(&mut self, word: &str) -> Result<bool, Error> {
+        if self.word(word) {
+            self.take()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Reads an optional braced body; a present one cannot be empty.
+    fn schema_body<T>(&mut self, entry: fn(&mut Self) -> Result<T, Error>) -> Result<Vec<T>, Error> {
+        if self.eat(b'{')? { self.schema_entries(b'}', entry) } else { Ok(Vec::new()) }
+    }
+
+    /// Reads one or more entries after the opening punctuation.
+    fn schema_entries<T>(&mut self, close: u8, entry: fn(&mut Self) -> Result<T, Error>) -> Result<Vec<T>, Error> {
+        let mut result = vec![entry(self)?];
+        while !self.eat(close)? {
+            result.push(entry(self)?);
+        }
+        Ok(result)
+    }
+
+    /// Reads a one-or-more name list with an optional leading separator.
+    fn name_list(&mut self, separator: u8) -> Result<Vec<&'a str>, Error> {
+        self.eat(separator)?;
+        let mut names = vec![self.name()?];
+        while self.eat(separator)? {
+            names.push(self.name()?);
+        }
+        Ok(names)
+    }
+
+    /// Reads an explicit root operation and its named type.
+    fn root_operation(&mut self) -> Result<RootOperation<'a>, Error> {
+        let kind = self.operation_kind().ok_or_else(|| self.expected("a root operation kind"))?;
+        self.take()?;
+        self.need(b':', ":")?;
+        Ok(RootOperation { kind, name: self.name()? })
+    }
+
+    /// Reads the optional nonempty arguments of a field or directive declaration.
+    fn input_arguments(&mut self) -> Result<Vec<InputDefinition<'a>>, Error> {
+        if self.eat(b'(')? { self.schema_entries(b')', Self::input_definition) } else { Ok(Vec::new()) }
+    }
+
+    /// Reads an argument or input-object field, including its constant default.
+    fn input_definition(&mut self) -> Result<InputDefinition<'a>, Error> {
+        let description = self.description()?;
+        let name = self.name()?;
+        self.need(b':', ":")?;
+        let ty = self.ty(0)?;
+        let default = if self.eat(b'=')? { Some(self.value(0, false)?) } else { None };
+        let directives = self.directives(0, false)?;
+        Ok(InputDefinition { description, name, ty, default, directives })
+    }
+
+    /// Reads one field of an object or interface.
+    fn field_definition(&mut self) -> Result<FieldDefinition<'a>, Error> {
+        let description = self.description()?;
+        let name = self.name()?;
+        let arguments = self.input_arguments()?;
+        self.need(b':', ":")?;
+        let ty = self.ty(0)?;
+        let directives = self.directives(0, false)?;
+        Ok(FieldDefinition { description, name, arguments, ty, directives })
+    }
+
+    /// Reads a described and optionally directed enum value, not a literal.
+    fn enum_value_definition(&mut self) -> Result<EnumValueDefinition<'a>, Error> {
+        let description = self.description()?;
+        if matches!(self.token.kind, Kind::Name("true" | "false" | "null")) {
+            return Err(self.expected("an enum value name other than true, false or null"));
+        }
+        let name = self.name()?;
+        let directives = self.directives(0, false)?;
+        Ok(EnumValueDefinition { description, name, directives })
+    }
+
+    /// Reads a directive declaration with its required location list.
+    fn directive_definition(&mut self, description: Option<String>) -> Result<DirectiveDefinition<'a>, Error> {
+        self.need(b'@', "@")?;
+        let name = self.name()?;
+        let arguments = self.input_arguments()?;
+        let repeatable = self.eat_word("repeatable")?;
+        if !self.eat_word("on")? {
+            return Err(self.expected("on"));
+        }
+        self.eat(b'|')?;
+        let mut locations = vec![self.directive_location()?];
+        while self.eat(b'|')? {
+            locations.push(self.directive_location()?);
+        }
+        Ok(DirectiveDefinition { description, name, arguments, repeatable, locations })
+    }
+
+    /// Reads one of the location keywords, preserving its original error offset.
+    fn directive_location(&mut self) -> Result<DirectiveLocation, Error> {
+        use DirectiveLocation::*;
+        let location = match self.token.kind {
+            Kind::Name("QUERY") => Query,
+            Kind::Name("MUTATION") => Mutation,
+            Kind::Name("SUBSCRIPTION") => Subscription,
+            Kind::Name("FIELD") => Field,
+            Kind::Name("FRAGMENT_DEFINITION") => FragmentDefinition,
+            Kind::Name("FRAGMENT_SPREAD") => FragmentSpread,
+            Kind::Name("INLINE_FRAGMENT") => InlineFragment,
+            Kind::Name("VARIABLE_DEFINITION") => VariableDefinition,
+            Kind::Name("SCHEMA") => Schema,
+            Kind::Name("SCALAR") => Scalar,
+            Kind::Name("OBJECT") => Object,
+            Kind::Name("FIELD_DEFINITION") => FieldDefinition,
+            Kind::Name("ARGUMENT_DEFINITION") => ArgumentDefinition,
+            Kind::Name("INTERFACE") => Interface,
+            Kind::Name("UNION") => Union,
+            Kind::Name("ENUM") => Enum,
+            Kind::Name("ENUM_VALUE") => EnumValue,
+            Kind::Name("INPUT_OBJECT") => InputObject,
+            Kind::Name("INPUT_FIELD_DEFINITION") => InputFieldDefinition,
+            _ => return Err(self.expected("a directive location")),
+        };
+        self.take()?;
+        Ok(location)
+    }
+}

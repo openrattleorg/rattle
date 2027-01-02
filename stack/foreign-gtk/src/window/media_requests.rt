@@ -1,0 +1,341 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Ownership and answers to WebKitGTK camera and microphone requests.
+
+use super::gtk::{Api, Callback, Ptr};
+use super::media::{Access, Devices};
+use super::{Object, Running, active, callback, wake};
+use std::cell::Cell;
+use std::ffi::{CStr, c_int, c_uint, c_ulong};
+use std::mem::{take, transmute};
+use std::ptr::null_mut;
+use std::time::{Duration, Instant};
+
+const ANSWER_SECONDS: c_uint = 30;
+
+thread_local! {
+    static LAST: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Tracks each document's latest answers and the requests still waiting for one.
+#[derive(Default)]
+pub(super) struct Requests {
+    windows: Vec<PermissionState>,
+    pending: Vec<Pending>,
+}
+
+/// Keeps separate camera and microphone answers for a window's current document.
+struct PermissionState {
+    window: u64,
+    _signals: Signals,
+    camera: Access,
+    microphone: Access,
+}
+
+/// Keeps the signal handlers live across reloads and disconnects them when the window closes.
+struct Signals {
+    view: Object,
+    request: c_ulong,
+    load: c_ulong,
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        let Object { ptr, api } = self.view;
+        // SAFETY: the reference keeps the view live until both of its handlers are disconnected.
+        unsafe {
+            (api.disconnect)(ptr, self.request);
+            (api.disconnect)(ptr, self.load);
+        }
+    }
+}
+
+/// Owns a WebKit request and its expiry source until the app answers or the document ends.
+struct Pending {
+    object: Object,
+    window: u64,
+    number: usize,
+    devices: Devices,
+    timeout: c_uint,
+    deadline: Instant,
+    answered: bool,
+}
+
+impl Pending {
+    /// Removes the expiry source before calling into WebKit.
+    fn disarm(&mut self) {
+        let timeout = take(&mut self.timeout);
+        if timeout != 0 {
+            // SAFETY: this is an installed source. The expiry callback clears the ID before this call.
+            unsafe { (self.object.api.source_remove)(timeout) };
+        }
+    }
+
+    /// Completes the native request with the app's decision before releasing the reference.
+    fn finish(mut self, allow: bool) {
+        self.disarm();
+        self.answered = true;
+        // SAFETY: this object holds one still undecided WebKitPermissionRequest reference.
+        unsafe {
+            let api = self.object.api;
+            if allow { (api.permission_allow)(self.object.ptr); }
+            else { (api.permission_deny)(self.object.ptr); }
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.disarm();
+        // SAFETY: this object holds the still undecided request until after this call.
+        if !self.answered {
+            unsafe { (self.object.api.permission_deny)(self.object.ptr) };
+        }
+    }
+}
+
+/// Sets up capture and the request and load signals for the new view.
+pub(super) fn connect(run: &Running, window: u64, view: Ptr, visible: bool) {
+    let enabled = run.capture_origin && visible && run.program.borrow().capture_enabled(window);
+    let api = run.api;
+    // SAFETY: the view owns its live settings. The handlers match the signatures of the two WebKit signals.
+    unsafe {
+        (api.media_stream)((api.view_settings)(view), enabled as c_int);
+        if enabled {
+            let object = Object { api, ptr: (api.object_ref)(view) };
+            let request = (api.connect)(view, c"permission-request".as_ptr(),
+                transmute::<unsafe extern "C" fn(Ptr, Ptr, Ptr) -> c_int, Callback>(requested), null_mut(), None, 0);
+            let load = (api.connect)(view, c"load-changed".as_ptr(),
+                transmute::<unsafe extern "C" fn(Ptr, c_int, Ptr), Callback>(load_changed), null_mut(), None, 0);
+            let signals = Signals { view: object, request, load };
+            run.media_requests.borrow_mut().windows.push(PermissionState {
+                window, _signals: signals, camera: Access::NotAsked, microphone: Access::NotAsked,
+            });
+        }
+    }
+}
+
+/// Reads the most recent answer for one device in this document.
+pub(super) fn access(run: &Running, window: u64, camera: bool) -> Option<Access> {
+    let state = run.media_requests.borrow();
+    let state = state.windows.iter().find(|state| state.window == window)?;
+    Some(if camera { state.camera } else { state.microphone })
+}
+
+/// Takes one request from the queue, saves the answer and completes it in WebKit. An answer after the deadline is a
+/// refusal, whether or not GTK found the time to run the expiry callback, and counts as too late.
+fn resolve(run: &Running, number: usize, allow: bool, timed_out: bool) -> bool {
+    let (mut pending, in_time) = {
+        let mut requests = run.media_requests.borrow_mut();
+        let Some(at) = requests.pending.iter().position(|pending| pending.number == number) else { return false };
+        let pending = requests.pending.swap_remove(at);
+        let in_time = Instant::now() < pending.deadline;
+        if let Some(state) = requests.windows.iter_mut().find(|state| state.window == pending.window) {
+            let answer = if allow && in_time { Access::Allowed } else { Access::Refused };
+            if pending.devices.camera { state.camera = answer; }
+            if pending.devices.microphone { state.microphone = answer; }
+        }
+        (pending, in_time)
+    };
+    if timed_out { pending.timeout = 0; }
+    pending.finish(allow && in_time);
+    in_time
+}
+
+/// Applies the app's answer if the matching request is still pending.
+pub(super) fn answer(run: &Running, number: usize, allow: bool) -> bool {
+    resolve(run, number, allow, false)
+}
+
+/// Ends requests for the old document and resets or removes its saved answers.
+pub(super) fn cancel(run: &Running, window: u64, closed: bool) {
+    let mut cancelled = Vec::new();
+    let closed_state = {
+        let mut requests = run.media_requests.borrow_mut();
+        let at = requests.windows.iter().position(|state| state.window == window);
+        let closed_state = if closed {
+            at.map(|at| requests.windows.swap_remove(at))
+        } else {
+            if let Some(at) = at {
+                requests.windows[at].camera = Access::NotAsked;
+                requests.windows[at].microphone = Access::NotAsked;
+            }
+            None
+        };
+        for pending in take(&mut requests.pending) {
+            if pending.window == window { cancelled.push(pending); }
+            else { requests.pending.push(pending); }
+        }
+        closed_state
+    };
+    drop(closed_state);
+    drop(cancelled);
+}
+
+/// Ends all outstanding requests and discards the saved answers when GTK shuts down.
+pub(super) fn clear(run: &Running) {
+    let requests = take(&mut *run.media_requests.borrow_mut());
+    drop(requests);
+}
+
+/// WebKit calls this to hand a camera or microphone request to the app.
+unsafe extern "C" fn requested(view: Ptr, request: Ptr, _: Ptr) -> c_int {
+    let Some(run) = active() else { return 0 };
+    if run.stopping.get() { return 0; }
+    let Some(window) = run.number_for_view(view) else { return 0 };
+    if access(&run, window, true).is_none() { return 0; }
+    let api = run.api;
+    // SAFETY: WebKit lends both objects during the signal and its view lends the current URI. Only the
+    // user-media subtype has these device queries. A display request falls through to WebKit's denial.
+    let devices = unsafe {
+        let uri = (api.view_uri)(view);
+        if uri.is_null() || !CStr::from_ptr(uri).to_bytes().starts_with(b"app://localhost/")
+            || (api.instance_is_a)(request, (api.user_media_type)()) == 0 || (api.media_display)(request) != 0 {
+            return 0;
+        }
+        Devices { camera: (api.media_camera)(request) != 0, microphone: (api.media_microphone)(request) != 0 }
+    };
+    if !devices.camera && !devices.microphone { return 0; }
+    let Some(number) = LAST.get().checked_add(1) else { return 0 };
+    LAST.set(number);
+    // SAFETY: take a reference before leaving the signal. The timeout receives only a thread-local number,
+    // passed as opaque data and never dereferenced. Both callbacks run on GTK's main context.
+    let pending = unsafe {
+        let object = Object { ptr: (api.object_ref)(request), api };
+        let timeout = (api.seconds_add)(0, ANSWER_SECONDS, expired, number as Ptr, None);
+        let deadline = Instant::now() + Duration::from_secs(ANSWER_SECONDS.into());
+        Pending { object, window, number, devices, timeout, deadline, answered: false }
+    };
+    if pending.timeout == 0 { return 1; }
+    run.media_requests.borrow_mut().pending.push(pending);
+    callback(&run, (), || run.program.borrow_mut().media_requested(window, number, devices));
+    wake();
+    1
+}
+
+/// GLib calls this to refuse a request that outlasted its answer deadline.
+unsafe extern "C" fn expired(data: Ptr) -> c_int {
+    if let Some(run) = active() {
+        callback(&run, (), || { resolve(&run, data as usize, false, true); });
+    }
+    0
+}
+
+/// WebKit calls this when a new load starts, ending requests from the previous document.
+unsafe extern "C" fn load_changed(view: Ptr, kind: c_int, _: Ptr) {
+    if kind != 0 { return; } // WEBKIT_LOAD_STARTED.
+    if let Some(run) = active() {
+        if let Some(window) = run.number_for_view(view) {
+            callback(&run, (), || cancel(&run, window, false));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+    use super::super::tests::{shown, test_run, Idle};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CALLS: RefCell<Vec<(usize, c_ulong)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records which timer was removed.
+    unsafe extern "C" fn remove(timeout: c_uint) -> c_int {
+        CALLS.with_borrow_mut(|calls| calls.push((0, c_ulong::from(timeout))));
+        1
+    }
+
+    /// Records a native permission decision.
+    unsafe extern "C" fn decision(request: Ptr) {
+        CALLS.with_borrow_mut(|calls| calls.push((request as usize, 0)));
+    }
+
+    /// Records a native refusal.
+    unsafe extern "C" fn refusal(request: Ptr) {
+        CALLS.with_borrow_mut(|calls| calls.push((request as usize, 2)));
+    }
+
+    /// Records disconnection of a WebKit view's signal handler.
+    unsafe extern "C" fn disconnect(view: Ptr, handler: c_ulong) {
+        CALLS.with_borrow_mut(|calls| calls.push((view as usize, handler)));
+    }
+
+    /// Records release of the native object after its signals or request are finished.
+    unsafe extern "C" fn unref(object: Ptr) {
+        CALLS.with_borrow_mut(|calls| calls.push((object as usize, 1)));
+    }
+
+    /// Keeps both signals during reload, then disconnects them before releasing the closing view.
+    pub(crate) fn check_reload_and_close() {
+        let mut api = Api::stub();
+        api.disconnect = disconnect;
+        api.unref = unref;
+        let run = test_run(api, vec![shown(1, 3)], Idle::default());
+        let signals = Signals { view: Object { ptr: 42usize as Ptr, api: run.api }, request: 7, load: 8 };
+        run.media_requests.borrow_mut().windows.push(PermissionState {
+            window: 1, _signals: signals, camera: Access::Allowed, microphone: Access::Refused,
+        });
+        CALLS.with_borrow_mut(Vec::clear);
+        cancel(&run, 1, false);
+        assert_eq!(access(&run, 1, true), Some(Access::NotAsked));
+        assert_eq!(access(&run, 1, false), Some(Access::NotAsked));
+        CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+        cancel(&run, 1, true);
+        assert_eq!(access(&run, 1, true), None);
+        CALLS.with_borrow(|calls| assert_eq!(calls.as_slice(), &[(42, 7), (42, 8), (42, 1)]));
+    }
+
+    /// Answers cancel the timer before WebKit gets a decision.
+    pub(crate) fn check_answer_teardown() {
+        let mut api = Api::stub();
+        api.source_remove = remove;
+        api.permission_allow = decision;
+        api.unref = unref;
+        let pending = Pending {
+            object: Object { ptr: 42usize as Ptr, api: Box::leak(Box::new(api)) },
+            window: 1, number: 2, devices: Devices { camera: true, microphone: false }, timeout: 7,
+            deadline: Instant::now() + Duration::from_secs(60), answered: false,
+        };
+        CALLS.with_borrow_mut(Vec::clear);
+        pending.finish(true);
+        CALLS.with_borrow(|calls| assert_eq!(calls.as_slice(), &[(0, 7), (42, 0), (42, 1)]));
+    }
+
+    /// An answer counts until the deadline. After it the request is refused, also when its timer has yet to run.
+    pub(crate) fn check_late_answer() {
+        let mut api = Api::stub();
+        api.source_remove = remove;
+        api.disconnect = disconnect;
+        api.permission_allow = decision;
+        api.permission_deny = refusal;
+        api.unref = unref;
+        let run = test_run(api, vec![shown(1, 3)], Idle::default());
+        let now = Instant::now();
+        for (deadline, in_time) in [(now + Duration::from_secs(60), true), (now, false)] {
+            let signals = Signals { view: Object { ptr: 41usize as Ptr, api: run.api }, request: 7, load: 8 };
+            let mut requests = run.media_requests.borrow_mut();
+            requests.windows.push(PermissionState {
+                window: 1, _signals: signals, camera: Access::NotAsked, microphone: Access::NotAsked,
+            });
+            requests.pending.push(Pending {
+                object: Object { ptr: 42usize as Ptr, api: run.api },
+                window: 1, number: 2, devices: Devices { camera: true, microphone: false }, timeout: 7, deadline,
+                answered: false,
+            });
+            drop(requests);
+            CALLS.with_borrow_mut(Vec::clear);
+            assert_eq!(answer(&run, 2, true), in_time);
+            assert!(!answer(&run, 2, true), "a request takes one answer");
+            assert_eq!(access(&run, 1, true), Some(if in_time { Access::Allowed } else { Access::Refused }));
+            assert_eq!(access(&run, 1, false), Some(Access::NotAsked));
+            let given = if in_time { 0 } else { 2 };
+            CALLS.with_borrow(|calls| assert_eq!(calls.as_slice(), &[(0, 7), (42, given), (42, 1)]));
+            cancel(&run, 1, true);
+        }
+    }
+}

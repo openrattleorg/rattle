@@ -68,6 +68,64 @@ structure Elementwise where
 
 namespace Elementwise
 
+/-- Every thread, by its block and its number in it, and the global memory they share. -/
+structure Config where
+  threads : Nat → Nat → Thread
+  mem : Global
+
+def Config.start (m : Global) : Config :=
+  { threads := fun _ _ => Thread.start, mem := m }
+
+def update {α : Type} (f : Nat → Nat → α) (g t : Nat) (v : α) : Nat → Nat → α :=
+  fun g' t' => if g' = g ∧ t' = t then v else f g' t'
+
+def write (m : Global) (x : BitVec 64) (v : Float32) : Global :=
+  fun y => if y = x then v else m y
+
+end Elementwise
+
+namespace Scheduler
+
+open Elementwise (Config update write)
+
+/-- One thread run alone against a memory that nothing writes. -/
+def soloStep (action : Nat → Nat → Thread → Option Act) (m : Global) (g t : Nat) (s : Thread) : Option Thread :=
+  if s.done then some s else
+  match action g t s with
+  | some (.next s') => some s'
+  | some (.load x k) => some (k (m x))
+  | some (.store _ _ s') => some s'
+  | none => none
+
+def solo (action : Nat → Nat → Thread → Option Act) (m : Global) (g t : Nat) : Nat → Option Thread
+  | 0 => some Thread.start
+  | k + 1 => solo action m g t k >>= soloStep action m g t
+
+/-- One turn: thread `p` does its next instruction, or nothing when the grid has no such thread or it has returned.
+`valid` says which cells of global memory may be touched; `none` is a fault. -/
+def step (inGrid : (Nat × Nat) → Prop) (gridDecidable : ∀ p, Decidable (inGrid p))
+    (action : (Nat × Nat) → Thread → Option Act) (valid : BitVec 64 → Bool) (c : Config) (p : Nat × Nat) :
+    Option Config :=
+  letI : Decidable (inGrid p) := gridDecidable p
+  if ¬ inGrid p then some c else
+  if (c.threads p.1 p.2).done then some c else
+  match action p (c.threads p.1 p.2) with
+  | some (.next s) => some { c with threads := update c.threads p.1 p.2 s }
+  | some (.load x k) =>
+    if valid x && isAligned x then some { c with threads := update c.threads p.1 p.2 (k (c.mem x)) } else none
+  | some (.store x v s) =>
+    if valid x && isAligned x then some { threads := update c.threads p.1 p.2 s, mem := write c.mem x v } else none
+  | none => none
+
+/-- A schedule says which thread has each turn: any order of the threads' instructions. -/
+def run (step : Config → (Nat × Nat) → Option Config) : List (Nat × Nat) → Config → Option Config
+  | [], c => some c
+  | p :: rest, c => step c p >>= run step rest
+
+end Scheduler
+
+namespace Elementwise
+
 variable (K : Elementwise)
 
 /-- The number of thread `t` of block `g`, as the kernel computes it, wrapping. -/
@@ -83,18 +141,11 @@ instance (g t : Nat) : Decidable (K.InGrid g t) :=
 def action (g t : Nat) (s : Thread) : Option Act :=
   K.code[s.pc]? >>= exec K.values (K.env g t) s
 
-/-- One thread run alone against a memory that nothing writes. -/
-def soloStep (m : Global) (g t : Nat) (s : Thread) : Option Thread :=
-  if s.done then some s else
-  match K.action g t s with
-  | some (.next s') => some s'
-  | some (.load x k) => some (k (m x))
-  | some (.store _ _ s') => some s'
-  | none => none
+abbrev soloStep (m : Global) (g t : Nat) (s : Thread) : Option Thread :=
+  Scheduler.soloStep K.action m g t s
 
-def solo (m : Global) (g t : Nat) : Nat → Option Thread
-  | 0 => some Thread.start
-  | k + 1 => solo m g t k >>= K.soloStep m g t
+abbrev solo (m : Global) (g t : Nat) : Nat → Option Thread :=
+  Scheduler.solo K.action m g t
 
 /-- What may happen at turn `k` of a thread. -/
 def Fine (m : Global) (g t k : Nat) (s : Thread) : Prop :=
@@ -117,37 +168,11 @@ def Traces : Prop :=
 
 /-! ## The launch -/
 
-/-- Every thread, by its block and its number in it, and the global memory they share. -/
-structure Config where
-  threads : Nat → Nat → Thread
-  mem : Global
+abbrev step (valid : BitVec 64 → Bool) (c : Config) (p : Nat × Nat) : Option Config :=
+  Scheduler.step (fun q => K.InGrid q.1 q.2) (fun q => inferInstance) (fun q => K.action q.1 q.2) valid c p
 
-def Config.start (m : Global) : Config :=
-  { threads := fun _ _ => Thread.start, mem := m }
-
-def update {α : Type} (f : Nat → Nat → α) (g t : Nat) (v : α) : Nat → Nat → α :=
-  fun g' t' => if g' = g ∧ t' = t then v else f g' t'
-
-def write (m : Global) (x : BitVec 64) (v : Float32) : Global :=
-  fun y => if y = x then v else m y
-
-/-- One turn: thread `p` does its next instruction, or nothing when the grid has no such thread or it has returned.
-`valid` says which cells of global memory may be touched; `none` is a fault. -/
-def step (valid : BitVec 64 → Bool) (c : Config) (p : Nat × Nat) : Option Config :=
-  if ¬ K.InGrid p.1 p.2 then some c else
-  if (c.threads p.1 p.2).done then some c else
-  match K.action p.1 p.2 (c.threads p.1 p.2) with
-  | some (.next s) => some { c with threads := update c.threads p.1 p.2 s }
-  | some (.load x k) =>
-    if valid x && isAligned x then some { c with threads := update c.threads p.1 p.2 (k (c.mem x)) } else none
-  | some (.store x v s) =>
-    if valid x && isAligned x then some { threads := update c.threads p.1 p.2 s, mem := write c.mem x v } else none
-  | none => none
-
-/-- A schedule says which thread has each turn: any order of the threads' instructions. -/
-def run (valid : BitVec 64 → Bool) : List (Nat × Nat) → Config → Option Config
-  | [], c => some c
-  | p :: rest, c => K.step valid c p >>= run valid rest
+abbrev run (valid : BitVec 64 → Bool) : List (Nat × Nat) → Config → Option Config :=
+  Scheduler.run (K.step valid)
 
 /-- What a launch has to satisfy. -/
 structure Fits (valid : BitVec 64 → Bool) : Prop where
@@ -211,9 +236,10 @@ theorem step_inv (traces : K.Traces) (m : Global) (valid : BitVec 64 → Bool) (
       (∀ g' t', (c.threads g' t').done = true → (c'.threads g' t').done = true) := by
   by_cases grid : K.InGrid g t
   case neg =>
-    exact ⟨c, k, by simp [step, grid], inv, fun _ _ => Nat.le_refl _, fun h => absurd h grid, fun _ _ h => h⟩
+    exact ⟨c, k, by simp [step, Scheduler.step, grid], inv, fun _ _ => Nat.le_refl _, fun h => absurd h grid,
+      fun _ _ h => h⟩
   by_cases hdone : (c.threads g t).done = true
-  · exact ⟨c, k, by simp [step, grid, hdone], inv, fun _ _ => Nat.le_refl _, fun _ => Or.inl hdone,
+  · exact ⟨c, k, by simp [step, Scheduler.step, grid, hdone], inv, fun _ _ => Nat.le_refl _, fun _ => Or.inl hdone,
       fun _ _ h => h⟩
   have hdone' : (c.threads g t).done = false := by simpa using hdone
   obtain ⟨s, hs, hfine, hiff⟩ := traces m g t (k g t) (inv.bound g t)
@@ -226,9 +252,10 @@ theorem step_inv (traces : K.Traces) (m : Global) (valid : BitVec 64 → Bool) (
     omega
   obtain ⟨s1, hs1, -, -⟩ := traces m g t (k g t + 1) hlt
   have hstep : K.soloStep m g t (c.threads g t) = some s1 := by
-    have : K.solo m g t (k g t + 1) = K.soloStep m g t (c.threads g t) := by
-      simp [solo, inv.thread g t]
-    rw [← this]; exact hs1
+    have oneTurn := hs1
+    change (K.solo m g t (k g t) >>= K.soloStep m g t) = some s1 at oneTurn
+    rw [inv.thread g t] at oneTurn
+    exact oneTurn
   let k' := update k g t (k g t + 1)
   have hk'same : k' g t = k g t + 1 := by simp [k', update]
   have hk'other : ∀ g' t', ¬ (g' = g ∧ t' = t) → k' g' t' = k g' t' := fun g' t' h => by simp [k', update, h]
@@ -275,8 +302,7 @@ theorem step_inv (traces : K.Traces) (m : Global) (valid : BitVec 64 → Bool) (
   unfold Fine at hfine
   rcases hfine with h | hfine
   · exact absurd h hdone
-  unfold soloStep at hstep
-  simp only [hdone', Bool.false_eq_true, if_false] at hstep
+  simp only [soloStep, Scheduler.soloStep, hdone', Bool.false_eq_true, if_false] at hstep
   cases hact : K.action g t (c.threads g t) with
   | none => simp [hact] at hfine
   | some act =>
@@ -286,7 +312,7 @@ theorem step_inv (traces : K.Traces) (m : Global) (valid : BitVec 64 → Bool) (
       have he : s' = s1 := Option.some.inj hstep
       subst he
       refine ⟨{ c with threads := update c.threads g t s' }, k',
-        by simp [step, grid, hdone', hact], ⟨hthread, hbound, ?_, ?_⟩, hmono, hturn', hkeep⟩
+        by simp [step, Scheduler.step, grid, hdone', hact], ⟨hthread, hbound, ?_, ?_⟩, hmono, hturn', hkeep⟩
       · intro x hx
         exact inv.other x fun g' t' h => hx g' t' ((hsame_stored hfine g' t').mpr h)
       · intro g' t' h
@@ -311,7 +337,8 @@ theorem step_inv (traces : K.Traces) (m : Global) (valid : BitVec 64 → Bool) (
         rw [hmem]; exact Option.some.inj hstep
       have hno : ¬ (k g t = K.store ∧ (K.index g t).ult K.n = true) := fun h => by omega
       refine ⟨{ c with threads := update c.threads g t s1 }, k',
-        by simp [step, grid, hdone', hact, hvalid, halign, he], ⟨hthread, hbound, ?_, ?_⟩, hmono, hturn', hkeep⟩
+        by simp [step, Scheduler.step, grid, hdone', hact, hvalid, halign, he],
+        ⟨hthread, hbound, ?_, ?_⟩, hmono, hturn', hkeep⟩
       · intro y hy
         exact inv.other y fun g' t' h => hy g' t' ((hsame_stored hno g' t').mpr h)
       · intro g' t' h
@@ -325,7 +352,8 @@ theorem step_inv (traces : K.Traces) (m : Global) (valid : BitVec 64 → Bool) (
       have halign : isAligned x = true := by rw [hx]; exact element_aligned _ _ (fits.aligned K.out (Or.inl rfl))
       have hnew : K.Stored g t (k' g t) := ⟨grid, hi, by omega⟩
       refine ⟨{ threads := update c.threads g t s', mem := write c.mem x v }, k',
-        by simp [step, grid, hdone', hact, hvalid, halign], ⟨hthread, hbound, ?_, ?_⟩, hmono, hturn', hkeep⟩
+        by simp [step, Scheduler.step, grid, hdone', hact, hvalid, halign],
+        ⟨hthread, hbound, ?_, ?_⟩, hmono, hturn', hkeep⟩
       · intro y hy
         have hyx : y ≠ x := by rw [hx]; exact hy g t hnew
         show write c.mem x v y = m y
@@ -358,7 +386,8 @@ theorem run_inv (traces : K.Traces) (m : Global) (valid : BitVec 64 → Bool) (f
     obtain ⟨c1, k1, hstep, inv1, hmono, hturn, hkeep⟩ := K.step_inv traces m valid fits c k inv p.1 p.2
     obtain ⟨c2, k2, hrun, inv2, hkeep2, hcount⟩ := ih c1 k1 inv1
     refine ⟨c2, k2, ?_, inv2, fun g t h => hkeep2 g t (hkeep g t h), fun g t grid => ?_⟩
-    · simp only [run, show (p.1, p.2) = p from rfl] at hstep ⊢
+    · change K.step valid c p = some c1 at hstep
+      change (K.step valid c p >>= K.run valid rest) = some c2
       simp [hstep, hrun]
     by_cases hp : p = (g, t)
     · subst hp

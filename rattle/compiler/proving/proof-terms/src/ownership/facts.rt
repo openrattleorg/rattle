@@ -473,7 +473,7 @@ impl<'a> Builder<'a> {
     }
 
     /// As `says_as`, for a value inside another. It is `Nothing` if no part has a fact, or if it has more than
-    /// `max_type_size` parts. Those get their facts when they are bound.
+    /// `max_type_size` parts. Values over that limit get no facts here, even when bound; smaller parts inside them can still get facts when bound.
     fn part_says(&mut self, ty: &Type<'a>, mut counted: Counted) -> (Says<'a>, Counted) {
         let mut size = self.size_of_value(ty, counted);
         if size.is_none() && counted == Counted::Shown {
@@ -548,6 +548,7 @@ impl<'a> Builder<'a> {
         self.facts_in(Part::new(ty, value, String::from(name), Vec::new()))
     }
 
+    /// Collects the facts for `whole` and the parts inside it. Values over `max_type_size` parts get no facts here, even when bound; smaller parts inside them can still get facts when bound.
     fn facts_in(&mut self, whole: Part<'a>) -> Vec<Fact<'a>> {
         let (mut fold, mut visit) = (Fold::new(), Visit::Enter(whole));
         loop {
@@ -596,6 +597,7 @@ impl<'a> Builder<'a> {
         facts
     }
 
+    /// The facts that come from `part` itself for this `says`, without the facts of its inner parts.
     fn own_facts(&self, part: &Part<'a>, says: &Says<'a>) -> Vec<Fact<'a>> {
         let (x, value, name, position) = (self.exprs, part.value, &part.name, &part.position);
         match says {
@@ -636,6 +638,7 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// A fact that `list_length(list)` equals `length`, named `{name}-length`.
     fn length_fact(&self, list: &Part<'a>, length: Expr<'a>, position: Vec<bool>) -> Fact<'a> {
         let x = self.exprs;
         let own = Typed::apply(x, x.library("list_length"), &[list.value]);
@@ -643,6 +646,7 @@ impl<'a> Builder<'a> {
         Fact::new(format!("{}-length", list.name), claim.raised(x), position)
     }
 
+    /// The length fact for a vector, plus a `LanesInRange` fact when the lane type is a known scalar.
     fn lane_facts(&self, lanes: &Part<'a>, vector: &Vector<'a>) -> Vec<Fact<'a>> {
         let (x, count, position) = (self.exprs, self.constant(&vector.count), &lanes.position);
         let Head::Scalar(lane) = vector.lane.head else {
@@ -657,6 +661,7 @@ impl<'a> Builder<'a> {
         ]
     }
 
+    /// The immediate parts inside `part` to visit for this `says`: a reference's referent (`now` for shared, `old` otherwise), an array or slice item, stated-type arguments, or variant/struct fields. Other cases return no parts.
     fn inner_parts(&mut self, part: &Part<'a>, says: &Says<'a>) -> Vec<Part<'a>> {
         match says {
             Says::Behind(access, it) => {
@@ -689,6 +694,7 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Builds a part for each field of `whole`, naming each from the definition when known or `field-{index}` otherwise.
     fn field_parts(&self, whole: &Part<'a>, fields: &[Type<'a>]) -> Vec<Part<'a>> {
         let (name, mut position, mut parts) = (&whole.name, whole.position.clone(), Vec::new());
         for (index, ty) in fields.iter().enumerate() {
@@ -703,6 +709,7 @@ impl<'a> Builder<'a> {
         parts
     }
 
+    /// Returns `true` if `term` is built only from applications, globals, and number or level-number literals.
     fn is_constant(&self, term: Expr<'a>) -> bool {
         let mut pending = Pending::of(term);
         while let Some(part) = pending.next() {

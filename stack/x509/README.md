@@ -4,7 +4,7 @@ X.509 certificates ([RFC 5280](https://www.rfc-editor.org/rfc/rfc5280)) as pure 
 
 ## Read this first
 
-This is plain Rust, **tested and not proved**, and it has had **no outside review**. `Certificate::parse` checks **nothing about trust**: a certificate that parses is only well formed. Whether it is signed by a key you trust, valid today, for this host and allowed to sign are questions for `verify`, which is part 1 of the verifier (see below). Do not use `Certificate::parse` as a reason to accept anything.
+The [proof](#proof-of-one-der-element) covers the framing of one element by `der::Reader::read`. The rest is plain Rust, **tested and not proved**. The crate has had **no outside review**. `Certificate::parse` checks **nothing about trust**: a certificate that parses is only well formed. Whether it is signed by a key you trust, valid today, for this host and allowed to sign are questions for `verify`, which is part 1 of the verifier (see below). Do not use `Certificate::parse` as a reason to accept anything.
 
 The rules that the tests hold it to:
 
@@ -12,6 +12,33 @@ The rules that the tests hold it to:
 - One way to write each value: DER and nothing else. A second encoding of the same value is a way to make two programs read one signed certificate differently, so it is refused.
 - Every refusal is an `Error` with a fixed text.
 - What this crate does not understand and a verifier must not overlook is refused (a critical extension) or kept apart (a name type, a key type). It is never skipped silently.
+
+## Proof of one DER element
+
+Start with the encoder in [`der/specs/Lib.antt`](der/specs/Lib.antt) and the four clauses on
+[`Reader::read`](der/src/der.rt). On x86_64-linux the method terminates without panic or
+overflow for every byte slice and cursor position. It leaves the input bytes unchanged.
+It succeeds exactly when the remaining input starts with
+
+- one identifier byte (X.690 §8.1.2, tag number below 31, any class, primitive or constructed),
+- the shortest definite length (X.690 §§8.1.3 and 10.1), with at most four digits after
+  the initial byte, a limit of this reader, and
+- that many bytes of content.
+
+On success it returns the identifier, content and exact bytes of this element and
+advances past just those bytes. On failure the cursor stays put.
+[`accepts` and `unique`](der/proofs/Unique.antt) show why refusing all inputs would fail
+the contract and why equal tags and contents imply equal consumed bytes. For example,
+`05 00` and `05 00 FF` have the same first element. Call `finish` to reject a suffix.
+
+The proof says nothing about the choice of error, slice addresses, the meaning of
+the content, the certificate parser or trust. For example, `02 00` passes this read
+and fails the separate INTEGER check.
+
+Run `bazel build //der` here to check the proof; the workflow `crypto-proofs` does it for every change of this crate and once a day.
+[`src/der.rt`](src/der.rt) and [`src/error.rt`](src/error.rt) hold the proved text without its clauses, each between a `BEGIN`
+and an `END` line, and `.github/scripts/proved_text.py` fails if they differ from [`der/src/`](der/src/) by anything else.
+Change both together.
 
 ## What is here
 
@@ -99,7 +126,7 @@ Certificate (`certificate`, `extensions`, `name`, `algorithm`, `time`):
 | ECDSA or Ed25519 parameters present, RSA PKCS#1 parameters other than NULL | `BadAlgorithm` |
 | A point that is not `04 X Y` of the curve's length, an even RSA modulus, one under 512 or over 16384 bits, an exponent that is even, under 3 or over 2^33 - 1 | `BadPublicKey` |
 | An extension twice | `DuplicateExtension` |
-| A critical extension that is not one of the six it reads | `UnknownCriticalExtension` |
+| A critical extension that is not one of the seven it reads | `UnknownCriticalExtension` |
 | A written-out default (`cA FALSE`, `critical FALSE`) | `BadBoolean` |
 | A path length without `cA`, a `keyUsage` with trailing zero bits or none set, an empty list, a name constraint with a minimum or a maximum, a critical key identifier | `BadExtension` |
 | A host name with a bad label, over 253 bytes, a wildcard that is not the whole first label with two labels after it, an address of the wrong length, a mask that is not ones then zeros, a control character in an e-mail name or a URI | `BadGeneralName` |
@@ -109,19 +136,19 @@ Certificate (`certificate`, `extensions`, `name`, `algorithm`, `time`):
 
 - *Critical means understood.* The precertificate poison of RFC 6962 and the policy extensions are critical in the wild, and none is processed here, so a certificate with one is refused. A non-critical extension that is not read is skipped without a look at its value.
 - *A name type that is not read is not dropped.* `otherName`, `x400Address`, `ediPartyName` and `registeredID` have their own `GeneralName` variants, so a verifier that applies name constraints can see that a constraint or a name of a type it does not check is there, and fail closed.
-- *Policy is not here.* An RSA key under 2048 bits, an exponent under 65,537, SHA-1 (an `Unknown` algorithm) and a leaf with serial 0 all parse. The verifier refuses them.
+- *Policy is not here.* An RSA key under 2048 bits, an exponent under 65,537, SHA-1 (an `Unknown` algorithm) and a leaf with serial 0 all parse. The verifier refuses them. A trust anchor is taken with a serial of 0 or a smaller exponent: public roots have both.
 - *No point check.* An EC key is only checked for its form. That the point is on the curve is checked by the crypto code when the key is used.
 
 ## Tests
 
 - **Recorded chains.** `src/testdata/chains.txt` has 8 chains as real servers sent them (GitHub, Google, Amazon, Wikipedia, GoDaddy, Microsoft, and the PostgreSQL endpoints of Neon and Supabase), 26 certificates with RSA-2048 and 4096 keys, P-256 and P-384 keys, and ECDSA and RSA signatures, together with what `openssl x509 -text` says about each. Every field that the parser gives is compared with it, and the issuer of each certificate must equal the subject of the next, byte for byte. `capture.py` makes the file (see its doc). It is a recording, not something that a later run reproduces.
-- **Built certificates.** `testing.rs` builds a valid certificate from parts; each test breaks one part.
+- **Built certificates.** `testing.rt` builds a valid certificate from parts; each test breaks one part.
 - **Cut and mutated.** A real certificate cut at every length is refused. A seeded generator cuts, flips, inserts, deletes, duplicates and overwrites bytes (40,000 in the normal run; `X509_MUTATIONS=N X509_SEED=S` for more), and nothing may panic or return a view outside the input.
 - **System roots.** `x509-tests --ignored the_system_roots_all_parse` reads every certificate of a PEM bundle (`X509_ROOTS`, default `/etc/ssl/certs/ca-certificates.crt`). It is ignored in the normal run because it needs a bundle.
 - **The verifier against OpenSSL.** `src/testdata/openssl-verify.txt` is what `openssl verify` said about each recorded chain: as recorded, with a wrong name, a second before it starts, a second after it ends, a signature byte changed in the first or the second certificate, and with another root. The verifier must say the same (accepted or refused) for all 56, and the right error for each. `openssl_verify.py` makes the file.
 - **Built chains.** Chains of P-256 certificates, made and signed in the test, break one rule at a time: a CA flag, a key usage, a path length, a purpose, a limit.
-- **Clients.** `src/tests/client.rs` has chains of a client, made in the test: good, expired, not valid yet, another root, a hole in the chain, another key's signature, each wrong purpose and name constraints. `../client/src/tests/client_auth.rs` connects `openssl s_client` with certificates that OpenSSL made to a server with `ClientRootVerifier`.
-- **x509-limbo.** `src/testdata/limbo.txt` has 127 cases of [x509-limbo](https://github.com/C2SP/x509-limbo) (Apache-2.0), made by `limbo.py`: the rules and decisions below, name constraints and path building included. `X509_LIMBO=FILE x509-tests --ignored the_whole_limbo` runs the 9,769 cases of the whole suite that a server check can run (`limbo.py` writes the file), in about 4 seconds. Of those, 9,715 agree and 54 differ **for a reason that the test names**; a difference without a reason fails the test. All 9,572 BetterTLS cases agree (2,117 of the cases agree by a name constraint that refuses them, and 915 by being accepted). The 54 are choices: key identifiers are not required, the common name is not read, a root's own extensions are not read, no list of public suffixes, ML-DSA, and the like.
+- **Clients.** `src/tests/client.rt` has chains of a client, made in the test: good, expired, not valid yet, another root, a hole in the chain, another key's signature, each wrong purpose and name constraints. `../client/src/tests/client_auth.rt` connects `openssl s_client` with certificates that OpenSSL made to a server with `ClientRootVerifier`.
+- **x509-limbo.** `src/testdata/limbo.txt` has 127 cases of [x509-limbo](https://github.com/C2SP/x509-limbo) (Apache-2.0), made by `limbo.py`: the rules and decisions below, name constraints and path building included. `X509_LIMBO=FILE x509-tests --ignored the_whole_limbo` runs the 9,769 cases of the whole suite that a server check can run (`limbo.py` writes the file), in about 4 seconds. Of those, 9,716 agree and 53 differ **for a reason that the test names**; a difference without a reason fails the test. All 9,572 BetterTLS cases agree (2,117 of the cases agree by a name constraint that refuses them, and 915 by being accepted). The 53 are choices: key identifiers are not required, the common name is not read, a root's own extensions are not read, no list of public suffixes, ML-DSA, and the like.
 - **Controls.** `controls.py` plants 183 bugs, one at a time, and requires that exactly the named tests fail.
 
 ## Run

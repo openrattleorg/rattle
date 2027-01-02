@@ -1,0 +1,119 @@
+//! What a run found, and how it is written.
+//!
+//! Owns: `Report` and its text. Never absorbs: counting, which is `run.rt`.
+//!
+//! The properties it keeps, tested in `tests.rt`: `sent` is `answered` plus the failures;
+//! `answered` is the sum of the status counts and the number of latencies; `rate` is the
+//! answers a second over the time from the start of the run to its last answer; the text
+//! names every status and every kind of failure that happened, and `none` when none did.
+
+use crate::exchange::Failure;
+use crate::histogram::Histogram;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// The percentiles that are written, as `(name, percent)`.
+pub const PERCENTILES: [(&str, f64); 4] = [("p50", 50.0), ("p90", 90.0), ("p99", 99.0), ("p99.9", 99.9)];
+
+/// What a run found.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    /// From the start of the run to its last answer.
+    pub elapsed: Duration,
+    /// Requests started: answered and failed.
+    pub sent: u64,
+    pub answered: u64,
+    /// How many answers had each status.
+    pub statuses: BTreeMap<u16, u64>,
+    /// How many requests failed, by kind.
+    pub failures: BTreeMap<Failure, u64>,
+    /// Time from when a request was due to its answer, in nanoseconds. Closed loop: due is
+    /// when it was sent. At a fixed rate: when the schedule said, so a slow answer that
+    /// kept the next ones waiting shows in them too.
+    pub latency: Histogram,
+    /// Time from when a request was sent to its answer, in nanoseconds.
+    pub service: Histogram,
+    /// Bytes of answer bodies.
+    pub bytes: u64,
+    /// Connections opened.
+    pub connects: u64,
+    /// Requests sent again on a new connection because a kept one had been closed.
+    pub retries: u64,
+    /// The run was at a fixed rate.
+    pub open_loop: bool,
+}
+
+impl Report {
+    /// How many requests failed, of any kind.
+    pub fn failed(&self) -> u64 {
+        self.failures.values().sum()
+    }
+
+    /// Answers a second.
+    pub fn rate(&self) -> f64 {
+        let seconds = self.elapsed.as_secs_f64();
+        if seconds > 0.0 { self.answered as f64 / seconds } else { 0.0 }
+    }
+
+    /// Answers with a status of 500 or more.
+    pub fn server_errors(&self) -> u64 {
+        self.statuses.range(500..).map(|(_, n)| n).sum()
+    }
+
+    /// The report as the text that the command prints.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "requests   {} sent, {} answered, {} failed in {:.2} s\n",
+            self.sent,
+            self.answered,
+            self.failed(),
+            self.elapsed.as_secs_f64()
+        ));
+        out.push_str(&format!("rate       {:.1} requests/s answered, {} connections opened, {} retries\n", self.rate(), self.connects, self.retries));
+        let what = if self.open_loop { "latency, from when each request was due" } else { "latency" };
+        out.push_str(&format!("{what}\n"));
+        histogram_lines(&mut out, &self.latency);
+        if self.open_loop {
+            out.push_str("service time, from when each request was sent\n");
+            histogram_lines(&mut out, &self.service);
+        }
+        out.push_str("status codes\n");
+        if self.statuses.is_empty() {
+            out.push_str("  none\n");
+        }
+        for (status, n) in &self.statuses {
+            out.push_str(&format!("  {status}  {n}\n"));
+        }
+        out.push_str("failures\n");
+        if self.failures.is_empty() {
+            out.push_str("  none\n");
+        }
+        for (failure, n) in &self.failures {
+            out.push_str(&format!("  {}  {n}\n", failure.name()));
+        }
+        out
+    }
+}
+
+/// Writes the percentiles of `h` to `out`, one on each line.
+fn histogram_lines(out: &mut String, h: &Histogram) {
+    if h.count() == 0 {
+        out.push_str("  no answers\n");
+        return;
+    }
+    for (name, percent) in PERCENTILES {
+        out.push_str(&format!("  {name:<6} {}\n", time(h.value_at_percentile(percent))));
+    }
+    out.push_str(&format!("  max    {}\n", time(h.max())));
+}
+
+/// Nanoseconds, written in the unit that reads best.
+pub fn time(nanos: u64) -> String {
+    match nanos {
+        0..=9_999 => format!("{nanos} ns"),
+        10_000..=9_999_999 => format!("{:.1} us", nanos as f64 / 1e3),
+        10_000_000..=9_999_999_999 => format!("{:.2} ms", nanos as f64 / 1e6),
+        _ => format!("{:.2} s", nanos as f64 / 1e9),
+    }
+}

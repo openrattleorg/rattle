@@ -1,0 +1,243 @@
+#![dialect(Rust)]
+
+//! Write a PDF 1.7 document with pages, text, lines and RGB images.
+//!
+//! Owns: the byte representation of a document, including its page tree,
+//! resource dictionaries, streams and cross-reference table. Never absorbs:
+//! image decoding, text layout or file I/O.
+//!
+//! The tests check that every cross-reference points to the exact object,
+//! stream lengths count bytes (including binary RGB samples), and writing
+//! the same pages and drawing operations twice gives the same bytes.
+
+/// A value that cannot be represented by this writer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// A page, font, line width or image has a zero dimension or size.
+    ZeroSize,
+    /// The text is not printable ASCII.
+    UnsupportedText,
+    /// The RGB byte count is not exactly three bytes per pixel.
+    ImageLength,
+    /// A file needs an offset wider than a classic PDF cross-reference entry.
+    OffsetTooLarge,
+    /// A PDF needs at least one page.
+    NoPages,
+}
+
+/// Where to paint an image, in points from the page's lower left.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rect {
+    /// The left edge.
+    pub x: i32,
+    /// The bottom edge.
+    pub y: i32,
+    /// The displayed width, greater than zero.
+    pub width: u32,
+    /// The displayed height, greater than zero.
+    pub height: u32,
+}
+
+/// Stored RGB samples and their pixel dimensions, ready for an image stream.
+struct Image {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+}
+
+/// A page's marks, in drawing order.
+pub struct Page {
+    width: u32,
+    height: u32,
+    marks: String,
+    images: Vec<Image>,
+}
+
+impl Page {
+    /// Draw a line of printable ASCII in Helvetica, with the baseline at
+    /// `(x, y)` and the size in points. Parentheses and backslashes are text,
+    /// not PDF operators. A refused mark leaves the page unchanged.
+    pub fn text(&mut self, x: i32, y: i32, size: u32, text: &str) -> Result<(), Error> {
+        if size == 0 {
+            return Err(Error::ZeroSize);
+        }
+        if text.bytes().any(|byte| !(b' '..=b'~').contains(&byte)) {
+            return Err(Error::UnsupportedText);
+        }
+        self.marks.push_str(&format!("BT /F1 {size} Tf {x} {y} Td ("));
+        for byte in text.bytes() {
+            if matches!(byte, b'(' | b')' | b'\\') {
+                self.marks.push('\\');
+            }
+            self.marks.push(byte as char);
+        }
+        self.marks.push_str(") Tj ET\n");
+        Ok(())
+    }
+
+    /// Stroke the segment from `(x0, y0)` to `(x1, y1)` in black, at the
+    /// given width in points. A zero width is refused.
+    pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, width: u32) -> Result<(), Error> {
+        if width == 0 {
+            return Err(Error::ZeroSize);
+        }
+        self.marks.push_str(&format!("q {width} w {x0} {y0} m {x1} {y1} l S Q\n"));
+        Ok(())
+    }
+
+    /// Paint an uncompressed 8-bit RGB image. Pixels start at the top left,
+    /// go left to right with no row padding, then continue on the next row.
+    /// Both pixel dimensions and displayed dimensions must be positive.
+    pub fn image(&mut self, at: Rect, width: u32, height: u32, rgb: &[u8]) -> Result<(), Error> {
+        if width == 0 || height == 0 || at.width == 0 || at.height == 0 {
+            return Err(Error::ZeroSize);
+        }
+        let length = (width as u64) * (height as u64);
+        if length.checked_mul(3) != Some(rgb.len() as u64) {
+            return Err(Error::ImageLength);
+        }
+        let name = self.images.len() + 1;
+        self.images.push(Image { width, height, rgb: rgb.to_vec() });
+        let Rect { x, y, width, height } = at;
+        self.marks.push_str(&format!("q {width} 0 0 {height} {x} {y} cm /I{name} Do Q\n"));
+        Ok(())
+    }
+}
+
+/// A sequence of pages. There are no clocks, IDs or external resources.
+#[derive(Default)]
+pub struct Document {
+    pages: Vec<Page>,
+}
+
+impl Document {
+    /// Start a document with no pages yet.
+    pub fn new() -> Document {
+        Document { pages: Vec::new() }
+    }
+
+    /// Append a page with the given positive dimensions in points.
+    pub fn add_page(&mut self, width: u32, height: u32) -> Result<&mut Page, Error> {
+        if width == 0 || height == 0 {
+            return Err(Error::ZeroSize);
+        }
+        self.pages.push(Page { width, height, marks: String::new(), images: Vec::new() });
+        Ok(self.pages.last_mut().unwrap())
+    }
+
+    /// Write every page to bytes. A blank page is valid; a document with
+    /// no pages is not. Repeated writes do not change the document.
+    pub fn write(&self) -> Result<Vec<u8>, Error> {
+        let count = self.pages.len();
+        if count == 0 {
+            return Err(Error::NoPages);
+        }
+
+        // Object numbers: catalog, page tree, font; then a page and its
+        // contents for each page, then images in page and drawing order.
+        let mut pdf = Writer::new();
+        pdf.object(b"<< /Type /Catalog /Pages 2 0 R >>");
+        let mut kids = String::new();
+        for index in 0..count {
+            let id = 4 + 2 * index;
+            kids.push_str(&format!("{id} 0 R\n"));
+        }
+        pdf.object(format!("<< /Type /Pages /Count {count} /Kids [\n{kids}] >>").as_bytes());
+        // WinAnsi preserves the ASCII apostrophe and grave accent glyphs.
+        pdf.object(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+
+        let mut image_id = 4 + 2 * count;
+        for (index, page) in self.pages.iter().enumerate() {
+            let contents = 5 + 2 * index;
+            let (width, height) = (page.width, page.height);
+            let mut resources = String::from("/Font << /F1 3 0 R >>");
+            if !page.images.is_empty() {
+                resources.push_str(" /XObject <<\n");
+                for name in 1..=page.images.len() {
+                    resources.push_str(&format!("/I{name} {image_id} 0 R\n"));
+                    image_id += 1;
+                }
+                resources.push_str(" >>");
+            }
+            pdf.object(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}]\n/Resources << {resources} >> /Contents {contents} 0 R >>"
+            ).as_bytes());
+            pdf.stream("", page.marks.as_bytes());
+        }
+        for page in &self.pages {
+            for image in &page.images {
+                let (width, height) = (image.width, image.height);
+                pdf.stream(
+                    &format!(" /Type /XObject /Subtype /Image /Width {width} /Height {height}\n/ColorSpace /DeviceRGB /BitsPerComponent 8"),
+                    &image.rgb,
+                );
+            }
+        }
+        pdf.finish()
+    }
+}
+
+/// PDF body bytes and the offsets of their objects, in object-number order.
+struct Writer {
+    bytes: Vec<u8>,
+    offsets: Vec<usize>,
+}
+
+impl Writer {
+    /// Start the PDF header and an empty cross-reference list.
+    fn new() -> Writer {
+        // PDF 1.7, with the binary marker required when a stream holds RGB bytes.
+        Writer { bytes: b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec(), offsets: Vec::new() }
+    }
+
+    /// Record the next object's byte offset and write its numbered header.
+    fn begin_object(&mut self) {
+        self.offsets.push(self.bytes.len());
+        let id = self.offsets.len();
+        self.bytes.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+    }
+
+    /// Write one indirect object with the supplied body.
+    fn object(&mut self, body: &[u8]) {
+        self.begin_object();
+        self.bytes.extend_from_slice(body);
+        self.bytes.extend_from_slice(b"\nendobj\n");
+    }
+
+    /// Write a stream object, counting only its payload bytes in Length.
+    fn stream(&mut self, entries: &str, body: &[u8]) {
+        self.begin_object();
+        let length = body.len();
+        self.bytes.extend_from_slice(format!("<< /Length {length}{entries} >>\nstream\n").as_bytes());
+        self.bytes.extend_from_slice(body);
+        self.bytes.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+
+    /// Append the cross-reference table and trailer, or refuse a too-wide offset.
+    fn finish(mut self) -> Result<Vec<u8>, Error> {
+        let xref = self.bytes.len();
+        if !fits_offset(xref) {
+            return Err(Error::OffsetTooLarge);
+        }
+        let count = self.offsets.len() + 1;
+        self.bytes.extend_from_slice(format!("xref\n0 {count}\n0000000000 65535 f \n").as_bytes());
+        for offset in &self.offsets {
+            let digits = offset.to_string();
+            self.bytes.extend_from_slice(&b"0000000000"[digits.len()..]);
+            self.bytes.extend_from_slice(digits.as_bytes());
+            self.bytes.extend_from_slice(b" 00000 n \n");
+        }
+        self.bytes.extend_from_slice(
+            format!("trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        Ok(self.bytes)
+    }
+}
+
+/// Only the final body offset need be checked: every object starts earlier.
+fn fits_offset(offset: usize) -> bool {
+    (offset as u64) < 10_000_000_000
+}
+
+#[cfg(test)]
+mod tests;

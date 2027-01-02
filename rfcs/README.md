@@ -43,7 +43,15 @@ An RFC may be written by a person, an agent, or both. The rules in [CONTRIBUTING
 | [0993](0993-ptx-backend.md) | A MIR-to-PTX backend for NVIDIA GPUs | Accepted |
 | [1239](1239-source-validation.md) | Check that the MIR means what the source says | Accepted |
 | [1245](1245-environment-changes.md) | `set_var` and `remove_var` | Accepted |
+| [1266](1266-proc-macros.md) | Procedural macros that run in the interpreter | Accepted |
+| [1302](1302-processor-intrinsics.md) | `core::arch` over `Simd`, and no `asm!` | Accepted |
 | [1309](1309-overflow-diagnostic.md) | A shared overflow diagnostic | Accepted |
 | [1542](1542-orm.md) | An ORM for the stack | Accepted |
+| [1598](1598-async-closure-captures.md) | Async closures that lend what they captured | Accepted |
+| [1599](1599-large-statics.md) | Proofs over large tables and strings | Accepted |
+| [1600](1600-build-scripts.md) | Generators, in place of build scripts | Accepted |
 | [1604](1604-process-spawn.md) | How a program starts another one | Accepted |
+| [2045](2045-explained-clauses.md) | Explain named clauses in doc comments | Accepted |
 | [2080](2080-unwinding.md) | Unwinding in programs built without a proof | Accepted |
+| [2226](2226-any-names.md) | One name for each MIR type, so that more can be `Any` | Accepted |
+| [5954](5954-mutation-testing.md) | Mutation testing for the stack: `stack/mutants` | Accepted |

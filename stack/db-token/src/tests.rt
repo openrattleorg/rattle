@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+
+//! The signatures come from the public tests of AWS's own SDK for Python (botocore), which publish the keys, the time and
+//! the token. No database of AWS was asked.
+
+use super::*;
+use postgres::{Connection, Error, Options, Roots};
+use std::sync::Arc;
+
+const DSQL_HOST: &str = "test.dsql.us-east-1.on.aws";
+const RDS_HOST: &str = "prod-instance.us-east-1.rds.amazonaws.com";
+
+fn at(year: i64) -> Date {
+    Date { year, month: 11, day: 7, hour: 17, minute: 39, second: 33 }
+}
+
+fn dsql() -> Signer {
+    Signer::new("us-east-1", Credentials::new("ACCESS_KEY", "SECRET_KEY").with_session_token("SESSION_TOKEN")).unwrap()
+}
+
+fn rds() -> Signer {
+    Signer::new("us-east-1", Credentials::new("akid", "skid")).unwrap()
+}
+
+/// The part before the query, and the parameters in the order of their names.
+fn parts(token: &str) -> (&str, Vec<&str>) {
+    let (place, query) = token.split_once('?').unwrap();
+    let mut query: Vec<&str> = query.split('&').collect();
+    query.sort();
+    (place, query)
+}
+
+#[test]
+fn the_dsql_tokens_are_the_published_ones() {
+    for (user, action, signature) in [
+        ("app", "DbConnect", "57fe03e060348aaa21405c239bf02572bbc911076e94dcd65c12ae569dd8fcf4"),
+        ("admin", "DbConnectAdmin", "5ac084bc7cabccc19a52a5d1b5c24b50d3ce143f43b659bd484c91aaf555e190"),
+    ] {
+        let token = dsql().dsql(DSQL_HOST, user, &at(2024)).unwrap();
+        let (place, query) = parts(&token);
+        assert_eq!(place, "test.dsql.us-east-1.on.aws/");
+        assert_eq!(
+            query,
+            [
+                &format!("Action={action}"),
+                "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+                "X-Amz-Credential=ACCESS_KEY%2F20241107%2Fus-east-1%2Fdsql%2Faws4_request",
+                "X-Amz-Date=20241107T173933Z",
+                "X-Amz-Expires=900",
+                "X-Amz-Security-Token=SESSION_TOKEN",
+                &format!("X-Amz-Signature={signature}"),
+                "X-Amz-SignedHeaders=host",
+            ]
+        );
+    }
+}
+
+#[test]
+fn the_rds_token_is_the_published_one() {
+    let token = rds().rds(RDS_HOST, 3306, "someusername", &at(2016)).unwrap();
+    let (place, query) = parts(&token);
+    assert_eq!(place, "prod-instance.us-east-1.rds.amazonaws.com:3306/");
+    assert_eq!(
+        query,
+        [
+            "Action=connect",
+            "DBUser=someusername",
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+            "X-Amz-Credential=akid%2F20161107%2Fus-east-1%2Frds-db%2Faws4_request",
+            "X-Amz-Date=20161107T173933Z",
+            "X-Amz-Expires=900",
+            "X-Amz-Signature=d1138cdbc0ca63eec012ec0fc6c2267e03642168f5884a7795320d4c18374c61",
+            "X-Amz-SignedHeaders=host",
+        ]
+    );
+}
+
+#[test]
+fn a_user_name_cannot_add_a_parameter() {
+    let token = rds().rds(RDS_HOST, 5432, "a&DBUser=root b", &at(2016)).unwrap();
+    assert!(token.contains("&DBUser=a%26DBUser%3Droot%20b&"), "{token}");
+}
+
+#[test]
+fn what_cannot_be_right_is_refused() {
+    for region in ["", "us-east-1/s3", "US-EAST-1", "us east", &"a".repeat(33)] {
+        assert!(Signer::new(region, Credentials::new("a", "b")).is_err(), "{region:?}");
+    }
+    for host in ["", "localhost", "a..b", ".a.b", "a.b.", "A.b", "a.b/x", "a.b:5432", "a.b?c", "https://a.b", &format!("{}.b", "a".repeat(252))] {
+        assert!(dsql().dsql(host, "app", &at(2024)).is_err(), "{host:?}");
+        assert!(rds().rds(host, 5432, "app", &at(2024)).is_err(), "{host:?}");
+    }
+    for user in ["", "a\0b", "a\nb"] {
+        assert!(dsql().dsql(DSQL_HOST, user, &at(2024)).is_err(), "{user:?}");
+        assert!(rds().rds(RDS_HOST, 5432, user, &at(2024)).is_err(), "{user:?}");
+    }
+    assert!(dsql().dsql(DSQL_HOST, "app", &Date { month: 13, ..at(2024) }).is_err());
+}
+
+#[test]
+fn a_config_makes_the_token_for_its_own_host_port_and_user() {
+    let config = dsql().for_dsql(Config::new(DSQL_HOST, 5432, "admin"));
+    let token = config.token.unwrap()().unwrap();
+    assert!(token.starts_with("test.dsql.us-east-1.on.aws/?Action=DbConnectAdmin&"), "{token}");
+
+    let config = rds().for_rds(Config::new(RDS_HOST, 6543, "app"));
+    let token = config.token.unwrap()().unwrap();
+    assert!(token.starts_with("prod-instance.us-east-1.rds.amazonaws.com:6543/?Action=connect&DBUser=app&"), "{token}");
+}
+
+#[test]
+fn the_token_has_the_time_of_the_clock() {
+    let before = now().unwrap().amz_date();
+    let token = dsql().for_dsql(Config::new(DSQL_HOST, 5432, "app")).token.unwrap()().unwrap();
+    let after = now().unwrap().amz_date();
+    let (_, query) = parts(&token);
+    let date = query.iter().find_map(|p| p.strip_prefix("X-Amz-Date=")).unwrap();
+    assert!((before.as_str()..=after.as_str()).contains(&date), "{before} {date} {after}");
+    assert!(before.as_str() > "20260101T000000Z");
+}
+
+#[test]
+fn a_config_with_a_token_is_refused_without_tls() {
+    // Refused before the name is even looked up.
+    let config = dsql().for_dsql(Config::new(DSQL_HOST, 5432, "admin"));
+    assert!(matches!(Connection::connect(&config, &Options::default()), Err(Error::BadRequest(why)) if why.contains("TLS")));
+}
+
+#[test]
+fn debug_shows_no_key_and_no_token() {
+    let text = format!("{:?} {:?}", dsql(), dsql().for_dsql(Config::new(DSQL_HOST, 5432, "admin").tls(Arc::new(Roots::new()))));
+    assert!(!text.contains("SECRET_KEY") && !text.contains("SESSION_TOKEN") && !text.contains("X-Amz"), "{text}");
+}

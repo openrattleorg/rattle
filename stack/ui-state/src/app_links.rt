@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+
+//! Links from outside that open the app: in an email, on a page, in another
+//! app. See issue #1460.
+//!
+//! Owns: deciding whether an address is one the app opens, and which route
+//! it names (`AppLinks`).
+//! Never absorbs: matching a path to a route (`router`), clicks inside the
+//! app (`links`), or how the system hands an address over: a renderer
+//! passes on what it was given.
+//!
+//! The property it keeps, tested in `tests/app_links.rt`: an address of
+//! another site or scheme, one with a user name, a password or a port, and
+//! one no route knows never reaches the app's history.
+
+use crate::router::{path_text, History, Location, Route};
+
+/// Where a browser hands over a link of one of an installed site's schemes:
+/// `/open?link=web%2Bnotes%3A%2F%2Fblog%2F42`. `ui-pwa` asks for it.
+const HANDED: &str = "/open?link=";
+
+/// The addresses that open the app.
+#[derive(Clone, Copy, Debug)]
+pub struct AppLinks<'a> {
+    /// The app's own sites, such as `example.org`, over `https` only and
+    /// without subdomains: any program may answer an `http` address.
+    pub hosts: &'a [&'a str],
+    /// The app's own schemes, such as `notes` for `notes://blog/42`. Another
+    /// app can claim the same name, so prefer a site where there is one.
+    pub schemes: &'a [&'a str],
+}
+
+/// Whether `name` is in the list.
+fn ours(list: &[&str], name: &str) -> bool {
+    list.iter().any(|own| own.eq_ignore_ascii_case(name))
+}
+
+/// Why an address does not open the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// It is not an address, or it holds a space or a control character.
+    Malformed,
+    /// It is some other site's or app's.
+    Foreign,
+    /// It is the app's, but no route matches, or its redirects never end.
+    Unknown,
+}
+
+impl AppLinks<'_> {
+    /// The path, query and fragment of `address` inside the app. An address
+    /// that starts with `/` is one already, as `ui-web` gives those of the
+    /// page's own site.
+    fn path(&self, address: &str) -> Result<String, Refused> {
+        if address.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(Refused::Malformed);
+        }
+        if address.starts_with('/') {
+            return Ok(address.to_owned());
+        }
+        let (scheme, rest) = address.split_once(':').ok_or(Refused::Malformed)?;
+        let path = if scheme.eq_ignore_ascii_case("https") {
+            let rest = rest.strip_prefix("//").ok_or(Refused::Malformed)?;
+            // The whole of it: `example.org@evil.test`, `example.org:81` and
+            // `example.org.` are not the host `example.org`.
+            let (host, path) = rest.split_at(rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len()));
+            if !ours(self.hosts, host) {
+                return Err(Refused::Foreign);
+            }
+            path
+        } else if ours(self.schemes, scheme) {
+            // Nobody owns a host here, so `notes://blog/42`, `notes:///blog/42`
+            // and `notes:/blog/42` all mean the same page.
+            match rest.strip_prefix("//") {
+                Some(path) => path,
+                None if rest.starts_with('/') => rest,
+                None => return Err(Refused::Malformed),
+            }
+        } else {
+            return Err(Refused::Foreign);
+        };
+        let slash = if path.starts_with('/') { "" } else { "/" };
+        Ok(format!("{slash}{path}"))
+    }
+
+    /// The link of one of the app's schemes that a browser put into `path`.
+    /// With any other in it, `path` is a page like the rest. One that does not
+    /// decode says nothing of its scheme, so it is refused.
+    fn handed(&self, path: &str) -> Result<Option<String>, Refused> {
+        let Some(link) = path.strip_prefix(HANDED).and_then(|rest| rest.split(['&', '#']).next()) else {
+            return Ok(None);
+        };
+        let link = path_text(link).ok_or(Refused::Malformed)?;
+        let is_ours = link.split_once(':').is_some_and(|(scheme, _)| ours(self.schemes, scheme));
+        Ok(is_ours.then_some(link))
+    }
+
+    /// The route `address` opens, after its redirects.
+    ///
+    /// Anyone can write a link. A route it opens may show something, and must
+    /// ask before it changes, sends or deletes anything.
+    pub fn route<R: Route>(&self, address: &str) -> Result<R, Refused> {
+        let mut path = self.path(address)?;
+        if let Some(link) = self.handed(&path)? {
+            path = self.path(&link)?;
+        }
+        match Location::parse(&path).redirected() {
+            Ok(Location::Page(route)) => Ok(route),
+            Ok(Location::NotFound(_)) | Err(_) => Err(Refused::Unknown),
+        }
+    }
+}
+
+impl<R: Route> History<R> {
+    /// Goes to the route `address` opens, as a new entry, so that going back
+    /// returns to where the person was. A refused address changes nothing.
+    pub fn open(&mut self, links: &AppLinks<'_>, address: &str) -> Result<(), Refused> {
+        let route = links.route(address)?;
+        self.push(route).map_err(|_| Refused::Unknown)
+    }
+}

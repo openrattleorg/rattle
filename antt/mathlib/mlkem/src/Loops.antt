@@ -1,0 +1,453 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The loops of `Fips203` do to an array what `Transform` does to its halves of halves.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, 𝟘, ◌*◌, ◌+◌, ◌-◌, ◌≡◌
+from package.mlkem.Fips203 use
+    Array, down_block, down_layer, down_step, multiply_from, multiply_ntts, ntt, set, up_block,
+    up_layer, up_layers, up_step
+from package.mlkem.Transform use Block, backward, both, forward, products
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+
+-- The coefficients of a block.
+abbrev pub size : ℕ → ℕ
+size zero = 2
+size (suc d) = size d N.+ size d
+
+mod _ {ℓ} {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ where
+  abbrev pub block : (d start : ℕ) → Array R → Block R d
+  block zero s f = (f s, f (suc s))
+  block (suc d) s f = (block d s f, block d (s N.+ size d) f)
+
+  set_there : (f : Array R) (k j : ℕ) (v : R) → k ≡ j → set f k v j ≡ v
+  set_there f k j v e = rw ((eqb-eq-true_iff k j).1 e) refl
+
+  set_elsewhere : (f : Array R) (k j : ℕ) (v : R) → ¬ (k ≡ j) → set f k v j ≡ f j
+  set_elsewhere f k j v e = rw ((eqb-eq-false_iff k j).1 e) refl
+
+  -- ---- A block of butterflies, and a layer of blocks, whatever a butterfly does
+
+  abbrev Butterfly : Type ℓ
+  Butterfly = R → R → R
+
+  -- `n` turns from j made g of f. Each took f[p] and f[p + len], and left `low` and `high` of them there.
+  record Turns (low high : Butterfly) (len n j : ℕ) (f g : Array R) : Type ℓ where
+    lows : (p : ℕ) → j N.≤ p → p N.< j N.+ n → g p ≡ low (f p) (f (p N.+ len))
+    highs : (p : ℕ) → j N.≤ p → p N.< j N.+ n → g (p N.+ len) ≡ high (f p) (f (p N.+ len))
+    before : (p : ℕ) → p N.< j → g p ≡ f p
+    between : (p : ℕ) → j N.+ n N.≤ p → p N.< j N.+ len → g p ≡ f p
+    beyond : (p : ℕ) → j N.+ len N.+ n N.≤ p → g p ≡ f p
+
+  no_turns : (low high : Butterfly) (len j : ℕ) (f : Array R) → Turns low high len 0 j f f
+  no_turns low high len j f = record {
+    lows = λ p a b. absurd (omega only (a, b));
+    highs = λ p a b. absurd (omega only (a, b));
+    before = λ p _. refl;
+    between = λ p _ _. refl;
+    beyond = λ p _. refl;
+  }
+
+  first_or_later : (j p : ℕ) → j N.≤ p → (j ≡ p) ⊎ (suc j N.≤ p)
+  first_or_later j p a = omega only a
+
+  one_more : (low high : Butterfly) (len n j : ℕ) (f f' g : Array R)
+      → suc n N.≤ len
+      → f' j ≡ low (f j) (f (j N.+ len))
+      → f' (j N.+ len) ≡ high (f j) (f (j N.+ len))
+      → ((p : ℕ) → ¬ (j ≡ p) → ¬ (j N.+ len ≡ p) → f' p ≡ f p)
+      → Turns low high len n (suc j) f' g
+      → Turns low high len (suc n) j f g
+  one_more low high len n j f f' g fits at_j at_far elsewhere rest = record {
+    lows = λ p a b. elim (first_or_later j p a) [
+      | inl e ↦
+          rest.before p (omega only e)
+          ∙ ap f' (sym e)
+          ∙ at_j
+          ∙ ap (λ k. low (f k) (f (k N.+ len))) e
+      | inr c ↦ rest.lows p c (omega only b) ∙ ap₂ low (near p c b) (far p c)
+    ];
+    highs = λ p a b. elim (first_or_later j p a) [
+      | inl e ↦
+          rest.between (p N.+ len) (omega only (e, fits)) (omega only e)
+          ∙ ap (λ k. f' (k N.+ len)) (sym e)
+          ∙ at_far
+          ∙ ap (λ k. high (f k) (f (k N.+ len))) e
+      | inr c ↦ rest.highs p c (omega only b) ∙ ap₂ high (near p c b) (far p c)
+    ];
+    before = λ p a.
+        rest.before p (omega only a)
+        ∙ elsewhere p (λ e. absurd (omega only (e, a))) λ e. absurd (omega only (e, a));
+    between = λ p a b.
+        rest.between p (omega only a) (omega only b)
+        ∙ elsewhere p (λ e. absurd (omega only (e, a))) λ e. absurd (omega only (e, b));
+    beyond = λ p a.
+        rest.beyond p (omega only a)
+        ∙ elsewhere p (λ e. absurd (omega only (e, a))) λ e. absurd (omega only (e, a));
+  }
+    where
+      near : (p : ℕ) → suc j N.≤ p → p N.< j N.+ suc n → f' p ≡ f p
+      near p a b =
+          elsewhere p (λ e. absurd (omega only (e, a))) λ e. absurd (omega only (e, b, fits))
+
+      far : (p : ℕ) → suc j N.≤ p → f' (p N.+ len) ≡ f (p N.+ len)
+      far p a =
+          elsewhere (p N.+ len) (λ e. absurd (omega only (e, a))) λ e. absurd (omega only (e, a))
+
+  -- `n` blocks from s, the one with the number b with butterflies of its own.
+  record Blocks (low high : ℕ → Butterfly) (len n s : ℕ) (f g : Array R) : Type ℓ where
+    lows : (b r p : ℕ)
+        → b N.< n
+        → r N.< len
+        → p ≡ s N.+ b N.* (len N.+ len) N.+ r
+        → g p ≡ low b (f p) (f (p N.+ len))
+    highs : (b r p : ℕ)
+        → b N.< n
+        → r N.< len
+        → p ≡ s N.+ b N.* (len N.+ len) N.+ r
+        → g (p N.+ len) ≡ high b (f p) (f (p N.+ len))
+    before : (p : ℕ) → p N.< s → g p ≡ f p
+
+  no_blocks : (low high : ℕ → Butterfly) (len s : ℕ) (f : Array R) → Blocks low high len 0 s f f
+  no_blocks low high len s f = record {
+    lows = λ b r p a. absurd (omega only a);
+    highs = λ b r p a. absurd (omega only a);
+    before = λ p _. refl;
+  }
+
+  one_more_block : (low high : ℕ → Butterfly) (len n s : ℕ) (f f' g : Array R)
+      → Turns (low 0) (high 0) len len s f f'
+      → Blocks (λ b. low (suc b)) (λ b. high (suc b)) len n (s N.+ (len N.+ len)) f' g
+      → Blocks low high len (suc n) s f g
+  one_more_block low high len n s f f' g first rest = record {
+    lows = lows;
+    highs = highs;
+    before = λ p a. rest.before p (omega only a) ∙ first.before p a;
+  }
+    where
+      lows : (b r p : ℕ)
+          → b N.< suc n
+          → r N.< len
+          → p ≡ s N.+ b N.* (len N.+ len) N.+ r
+          → g p ≡ low b (f p) (f (p N.+ len))
+      lows zero r p a c e =
+          rest.before p (omega only (e, c)) ∙ first.lows p (omega only e) (omega only (e, c))
+      lows (suc b) r p a c e =
+          rest.lows b r p (omega only a) c (omega only e)
+          ∙ ap₂ (low (suc b)) (first.beyond p (omega only e))
+              (first.beyond (p N.+ len) (omega only e))
+
+      highs : (b r p : ℕ)
+          → b N.< suc n
+          → r N.< len
+          → p ≡ s N.+ b N.* (len N.+ len) N.+ r
+          → g (p N.+ len) ≡ high b (f p) (f (p N.+ len))
+      highs zero r p a c e =
+          rest.before (p N.+ len) (omega only (e, c))
+          ∙ first.highs p (omega only e) (omega only (e, c))
+      highs (suc b) r p a c e =
+          rest.highs b r p (omega only a) c (omega only e)
+          ∙ ap₂ (high (suc b)) (first.beyond p (omega only e))
+              (first.beyond (p N.+ len) (omega only e))
+
+  -- ---- The loops of algorithms 9 and 10
+
+  down_turns : (z : R) (len n j : ℕ) (f : Array R)
+      → n N.≤ len
+      → Turns (λ a b. a + z * b) (λ a b. a - z * b) len n j f (down_block z len n j f)
+  unfolding down_block
+  down_turns z len zero j f fits = no_turns _ _ len j f
+  down_turns z len (suc n) j f fits =
+      let t = z * f (j N.+ len) in
+      let f' = set f (j N.+ len) (f j - t) in
+      one_more _ _ len n j f (down_step z len j f) _ fits
+        (set_there f' j j (f' j + t) refl
+          ∙ ap (λ v. v + t)
+              (set_elsewhere f (j N.+ len) j (f j - t) λ e. absurd (omega only (e, fits))))
+        (set_elsewhere f' j (j N.+ len) (f' j + t) (λ e. absurd (omega only (e, fits)))
+          ∙ set_there f (j N.+ len) (j N.+ len) (f j - t) refl)
+        (λ p a b. set_elsewhere f' j p (f' j + t) a ∙ set_elsewhere f (j N.+ len) p (f j - t) b)
+        (down_turns z len n (suc j) (down_step z len j f) (omega only fits))
+
+  up_turns : (z : R) (len n j : ℕ) (f : Array R)
+      → n N.≤ len
+      → Turns (λ a b. a + b) (λ a b. z * (b - a)) len n j f (up_block z len n j f)
+  unfolding up_block
+  up_turns z len zero j f fits = no_turns _ _ len j f
+  up_turns z len (suc n) j f fits =
+      let t = f j in
+      let f' = set f j (t + f (j N.+ len)) in
+      let v = z * (f' (j N.+ len) - t) in
+      one_more _ _ len n j f (up_step z len j f) _ fits
+        (set_elsewhere f' (j N.+ len) j v (λ e. absurd (omega only (e, fits)))
+          ∙ set_there f j j (t + f (j N.+ len)) refl)
+        (set_there f' (j N.+ len) (j N.+ len) v refl
+          ∙ ap (λ w. z * (w - t))
+              (set_elsewhere f j (j N.+ len) (t + f (j N.+ len))
+                λ e. absurd (omega only (e, fits))))
+        (λ p a b. set_elsewhere f' (j N.+ len) p v b ∙ set_elsewhere f j p (t + f (j N.+ len)) a)
+        (up_turns z len n (suc j) (up_step z len j f) (omega only fits))
+
+  abbrev Down : (z : ℕ → R) (len n s : ℕ) (f g : Array R) → Type ℓ
+  Down z = Blocks (λ b u v. u + z b * v) λ b u v. u - z b * v
+
+  abbrev Up : (z : ℕ → R) (len n s : ℕ) (f g : Array R) → Type ℓ
+  Up z = Blocks (λ b u v. u + v) λ b u v. z b * (v - u)
+
+  down_blocks : (zeta z : ℕ → R) (len n i s : ℕ) (f : Array R)
+      → ((b : ℕ) → zeta (i N.+ b) ≡ z b)
+      → Down z len n s f (down_layer zeta len n i s f)
+  unfolding down_layer
+  down_blocks zeta z len zero i s f is = no_blocks _ _ len s f
+  down_blocks zeta z len (suc n) i s f is =
+      let f' = down_block (zeta i) len len s f in
+      let here : zeta i ≡ z 0 = ap zeta omega ∙ is 0 in
+      one_more_block _ _ len n s f f' _
+        (subst (λ w. Turns (λ a b. a + w * b) (λ a b. a - w * b) len len s f f') here
+          (down_turns (zeta i) len len s f omega))
+        (down_blocks zeta (λ b. z (suc b)) len n (suc i) (s N.+ (len N.+ len)) f'
+          λ b. ap zeta omega ∙ is (suc b))
+
+  up_blocks : (zeta z : ℕ → R) (len n i s : ℕ) (f : Array R)
+      → ((b : ℕ) → zeta (i N.- b) ≡ z b)
+      → Up z len n s f (up_layer zeta len n i s f)
+  unfolding up_layer
+  up_blocks zeta z len zero i s f is = no_blocks _ _ len s f
+  up_blocks zeta z len (suc n) i s f is =
+      let f' = up_block (zeta i) len len s f in
+      let here : zeta i ≡ z 0 = ap zeta omega ∙ is 0 in
+      one_more_block _ _ len n s f f' _
+        (subst (λ w. Turns (λ a b. a + b) (λ a b. w * (b - a)) len len s f f') here
+          (up_turns (zeta i) len len s f omega))
+        (up_blocks zeta (λ b. z (suc b)) len n (i N.- 1) (s N.+ (len N.+ len)) f'
+          λ b. ap zeta omega ∙ is (suc b))
+
+  -- ---- Blocks of an array
+
+  pub block_both : (op : R → R → R) (d s t u : ℕ) (f h : Array R)
+      → ((r p q v : ℕ)
+          → r N.< size d
+          → p ≡ s N.+ r
+          → q ≡ t N.+ r
+          → v ≡ u N.+ r
+          → h v ≡ op (f p) (f q))
+      → block d u h ≡ both op d (block d s f) (block d t f)
+  block_both op zero s t u f h is =
+      ap₂ (λ a b. (a, b)) (is 0 s t u omega omega omega omega)
+        (is 1 (suc s) (suc t) (suc u) omega omega omega omega)
+  block_both op (suc d) s t u f h is =
+      ap₂ (λ a b. (a, b))
+        (block_both op d s t u f h λ r p q v a b c e. is r p q v (omega only a) b c e)
+        (block_both op d (s N.+ size d) (t N.+ size d) (u N.+ size d) f h λ r p q v a b c e.
+          is (size d N.+ r) p q v (omega only a) (omega only b) (omega only c) (omega only e))
+
+  some_size : (d : ℕ) → 0 N.< size d
+  some_size zero = omega
+  some_size (suc d) = omega only (some_size d)
+
+  -- ---- All layers
+
+  -- The layers from the one that halves blocks of `size d` on. There are n of these, and i is n at the start.
+  abbrev run : (zeta : ℕ → R) (d n i : ℕ) → Array R → Array R
+  run zeta zero n i f = f
+  run zeta (suc d) n i f = run zeta d (n N.+ n) (i N.+ n) (down_layer zeta (size d) n i 0 f)
+
+  run_is : (zeta : ℕ → R) (d n i : ℕ) (f : Array R)
+      → i ≡ n
+      → (b s node : ℕ) → b N.< n
+      → s ≡ b N.* size d
+      → node ≡ n N.+ b
+      → block d s (run zeta d n i f) ≡ forward zeta d node (block d s f)
+  run_is zeta zero n i f e b s node a c g = refl
+  run_is zeta (suc d) n i f e b s node a c g =
+      let f' = down_layer zeta (size d) n i 0 f in
+      let z : ℕ → R = λ b. zeta (i N.+ b) in
+      let did : Down z (size d) n 0 f f' = down_blocks zeta z (size d) n i 0 f λ _. refl in
+      let root : z b ≡ zeta node = ap zeta (omega only (e, g)) in
+      ap₂ (λ p q. (p, q))
+        (run_is zeta d (n N.+ n) (i N.+ n) f' (omega only e) (2 N.* b) s (2 N.* node) (omega only a)
+            (omega only c) (omega only g)
+          ∙ ap (forward zeta d (2 N.* node)) (lower z did root))
+        (run_is zeta d (n N.+ n) (i N.+ n) f' (omega only e) (2 N.* b N.+ 1) (s N.+ size d)
+            (2 N.* node N.+ 1) (omega only a) (omega only c) (omega only g)
+          ∙ ap (forward zeta d (2 N.* node N.+ 1)) (upper z did root))
+    where
+      lower : (z : ℕ → R)
+          → Down z (size d) n 0 f (down_layer zeta (size d) n i 0 f)
+          → z b ≡ zeta node
+          → block d s (down_layer zeta (size d) n i 0 f)
+            ≡ both (λ u v. u + zeta node * v) d (block d s f) (block d (s N.+ size d) f)
+      lower z did root =
+          block_both (λ u v. u + zeta node * v) d s (s N.+ size d) s f _
+            λ r p q v small ep eq ev.
+              did.lows b r v a small (omega only (ev, c))
+              ∙ ap₂ (λ k l. f k + z b * f l) (omega only (ep, ev)) (omega only (eq, ev))
+              ∙ ap (λ w. f p + w * f q) root
+
+      upper : (z : ℕ → R)
+          → Down z (size d) n 0 f (down_layer zeta (size d) n i 0 f)
+          → z b ≡ zeta node
+          → block d (s N.+ size d) (down_layer zeta (size d) n i 0 f)
+            ≡ both (λ u v. u - zeta node * v) d (block d s f) (block d (s N.+ size d) f)
+      upper z did root =
+          block_both (λ u v. u - zeta node * v) d s (s N.+ size d) (s N.+ size d) f _
+            λ r p q v small ep eq ev.
+              ap (down_layer zeta (size d) n i 0 f) (omega only (ep, ev))
+              ∙ did.highs b r p a small (omega only (ep, c))
+              ∙ ap₂ (λ k l. f k - z b * f l) refl (omega only (eq, ep))
+              ∙ ap (λ w. f p - w * f q) root
+
+  -- The layers of the inverse, up to blocks of `size d`, of which there are n. The index starts a layer at 2n - 1.
+  abbrev undo : (zeta : ℕ → R) (d n : ℕ) → Array R → Array R
+  undo zeta zero n f = f
+  undo zeta (suc d) n f = up_layer zeta (size d) n (n N.+ n N.- 1) 0 (undo zeta d (n N.+ n) f)
+
+  -- `back` is that table, by nodes.
+  abbrev pub Backs : (zeta : ℕ → R) (back : (d i : ℕ) → R) (d n : ℕ) → Type ℓ
+  Backs zeta back zero n = Unit {ℓ}
+  Backs zeta back (suc d) n =
+      ((b : ℕ) → b N.< n → zeta (n N.+ n N.- 1 N.- b) ≡ back d (n N.+ b))
+      × Backs zeta back d (n N.+ n)
+
+  undo_is : (zeta : ℕ → R) (back : (d i : ℕ) → R) (d n : ℕ) (f : Array R)
+      → Backs zeta back d n
+      → (b s node : ℕ) → b N.< n
+      → s ≡ b N.* size d
+      → node ≡ n N.+ b
+      → block d s (undo zeta d n f) ≡ backward back d node (block d s f)
+  undo_is zeta back zero n f _ b s node a c g = refl
+  undo_is zeta back (suc d) n f backs b s node a c g =
+      let f' = undo zeta d (n N.+ n) f in
+      let z : ℕ → R = λ b. zeta (n N.+ n N.- 1 N.- b) in
+      let did : Up z (size d) n 0 f' (undo zeta (suc d) n f) =
+        up_blocks zeta z (size d) n (n N.+ n N.- 1) 0 f' λ _. refl in
+      let root : z b ≡ back d node = backs.0 b a ∙ ap (back d) (sym g) in
+      let low =
+        undo_is zeta back d (n N.+ n) f backs.1 (2 N.* b) s (2 N.* node) (omega only a)
+          (omega only c) (omega only g) in
+      let high =
+        undo_is zeta back d (n N.+ n) f backs.1 (2 N.* b N.+ 1) (s N.+ size d) (2 N.* node N.+ 1)
+          (omega only a) (omega only c) (omega only g) in
+      ap₂ (λ p q. (p, q)) (lower f' _ z did ∙ ap₂ (both ◌+◌ d) low high)
+        (upper f' _ z did root ∙ ap₂ (both (λ u v. back d node * (v - u)) d) low high)
+    where
+      lower : (f h : Array R) (z : ℕ → R)
+          → Up z (size d) n 0 f h
+          → block d s h ≡ both ◌+◌ d (block d s f) (block d (s N.+ size d) f)
+      lower f h z did = block_both ◌+◌ d s (s N.+ size d) s f h λ r p q v small ep eq ev.
+          did.lows b r v a small (omega only (ev, c))
+          ∙ ap₂ (λ k l. f k + f l) (omega only (ep, ev)) (omega only (eq, ev))
+
+      upper : (f h : Array R) (z : ℕ → R)
+          → Up z (size d) n 0 f h
+          → z b ≡ back d node
+          → block d (s N.+ size d) h
+            ≡ both (λ u v. back d node * (v - u)) d (block d s f) (block d (s N.+ size d) f)
+      upper f h z did root =
+          block_both (λ u v. back d node * (v - u)) d s (s N.+ size d) (s N.+ size d) f h
+            λ r p q v small ep eq ev.
+              ap h (omega only (ep, ev))
+              ∙ did.highs b r p a small (omega only (ep, c))
+              ∙ ap (λ l. z b * (f l - f p)) (omega only (eq, ep))
+              ∙ ap (λ w. w * (f q - f p)) root
+
+  -- ---- Algorithm 11
+
+  multiplied : (gamma : ℕ → R) (n i : ℕ) (f g h : Array R)
+      → ((k p q : ℕ)
+          → k N.< n
+          → p ≡ 2 N.* (i N.+ k)
+          → q ≡ suc p
+          → (multiply_from gamma n i f g h p ≡ f p * g p + f q * g q * gamma (i N.+ k))
+            × (multiply_from gamma n i f g h q ≡ f p * g q + f q * g p))
+        × ((p : ℕ) → p N.< 2 N.* i → multiply_from gamma n i f g h p ≡ h p)
+  unfolding multiply_from
+  multiplied gamma zero i f g h = (λ k p q a. absurd (omega only a), λ p _. refl)
+  multiplied gamma (suc n) i f g h =
+      let even : ℕ = 2 N.* i in
+      let odd : ℕ = 2 N.* i N.+ 1 in
+      let first : R = f even * g even + f odd * g odd * gamma i in
+      let second : R = f even * g odd + f odd * g even in
+      let h' : Array R = set (set h even first) odd second in
+      let rest = multiplied gamma n (suc i) f g h' in
+      (λ k p q small ep eq. elim (none_or_more k) [
+        | inl e ↦
+            (rest.1 p (omega only (ep, e))
+                ∙ set_elsewhere (set h even first) odd p second
+                    (λ o. absurd (omega only (o, ep, e)))
+                ∙ set_there h even p first (omega only (ep, e))
+                ∙ ap
+                    (λ m.
+                      f (2 N.* m) * g (2 N.* m) + f (2 N.* m N.+ 1) * g (2 N.* m N.+ 1) * gamma m)
+                    (omega only e)
+                ∙ ap₂ (λ a b. f a * g a + f b * g b * gamma (i N.+ k)) (omega only ep)
+                    (omega only (ep, eq)),
+              rest.1 q (omega only (ep, eq, e))
+                ∙ set_there (set h even first) odd q second (omega only (ep, eq, e))
+                ∙ ap₂ (λ a b. f a * g b + f b * g a) (omega only (ep, e)) (omega only (ep, eq, e)))
+        | inr (j, e) ↦
+            let found = rest.0 j p q (omega only (small, e)) (omega only (ep, e)) eq in
+            (found.0 ∙ ap (λ m. f p * g p + f q * g q * gamma m) (omega only e), found.1)
+      ],
+        λ p small.
+          rest.1 p (omega only small)
+          ∙ set_elsewhere (set h even first) odd p second (λ o. absurd (omega only (o, small)))
+          ∙ set_elsewhere h even p first λ o. absurd (omega only (o, small)))
+    where
+      none_or_more : (k : ℕ) → (k ≡ 0) ⊎ ((j : ℕ) × (k ≡ suc j))
+      none_or_more zero = inl refl
+      none_or_more (suc j) = inr (j, refl)
+
+  -- At the pairs there are 128 blocks.
+  abbrev pub Pairs : (d n : ℕ) → Type 0
+  Pairs zero n = n ≡ 128
+  Pairs (suc d) n = Pairs d (n N.+ n)
+
+  product_is : (gamma square : ℕ → R)
+      → ((k : ℕ) → k N.< 128 → gamma k ≡ square (128 N.+ k))
+      → (d n : ℕ) → Pairs d n
+      → (f g : Array R) (b s node : ℕ) → b N.< n
+      → s ≡ b N.* size d
+      → node ≡ n N.+ b
+      → block d s (multiply_ntts gamma f g) ≡ products square d node (block d s f) (block d s g)
+  product_is gamma square is zero n pairs f g b s node a c e =
+      let found =
+        (multiplied gamma 128 0 f g λ _. 𝟘).0 b s (suc s) (omega only (a, pairs)) (omega only c)
+          refl in
+      ap₂ (λ p q. (p, q))
+        (found.0
+          ∙ ap (λ w. f s * g s + f (suc s) * g (suc s) * w)
+              (ap gamma omega ∙ is b (omega only (a, pairs)) ∙ ap square (omega only (e, pairs))))
+        found.1
+  product_is gamma square is (suc d) n pairs f g b s node a c e =
+      ap₂ (λ p q. (p, q))
+        (product_is gamma square is d (n N.+ n) pairs f g (2 N.* b) s (2 N.* node) (omega only a)
+          (omega only c) (omega only e))
+        (product_is gamma square is d (n N.+ n) pairs f g (2 N.* b N.+ 1) (s N.+ size d)
+          (2 N.* node N.+ 1) (omega only a) (omega only c) (omega only e))
+
+  -- ---- Algorithms 9, 10 and 11 as a whole
+
+  pub ntt_is :
+      (zeta : ℕ → R) (f : Array R) → block 7 0 (ntt zeta f) ≡ forward zeta 7 1 (block 7 0 f)
+  ntt_is zeta f = run_is zeta 7 1 1 f refl 0 0 1 omega refl refl
+
+  pub multiply_ntts_is : (gamma square : ℕ → R)
+      → ((k : ℕ) → k N.< 128 → gamma k ≡ square (128 N.+ k))
+      → (f g : Array R)
+      → block 7 0 (multiply_ntts gamma f g) ≡ products square 7 1 (block 7 0 f) (block 7 0 g)
+  multiply_ntts_is gamma square is f g =
+      product_is gamma square is 7 1 refl f g 0 0 1 omega refl refl
+
+  pub ntt_inverse_is : (zeta : ℕ → R) (back : (d i : ℕ) → R)
+      → Backs zeta back 7 1
+      → (f : Array R)
+      → block 7 0 (up_layers zeta [ 2, 4, 8, 16, 32, 64, 128 ] 127 f)
+        ≡ backward back 7 1 (block 7 0 f)
+  ntt_inverse_is zeta back backs f = undo_is zeta back 7 1 f backs 0 0 1 omega refl refl

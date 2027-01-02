@@ -6,7 +6,9 @@
 #![total]
 
 use std::borrow::Cow;
+use std::num::IntErrorKind;
 use std::rc::Rc;
+use std::str::FromStr;
 use std::sync::Arc;
 
 // ---- Characters
@@ -30,6 +32,130 @@ fn loud(byte: u8) -> bool
 }
 
 // ---- Text
+
+// Which error `parse` gives for a text that is no number.
+
+fn empty_number(text: &str) -> bool
+    requires { text.now ≡ [] }
+    ensures { result ≡ true }
+{
+    match text.parse::<u32>() {
+        Ok(_) => true,
+        Err(error) => *error.kind() == IntErrorKind::Empty,
+    }
+}
+
+fn lone_sign(text: &str) -> bool
+    requires { text.now ≡ [ 0x2B ] }
+    ensures { result ≡ true }
+{
+    match text.parse::<u32>() {
+        Ok(_) => true,
+        Err(error) => *error.kind() == IntErrorKind::InvalidDigit,
+    }
+}
+
+fn too_large(text: &str) -> bool
+    requires { text.now ≡ [ 0x33, 0x30, 0x30 ] }
+    ensures { result ≡ true }
+{
+    match text.parse::<u8>() {
+        Ok(_) => true,
+        Err(error) => *error.kind() == IntErrorKind::PosOverflow,
+    }
+}
+
+
+fn minus_alone(text: &str) -> bool
+    requires { text.now ≡ [ 0x2D ] }
+    ensures { result ≡ true }
+{
+    match text.parse::<i32>() {
+        Ok(_) => true,
+        Err(error) => *error.kind() == IntErrorKind::InvalidDigit,
+    }
+}
+
+fn too_small(text: &str) -> bool
+    requires { text.now ≡ [ 0x2D, 0x31, 0x32, 0x39 ] }
+    ensures { result ≡ true }
+{
+    match text.parse::<i8>() {
+        Ok(_) => true,
+        Err(error) => *error.kind() == IntErrorKind::NegOverflow,
+    }
+}
+
+fn above_signed(text: &str) -> bool
+    requires { text.now ≡ [ 0x31, 0x32, 0x38 ] }
+    ensures { result ≡ true }
+{
+    match text.parse::<i8>() {
+        Ok(_) => true,
+        Err(error) => *error.kind() == IntErrorKind::PosOverflow,
+    }
+}
+
+fn overflow_first(text: &str) -> bool
+    requires { text.now ≡ [ 0x33, 0x30, 0x30, 0x78 ] }
+    ensures { result ≡ true }
+{
+    match text.parse::<u8>() {
+        Ok(_) => true,
+        Err(error) => *error.kind() == IntErrorKind::PosOverflow,
+    }
+}
+
+fn digit_first(text: &str) -> bool
+    requires { text.now ≡ [ 0x31, 0x78 ] }
+    ensures { result ≡ true }
+{
+    match text.parse::<u8>() {
+        Ok(_) => true,
+        Err(error) => *error.kind() == IntErrorKind::InvalidDigit,
+    }
+}
+
+fn wide_below(text: &str) -> bool
+    requires { text.now ≡ [ 0x2D, 0x78 ] }
+    ensures { result ≡ true }
+{
+    match text.parse::<i128>() {
+        Ok(_) => true,
+        Err(error) => *error.kind() == IntErrorKind::InvalidDigit,
+    }
+}
+
+// An impl of `FromStr` of a program's own needs no proof: its error clause says nothing unless the impl states one.
+
+#[derive(Drop)]
+struct Version {
+    major: u32,
+    minor: u32,
+}
+
+impl FromStr for Version {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let Some(dot) = text.find('.') else {
+            return Err("no dot");
+        };
+        let major = text[..dot].parse::<u32>().map_err(|_| "major")?;
+        let minor = text[dot + 1..].parse::<u32>().map_err(|_| "minor")?;
+        if minor > 99 {
+            return Err("minor is too large");
+        }
+        Ok(Version { major, minor })
+    }
+}
+
+fn newest(text: &str) -> u32 {
+    match text.parse::<Version>() {
+        Ok(version) => if version.major > version.minor { version.major } else { version.minor },
+        Err(_) => 0,
+    }
+}
 
 fn first_byte(text: &str) -> Option<u8>
     ensures { (byte : ℕ) → result ≡ Some byte → (rest : List ℕ) × (text.now ≡ byte ∷ rest) }

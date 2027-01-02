@@ -1,0 +1,61 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests for a WHERE that is one `column = value`, which the engine asks of
+//! each row without evaluating it: it keeps, changes and refuses what the
+//! same condition does when it is evaluated.
+
+use crate::engine::{self, Output, Tables};
+use crate::parse;
+use crate::value::Value;
+
+/// Runs one statement and gives its rows.
+fn run(tables: &mut Tables, sql: &str, params: &[Value]) -> Result<Output, String> {
+    let (statement, wanted) = parse::parse(sql)?;
+    assert_eq!(wanted, params.len(), "{sql}");
+    engine::run(tables, &statement, params)
+}
+
+/// `t` with a key, and with NULL and repeated values in its other columns; and `none`, which has no row.
+fn tables() -> Tables {
+    let mut tables = Tables::new();
+    for name in ["t", "none"] {
+        run(&mut tables, &format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY, n INTEGER, s TEXT)"), &[]).unwrap();
+    }
+    run(&mut tables, "INSERT INTO t VALUES (3, 1, 'a'), (1, NULL, 'b'), (2, 1, NULL), (4, 0, ''), (5, 2, 'a')", &[]).unwrap();
+    tables
+}
+
+#[test]
+fn one_equality_answers_as_the_same_condition_evaluated() {
+    let conditions = [
+        "id = 2", "2 = id", "id = 9", "n = 1", "n = 0", "n = NULL", "NULL = n", "s = 'a'", "'a' = s", "s = ''", "s = NULL",
+        "n = 'a'", "s = 1", "'a' = n", "id = n", "s = s", "1 = 1", "1 = 2", "n = 1 + 1", "n = -1", "missing = 1", "t.id = 1",
+    ];
+    for condition in conditions {
+        for statement in ["SELECT * FROM t", "SELECT id FROM none", "SELECT count(*) FROM t", "UPDATE t SET n = 7", "UPDATE none SET n = 7", "DELETE FROM t", "DELETE FROM none"] {
+            let (mut short, mut long) = (tables(), tables());
+            let got = run(&mut short, &format!("{statement} WHERE {condition}"), &[]);
+            // NOT NOT is no equality, so this one is evaluated for each row.
+            let evaluated = run(&mut long, &format!("{statement} WHERE NOT NOT ({condition})"), &[]);
+            assert_eq!(got, evaluated, "{statement} WHERE {condition}");
+            assert_eq!(short, long, "{statement} WHERE {condition}");
+        }
+    }
+}
+
+#[test]
+fn one_equality_with_a_parameter_finds_its_rows() {
+    let mut t = tables();
+    let mut ids = |sql: &str, value: Value| run(&mut t, sql, &[value]).map(|out| out.rows.concat());
+    assert_eq!(ids("SELECT id FROM t WHERE n = ?", Value::Int(1)), Ok(vec![Value::Int(3), Value::Int(2)]));
+    assert_eq!(ids("SELECT id FROM t WHERE ? = s", Value::Text("b".into())), Ok(vec![Value::Int(1)]));
+    assert_eq!(ids("SELECT id FROM t WHERE n = ?", Value::Null), Ok(vec![]));
+    assert!(ids("SELECT id FROM t WHERE n = ?", Value::Text("1".into())).unwrap_err().contains("can't take"));
+
+    // The filter binds the second parameter, not the one in SET.
+    let out = run(&mut t, "UPDATE t SET n = ? WHERE ? = n", &[Value::Int(7), Value::Int(1)]).unwrap();
+    assert_eq!(out.changed, 2);
+    let out = run(&mut t, "SELECT id FROM t WHERE n = 7 ORDER BY id", &[]).unwrap();
+    assert_eq!(out.rows.concat(), vec![Value::Int(2), Value::Int(3)]);
+}

@@ -1,0 +1,170 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The pass over a whole program.
+
+use crate::flow::{Followed, follow};
+use crate::known::{Known, Names, witnesses_of};
+use crate::reads::pointers_of;
+use mir::{Declaration, Entry, Function, PackedFunction};
+use mir_library::{Bodies, Defined, Source};
+use pool::Pool;
+use std::collections::HashMap;
+
+/// Whether there are such tests, so that panics unwind.
+pub fn is_in(crates: &[Bodies]) -> bool {
+    let id = Names::new().is_unwinding;
+    for bodies in crates {
+        for it in bodies.functions() {
+            if it.id == id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The same crates with fewer tests. It is `None` if they have none, since their panics don't unwind.
+/// If there are several crates, some of their functions may have no bodies here. Those are taken to panic.
+pub fn settle(crates: &[Bodies], pool: &Pool) -> Option<Vec<Bodies>> {
+    let names = Names::new();
+    let mut functions: Vec<&PackedFunction> = Vec::new();
+    let mut positions: HashMap<u64, u32> = HashMap::new();
+    let mut all: Vec<u32> = Vec::new();
+    for bodies in crates {
+        for it in bodies.functions() {
+            if let Some(source) = &it.source {
+                let position = u32::try_from(functions.len()).ok()?;
+                positions.insert(it.id.to_bits(), position);
+                all.push(position);
+                functions.push(&source.function);
+            }
+        }
+    }
+    if !positions.contains_key(&names.is_unwinding.to_bits()) {
+        return None;
+    }
+
+    let mut known = Known {
+        names,
+        positions,
+        impls: impls_of(crates),
+        is_whole: crates.len() == 1,
+        may_set: vec![false; functions.len()],
+    };
+    find_setters(&functions, all, &mut known);
+
+    let known = &known;
+    let mut settled = Vec::with_capacity(crates.len());
+    for bodies in crates {
+        let functions = pool.map(bodies.functions(), |it: &Defined| -> Defined { settled_item(it, known) });
+        let (declarations, roots) = (bodies.declarations().to_vec(), bodies.roots().to_vec());
+        let again = Bodies::with_foreign(functions, declarations, roots, bodies.foreign().to_vec());
+        settled.push(again.with_linked(bodies.linked().to_vec()));
+    }
+    Some(settled)
+}
+
+fn impls_of(crates: &[Bodies]) -> HashMap<u64, Vec<base::ItemId>> {
+    let mut impls = HashMap::new();
+    for bodies in crates {
+        for it in bodies.declarations() {
+            if let Declaration::Impl(found) = it.declaration.get() {
+                let mut functions = Vec::new();
+                let mut methods = found.methods;
+                while let Some(method) = methods.next() {
+                    functions.push(method.function);
+                }
+                impls.insert(it.id.to_bits(), functions);
+            }
+        }
+    }
+    impls
+}
+
+/// Takes each function to set nothing until it is found to, and then looks at its callers again.
+/// At first `left` holds the positions of them all.
+fn find_setters(functions: &[&PackedFunction], mut left: Vec<u32>, known: &mut Known) {
+    let mut callers: Vec<Vec<u32>> = Vec::with_capacity(functions.len());
+    // A function that called several of these would otherwise be in `left` once for each, and then come back twice
+    // as often after every look.
+    let mut waits = vec![true; functions.len()];
+    for _ in functions {
+        callers.push(Vec::new());
+    }
+    'left: while let Some(position) = left.pop() {
+        let index = position as usize;
+        set(&mut waits, index, false);
+        let Some(function) = functions.get(index) else {
+            continue 'left;
+        };
+        if let Some(true) = known.may_set.get(index) {
+            continue 'left;
+        }
+        let followed = followed(function.get(), known, false);
+        if !followed.may_set {
+            for other in &followed.rests_on {
+                if let Some(callers) = callers.get_mut(*other as usize) {
+                    callers.push(position);
+                }
+            }
+            continue 'left;
+        }
+        set(&mut known.may_set, index, true);
+        let Some(callers) = callers.get_mut(index) else {
+            continue 'left;
+        };
+        for caller in std::mem::replace(callers, Vec::new()) {
+            if let Some(false) = waits.get(caller as usize) {
+                set(&mut waits, caller as usize, true);
+                left.push(caller);
+            }
+        }
+    }
+}
+
+fn set(all: &mut [bool], index: usize, value: bool) {
+    if let Some(it) = all.get_mut(index) {
+        *it = value;
+    }
+}
+
+fn followed(function: Function<'_>, known: &Known, writes: bool) -> Followed {
+    let Entry::Start = &function.entry else {
+        // It goes on where a caller left it.
+        return Followed {
+            may_set: true,
+            rests_on: Vec::new(),
+            body: None,
+        };
+    };
+    let witnesses = witnesses_of(&function.generics);
+    let pointers = pointers_of(function.body.clone(), known.names.word);
+    follow(function.body, known, &witnesses, &pointers, writes)
+}
+
+fn settled_item(it: &Defined, known: &Known) -> Defined {
+    let mut settled = it.clone();
+    if let Some(source) = &it.source
+        && !known.names.is_primitive(it.id)
+        && let Some(function) = settled_function(&source.function, known)
+    {
+        settled.source = Some(Source::new(function, source.summary.hint));
+    }
+    settled
+}
+
+/// `None` for a function that stays as it is.
+fn settled_function(packed: &PackedFunction, known: &Known) -> Option<PackedFunction> {
+    let function = packed.get();
+    let body = followed(function, known, true).body?;
+    let function = packed.get();
+    Some(PackedFunction::new(&Function {
+        generics: function.generics,
+        parameters: function.parameters,
+        result: function.result,
+        variables: function.variables,
+        entry: Entry::Start,
+        body: body.as_body(),
+    }))
+}

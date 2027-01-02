@@ -46,6 +46,11 @@ for name in core os access heap global alloc std; do
     refuses 'only a crate in `--library-crates`' interface --library-crates other --crate-name $name app.rt
 done
 
+# The objects that unwind are x86-64 code.
+for target in arm64-macos aarch64-linux; do
+    refuses 'no panic unwinds on ARM64 yet' build --unproved --panic unwind --target "$target" "core=$core" app=app.rt,core
+done
+
 # The flag can't skip a verdict.
 refuses 'takes `--unproved`' verdict --unproved
 
@@ -216,6 +221,16 @@ refuses 'would overwrite' bodies --interface app.rtg --export-output app.rtg app
 rm app.object
 refuses 'would overwrite' object -O3 --profile core.rtc --output core.rtc app.rt
 cmp core.rtc core.codegen-interface
+
+# Shims are source too, so the step that writes them replaces only its own earlier file.
+cp app.rt module.rt
+refuses 'would overwrite an input' shims --interface core.interface --output app.rt app.rt
+refuses 'would overwrite a source file' shims --interface core.interface --output module.rt app.rt
+cmp app.rt module.rt
+for run in first second; do
+    step shims app --interface core.interface --output shims.rt app.rt
+done
+grep -qF 'by `rattle shims`' shims.rt
 
 # The first crate with an error is the one that is reported, on any number of threads.
 echo 'pub fn f() -> u8 { in_a_body }' > a.rt

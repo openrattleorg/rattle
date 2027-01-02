@@ -1,0 +1,61 @@
+//! Where a node is after the app changed the page.
+//!
+//! Owns: `follow`. Never absorbs: applying a patch, which is `ui::diff`.
+//! The property it keeps, tested in `tests/follow.rt` against `ui::diff`: the
+//! path it gives leads to the same node, or it gives none.
+
+use ui::diff::{Patch, Path};
+
+/// The path, after `patches`, of the node that was at `path`; `None` when it
+/// is gone.
+pub fn follow(path: &[usize], patches: &[Patch]) -> Option<Path> {
+    let mut now = path.to_vec();
+    for patch in patches {
+        match patch {
+            Patch::Replace { path, .. } => {
+                if now.starts_with(path) {
+                    return None;
+                }
+            }
+            Patch::SetText { .. } | Patch::SetAttrs { .. } => {}
+            Patch::Insert { path, index, .. } => {
+                if let Some(at) = step(&mut now, path)
+                    && *at >= *index
+                {
+                    *at += 1;
+                }
+            }
+            Patch::Remove { path, index } => {
+                if let Some(at) = step(&mut now, path) {
+                    if *at == *index {
+                        return None;
+                    }
+                    if *at > *index {
+                        *at -= 1;
+                    }
+                }
+            }
+            Patch::Move { path, from, to } => {
+                if let Some(at) = step(&mut now, path) {
+                    if *at == *from {
+                        *at = *to;
+                    } else {
+                        // Taken out first, then put back.
+                        if *at > *from {
+                            *at -= 1;
+                        }
+                        if *at >= *to {
+                            *at += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(now)
+}
+
+/// The step that `path` takes among the children of `parent`.
+fn step<'a>(path: &'a mut Path, parent: &[usize]) -> Option<&'a mut usize> {
+    if path.starts_with(parent) { path.get_mut(parent.len()) } else { None }
+}

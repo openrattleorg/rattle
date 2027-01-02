@@ -35,10 +35,10 @@ from pathlib import Path
 import landing_proofs
 import review_hold
 import trusted_base
-from red_runs import ADVISORY, PASSING, had_a_machine
+from red_runs import ADVISORY, LANDING, PASSING, had_a_machine, needs_landing
 
 ROOT = Path(__file__).resolve().parents[2]
-OWNER_ALONE = "@" + review_hold.OWNER
+OWNER_ALONE = trusted_base.OWNER_ALONE
 
 # Plain words for each reason, as the bot's comment says them.
 REASONS = {
@@ -60,8 +60,9 @@ REASONS = {
     "path": "a file name is unusual (non-ASCII, a leading dash or dot, or a case clash)",
     "guidance": "it is a file of instructions for agents below the root",
     "link": "it links to a web host the tree does not already link to",
-    "list": "it removes or rewrites an entry of a shared list (MISTAKES.yaml, NAMING.yaml), which may be what guards a rule",
-    "unproved": "it changes proved Rattle code, and the bot can't see a proof run of this commit: a maintainer lands it after that run",
+    "list": "it removes or rewrites an entry of a shared list (MISTAKES.yaml, NAMING.yaml) or a planted bug of a crate (controls.txt), which may be what guards a rule",
+    "unproved": "it changes proved Rattle code, and the bot can't see a proof run of this commit: a maintainer lands it after that run. "
+                "Comments alone in `.rt` files need no such run, so please start none for them",
     "axiom": "it adds an axiom, an unproved escape or a `sorry`",
     "unsafe": "it adds or removes a line of Rust or Rattle with `unsafe` in it, a symbol's name, or a file taken in as code",
     "ci": "its checks have not all finished and passed yet",
@@ -107,6 +108,8 @@ GENERATED = {RECONCILE_FILE}
 # Lists that anyone may add to. An entry that goes away may have been the guard
 # of a rule, so `list` holds a removed or changed line.
 SHARED_LISTS = {"MISTAKES.yaml", "NAMING.yaml"}
+# The planted bugs that a crate of stack/ keeps beside its code: each one watches a test.
+OWN_LIST = re.compile(r"stack/[^/]+/controls\.txt")
 
 LINK = re.compile(r"https?://([A-Za-z0-9.-]+)")
 # Names that RFC 2606 and RFC 6761 keep for examples and tests: nobody can own one.
@@ -154,38 +157,8 @@ def load_policy(text):
     return out
 
 
-def owner_rules(text):
-    """CODEOWNERS as (pattern, owners) pairs, in file order."""
-    rules = []
-    for raw in text.splitlines():
-        parts = raw.split("#", 1)[0].split()
-        if parts:
-            rules.append((parts[0], tuple(parts[1:])))
-    return rules
-
-
-def _matches(path, pat):
-    if pat == "*":
-        return True
-    if pat.startswith("**/"):
-        part = pat[3:]
-        if part.endswith("/"):
-            return ("/" + path).find("/" + part) >= 0
-        return path == part or path.endswith("/" + part)
-    if pat.endswith("/"):
-        return path.startswith(pat[1:])
-    if pat.startswith("/"):
-        return path == pat[1:]
-    return False  # a form trusted_base.py refuses; never matches, so never clears an owner
-
-
-def owners(path, rules):
-    """GitHub's rule: the last matching line decides; a line with no owner clears it."""
-    found = (OWNER_ALONE,)  # fail closed: a path no line matches is treated as the owner's
-    for pat, names in rules:
-        if _matches(path, pat):
-            found = names
-    return found
+owner_rules = trusted_base.owner_rules
+owners = trusted_base.owners_of
 
 
 def owned(path, rules):
@@ -216,25 +189,15 @@ def says_something(run, repo):
             and run.get("conclusion") not in ("cancelled", "skipped"))
 
 
-def main_runs(page_of, repo, pages=5):
-    """Finished runs of main, newest first, read until one says something.
-
-    page_of(n) is page n of the finished runs. Pushes to main share one
-    group, so a push that is still waiting when the next one comes ends
-    cancelled; on a busy day one page can hold nothing else, and stopping
-    there would call main red though a finished run lies on the next page.
-    """
-    runs = []
-    for n in range(1, pages + 1):
-        got = page_of(n)
-        runs += got
-        if not got or any(says_something(r, repo) for r in got):
-            break
-    return runs
-
-
 # How many runs of main the bot reads the jobs of to find one with a verdict.
 VERDICT_READS = 6
+
+
+def verdict_of_run(run, jobs):
+    """`green`, `red`, or None when this run's jobs say nothing about the code."""
+    if not any(j.get("name") == "ci-ok" for j in jobs):
+        return "green" if run.get("conclusion") == "success" else "red"
+    return verdict(jobs)
 
 
 def verdict(jobs):
@@ -266,6 +229,36 @@ def verdict(jobs):
     return None if no_machine else "red"
 
 
+def main_runs(page_of, repo, jobs_of, pages=5):
+    """Finished runs of main, newest first, read until one has a verdict.
+
+    page_of(n) is page n of the finished runs. Pushes to main share one
+    group, so a push that is still waiting when the next one comes ends
+    cancelled; on a busy day one page can hold nothing else, and stopping
+    there would call main red though a finished run lies on the next page.
+    A failed run is not a verdict by itself: its Mac job may never have got a
+    machine. jobs_of(run_id) tells that apart, for at most VERDICT_READS runs.
+    """
+    runs = []
+    reads = 0
+    for n in range(1, pages + 1):
+        got = page_of(n)
+        runs += got
+        if not got:
+            break
+        for run in got:
+            if not says_something(run, repo):
+                continue
+            if reads == VERDICT_READS:
+                return runs
+            reads += 1
+            if verdict_of_run(run, jobs_of(run["id"])) is not None:
+                return runs
+        if reads == VERDICT_READS:
+            return runs
+    return runs
+
+
 def main_verdict(runs, repo, jobs_of):
     """(`green` or `red`, commit) of the newest run of main in this repo with a verdict, or (None, None).
 
@@ -286,10 +279,7 @@ def main_verdict(runs, repo, jobs_of):
         if reads == VERDICT_READS:
             break
         reads += 1
-        jobs = jobs_of(run["id"])
-        if not any(j.get("name") == "ci-ok" for j in jobs):
-            return ("green" if run.get("conclusion") == "success" else "red"), run.get("head_sha")
-        said = verdict(jobs)
+        said = verdict_of_run(run, jobs_of(run["id"]))
         if said is not None:
             return said, run.get("head_sha")
     return None, None
@@ -602,19 +592,20 @@ def file_reasons(f, ctx):
                 out.add("link")
         if not is_md and AXIOM.search(line):
             out.add("axiom")
-    if path in SHARED_LISTS and removed_lines(f):
+    if (path in SHARED_LISTS or OWN_LIST.fullmatch(path)) and removed_lines(f):
         out.add("list")
     if path.endswith((".rs", ".rt")) and any(UNSAFE.search(line) for line in added_lines(f) + removed_lines(f)):
         out.add("unsafe")
     return out
 
 
-def checks_reasons(checks):
+def checks_reasons(checks, files=None):
     """Every check on the head finished and passed, and the required ones ran in Actions."""
     if not checks:
         return {"ci"}
+    landing = files is None or needs_landing(f["path"] for f in files)
     for c in checks:
-        if c.get("name") in ADVISORY:
+        if c.get("name") in ADVISORY or (c.get("name") == LANDING and not landing):
             continue
         if c.get("status") != "completed" or c.get("conclusion") not in PASSING:
             return {"ci"}
@@ -625,17 +616,13 @@ def checks_reasons(checks):
     return set()
 
 
-LANDING = "devloop --landing (Linux x86-64)"
-
-
 def untested(files, checks):
     """True when a change to antt code lacks a passed landing gate.
 
-    ci-ok only builds antt and checks std; the tests run in the landing gate, which
-    is advisory (#5). So the bot merges antt code only after that gate passed.
+    ci-ok only builds antt and checks std. The landing gate is required through
+    trusted-base, and this direct check closes the gap before its run appears.
     """
-    code = any(f["path"].startswith("antt/") and not f["path"].startswith("antt/docs/")
-               and not f["path"].endswith(".md") for f in files)
+    code = needs_landing(f["path"] for f in files)
     return code and not any(c.get("name") == LANDING and c.get("app") == "github-actions"
                             and c.get("conclusion") == "success" for c in checks or [])
 
@@ -705,7 +692,7 @@ def judge(pr, files, checks, ctx):
         reasons.add("threads")
     if pr.get("moved"):
         reasons.add("moved")
-    reasons |= checks_reasons(checks)
+    reasons |= checks_reasons(checks, files)
 
     if files is None:
         if not pr.get("moved"):

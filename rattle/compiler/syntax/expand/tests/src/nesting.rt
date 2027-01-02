@@ -139,6 +139,33 @@ fn a_bound_in_parentheses_picks_no_other_rule() {
     assert_eq!(expand(rules, "[A] (B)"), Ok("struct Other ;".to_string()));
 }
 
+/// A `<=` or a `<<=` begins with a `<`, but no type, pattern, expression, path or meta item begins
+/// with it: a rule that takes one fails, and the next rule is tried, as in Rust. A `<` or a `<<`
+/// still begins a qualified path.
+#[test]
+fn a_less_than_or_equal_sign_begins_no_path() {
+    let mut wrong = String::new();
+    for fragment in ["ty", "pat", "pat_param", "expr", "path", "meta"] {
+        for operator in ["<=", "<<="] {
+            let rules = format!(
+                "{{ ($a:{fragment}) => {{ struct Fragment; }}; ({operator}) => {{ struct Operator; }} }}"
+            );
+            let result = expand(&rules, operator);
+            if result != Ok("struct Operator ;".to_string()) {
+                wrong.push_str(&format!("{fragment} {operator}: {result:?}; "));
+            }
+        }
+    }
+    let rules = "{ ($t:ty) => { struct Type; }; ($($rest:tt)*) => { struct Other; } }";
+    for arguments in ["<A as B>::C", "<<A as B>::C as D>::E"] {
+        let result = expand(rules, arguments);
+        if result != Ok("struct Type ;".to_string()) {
+            wrong.push_str(&format!("ty {arguments}: {result:?}; "));
+        }
+    }
+    assert_eq!(wrong.as_str(), "");
+}
+
 #[test]
 fn nothing_runs_on_after_a_statement() {
     let rules = "{ ($s:stmt, $t:tt) => { fn f() { $s $t } } }";
@@ -170,11 +197,19 @@ fn repetitions_follow_their_own_variables() {
 #[test]
 fn a_macro_writes_calls_in_any_position() {
     let rules =
-        "{ (start $p:path) => { a::m!(item); const A: m<u8>!(A) = { let m![A] = (m!(A)); $p! { A } }; }; (item) => { struct S; }; ($a:ident) => { $a } }";
+        "{ (start $p:path) => { a::m!(item); const A: m!(A) = { let m![A] = (m!(A)); $p! { A } }; }; (item) => { struct S; }; ($a:ident) => { $a } }";
     assert_eq!(
         expand(rules, "start m"),
         Ok("struct S ; const A : | A | = { let | A | = ( | A | ) ; A } ;".to_string())
     );
+}
+
+#[test]
+fn a_macro_takes_no_generic_arguments() {
+    for call in ["m<u8>!(A)", "m::<3>!(A)", "m::<>!(A)", "a<N = u8>::m!(A)"] {
+        let rules = format!("{{ (start) => {{ const A: {call} = 1; }}; ($a:ident) => {{ $a }} }}");
+        assert_eq!(expand(&rules, "start"), Err(Error::GenericArguments));
+    }
 }
 
 #[test]

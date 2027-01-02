@@ -8,7 +8,7 @@
 
 use crate::Unsupported;
 use crate::builder::Builder;
-use crate::handles::{Place, Step, Variable};
+use crate::handles::{Place, Statement, Step, Variable};
 use crate::ownership::pins::Pinning;
 use crate::ownership::values::{Value, field_of};
 use crate::terms::expr::Expr;
@@ -29,12 +29,40 @@ impl<'a> Builder<'a> {
             }
 
             let ty = self.plain_type(self.function.declaration(variable).ty);
+            // This route asks nothing of the other fields. So only an overwrite of a pinned place takes the
+            // other one, and never for a kept parameter, which can't become a `&mut`.
             if let Form::Reference(_, it) = ty.form()
                 && self.unpin_law(&it.target).is_none()
+                && (self.is_kept_parameter(whole)
+                    || !self.overwrites_pinned(whole, &it.target)
+                    || self.unpin_law_behind(&it.target).is_none())
             {
                 self.walk.projecting.push(whole);
             }
         }
+    }
+
+    /// Whether the function overwrites all that this `&pin mut` points to, or part of a `pin` field.
+    fn overwrites_pinned(&self, reference: Place<'a>, ty: &Type<'a>) -> bool {
+        let Some(referent) = self.function.places().find(reference, Step::Deref) else {
+            return false;
+        };
+        let mut pinned = Vec::new();
+        for (variant, index) in self.pin_fields(ty) {
+            if let Some(field) = self.field_place(referent, variant, index) {
+                pinned.push(field);
+            }
+        }
+        for point in self.function.body().points() {
+            let written = match self.function.statement(point) {
+                Statement::Write(it, _) | Statement::Replace(it, ..) => it,
+                _ => continue,
+            };
+            if written == referent || pinned.iter().any(|field| self.contains(*field, written)) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn is_projecting(&self, place: Place<'a>) -> bool {

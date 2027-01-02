@@ -1,0 +1,133 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::cell::{HasKey, KeyedCell, Seen};
+use crate::marker::Model;
+use crate::mem;
+
+/// A `KeyedCell` that lends its value to a closure: `with` and `try_with` give it as a `&mut`, with the key
+/// that it had.
+///
+/// A cell has no lock, so a closure could call `with` on the same cell again and get a second `&mut` to one
+/// value. The cell keeps a flag for that, as a `RefCell` does: while a closure has the value, the cell holds
+/// nothing, and a second `try_with` gives the closure back, while a second `with` ends the program. A panic
+/// ends the program too, so nothing sees a cell that a panic left lent.
+///
+/// A contract sees only `.first`, the value that it was made with, as it does of a `KeyedCell`. It is `Send`
+/// when `T` is, and never `Sync`.
+#[derive(Drop)]
+#[keyed_by(HasKey)]
+pub struct KeyedRefCell<T: HasKey> {
+    cell: KeyedCell<Slot<T>>,
+    first: Seen<T>,
+    ghost has_its_key: { T-HasKey.key cell.first.first.1 ≡ T-HasKey.key first.1 },
+}
+
+impl<T: HasKey> Model for KeyedRefCell<T> {
+    ghost Value = { specs.keyed_cell.FirstValue T };
+
+    ghost KeyedRefCell = { λ _ first. record { first = first.1 } };
+}
+
+impl<T: HasKey> KeyedRefCell<T> {
+    #[inline]
+    pub fn new(value: T) -> KeyedRefCell<T>
+        ensures { result.first ≡ value }
+    {
+        let first = Seen::of(&value);
+        let cell = KeyedCell::new(Slot { first: first.clone(), value: Some(value) });
+        KeyedRefCell { cell, first }
+    }
+
+    /// Runs `work` on the value, or gives it back if a closure that runs on this cell has the value.
+    #[inline]
+    pub fn try_with<R, F: FnOnce(&mut T) -> R>(&self, work: F) -> Result<R, F>
+        requires allowed {
+            (value : specs.MutValue T) → T-HasKey.key value.old ≡ T-HasKey.key self.now.first → F-FnOnce.pre work value
+        }
+        requires keeps_key {
+            (value : specs.MutValue T) (output : R) → T-HasKey.key value.old ≡ T-HasKey.key self.now.first
+            → F-FnOnce.post work value output → T-HasKey.key value.new ≡ T-HasKey.key value.old
+        }
+        ensures ran {
+            (output : R) → result ≡ Ok output
+            → (value : specs.MutValue T) × (T-HasKey.key value.old ≡ T-HasKey.key self.now.first)
+            × F-FnOnce.post work value output
+        }
+        ensures busy { (it : F) → result ≡ Err it → it ≡ work }
+        total_if {
+            (value : specs.MutValue T) → T-HasKey.key value.old ≡ T-HasKey.key self.now.first
+            → F-FnOnce.call_once-total_if this-call work value
+        }
+        panics_only_if {
+            (value : specs.MutValue T) × (T-HasKey.key value.old ≡ T-HasKey.key self.now.first)
+            × F-FnOnce.call_once-allows this-call work value panic
+        }
+    {
+        let Slot { first, value } = self.cell.replace(Slot { first: self.first.clone(), value: None });
+        match value {
+            Some(mut value) => {
+                let output = work(&mut value);
+                let Slot { first: _, value: lent } = self.cell.replace(Slot { first, value: Some(value) });
+                // It holds what the first `replace` put there, since a call inside `work` found the cell empty
+                // and put the same back.
+                leak(lent);
+                Ok(output)
+            }
+            None => Err(work),
+        }
+    }
+
+    /// Runs `work` on the value. If a closure that runs on this cell has the value, there is no second `&mut`:
+    /// the program ends, as a second `borrow_mut` of a `RefCell` panics.
+    #[inline]
+    pub fn with<R, F: FnOnce(&mut T) -> R>(&self, work: F) -> R
+        requires allowed {
+            (value : specs.MutValue T) → T-HasKey.key value.old ≡ T-HasKey.key self.now.first → F-FnOnce.pre work value
+        }
+        requires keeps_key {
+            (value : specs.MutValue T) (output : R) → T-HasKey.key value.old ≡ T-HasKey.key self.now.first
+            → F-FnOnce.post work value output → T-HasKey.key value.new ≡ T-HasKey.key value.old
+        }
+        ensures ran {
+            (value : specs.MutValue T) × (T-HasKey.key value.old ≡ T-HasKey.key self.now.first)
+            × F-FnOnce.post work value result
+        }
+        total_if {
+            (value : specs.MutValue T) → T-HasKey.key value.old ≡ T-HasKey.key self.now.first
+            → F-FnOnce.call_once-total_if this-call work value
+        }
+        panics_only_if { ⊤ }
+    {
+        match self.try_with(work) {
+            Ok(output) => output,
+            Err(work) => {
+                unsafe { mem::forget_linear(work) };
+                crate::process::abort()
+            }
+        }
+    }
+}
+
+/// An empty slot, or one that a closure has taken the value from.
+#[derive(Drop)]
+#[keyed_by(HasKey)]
+struct Slot<T: HasKey> {
+    first: Seen<T>,
+    value: Option<T>,
+    ghost has_its_key: { (it : T) → value ≡ Some it → T-HasKey.key it ≡ T-HasKey.key first.1 },
+}
+
+impl<T: HasKey> HasKey for Slot<T> {
+    ghost Key = { T-HasKey.Key };
+
+    ghost key = { λ it. T-HasKey.key it.first.1 };
+}
+
+/// A slot that is only a flag has no value to lose.
+#[inline]
+fn leak<T>(value: Option<T>) {
+    if let Some(value) = value {
+        unsafe { mem::forget_linear(value) }
+    }
+}

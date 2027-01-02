@@ -1,0 +1,50 @@
+use super::{attr, node, text, with_role};
+use crate::collapsible::Collapsible;
+use crate::Key;
+use ui::a11y::Role;
+
+#[test]
+fn enter_and_space_toggle_it() {
+    let mut section = Collapsible::new("more", "More details");
+    assert!(!section.is_open());
+    section.key(Key::Enter);
+    assert!(section.is_open(), "Enter opens it");
+    section.key(Key::Enter);
+    assert!(!section.is_open(), "Enter closes it");
+    section.key(Key::Space);
+    assert!(section.is_open(), "Space opens it");
+    section.key(Key::Space);
+    assert!(!section.is_open(), "Space closes it");
+    let reply = section.key(Key::Down);
+    assert!(!reply.focus.is_some(), "other keys do nothing");
+    assert!(!section.is_open(), "an unrelated key leaves it closed");
+}
+
+#[test]
+fn button_names_the_region_and_a_closed_region_is_hidden() {
+    let mut section = Collapsible::new("more", "More details");
+    let closed = section.view(node("p", &[], vec![text("body")])).unwrap();
+    let buttons = with_role(&closed, Role::Button);
+    assert_eq!(buttons.len(), 1);
+    assert_eq!(buttons[0].name, "More details");
+    assert_eq!(buttons[0].states.expanded, Some(false));
+    let closed_controls = attr(&closed, &buttons[0].path, "aria-controls").unwrap();
+    assert!(!closed_controls.is_empty(), "aria-controls names the region");
+    assert!(with_role(&closed, Role::Region).is_empty(), "closed region is hidden");
+
+    section.toggle();
+    let open = section.view(node("p", &[], vec![text("body")])).unwrap();
+    let buttons = with_role(&open, Role::Button);
+    assert_eq!(buttons[0].states.expanded, Some(true));
+    let regions = with_role(&open, Role::Region);
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].name, "More details");
+    let controls = attr(&open, &buttons[0].path, "aria-controls").unwrap();
+    let region_id = attr(&open, &regions[0].path, "id").unwrap();
+    let labelledby = attr(&open, &regions[0].path, "aria-labelledby").unwrap();
+    let button_id = attr(&open, &buttons[0].path, "id").unwrap();
+    assert!(!controls.is_empty());
+    assert_eq!(controls, region_id);
+    assert_eq!(labelledby, button_id);
+    assert_eq!(controls, closed_controls, "button keeps naming the same region");
+}

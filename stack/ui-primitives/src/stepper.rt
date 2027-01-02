@@ -1,0 +1,129 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The steps of a form of several pages: which are done, which one the user
+//! is on and which are still to come. The user can go to a done step, and to
+//! the first that is not done, as that skips nothing: these are buttons, so
+//! Tab then Enter or Space is the keyboard. The current step is text, and so
+//! are the rest, unless the caller lets the user skip ahead.
+
+use crate::part::Part;
+use crate::{Reply, Target};
+use ui::element::{BuildError, Element};
+
+/// The words for the state of a step, in the user's language. They are shown
+/// after its label. The current step has `aria-current` instead, which a
+/// screen reader says in its own words.
+pub struct Words<'a> {
+    /// "Done".
+    pub done: &'a str,
+    /// "To come", also for a step the user passed without finishing it.
+    pub to_come: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stepper {
+    /// The label of each step, and whether it is done.
+    steps: Vec<(String, bool)>,
+    current: Option<usize>,
+    skippable: bool,
+}
+
+impl Stepper {
+    /// The steps, each a label and whether it is done, with the user on
+    /// `current`, 0-based. Past the last step, the user is on the first one
+    /// that is not done, or on none when all are.
+    pub fn new(steps: &[(&str, bool)], current: usize) -> Stepper {
+        let mut stepper = Stepper {
+            steps: steps.iter().map(|(label, done)| (label.to_string(), *done)).collect(),
+            current: Some(current),
+            skippable: false,
+        };
+        if current >= steps.len() {
+            stepper.current = stepper.first_not_done();
+        }
+        stepper
+    }
+
+    /// Whether the user can go to any other step, also past one that is not
+    /// done. At first they can't.
+    pub fn skippable(mut self, skippable: bool) -> Stepper {
+        self.skippable = skippable;
+        self
+    }
+
+    /// The step the user is on, 0-based. None when there are no steps, and
+    /// when all were done as the last was finished or as `new` started past it.
+    pub fn current(&self) -> Option<usize> {
+        self.current
+    }
+
+    pub fn is_done(&self, step: usize) -> bool {
+        self.steps.get(step).is_some_and(|(_, done)| *done)
+    }
+
+    fn first_not_done(&self) -> Option<usize> {
+        self.steps.iter().position(|(_, done)| !done)
+    }
+
+    fn can_go_to(&self, step: usize) -> bool {
+        step < self.steps.len()
+            && self.current != Some(step)
+            && (self.skippable || self.is_done(step) || self.steps[..step].iter().all(|(_, done)| *done))
+    }
+
+    /// The button of `step` was pressed: goes there, if the user may. What is
+    /// done stays done. The button becomes the text of the current step, and
+    /// the reply asks for focus to move to that.
+    pub fn press(&mut self, step: usize) -> Reply {
+        if !self.can_go_to(step) {
+            return Reply::default();
+        }
+        self.current = Some(step);
+        Reply { focus: Some(Target::Item(step)), chose: Some(step) }
+    }
+
+    /// The page of the current step is filled in: that step is done, and the
+    /// user goes to the next one if they may, else to the first that is not
+    /// done. Returns the step to show, if there is one.
+    pub fn finish(&mut self) -> Option<usize> {
+        let step = self.current?;
+        self.steps[step].1 = true;
+        self.current = if self.can_go_to(step + 1) { Some(step + 1) } else { self.first_not_done() };
+        self.current
+    }
+
+    /// The steps, named `label`. A done step the user has gone back to shows
+    /// only as current, also in `data-state`; `is_done` still tells.
+    pub fn view(&self, label: &str, words: &Words) -> Result<Element, BuildError> {
+        let items = self.steps.iter().enumerate().map(|(at, (text, done))| {
+            let current = self.current == Some(at);
+            let (state, word) = match (current, *done) {
+                (true, _) => ("current", None),
+                (_, true) => ("done", Some(words.done)),
+                _ => ("to-come", Some(words.to_come)),
+            };
+            let step = if self.can_go_to(at) {
+                Part::new("button", "step").attr("type", "button")
+            } else {
+                Part::new("span", "step")
+                    .attr_if(current, "aria-current", "step")
+                    .attr_if(current, "tabindex", "-1")
+            };
+            let step = match word {
+                // Without the space, a browser would read the two as one word.
+                Some(word) => step
+                    .text(&format!("{text} "))
+                    .child(Part::new("span", "state").text(word).build()),
+                None => step.text(text),
+            };
+            Part::new("li", "item").attr("data-state", state).child(step.build()).build()
+        });
+        Part::new("nav", "root")
+            .attr("aria-label", label)
+            .child(Part::new("ol", "list").children(items).build())
+            .build()
+    }
+}

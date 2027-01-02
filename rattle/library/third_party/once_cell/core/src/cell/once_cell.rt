@@ -1,4 +1,5 @@
 // Modified by Anthropic, 2026-12-14
+// Modified by the Open Rattle contributors, 2026.
 
 use crate::cell::UnsafeCell;
 use crate::intrinsics;
@@ -57,7 +58,7 @@ impl<T> OnceCell<T> {
 
     /// Gives the cell's value. If it was full, `value` comes back too.
     pub fn try_insert(&self, value: T) -> Result<&T, (&T, T)>
-        ensures { elim result [ Ok _ ↦ ⊤ | Err refused ↦ refused.1 ≡ value ] }
+        ensures { elim result [ Ok held ↦ held.now ≡ value | Err refused ↦ refused.1 ≡ value ] }
     {
         let (slot, refused) = self.try_fill(value);
         let Some(held) = slot else { unreachable!() };
@@ -71,15 +72,18 @@ impl<T> OnceCell<T> {
     pub fn get_or_insert(&self, value: T) -> &T
     where
         T: Drop,
+        ensures { (result.now ≡ value) ⊎ T-Drop.dropped value }
     {
         match self.try_insert(value) {
             Ok(held) => held,
-            Err((held, _)) => held,
+            Err((held, _refused)) => held,
         }
     }
 
+    /// Runs `init` to fill an empty cell, or drops it if the cell is full.
     /// It panics if `init` fills the cell itself.
     pub fn get_or_init<F: FnOnce() -> T + Unconditional + Drop>(&self, init: F) -> &T
+        ensures { F-FnOnce.post init tt result.now ⊎ F-Drop.dropped init }
         total_if { F-FnOnce.call_once-total_if this-call init tt × F-Drop.drop-total_if this-call init }
         panics_only_if { ⊤ }
     {
@@ -105,7 +109,10 @@ impl<T> OnceCell<T> {
 
     /// Gives the slot, which is now full. The value comes back if it already was.
     fn try_fill(&self, value: T) -> (&Option<T>, Option<T>)
-        ensures { ((held : T) × (result.0.now ≡ Some held)) × ((result.1 ≡ None) ⊎ (result.1 ≡ Some value)) }
+        ensures {
+            (held : T) × (result.0.now ≡ Some held)
+            × (((result.1 ≡ None) × (held ≡ value)) ⊎ (result.1 ≡ Some value))
+        }
     {
         let slot = &raw const self.slot as *mut Option<T>;
         unsafe {
@@ -119,6 +126,7 @@ impl<T> OnceCell<T> {
     }
 
     pub(super) fn fill(&self, value: T) -> &T
+        ensures { result.now ≡ value }
         panics_only_if { ⊤ }
     {
         match self.try_insert(value) {

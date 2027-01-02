@@ -1,0 +1,99 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+fn normalize_value(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.contains("  ") {
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        Cow::Owned(words.join(" "))
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+fn parse_config<'a>(lines: &'a [&'a str]) -> (BTreeMap<String, Cow<'a, str>>, usize) {
+    let mut section = String::from("root");
+    let mut map = BTreeMap::new();
+    let mut owned_count = 0usize;
+    for &line in lines {
+        let stripped = line.trim();
+        if stripped.is_empty() || stripped.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = stripped.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = rest.trim().to_string();
+            continue;
+        }
+        let parts: Vec<&str> = stripped.splitn(2, '=').collect();
+        if let [key, value] = parts.as_slice() {
+            let full_key = format!("{}.{}", section, key.trim());
+            let normalized = normalize_value(value);
+            if matches!(normalized, Cow::Owned(_)) {
+                owned_count += 1;
+            }
+            map.insert(full_key, normalized);
+        }
+    }
+    (map, owned_count)
+}
+
+fn diff_configs(left: &BTreeMap<String, Cow<'_, str>>, right: &BTreeMap<String, Cow<'_, str>>) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut changed = 0usize;
+    let mut same = 0usize;
+
+    for (key, old_val) in left {
+        match right.get(key) {
+            None => {
+                println!("- {key} = {old_val}");
+                removed += 1;
+            }
+            Some(new_val) if new_val != old_val => {
+                println!("~ {key}: {old_val} -> {new_val}");
+                changed += 1;
+            }
+            Some(_) => same += 1,
+        }
+    }
+
+    for (key, new_val) in right {
+        if !left.contains_key(key) {
+            println!("+ {key} = {new_val}");
+            added += 1;
+        }
+    }
+
+    println!("summary: +{added} -{removed} ~{changed} ={same}");
+}
+
+fn main() {
+    let before = [
+        "# production baseline",
+        "[server]",
+        "host = localhost",
+        "port = 8080",
+        "banner = welcome   to   app",
+        "[log]",
+        "level = info",
+    ];
+    let after = [
+        "[server]",
+        "host = 0.0.0.0",
+        "port = 8080",
+        "banner = welcome to app",
+        "workers = 4",
+        "[cache]",
+        "enabled = true",
+    ];
+
+    let (left, left_owned) = parse_config(&before);
+    let (right, right_owned) = parse_config(&after);
+    println!("normalized allocations: before={left_owned}, after={right_owned}");
+    diff_configs(&left, &right);
+}

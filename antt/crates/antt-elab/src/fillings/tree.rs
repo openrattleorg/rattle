@@ -76,25 +76,6 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// [`Walk::over`], going on from what an earlier walk over the same arena, names and renaming had worked out
-    /// ([`Walk::into_known`]).
-    pub fn resumed(
-        ts: &'a Terms,
-        names: &'a dyn RefNames,
-        rename: &'a Renaming<'a>,
-        known: Map<TmId, TreeDigest>,
-    ) -> Walk<'a> {
-        Walk {
-            source: Source { ts, names, rename },
-            known,
-        }
-    }
-
-    /// The digest of every node met so far, for [`Walk::resumed`].
-    pub fn into_known(self) -> Map<TmId, TreeDigest> {
-        self.known
-    }
-
     /// A record type's fields: how many, and each one's name and type.
     pub fn fields(&mut self, fs: Fields) -> TreeDigest {
         let mut m = Parts::default();

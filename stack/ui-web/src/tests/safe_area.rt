@@ -1,0 +1,44 @@
+#![dialect(Rust)]
+
+use crate::safe_area::{CLEAR, Covered, watch};
+use crate::script::ScriptError;
+
+#[test]
+fn a_report_reads_each_side_in_its_place() {
+    let covered = Covered { top: 47, right: 1, bottom: 34, left: 2, keyboard: 336 };
+    assert_eq!(Covered::read(r#"{"message":"47 1 34 2 336"}"#), Some(covered));
+}
+
+#[test]
+fn anything_but_five_whole_numbers_is_not_a_report() {
+    for detail in [
+        "",
+        r#"{"result":"47 1 34 2 336"}"#,
+        r#"{"error":"47 1 34 2 336"}"#,
+        r#"{"message":null}"#,
+        r#"{"message":""}"#,
+        r#"{"message":"47 1 34 2"}"#,
+        r#"{"message":"47 1 34 2 336 5"}"#,
+        r#"{"message":"47 1 34 2 -3"}"#,
+        r#"{"message":"47 1 34 2 3.5"}"#,
+        r#"{"message":"47 1  34 2"}"#,
+    ] {
+        assert_eq!(Covered::read(detail), None, "{detail}");
+    }
+}
+
+#[test]
+fn the_padding_is_a_style_an_element_takes() {
+    let node = ui::element::Node::new("div").unwrap().attr("style", CLEAR);
+    assert!(node.is_ok());
+    // Each side clear of its own edge, and the bottom of the larger one.
+    for part in ["padding:var(--ui-top,0px) var(--ui-right,0px) ", " max(var(--ui-bottom,0px),var(--ui-keyboard,0px)) var(--ui-left,0px);"] {
+        assert!(CLEAR.contains(part), "{CLEAR}");
+    }
+    assert!(!CLEAR.contains('\n') && !CLEAR.contains("  "), "{CLEAR}");
+}
+
+#[test]
+fn only_a_browser_has_edges() {
+    assert_eq!(watch("covered"), Err(ScriptError::NoPage));
+}

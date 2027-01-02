@@ -1,0 +1,198 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The saved `saxpy` listing reads y[i], then writes a * x[i] + y[i] over it.
+from PTXEmitted.ElementwiseCheck use Certificate, check
+from PTXEmitted.ElementwiseLaunch use InGrid, Launch, PointIn, cell, geometry, run
+use PTXEmitted.ElementwiseSchedule as Family
+from PTXEmitted.ElementwiseState.Expr use input, param, product, sum
+from PTXEmitted.ElementwiseStep use Abi
+from PTXEmitted.Emitted use Floats
+from PTXEmitted.Emitted.Instr use bra, ldF32, ret
+from PTXEmitted.EmittedSaxpy use emitted-code, values-bytes
+use PTXEmitted.EmittedVectorAdd as Vector
+from PTXEmitted.EmittedVectorAdd use Config, Point, start
+from PTXEmitted.EmittedVectorAddProof.Arithmetic use cell-aligned, cell-inj
+from PTXEmitted.EmittedVectorAddStatement use turn-count
+from PTXModel.Interleaving use NoConflicts
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use set, take
+from std.Bool use Bool, cond, true
+from std.List use List, Memᴰ, [], ◌++◌, ◌∷◌
+from std.List.Memᴰ use head, not-nil, tail
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, bind, none, pbind, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The parameters are a, x, y and n.
+abbrev pub saxpy-abi : Abi
+saxpy-abi = record {
+  pointer = λ slot. cond (eqb slot 1) true (eqb slot 2);
+  float = λ slot. eqb slot 0;
+  length-slot = 3;
+  private-bytes = values-bytes;
+}
+
+abbrev pub saxpy-result : Certificate
+saxpy-result = record {
+  inputs = [ 1, 2 ];
+  output = record { pc = 50; slot = 2; expr = sum (product (param 0) (input 1)) (input 2) };
+  active-turns = 50;
+  inactive-turns = 20;
+}
+
+pub saxpy-accepted : check saxpy-abi emitted-code ≡ some saxpy-result
+unfolding bind pbind
+saxpy-accepted = refl
+
+-- Reading y[i] again after the store would see the new value.
+pub saxpy-read-after-store :
+    check saxpy-abi (take 51 emitted-code ++ [ ldF32 2 15, ret ]) ≡ none
+unfolding bind pbind
+saxpy-read-after-store = refl
+
+pub saxpy-backward-jump : check saxpy-abi (set emitted-code 18 (bra 17)) ≡ none
+unfolding bind pbind
+saxpy-backward-jump = refl
+
+abbrev pub Aligned : {F : Type 0} → Launch F → Type 0
+Aligned l = (l.param64 1 % 4 ≡ 0) × (l.param64 2 % 4 ≡ 0)
+
+-- x and y are the same array, or no cell of one is a cell of the other.
+abbrev pub SameOrApart : {F : Type 0} → Launch F → Type 0
+SameOrApart l =
+    (l.param64 1 ≡ l.param64 2)
+    ⊎ ((i j : ℕ) → i < l.param32 3 → j < l.param32 3 → cell l 2 i ≢ cell l 1 j)
+
+abbrev pub Holds : {F : Type 0} → Launch F → (ℕ → Bool) → Type 0
+Holds l valid =
+    (i : ℕ) → i < l.param32 3 → (valid (cell l 1 i) ≡ true) × (valid (cell l 2 i) ≡ true)
+
+abbrev pub AllDone : {F : Type 0} → Launch F → Config F → Type 0
+AllDone l final = (q : Point) → PointIn l q → (final.locals (q.0 * l.threads + q.1)).halted ≡ true
+
+-- For every order of the threads' instructions: the launch runs, no two
+-- threads conflict, only cells y[i] of the launch change, and 50 turns for
+-- each thread are enough. After that each covered y[i] has its new value.
+abbrev pub SaxpyEveryOrder : Type 1
+SaxpyEveryOrder =
+    (F : Type 0) (floats : Floats F) (l : Launch F) (valid : ℕ → Bool) (order : List Point)
+    → Aligned l
+    → SameOrApart l
+    → Holds l valid
+    → l.param32 3 < 4294967296
+    → l.blocks * l.threads ≤ 4294967296
+    → InGrid order l
+    → (final : Config F)
+      × (run floats emitted-code saxpy-abi l valid order (start l.memory) ≡ some final)
+      × NoConflicts final.events
+      × ((x : ℕ)
+          → ((i : ℕ) → i < l.param32 3 → i < l.blocks * l.threads → x ≢ cell l 2 i)
+          → final.mem x ≡ l.memory x)
+      × (((q : Point) → PointIn l q → 50 ≤ turn-count (geometry l 0 omega) q order)
+          → AllDone l final)
+      × (AllDone l final
+          → (i : ℕ) → i < l.param32 3
+          → i < l.blocks * l.threads
+          → final.mem (cell l 2 i)
+            ≡ floats.add (floats.mul (floats.param 0) (l.memory (cell l 1 i)))
+                (l.memory (cell l 2 i)))
+
+-- The output slot first, then the two inputs, as Family.Slots lists them.
+three-slots : (P : ℕ → Type 0) {slot : ℕ} → Memᴰ slot [ 2, 1, 2 ] → P 1 → P 2 → P slot
+three-slots P (head e) x y = rw e y
+three-slots P (tail (head e)) x y = rw e x
+three-slots P (tail (tail (head e))) x y = rw e y
+three-slots P (tail (tail (tail m))) x y = absurd (not-nil m)
+
+own-cell : {F : Type 0} (l : Launch F) (i j : ℕ)
+    → l.param32 3 < 4294967296
+    → i < l.param32 3
+    → j < l.param32 3
+    → i ≢ j
+    → cell l 2 i ≢ cell l 2 j
+own-cell l i j fits hi hj apart same =
+    apart (cell-inj (l.param64 2) i j (omega (hi, fits)) (omega (hj, fits)) same)
+
+separate : {F : Type 0} (l : Launch F)
+    → SameOrApart l
+    → l.param32 3 < 4294967296
+    → Family.Separate l saxpy-abi saxpy-result
+separate l arrays fits slot (head e) i j hi hj apart = rw e (elim arrays [
+  | inl equal ↦
+      λ same.
+        own-cell l i j fits hi hj apart (same ∙ ap (λ base. Vector.cell base j) equal)
+  | inr disjoint ↦ disjoint i j hi hj
+])
+separate l arrays fits slot (tail (head e)) i j hi hj apart =
+    rw e (own-cell l i j fits hi hj apart)
+separate l arrays fits slot (tail (tail m)) i j hi hj apart = absurd (not-nil m)
+
+pub saxpy-every-order : SaxpyEveryOrder
+saxpy-every-order F floats l valid order aligned arrays mapped fits capacity grid =
+    let proof : Family.Scheduled l saxpy-abi saxpy-result floats emitted-code valid order =
+      Family.schedules l saxpy-abi saxpy-result floats emitted-code saxpy-accepted valid order grid
+        capacity fits
+        (λ slot member i small.
+          three-slots (λ k. Vector.aligned (cell l k i) ≡ true) member
+            (cell-aligned (l.param64 1) i aligned.0) (cell-aligned (l.param64 2) i aligned.1))
+        (λ slot member i small.
+          three-slots (λ k. valid (cell l k i) ≡ true) member (mapped i small).0
+            (mapped i small).1)
+        (separate l arrays fits) in
+    (proof.final, proof.execution, proof.no-conflicts, proof.frame, proof.halts,
+      λ done i small launched. (proof.output done i small launched).0)
+
+abbrev repeat : ℕ → List Point → List Point
+repeat zero points = []
+repeat (suc n) points = points ++ repeat n points
+
+abbrev numbers : Floats ℕ
+numbers = record { add = ◌+◌; mul = ◌*◌; param = λ _. 10 }
+
+-- One array as x and as y: y[i] becomes 10 * y[i] + y[i].
+abbrev one-array : Launch ℕ
+one-array = record {
+  blocks = 1;
+  threads = 2;
+  param64 = λ _. 4;
+  param32 = λ _. 2;
+  memory = λ x. x;
+}
+
+abbrev observed : Option (Config ℕ) → Option (ℕ × ℕ × ℕ)
+observed none = none
+observed (some final) = some (final.mem 4, final.mem 8, final.mem 12)
+
+pub one-array-runs :
+    observed (
+      run numbers emitted-code saxpy-abi one-array
+        (λ _. true)
+        (repeat 50 [ (0, 1), (0, 0) ])
+        (start one-array.memory))
+    ≡ some (44, 88, 12)
+one-array-runs = refl
+
+-- y starts one cell after x, so thread 1 reads what thread 0 writes.
+abbrev shifted : Launch ℕ
+shifted = record one-array { param64 = λ k. cond (eqb k 2) 8 4 }
+
+pub shifted-is-neither : SameOrApart shifted → ⊥
+shifted-is-neither (inl equal) = omega equal
+shifted-is-neither (inr disjoint) = disjoint 0 1 omega omega refl
+
+pub shifted-depends-on-order :
+    (observed (
+        run numbers emitted-code saxpy-abi shifted
+          (λ _. true)
+          (repeat 50 [ (0, 0) ] ++ repeat 50 [ (0, 1) ])
+          (start shifted.memory))
+      ≡ some (4, 48, 492))
+    × (observed (
+          run numbers emitted-code saxpy-abi shifted
+            (λ _. true)
+            (repeat 50 [ (0, 1) ] ++ repeat 50 [ (0, 0) ])
+            (start shifted.memory))
+        ≡ some (4, 48, 92))
+shifted-depends-on-order = (refl, refl)

@@ -447,7 +447,7 @@ fn with_a_motive<S: Sem>(
         };
         let (mut before, mut picked) = (0, None::<(_, _, &ConDecl<S::T>)>);
         for (_, declared) in &computing {
-            if let Some((nth, position, decl)) = declared.pick(candidates) {
+            if let Some((nth, position, decl)) = s.picked(declared, candidates) {
                 // No type says which of the two is meant.
                 if let Some((_, _, first)) = picked {
                     let (candidates, place) = ([first.con, decl.con], pattern.at());
@@ -693,7 +693,7 @@ fn method<S: Sem>(
     let orders = tree::Orders::default();
     for a in &mut alive {
         let whole = in_each.iter().find(|whole| whole.clause == a.clause);
-        (a.under_a_motive, a.case_of) = (Some(orders.clone()), Some((decl.con, whole.is_none())));
+        (a.under_a_motive, a.case_of) = (Some(orders.clone()), Some((decl.con, None)));
         let Some(whole) = whole else {
             continue;
         };
@@ -710,6 +710,7 @@ fn method<S: Sem>(
         let slot = st.label.add_whole(value, Some(ty), None, false);
         a.counts_with(whole);
         a.is_copied_at(slot);
+        a.case_of = Some((decl.con, Some(slot)));
         if let Some(Pat::Variable { name, .. }) = takes_the_rest(tree::clause(cases, a.clause)) {
             a.names.push((*name, slot));
         }
@@ -1374,7 +1375,7 @@ fn names_stand_on_recursive_fields<S: Sem>(
             continue;
         };
         // A constructor that is none of X's is the split's to refuse (18.7).
-        let Some((nth, _, decl)) = declared.pick(cons) else {
+        let Some((nth, _, decl)) = s.picked(declared, cons) else {
             continue;
         };
         let of_xs_own_sort = |k: usize| {

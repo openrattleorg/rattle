@@ -1,0 +1,232 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Azure Queue Storage: `Put Message`, `Get Messages`, `Update Message` and `Delete Message` on one queue of a storage
+//! account. <https://learn.microsoft.com/rest/api/storageservices/operations-on-messages>
+//!
+//! Not Azure Service Bus, the cloud's other queue: this one lets a job wait for as long as the app says, both when it is
+//! sent and after it failed, and a storage account has it without anything else to set up.
+
+use crate::web::{escaped, is_name, now, until, Place, SOON};
+use crate::{finish, whole, Held, Job, Once, Outcome, LONGEST_RETRY};
+use aws::base64;
+use client::request::Request;
+use client::{Options, Response, Roots};
+use google_storage::{Token, Tokens};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use crate::Error;
+
+/// The longest job, in bytes. The service takes 64 KiB, and a job travels in base64.
+pub const MAX_BODY: usize = 48 * 1024;
+
+/// One job, and what stands around it.
+const MAX_ANSWER: usize = 128 * 1024;
+
+/// By the service's reference: the longest that a job can be hidden.
+const MAX_HIDDEN: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// A job is dropped after seven days, and its delay has to end before that.
+const MAX_DELAY: Duration = Duration::from_secs(6 * 24 * 3600);
+
+/// The version of the service's interface.
+const VERSION: &str = "2026-04-06";
+
+const METADATA: &str = "http://169.254.169.254";
+const PATH: &str = "/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F";
+
+/// The access tokens of the managed identity that this virtual machine runs as, from its metadata service, over a plain
+/// connection that does not leave the host. For the machine's only identity, or the one that its system assigned.
+pub fn tokens_of_this_machine() -> Tokens {
+    tokens_from_metadata(METADATA)
+}
+
+/// The same from another address, such as a stand-in for the metadata service.
+pub fn tokens_from_metadata(address: &str) -> Tokens {
+    let url = format!("{address}{PATH}");
+    Tokens::new(move || ask_for_token(&url).map_err(google_storage::Error::NoToken))
+}
+
+/// Asks the machine's own address for a token of its identity, and says how long it is good for.
+fn ask_for_token(url: &str) -> Result<(Token, Duration), String> {
+    let failed = |error: client::Error| format!("the metadata service did not answer: {error:?}");
+    let request = Request::new("GET", url).and_then(|request| request.header("Metadata", "true")).map_err(failed)?;
+    let options = Options { timeout: SOON, max_body: 64 * 1024, ..Options::default() };
+    let response = client::send(&request, &options).map_err(failed)?;
+    if response.status != 200 {
+        return Err(format!("the metadata service answered {}", response.status));
+    }
+    let read = || {
+        let answer = json::decode(std::str::from_utf8(&response.body).ok()?).ok()?;
+        // The seconds are text here.
+        let lasts = Duration::from_secs(answer.get("expires_in")?.as_str()?.parse().ok()?);
+        Some((Token::new(answer.get("access_token")?.as_str()?).ok()?, lasts))
+    };
+    read().ok_or_else(|| "the answer of the metadata service cannot be read".to_string())
+}
+
+/// One queue.
+#[derive(Clone, Debug)]
+pub struct Queue {
+    place: Place,
+    path: String,
+    tokens: Arc<Tokens>,
+    hold: Duration,
+    retry: Duration,
+}
+
+impl Queue {
+    /// The queue `name` of the storage account `account`. `tokens` are those of an identity with the role "Storage Queue
+    /// Data Contributor" there. The certificate of the service has to chain to one of `roots`.
+    pub fn new(account: &str, name: &str, tokens: Arc<Tokens>, roots: Arc<Roots>) -> Result<Queue, Error> {
+        // The one becomes a part of the host, the other of the path.
+        if !is_name(account, 3..=24, "") || !is_name(name, 3..=63, "-") {
+            return Err(Error::BadQueue("not the name of a storage account and of a queue"));
+        }
+        Ok(Queue {
+            place: Place::at(&format!("https://{account}.queue.core.windows.net"), roots, MAX_ANSWER)?,
+            path: format!("/{name}/messages"),
+            tokens,
+            hold: Duration::from_secs(300),
+            retry: Duration::from_secs(10),
+        })
+    }
+
+    /// The same at another address: a private endpoint, or a stand-in on this machine. A plain `http` address of another
+    /// machine is refused.
+    pub fn at(self, address: &str) -> Result<Queue, Error> {
+        Ok(Queue { place: self.place.moved(address)?, ..self })
+    }
+
+    /// How long a job may run before the queue gives it to another machine too: five minutes without this, at least a
+    /// second, at most seven days. `keep` gives a running job more.
+    pub fn hold(mut self, hold: Duration) -> Queue {
+        self.hold = hold.clamp(Duration::from_secs(1), MAX_HIDDEN);
+        self
+    }
+
+    /// How long a job waits after it failed for the first time: ten seconds without this. Each time it fails again the
+    /// wait doubles, up to an hour.
+    pub fn retry(mut self, retry: Duration) -> Queue {
+        self.retry = retry;
+        self
+    }
+
+    /// Sends a job, to run after `delay` at the earliest, at most six days. The queue drops a job that nobody did in seven
+    /// days. Gives the queue's name for it. After `Error::Connection` it may be in the queue all the same, and sent
+    /// again it is another job.
+    pub fn send(&self, body: &str, delay: Duration) -> Result<String, Error> {
+        if body.is_empty() || body.len() > MAX_BODY {
+            return Err(Error::BadJob("a job has 1 byte to 48 KiB"));
+        }
+        if delay > MAX_DELAY {
+            return Err(Error::BadJob("a job waits for six days at most"));
+        }
+        let answer = self.ask("POST", &format!("{}?visibilitytimeout={}", self.path, whole(delay)), Some(body))?;
+        let id = std::str::from_utf8(&answer.body).ok().and_then(|xml| element(xml, "MessageId"));
+        id.map(str::to_string).ok_or(Error::Unreadable)
+    }
+
+    /// Waits for a job, about as long as `wait`, and hides it from others for the time of `hold`. The service does not wait
+    /// itself, so it is asked every second. The caller then has to `delete` the job or `give_back`; `work` does it all.
+    pub fn receive(&self, wait: Duration) -> Result<Option<Job>, Error> {
+        // One, since the others would wait hidden until this one is done, and come back meanwhile.
+        let target = format!("{}?numofmessages=1&visibilitytimeout={}", self.path, whole(self.hold));
+        until(wait, || {
+            let answer = self.ask("GET", &target, None)?;
+            std::str::from_utf8(&answer.body).ok().and_then(read).ok_or(Error::Unreadable)
+        })
+    }
+
+    /// Takes the job out of the queue for good. The queue refuses when the job was given to another machine meanwhile.
+    pub fn delete(&self, job: &Job) -> Result<(), Error> {
+        let receipt = job.receipt.lock();
+        self.ask("DELETE", &self.one(job, &receipt), None).map(|_| ())
+    }
+
+    /// Lets a job that still runs stay hidden for `time` from now on, at most seven days, and at most until just before
+    /// the queue drops it: the service refuses a longer time.
+    pub fn keep(&self, job: &Job, time: Duration) -> Result<(), Error> {
+        self.hide(job, time).map(|_| ())
+    }
+
+    /// Does what `keep` says, and returns the time that the service was told.
+    fn hide(&self, job: &Job, time: Duration) -> Result<Duration, Error> {
+        // Held meanwhile, since the receipt is good for one change, and the next one needs the new receipt.
+        let mut receipt = job.receipt.lock();
+        // A second less, since this clock is read in whole seconds.
+        let left = job.ends.map_or(MAX_HIDDEN, |ends| Duration::from_secs((ends - now() - 1).max(0) as u64));
+        let time = time.min(MAX_HIDDEN).min(left);
+        let target = format!("{}&visibilitytimeout={}", self.one(job, &receipt), whole(time));
+        let answer = self.ask("PUT", &target, Some(&job.body))?;
+        *receipt = answer.header("x-ms-popreceipt").ok_or(Error::Unreadable)?.to_string();
+        Ok(time)
+    }
+
+    /// Lets the job come back after `time`, with the limits of `keep`.
+    pub fn give_back(&self, job: &Job, time: Duration) -> Result<(), Error> {
+        self.keep(job, time)
+    }
+
+    /// Waits for one job, runs it, and deletes it if it succeeded: see `sqs::Queue::work`.
+    pub fn work(&self, wait: Duration, once: &dyn Once, run: impl FnOnce(&Job) -> Result<(), String>) -> Result<Option<Outcome>, Error> {
+        let Some(job) = self.receive(wait)? else { return Ok(None) };
+        finish(self, &job, (self.retry, LONGEST_RETRY), once, run).map(Some)
+    }
+
+    /// The address of one job, with the receipt that the service wants back.
+    fn one(&self, job: &Job, receipt: &str) -> String {
+        format!("{}/{}?popreceipt={}", self.path, escaped(&job.id), escaped(receipt))
+    }
+
+    /// `body` is the job that the request carries.
+    fn ask(&self, method: &str, target: &str, body: Option<&str>) -> Result<Response, Error> {
+        let fields = [("x-ms-version", VERSION), ("x-ms-date", &datetime::http::format(now()))];
+        let request = self.place.request(method, target)?;
+        let request = fields.iter().try_fold(request, |request, (name, value)| request.header(name, value)).map_err(Error::Connection)?;
+        let request = match body {
+            // In base64, since XML cannot hold every character.
+            Some(body) => {
+                let xml = format!("<QueueMessage><MessageText>{}</MessageText></QueueMessage>", base64::encode(body.as_bytes()));
+                request.header("Content-Type", "application/xml").map_err(Error::Connection)?.body(xml.as_bytes())
+            }
+            None => request,
+        };
+        self.place.send_with(&self.tokens, &request, SOON, |body| element(body, "Code").map(str::to_string))
+    }
+}
+
+impl Held for Queue {
+    fn delete(&self, job: &Job) -> Result<(), Error> {
+        Queue::delete(self, job)
+    }
+
+    fn give_back(&self, job: &Job, time: Duration) -> Result<Duration, Error> {
+        self.hide(job, time)
+    }
+}
+
+/// The one job in the answer. The outer `None`: it cannot be read.
+fn read(xml: &str) -> Option<Option<Job>> {
+    if !xml.contains("<QueueMessagesList") {
+        return None;
+    }
+    if !xml.contains("<QueueMessage>") {
+        return Some(None);
+    }
+    let body = String::from_utf8(base64::decode(element(xml, "MessageText")?)?).ok()?;
+    let tries = element(xml, "DequeueCount")?.parse().ok()?;
+    let ends = Some(datetime::http::parse(element(xml, "ExpirationTime")?, now())?);
+    Some(Some(Job { id: element(xml, "MessageId")?.to_string(), body, tries, receipt: element(xml, "PopReceipt")?.into(), ends }))
+}
+
+/// The text of the only element `name`. Nothing that is read here has a character that XML has to escape, so a text
+/// with one is refused.
+fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = xml.split_once(&format!("<{name}>"))?;
+    let (text, rest) = rest.split_once(&format!("</{name}>"))?;
+    (!text.contains(['<', '&']) && !rest.contains(&format!("<{name}>"))).then_some(text)
+}

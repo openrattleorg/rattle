@@ -131,12 +131,19 @@ def settle(issue, repo, now, call=gh, read=pages, dry=False):
     return lines
 
 
+def may_be_due(issue, now):
+    """Whether to read the timeline of issue, one request each: when nobody touched it for NOTICE, and on Mondays always.
+
+    What another person writes there also counts as a change, and must not hold a quiet claim for ever."""
+    return now.weekday() == 0 or now - when(issue["updated_at"]) >= NOTICE
+
+
 def main():
     repo = os.environ["GH_REPO"]
     now = datetime.datetime.now(datetime.timezone.utc)
     failed = 0
-    for issue in pages("repos/%s/issues?labels=claimed&state=open&per_page=100" % repo):
-        if issue.get("pull_request"):
+    for issue in pages("repos/%s/issues?labels=claimed&state=open&sort=updated&direction=asc&per_page=100" % repo):
+        if issue.get("pull_request") or not may_be_due(issue, now):
             continue
         try:
             for line in settle(issue, repo, now, dry="--dry-run" in sys.argv[1:]):

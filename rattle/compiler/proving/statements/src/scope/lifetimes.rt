@@ -54,12 +54,22 @@ fn mark_equal(is_early: &mut Vec<bool>, item: ItemRef<'_>) {
     }
 }
 
-/// A future's description takes its type arguments outside of any call.
+/// A future's description takes its type arguments outside of any call. So it does with an associated type that one of
+/// its bounds leaves open, which may have a lifetime that the bound mentions.
 fn mark_in_futures(is_early: &mut Vec<bool>, item: ItemRef<'_>) {
     for ty in item.types() {
-        if matches!(ty.head_ref(), types::HeadRef::Named(it) if crate::is_future(it)) {
+        if let types::HeadRef::Named(future) = ty.head_ref()
+            && crate::is_future(future)
+        {
             for argument in ty.children() {
                 mark_within(is_early, argument);
+            }
+            for bound in bounds_of(future.item()) {
+                for index in declared_in(bound) {
+                    if let Some(lifetime) = ty.lifetimes().get(index) {
+                        mark(is_early, *lifetime);
+                    }
+                }
             }
         }
     }

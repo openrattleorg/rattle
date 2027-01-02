@@ -1,0 +1,867 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The queues of Google Cloud, Azure and Oracle Cloud, each against a stand-in on this machine that does what the
+//! service's reference says. The first tests ask the same of all three.
+
+use super::{never, ZERO};
+use crate::web::{now, until_by};
+use crate::{azure, oracle, pubsub, Error, Job, Once, Outcome, Recent};
+use aws::base64;
+use client::Roots;
+use google_storage::{Token, Tokens};
+use std::cell::{Cell, RefCell};
+use std::fmt::Debug;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+// ---- the services ----
+
+#[derive(Clone)]
+struct Kept {
+    id: String,
+    body: String,
+    tries: u32,
+    /// Hidden before this second.
+    from: u64,
+    receipt: String,
+}
+
+struct Asked {
+    /// `POST /path`
+    line: String,
+    /// The fields, in lower case, a line each.
+    head: String,
+    body: String,
+}
+
+/// A status, header lines and a body.
+type Answer = (u16, String, String);
+
+fn ok(body: String) -> Answer {
+    (200, String::new(), body)
+}
+
+#[derive(Default)]
+struct Stand {
+    jobs: Mutex<Vec<Kept>>,
+    now: AtomicU64,
+    /// The clock goes on by one second with each look for a job.
+    ticks: AtomicBool,
+    given: AtomicU64,
+    /// After how many seconds Azure drops a job. Zero is a month.
+    drops: AtomicU64,
+    /// Answers a delete, and delivers the job again all the same.
+    keeps_deleted: AtomicBool,
+    asked: Mutex<Vec<Asked>>,
+    /// Answers all with this instead.
+    says: Mutex<Option<(u16, String)>>,
+    /// Tokens before this one are refused.
+    first_token: AtomicU64,
+    over: AtomicBool,
+}
+
+impl Stand {
+    /// Numbers of 64 bits that are one number with 53.
+    fn number(&self) -> u64 {
+        9_007_199_254_740_993_000 + self.given.fetch_add(1, SeqCst)
+    }
+
+    fn put(&self, body: &str, delay: u64) -> String {
+        let id = self.number().to_string();
+        let from = self.now.load(SeqCst) + delay;
+        self.jobs.lock().unwrap().push(Kept { id: id.clone(), body: body.to_string(), tries: 0, from, receipt: String::new() });
+        id
+    }
+
+    fn take(&self, hidden: u64) -> Option<Kept> {
+        let now = self.now.fetch_add(u64::from(self.ticks.load(SeqCst)), SeqCst);
+        let mut jobs = self.jobs.lock().unwrap();
+        let job = jobs.iter_mut().find(|job| job.from <= now)?;
+        (job.tries, job.from, job.receipt) = (job.tries + 1, now + hidden, format!("r+/={}", self.number()));
+        Some(job.clone())
+    }
+
+    fn delete(&self, receipt: &str) -> bool {
+        let mut jobs = self.jobs.lock().unwrap();
+        let Some(at) = jobs.iter().position(|job| job.receipt == receipt) else { return false };
+        if self.keeps_deleted.load(SeqCst) {
+            jobs[at].from = 0;
+        } else {
+            jobs.remove(at);
+        }
+        true
+    }
+
+    /// The new receipt, if the old one is still good.
+    fn hide(&self, receipt: &str, time: u64, renew: bool) -> Option<String> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let job = jobs.iter_mut().find(|job| job.receipt == receipt)?;
+        job.from = self.now.load(SeqCst) + time;
+        if renew {
+            job.receipt = format!("r+/={}", self.number());
+        }
+        Some(job.receipt.clone())
+    }
+
+    fn dropped_after(&self) -> u64 {
+        Some(self.drops.load(SeqCst)).filter(|n| *n > 0).unwrap_or(30 * 24 * 3600)
+    }
+
+    fn count(&self) -> usize {
+        self.jobs.lock().unwrap().len()
+    }
+
+    fn say(&self, status: u16, body: &str) {
+        *self.says.lock().unwrap() = Some((status, body.to_string()));
+    }
+
+    /// The requests since the last call: the line and the body.
+    fn requests(&self) -> Vec<String> {
+        self.asked.lock().unwrap().drain(..).map(|asked| format!("{} {}", asked.line, asked.body)).collect()
+    }
+
+    fn serve(&self, mut stream: TcpStream, answer: fn(&Stand, &Asked) -> Answer) {
+        let (mut head, mut byte) = (Vec::new(), [0]);
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        let (line, head) = head.split_once("\r\n").unwrap();
+        let line = line.strip_suffix(" HTTP/1.1").unwrap().to_string();
+        let head: String = head.lines().filter_map(|line| line.split_once(':')).map(|(n, v)| format!("{}:{}\n", n.to_ascii_lowercase(), v.trim())).collect();
+        let long = head.lines().find_map(|line| line.strip_prefix("content-length:")).map_or(0, |n| n.parse().unwrap());
+        let mut body = vec![0; long];
+        stream.read_exact(&mut body).unwrap();
+        let asked = Asked { line, head, body: String::from_utf8(body).unwrap() };
+        let token = asked.head.lines().find_map(|line| line.strip_prefix("authorization:Bearer token-")).map(|n| n.parse::<u64>().unwrap());
+        let said = self.says.lock().unwrap().clone();
+        let (status, more, text) = match said {
+            _ if token.is_some_and(|n| n < self.first_token.load(SeqCst)) => (401, String::new(), String::new()),
+            Some((status, body)) => (status, String::new(), body),
+            None => answer(self, &asked),
+        };
+        self.asked.lock().unwrap().push(asked);
+        // The client may have closed already, when the answer is over its limit.
+        let _ = write!(stream, "HTTP/1.1 {status} X\r\n{more}Content-Length: {}\r\n\r\n{text}", text.len());
+    }
+}
+
+/// Ends the thread of the service, also when a test fails.
+struct Over<'a>(&'a Stand, SocketAddr);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.over.store(true, SeqCst);
+        let _ = TcpStream::connect(self.1);
+    }
+}
+
+fn with<Q: Cloud>(test: impl FnOnce(&Q, &Stand)) {
+    let (listener, stand) = (TcpListener::bind("127.0.0.1:0").unwrap(), Stand::default());
+    let address = listener.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let _over = Over(&stand, address);
+        let stand = &stand;
+        scope.spawn(move || {
+            for stream in listener.incoming() {
+                if stand.over.load(SeqCst) {
+                    return;
+                }
+                stand.serve(stream.unwrap(), Q::answer);
+            }
+        });
+        test(&Q::at_address(&format!("http://{address}")).unwrap(), stand);
+    });
+}
+
+fn number(text: &str, before: &str, after: &str) -> u64 {
+    between(text, before, after).parse().unwrap()
+}
+
+fn between<'a>(text: &'a str, before: &str, after: &str) -> &'a str {
+    let rest = text.split_once(before).unwrap_or_else(|| panic!("no {before} in {text}")).1;
+    if after.is_empty() { rest } else { rest.split_once(after).unwrap().0 }
+}
+
+/// `token-1`, then `token-2`, and so on.
+fn tokens() -> Arc<Tokens> {
+    let given = AtomicU64::new(0);
+    Arc::new(Tokens::new(move || Ok((Token::new(&format!("token-{}", given.fetch_add(1, SeqCst) + 1)).unwrap(), secs(3600)))))
+}
+
+fn roots() -> Arc<Roots> {
+    Arc::new(Roots::new())
+}
+
+type Work = Result<Option<Outcome>, Error>;
+
+trait Cloud: Sized + Clone + Debug {
+    /// The longest wait after a job failed, and the longest that one can be hidden.
+    const LONGEST: (u64, u64);
+    fn at_address(address: &str) -> Result<Self, Error>;
+    fn answer(stand: &Stand, asked: &Asked) -> Answer;
+    fn holding(self, hold: Duration) -> Self;
+    fn send(&self, body: &str, delay: Duration) -> Result<String, Error>;
+    fn receive(&self, wait: Duration) -> Result<Option<Job>, Error>;
+    fn keep(&self, job: &Job, time: Duration) -> Result<(), Error>;
+    fn delete(&self, job: &Job) -> Result<(), Error>;
+    fn work(&self, once: &dyn Once, run: impl FnOnce(&Job) -> Result<(), String>) -> Work;
+}
+
+/// The calls that all queues have.
+macro_rules! calls {
+    ($queue:ty) => {
+        fn holding(self, hold: Duration) -> Self {
+            self.hold(hold)
+        }
+        fn send(&self, body: &str, delay: Duration) -> Result<String, Error> {
+            <$queue>::send(self, body, delay)
+        }
+        fn receive(&self, wait: Duration) -> Result<Option<Job>, Error> {
+            <$queue>::receive(self, wait)
+        }
+        fn keep(&self, job: &Job, time: Duration) -> Result<(), Error> {
+            <$queue>::keep(self, job, time)
+        }
+        fn delete(&self, job: &Job) -> Result<(), Error> {
+            <$queue>::delete(self, job)
+        }
+        fn work(&self, once: &dyn Once, run: impl FnOnce(&Job) -> Result<(), String>) -> Work {
+            <$queue>::work(self, ZERO, once, run)
+        }
+    };
+}
+
+impl Cloud for pubsub::Queue {
+    const LONGEST: (u64, u64) = (600, 600);
+
+    fn at_address(address: &str) -> Result<Self, Error> {
+        pubsub::Queue::new("shop-1", "mail", "mail-app", tokens(), roots()).unwrap().at(address)
+    }
+
+    fn answer(stand: &Stand, asked: &Asked) -> Answer {
+        assert!(asked.head.contains("content-type:application/json\n"));
+        let receipt = || between(&asked.body, r#"{"ackIds":["#, "]").trim_matches('"').to_string();
+        let subscription = "POST /v1/projects/shop-1/subscriptions/mail-app:";
+        match asked.line.strip_prefix(subscription).unwrap_or(&asked.line) {
+            "POST /v1/projects/shop-1/topics/mail:publish" => {
+                let body = base64::decode(between(&asked.body, r#"{"messages":[{"data":""#, "\"")).unwrap();
+                ok(format!(r#"{{"messageIds":["{}"]}}"#, stand.put(std::str::from_utf8(&body).unwrap(), 0)))
+            }
+            // Ten seconds is what the subscription says.
+            "pull" => ok(stand.take(10).map_or("{}".to_string(), |job| pulled(&job))),
+            // It never refuses.
+            "acknowledge" => {
+                stand.delete(&receipt());
+                ok("{}".to_string())
+            }
+            "modifyAckDeadline" => {
+                stand.hide(&receipt(), number(&asked.body, r#""ackDeadlineSeconds":"#, "}"), false);
+                ok("{}".to_string())
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    calls!(pubsub::Queue);
+}
+
+/// The answer of the reference to `pull`.
+fn pulled(job: &Kept) -> String {
+    let data = base64::encode(job.body.as_bytes());
+    format!(
+        r#"{{"receivedMessages":[{{"ackId":"{}","message":{{"data":"{data}","messageId":"{}","publishTime":"2026-12-23T08:00:00Z"}},"deliveryAttempt":{}}}]}}"#,
+        job.receipt, job.id, job.tries
+    )
+}
+
+impl Cloud for azure::Queue {
+    const LONGEST: (u64, u64) = (3600, 7 * 24 * 3600);
+
+    fn at_address(address: &str) -> Result<Self, Error> {
+        azure::Queue::new("shop1", "mail", tokens(), roots()).unwrap().at(address)
+    }
+
+    fn answer(stand: &Stand, asked: &Asked) -> Answer {
+        assert!(asked.head.contains("x-ms-version:2026-04-06\n") && between(&asked.head, "x-ms-date:", "\n").ends_with(" GMT"), "{}", asked.head);
+        let (method, target) = asked.line.split_once(" /mail/messages").unwrap();
+        let hidden = || number(target, "visibilitytimeout=", "");
+        let body = || String::from_utf8(base64::decode(between(&asked.body, "<QueueMessage><MessageText>", "</MessageText></QueueMessage>")).unwrap()).unwrap();
+        let receipt = || {
+            let (text, _) = target.split_once("popreceipt=").unwrap().1.split_once('&').unwrap_or((between(target, "popreceipt=", ""), ""));
+            text.replace("%2B", "+").replace("%2F", "/").replace("%3D", "=")
+        };
+        let gone = || (404, String::new(), xml("<Error><Code>MessageNotFound</Code><Message>The specified message does not exist.</Message></Error>"));
+        match method {
+            "POST" => {
+                let id = stand.put(&body(), hidden());
+                (201, String::new(), xml(&format!("<QueueMessagesList><QueueMessage><MessageId>{id}</MessageId><PopReceipt>p</PopReceipt></QueueMessage></QueueMessagesList>")))
+            }
+            "GET" => ok(stand.take(number(target, "?numofmessages=1&visibilitytimeout=", "")).map_or(xml("<QueueMessagesList />"), |job| listed(&job, stand.dropped_after()))),
+            // By the reference: not later than the job expires.
+            "PUT" if hidden() > stand.dropped_after() => (400, String::new(), xml("<Error><Code>OutOfRangeQueryParameterValue</Code></Error>")),
+            "PUT" => {
+                let Some(new) = stand.hide(&receipt(), hidden(), true) else { return gone() };
+                // The service keeps the body that comes with the change.
+                stand.jobs.lock().unwrap().iter_mut().filter(|job| job.receipt == new).for_each(|job| job.body = body());
+                (204, format!("x-ms-popreceipt: {new}\r\n"), String::new())
+            }
+            "DELETE" if stand.delete(&receipt()) => (204, String::new(), String::new()),
+            "DELETE" => gone(),
+            other => panic!("{other}"),
+        }
+    }
+
+    calls!(azure::Queue);
+}
+
+fn xml(text: &str) -> String {
+    format!("\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>{text}")
+}
+
+/// The answer of the reference to `Get Messages`.
+fn listed(job: &Kept, drops: u64) -> String {
+    let ends = datetime::http::format(now() + drops as i64);
+    let (data, date) = (base64::encode(job.body.as_bytes()), "Wed, 23 Dec 2026 08:05:09 GMT");
+    xml(&format!(
+        "<QueueMessagesList><QueueMessage><MessageId>{}</MessageId><InsertionTime>{date}</InsertionTime><ExpirationTime>{ends}</ExpirationTime><PopReceipt>{}</PopReceipt><TimeNextVisible>{date}</TimeNextVisible><DequeueCount>{}</DequeueCount><MessageText>{data}</MessageText></QueueMessage></QueueMessagesList>",
+        job.id, job.receipt, job.tries
+    ))
+}
+
+const QUEUE: &str = "ocid1.queue.oc1.iad.example";
+
+impl Cloud for oracle::Queue {
+    const LONGEST: (u64, u64) = (3600, 12 * 3600);
+
+    fn at_address(address: &str) -> Result<Self, Error> {
+        oracle::Queue::new(address, QUEUE, oracle::Signer::new("ocid1.tenancy.oc1..t/ocid1.user.oc1..u/20:3b", ORACLE_KEY).unwrap(), roots())
+    }
+
+    fn answer(stand: &Stand, asked: &Asked) -> Answer {
+        let (method, target) = asked.line.split_once(&format!(" /20210201/queues/{QUEUE}/messages")).unwrap();
+        // Which fields have to be signed depends on the method.
+        let more = if method == "POST" || method == "PUT" { " content-length content-type x-content-sha256" } else { "" };
+        assert!(asked.head.contains(&format!("headers=\"date (request-target) host{more}\"")), "{}", asked.head);
+        let receipt = || target.strip_prefix('/').unwrap().replace("%2B", "+").replace("%2F", "/").replace("%3D", "=");
+        match method {
+            "POST" => {
+                let asked = json::decode(&asked.body).unwrap();
+                let Some(json::Value::Array(list)) = asked.get("messages") else { panic!() };
+                let id = stand.put(list[0].get("content").unwrap().as_str().unwrap(), 0);
+                ok(format!(r#"{{"messages":[{{"id":{id},"expireAfter":"2026-12-24T08:05:09Z"}}]}}"#))
+            }
+            "GET" => {
+                assert!(target.ends_with("&limit=1"));
+                ok(stand.take(number(target, "?visibilityInSeconds=", "&")).map_or(r#"{"messages":[]}"#.to_string(), |job| given(&job)))
+            }
+            "PUT" => {
+                let Some(new) = stand.hide(&receipt(), number(&asked.body, r#"{"visibilityInSeconds":"#, "}"), false) else { return (404, String::new(), String::new()) };
+                ok(format!(r#"{{"id":1,"visibleAfter":"2026-12-24T08:05:09Z","receipt":"{new}"}}"#))
+            }
+            "DELETE" => (if stand.delete(&receipt()) { 204 } else { 404 }, String::new(), String::new()),
+            other => panic!("{other}"),
+        }
+    }
+
+    calls!(oracle::Queue);
+}
+
+/// The answer of the reference to `GetMessages`.
+fn given(job: &Kept) -> String {
+    let mut quoted = String::new();
+    json::quote(&job.body, &mut quoted);
+    format!(
+        r#"{{"messages":[{{"id":{},"content":{quoted},"receipt":"{}","deliveryCount":{},"visibleAfter":"2026-12-24T08:05:09Z"}}]}}"#,
+        job.id, job.receipt, job.tries
+    )
+}
+
+// ---- what all of them do ----
+
+/// One test that runs with each cloud.
+macro_rules! each {
+    ($($(#[$doc:meta])* fn $name:ident($queue:ident, $stand:ident) $body:block)*) => {$(
+        $(#[$doc])*
+        #[test]
+        fn $name() {
+            fn one<Q: Cloud>($queue: &Q, $stand: &Stand) $body
+            with(one::<pubsub::Queue>);
+            with(one::<azure::Queue>);
+            with(one::<oracle::Queue>);
+        }
+    )*};
+}
+
+each! {
+    fn a_job_is_deleted_only_after_it_succeeded(queue, stand) {
+        // With what JSON and XML have to escape, and what looks like the answer of the service.
+        let body = "mail \"1\"\n<b>é</b>&amp; \0 \"id\":7 {\"id\":7}";
+        let id = queue.send(body, ZERO).unwrap();
+        let run = |job: &Job| {
+            assert_eq!((job.id.as_str(), job.body.as_str(), job.tries), (id.as_str(), body, 1));
+            assert_eq!((stand.count(), queue.receive(ZERO)), (1, Ok(None)));
+            Ok(())
+        };
+        assert_eq!(queue.work(&Recent::new(10), run), Ok(Some(Outcome::Done)));
+        assert_eq!((stand.count(), queue.work(&Recent::new(10), never)), (0, Ok(None)));
+    }
+
+    fn a_job_that_fails_comes_back_after_a_wait_that_doubles(queue, stand) {
+        queue.send("report", ZERO).unwrap();
+        let once = Recent::new(10);
+        for tries in 1..=11 {
+            let wait = (10 << (tries - 1)).min(Q::LONGEST.0);
+            let failed = queue.work(&once, |job| {
+                assert_eq!((job.body.as_str(), job.tries), ("report", tries));
+                Err("no disk".to_string())
+            });
+            assert_eq!(failed, Ok(Some(Outcome::Failed("no disk".to_string(), secs(wait)))));
+            stand.now.fetch_add(wait - 1, SeqCst);
+            assert_eq!(queue.work(&once, never), Ok(None), "too early");
+            stand.now.fetch_add(1, SeqCst);
+        }
+        assert_eq!(queue.work(&once, |_| Ok(())), Ok(Some(Outcome::Done)));
+        assert_eq!(stand.count(), 0);
+    }
+
+    fn a_job_whose_machine_stops_comes_back(queue, stand) {
+        let queue = queue.clone().holding(secs(60));
+        queue.send("report", ZERO).unwrap();
+        let first = queue.receive(ZERO).unwrap().unwrap();
+        stand.now.store(59, SeqCst);
+        assert_eq!(queue.receive(ZERO), Ok(None));
+        queue.keep(&first, secs(60)).unwrap();
+        stand.now.store(118, SeqCst);
+        assert_eq!(queue.receive(ZERO), Ok(None));
+        stand.now.store(119, SeqCst);
+        assert_eq!(queue.receive(ZERO).unwrap().unwrap().tries, 2);
+    }
+
+    fn a_job_that_kept_itself_hidden_is_deleted_or_comes_back(queue, stand) {
+        queue.send("long", ZERO).unwrap();
+        let once = Recent::new(10);
+        let keep = |job: &Job| {
+            // Twice, and the second time on a clone, as another thread would have.
+            queue.keep(job, secs(400)).unwrap();
+            queue.keep(&job.clone(), secs(400)).unwrap();
+        };
+        let failed = queue.work(&once, |job| {
+            keep(job);
+            Err(String::new())
+        });
+        assert_eq!(failed, Ok(Some(Outcome::Failed(String::new(), secs(10)))));
+        stand.now.fetch_add(10, SeqCst);
+        let done = queue.work(&once, |job| {
+            assert_eq!(job.body, "long");
+            keep(job);
+            Ok(())
+        });
+        assert_eq!((done, stand.count()), (Ok(Some(Outcome::Done)), 0));
+    }
+
+    fn a_job_delivered_twice_runs_once(queue, stand) {
+        let once = Recent::new(10);
+        // Two jobs with the same text are two jobs, also where their names differ in the last digit only.
+        assert_ne!(queue.send("pay", ZERO), queue.send("pay", ZERO));
+        stand.keeps_deleted.store(true, SeqCst);
+        assert_eq!(queue.work(&once, |_| Ok(())), Ok(Some(Outcome::Done)));
+        stand.keeps_deleted.store(false, SeqCst);
+        assert_eq!(queue.work(&once, never), Ok(Some(Outcome::Repeated)));
+        assert_eq!((queue.work(&once, |_| Ok(())), stand.count()), (Ok(Some(Outcome::Done)), 0));
+    }
+
+    /// The longest and the shortest time, and nothing that a service would refuse.
+    fn no_job_is_hidden_for_longer_than_the_service_allows(queue, stand) {
+        queue.send("b", ZERO).unwrap();
+        let job = queue.clone().holding(secs(1 << 40)).receive(ZERO).unwrap().unwrap();
+        let hidden = || stand.jobs.lock().unwrap()[0].from;
+        assert_eq!(hidden(), Q::LONGEST.1);
+        queue.keep(&job, ZERO).unwrap();
+        assert_eq!(hidden(), 0);
+        queue.keep(&job, Duration::from_millis(1500)).unwrap();
+        assert_eq!(hidden(), 2);
+        queue.keep(&job, secs(1 << 40)).unwrap();
+        assert_eq!(hidden(), Q::LONGEST.1);
+        queue.keep(&job, ZERO).unwrap();
+        queue.clone().holding(ZERO).receive(ZERO).unwrap().unwrap();
+        assert_eq!(hidden(), 1);
+    }
+
+    fn a_refusal_is_an_error_without_the_job_or_a_key(queue, stand) {
+        stand.jobs.lock().unwrap().clear();
+        let job = Job { id: "1".into(), body: "SECRET-BODY".into(), tries: 1, receipt: "SECRET-RECEIPT".into(), ends: None };
+        // The word of each service for it.
+        for (status, body, word) in [
+            (404, r#"{"error":{"code":404,"message":"SECRET-BODY","status":"NOT_FOUND"},"code":"NOT_FOUND","x":"<Code>NOT_FOUND</Code>"}"#, "NOT_FOUND"),
+            (500, r#"{"error":{"status":"SECRET BODY"},"code":"SECRET BODY","x":"<Code>SECRET BODY</Code>"}"#, ""),
+            (302, "", ""),
+        ] {
+            stand.say(status, body);
+            let error = Error::Service(status, word.to_string());
+            assert_eq!(queue.send("SECRET-BODY", ZERO), Err(error.clone()));
+            assert_eq!((queue.receive(ZERO), queue.delete(&job)), (Err(error.clone()), Err(error.clone())));
+            assert_eq!(queue.keep(&job, ZERO), Err(error));
+        }
+        let printed = format!("{queue:?} {job:?}");
+        assert!(!["SECRET", "token-", "PRIVATE", "MIIE"].iter().any(|secret| printed.contains(secret)), "{printed}");
+        // A delete that failed is no success.
+        stand.says.lock().unwrap().take();
+        queue.send("pay", ZERO).unwrap();
+        let result = queue.work(&Recent::new(1), |_| {
+            stand.say(503, "");
+            Ok(())
+        });
+        assert_eq!((result, stand.count()), (Err(Error::Service(503, String::new())), 1));
+        stand.say(200, &" ".repeat(11 * 1024 * 1024));
+        assert!(matches!(queue.receive(ZERO), Err(Error::Connection(client::Error::TooLarge(_)))));
+    }
+
+    fn another_machine_is_asked_over_https_only(queue, _stand) {
+        assert!(format!("{queue:?}").contains("http://127.0.0.1:"));
+        assert!(Q::at_address("https://queue.example").is_ok() && Q::at_address("https://queue.example/").is_ok());
+        for bad in ["http://queue.example", "http://169.254.169.254", "https://queue.example/path", "https://queue.example?a", "https://queue.example#a", "https://queue.example/#", "queue.example", ""] {
+            assert!(matches!(Q::at_address(bad), Err(Error::BadQueue(_))), "{bad}");
+        }
+    }
+}
+
+// ---- what only some do ----
+
+#[test]
+fn a_service_that_does_not_wait_is_asked_again() {
+    fn one<Q: Cloud>(queue: &Q, stand: &Stand) {
+        stand.ticks.store(true, SeqCst);
+        stand.put("b", 2);
+        assert_eq!((queue.receive(ZERO), stand.requests().len()), (Ok(None), 1));
+        // One look, a second, and the look that finds it. However slow this machine is, twenty seconds are enough for two.
+        let start = std::time::Instant::now();
+        assert_eq!(queue.receive(secs(20)).unwrap().unwrap().body, "b");
+        assert!(start.elapsed() >= secs(1));
+        assert_eq!(stand.now.load(SeqCst), 3);
+    }
+    with(one::<pubsub::Queue>);
+    with(one::<azure::Queue>);
+}
+
+#[test]
+fn the_looks_for_a_job_are_a_second_apart_and_end_with_the_time() {
+    let looks = |wait: Duration, found: Option<u64>| {
+        let (clock, looks) = (Cell::new(ZERO), RefCell::new(Vec::new()));
+        let ask = || {
+            looks.borrow_mut().push(clock.get().as_millis());
+            Ok((found == Some(clock.get().as_secs())).then_some("b"))
+        };
+        let job = until_by(wait, ask, || clock.get(), |time| clock.set(clock.get() + time)).unwrap();
+        (job, looks.take())
+    };
+    assert_eq!(looks(ZERO, None), (None, vec![0]));
+    assert_eq!(looks(Duration::from_millis(2300), None), (None, vec![0, 1000, 2000, 2300]));
+    assert_eq!(looks(secs(20), Some(2)), (Some("b"), vec![0, 1000, 2000]));
+}
+
+#[test]
+fn a_token_that_is_refused_is_replaced_once() {
+    fn one<Q: Cloud>(queue: &Q, stand: &Stand) {
+        let used = || {
+            let all: Vec<String> = stand.asked.lock().unwrap().drain(..).map(|asked| between(&asked.head, "authorization:Bearer ", "\n").to_string()).collect();
+            all.join(" ")
+        };
+        queue.send("a", ZERO).unwrap();
+        queue.send("b", ZERO).unwrap();
+        assert_eq!(used(), "token-1 token-1");
+        stand.first_token.store(2, SeqCst);
+        queue.send("c", ZERO).unwrap();
+        assert_eq!((used().as_str(), stand.count()), ("token-1 token-2", 3));
+        stand.first_token.store(9, SeqCst);
+        assert_eq!(queue.send("d", ZERO), Err(Error::Service(401, String::new())));
+        assert_eq!(used(), "token-2 token-3");
+    }
+    with(one::<pubsub::Queue>);
+    with(one::<azure::Queue>);
+    // No token, no request.
+    let none = || Arc::new(Tokens::new(|| Err(google_storage::Error::NoToken("no identity".to_string()))));
+    let queue = azure::Queue::new("shop1", "mail", none(), roots()).unwrap().at("http://127.0.0.1:1").unwrap();
+    assert!(matches!(queue.send("b", ZERO), Err(Error::Token(why)) if why.contains("no identity")));
+}
+
+// ---- Google Cloud ----
+
+#[test]
+fn pubsub_asks_for_what_was_meant() {
+    with(|queue: &pubsub::Queue, stand| {
+        queue.send("b", ZERO).unwrap();
+        let job = queue.receive(ZERO).unwrap().unwrap();
+        queue.delete(&job).unwrap();
+        let (topic, subscription) = ("POST /v1/projects/shop-1/topics/mail", "POST /v1/projects/shop-1/subscriptions/mail-app");
+        let receipt = job.receipt.lock().clone();
+        assert_eq!(stand.requests(), [
+            format!(r#"{topic}:publish {{"messages":[{{"data":"Yg=="}}]}}"#),
+            format!(r#"{subscription}:pull {{"maxMessages":1}}"#),
+            format!(r#"{subscription}:modifyAckDeadline {{"ackIds":["{receipt}"],"ackDeadlineSeconds":300}}"#),
+            format!(r#"{subscription}:acknowledge {{"ackIds":["{receipt}"]}}"#),
+        ]);
+        for (body, delay) in [("", ZERO), (&"b".repeat(pubsub::MAX_BODY + 1), ZERO), ("b", Duration::from_nanos(1))] {
+            assert!(matches!(queue.send(body, delay), Err(Error::BadJob(_))), "{}", body.len());
+        }
+        assert!(stand.requests().is_empty());
+        queue.send(&"b".repeat(pubsub::MAX_BODY), ZERO).unwrap();
+        assert_eq!(queue.receive(ZERO).unwrap().unwrap().body.len(), pubsub::MAX_BODY);
+    });
+    for (project, topic, subscription) in [("", "mail", "app"), ("a/b", "mail", "app"), ("shop", "ma", "app"), ("shop", "mail/x", "app"), ("shop", "mail", "app?x"), ("shop", "..", "app"), ("shop", "mail", "-app"), ("..", "mail", "app")] {
+        assert!(matches!(pubsub::Queue::new(project, topic, subscription, tokens(), roots()), Err(Error::BadQueue(_))), "{project} {topic} {subscription}");
+    }
+    let queue = pubsub::Queue::new("example.com:shop", "mail", "app", tokens(), roots()).unwrap();
+    assert!(format!("{queue:?}").contains(r#""https://pubsub.googleapis.com""#));
+}
+
+#[test]
+fn pubsub_refuses_an_answer_that_cannot_be_read() {
+    with(|queue: &pubsub::Queue, stand| {
+        let good = pulled(&kept("b"));
+        for bad in ["", "[]", r#"{"receivedMessages":{}}"#, &good.replace("}]}", "},{}]}"), &good.replace("messageId", "m"), &good.replace("ackId", "a"), &good.replace("Yg==", "Y"), &good.replace("Yg==", "/w==")] {
+            assert_ne!(bad, good);
+            stand.say(200, bad);
+            assert_eq!(queue.receive(ZERO), Err(Error::Unreadable), "{bad}");
+        }
+        for bad in ["{}", r#"{"messageIds":[]}"#, r#"{"messageIds":["1","2"]}"#, r#"{"messageIds":[1]}"#] {
+            stand.say(200, bad);
+            assert_eq!(queue.send("b", ZERO), Err(Error::Unreadable), "{bad}");
+        }
+        // A subscription that does not count.
+        for uncounted in [good.replace(r#","deliveryAttempt":1"#, ""), good.replace(r#"Attempt":1"#, r#"Attempt":0"#)] {
+            assert_ne!(uncounted, good);
+            stand.say(200, &uncounted);
+            assert_eq!(queue.receive(ZERO).unwrap().unwrap().tries, 1);
+        }
+        stand.say(200, r#"{"receivedMessages":[]}"#);
+        assert_eq!(queue.receive(ZERO), Ok(None));
+    });
+}
+
+fn kept(body: &str) -> Kept {
+    Kept { id: "7".to_string(), body: body.to_string(), tries: 1, from: 0, receipt: "r".to_string() }
+}
+
+// ---- Azure ----
+
+#[test]
+fn azure_asks_for_what_was_meant() {
+    with(|queue: &azure::Queue, stand| {
+        let id = queue.send("b", Duration::from_millis(1500)).unwrap();
+        stand.now.store(2, SeqCst);
+        let job = queue.receive(ZERO).unwrap().unwrap();
+        let receipts = [0, 1].map(|_| {
+            let receipt = job.receipt.lock().replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
+            queue.keep(&job, secs(5)).unwrap();
+            receipt
+        });
+        let last = job.receipt.lock().replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
+        queue.delete(&job).unwrap();
+        let body = "<QueueMessage><MessageText>Yg==</MessageText></QueueMessage>";
+        assert_eq!(stand.requests(), [
+            format!("POST /mail/messages?visibilitytimeout=2 {body}"),
+            "GET /mail/messages?numofmessages=1&visibilitytimeout=300 ".to_string(),
+            format!("PUT /mail/messages/{id}?popreceipt={}&visibilitytimeout=5 {body}", receipts[0]),
+            format!("PUT /mail/messages/{id}?popreceipt={}&visibilitytimeout=5 {body}", receipts[1]),
+            format!("DELETE /mail/messages/{id}?popreceipt={last} "),
+        ]);
+        // The queue gave it to another machine meanwhile, or it is gone.
+        assert_eq!(queue.delete(&job), Err(Error::Service(404, "MessageNotFound".to_string())));
+        stand.requests();
+        let six_days = secs(6 * 24 * 3600);
+        for (body, delay) in [("", ZERO), (&"b".repeat(azure::MAX_BODY + 1), ZERO), ("b", six_days + Duration::from_nanos(1))] {
+            assert!(matches!(queue.send(body, delay), Err(Error::BadJob(_))), "{}", body.len());
+        }
+        assert!(stand.requests().is_empty());
+        queue.send(&"b".repeat(azure::MAX_BODY), six_days).unwrap();
+        // 64 KiB is what the service takes.
+        assert_eq!(between(&stand.requests()[0], "<MessageText>", "</MessageText>").len(), 64 * 1024);
+        stand.now.fetch_add(six_days.as_secs(), SeqCst);
+        assert_eq!(queue.receive(ZERO).unwrap().unwrap().body.len(), azure::MAX_BODY);
+    });
+    for (account, name) in [("ab", "mail"), ("shop.example", "mail"), ("shop/", "mail"), ("shop1", "ma"), ("shop1", "mail/x"), ("shop1", "mail?x"), ("shop1", "-mail")] {
+        assert!(matches!(azure::Queue::new(account, name, tokens(), roots()), Err(Error::BadQueue(_))), "{account} {name}");
+    }
+    let queue = azure::Queue::new("shop1", "mail-1", tokens(), roots()).unwrap();
+    assert!(format!("{queue:?}").contains(r#""https://shop1.queue.core.windows.net""#));
+}
+
+#[test]
+fn azure_hides_no_job_until_after_it_is_dropped() {
+    with(|queue: &azure::Queue, stand| {
+        stand.drops.store(100, SeqCst);
+        queue.send("b", ZERO).unwrap();
+        let job = queue.receive(ZERO).unwrap().unwrap();
+        let hidden = || stand.jobs.lock().unwrap()[0].from;
+        queue.keep(&job, secs(3600)).unwrap();
+        assert!(hidden() < 100);
+        queue.give_back(&job, secs(5)).unwrap();
+        assert_eq!(hidden(), 5);
+        // It is over already.
+        let late = Job { ends: Some(now() - 9), ..job };
+        queue.keep(&late, secs(3600)).unwrap();
+        assert_eq!(hidden(), 0);
+    });
+}
+
+#[test]
+fn a_failed_job_tells_the_shorter_wait_that_azure_was_told() {
+    with(|queue: &azure::Queue, stand| {
+        // Dropped before the wait after a first failure is over.
+        stand.drops.store(8, SeqCst);
+        queue.send("b", ZERO).unwrap();
+        let failed = queue.work(ZERO, &Recent::new(10), |_| Err("no disk".to_string()));
+        let hidden = stand.jobs.lock().unwrap()[0].from;
+        assert!(hidden < 8);
+        assert_eq!(failed, Ok(Some(Outcome::Failed("no disk".to_string(), secs(hidden)))));
+    });
+}
+
+#[test]
+fn azure_refuses_an_answer_that_cannot_be_read() {
+    with(|queue: &azure::Queue, stand| {
+        let good = listed(&kept("b"), 100);
+        let another = good.replace("</QueueMessagesList>", "<QueueMessage><MessageId>8</MessageId></QueueMessage></QueueMessagesList>");
+        for bad in ["", "{}", "<QueueMessage></QueueMessage>", &another, &good.replace("MessageId", "M"), &good.replace("PopReceipt", "P"), &good.replace("ExpirationTime", "E"), &good.replace(" GMT</Exp", "</Exp"), &good.replace("Yg==", "Y"), &good.replace("Yg==", "/w=="), &good.replace(">7<", ">&#55;<"), &good.replace(">1<", ">x<"), &good.replace(">r</PopReceipt>", ">r")] {
+            assert_ne!(bad, good);
+            stand.say(200, bad);
+            assert_eq!(queue.receive(ZERO), Err(Error::Unreadable), "{bad}");
+        }
+        stand.say(201, "");
+        assert_eq!(queue.send("b", ZERO), Err(Error::Unreadable));
+        // Without the new receipt the job could not be deleted.
+        let job = Job { id: "7".into(), body: "b".into(), tries: 1, receipt: "r".into(), ends: None };
+        assert_eq!((queue.keep(&job, ZERO), job.receipt.lock().as_str()), (Err(Error::Unreadable), "r"));
+    });
+}
+
+/// Answers one request to the metadata service. Gives the result, the request, and what the tokens print.
+fn metadata(status: u16, body: &str) -> (Result<String, String>, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tokens = azure::tokens_from_metadata(&format!("http://{}", listener.local_addr().unwrap()));
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (mut head, mut byte) = (Vec::new(), [0]);
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            String::from_utf8(head).unwrap()
+        });
+        let token = tokens.get().map(|token| token.header()).map_err(|error| error.to_string());
+        assert!(!format!("{tokens:?}").contains("SECRET"));
+        (token, asked.join().unwrap())
+    })
+}
+
+#[test]
+fn azure_reads_the_token_of_the_machine() {
+    // The example of the documentation, shortened.
+    let good = r#"{"access_token":"SECRET","refresh_token":"","expires_in":"3599","expires_on":"1506484173","resource":"https://storage.azure.com/","token_type":"Bearer"}"#;
+    let (token, asked) = metadata(200, good);
+    assert_eq!(token, Ok("Bearer SECRET".to_string()));
+    assert!(asked.starts_with("GET /metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F HTTP/1.1\r\n"), "{asked}");
+    assert!(asked.to_ascii_lowercase().contains("\r\nmetadata: true\r\n"), "{asked}");
+    for (status, body) in [(200, good.replace("access_token", "a")), (200, good.replace("\"3599\"", "\"soon\"")), (200, good.replace("SECRET", "SECRET\\n")), (200, String::new()), (400, good.to_string())] {
+        let why = metadata(status, &body).0.unwrap_err();
+        assert!(why.contains("metadata service") && !why.contains("SECRET"), "{why}");
+    }
+}
+
+// ---- Oracle Cloud ----
+
+#[test]
+fn oracle_asks_for_what_was_meant() {
+    with(|queue: &oracle::Queue, stand| {
+        queue.send("b", ZERO).unwrap();
+        let job = queue.receive(Duration::from_millis(1500)).unwrap().unwrap();
+        queue.receive(secs(60)).unwrap();
+        queue.keep(&job, secs(5)).unwrap();
+        queue.delete(&job).unwrap();
+        let receipt = job.receipt.lock().replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
+        let path = "/20210201/queues/ocid1.queue.oc1.iad.example/messages";
+        assert_eq!(stand.requests(), [
+            format!(r#"POST {path} {{"messages":[{{"content":"b"}}]}}"#),
+            format!("GET {path}?visibilityInSeconds=300&timeoutInSeconds=2&limit=1 "),
+            format!("GET {path}?visibilityInSeconds=300&timeoutInSeconds=30&limit=1 "),
+            format!(r#"PUT {path}/{receipt} {{"visibilityInSeconds":5}}"#),
+            format!("DELETE {path}/{receipt} "),
+        ]);
+        for (body, delay) in [("", ZERO), (&"b".repeat(oracle::MAX_BODY + 1), ZERO), ("b", Duration::from_nanos(1))] {
+            assert!(matches!(queue.send(body, delay), Err(Error::BadJob(_))), "{}", body.len());
+        }
+        assert!(stand.requests().is_empty());
+        queue.send(&"\u{1}".repeat(oracle::MAX_BODY), ZERO).unwrap();
+        assert_eq!(queue.receive(ZERO).unwrap().unwrap().body.len(), oracle::MAX_BODY);
+    });
+    let signer = oracle::Signer::new("t/u/f", ORACLE_KEY).unwrap();
+    for bad in ["", "ocid1/x", "ocid1?x", ".."] {
+        assert!(matches!(oracle::Queue::new("https://queue.example", bad, signer.clone(), roots()), Err(Error::BadQueue(_))), "{bad}");
+    }
+}
+
+#[test]
+fn oracle_refuses_an_answer_that_cannot_be_read() {
+    with(|queue: &oracle::Queue, stand| {
+        let good = given(&kept("b"));
+        let two = good.replace("}]}", r#"},{"id":8}]}"#);
+        for bad in ["", "[]", "{}", r#"{"messages":{}}"#, &two, &good.replace(r#""id":7"#, r#""id":"7""#), &good.replace(r#""id":7"#, r#""x":7"#), &good.replace(r#""id":7"#, r#""id":7,"x":{"id":8}"#), &good.replace("content", "c"), &good.replace("receipt", "r"), &good.replace("deliveryCount", "d"), &good.replace(r#"Count":1"#, r#"Count":"1""#)] {
+            assert_ne!(bad, good);
+            stand.say(200, bad);
+            assert_eq!(queue.receive(ZERO), Err(Error::Unreadable), "{bad}");
+        }
+        for bad in ["", r#"{"messages":[]}"#, r#"{"messages":[{"id":1},{"id":2}]}"#, r#"{"messages":[{}]}"#] {
+            stand.say(200, bad);
+            assert_eq!(queue.send("b", ZERO), Err(Error::Unreadable), "{bad}");
+        }
+        // White space, and members with texts that look like the name.
+        stand.say(200, r#"{ "messages" : [ { "x" : "id", "id" : 9223372036854775807 , "content" : "\"id\":1", "receipt" : "r", "deliveryCount" : 2 } ] }"#);
+        let job = queue.receive(ZERO).unwrap().unwrap();
+        assert_eq!((job.id.as_str(), job.body.as_str(), job.tries), ("9223372036854775807", r#""id":1"#, 2));
+    });
+}
+
+/// A key made for the tests of `tls::pem` with OpenSSL. It is not secret.
+const ORACLE_KEY: &str = "\
+-----BEGIN PRIVATE\x20KEY-----\n\
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCp39MwS25KGlh5\n\
+9okUgBd5d1gT4U45roWJGjbaMygri+spQHXJGsCfJxfQ5up9/kiIF5CBtBGN/t7n\n\
+ps5NZfFFO0Q3NbUv5AzG1COxk6q/8lirC9MVPP8LfK27COFaRQHein2rn1rBq/EA\n\
+LQaT5pOiXq/firtfyYYEQcWSg0SxTVzvhLcq4CTAbt6m5wEUVV3hDlsFKLLXOf9x\n\
+4jol7MLH7ygOQiMnhisFa2ay8JZT3kRw39bQ4+g0u2u+J/bhbDtavH/O9FN3s0ZC\n\
+34HiyRJB6WlG4JZgnk36y/Ua0k7PizUGve+Qs2sIHwR5FiKKjKAdTztmQ3wCmNTN\n\
+XotX0iBPAgMBAAECggEALYd01ePRqoDHJ+EgumLeZ8rJy4I+cg1JcwaYnwDJCmrU\n\
+21iQeRb3e3CB3JaXUK9/hyIxs+GsNs+RtKqrbmkdMj4BOX7mkfBgUEX5TxXR1OJC\n\
+S42+xFl1zgFbmt51b7lBGAEsT3xFWdUYocBvm+JXvVP9dT98mt6rUabDKlKObapq\n\
+vb1jz5cagT8AY9v5xVTBo9JwQBxTHyS/irAC175p+HxnQZcTlwjNCZZun9suuoud\n\
+8Vn8NdxasCLmXD+QvJrQ4+3zy233/Iq3zUQ3/dQskHWi7L6qz4DOp4gEDr2cft4E\n\
+PglTxxVn1+ozqGgEa9dGH1YI54DVipdR3SeHEYIL6QKBgQDtY5tw6w0dU+D7nh2S\n\
+tTlSpvxozZItBJxfmYh1gpclPtA9X3Ymcj4zs5ZY2vML5MjJX54Kml7jRbYO2fT9\n\
+nwWyVvCz1IHWlubj2FhnW2Ks86EiMThIivpfhPp5x/hOMeTc82pRH3V9CPJJSR//\n\
+yrC+Y6Gp832Q4Mmlwd21xTaRBQKBgQC3MTKxQU/qfRp6KKBsj1BpBP0lutKJcebS\n\
+Ygb9/fRdQ4l1qiwAO8hslHWwwKjXFbkWFOMZcfXj6lk7RBmZi+umokBs6xMbS3kW\n\
+JfgjoyH6QwricUr5z3djw9NS+Hc6XgoavthK8H0YqoLbl4+xzLQUWRdF5rO24GL9\n\
+t9ccl+k8QwKBgQCLCA5uyMtKhOi8lTM+zDLBbJliDBvzj8LB3trj79Lz9mDhwPoi\n\
+tEAn6aNBcSJtsdXC0uRt01GFjDt/YTmyHKOqem7I88oDUyfxA7Fq/0PAhYO20drj\n\
+6bmPngNQtcSAj4o5ubpnvqQB0e6M6235Us3HA/UX40qEQpL3KJ7gKZu2vQKBgQCN\n\
+Yu5B+iuIyjdmMvbl8pJYC56pwQ//PqaslzXYUGmKlbaA1u8Q2xMsIkTXP0rQfhaU\n\
+oVhJajgiSNvHrx6m8GPW/wEET0Y22cBBxNpH/v8ZXScIb/Iy7dmyaRAvyE6VAMGB\n\
+tOvQot2Z7PgELWydCGWwErawn4byzSn5sirXCbPcawKBgH+sKoR5QFcaZAj+6Sim\n\
+MhRfgMU3JP39NW8B+dcTS1AeZMIKSHXLNzIgkGk6iVzxran3z+zV3qGaBBUOqx56\n\
+EZzUpRUf5IFuR8/dJ1eiTTbGdZMId0pkbZaSBuBinyqHLrlqQqb5mkOH8QL8dvJ7\n\
+2JZaCKw5LvQVw3XDv2Gz9aFA\n\
+-----END PRIVATE\x20KEY-----\n";

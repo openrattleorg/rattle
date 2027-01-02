@@ -1,0 +1,175 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When decryption gives the message back: if each coefficient of the noise is between -832 and 831. How likely that is,
+-- these proofs don't say. The bound is exact: with 832, a bit that is 1 comes back as 0 (`one_more_is_too_much`).
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Algebra.Field.ZMod.ZMod use field
+from mathlib.Algebra.Group.Basic use sub-eq-zero
+from mathlib.Algebra.Polynomial.Basic use ◌[X], 𝐂◌
+from mathlib.Algebra.Polynomial.Basic.Polynomial use C_1, X, coeff, coeff-zero
+from mathlib.Algebra.Polynomial.Coeff.Polynomial use coeff-C-mul-X-pow, coeff-add
+from mathlib.Algebra.Polynomial.Degree.Defs.Polynomial use degree, degree-lt_iff_coeff-zero
+from mathlib.Algebra.Polynomial.Degree.Domain.Polynomial use eq-zero_of_dvd_of_degree-lt
+from mathlib.Algebra.Polynomial.Degree.Operations.Polynomial use degree-X-pow-add-C
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Core.Core use ite-eq_left, ite-eq_right
+from mathlib.Data.Nat.Prime.Defs.Nat use Prime, Primeᵖ
+from mathlib.Data.ZMod.Basic.ZMod use val, val-nat_cast
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use in_eq, out_eq, 𝟘, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^ₙ◌, ◌^◌, ◌≡ᵖ◌, ◌≡◌, ⟦◌⟧
+from mathlib.RingTheory.AdjoinRoot.AdjoinRoot use mk-eq-zero
+from mathlib.Solve.Omega use nat_arith
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from mathlib.SolverAdapter.Steps.Numbers use by_prime
+from package.mlkem.Encryption use Vector, noise, plain_minus, received_w, what_is_received
+from package.mlkem.Fips203 use Array
+from package.mlkem.Hats use plain, plain_adds
+from package.mlkem.Product use modulus, polynomial, total, total_is
+from package.mlkem.Tables use Z_q, opposite, plus, q
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+mod Fact where
+  pub from mathlib.Basic.Logic.Basic.Fact use mk
+
+-- ---- From the ring to each coefficient
+
+instance pub q_prime : Fact (Primeᵖ q)
+q_prime = Fact.mk let p : Prime q = by_prime refl in p
+
+mod _ (f : Array Z_q) where
+  term : ℕ → Z_q [X]
+  term i = 𝐂 (f i) * X ^ i
+
+  of_another : (n m : ℕ) → ¬ (m ≡ n) → ⟦ coeff (term n) ⟧ m ≡ 𝟘
+  unfolding term
+  of_another n m other =
+      coeff-C-mul-X-pow (f n) n m
+      ∙ ite-eq_right {c = m ≡ᵖ n} (λ e. other (out_eq e)) {t = f n} {e = 𝟘}
+
+  of_its_own : (n m : ℕ) → m ≡ n → ⟦ coeff (term n) ⟧ m ≡ f m
+  unfolding term
+  of_its_own n m same =
+      coeff-C-mul-X-pow (f n) n m
+      ∙ ite-eq_left {c = m ≡ᵖ n} (in_eq same) {t = f n} {e = 𝟘}
+      ∙ ap f (sym same)
+
+  beyond : (n m : ℕ) → n N.≤ m → ⟦ coeff (total n term) ⟧ m ≡ 𝟘
+  unfolding total
+  beyond zero m _ = coeff-zero m
+  beyond (suc n) m late =
+      coeff-add (total n term) (term n) m
+      ∙ ap₂ ◌+◌ (beyond n m (omega only late)) (of_another n m λ e. absurd (omega only (e, late)))
+      ∙ nothing_more
+    where
+      nothing_more : 𝟘 {α = Z_q} + 𝟘 ≡ 𝟘
+      nothing_more = by_ring (reify terms) tt
+
+  within : (n m : ℕ) → m N.< n → ⟦ coeff (total n term) ⟧ m ≡ f m
+  unfolding total
+  within zero m early = absurd (omega only early)
+  within (suc n) m early = elim last [
+    | inl before ↦
+        coeff-add (total n term) (term n) m
+        ∙ ap₂ ◌+◌ (within n m before) (of_another n m λ e. absurd (omega only (e, before)))
+        ∙ let e : f m + 𝟘 ≡ f m = by_ring (reify terms) tt in e
+    | inr same ↦
+        coeff-add (total n term) (term n) m
+        ∙ ap₂ ◌+◌ (beyond n m (omega only same)) (of_its_own n m same)
+        ∙ let e : 𝟘 + f m ≡ f m = by_ring (reify terms) tt in e
+  ]
+    where
+      last : (m N.< n) ⊎ (m ≡ n)
+      last = omega only early
+
+-- Two arrays that stand for one element of the ring have the same 256 coefficients.
+only_one : (f g : Array Z_q) → plain f ≡ plain g → (j : ℕ) → j N.< 256 → f j ≡ g j
+unfolding polynomial term modulus
+only_one f g same j small =
+    let h : Array Z_q = λ j. f j - g j in
+    let p = polynomial h in
+    let is_total : p ≡ total 256 (term h) = total_is 256 (term h) in
+    let goes : plain h ≡ 𝟘 = plain_minus f g ∙ sub-eq-zero.1 same in
+    let short : degree p < ℕ↑ 256 =
+      (degree-lt_iff_coeff-zero p 256).1
+        λ m late. ap (λ t. ⟦ coeff t ⟧ m) is_total ∙ beyond h 256 m (omega nat_arith) in
+    let nothing : p ≡ 𝟘 =
+      eq-zero_of_dvd_of_degree-lt (mk-eq-zero.0 goes)
+        (subst (λ d. degree p < d) (sym long) short) in
+    sub-eq-zero.0
+      (sym (within h 256 j small) ∙ ap (λ t. ⟦ coeff t ⟧ j) (sym is_total ∙ nothing) ∙ coeff-zero j)
+  where
+    long : degree modulus ≡ ℕ↑ 256
+    long =
+        ap (λ t. degree (X ^ₙ 256 + t)) (sym C_1) ∙ degree-X-pow-add-C {n = 256} (omega nat_arith) 𝟙
+
+-- ---- One bit
+
+-- Compress₁ of FIPS 203: 2x / q, rounded to the nearest number, modulo 2. There are no ties, since q is odd.
+unfoldable pub compress₁ : Z_q → ℕ
+compress₁ x = (2 N.* val x N.+ 1664) N./ 3329 N.% 2
+
+-- Decompress₁: q / 2 times the bit, rounded, with ties up.
+unfoldable pub decompress₁ : ℕ → Z_q
+decompress₁ bit = ℕ↑ (1665 N.* bit)
+
+-- Between -832 and 831.
+abbrev pub IsSmall : Z_q → Type 0
+IsSmall x = ((a : ℕ) × (a N.≤ 831) × (x ≡ ℕ↑ a)) ⊎ ((a : ℕ) × (a N.≤ 832) × (x ≡ - ℕ↑ a))
+
+value_of : (n : ℕ) → val {n = q} (ℕ↑ n) ≡ n N.% q
+value_of n = val-nat_cast q n ∙ simp nat_arith
+
+pub bit_comes_back :
+    (bit : ℕ) → bit N.≤ 1 → (x : Z_q) → IsSmall x → compress₁ (decompress₁ bit + x) ≡ bit
+unfolding compress₁ decompress₁
+bit_comes_back bit is_bit x (inl (a, small, is)) =
+    ap compress₁ (ap (λ t. ℕ↑ (1665 N.* bit) + t) is ∙ sym (plus q (1665 N.* bit) a))
+    ∙ ap (λ v. (2 N.* v N.+ 1664) N./ 3329 N.% 2) (value_of (1665 N.* bit N.+ a))
+    ∙ omega only (is_bit, small)
+bit_comes_back bit is_bit x (inr (a, small, is)) =
+    ap compress₁ (
+      ap (λ t. ℕ↑ (1665 N.* bit) + t) (is ∙ sym (opposite q a (omega only small)))
+      ∙ sym (plus q (1665 N.* bit) (q N.- a)))
+    ∙ ap (λ v. (2 N.* v N.+ 1664) N./ 3329 N.% 2) (value_of (1665 N.* bit N.+ (q N.- a)))
+    ∙ omega only (is_bit, small)
+
+-- The bound is exact.
+pub one_more_is_too_much : compress₁ (decompress₁ 1 + ℕ↑ 832) ≡ 0
+unfolding compress₁ decompress₁
+one_more_is_too_much =
+    ap compress₁ (sym (plus q 1665 832))
+    ∙ ap (λ v. (2 N.* v N.+ 1664) N./ 3329 N.% 2) (value_of (1665 N.+ 832))
+
+-- ---- The message
+
+-- Whatever was sent and received, some array stands for the noise.
+pub the_noise_is_an_array :
+    (k : ℕ) (Â : (row column : ℕ) → Array Z_q) (s e y e₁ : Vector) (e₂ μ : Array Z_q) (u' : Vector)
+    (v' : Array Z_q)
+    → (n : Array Z_q) × (plain n ≡ noise k Â s e y e₁ e₂ μ u' v')
+the_noise_is_an_array k Â s e y e₁ e₂ μ u' v' = (λ j. received_w k s u' v' j - μ j,
+    plain_minus (received_w k s u' v') μ
+      ∙ ap (λ t. t - plain μ) (what_is_received k Â s e y e₁ e₂ μ u' v')
+      ∙ by_ring (reify terms) tt)
+
+-- `n` is the noise as 256 coefficients: the array that stands for `noise`, and there is only one (`only_one`).
+pub the_message_comes_back :
+    (k : ℕ) (Â : (row column : ℕ) → Array Z_q) (s e y e₁ : Vector) (e₂ : Array Z_q) (u' : Vector)
+    (v' : Array Z_q) (bits : ℕ → ℕ) (n : Array Z_q)
+    → ((j : ℕ) → bits j N.≤ 1)
+    → plain n ≡ noise k Â s e y e₁ e₂ (λ j. decompress₁ (bits j)) u' v'
+    → ((j : ℕ) → j N.< 256 → IsSmall (n j))
+    → (j : ℕ) → j N.< 256
+    → compress₁ (received_w k s u' v' j) ≡ bits j
+the_message_comes_back k Â s e y e₁ e₂ u' v' bits n are_bits is_noise small j within =
+    let μ : Array Z_q = λ j. decompress₁ (bits j) in
+    ap compress₁ (
+      only_one (received_w k s u' v') (λ j. μ j + n j)
+        (what_is_received k Â s e y e₁ e₂ μ u' v'
+          ∙ ap (λ t. plain μ + t) (sym is_noise)
+          ∙ sym (plain_adds μ n))
+        j within)
+    ∙ bit_comes_back (bits j) (are_bits j) (n j) (small j within)

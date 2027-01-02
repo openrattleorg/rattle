@@ -588,6 +588,10 @@ impl Writer {
             Node::Char(c) => self.literal(b"char", c.encode_utf8(&mut [0; 4]).as_bytes()),
             Node::Str(s) => self.literal(b"string", &g.terms.bytes(s)),
             Node::Ext(dims, family, faces) => {
+                // (the count is one number in the term and a node each in the bytes: asked before they are written)
+                if dims > 64 {
+                    m.will_hold_beside((dims as usize).saturating_mul(16));
+                }
                 let (family, faces) = (self.term(m, family), self.all(m, faces.as_flattened()));
                 let faces = self.node(tag::SYS, true, &faces);
                 let body = self.node(tag::EXTBODY, false, &[family, faces]);

@@ -1,0 +1,53 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::Error;
+
+/// Incrementally assembles one Kafka frame, retaining only bytes supplied so far.
+///
+/// After a framing error, discard the reader and the input stream.
+pub struct FrameReader {
+    max_bytes: usize,
+    prefix: [u8; 4],
+    prefix_len: usize,
+    length: Option<usize>,
+    body: Vec<u8>,
+}
+
+impl FrameReader {
+    /// Start a frame reader with a maximum payload size in bytes.
+    pub fn new(max_bytes: usize) -> Self {
+        Self { max_bytes, prefix: [0; 4], prefix_len: 0, length: None, body: Vec::new() }
+    }
+
+    /// Returns bytes consumed and, when complete, one payload without its prefix.
+    /// Pass any unconsumed input again to read the next frame.
+    pub fn push(&mut self, input: &[u8]) -> Result<(usize, Option<Vec<u8>>), Error> {
+        let mut consumed = 0;
+        if self.length.is_none() {
+            consumed = (4 - self.prefix_len).min(input.len());
+            let end = self.prefix_len + consumed;
+            self.prefix[self.prefix_len..end].copy_from_slice(&input[..consumed]);
+            self.prefix_len = end;
+            if end < 4 {
+                return Ok((consumed, None));
+            }
+            let length = usize::try_from(i32::from_be_bytes(self.prefix))
+                .map_err(|_: std::num::TryFromIntError| Error::InvalidLength)?;
+            if length > self.max_bytes {
+                return Err(Error::FrameLimit);
+            }
+            self.length = Some(length);
+        }
+        let length = self.length.ok_or(Error::InvalidLength)?;
+        let take = (length - self.body.len()).min(input.len() - consumed);
+        let end = consumed + take;
+        self.body.extend_from_slice(&input[consumed..end]);
+        if self.body.len() < length {
+            return Ok((end, None));
+        }
+        self.length = None;
+        self.prefix_len = 0;
+        Ok((end, Some(std::mem::take(&mut self.body))))
+    }
+}

@@ -1,0 +1,109 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps of a round on the planes, and what each does to the four states.
+
+from Prim.Native.Nat use bit_xor, ◌^◌, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.aes.crate.proofs.Blocks use pos-lt, block-get, block-len, ext16, unslice-get, unslice-len
+from Rattle.aes.crate.proofs.Mix use lane-lt, tb-lane
+from Rattle.aes.crate.proofs.Lane use lane-psub
+from Rattle.aes.crate.proofs.Planes use lane-eq
+from Rattle.gcm.specs use block, sbox, sub_bytes, xor_bytes
+from Rattle.aes.specs use pos, cps, lane, psub, pxk, pxk_from, unslice
+from native.Bits use bit_xor-lt-two-pow, test_bit, test_bit-bit_xor
+from native.Bool use leb
+from std.Bool use beq, false, not, true
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length, length-set
+from std.List use List, [], ◌∷◌
+from RattleGenerated.Prelude use Some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub pxk-len : (q k : List ℕ) (i : ℕ) → length (pxk_from q k i) ≡ length q
+pxk-len q k zero = refl
+pxk-len q k (suc i) = length-set (pxk_from q k i) i (bit_xor (get_or q i 0) (get_or k i 0)) ∙ pxk-len q k i
+
+pub pxk-get : (q k : List ℕ) (i n : ℕ) → i ≤ n → get_or (pxk_from q k i) n 0 ≡ get_or q n 0
+pxk-get q k zero n h = refl
+pxk-get q k (suc i) n h = get_or-set-ne (pxk_from q k i) i n (bit_xor (get_or q i 0) (get_or k i 0)) 0 (λ e. grind_qf only (e, h)) ∙ pxk-get q k i n (grind_qf only (h))
+
+pub pxk-done : (q k : List ℕ) (i n : ℕ) → length q ≡ 8 → n < i → i ≤ 8 → get_or (pxk_from q k i) n 0 ≡ bit_xor (get_or q n 0) (get_or k n 0)
+pxk-done q k zero n hl h1 h2 = grind_qf only (h1)
+pxk-done q k (suc i) n hl h1 h2 =
+    elim (leb (suc n) i) as (λ c. leb (suc n) i ≡ c → get_or (pxk_from q k (suc i)) n 0 ≡ bit_xor (get_or q n 0) (get_or k n 0))
+      [ true ↦ λ e. get_or-set-ne (pxk_from q k i) i n (bit_xor (get_or q i 0) (get_or k i 0)) 0 (λ e2. grind_qf only (e, e2)) ∙ pxk-done q k i n hl (grind_qf only (e)) (grind_qf only (h2))
+      | false ↦ λ e.
+          let veq : n ≡ i = grind_qf only (e, h1) in
+          ap (λ m. get_or (pxk_from q k (suc i)) m 0) veq
+          ∙ get_or-set_same (pxk_from q k i) i (bit_xor (get_or q i 0) (get_or k i 0)) 0 (grind_qf only (pxk-len q k i, hl, h2))
+          ∙ ap (λ m. bit_xor (get_or q m 0) (get_or k m 0)) (sym veq) ] refl
+
+pub lane-pxk : (q k : List ℕ) (j : ℕ) → length q ≡ 8 → length k ≡ 8 → j < 64 → lane (pxk q k) j ≡ bit_xor (lane q j) (lane k j)
+lane-pxk q k j hq hk hj =
+    lane-eq (pxk q k) j (bit_xor (lane q j) (lane k j)) (bit_xor-lt-two-pow 8 (lane q j) (lane k j) (grind_qf only (lane-lt q j)) (grind_qf only (lane-lt k j)))
+      (λ c hc.
+         ap (λ w. test_bit w j) (pxk-done q k 8 c hq hc omega)
+         ∙ test_bit-bit_xor (get_or q c 0) (get_or k c 0) j
+         ∙ sym (test_bit-bit_xor (lane q j) (lane k j) c ∙ ap₂ (λ x y. not (beq x y)) (tb-lane q j c hc) (tb-lane k j c hc)))
+
+-- ---- Lists of bytes
+
+pub xb-len : (a b : List ℕ) (n : ℕ) → length a ≡ n → length b ≡ n → length (xor_bytes a b) ≡ n
+xb-len [] [] n ha hb = ha
+xb-len [] (y ∷ ys) n ha hb = absurd (grind_qf only (ha, hb))
+xb-len (x ∷ xs) [] n ha hb = absurd (grind_qf only (ha, hb))
+xb-len (x ∷ xs) (y ∷ ys) n ha hb = ap suc (xb-len xs ys (n - 1) (grind_qf only (ha)) (grind_qf only (hb))) ∙ grind_qf only (ha)
+
+pub xb-get : (a b : List ℕ) (i : ℕ) → length a ≡ length b → i < length a → get_or (xor_bytes a b) i 0 ≡ bit_xor (get_or a i 0) (get_or b i 0)
+xb-get [] [] i h hi = absurd (grind_qf only (hi))
+xb-get [] (y ∷ ys) i h hi = absurd (grind_qf only (hi))
+xb-get (x ∷ xs) [] i h hi = absurd (grind_qf only (h))
+xb-get (x ∷ xs) (y ∷ ys) zero h hi = refl
+xb-get (x ∷ xs) (y ∷ ys) (suc i) h hi = xb-get xs ys i (grind_qf only (h)) (grind_qf only (hi))
+
+pub sb-len : (a : List ℕ) → length (sub_bytes a) ≡ length a
+sb-len [] = refl
+sb-len (x ∷ xs) = ap suc (sb-len xs)
+
+pub sb-get : (a : List ℕ) (i : ℕ) → i < length a → get_or (sub_bytes a) i 0 ≡ sbox (get_or a i 0)
+sb-get [] i hi = absurd (grind_qf only (hi))
+sb-get (x ∷ xs) zero hi = refl
+sb-get (x ∷ xs) (suc i) hi = sb-get xs i (grind_qf only (hi))
+
+-- ---- What the steps do to the four states
+
+pub pxk-block : (q k : List ℕ) (b : ℕ) → length q ≡ 8 → length k ≡ 8 → b < 4
+    → block (unslice (pxk q k)) b ≡ xor_bytes (block (unslice q) b) (block (unslice k) b)
+pxk-block q k b hq hk hb =
+    let l1 : length (block (unslice q) b) ≡ 16 = block-len (unslice q) b (grind_qf only (unslice-len q, hb)) in
+    let l2 : length (block (unslice k) b) ≡ 16 = block-len (unslice k) b (grind_qf only (unslice-len k, hb)) in
+    ext16 (block (unslice (pxk q k)) b) (xor_bytes (block (unslice q) b) (block (unslice k) b))
+      (block-len (unslice (pxk q k)) b (grind_qf only (unslice-len (pxk q k), hb)))
+      (xb-len (block (unslice q) b) (block (unslice k) b) 16 l1 l2)
+      (λ i hi.
+          block-get (unslice (pxk q k)) b i hi
+          ∙ unslice-get (pxk q k) (16 * b + i) (grind_qf only (hb, hi))
+          ∙ lane-pxk q k (pos (16 * b + i)) hq hk (pos-lt (16 * b + i) (grind_qf only (hb, hi)))
+          ∙ ap₂ bit_xor (sym (block-get (unslice q) b i hi ∙ unslice-get q (16 * b + i) (grind_qf only (hb, hi))))
+                        (sym (block-get (unslice k) b i hi ∙ unslice-get k (16 * b + i) (grind_qf only (hb, hi))))
+          ∙ sym (xb-get (block (unslice q) b) (block (unslice k) b) i (l1 ∙ sym l2) (grind_qf only (l1, hi))))
+
+pub cps-len : (c o : List ℕ) (n : ℕ) → length (cps c o n) ≡ length o
+cps-len c o zero = refl
+cps-len c o (suc n) = length-set (cps c o n) n (get_or c n 0) ∙ cps-len c o n
+
+pub psub-block : (q : List ℕ) (b : ℕ) → length q ≡ 8 → b < 4
+    → block (unslice (psub (2 ^ 64 - 1) q)) b ≡ sub_bytes (block (unslice q) b)
+psub-block q b hq hb =
+    let l1 : length (block (unslice q) b) ≡ 16 = block-len (unslice q) b (grind_qf only (unslice-len q, hb)) in
+    ext16 (block (unslice (psub (2 ^ 64 - 1) q)) b) (sub_bytes (block (unslice q) b))
+      (block-len (unslice (psub (2 ^ 64 - 1) q)) b (grind_qf only (unslice-len (psub (2 ^ 64 - 1) q), hb)))
+      (sb-len (block (unslice q) b) ∙ l1)
+      (λ i hi.
+          block-get (unslice (psub (2 ^ 64 - 1) q)) b i hi
+          ∙ unslice-get (psub (2 ^ 64 - 1) q) (16 * b + i) (grind_qf only (hb, hi))
+          ∙ lane-psub q (pos (16 * b + i)) hq (pos-lt (16 * b + i) (grind_qf only (hb, hi)))
+          ∙ ap sbox (sym (block-get (unslice q) b i hi ∙ unslice-get q (16 * b + i) (grind_qf only (hb, hi))))
+          ∙ sym (sb-get (block (unslice q) b) i (grind_qf only (l1, hi))))
+
+pub elem-or2 : (l : List (List ℕ)) (i : ℕ) (v : List ℕ) → i < length l → get_elem? l i ≡ Some v → get_or l i [] ≡ v
+elem-or2 l i v h e = grind_qf only (get_elem?-eq-get_or l [] h, e)

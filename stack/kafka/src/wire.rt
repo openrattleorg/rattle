@@ -1,0 +1,383 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Big-endian values, compact lengths and Kafka varints.
+
+use crate::Error;
+
+/// A reader over one bounded slice, with a shared allowance for nested entries.
+pub struct Reader<'a> {
+    rest: &'a [u8],
+    items_left: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// Read a borrowed byte slice with the given element allowance.
+    pub fn new(bytes: &'a [u8], elements: usize) -> Self {
+        Self { rest: bytes, items_left: elements }
+    }
+
+    /// Return the number of bytes left in the current slice.
+    pub fn remaining(&self) -> usize {
+        self.rest.len()
+    }
+
+    /// Require that the current slice has been consumed.
+    pub fn finish(&self) -> Result<(), Error> {
+        if self.rest.is_empty() { Ok(()) } else { Err(Error::TrailingBytes) }
+    }
+
+    /// Borrow exactly this many bytes and advance past them.
+    pub fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
+        if length > self.remaining() {
+            return Err(Error::Truncated);
+        }
+        let (bytes, rest) = self.rest.split_at(length);
+        self.rest = rest;
+        Ok(bytes)
+    }
+
+    /// Read a complete subslice and carry its element budget back on success.
+    pub(crate) fn within<T>(
+        &mut self,
+        bytes: &'a [u8],
+        read: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut nested = Self::new(bytes, self.items_left);
+        let value = read(&mut nested)?;
+        nested.finish()?;
+        self.items_left = nested.items_left;
+        Ok(value)
+    }
+
+    /// Read one unsigned byte.
+    pub fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.take(1)?[0])
+    }
+
+    /// Read one signed byte.
+    pub fn i8(&mut self) -> Result<i8, Error> {
+        Ok(self.u8()? as i8)
+    }
+
+    /// Read a big-endian signed 16-bit integer.
+    pub fn i16(&mut self) -> Result<i16, Error> {
+        let b = self.take(2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
+    }
+
+    /// Read a big-endian signed 32-bit integer.
+    pub fn i32(&mut self) -> Result<i32, Error> {
+        let b = self.take(4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Read a big-endian signed 64-bit integer.
+    pub fn i64(&mut self) -> Result<i64, Error> {
+        let b = self.take(8)?;
+        Ok(i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+
+    /// Read a boolean byte, treating any nonzero value as true.
+    pub fn boolean(&mut self) -> Result<bool, Error> {
+        Ok(self.u8()? != 0)
+    }
+
+    /// Read the 16 UUID octets in wire order.
+    pub fn uuid(&mut self) -> Result<[u8; 16], Error> {
+        let mut uuid = [0; 16];
+        uuid.copy_from_slice(self.take(16)?);
+        Ok(uuid)
+    }
+
+    /// Read a base-128 value bounded by the final byte's allowed bits.
+    fn unsigned(&mut self, last_index: u32, last_max: u8) -> Result<u64, Error> {
+        let mut value = 0u64;
+        for index in 0..last_index {
+            let byte = self.u8()?;
+            value |= u64::from(byte & 0x7f) << (7 * index);
+            if byte < 0x80 {
+                return Ok(value);
+            }
+        }
+        let last = self.u8()?;
+        if last > last_max {
+            return Err(Error::VarintOverflow);
+        }
+        Ok(value | (u64::from(last) << (7 * last_index)))
+    }
+
+    /// Read an unsigned 32-bit varint.
+    pub fn uvarint(&mut self) -> Result<u32, Error> {
+        Ok(self.unsigned(4, 15)? as u32)
+    }
+
+    /// Read a zigzag-encoded signed 32-bit varint.
+    pub fn varint(&mut self) -> Result<i32, Error> {
+        let bits = self.uvarint()?;
+        Ok(((bits >> 1) as i32) ^ -((bits & 1) as i32))
+    }
+
+    /// Read a zigzag-encoded signed 64-bit varint.
+    pub fn varlong(&mut self) -> Result<i64, Error> {
+        let bits = self.unsigned(9, 1)?;
+        Ok(((bits >> 1) as i64) ^ -((bits & 1) as i64))
+    }
+
+    /// Read the count plus one, where zero encodes null.
+    pub(crate) fn compact_length(&mut self) -> Result<Option<usize>, Error> {
+        let length = self.uvarint()?;
+        if length == 0 {
+            return Ok(None);
+        }
+        Ok(Some(usize::try_from(length - 1).map_err(|_: std::num::TryFromIntError| Error::LengthOverflow)?))
+    }
+
+    /// Borrow compact bytes, preserving null and empty values.
+    pub fn nullable_bytes(&mut self) -> Result<Option<&'a [u8]>, Error> {
+        match self.compact_length()? {
+            Some(length) => Ok(Some(self.take(length)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Borrow non-null compact bytes.
+    pub fn bytes(&mut self) -> Result<&'a [u8], Error> {
+        self.nullable_bytes()?.ok_or(Error::UnexpectedNull)
+    }
+
+    /// Borrow a compact UTF-8 string or null.
+    pub fn nullable_string(&mut self) -> Result<Option<&'a str>, Error> {
+        match self.nullable_bytes()? {
+            Some(bytes) => Ok(Some(utf8(bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Borrow a non-null compact UTF-8 string.
+    pub fn string(&mut self) -> Result<&'a str, Error> {
+        self.nullable_string()?.ok_or(Error::UnexpectedNull)
+    }
+
+    /// Charge a count before looping. Each entry consumes at least `min_bytes`.
+    pub(crate) fn count(&mut self, count: usize, min_bytes: usize) -> Result<(), Error> {
+        if count > self.items_left {
+            return Err(Error::ElementLimit);
+        }
+        if count > self.remaining() / min_bytes.max(1) {
+            return Err(Error::Truncated);
+        }
+        self.items_left -= count;
+        Ok(())
+    }
+
+    /// Read a nullable compact array using the element budget and minimum item size.
+    pub fn nullable_array<T>(
+        &mut self,
+        min_bytes: usize,
+        mut read: impl FnMut(&mut Self) -> Result<T, Error>,
+    ) -> Result<Option<Vec<T>>, Error> {
+        let Some(length) = self.compact_length()? else { return Ok(None) };
+        self.count(length, min_bytes)?;
+        let mut values = Vec::new();
+        for _ in 0..length {
+            values.push(read(self)?);
+        }
+        Ok(Some(values))
+    }
+
+    /// Read a non-null compact array with a lower byte bound per item.
+    pub fn array<T>(
+        &mut self,
+        min_bytes: usize,
+        read: impl FnMut(&mut Self) -> Result<T, Error>,
+    ) -> Result<Vec<T>, Error> {
+        self.nullable_array(min_bytes, read)?.ok_or(Error::UnexpectedNull)
+    }
+
+    /// Skip tags using their declared sizes, including tags on nested structs.
+    pub fn skip_tags(&mut self) -> Result<(), Error> {
+        let count = usize::try_from(self.uvarint()?).map_err(|_: std::num::TryFromIntError| Error::LengthOverflow)?;
+        self.count(count, 2)?;
+        for _ in 0..count {
+            self.uvarint()?;
+            let length = usize::try_from(self.uvarint()?).map_err(|_: std::num::TryFromIntError| Error::LengthOverflow)?;
+            self.take(length)?;
+        }
+        Ok(())
+    }
+}
+
+/// Validate a string without copying its bytes.
+pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, Error> {
+    std::str::from_utf8(bytes).map_err(|_: std::str::Utf8Error| Error::Utf8)
+}
+
+/// Writes to a byte buffer using the same encodings as `Reader`.
+#[derive(Default)]
+pub struct Writer {
+    pub(crate) data: Vec<u8>,
+}
+
+impl Writer {
+    /// Start an empty output buffer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the encoded bytes.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.data
+    }
+
+    /// Append bytes with no length prefix.
+    pub fn raw(&mut self, bytes: &[u8]) {
+        self.data.extend_from_slice(bytes);
+    }
+
+    /// Write one unsigned byte.
+    pub fn u8(&mut self, value: u8) {
+        self.data.push(value);
+    }
+
+    /// Write one signed byte.
+    pub fn i8(&mut self, value: i8) {
+        self.u8(value as u8);
+    }
+
+    /// Write a big-endian signed 16-bit integer.
+    pub fn i16(&mut self, value: i16) {
+        self.raw(&value.to_be_bytes());
+    }
+
+    /// Write a big-endian signed 32-bit integer.
+    pub fn i32(&mut self, value: i32) {
+        self.raw(&value.to_be_bytes());
+    }
+
+    /// Write a big-endian signed 64-bit integer.
+    pub fn i64(&mut self, value: i64) {
+        self.raw(&value.to_be_bytes());
+    }
+
+    /// Write a boolean as zero or one.
+    pub fn boolean(&mut self, value: bool) {
+        self.u8(u8::from(value));
+    }
+
+    /// Write the 16 UUID octets in wire order.
+    pub fn uuid(&mut self, value: &[u8; 16]) {
+        self.raw(value);
+    }
+
+    /// Write an unsigned base-128 integer.
+    fn unsigned(&mut self, mut value: u64) {
+        while value >= 0x80 {
+            self.u8(((value & 0x7f) as u8) | 0x80);
+            value >>= 7;
+        }
+        self.u8(value as u8);
+    }
+
+    /// Write an unsigned 32-bit varint.
+    pub fn uvarint(&mut self, value: u32) {
+        self.unsigned(u64::from(value));
+    }
+
+    /// Write a signed 32-bit varint using zigzag.
+    pub fn varint(&mut self, value: i32) {
+        self.uvarint(((value as u32) << 1) ^ ((value >> 31) as u32));
+    }
+
+    /// Write a signed 64-bit varint using zigzag.
+    pub fn varlong(&mut self, value: i64) {
+        self.unsigned(((value as u64) << 1) ^ ((value >> 63) as u64));
+    }
+
+    /// Write the checked count plus one.
+    pub(crate) fn compact_length(&mut self, len: usize) -> Result<(), Error> {
+        let len = u32::try_from(len).map_err(|_: std::num::TryFromIntError| Error::LengthOverflow)?;
+        self.uvarint(len.checked_add(1).ok_or(Error::LengthOverflow)?);
+        Ok(())
+    }
+
+    /// Write compact bytes or the null marker.
+    pub fn nullable_bytes(&mut self, value: Option<&[u8]>) -> Result<(), Error> {
+        match value {
+            Some(bytes) => self.bytes(bytes)?,
+            None => self.uvarint(0),
+        }
+        Ok(())
+    }
+
+    /// Write non-null compact bytes.
+    pub fn bytes(&mut self, value: &[u8]) -> Result<(), Error> {
+        self.compact_length(value.len())?;
+        self.raw(value);
+        Ok(())
+    }
+
+    /// Write a compact UTF-8 string or the null marker.
+    pub fn nullable_string(&mut self, value: Option<&str>) -> Result<(), Error> {
+        match value {
+            Some(text) => self.string(text)?,
+            None => self.uvarint(0),
+        }
+        Ok(())
+    }
+
+    /// Write a non-null compact UTF-8 string.
+    pub fn string(&mut self, value: &str) -> Result<(), Error> {
+        self.bytes(value.as_bytes())
+    }
+
+    /// Write a nullable compact array using the supplied item encoder.
+    pub fn nullable_array<T>(
+        &mut self,
+        values: Option<&[T]>,
+        write: impl FnMut(&mut Self, &T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        match values {
+            Some(items) => self.array(items, write)?,
+            None => self.uvarint(0),
+        }
+        Ok(())
+    }
+
+    /// Write a non-null compact array using the supplied item encoder.
+    pub fn array<T>(
+        &mut self,
+        values: &[T],
+        mut write: impl FnMut(&mut Self, &T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.compact_length(values.len())?;
+        for item in values {
+            write(self, item)?;
+        }
+        Ok(())
+    }
+
+    /// Write already encoded tag payloads. Tags must be unique and increasing.
+    pub fn tags(&mut self, fields: &[(u32, &[u8])]) -> Result<(), Error> {
+        let count = u32::try_from(fields.len()).map_err(|_: std::num::TryFromIntError| Error::LengthOverflow)?;
+        self.uvarint(count);
+        let mut previous = None;
+        for &(tag, bytes) in fields {
+            if let Some(before) = previous {
+                if tag <= before {
+                    return Err(Error::TagOrder);
+                }
+            }
+            previous = Some(tag);
+            self.uvarint(tag);
+            self.uvarint(u32::try_from(bytes.len()).map_err(|_: std::num::TryFromIntError| Error::LengthOverflow)?);
+            self.raw(bytes);
+        }
+        Ok(())
+    }
+
+    /// Write an empty tag buffer.
+    pub(crate) fn no_tags(&mut self) {
+        self.uvarint(0);
+    }
+}

@@ -1,0 +1,73 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Which site the passkeys are for.
+//!
+//! Owns: the RP ID and the origins, and whether they fit each other. Never absorbs: anything a request says.
+
+use auth::passkey::Expected;
+
+/// The site: settings, never taken from a request.
+#[derive(Clone, Debug)]
+pub struct Site {
+    /// The domain that the passkeys belong to, `example.com`. It can never change: the passkeys are lost with it.
+    /// `localhost` works while developing.
+    pub rp_id: String,
+    /// The site's name, which some devices show.
+    pub name: String,
+    /// The origins of its pages, as a browser writes them: `https://example.com`, with the port only when it is not
+    /// 443. Each is on the domain or under it. Only `localhost` may have `http`.
+    pub origins: Vec<String>,
+}
+
+impl Site {
+    /// Why no browser would take this site, if so.
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        if self.rp_id != "localhost" && !(is_domain(&self.rp_id) && self.rp_id.contains('.')) {
+            return Err("the RP ID has to be a domain in lower case, such as example.com");
+        }
+        if self.origins.is_empty() {
+            return Err("at least one origin is needed");
+        }
+        for origin in &self.origins {
+            let host = host_of(origin).ok_or("an origin has to be https://HOST or https://HOST:PORT, or http on localhost")?;
+            if host != self.rp_id && !host.strip_suffix(self.rp_id.as_str()).is_some_and(|rest| rest.ends_with('.')) {
+                return Err("an origin is not on the domain of the RP ID");
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `check` with what an answer to `challenge` has to fit: these origins, user verification, no frame.
+    pub(crate) fn expecting<T>(&self, challenge: &[u8], check: impl FnOnce(&Expected) -> T) -> T {
+        let origins: Vec<&str> = self.origins.iter().map(String::as_str).collect();
+        check(&Expected::new(challenge, &origins, &self.rp_id))
+    }
+}
+
+/// The host of an origin that a browser could send and that may use passkeys.
+fn host_of(origin: &str) -> Option<&str> {
+    let (scheme, rest) = origin.split_once("://")?;
+    let host = match rest.split_once(':') {
+        Some((host, port)) => {
+            // A browser leaves out the scheme's own port, and writes no zero in front.
+            let number: u16 = port.parse().ok()?;
+            let own = if scheme == "https" { 443 } else { 80 };
+            if number == own || port != number.to_string() {
+                return None;
+            }
+            host
+        }
+        None => rest,
+    };
+    let local = host == "localhost" || host.ends_with(".localhost");
+    (is_domain(host) && (scheme == "https" || scheme == "http" && local)).then_some(host)
+}
+
+/// Labels of `a-z`, `0-9` and `-`, and not an address in numbers: a browser takes none as an RP ID.
+fn is_domain(text: &str) -> bool {
+    let label = |label: &str| !label.is_empty() && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    text.split('.').all(label) && !text.rsplit('.').next().is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()))
+}

@@ -1029,6 +1029,28 @@ fn a_division_by_zero_is_known() {
     assert!(out.contains("1 declaration(s) admitted"), "{out}");
 }
 
+/// Of numerals it is worked out, as any other operation is, so that a product of two such is no unknown.
+#[test]
+fn a_numeral_divided_by_zero_is_a_numeral() {
+    let text = "from Prim.Native.Nat use ◌%◌\n\n\
+                products : ((1 / 0) * (1 % 0) ≤ 0) × ((1 % 0) * (1 % 0) ≤ 1) × ((1 / 0) * (1 / 0) ≤ 0)\n\
+                products = omega arith\n\n\
+                nested : (7 % (3 / 0)) * ((2 + 3) % (4 - 4)) ≡ 35\nnested = omega arith\n\n\
+                long : (2 ^ 100 % 0) * (2 ^ 100 / 0 + 1) ≡ 2 ^ 100\nlong = omega arith\n\n\
+                unknown : (n m : ℕ) → n ≤ m → (5 / 0) * n + (3 % 0) * n ≤ 3 * m\nunknown n m h = omega arith\n";
+    let out = check("numerals-by-zero", text);
+    assert!(out.contains("4 declaration(s) admitted"), "{out}");
+    let out = check(
+        "false-by-zero",
+        "from Prim.Native.Nat use ◌%◌\n\nt : (3 % 0) * (2 % 0) ≤ 5\nt = omega arith\n",
+    );
+    assert!(
+        out.contains("0 declaration(s) admitted, 1 rejected"),
+        "{out}"
+    );
+    assert!(!out.contains("`3 % 0 * (2 % 0)` ="), "{out}");
+}
+
 /// Quotients and remainders come as equations, many in one goal.
 #[test]
 fn many_quotients_and_remainders() {
@@ -3939,4 +3961,165 @@ fn no_rule_turns_an_inner_sum() {
 t : (P Q : ℕ → Type 0) (r : (a : ℕ) → a ≤ 3 → P a ⊎ Q a) (a : ℕ) → (2 ≤ a) ⊎ (P a ⊎ Q a)\nt P Q r a = omega (arith, r)\n";
     let said = check("inner-sum", text);
     assert!(said.contains("does not read"), "{said}");
+}
+
+/// `omega` reads `Prim.Native.Nat.compare` and Boolean comparison wrappers (`leb`, `ltb`, `eqb`, `not`) without listed lemmas.
+#[test]
+fn native_compare_and_boolean_comparisons() {
+    let text = "\
+from Prim.Native.Nat use compare, Ordering
+from std.Logic use ◌⊎◌, ◌↔◌
+from std.Bool use true, false, not
+from native.Bool use leb, ltb, eqb
+
+leb_true_iff : (m n : ℕ) → (leb m n ≡ true) ↔ (m ≤ n)
+leb_true_iff m n = omega arith
+
+leb_false_iff : (m n : ℕ) → (leb m n ≡ false) ↔ (n < m)
+leb_false_iff m n = omega arith
+
+ltb_true_iff : (m n : ℕ) → (ltb m n ≡ true) ↔ (m < n)
+ltb_true_iff m n = omega arith
+
+ltb_false_iff : (m n : ℕ) → (ltb m n ≡ false) ↔ (n ≤ m)
+ltb_false_iff m n = omega arith
+
+eqb_true_iff : (m n : ℕ) → (eqb m n ≡ true) ↔ (m ≡ n)
+eqb_true_iff m n = omega arith
+
+eqb_false_iff : (m n : ℕ) → (eqb m n ≡ false) ↔ (m ≢ n)
+eqb_false_iff m n = omega arith
+
+flipped_hyp : (m n : ℕ) → true ≡ leb m n → m ≤ n
+flipped_hyp m n h = omega arith
+
+flipped_goal : (m n : ℕ) → m ≤ n → true ≡ leb m n
+flipped_goal m n h = omega arith
+
+not_leb : (m n : ℕ) → (not (leb m n) ≡ true) ↔ (n < m)
+not_leb m n = omega arith
+
+not_eqb : (m n : ℕ) → (not (eqb m n) ≡ true) ↔ (m ≢ n)
+not_eqb m n = omega arith
+
+neg_hyp : (m n : ℕ) → ¬ (leb m n ≡ true) → n < m
+neg_hyp m n h = omega arith
+
+neg_goal : (m n : ℕ) → n < m → ¬ (leb m n ≡ true)
+neg_goal m n h = omega arith
+
+trans_chain : (a b c : ℕ) → leb a b ≡ true → ltb b c ≡ true → ltb a c ≡ true
+trans_chain a b c h1 h2 = omega arith
+
+disj_goal : (a b : ℕ) → (leb a b ≡ true) ⊎ (ltb b a ≡ true)
+disj_goal a b = omega arith
+
+disj_hyp : (a b : ℕ) → (leb a b ≡ true) ⊎ (ltb a b ≡ true) → leb a b ≡ true
+disj_hyp a b h = omega arith
+
+raw_lt : (a b : ℕ) → (compare a b ≡ Ordering.lt) ↔ (a < b)
+raw_lt a b = omega arith
+
+raw_eq : (a b : ℕ) → (compare a b ≡ Ordering.eq) ↔ (a ≡ b)
+raw_eq a b = omega arith
+
+raw_gt : (a b : ℕ) → (compare a b ≡ Ordering.gt) ↔ (b < a)
+raw_gt a b = omega arith
+";
+    let out = run("check", "compare-ok", None, text);
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bad = "\
+from std.Bool use true, false
+from native.Bool use leb, ltb
+
+bad1 : (a b : ℕ) → leb a b ≡ true → a < b
+bad1 a b h = omega arith
+
+bad2 : (a b : ℕ) → ltb a b ≡ false → b < a
+bad2 a b h = omega arith
+";
+    let said = check("compare-bad", bad);
+    assert!(said.contains("2 rejected"), "{said}");
+}
+
+/// A comparison that `omega` reads by itself is still there as it was written: a listed rule turns it, or ends in it, and a listed lemma has it as a premise.
+#[test]
+fn a_comparison_stays_at_hand_for_the_list() {
+    let text = "\
+from std.Bool use true, false
+from native.Bool use leb
+
+turned : (f : ℕ → ℕ) (a : ℕ) → ((n : ℕ) → leb n 10 ≡ true → f n ≤ 3) → leb a 10 ≡ true → f a ≤ 4
+turned f a bound h = omega (arith, bound)
+
+both : (f : ℕ → ℕ) (a : ℕ) → ((n : ℕ) → leb n 10 ≡ true → f n ≤ 3) → leb a 10 ≡ true → f a + a ≤ 13
+both f a bound h = omega (arith, bound)
+
+premise : (f : ℕ → ℕ) (a : ℕ) → ((n : ℕ) → leb n 10 ≡ true → 0 ≤ n → f n ≤ 3) → leb a 10 ≡ true → f a ≤ 4
+premise f a bound h = omega (arith, bound)
+
+denied : (f : ℕ → ℕ) (a : ℕ) → ((n : ℕ) → ¬ (leb n 10 ≡ true) → f n ≤ 3) → ¬ (leb a 10 ≡ true) → f a ≤ a
+denied f a bound h = omega (arith, bound)
+
+ended : (f g : ℕ → ℕ) (a : ℕ) → ((n : ℕ) → f n ≤ 3 → leb (f n) (g n) ≡ true) → f a ≤ 2 → leb (f a) (g a) ≡ true
+ended f g a via h = omega (arith, via)
+";
+    let out = run("check", "compare-at-hand", None, text);
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The proof that two constructors differ eliminates into `Type 0` with a term for each constructor, so a comparison into another
+/// kind of data is not read: one with a constructor that has a field, or one in a larger universe. One into plain data is.
+#[test]
+fn a_comparison_into_other_data_is_not_read() {
+    let text = "\
+from Prim.Native.Nat use compare, Ordering
+
+data Plain : Type 0 where
+  near : Plain
+  far : Plain
+
+data D : Type 0 where
+  yes : D
+  no : D
+  payload : ℕ → D
+
+data Large : Type 1 where
+  big : Large
+  small : Large
+
+abbrev below : ℕ → ℕ → D
+below a b = elim (compare a b) [ | Ordering.lt ↦ yes | Ordering.eq ↦ no | Ordering.gt ↦ no ]
+
+abbrev below_large : ℕ → ℕ → Large
+below_large a b = elim (compare a b) [ | Ordering.lt ↦ big | Ordering.eq ↦ small | Ordering.gt ↦ small ]
+
+abbrev below_plain : ℕ → ℕ → Plain
+below_plain a b = elim (compare a b) [ | Ordering.lt ↦ near | Ordering.eq ↦ far | Ordering.gt ↦ far ]
+
+plain : (a b : ℕ) → below_plain a b ≡ near → a < b
+plain a b h = omega arith
+
+with_a_field : (a b : ℕ) → below a b ≡ yes → a < b
+with_a_field a b h = omega arith
+
+in_a_larger_universe : (a b : ℕ) → below_large a b ≡ big → a < b
+in_a_larger_universe a b h = omega arith
+";
+    let said = check("compare-other-data", text);
+    assert!(!said.contains("in `plain`"), "{said}");
+    for name in ["with_a_field", "in_a_larger_universe"] {
+        let refused = format!("in `{name}`: `omega`: the goal does not follow from what it read");
+        assert!(said.contains(&refused), "{said}");
+    }
 }

@@ -57,8 +57,20 @@ def encode (i : Instr) : BitVec 32 :=
   | .addReg rd rn rm amt =>
     BitVec.ofNat 32 (0x8B000000 ||| (rm.val <<< 16) ||| ((amt &&& 0x3F) <<< 10)
       ||| (rn.val <<< 5) ||| rd.val)
+  | .addRegLsr rd rn rm amt =>
+    BitVec.ofNat 32 (0x8B400000 ||| (rm.val <<< 16) ||| ((amt &&& 0x3F) <<< 10)
+      ||| (rn.val <<< 5) ||| rd.val)
+  | .addRegAsr rd rn rm amt =>
+    BitVec.ofNat 32 (0x8B800000 ||| (rm.val <<< 16) ||| ((amt &&& 0x3F) <<< 10)
+      ||| (rn.val <<< 5) ||| rd.val)
   | .subReg rd rn rm amt =>
     BitVec.ofNat 32 (0xCB000000 ||| (rm.val <<< 16) ||| ((amt &&& 0x3F) <<< 10)
+      ||| (rn.val <<< 5) ||| rd.val)
+  | .subRegLsr rd rn rm amt =>
+    BitVec.ofNat 32 (0xCB400000 ||| (rm.val <<< 16) ||| ((amt &&& 0x3F) <<< 10)
+      ||| (rn.val <<< 5) ||| rd.val)
+  | .subRegAsr rd rn rm amt =>
+    BitVec.ofNat 32 (0xCB800000 ||| (rm.val <<< 16) ||| ((amt &&& 0x3F) <<< 10)
       ||| (rn.val <<< 5) ||| rd.val)
   | .movZ rd imm hw =>
     BitVec.ofNat 32 (0xD2800000 ||| ((imm &&& 0xFFFF) <<< 5) ||| (hw.val <<< 21) ||| rd.val)
@@ -68,6 +80,12 @@ def encode (i : Instr) : BitVec 32 :=
     BitVec.ofNat 32 (0xF9400000 ||| ((imm &&& 0xFFF) <<< 10) ||| (rn.val <<< 5) ||| rt.val)
   | .str rt rn imm =>
     BitVec.ofNat 32 (0xF9000000 ||| ((imm &&& 0xFFF) <<< 10) ||| (rn.val <<< 5) ||| rt.val)
+  | .ldrReg rt rn rm option s =>
+    BitVec.ofNat 32 (0xF8600800 ||| (rm.val <<< 16) ||| (option.val <<< 13)
+      ||| (s.toNat <<< 12) ||| (rn.val <<< 5) ||| rt.val)
+  | .strReg rt rn rm option s =>
+    BitVec.ofNat 32 (0xF8200800 ||| (rm.val <<< 16) ||| (option.val <<< 13)
+      ||| (s.toNat <<< 12) ||| (rn.val <<< 5) ||| rt.val)
   | .b imm => BitVec.ofNat 32 (0x14000000 ||| (imm &&& 0x3FFFFFF))
   | .bl imm => BitVec.ofNat 32 (0x94000000 ||| (imm &&& 0x3FFFFFF))
   | .ret rn => BitVec.ofNat 32 (0xD65F0000 ||| (rn.val <<< 5))
@@ -76,11 +94,27 @@ def encode (i : Instr) : BitVec 32 :=
   | .subsImm rd rn imm =>
     BitVec.ofNat 32 (0xF1000000 ||| ((imm &&& 0xFFF) <<< 10) ||| (rn.val <<< 5) ||| rd.val)
   | .addsReg rd rn rm amt => regForm 0xAB000000 rd rn rm amt
+  | .addsRegLsr rd rn rm amt => regForm 0xAB400000 rd rn rm amt
+  | .addsRegAsr rd rn rm amt => regForm 0xAB800000 rd rn rm amt
   | .subsReg rd rn rm amt => regForm 0xEB000000 rd rn rm amt
+  | .subsRegLsr rd rn rm amt => regForm 0xEB400000 rd rn rm amt
+  | .subsRegAsr rd rn rm amt => regForm 0xEB800000 rd rn rm amt
   | .andReg rd rn rm amt => regForm 0x8A000000 rd rn rm amt
+  | .andRegLsr rd rn rm amt => regForm 0x8A400000 rd rn rm amt
+  | .andRegAsr rd rn rm amt => regForm 0x8A800000 rd rn rm amt
+  | .andRegRor rd rn rm amt => regForm 0x8AC00000 rd rn rm amt
   | .orrReg rd rn rm amt => regForm 0xAA000000 rd rn rm amt
+  | .orrRegLsr rd rn rm amt => regForm 0xAA400000 rd rn rm amt
+  | .orrRegAsr rd rn rm amt => regForm 0xAA800000 rd rn rm amt
+  | .orrRegRor rd rn rm amt => regForm 0xAAC00000 rd rn rm amt
   | .eorReg rd rn rm amt => regForm 0xCA000000 rd rn rm amt
+  | .eorRegLsr rd rn rm amt => regForm 0xCA400000 rd rn rm amt
+  | .eorRegAsr rd rn rm amt => regForm 0xCA800000 rd rn rm amt
+  | .eorRegRor rd rn rm amt => regForm 0xCAC00000 rd rn rm amt
   | .andsReg rd rn rm amt => regForm 0xEA000000 rd rn rm amt
+  | .andsRegLsr rd rn rm amt => regForm 0xEA400000 rd rn rm amt
+  | .andsRegAsr rd rn rm amt => regForm 0xEA800000 rd rn rm amt
+  | .andsRegRor rd rn rm amt => regForm 0xEAC00000 rd rn rm amt
   | .bCond cond imm => BitVec.ofNat 32 (0x54000000 ||| ((imm &&& 0x7FFFF) <<< 5) ||| cond.val)
   | .cbz rt imm => BitVec.ofNat 32 (0xB4000000 ||| ((imm &&& 0x7FFFF) <<< 5) ||| rt.val)
   | .cbnz rt imm => BitVec.ofNat 32 (0xB5000000 ||| ((imm &&& 0x7FFFF) <<< 5) ||| rt.val)
@@ -107,9 +141,21 @@ def encode (i : Instr) : BitVec 32 :=
   | .adr rd imm => BitVec.ofNat 32 (0x10000000 ||| ((imm &&& 3) <<< 29)
       ||| (((imm >>> 2) &&& 0x7FFFF) <<< 5) ||| rd.val)
   | .bicReg rd rn rm amt => regForm 0x8A200000 rd rn rm amt
+  | .bicRegLsr rd rn rm amt => regForm 0x8A600000 rd rn rm amt
+  | .bicRegAsr rd rn rm amt => regForm 0x8AA00000 rd rn rm amt
+  | .bicRegRor rd rn rm amt => regForm 0x8AE00000 rd rn rm amt
   | .ornReg rd rn rm amt => regForm 0xAA200000 rd rn rm amt
+  | .ornRegLsr rd rn rm amt => regForm 0xAA600000 rd rn rm amt
+  | .ornRegAsr rd rn rm amt => regForm 0xAAA00000 rd rn rm amt
+  | .ornRegRor rd rn rm amt => regForm 0xAAE00000 rd rn rm amt
   | .eonReg rd rn rm amt => regForm 0xCA200000 rd rn rm amt
+  | .eonRegLsr rd rn rm amt => regForm 0xCA600000 rd rn rm amt
+  | .eonRegAsr rd rn rm amt => regForm 0xCAA00000 rd rn rm amt
+  | .eonRegRor rd rn rm amt => regForm 0xCAE00000 rd rn rm amt
   | .bicsReg rd rn rm amt => regForm 0xEA200000 rd rn rm amt
+  | .bicsRegLsr rd rn rm amt => regForm 0xEA600000 rd rn rm amt
+  | .bicsRegAsr rd rn rm amt => regForm 0xEAA00000 rd rn rm amt
+  | .bicsRegRor rd rn rm amt => regForm 0xEAE00000 rd rn rm amt
   | .adc rd rn rm => regForm 0x9A000000 rd rn rm 0
   | .adcs rd rn rm => regForm 0xBA000000 rd rn rm 0
   | .sbc rd rn rm => regForm 0xDA000000 rd rn rm 0
@@ -136,8 +182,24 @@ def encode (i : Instr) : BitVec 32 :=
   | .csinc rd rn rm cond => regForm 0x9A800400 rd rn rm (cond.val <<< 2)
   | .ldrPart size rt rn imm => sizedForm 0x39400000 size.val rt rn ((imm &&& 0xFFF) <<< 10)
   | .strPart size rt rn imm => sizedForm 0x39000000 size.val rt rn ((imm &&& 0xFFF) <<< 10)
+  | .ldrPartReg size rt rn rm option s =>
+    BitVec.ofNat 32 (0x38600800 ||| (size.val <<< 30) ||| (rm.val <<< 16)
+      ||| (option.val <<< 13) ||| (s.toNat <<< 12) ||| (rn.val <<< 5) ||| rt.val)
+  | .strPartReg size rt rn rm option s =>
+    BitVec.ofNat 32 (0x38200800 ||| (size.val <<< 30) ||| (rm.val <<< 16)
+      ||| (option.val <<< 13) ||| (s.toNat <<< 12) ||| (rn.val <<< 5) ||| rt.val)
+  | .ldrsb wide rt rn imm =>
+    sizedForm (if wide then 0x39800000 else 0x39C00000) 0 rt rn ((imm &&& 0xFFF) <<< 10)
+  | .ldrsh wide rt rn imm =>
+    sizedForm (if wide then 0x39800000 else 0x39C00000) 1 rt rn ((imm &&& 0xFFF) <<< 10)
+  | .ldrsw rt rn imm =>
+    sizedForm 0x39800000 2 rt rn ((imm &&& 0xFFF) <<< 10)
   | .ldur size rt rn imm => sizedForm 0x38400000 size.val rt rn ((imm &&& 0x1FF) <<< 12)
   | .stur size rt rn imm => sizedForm 0x38000000 size.val rt rn ((imm &&& 0x1FF) <<< 12)
+  | .ldrPost size rt rn imm => sizedForm 0x38400400 size.val rt rn ((imm &&& 0x1FF) <<< 12)
+  | .strPost size rt rn imm => sizedForm 0x38000400 size.val rt rn ((imm &&& 0x1FF) <<< 12)
+  | .ldrPre size rt rn imm => sizedForm 0x38400C00 size.val rt rn ((imm &&& 0x1FF) <<< 12)
+  | .strPre size rt rn imm => sizedForm 0x38000C00 size.val rt rn ((imm &&& 0x1FF) <<< 12)
   | .ldar size rt rn => sizedForm 0x08DFFC00 size.val rt rn 0
   | .stlr size rt rn => sizedForm 0x089FFC00 size.val rt rn 0
   | .ldaddal size rs rt rn => sizedForm 0x38E00000 size.val rt rn (rs.val <<< 16)
@@ -175,6 +237,10 @@ def encode (i : Instr) : BitVec 32 :=
   | .frintz double rd rn => floatForm 0x1E25C000 false double rd rn 0
   | .frinta double rd rn => floatForm 0x1E264000 false double rd rn 0
   | .fcmp double rn rm => floatForm 0x1E202000 false double 0 rn rm
+  | .fcmpe double rn rm => floatForm 0x1E202010 false double 0 rn rm
+  | .fcsel double rd rn rm cond =>
+    BitVec.ofNat 32 (0x1E200C00 ||| (double.toNat <<< 22) ||| (rm.val <<< 16) ||| (cond.val <<< 12)
+      ||| (rn.val <<< 5) ||| rd.val)
   | .fcvt true rd rn => regForm 0x1E22C000 rd rn 0 0
   | .fcvt false rd rn => regForm 0x1E624000 rd rn 0 0
   | .fmovTo double rd rn => floatForm 0x1E270000 double double rd rn 0

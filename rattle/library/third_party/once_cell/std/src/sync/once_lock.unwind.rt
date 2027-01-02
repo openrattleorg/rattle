@@ -1,0 +1,119 @@
+// Modified by Open Rattle contributors, 2026-12-27
+
+//! `once_lock.rt` for a build that unwinds: after an `init` that panics the lock is empty, and the next one runs.
+
+use core::cell::UnsafeCell;
+use core::marker::Unconditional;
+use core::mem;
+use crate::fmt::{self, Absent, Debug, Formatter};
+use super::Once;
+
+/// A value that is written at most once, by any thread.
+#[derive(Drop)]
+pub struct OnceLock<T> {
+    /// It is completed as soon as there is a value.
+    once: Once,
+    value: UnsafeCell<Option<T>>,
+}
+
+unsafe impl<T: Send> Send for OnceLock<T> {}
+
+unsafe impl<T: Send + Sync> Sync for OnceLock<T> {}
+
+impl<T> OnceLock<T> {
+    pub const fn new() -> OnceLock<T> {
+        OnceLock { once: Once::new(), value: UnsafeCell::new(None) }
+    }
+
+    /// The value comes back if there is one already. It waits for a thread that is making one.
+    #[partial]
+    pub fn set(&self, value: T) -> Result<(), T> {
+        let mut given = Some(value);
+        self.once.call_once_force(|_| self.fill(given.take().unwrap()));
+        match given {
+            None => Ok(()),
+            Some(value) => Err(value),
+        }
+    }
+
+    /// For the closure of `once`, so there is no value yet.
+    fn fill(&self, value: T) {
+        unsafe { mem::forget_linear(mem::replace(&mut *self.value.get(), Some(value))) }
+    }
+
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        self.value.get_mut().as_mut()
+    }
+
+    pub fn into_inner(self) -> Option<T> {
+        let OnceLock { once: _once, value } = self;
+        value.into_inner()
+    }
+
+    pub fn take(&mut self) -> Option<T> {
+        mem::replace(self, OnceLock::new()).into_inner()
+    }
+
+    #[inline]
+    pub fn get(&self) -> Option<&T> {
+        if self.once.is_completed() { unsafe { (*self.value.get()).as_ref() } } else { None }
+    }
+
+    /// Only one thread at a time runs its `init`, and the others wait. It deadlocks if `init` fills this itself.
+    #[partial]
+    #[inline]
+    pub fn get_or_init<F: FnOnce() -> T + Unconditional + Drop>(&self, init: F) -> &T {
+        match self.get() {
+            Some(value) => value,
+            None => self.initialize(init),
+        }
+    }
+
+    #[partial]
+    fn initialize<F: FnOnce() -> T + Unconditional + Drop>(&self, init: F) -> &T {
+        self.once.call_once_force(|_| self.fill(init()));
+        self.get().unwrap()
+    }
+
+    /// Waits until some thread has written the value.
+    #[partial]
+    pub fn wait(&self) -> &T {
+        self.once.wait_force();
+        self.get().unwrap()
+    }
+}
+
+impl<T> Default for OnceLock<T> {
+    fn default() -> OnceLock<T> {
+        OnceLock::new()
+    }
+}
+
+impl<T: Drop> From<T> for OnceLock<T> {
+    #[partial]
+    fn from(value: T) -> OnceLock<T> {
+        let it = OnceLock::new();
+        let _ = it.set(value);
+        it
+    }
+}
+
+impl<T: Clone + Drop> Clone for OnceLock<T> {
+    #[partial]
+    fn clone(&self) -> OnceLock<T> {
+        match self.get() {
+            Some(value) => OnceLock::from(T::clone(value)),
+            None => OnceLock::new(),
+        }
+    }
+}
+
+impl<T: Debug> Debug for OnceLock<T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.get() {
+            Some(value) => f.debug_tuple("OnceLock").field(value).finish(),
+            None => f.debug_tuple("OnceLock").field(&Absent("<uninit>")).finish(),
+        }
+    }
+}

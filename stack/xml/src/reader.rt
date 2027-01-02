@@ -1,0 +1,462 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{
+    character, name, white, Attribute, Error, ErrorKind, Event,
+    MAX_ATTRIBUTES, MAX_BYTES, MAX_DEPTH, MAX_EVENT_BYTES, MAX_NAME_BYTES,
+};
+use std::io::{ErrorKind as IoErrorKind, Read};
+
+/// Pulls one XML event at a time from a buffered byte source.
+/// After the first error, subsequent calls return the same error.
+pub struct Reader<R> {
+    input: R,
+    buffer: [u8; 4096],
+    next: usize,
+    end: usize,
+    offset: usize,
+    event_start: usize,
+    eof: bool,
+    initial: bool,
+    root_seen: bool,
+    open: Vec<String>,
+    failure: Option<Error>,
+}
+
+impl<R: Read> Reader<R> {
+    /// Wraps a source without reading from it.
+    pub fn new(input: R) -> Reader<R> {
+        Reader {
+            input,
+            buffer: [0; 4096],
+            next: 0,
+            end: 0,
+            offset: 0,
+            event_start: 0,
+            eof: false,
+            initial: true,
+            root_seen: false,
+            open: Vec::new(),
+            failure: None,
+        }
+    }
+
+    /// Reads an event or returns `None` at the end of a complete document.
+    /// Read until `None` to validate the whole document, including its tail.
+    pub fn read_event(&mut self) -> Result<Option<Event>, Error> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        let result = self.read();
+        if let Err(error) = result.as_ref() {
+            self.failure = Some(*error);
+        }
+        result
+    }
+
+    /// Records a refusal at the raw byte offset reached by the source.
+    fn error(&self, kind: ErrorKind) -> Error {
+        Error { kind, offset: self.offset }
+    }
+
+    /// Looks at the next input byte without advancing the XML cursor.
+    fn raw(&mut self) -> Result<Option<u8>, Error> {
+        while self.next == self.end && !self.eof {
+            match self.input.read(&mut self.buffer) {
+                Ok(0) => self.eof = true,
+                Ok(n) if n <= self.buffer.len() => {
+                    self.next = 0;
+                    self.end = n;
+                }
+                Err(error) if error.kind() == IoErrorKind::Interrupted => continue,
+                _ => return Err(self.error(ErrorKind::Io)),
+            }
+        }
+        if self.eof { Ok(None) } else { Ok(Some(self.buffer[self.next])) }
+    }
+
+    /// Consumes a byte only if both document and event budgets allow it.
+    fn take_raw(&mut self) -> Result<Option<u8>, Error> {
+        let byte = self.raw()?;
+        if byte.is_some() {
+            if self.offset == MAX_BYTES || self.offset - self.event_start == MAX_EVENT_BYTES {
+                return Err(self.error(ErrorKind::Limit));
+            }
+            self.next += 1;
+            self.offset += 1;
+        }
+        Ok(byte)
+    }
+
+    /// Looks at the next byte as XML's line-ending rules present it.
+    fn peek(&mut self) -> Result<Option<u8>, Error> {
+        Ok(match self.raw()? {
+            Some(b'\r') => Some(b'\n'),
+            other => other,
+        })
+    }
+
+    /// Consumes a byte, mapping CR or CRLF to a single LF before parsing.
+    fn take(&mut self) -> Result<u8, Error> {
+        match self.take_raw()? {
+            Some(b'\r') => {
+                if self.raw()? == Some(b'\n') {
+                    self.take_raw()?;
+                }
+                Ok(b'\n')
+            }
+            Some(byte) => Ok(byte),
+            None => Err(self.error(ErrorKind::UnexpectedEnd)),
+        }
+    }
+
+    /// Consumes punctuation or a fixed keyword, leaving no recovery on mismatch.
+    fn expect(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        for &byte in bytes {
+            if self.take()? != byte {
+                return Err(self.error(ErrorKind::InvalidMarkup));
+            }
+        }
+        Ok(())
+    }
+
+    /// Skips XML whitespace and says whether there was a separator.
+    fn space(&mut self) -> Result<bool, Error> {
+        let mut found = false;
+        while let Some(byte) = self.peek()? {
+            if !white(byte) {
+                break;
+            }
+            self.take()?;
+            found = true;
+        }
+        Ok(found)
+    }
+
+    /// Checks UTF-8 and the XML 1.0 character set of an assembled token.
+    fn checked_text(&self, bytes: Vec<u8>) -> Result<String, Error> {
+        let value = String::from_utf8(bytes).map_err(|_| self.error(ErrorKind::InvalidUtf8))?;
+        for c in value.chars() {
+            if !character(c) {
+                return Err(self.error(ErrorKind::InvalidCharacter));
+            }
+        }
+        Ok(value)
+    }
+
+    /// Takes one bounded lexical name up to punctuation or whitespace.
+    fn read_name(&mut self) -> Result<String, Error> {
+        let mut bytes = Vec::new();
+        while let Some(byte) = self.peek()? {
+            if white(byte) || matches!(byte, b'/' | b'>' | b'=' | b'?' | b'<' | b'\'' | b'"') {
+                break;
+            }
+            if bytes.len() == MAX_NAME_BYTES {
+                return Err(self.error(ErrorKind::Limit));
+            }
+            bytes.push(self.take()?);
+        }
+        let value = self.checked_text(bytes)?;
+        if !name(&value) {
+            return Err(self.error(ErrorKind::InvalidName));
+        }
+        Ok(value)
+    }
+
+    /// Reads one quoted value. The caller decides which references it allows.
+    fn quoted(&mut self) -> Result<String, Error> {
+        let quote = self.take()?;
+        if quote != b'"' && quote != b'\'' {
+            return Err(self.error(ErrorKind::InvalidMarkup));
+        }
+        let mut bytes = Vec::new();
+        loop {
+            let byte = self.take()?;
+            if byte == quote {
+                break;
+            }
+            if byte == b'<' {
+                return Err(self.error(ErrorKind::InvalidMarkup));
+            }
+            bytes.push(byte);
+        }
+        self.checked_text(bytes)
+    }
+
+    /// Reads normalized literal text through a fixed closing delimiter.
+    fn until(&mut self, end: &[u8]) -> Result<String, Error> {
+        let mut bytes = Vec::new();
+        loop {
+            bytes.push(self.take()?);
+            if bytes.ends_with(end) {
+                let content = bytes.len() - end.len();
+                bytes.truncate(content);
+                return self.checked_text(bytes);
+            }
+        }
+    }
+
+    /// Reads a start or empty tag, checking attributes before opening an element.
+    fn start(&mut self) -> Result<Event, Error> {
+        if self.open.len() == MAX_DEPTH {
+            return Err(self.error(ErrorKind::Limit));
+        }
+        if self.open.is_empty() && self.root_seen {
+            return Err(self.error(ErrorKind::MultipleRoots));
+        }
+        let name = self.read_name()?;
+        let mut attributes: Vec<Attribute> = Vec::new();
+        let empty = loop {
+            let space = self.space()?;
+            match self.peek()? {
+                Some(b'>') => {
+                    self.take()?;
+                    break false;
+                }
+                Some(b'/') => {
+                    self.expect(b"/>")?;
+                    break true;
+                }
+                None => return Err(self.error(ErrorKind::UnexpectedEnd)),
+                _ if !space => return Err(self.error(ErrorKind::InvalidMarkup)),
+                _ => {}
+            }
+            if attributes.len() == MAX_ATTRIBUTES {
+                return Err(self.error(ErrorKind::Limit));
+            }
+            let key = self.read_name()?;
+            for attribute in &attributes {
+                if attribute.name == key {
+                    return Err(self.error(ErrorKind::DuplicateAttribute));
+                }
+            }
+            self.space()?;
+            self.expect(b"=")?;
+            self.space()?;
+            let value = self.quoted()?;
+            let value = decode(&value, true).map_err(|kind| self.error(kind))?;
+            attributes.push(Attribute { name: key, value });
+        };
+        self.root_seen = true;
+        if !empty {
+            self.open.push(name.clone());
+        }
+        Ok(Event::Start { name, attributes, empty })
+    }
+
+    /// Reads the end tag only for the innermost open element.
+    fn end(&mut self) -> Result<Event, Error> {
+        let name = self.read_name()?;
+        self.space()?;
+        self.expect(b">")?;
+        if self.open.last() != Some(&name) {
+            return Err(self.error(ErrorKind::MismatchedEnd));
+        }
+        self.open.pop();
+        Ok(Event::End(name))
+    }
+
+    /// Dispatches markup after its first '<'. Only the initial XML declaration yields no event.
+    fn markup(&mut self, first: bool) -> Result<Option<Event>, Error> {
+        match self.peek()? {
+            Some(b'/') => {
+                self.take()?;
+                Ok(Some(self.end()?))
+            }
+            Some(b'!') => {
+                self.take()?;
+                match self.peek()? {
+                    Some(b'-') => {
+                        self.expect(b"--")?;
+                        let comment = self.until(b"-->")?;
+                        if comment.contains("--") || comment.ends_with('-') {
+                            return Err(self.error(ErrorKind::InvalidMarkup));
+                        }
+                        Ok(Some(Event::Comment(comment)))
+                    }
+                    Some(b'[') if !self.open.is_empty() => {
+                        self.expect(b"[CDATA[")?;
+                        Ok(Some(Event::Text(self.until(b"]]>")?)))
+                    }
+                    Some(b'[') => Err(self.error(ErrorKind::TextOutsideRoot)),
+                    _ => Err(self.error(ErrorKind::UnsupportedDeclaration)),
+                }
+            }
+            Some(b'?') => {
+                self.take()?;
+                let target = self.read_name()?;
+                let spaced = matches!(self.peek()?, Some(byte) if white(byte));
+                if target.eq_ignore_ascii_case("xml") {
+                    if !first || target != "xml" || !spaced {
+                        return Err(self.error(ErrorKind::InvalidMarkup));
+                    }
+                    self.space()?;
+                    self.declaration()?;
+                    Ok(None)
+                } else {
+                    let data = if spaced {
+                        self.take()?;
+                        self.until(b"?>")?
+                    } else {
+                        self.expect(b"?>")?;
+                        String::new()
+                    };
+                    Ok(Some(Event::ProcessingInstruction { target, data }))
+                }
+            }
+            None => Err(self.error(ErrorKind::UnexpectedEnd)),
+            _ => Ok(Some(self.start()?)),
+        }
+    }
+
+    /// Reads the equals sign and quoted value of a declaration field.
+    fn declaration_value(&mut self) -> Result<String, Error> {
+        self.space()?;
+        self.expect(b"=")?;
+        self.space()?;
+        self.quoted()
+    }
+
+    /// Accepts the XML 1.0 declaration fields in their prescribed order.
+    fn declaration(&mut self) -> Result<(), Error> {
+        let version = self.read_name()?;
+        if version != "version" {
+            return Err(self.error(ErrorKind::InvalidMarkup));
+        }
+        if self.declaration_value()? != "1.0" {
+            return Err(self.error(ErrorKind::UnsupportedDeclaration));
+        }
+        let mut encoding = false;
+        let mut standalone = false;
+        loop {
+            let spaced = self.space()?;
+            if self.peek()? == Some(b'?') {
+                return self.expect(b"?>");
+            }
+            if !spaced {
+                return Err(self.error(ErrorKind::InvalidMarkup));
+            }
+            let field = self.read_name()?;
+            if field == "encoding" && !encoding && !standalone {
+                if !self.declaration_value()?.eq_ignore_ascii_case("UTF-8") {
+                    return Err(self.error(ErrorKind::UnsupportedDeclaration));
+                }
+                encoding = true;
+            } else if field == "standalone" && !standalone {
+                let value = self.declaration_value()?;
+                if value != "yes" && value != "no" {
+                    return Err(self.error(ErrorKind::InvalidMarkup));
+                }
+                standalone = true;
+            } else {
+                return Err(self.error(ErrorKind::InvalidMarkup));
+            }
+        }
+    }
+
+    /// Reads the next event, skipping the initial declaration and top-level whitespace.
+    fn read(&mut self) -> Result<Option<Event>, Error> {
+        if self.initial && self.raw()? == Some(0xef) {
+            self.expect(&[0xef, 0xbb, 0xbf])?;
+        }
+        loop {
+            self.event_start = self.offset;
+            let first = self.initial;
+            self.initial = false;
+            match self.peek()? {
+                None => {
+                    if !self.open.is_empty() {
+                        return Err(self.error(ErrorKind::UnexpectedEnd));
+                    }
+                    if !self.root_seen {
+                        return Err(self.error(ErrorKind::MissingRoot));
+                    }
+                    return Ok(None);
+                }
+                Some(b'<') => {
+                    self.take()?;
+                    if let Some(event) = self.markup(first)? {
+                        return Ok(Some(event));
+                    }
+                }
+                Some(_) if self.open.is_empty() => {
+                    if !self.space()? || matches!(self.peek()?, Some(byte) if byte != b'<') {
+                        return Err(self.error(ErrorKind::TextOutsideRoot));
+                    }
+                }
+                Some(_) => {
+                    let mut bytes = Vec::new();
+                    while let Some(byte) = self.peek()? {
+                        if byte == b'<' {
+                            break;
+                        }
+                        bytes.push(self.take()?);
+                    }
+                    let value = self.checked_text(bytes)?;
+                    if value.contains("]]>") {
+                        return Err(self.error(ErrorKind::InvalidMarkup));
+                    }
+                    let text = decode(&value, false).map_err(|kind| self.error(kind))?;
+                    return Ok(Some(Event::Text(text)));
+                }
+            }
+        }
+    }
+}
+
+/// Appends literal spans and single decoded references without re-decoding their replacements.
+fn decode(text: &str, attribute: bool) -> Result<String, ErrorKind> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((literal, reference)) = rest.split_once('&') {
+        push_literal(&mut out, literal, attribute);
+        let (reference, after) = reference.split_once(';').ok_or(ErrorKind::InvalidEntity)?;
+        out.push(entity(reference)?);
+        rest = after;
+    }
+    push_literal(&mut out, rest, attribute);
+    Ok(out)
+}
+
+/// Normalizes literal attribute whitespace, not whitespace from references.
+fn push_literal(out: &mut String, text: &str, attribute: bool) {
+    for c in text.chars() {
+        out.push(if attribute && matches!(c, '\t' | '\n' | '\r') { ' ' } else { c });
+    }
+}
+
+/// Decodes a predefined name or one valid numeric character, never a custom entity.
+fn entity(reference: &str) -> Result<char, ErrorKind> {
+    match reference {
+        "amp" => return Ok('&'),
+        "lt" => return Ok('<'),
+        "gt" => return Ok('>'),
+        "apos" => return Ok('\''),
+        "quot" => return Ok('"'),
+        _ => {}
+    }
+    let (radix, digits) = if let Some(digits) = reference.strip_prefix("#x") {
+        (16, digits)
+    } else if let Some(digits) = reference.strip_prefix('#') {
+        (10, digits)
+    } else {
+        return Err(ErrorKind::InvalidEntity);
+    };
+    if digits.is_empty() {
+        return Err(ErrorKind::InvalidEntity);
+    }
+    let mut value = 0u32;
+    for c in digits.chars() {
+        let digit = c.to_digit(radix).ok_or(ErrorKind::InvalidEntity)?;
+        // The previous iteration left at most 0x10ffff, so this cannot overflow.
+        value = value * radix + digit;
+        if value > 0x10ffff {
+            return Err(ErrorKind::InvalidCharacter);
+        }
+    }
+    let c = char::from_u32(value).ok_or(ErrorKind::InvalidCharacter)?;
+    if !character(c) {
+        return Err(ErrorKind::InvalidCharacter);
+    }
+    Ok(c)
+}

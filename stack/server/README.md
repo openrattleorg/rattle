@@ -15,7 +15,7 @@ serve(std::net::TcpListener::bind("127.0.0.1:8080")?, router)?;
 
 A handler gets a `Call`: the parsed `request`, the route's decoded `params`, the whole `body`, and `peer`, the client's address (`None` through `handle` on a stream that is not a socket). Behind a proxy `peer` is the proxy; read the client from a header the proxy sets only when you trust it.
 
-**A handler must return an error, not panic.** Where this page says what happens when a handler or a streamed piece panics, it holds only once a panic can be caught. Rattle does not unwind: [a panic aborts](../../rattle/docs/REFERENCE.md#a-panic-aborts), so one request whose handler panics ends the whole server. Answer with a status such as 500 instead, let a streamed piece return its error, and use no `unwrap`, `expect`, `assert!` or indexing on what a request sent. How a server should outlive a panic under Rattle is not decided: [#1162](https://github.com/openrattleorg/rattle/issues/1162).
+**A handler must return an error, not panic.** Where this page says what happens when a handler or a streamed piece panics, it holds only in a program built with `--panic unwind` ([RFC 2080](../../rfcs/2080-unwinding.md)), as the tests here are; [`cargo rattle run`](../cargo-rattle/README.md#start-a-program) takes that option too. By default [a panic aborts](../../rattle/docs/REFERENCE.md#a-panic-aborts), so one request whose handler panics ends the whole server. A panic that leaves a destructor, an `async` body, an `extern "C"` function or a `finally`, a full stack or heap, and `panic!` or `assert!` in a crate that is not [unconfined](../../rattle/docs/REFERENCE.md#contracts) end it either way, and so can one in a closure that the handler itself gives to `catch_unwind` or `std::thread::spawn` ([the reference](../../rattle/docs/REFERENCE.md#a-crate) says which). Answer with a status such as 500 instead, let a streamed piece return its error, and use no `unwrap`, `expect`, `assert!` or indexing on what a request sent.
 
 | Case | Answer |
 |---|---|
@@ -23,7 +23,7 @@ A handler gets a `Call`: the parsed `request`, the route's decoded `params`, the
 | Malformed chunked body / chunk lines or trailers too long / `Content-Length` and `Transfer-Encoding` together | 400 / 431 / 400 |
 | Body over 1 MiB | 413, sent before the body is read (a chunked body, as soon as its sizes pass the limit) |
 | Unknown path / known path, other method | 404 / 405 with `Allow` |
-| Handler panics | 500, and the server keeps serving (once a panic can be caught; today it ends the program) |
+| Handler panics | 500, and the server keeps serving (built with `--panic unwind`; by default it ends the program) |
 | Handler built with `fallible` returns `Err(Failure)` | 500, the connection stays open, and the server keeps serving |
 | More than 256 connections open that are not switched (see "Switching protocols") | 503 straight away |
 | The system has no file descriptor, memory or thread for one more connection | `accept` is tried again after a short wait, and a connection that gets no thread is answered 503; the server keeps serving. Only `ACCEPT_FAILURES` (600) failed accepts in a row, about a minute, end `serve`, with the last error |
@@ -35,7 +35,9 @@ A handler gets a `Call`: the parsed `request`, the route's decoded `params`, the
 | Handler returns `Response::streaming_sized(.., length, ..)` | Pieces written as they are, with `Content-Length`. Pieces that end short of `length`, or would pass it, cut the body and close the connection, so the client sees a short body, never a wrong one that looks whole |
 | The client is still sending when it has its last answer (a refused body, bytes after `Connection: close`, more than 100 pipelined requests) | The answer arrives whole: the server ends its own side, then reads and drops what comes until the client closes, for at most 2 s and 8 MiB (RFC 9112 section 9.6). Closing at once would send a reset, which can cost the client the answer. The connection counts as open until then. The same for a 503 of a full server: up to 64 such connections (`MAX_DRAINS`) are read from without holding up the next ones, and past that only what has already come is read |
 
-An HTTP/1.1 connection is kept for up to 100 requests, and pipelined requests are answered in order. It is closed, with `Connection: close` in the last answer, after `Connection: close` (in any case, in any field, among other items), after any HTTP/1.0 request, after a streamed answer whose body ends with the connection (`Response::until_close`, which rpc's downloads and event streams use), after a refused request, after a 404 or 405 for a request that has a body, after a panic, and after the 100th request. A body (chunked ones too, decoded, trailers dropped) is always read in full before the handler runs, so none of it can be taken for the next request. The next request is read only after a streamed answer is written.
+Every final answer, over either version, has a `Date` (RFC 9110 section 6.6.1), worked out once a second. A handler that sets its own keeps it, and interim answers such as `100 Continue` have none.
+
+An HTTP/1.1 connection is kept for up to 100 requests, and pipelined requests are answered in order. It is closed, with `Connection: close` in the last answer, after `Connection: close` (in any case, in any field, among other items) from the client or from the handler in its answer, after any HTTP/1.0 request, after a streamed answer whose body ends with the connection (`Response::until_close`, which rpc's downloads and event streams use), after a refused request, after a 404 or 405 for a request that has a body, after a panic, and after the 100th request. A body (chunked ones too, decoded, trailers dropped) is always read in full before the handler runs, so none of it can be taken for the next request. The next request is read only after a streamed answer is written.
 
 ## HTTP/2
 
@@ -52,18 +54,20 @@ The same port speaks HTTP/2 with prior knowledge ([RFC 9113 section 3.3](https:/
 | `101`, or another status under 200 | 501: an interim answer can't be the last one, and there is no upgrade in HTTP/2. The one `101` that is served is the answer to a WebSocket's `CONNECT` ([below](#websockets-over-http2)) |
 | Handler panics | 500 on that stream; the connection goes on |
 | Protocol error by the client | `GOAWAY` and the connection ends. Requests that had arrived but were not answered yet are dropped, so the stream named in `last_stream` may not have been answered |
-| Stop | `GOAWAY` `NO_ERROR` once the request in hand is answered; the deadline cuts what is left. With a WebSocket open: [below](#websockets-over-http2) |
+| Stop | `GOAWAY` `NO_ERROR` once no request is in hand; the deadline cuts what is left. A request that the client starts on the open connection before that is still served. With a WebSocket open: [below](#websockets-over-http2) |
 | Idle for `TIMEOUT` with no request in progress (PING does not count) | `GOAWAY` `NO_ERROR`, then closed |
 | Request not complete `TIMEOUT` after its first frame | `RST_STREAM` `CANCEL` |
 
-Limits of this first slice: no `Upgrade: h2c` (RFC 9113 removed it), no server push (the connection tells the client `ENABLE_PUSH` 0), no priorities (ignored, as RFC 9113 deprecates them), no cap on the number of requests one connection carries (HTTP/1.1 has `MAX_REQUESTS`), `Response::until_close` is sent as any streamed body, trailers of a request are dropped and a response has none. A connection counts as one of `MAX_CONNECTIONS`, however many streams it has, and may hold up to `MAX_STREAMS` request bodies of 1 MiB at once.
+HTTP/2 sends the fields from `Response::with_trailers` in a final HEADERS frame after the body, even when the body is empty or the client's windows have no credit. Invalid fields reset the stream. HTTP/1.1, HTTP/3 and `HEAD` responses skip the callback and its fields.
+
+Limits of this first slice: no `Upgrade: h2c` (RFC 9113 removed it), no server push (the connection tells the client `ENABLE_PUSH` 0), no priorities (ignored, as RFC 9113 deprecates them), no cap on the number of requests one connection carries (HTTP/1.1 has `MAX_REQUESTS`), `Response::until_close` is sent as any streamed body, and trailers of a request are dropped. A connection counts as one of `MAX_CONNECTIONS`, however many streams it has, and may hold up to `MAX_STREAMS` request bodies of 1 MiB at once.
 
 ## WebSockets over HTTP/2
 
 A client that already has an HTTP/2 connection can open a WebSocket on one of its streams ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441)), beside its requests, where HTTP/1.1 needs a connection for each. The server tells it so in its SETTINGS (`SETTINGS_ENABLE_CONNECT_PROTOCOL` 1), and the client then sends a `CONNECT` with `:protocol: websocket`, `:scheme`, `:path` and `:authority` in place of the `GET` with `Upgrade`. Nothing is set up for it, and **a route written for HTTP/1.1 serves both**: the `CONNECT` goes to the `GET` route of its path, as a `Request` with the method `CONNECT` and a field named `:protocol` (a name that no HTTP/1.1 request can have), which [`ws::handshake::accept`](../ws/README.md) takes with the same checks of `Origin`, version, subprotocol and extensions. The route answers `101` with `Response::switching(then)` as ever, and `then(stream, early)` gets a `Wire` whose bytes are the DATA of that one stream.
 
 ```sh
-stack/test.sh server   # src/tests/tunnel.rs
+stack/test.sh server   # src/tests/tunnel.rt
 ```
 
 | What | How |
@@ -79,7 +83,7 @@ stack/test.sh server   # src/tests/tunnel.rs
 | The handler returns | What it wrote is sent, then `END_STREAM` (RFC 9113 section 8.5). The client has `TIMEOUT` to end its side, then `RST_STREAM` `CANCEL`. A handler that panics: `RST_STREAM` `INTERNAL_ERROR`, and the connection goes on |
 | The client ends its side / resets | The handler's read gives 0 after the last byte, and it may still write / its reads and writes fail (`ConnectionReset`, `BrokenPipe`) |
 | How many | At most `MAX_TUNNELS` (8) of a connection's 16 streams, and each takes one of the `MAX_UPGRADED` (256) places that switched HTTP/1.1 connections take. Past either: 503. A WebSocket keeps both **until its handler's thread has ended**, so a client that opens and resets them in a loop gets no more threads than that |
-| How soon a handler's bytes go out | Within 5 ms. The connection's thread waits in a read of the socket, which a handler's write cannot end, so while a WebSocket is open it looks every 5 ms (`TUNNEL_TICK`; 50 ms otherwise, as before). That costs an idle connection with an open WebSocket 200 wake-ups a second. One function waits (`Session::wait` in `src/h2.rs`), so a real wake-up can take its place |
+| How soon a handler's bytes go out | Within 5 ms. The connection's thread waits in a read of the socket, which a handler's write cannot end, so while a WebSocket is open it looks every 5 ms (`TUNNEL_TICK`; 50 ms otherwise, as before). That costs an idle connection with an open WebSocket 200 wake-ups a second. One function waits (`Session::wait` in `src/h2.rt`), so a real wake-up can take its place |
 | Stop | `GOAWAY` at once, a new handshake is refused with 503, and open WebSockets go on for `TIMEOUT`, then `RST_STREAM` `CANCEL`. The connection ends when their handlers have returned, or when the stop's deadline cuts it |
 | The connection ends | Every handler's reads and writes fail, and the connection's thread waits for the handlers before it gives the places back, as a switched HTTP/1.1 connection runs its handler to the end |
 
@@ -141,7 +145,33 @@ server.serve(router)?;                   // returns once the stop is done
 
 `accept` of `serve` is woken by a connection to the listener's own address, so there is no busy waiting. For a listener on `0.0.0.0` or `::` that is loopback; if nothing can connect there, `Report::woken` is false and the loop ends at the next connection from anyone. A full connection limit does not block it. A request still in transit at the very moment of the stop may be dropped.
 
-SIGTERM doesn't stop it yet: std can't catch a signal, and `stack/` allows neither `unsafe` nor crates. So your program decides when to call `stop`, and one that can catch signals calls it from there.
+### SIGTERM and Ctrl+C
+
+A container host sends SIGTERM and kills the program some seconds later. `signals::StopSignals` calls `stop` at that signal, and at SIGINT (Ctrl+C):
+
+```rust
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let signals = server::signals::StopSignals::new()?;        // first: it fails once a thread was started
+    let server = server::Server::new(std::net::TcpListener::bind("0.0.0.0:8080")?)?;
+    let stopper = server.stopper();
+    signals.on_first(move || {
+        stopper.stop(std::time::Duration::from_secs(8));
+    })?;
+    server.serve(router)?;                                     // returns after a signal, once the stop is done
+    Ok(())
+}
+```
+
+| Case | What happens |
+|---|---|
+| The first signal | Your closure runs, and the stop goes as in the table above. Then `serve` returns and `main` goes on, so the program ends with its own status |
+| The deadline | Make it shorter than what the host waits: Docker and Cloud Run wait 10 s, Kubernetes 30 s |
+| A second signal | The program ends at once, with status 143 (SIGTERM) or 130 (SIGINT), also while requests are open |
+| A program with no `StopSignals` | A signal ends it at once and cuts off the open requests. As the first process of a container it does not even get the signal, so the host waits and then kills it |
+| `serve_async`, `https::server` and `https::h3` | The same: each has a `stopper()`. With two servers, stop each on a thread of its own in the closure, so that they share the time |
+| Windows | `new` returns `ErrorKind::Unsupported`, since there is no SIGTERM (not tried there yet) |
+
+No handler runs: `std::signal` blocks the signals and a thread reads them. They stay blocked for good, so they reach the program only through that thread.
 
 ## Transports
 
@@ -196,7 +226,7 @@ app.example.com {
 
 ## Tests
 
-Each case in the tables above has a test (the async mode's in `src/tests/asynch.rs`) (the transport ones with a small greeting protocol that can be left half done, in `src/tests/transport.rs`), run over an in-memory pipe (a byte at a time and all at once) and over a real loopback socket.
+Each case in the tables above has a test (the async mode's in `src/tests/asynch.rs`) (the transport ones with a small greeting protocol that can be left half done, in `src/tests/transport.rt`; the signals in `src/tests/signals.rt`, from a channel, since Rattle's std can't send one: [`cloud/smoke.sh`](../cloud/smoke.sh) sends a real SIGTERM to the `notes` container), run over an in-memory pipe (a byte at a time and all at once) and over a real loopback socket.
 
 ```sh
 stack/test.sh server
@@ -205,4 +235,4 @@ python3 -B stack/server/h2-curl.py PROGRAM  # against curl --http2-prior-knowled
 
 The HTTP/2 cases (`src/tests/h2.rs`; the last four use a transport that says `speaks_http2`, with and without HTTP/2, an HTTP/1.1 request sent to the one that does, and a client that still sends when that one gives its connection up) send raw bytes (preface, SETTINGS, HEADERS, DATA) and read the frames that come back with a client's HPACK decoder: a GET, a body in two frames, two streams on one connection in both orders, each malformed request above, a body over the limit, the errors, streamed bodies, a stop, the timeouts, a response that waits for the client's window over a real socket, and an HTTP/1.1 client and an HTTP/2 client on one port. `h2-curl.py` starts a program built with `serve` (the `notes` example) and asks it for `/health` and a page over HTTP/2 with curl; it is not part of `test.sh`, and says so when curl has no HTTP/2.
 
-The WebSockets over HTTP/2 (`src/tests/tunnel.rs`) run over loopback sockets with the same raw frames, against routes that echo bytes, do nothing, drop the stream, return early, panic, or write more than a window: the example of RFC 8441 section 5.1 with bytes that come before the answer; a WebSocket and a `GET` on one connection in both orders; each malformed `:protocol` and each refusal; a handler that neither reads nor writes beside a `GET`, a 70,000-byte `POST` and an echo; every byte released after a reset, an early return, a dropped stream and a panic (16 requests at once are then all taken, which they are not if one byte is still held); bytes before an answer that never comes; a second head on a tunnel; a client that never opens its window, one that does, and one that opens it slowly; a client that does not end its side; a request that takes twice the timeout beside two WebSockets whose client answers meanwhile; an answer that waits for the window while a WebSocket goes on; the limit of 8 with a handler that outlives its stream; the places of `MAX_UPGRADED` on a connection and on a real `Server` beside an HTTP/1.1 switch; a stop with open WebSockets, and a handshake during one; the end of a connection with three handlers at work. Two more take the queues by themselves: each byte pushed is counted once whatever becomes of it, and the handler's side waits for room and for bytes while the connection's side never does. The same route over TLS, with the real handshake and frames of `ws`, is in [`https`](../https/README.md) (`src/tests/wss.rs`).
+The WebSockets over HTTP/2 (`src/tests/tunnel.rt`) run over loopback sockets with the same raw frames, against routes that echo bytes, do nothing, drop the stream, return early, panic, or write more than a window: the example of RFC 8441 section 5.1 with bytes that come before the answer; a WebSocket and a `GET` on one connection in both orders; each malformed `:protocol` and each refusal; a handler that neither reads nor writes beside a `GET`, a 70,000-byte `POST` and an echo; every byte released after a reset, an early return, a dropped stream and a panic (16 requests at once are then all taken, which they are not if one byte is still held); bytes before an answer that never comes; a second head on a tunnel; a client that never opens its window, one that does, and one that opens it slowly; a client that does not end its side; a request that takes twice the timeout beside two WebSockets whose client answers meanwhile; an answer that waits for the window while a WebSocket goes on; the limit of 8 with a handler that outlives its stream; the places of `MAX_UPGRADED` on a connection and on a real `Server` beside an HTTP/1.1 switch; a stop with open WebSockets, and a handshake during one; the end of a connection with three handlers at work. Two more take the queues by themselves: each byte pushed is counted once whatever becomes of it, and the handler's side waits for room and for bytes while the connection's side never does. The same route over TLS, with the real handshake and frames of `ws`, is in [`https`](../https/README.md) (`src/tests/wss.rs`).

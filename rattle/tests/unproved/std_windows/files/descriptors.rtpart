@@ -85,11 +85,14 @@ fn copying(r: &mut Report) {
     r.check(1, "the copy has the same file position", text_of(d, 3) == b"345");
     r.check(1, "and the original follows", text_of(a, 3) == b"678");
     r.check(1, "lseek on the copy moves the original", linux::lseek(d as u32, 1, 0) == 1 && text_of(a, 2) == b"12");
+    r.check(1, "dup2 onto itself while open returns the descriptor", unsafe { linux::dup2(a as u32, a as u32) } == a);
     shut(a);
     r.check(1, "the copy outlives the original", text_of(d, 2) == b"34");
     r.check(1, "and has the same inode", fstat(d).size() == 10);
     shut(d);
     r.check(1, "a closed copy is EBADF", linux::fcntl_dupfd_cloexec(d as u32, 1030, 3) == -EBADF);
+    r.check(1, "dup2 onto itself while closed is EBADF", unsafe { linux::dup2(d as u32, d as u32) } == -EBADF);
+    r.check(1, "dup2 onto itself for an unused handle is EBADF", unsafe { linux::dup2(0x7FFF_0000, 0x7FFF_0000) } == -EBADF);
     r.check(1, "so is 3", linux::fcntl_dupfd_cloexec(3, 1030, 3) == -EBADF);
     // The standard handles can be copied; closing the copy leaves them.
     let out = linux::fcntl_dupfd_cloexec(1, 1030, 3);
@@ -202,5 +205,6 @@ fn sockets(r: &mut Report) {
     let number = closed.as_raw_fd();
     drop(closed);
     r.check(3, "a socket that is closed is EBADF", linux::fcntl_dupfd_cloexec(number as u32, 1030, 3) == -EBADF);
+    r.check(3, "dup2 of a closed socket onto itself is EBADF", unsafe { linux::dup2(number as u32, number as u32) } == -EBADF);
     r.check(3, "a socket that is not open is EBADF", linux::fcntl_dupfd_cloexec(0x1235, 1030, 3) == -EBADF);
 }

@@ -507,14 +507,22 @@ fn uuid_among(commands: &[u8]) -> Option<String> {
     None
 }
 
-/// The running executable's build id on Windows, in hex: the hash of the file that the linker writes into the debug
-/// directory under `/Brepro` ([`repro_hash_of`]). Read from the image the loader mapped, so it is the one of the file the
-/// process was started from, even after a rebuild has put another at its path. `Err`: why there is none to read, and what
-/// to do about it.
+/// The build id on Windows, in hex, of the module that holds this code, followed by the main program's where that is another
+/// module (`rattle.exe` has antt in a DLL). It is as good as the hashes are. Each is the hash of the file that the linker
+/// writes into the debug directory under `/Brepro` ([`repro_hash_of`]). Read from the images the loader mapped, so they are
+/// the ones of the files that this process runs, even after a rebuild has put others at their paths. `Err`: why there is none
+/// to read, and what to do about it.
 #[cfg(windows)]
 fn linker_build_id() -> Result<String, String> {
-    repro_hash_of(antt_process_sys::own_image).ok_or_else(|| {
-        "its executable has no build id that antt can read, which is the hash that Microsoft's linker writes into a 64-bit program under /Brepro. antt's cargo build asks for it (crates/antt/build.rs); under another build system, pass /Brepro to link.exe".to_string()
+    fn here() {}
+    let hash_of = |module| repro_hash_of(|at, len| antt_process_sys::image_of(module, at, len));
+    let id = || {
+        let (own, program) = antt_process_sys::own_modules(here)?;
+        let program = program.map_or(Some(String::new()), hash_of)?;
+        Some(hash_of(own)? + &program)
+    };
+    id().ok_or_else(|| {
+        "its executable, or the DLL that antt's code is in, has no build id that antt can read, which is the hash that Microsoft's linker writes into a 64-bit file under /Brepro. antt's cargo build asks for it (crates/antt/build.rs), and so does that of rattle_host.dll (its .cargo/config.toml, which a RUSTFLAGS variable replaces); under another build system, pass /Brepro to link.exe".to_string()
     })
 }
 
@@ -2838,6 +2846,22 @@ impl Header {
         let rows = (of_a_part.as_ref()).or_else(|| interface.get("globals")?.as_array());
         let holds = Vec::from_iter(rows.into_iter().flatten().filter_map(declared_json));
         let names = names_json(&interface, module);
+        // (each entry's names are copied into the object)
+        let listed = [Some(self.shows_in(file)?), self.reads_in(file)?];
+        let mut copied = (listed.iter().flatten())
+            .flat_map(ReadsIn::iter)
+            .map(|r| r.name.len() + r.owner.map_or(0, str::len));
+        let most = crate::records::most_written_out(file.len());
+        if copied
+            .try_fold(0usize, |all, it| {
+                all.checked_add(it).filter(|all| *all <= most)
+            })
+            .is_none()
+        {
+            return Err(format!(
+                "the names that its lists refer to have more than {most} bytes, the most for a file of this size"
+            ));
+        }
         let shows = (self.parsed_shows(file)?.iter())
             .map(|shown| entry_json(shown, true))
             .collect::<Result<Vec<_>, _>>()?;
@@ -7742,6 +7766,37 @@ mod json_tests {
             Err("unknown header key novel".to_string())
         );
     }
+    /// A name is stated once and referred to by number, so the lists of a small file can stand for far more than the file holds.
+    #[test]
+    fn lists_that_stand_for_far_more_than_the_file_are_refused() {
+        let name = "n".repeat(1 << 20);
+        let object = |times: usize| {
+            let reads = vec![
+                OwnedRead {
+                    read: read(ReadKind::Body, &name, Digest([7; 32])),
+                    owner: None,
+                };
+                times
+            ];
+            let (reads, shows) = (encode_reads(&reads), encode_reads(&[]));
+            let content = content_hash("sha256:all", &shows);
+            let lines = format!(
+                "--@ antt-checked {FORMAT}\n--@ kernel k\n--@ module l.M\n--@ library l\n--@ source sha256:src\n--@ content {content}\n\
+                 --@ exports sha256:pub sha256:all\n--@ shows {}\n--@ limits steps 1 bytes 2 nodes 3\n--@ natives nat\n--@ notes []\n--@ holes []\n--@ axioms []\n--@ rests-on []\n--@ interface {{\"globals\":[]}}\n--@ reads complete {times} {}\n",
+                shows.len(),
+                reads.len(),
+            );
+            let file = sealed(&lines, &[&shows[..], &reads[..]].concat());
+            Header::parse(&file).expect("a header").json(&file)
+        };
+        object(2).expect("a file that states a name twice");
+        let refused = object(200).expect_err("far more than the file");
+        assert!(
+            refused.contains("the names that its lists refer to"),
+            "{refused}"
+        );
+    }
+
     /// THE WHOLE OBJECT, of a file that has every kind of line, each with something to say: what each key gives is pinned here, key by key.
     #[test]
     fn the_whole_object_of_a_file_with_every_kind_of_line() {

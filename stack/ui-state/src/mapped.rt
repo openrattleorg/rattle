@@ -1,0 +1,71 @@
+#![dialect(Rust)]
+
+//! Mapped signals: a read-only view of part of a signal, such as one field
+//! of a struct. Issue #893.
+//!
+//! Owns: `Mapped<T, U>`, a signal's handle with the function that picks the
+//! part. Never absorbs: values or subscriptions, which stay in `Signals`.
+//!
+//! The properties it keeps, tested in `tests/mapped.rt`: a view borrows from
+//! the parent's current value and never copies it; reading it subscribes to
+//! the parent; a view of a dropped signal, or one read from another store,
+//! reads nothing and subscribes no one.
+
+use crate::signals::{Reader, Signal, Signals};
+use std::fmt;
+
+/// A read-only view of the part of a `T` signal that `project` borrows.
+///
+/// Copy it freely, or pass it as a prop: a child that takes a
+/// `Mapped<User, str>` can show the name without knowing the rest of `User`,
+/// and cannot write it.
+///
+/// It tracks the whole parent, so any write to the parent wakes its readers,
+/// even one that leaves this part equal. To be woken by one field alone, use
+/// a memo or a [`Store`](crate::stores::Store).
+pub struct Mapped<T, U: ?Sized> {
+    signal: Signal,
+    project: fn(&T) -> &U,
+}
+
+impl<T, U: ?Sized> Mapped<T, U> {
+    /// A view of `signal` through `project`: a plain function, or a closure
+    /// that captures nothing.
+    pub fn new(signal: Signal, project: fn(&T) -> &U) -> Self {
+        Mapped { signal, project }
+    }
+
+    /// The part, without subscribing. None if `signals` has no such signal.
+    pub fn peek<'a>(&self, signals: &'a Signals<T>) -> Option<&'a U> {
+        signals.peek(self.signal).map(self.project)
+    }
+
+    /// The part, and `reader` is woken by the next write to the parent. None
+    /// if `signals` has no such signal.
+    pub fn read<'a>(&self, signals: &'a mut Signals<T>, reader: Reader) -> Option<&'a U> {
+        signals.read(self.signal, reader).map(self.project)
+    }
+}
+
+// Written out, since deriving these would ask the same of `T` and `U`.
+impl<T, U: ?Sized> Clone for Mapped<T, U> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, U: ?Sized> Copy for Mapped<T, U> {}
+
+/// Copies of one view are equal, so an unchanged prop does not rerun a child.
+/// Views made apart may differ even if their functions do the same.
+impl<T, U: ?Sized> PartialEq for Mapped<T, U> {
+    fn eq(&self, other: &Self) -> bool {
+        self.signal == other.signal && std::ptr::fn_addr_eq(self.project, other.project)
+    }
+}
+
+impl<T, U: ?Sized> fmt::Debug for Mapped<T, U> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Mapped").field(&self.signal).finish()
+    }
+}

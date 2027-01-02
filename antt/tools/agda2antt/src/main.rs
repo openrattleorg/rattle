@@ -1390,6 +1390,8 @@ fn emit(
             "no source file under the libraries' directories for any module that {q} could belong to: {GUESSED} (pass the library that declares it with --library)\n"
         ));
     }
+    // (before the first file is written: a link met later would leave the tree half written)
+    tree::refuse_links(out)?;
     for m in modules {
         if m == o.support {
             continue;
@@ -1504,7 +1506,7 @@ fn sample(o: &Opts, libraries: &[agda::AgdaLib]) -> R<bool> {
     } else {
         sample::read_terms(o.terms.as_deref().expect("parse_args requires --terms"))?
     };
-    let copied = sample::copied_libraries(libraries, &o.work)?;
+    let (_copy_directory, copied) = sample::copied_libraries(libraries, &o.work)?;
     let agda = agda::Agda {
         agda: o.agda.clone(),
         libraries: copied,
@@ -3006,6 +3008,38 @@ mod fixture_tests {
         assert!(!run("Above", "Scale-one") && !run("Woven.First", "a"));
         // a small module takes the form that its overrides have
         assert!(run("Above", "Few-a") && run("Above.Few", "a"));
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// What 'emit' does with a link in its output tree (the guard is in 'emit' itself).
+    #[cfg(unix)]
+    #[test]
+    fn emit_writes_nothing_through_a_link() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/modules");
+        let scratch =
+            std::env::temp_dir().join(format!("agda2antt-emit-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let o = emitting(fixture.join("agda/modules.agda-lib"), &scratch);
+        let dumps = ["Above", "Woven"].map(|m| fixture.join(format!("dumps/{m}.dump")));
+        let emits = || emit(&o, &read_libraries(&o).unwrap(), &dumps);
+        emits().unwrap();
+        let (src, outside) = (scratch.join("src"), scratch.join("outside.antt"));
+        let mut written = Vec::new();
+        files_under(&src, "antt", &mut written);
+        // the module files, not the tree's own: each in turn is a link to a file outside
+        for file in &written {
+            let text = std::fs::read_to_string(file).unwrap();
+            std::fs::write(&outside, "mine\n").unwrap();
+            std::fs::remove_file(file).unwrap();
+            std::os::unix::fs::symlink(&outside, file).unwrap();
+            let said = emits().unwrap_err().to_string();
+            assert!(said.contains("symbolic link"), "{said}");
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine\n");
+            std::fs::remove_file(file).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        assert!(!written.is_empty());
         let _ = std::fs::remove_dir_all(&scratch);
     }
 

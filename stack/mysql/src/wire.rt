@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+//! Packet headers and sequence numbers are shared by both directions of an exchange.
+
+use crate::Error;
+use std::io::{Read, Write};
+
+// A length of 0xff_ffff would require another packet, even for an exact fit.
+pub(crate) const MAX_PACKET: usize = 0xff_fffe;
+
+/// Login needs only a greeting, short challenges and status or error messages.
+const MAX_LOGIN_PACKET: usize = 16 * 1024;
+
+/// The exchange determines the incoming size limit and whether to decode ERR.
+pub(crate) enum Phase {
+    /// TLS was requested but the greeting still comes from an unverified peer.
+    BeforeTls,
+    /// Login over plain TCP or an established TLS connection.
+    Login,
+    /// Commands and their result packets after login.
+    Command,
+}
+
+/// The stream and the sequence number expected for the next packet in either direction.
+pub(crate) struct Wire<S> {
+    pub(crate) stream: S,
+    pub(crate) sequence: u8,
+}
+
+impl<S: Read + Write> Wire<S> {
+    /// Start a new command at sequence number zero.
+    pub(crate) fn reset(&mut self) {
+        self.sequence = 0;
+    }
+
+    /// Send and flush one complete packet before waiting for a reply.
+    pub(crate) fn write(&mut self, body: &[u8]) -> Result<(), Error> {
+        if body.len() > MAX_PACKET {
+            return Err(Error::TooLarge("outgoing packet needs fragmentation"));
+        }
+        let mut header = (body.len() as u32).to_le_bytes();
+        header[3] = self.sequence;
+        self.stream.write_all(&header)?;
+        self.stream.write_all(body)?;
+        self.stream.flush()?;
+        self.sequence = self.sequence.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Read one complete non-error reply. An ERR packet ends the exchange.
+    pub(crate) fn read(&mut self) -> Result<Vec<u8>, Error> {
+        self.read_packet(Phase::Command)
+    }
+
+    /// Check the header against the phase limit before allocating the payload.
+    pub(crate) fn read_packet(&mut self, phase: Phase) -> Result<Vec<u8>, Error> {
+        let mut header = [0; 4];
+        self.stream.read_exact(&mut header)?;
+        if header[3] != self.sequence {
+            return Err(Error::Protocol("unexpected packet sequence number"));
+        }
+        header[3] = 0;
+        let length = u32::from_le_bytes(header) as usize;
+        if !matches!(phase, Phase::Command) && length > MAX_LOGIN_PACKET {
+            return Err(Error::TooLarge("incoming login packet exceeds 16 KiB"));
+        }
+        if length > MAX_PACKET {
+            return Err(Error::TooLarge("incoming packet needs fragmentation"));
+        }
+        let mut body = vec![0; length];
+        self.stream.read_exact(&mut body)?;
+        self.sequence = self.sequence.wrapping_add(1);
+        match body.first() {
+            None => Err(Error::Protocol("empty reply")),
+            Some(0xff) if matches!(phase, Phase::BeforeTls) => {
+                Err(Error::Authentication("received an error before TLS verification"))
+            }
+            Some(0xff) => Err(server_error(&body)),
+            _ => Ok(body),
+        }
+    }
+}
+
+/// Decode an ERR packet, including the form without a SQL state before login.
+fn server_error(body: &[u8]) -> Error {
+    if body.len() < 3 {
+        return Error::Protocol("missing server error code");
+    }
+    let code = u16::from_le_bytes([body[1], body[2]]);
+    let (state, message) = if body.get(3) == Some(&b'#') {
+        if body.len() < 9 || !body[4..9].is_ascii() {
+            return Error::Protocol("invalid SQL state");
+        }
+        (Some(String::from_utf8_lossy(&body[4..9]).into_owned()), &body[9..])
+    } else {
+        (None, &body[3..])
+    };
+    Error::Server { code, state, message: String::from_utf8_lossy(message).into_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, ErrorKind};
+
+    fn reply(bytes: &[u8]) -> Wire<Cursor<Vec<u8>>> {
+        Wire { stream: Cursor::new(bytes.to_vec()), sequence: 0 }
+    }
+
+    #[test]
+    fn each_command_restarts_the_sequence_but_a_reply_continues_it() {
+        let mut wire = reply(&[0, 0, 0, 0, 0, 1, 0, 0, 1, 42]);
+        wire.write(&[3]).unwrap();
+        assert_eq!(wire.read().unwrap(), vec![42]);
+        wire.reset();
+        wire.write(&[1]).unwrap();
+        assert_eq!(wire.stream.into_inner(), [1, 0, 0, 0, 3, 1, 0, 0, 1, 42, 1, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn command_packets_in_both_directions_can_exceed_the_login_limit() {
+        let mut wire = reply(&[]);
+        let payload = vec![42; 16 * 1024 + 1];
+        wire.write(&payload).unwrap();
+        assert_eq!(reply(&wire.stream.into_inner()).read().unwrap(), payload);
+    }
+
+    #[test]
+    fn a_bad_header_or_short_payload_is_an_error() {
+        assert!(matches!(reply(&[1, 0, 0, 2, 1]).read(), Err(Error::Protocol(_))));
+        assert!(matches!(reply(&[255, 255, 255, 0]).read(), Err(Error::TooLarge(_))));
+        assert_eq!(reply(&[2, 0, 0, 0, 1]).read(), Err(Error::Io(ErrorKind::UnexpectedEof)));
+    }
+
+    #[test]
+    fn server_errors_have_a_code_and_may_have_a_state() {
+        assert_eq!(
+            reply(b"\x0c\0\0\0\xff\x28\x04#42000bad").read(),
+            Err(Error::Server { code: 1064, state: Some("42000".to_owned()), message: "bad".to_owned() })
+        );
+        assert_eq!(
+            reply(b"\x05\0\0\0\xff\x10\x04no").read(),
+            Err(Error::Server { code: 1040, state: None, message: "no".to_owned() })
+        );
+        assert!(matches!(reply(b"\x04\0\0\0\xff\x10\x04#").read(), Err(Error::Protocol(_))));
+    }
+}

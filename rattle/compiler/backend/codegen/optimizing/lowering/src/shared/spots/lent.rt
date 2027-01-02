@@ -85,6 +85,8 @@ pub(crate) fn wanted(layouts: &Layouts<'_>, types: &[Ty], spots: &[Spot]) -> Vec
     lent
 }
 
+/// Whether a value of this type has an integer register as its home. Only such a local can be
+/// lent, since the register then holds an address.
 fn takes_integers(layouts: &Layouts<'_>, ty: Ty) -> bool {
     match layouts.shape(ty) {
         Some(shape) => matches!(home_class(layouts, shape), Class::Int),
@@ -92,6 +94,10 @@ fn takes_integers(layouts: &Layouts<'_>, ty: Ty) -> bool {
     }
 }
 
+/// Whether the local's own register is meant to hold the address of its value in memory that
+/// isn't the local's own: the plan wants it so or it is bare, it doesn't only point to storage,
+/// and `find` gives it no bytes of its own; `start` decides whether the address is usable, since
+/// that needs a live memory loan of the local.
 pub(crate) fn is_lent(pass: &Lowering<'_>, local: Local) -> bool
     ensures { result ≡ is_lent_in (fixed pass.now) local }
 {
@@ -101,6 +107,8 @@ pub(crate) fn is_lent(pass: &Lowering<'_>, local: Local) -> bool
         && (local as usize) < pass.homes.len()
 }
 
+/// Whether the local is larger than 16 bytes and has no place of its own, neither registers nor
+/// memory, so that its register can only point to its value.
 pub(super) fn is_bare(pass: &Lowering<'_>, local: Local) -> bool
     ensures { result ≡ is_bare_in (fixed pass.now) local }
 {
@@ -111,6 +119,7 @@ pub(super) fn is_bare(pass: &Lowering<'_>, local: Local) -> bool
     matches!(home.source, Source::Pieces(run) if run.len == 0) && home.size > 16
 }
 
+/// The partial loan by which a lent local borrows its memory.
 pub(super) fn loan_of(local: Local) -> Loan
     ensures { loan_of result ≡ memory_loan local }
 {
@@ -134,6 +143,7 @@ pub(super) fn take_loans(pass: &mut Lowering<'_>) -> Vec<Loan>
     lent
 }
 
+/// The loans that leave this pass with another loan of memory, so callers must move them over.
 fn carried(pass: &Lowering<'_>) -> Vec<Loan>
     ensures value {
         AreAmong (loans_of result) (loans_of pass.now.loans)
@@ -150,6 +160,7 @@ fn carried(pass: &Lowering<'_>) -> Vec<Loan>
     lent
 }
 
+/// The loans of locals that are not spare, kept in the pass as they are.
 fn plain(pass: &Lowering<'_>) -> Vec<Loan>
     ensures value {
         AreAmong (loans_of result) (loans_of pass.now.loans)
@@ -168,6 +179,7 @@ fn plain(pass: &Lowering<'_>) -> Vec<Loan>
     plain
 }
 
+/// Whether the loan leaves this pass with another loan of memory.
 fn is_carried(pass: &Lowering<'_>, loan: Loan) -> bool
     ensures {
         IsTrue result → IsCarried (fixed pass.now) (is_spare_in (fixed pass.now)) (loan_of loan)
@@ -179,6 +191,7 @@ fn is_carried(pass: &Lowering<'_>, loan: Loan) -> bool
     is_of_spare(pass, loan)
 }
 
+/// Whether the loan is the whole buffer loan of a spare local.
 fn is_of_spare(pass: &Lowering<'_>, loan: Loan) -> bool
     ensures {
         IsTrue result
@@ -190,6 +203,7 @@ fn is_of_spare(pass: &Lowering<'_>, loan: Loan) -> bool
         & laid::is_spare(pass, loan.local)
 }
 
+/// Whether the loan is a partial loan of memory for a lent local.
 fn is_of_memory(pass: &Lowering<'_>, loan: Loan) -> bool
     ensures {
         IsTrue result
@@ -212,6 +226,10 @@ pub(super) fn keep_if_quiet(lent: &mut Vec<Loan>, statement: &Statement<'_>)
     }
 }
 
+/// How the statement uses a lent local, if it does at all: a load that points the local's
+/// register at the address of its source place, a store that writes the local's value to the
+/// address of its destination place, a copy of its value, or an extract of a part of it. `None`
+/// also if the place of a load or store can't be read here.
 pub(super) fn usage<'a>(
     pass: &Lowering<'_>,
     shared: &Shared,

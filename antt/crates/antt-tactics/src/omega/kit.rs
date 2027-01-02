@@ -139,11 +139,41 @@ impl Kit {
 
     /// The type `a ≡ b`, as the theorems write it.
     pub fn path(&self, tc: &mut Tc, a: Tm, b: Tm) -> Tm {
-        let mut ty = tc.m.type_text(self.def(K::BothWays));
-        while let Some((_, rest)) = pi(tc, ty) {
-            ty = rest;
+        self.path_of(tc, self.nat.1, a, b)
+    }
+
+    /// `Path {0} ty a b`, as the theorems write it.
+    pub fn path_of(&self, tc: &mut Tc, ty: Tm, a: Tm, b: Tm) -> Tm {
+        let mut t = tc.m.type_text(self.def(K::BothWays));
+        while let Some((_, rest)) = pi(tc, t) {
+            t = rest;
         }
-        tc.app(tc.m.terms.head_of(ty), &[self.nat.1, a, b])
+        tc.app(tc.m.terms.head_of(t), &[ty, a, b])
+    }
+
+    /// `(compare_def, Ordering DataId, sort, levels, Ordering Tm, first ConId)` from `K::CompareLt`.
+    pub fn ordering(&self, tc: &mut Tc) -> (DefId, DataId, u32, antt_values::Levels, Tm, ConId) {
+        let mut rest = tc.m.type_text(self.def(K::CompareLt));
+        let mut path_ty = Tm(0);
+        for _ in 0..3 {
+            let Some((a, b)) = pi(tc, rest) else {
+                unreachable!("the type of compare-lt");
+            };
+            (path_ty, rest) = (a, b);
+        }
+        let args = tc.m.terms.applied(path_ty).1;
+        let ord_tm = args[0];
+        let cmp_call = args[1];
+        let Node::Data(ord_data, ord_sort, ord_levels) = tc.m.node(ord_tm) else {
+            unreachable!("Ordering data");
+        };
+        let cmp_def =
+            tc.m.terms
+                .def(tc.m.terms.head_of(cmp_call))
+                .expect("compare")
+                .0;
+        let first_con = tc.m.data(ord_data).first_con;
+        (cmp_def, ord_data, ord_sort, ord_levels, ord_tm, first_con)
     }
 
     /// That `a < b`, of two numerals for which it holds.

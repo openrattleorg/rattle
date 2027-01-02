@@ -1,0 +1,192 @@
+//! A lightbox: a gallery opens a picture large and lets you go to the next.
+//! It is a modal dialog, so Tab and Shift+Tab stay inside it, Escape closes
+//! it, and closing gives focus back to the small picture last shown. Arrows
+//! go to the previous and next picture, as the buttons do.
+//!
+//! The app says which small picture opened it (`open`) and gives the path of
+//! each one, so focus goes back to the one for the picture last shown.
+
+#![dialect(Rust)]
+
+use crate::part::{open_text, Part};
+use crate::Key;
+use ui::a11y::{focus_order, next_focus};
+use ui::diff::Path;
+use ui::element::{BuildError, Element};
+
+/// A picture in the lightbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub src: String,
+    pub alt: String,
+    pub description: String,
+}
+
+/// The words of a lightbox, in the user's language.
+#[derive(Clone, Copy)]
+pub struct Words<'a> {
+    /// What it is: "lightbox".
+    pub kind: &'a str,
+    /// "Previous picture".
+    pub previous: &'a str,
+    /// "Next picture".
+    pub next: &'a str,
+    /// "Close".
+    pub close: &'a str,
+    /// "3 of 12" for the shown picture (1-based) and the total.
+    pub position: &'a dyn Fn(usize, usize) -> String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lightbox {
+    id: String,
+    pictures: Vec<Picture>,
+    shown: usize,
+    open: bool,
+    /// The small picture for each picture, in the same order.
+    openers: Vec<Path>,
+}
+
+impl Lightbox {
+    /// A closed lightbox over these pictures.
+    pub fn new(id: &str, pictures: Vec<Picture>) -> Lightbox {
+        Lightbox {
+            id: id.to_string(),
+            pictures,
+            shown: 0,
+            open: false,
+            openers: Vec::new(),
+        }
+    }
+
+    pub fn shown(&self) -> usize {
+        self.shown
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Opens on `shown`, remembering the small picture `openers` for each
+    /// picture. Returns where focus goes: the first stop inside the dialog
+    /// at `at` in `page` (the page as rendered open), or the dialog itself.
+    pub fn open(&mut self, page: &Element, at: &Path, shown: usize, openers: Vec<Path>) -> Path {
+        self.open = true;
+        self.openers = openers;
+        self.shown = if self.pictures.is_empty() { 0 } else { shown.min(self.pictures.len() - 1) };
+        stops_inside(page, at).into_iter().next().unwrap_or_else(|| at.clone())
+    }
+
+    /// Closes the lightbox. Returns the small picture for the picture last
+    /// shown, where focus goes back.
+    pub fn close(&mut self) -> Option<Path> {
+        self.open = false;
+        let opener = self.openers.get(self.shown).cloned();
+        self.openers.clear();
+        opener
+    }
+
+    /// Shows `picture`. Returns whether there is such a picture.
+    pub fn show(&mut self, picture: usize) -> bool {
+        if picture >= self.pictures.len() {
+            return false;
+        }
+        self.shown = picture;
+        true
+    }
+
+    /// The button for the next picture was pressed; after the last, the first.
+    pub fn next(&mut self) {
+        if self.pictures.is_empty() {
+            return;
+        }
+        self.show((self.shown + 1) % self.pictures.len());
+    }
+
+    /// The button for the previous picture was pressed.
+    pub fn previous(&mut self) {
+        if self.pictures.is_empty() {
+            return;
+        }
+        self.show(self.shown.checked_sub(1).unwrap_or(self.pictures.len() - 1));
+    }
+
+    /// A key pressed while focus is at `focus`. Arrows go to the previous
+    /// and next picture. Tab and Shift+Tab move among the stops inside the
+    /// dialog and wrap there, and Escape closes it and returns to the small
+    /// picture last shown.
+    pub fn key(&mut self, page: &Element, at: &Path, focus: Option<&Path>, key: Key) -> Option<Path> {
+        if !self.open {
+            return None;
+        }
+        match key {
+            Key::Left => {
+                self.previous();
+                None
+            }
+            Key::Right => {
+                self.next();
+                None
+            }
+            Key::Tab | Key::BackTab => {
+                let stops = stops_inside(page, at);
+                if stops.is_empty() {
+                    return Some(at.clone());
+                }
+                next_focus(&stops, focus, key == Key::BackTab)
+            }
+            Key::Escape => self.close(),
+            _ => None,
+        }
+    }
+
+    /// The lightbox, named `label`. Closed, it is `hidden`, so nothing in it
+    /// is announced or reached by Tab.
+    pub fn view(&self, label: &str, words: Words) -> Result<Element, BuildError> {
+        let total = self.pictures.len();
+        let position = if total == 0 { (words.position)(0, 0) } else { (words.position)(self.shown + 1, total) };
+        let (src, alt, description) = match self.pictures.get(self.shown) {
+            Some(picture) => (picture.src.as_str(), picture.alt.as_str(), picture.description.as_str()),
+            None => ("", "", ""),
+        };
+        let button = |part: &str, name: &str| {
+            Part::new("button", part).attr("type", "button").attr("aria-label", name).build()
+        };
+        Part::new("div", "lightbox")
+            .attr("role", "dialog")
+            .attr("aria-modal", "true")
+            .attr("aria-label", label)
+            .attr("aria-roledescription", words.kind)
+            .attr("id", &self.id)
+            .attr("tabindex", "-1")
+            .attr("data-state", open_text(self.open))
+            .attr_if(!self.open, "hidden", "")
+            .child(button("previous", words.previous))
+            .child(button("next", words.next))
+            .child(button("close", words.close))
+            .child(
+                Part::new("img", "picture")
+                    .attr("src", src)
+                    .attr("alt", alt)
+                    .build(),
+            )
+            .child(
+                Part::new("p", "description")
+                    .attr("id", format!("{}-description", self.id))
+                    .text(description)
+                    .build(),
+            )
+            .child(
+                Part::new("p", "position")
+                    .attr("aria-live", "polite")
+                    .text(&position)
+                    .build(),
+            )
+            .build()
+    }
+}
+
+/// The focus stops of `page` inside the element at `at`, in Tab order.
+fn stops_inside(page: &Element, at: &Path) -> Vec<Path> {
+    focus_order(page).into_iter().filter(|path| path.starts_with(at) && path != at).collect()
+}

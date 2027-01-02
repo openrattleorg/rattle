@@ -80,6 +80,15 @@ class Case(unittest.TestCase):
         self.assertEqual(got, code, out + err)
         return out if code == 0 else err
 
+    def need_links(self):
+        """Skip, with the reason, when this account may not make a link. Asked here and now: only a missing right skips."""
+        probe = self.base / "link-probe"
+        try:
+            os.symlink(self.base, probe, target_is_directory=True)
+        except (OSError, NotImplementedError) as why:
+            self.skipTest("this account may not make a symbolic link (%s)" % why)
+        probe.unlink()
+
     def tc(self, *argv, **how):
         return self.run_in("toolchain", *argv, **how)
 
@@ -198,6 +207,7 @@ class Install(Case):
         self.assertEqual(self.left_over(), ["one"])
 
     def test_force_over_a_link_leaves_the_linked_folder(self):
+        self.need_links()
         built = self.built()
         self.tc("link", "one", str(built))
         self.install("one", FILES, "--force")
@@ -233,6 +243,7 @@ class Install(Case):
 
 class LinkAndRemove(Case):
     def test_a_link_is_used_and_its_removal_keeps_the_folder(self):
+        self.need_links()
         built = self.built()
         self.tc("link", "dev", str(built))
         self.assertEqual(self.tc("list"), "dev -> %s\n" % built)
@@ -255,6 +266,7 @@ class LinkAndRemove(Case):
         self.assertIn("no default toolchain", self.tc("default", code=1))
 
     def test_a_link_whose_folder_is_gone_can_be_removed(self):
+        self.need_links()
         built = self.built()
         self.tc("link", "dev", str(built))
         built.rename(self.base / "moved")
@@ -338,6 +350,7 @@ class Pin(Case):
         self.tc("which")
 
     def test_a_linked_toolchain_has_no_sha256_to_match(self):
+        self.need_links()
         self.tc("link", "one", str(self.built()))
         self.pin(self.text)
         self.assertIn("was linked", self.tc("which", code=1))

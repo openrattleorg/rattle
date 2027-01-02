@@ -1,7 +1,7 @@
 # ui-web
 
 The browser renderer from [RFC 0058](../../rfcs/0058-front-end.md).
-The [counter](examples/counter.rs) is an ordinary [ui-state app](../ui-state/README.md).
+The [counter](examples/counter.rt) is an ordinary [ui-state app](../ui-state/README.md).
 The same code that builds the native tests is meant for the browser. Rattle does not build the
 stack for the browser yet ([#779](https://github.com/openrattleorg/rattle/issues/779)), so `build.py`
 says so and stops, and the browser tests wait.
@@ -43,7 +43,9 @@ submitted values locally. Reset restores the initial signal values.
 An unchanged signal can refuse an edit even when there are no patches.
 The host reconciles the live field with its rendered default, skips
 matching values to keep the caret, and lets the IME finish composing
-before replacing a draft. Ordinary inputs keep their existing behavior.
+before replacing a draft. A refused radio edit restores the group's
+choice over the whole form, or the whole tree for a radio in no form.
+Ordinary inputs keep their existing behavior.
 The code field of [`ui-primitives`](../ui-primitives/README.md) carries the
 mark too, since it refuses characters.
 
@@ -61,7 +63,7 @@ mark too, since it refuses characters.
   the value or key as UTF-8. Submit adds nothing. Kind 4 is a
   [custom event](#custom-elements-and-web-components). From 5 (`TYPED`) on,
   the kind is 5 plus the event's place in `names()`, and its
-  [data](src/typed.rs) follows: a count of numbers and one of texts, the
+  [data](src/typed.rt) follows: a count of numbers and one of texts, the
   numbers as f64, then each text after its length. Kind 65,536 (`CONTACT`)
   is one finger going down, moving or lifting, with its time. The host sends
   it from the first touch on an element with a gesture listener to the last
@@ -113,7 +115,7 @@ python3 -B stack/ui-web/test_rich_text.py
 ```
 
 The [native tests](src/tests.rs) check both frame shapes, dispatch and teardown.
-The last command also needs Chrome or Chromium. Set `CHROME` to its executable
+The last two commands also need Chrome or Chromium. Set `CHROME` to its executable
 if needed. The [browser tests](tests.js) run the compiled counter, check its DOM
 writes and exercise all six patch kinds, including focus across keyed moves. An SVG
 chart built from a frame must match the same chart parsed from the server's
@@ -123,7 +125,7 @@ in an SVG `title` or `desc` is HTML, and `xml:lang` on an HTML node is a
 plain name, as the parser has them.
 The size check requires the sum of the separately gzipped HTML, JS and Wasm
 files of the counter to stay below 50,000 bytes. An app that sends out no
-value of its own (`emit`, `script::post`) carries no floating-point formatting. The dial runs as `<rattle-dial>` from plain HTML: an attribute and an `<x-dial>` event reach it, its `value-change` leaves it, a move keeps it and a removal stops it. [The scripts example](examples/scripts.rs) gets a snippet's value, three messages, a reply and a thrown error back. [The interop example](examples/interop.rs) fetches a `data:` URL, hears a page timer call back three times, and calls `Math.max`. [The every example](examples/every.rs) listens for all 83 standard events on a field and its form, and prints each with its data. [The gestures example](examples/gestures.rs) is touched by one finger, two and a pen, all sent by the test's own script. [The later example](examples/later.rs) counts clicks while its handler awaits a promise and a fetch, shows a rejection, and a second app hears nothing of the first one's late answer. [The stopwatch example](examples/stopwatch.rs) ticks by itself, and once it is stopped nothing wakes the app. No server or package install is needed for
+value of its own (`emit`, `script::post`) carries no floating-point formatting. The dial runs as `<rattle-dial>` from plain HTML: an attribute and an `<x-dial>` event reach it, its `value-change` leaves it, a move keeps it and a removal stops it. [The scripts example](examples/scripts.rt) gets a snippet's value, three messages, a reply and a thrown error back. [The interop example](examples/interop.rt) fetches a `data:` URL, hears a page timer call back three times, and calls `Math.max`. [The every example](examples/every.rt) listens for all 83 standard events on a field and its form, and prints each with its data. [The gestures example](examples/gestures.rt) is touched by one finger, two and a pen, all sent by the test's own script. [The later example](examples/later.rt) counts clicks while its handler awaits a promise and a fetch, shows a rejection, and a second app hears nothing of the first one's late answer. [The stopwatch example](examples/stopwatch.rt) ticks by itself, and once it is stopped nothing wakes the app. No server or package install is needed for
 the test.
 
 ## Custom elements and web components
@@ -139,10 +141,12 @@ host listens while the event captures, so an event that does not bubble
 still reaches the app. Event names are lowercase letters, digits and `-`.
 
 A handler sends events out with `ui_web::emit::emit(name, detail)`. They
-leave after the event's patches, to `mount`'s `emit(name, detail)` option.
+leave after the event's patches, to `mount`'s `emit(name, detail)` option. Outside an event
+that `ui-web` delivered (under `ui-live`, in a server render) nothing would take them:
+`emit` answers `EmitError::NoPage`, as `script::run` does.
 
 [`element.js`](element.js) exports an app as a custom element that plain
-HTML can use. [The dial](examples/dial.rs) is one:
+HTML can use. [The dial](examples/dial.rt) is one:
 
 ```js
 import {define} from "./element.js";
@@ -211,8 +215,35 @@ composition is in. When that happens, the editor drops the composition text
 and requests a fresh paint at the end of composition. Edits to other blocks
 leave it alone, also when they add blocks below it. If an edit adds a block
 equal to that one beside it, the text goes into the first of the two.
-Composition testing used Chrome through DevTools, with Firefox, Safari and
-physical Android still unverified.
+
+The mounted fixture checks editing, selection, clipboard, drop, app integration,
+and Undo during composition. Chrome uses DevTools for input and composition.
+Firefox uses WebDriver for keyboard and pointer input, and WebKitGTK uses X11
+input. Firefox and WebKitGTK use synthetic composition and drop events and
+the X11 clipboard. The mounted fixtures need the Rattle Wasm browser target.
+Safari and physical Android are still unverified.
+
+Firefox and WebKitGTK need a Linux X11 display with a window manager and
+`xclip`. Firefox also needs `geckodriver`. Set `FIREFOX` or `GECKODRIVER` if
+either executable is outside its default location. WebKitGTK needs
+`xdotool` and the [`foreign-gtk`](../foreign-gtk/README.md) runtime.
+Use `--browser` to supply a Firefox executable or a built `rich_text_window`.
+
+```sh
+python3 -B stack/ui-web/test_rich_text.py
+python3 -B stack/ui-web/test_rich_text.py firefox
+python3 -B stack/ui-web/test_rich_text.py webkit
+```
+
+The native-model probe drives the same page adapter in Chrome and applies
+patches from a Linux Rattle program. It checks typing, Undo, hostile and
+trusted HTML paste, and DevTools composition, including an edit after the
+commit. It uses the Linux Rattle compiler and runs without the Wasm browser
+target.
+
+```sh
+python3 -B stack/ui-web/test_rich_text.py native
+```
 
 ## The user's languages
 
@@ -227,7 +258,7 @@ messages.choose_locale(languages().iter().map(String::as_str));
 
 When the user changes the list while the app runs, its root element gets a
 `languagechange` event: listen with `data-on-languagechange` and choose again.
-[The languages example](examples/languages.rs) does both. A page that starts
+[The languages example](examples/languages.rt) does both. A page that starts
 from server HTML should keep the locale the server chose, in its snapshot,
 so that both render the same text. The list is empty outside a browser.
 
@@ -258,7 +289,7 @@ the root element gets a `window-change` event: listen with
 `data-on-window-change`, report again and read again each query whose reader
 woke. A woken reader is not subscribed until it reads again. A query sees the
 new size and the new preferences at once, never one with the old value of the
-other. [The theme example](examples/theme.rs) follows all three, and
+other. [The theme example](examples/theme.rt) follows all three, and
 `test_theme.py` changes them in Chrome or Chromium while it runs.
 
 For [server HTML](#start-from-server-html), restore the server's layout first:
@@ -297,7 +328,9 @@ Posts wait until the snippet sets `onmessage`, as with a message port. A new
 run on a channel takes it over, so later posts reach only the new snippet.
 `channel.signal`, an `AbortSignal`, then aborts for the old one, as it does
 when the app stops: a snippet that holds on to something lets go of it there.
-[The scripts example](examples/scripts.rs) returns `6 * 7`, and counts to
+`channel.host` is the element that the app is mounted in, to look for the app's
+own elements.
+[The scripts example](examples/scripts.rt) returns `6 * 7`, and counts to
 three, replies, then returns the reply.
 
 A channel is named as an emitted event is, and cannot be `click`, `input`,
@@ -335,12 +368,12 @@ stays live during the wait. The call is made when the future is first polled.
 `ui.js` returns its answer under the call's own number in an event frame of
 kind 255, and the futures it woke go on in that dispatch. An answer whose
 future is gone, or whose app has stopped, is dropped.
-[The later example](examples/later.rs) awaits a promise of the page and then
+[The later example](examples/later.rt) awaits a promise of the page and then
 a fetch while its counter keeps counting.
 
 ## Notifications and location
 
-[`notify`](src/notify.rs) and [`geo`](src/geo.rs) use the same channels.
+[`notify`](src/notify.rt) and [`geo`](src/geo.rt) use the same channels.
 Listen with `data-on-<channel>` and read each detail with the module's own
 `Update::read(detail)`:
 
@@ -356,9 +389,48 @@ Listen with `data-on-<channel>` and read each detail with the module's own
 Browsers ask the person during a click or a key press, and only on HTTPS or
 loopback pages. A watch ends with its app; a notification stays. Chrome on
 Android shows notifications only through a service worker, which this does not
-have, so `show` answers `Failed` there. [The device example](examples/device.rs)
+have, so `show` answers `Failed` there. [The device example](examples/device.rt)
 has a button for each call. `test.py` runs it against stand-ins for the two
 browser objects.
+
+## Camera and microphone
+
+[`media`](src/media.rt) opens the devices for one element of the app, given by
+its `id`. A `<video>` shows the picture, without the sound, so that nobody
+hears themselves:
+
+```rust
+use ui_web::media::{self, Camera, Devices};
+
+media::open("booth", &Devices { element: "view", camera: Some(Camera::Front), microphone: true })?;
+```
+
+The browser asks the person at that moment and not before. Listen with
+`data-on-booth` and read each detail with `media::Update::read(detail)`:
+
+| Call | Updates on the channel |
+|---|---|
+| `media::open(channel, &devices)` | `Open { camera, microphone }`, or `Denied`, `NoDevice`, `Busy`, `Unsupported` or `Failed(reason)` |
+| `media::photo(channel)` | `Photo(photo)`: a JPEG as a `data:` address, with its size |
+| `media::record(channel, most_ms)` | `Recording(url)` after `finish`, after `most_ms`, or when the devices stop |
+| `media::finish(channel)` | Ends the recording |
+| `media::close(channel)` | `Closed` |
+
+`TakenBack` comes when the person takes the permission back or unplugs a device
+while it runs. If one of the two ends, both stop; the app can open the other one
+again. `NotNow` answers a photo or a recording that is not possible, such as a
+photo without a camera.
+
+The devices stop when their element leaves the page, also if the browser was
+still asking, and when its `id` changes, since the renderer can reuse an element
+for another component. They stop with the app too, and when the channel is used
+for something else. A recording stays in memory until it is given to the app as
+one text, so this is for short ones. Browsers open the devices only on HTTPS or
+loopback pages.
+
+[The camera example](examples/camera.rt) has a button for each call.
+It was tried in Chrome with the browser's own test devices when it was written,
+by a test that is not in this repository, and never with a real camera.
 
 ## Print
 
@@ -374,7 +446,7 @@ How the paper looks stays with your `@media print` styles. A frame that
 scrolls inside the part is not opened. Text that stands directly in an
 element around the part leaves an empty line. A page in a sandboxed frame
 without `allow-modals` cannot print, and gets no answer.
-[The print example](examples/print.rs) does both. `test_print.py` checks the
+[The print example](examples/print.rt) does both. `test_print.py` checks the
 sheets that Chrome or Chromium makes.
 
 ## Share and vibrate
@@ -397,8 +469,80 @@ job. Files cannot be shared yet.
 touched the page) or `Unsupported`. A computer with no motor may well say
 `Accepted`, so never tell something by vibration alone.
 `vibrate::stop("shaken")` ends a pattern.
-[The share example](examples/share.rs) does both; `test_share.py` tries each
+[The share example](examples/share.rt) does both; `test_share.py` tries each
 answer in Chrome or Chromium.
+
+## Notches and the on-screen keyboard
+
+```rust
+use ui_web::safe_area::{self, CLEAR, Covered};
+
+let screen = Node::new("main")?.attr("style", CLEAR)?;
+safe_area::watch("covered")?;
+```
+
+`watch` lets the page reach the screen's edges (`viewport-fit=cover`, unless
+the page chose for itself) and measures what covers them. It sets `--ui-top`,
+`--ui-right`, `--ui-bottom`, `--ui-left` and `--ui-keyboard` on the page's
+root, in pixels, for `CLEAR` and for your own CSS, and keeps them right as the
+phone turns and the keyboard comes and goes. `CLEAR` is the padding of an
+element that fills the screen, such as a column with a bar at its end: the
+bar then stays above the keyboard. `Covered::read` gives the same five sizes
+to the app. The keyboard's is measured from the screen's edge, so keep clear
+of the larger of `bottom` and `keyboard`, not of the sum.
+
+A browser tells of its keyboard only by showing less of the page. One that
+shrinks the page itself needs nothing more, and `keyboard` stays 0.
+[The safe area example](examples/safe_area.rt) has such a bar. Where it is was
+checked in Chrome when this was written, by a test that is not in this
+repository; the tests here check what the app reads.
+
+## Links that open the app
+
+```rust
+use ui_state::app_links::AppLinks;
+use ui_web::opened;
+
+const LINKS: AppLinks<'static> = AppLinks { hosts: &["notes.example.org"], schemes: &["web+notes"] };
+
+opened::listen("opened")?; // once, as the app starts
+// ... and on each custom event "opened":
+if let Some(address) = opened::read(detail) {
+    history.open(&LINKS, &address)?; // or why it was refused
+}
+```
+
+The first address is the one the page was opened with, so the app starts at
+the page a link names; the server answers every page path with the app's HTML.
+An installed app hears of each later link too, in a browser that has
+`launchQueue`. Set `one_window` in its
+[`Manifest`](../ui-pwa/README.md) so that such a link goes to the open window,
+and `schemes` so that a `web+notes:` link opens the app at all.
+[`AppLinks`](../ui-state/README.md#links-that-open-the-app) decides which
+address is the app's, and refuses the rest. The address bar stays as it is.
+[The opened example](examples/opened.rt) shows where each link leads.
+It was tried in Chrome with good and bad ones when it was written; that test is
+not in this repository.
+
+## Passkeys
+
+```rust
+use ui_web::passkey;
+
+passkey::register("passkey", "/passkey/start", "/passkey/finish")?; // for the account that is signed in
+passkey::sign_in("passkey", "/sign-in/start", "/sign-in/finish")?;  // asks for no name
+```
+
+Each asks your server for a challenge, hands it to the browser, and sends the
+browser's answer back; the server's side is
+[`passkeys`](../passkeys/README.md). Call them from a click.
+`passkey::Outcome::read` says what became of it: `Done` with the text the
+server answered, `Dismissed` (closed, too slow, or no passkey here: browsers
+do not say which), `Exists` when this device has one for the account already,
+`Refused` with the server's status, `Unsupported`, or `Failed` with a reason.
+Offering passkeys in a name field as the person types is not there yet.
+It was tried in Chrome with its virtual authenticator when it was written, by a
+test that is not in this repository.
 
 ## Heavy work in a browser worker
 
@@ -432,7 +576,7 @@ instance of its own with its own memory: it sees no signal, no DOM and no
 `cancel` ends the work at any point. New work on the same channel, or the end of the
 app, ends it without an answer. Each start makes a worker and an instance, which takes
 some milliseconds, so keep short work on the page. A Content Security
-Policy needs `worker-src blob:`. [The heavy example](examples/heavy.rs) runs the
+Policy needs `worker-src blob:`. [The heavy example](examples/heavy.rt) runs the
 same function both ways. `test_work.py` checks in Chrome or Chromium that the page
 draws a frame at least every 50 ms during two seconds of work.
 
@@ -455,7 +599,7 @@ Each frame also says whether the person asks for less motion
 (`prefers-reduced-motion`), and then the motion ends at once, also in the
 middle of its way. Each frame runs the handler and draws the view again, so
 a change that needs no code, such as a fade on hover, is better a CSS
-transition. [The motion example](examples/motion.rs) moves a box by a spring
+transition. [The motion example](examples/motion.rt) moves a box by a spring
 and shakes it by keyframes. `test_motion.py` checks in Chrome or Chromium
 what is drawn in each frame.
 
@@ -467,7 +611,7 @@ every platform. After the first render and after each event, `ui.js` reads
 what was logged and calls `console.debug`, `info`, `warn` or `error`
 with the source and message as `%s` arguments, so no logged text is read
 as a console format. To send the records elsewhere, pass `mount` a `log`
-option, `log(level, source, message)`. `examples/chatty.rs` logs on every
+option, `log(level, source, message)`. `examples/chatty.rt` logs on every
 click, and `test.py` checks that each record reaches the console once.
 
 ## Load parts of an app on first use
@@ -493,8 +637,8 @@ mount(document.querySelector("main"), shell.instance.exports);
 | Takes only a relative path ending in `.wasm`, no `..` | A chunk comes from the app's own site |
 
 It is an `element.js` element: `ui-ready` fires once the part shows, and its
-events leave it as any app's do. In [the shell](examples/shell.rs) the
-settings route is [its own app](examples/settings.rs);
+events leave it as any app's do. In [the shell](examples/shell.rt) the
+settings route is [its own app](examples/settings.rt);
 `test_lazy.py` serves both over HTTP and checks in Chrome that the shell
 holds none of the settings code, that the chunk is not fetched before the
 route shows, and that it is fetched once across two visits.
@@ -652,7 +796,7 @@ requires that the tests catch each one.
 
 ## Stream independent regions
 
-The [native page builder](src/stream.rs) produces pieces for
+The [native page builder](src/stream.rt) produces pieces for
 `http::response::Response::streaming(200, page.render(shell, idle))`.
 Set `Content-Type` to `text/html; charset=utf-8`. The stack server flushes
 each piece. Disable buffering in any proxy between it and the browser.

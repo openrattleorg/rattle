@@ -21,6 +21,7 @@ const TAKE_IT: &[&[&str]] = &[
     &["interface", "--codegen-output", "app.rtc", "main.rt"],
     &["codegen-interface", "main.rt"],
     &["mir", "main.rt"],
+    &["analysis", "main.rt"],
     &["bodies", "main.rt"],
     &["expand", "main.rt"],
     &["lint", "main.rt"],
@@ -42,6 +43,26 @@ const REFUSE_IT: &[&[&str]] = &[
     &["theorem", "main.rt"],
     &["typing", "app.theorem"],
 ];
+
+/// What they write for a program that unwinds goes through the objects, and those are x86-64 code.
+#[test]
+fn no_step_builds_a_part_that_unwinds_for_arm64() {
+    for step in TAKE_IT.iter().filter(|it| it[0] != "mir" && it[0] != "verdict") {
+        let mut words = vec![step[0], "--crate-name", "app", "--output", "app", "--panic", "unwind"];
+        words.extend(step[1..].iter().copied());
+        let refused = Err(String::from(
+            "error: no panic unwinds on ARM64 yet, so an ARM64 target takes no `--panic unwind`",
+        ));
+        // `arm64-link` writes for ARM64 without being told.
+        let expected = if step[0] == "arm64-link" { refused.clone() } else { Ok(()) };
+        assert_eq!(parse(&words), expected, "{words:?}");
+        for target in ["arm64-macos", "aarch64-linux"] {
+            let mut words = words.clone();
+            words.extend(["--target", target]);
+            assert_eq!(parse(&words), refused, "{words:?}");
+        }
+    }
+}
 
 #[test]
 fn a_step_takes_an_arm64_target_or_refuses_it() {

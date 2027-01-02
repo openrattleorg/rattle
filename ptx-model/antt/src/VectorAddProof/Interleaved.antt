@@ -5,9 +5,10 @@
 -- works with any current output, so another thread may have stored first.
 
 from PTXModel.Interleaving use
-    Access, AllHalted, Event, EveryScheduleCorrect, EveryScheduleRaceFree, Launch, Local,
-    NoConflicts, SequentialFinishes, UniqueIndices, ValidSchedule, initial-local, log-access,
-    run-schedule, tick, turn, vector-run
+    Access, AllHalted, EnoughTurns, Event, EveryScheduleCorrect, EveryScheduleFinishes,
+    EveryScheduleRaceFree, Launch, Local, NoConflicts, SequentialFinishes, UniqueIndices,
+    ValidSchedule, initial-local, log-access, run-schedule, tick, turn, turn-count, turn-credit,
+    vector-run
 unfoldable from PTXModel.Interp use InterpComputes
 from PTXModel.Memory use Memory, storeCell
 unfoldable from PTXModel.Memory use MemoryComputes
@@ -18,17 +19,17 @@ from PTXModel.Syntax.Value use boolean, f32, u32
 from PTXModel.VectorAdd use vectorAddCode
 unfoldable from PTXModel.VectorAdd use VectorAddComputes
 from PTXModel.VectorAddProof use
-    FitsAddresses, KnownSum, ceiling-grid-covers, cell-address, grid-threads, load-after, load-in,
-    ordered-range-covers, store-after, store-in, sum-at, vector-add-correct, vector-memory,
+    Covers, FitsAddresses, KnownSum, ceiling-grid-covers, cell-address, grid-threads, load-after,
+    load-in, ordered-range-covers, store-after, store-in, sum-at, vector-add-correct, vector-memory,
     vector-result, zip-sum-at
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
 from native.Bridge use from_ℕ, from_ℕ-to_ℕ, to_ℕ
 from native.Decide use dec_lt, ℕ_discrete
 from native.List use
     ext_get_or, get_elem?, get_elem?-from_ℕ, get_or, get_or-set-ne, get_or-set_same, length,
     length-append, length-set, length-zip_with, set
-from native.Nat use min-eq_left, zero-add
+from native.Nat use min-eq_left, sub-add-eq, sub-eq-zero_of_le, sub-zero, suc-sub-suc, zero-add
 from std.Bool use Bool, cond, false, false≢true, true
 use std.List as L
 from std.List use List, Memᴰ, [], append_assoc, map, range, zip_with, ◌++◌, ◌∷◌
@@ -74,12 +75,18 @@ data Plan (a b pad : Memory) (i : ℕ) : Bool → Local → Type 0 where
       → Plan a b pad i (did-write e written) next
       → Plan a b pad i written t
 
+abbrev plan-steps :
+    {a b pad : Memory} {i : ℕ} {written : Bool} {t : Local} → Plan a b pad i written t → ℕ
+plan-steps (done stopped wrote) = 0
+plan-steps (advance running next e step tail) = suc (plan-steps tail)
+
 abbrev reg-step : Local → Reg → Value → Local
 reg-step t r v = record t { regs = setReg r v t.regs; pc = t.pc + 1 }
 
 initial-plan : (a b pad : Memory) (i : ℕ)
     → length b ≡ length a
-    → Plan a b pad i false (initial-local (length a) i)
+    → (p : Plan a b pad i false (initial-local (length a) i)) × (plan-steps p
+        ≡ cond (leb (length a) i) 7 11)
 unfolding InterpComputes MemoryComputes SyntaxComputes VectorAddComputes
 initial-plan a b pad i b-size =
     let n = length a in
@@ -89,56 +96,66 @@ initial-plan a b pad i b-size =
     let s3 = reg-step s2 bAddr (u32 (n * 4 + i * 4)) in
     let s4 = reg-step s3 outAddr (u32 (n * 8 + i * 4)) in
     let s5 = reg-step s4 p (boolean (leb n i)) in
-    advance refl s1 none (λ out size. refl)
-      (advance refl s2 none (λ out size. refl)
-        (advance refl s3 none (λ out size. refl)
-          (advance refl s4 none (λ out size. refl)
-            (advance refl s5 none (λ out size. refl)
-              (elim (dec_lt i n) [
-                | no past ↦
-                    let s = record s5 { pc = 10 } in
-                    advance refl s none (λ out size. rw ((leb-eq-true_iff n i).1 (omega past)) refl)
-                      (advance refl (record s { halted = true }) none (λ out size. refl)
-                        (done refl λ live. absurd (past live)))
-                | yes live ↦
-                    let s6 = record s5 { pc = 6 } in
-                    let s7 = reg-step s6 aValue (f32 (get_or a i 0)) in
-                    let s8 = reg-step s7 bValue (f32 (get_or b i 0)) in
-                    let s9 = reg-step s8 sum (f32 (sum-at a b i)) in
-                    let s10 = record s9 { pc = 10 } in
-                    let read-a = some (record { cell = i; write = false }, left live) in
-                    let read-b = some (record { cell = n + i; write = false }, right live) in
-                    let write = some (record { cell = n + (n + i); write = true }, result live) in
-                    let right-address : n * 4 + i * 4 ≡ (n + i) * 4 = omega in
-                    let out-address : n * 8 + i * 4 ≡ (n + (n + i)) * 4 = omega in
-                    advance refl s6 none (λ out size. rw ((leb-eq-false_iff n i).1 live) refl)
-                      (advance refl s7 read-a
+    let tail : (p : Plan a b pad i false s5) × (plan-steps p ≡ cond (leb n i) 2 6) =
+      elim (dec_lt i n) [
+        | no past ↦
+            let s = record s5 { pc = 10 } in
+            let out-of-range = (leb-eq-true_iff n i).1 (omega past) in
+            (advance refl s none (λ out size. rw out-of-range refl)
+                (advance refl (record s { halted = true }) none (λ out size. refl)
+                  (done refl λ live. absurd (past live))),
+              rw out-of-range refl)
+        | yes live ↦
+            let s6 = record s5 { pc = 6 } in
+            let s7 = reg-step s6 aValue (f32 (get_or a i 0)) in
+            let s8 = reg-step s7 bValue (f32 (get_or b i 0)) in
+            let s9 = reg-step s8 sum (f32 (sum-at a b i)) in
+            let s10 = record s9 { pc = 10 } in
+            let read-a = some (record { cell = i; write = false }, left live) in
+            let read-b = some (record { cell = n + i; write = false }, right live) in
+            let write = some (record { cell = n + (n + i); write = true }, result live) in
+            let right-address : n * 4 + i * 4 ≡ (n + i) * 4 = omega in
+            let out-address : n * 8 + i * 4 ≡ (n + (n + i)) * 4 = omega in
+            let in-range = (leb-eq-false_iff n i).1 live in
+            (advance refl s6 none (λ out size. rw in-range refl)
+                (advance refl s7 read-a
+                  (λ out size.
+                    rw (zero-add (i * 4), cell-address i, load-in a (b ++ (out ++ pad)) i live)
+                      refl)
+                  (advance refl s8 read-b
+                    (λ out size.
+                      rw (right-address, cell-address (n + i), load-after a (b ++ (out ++ pad)) i,
+                          load-in b (out ++ pad) i (omega b-size))
+                        refl)
+                    (advance refl s9 none (λ out size. refl)
+                      (advance refl s10 write
                         (λ out size.
-                          rw
-                            (zero-add (i * 4), cell-address i, load-in a (b ++ (out ++ pad)) i live)
-                            refl)
-                        (advance refl s8 read-b
-                          (λ out size.
-                            rw (right-address, cell-address (n + i),
-                                load-after a (b ++ (out ++ pad)) i,
-                                load-in b (out ++ pad) i (omega b-size))
-                              refl)
-                          (advance refl s9 none (λ out size. refl)
-                            (advance refl s10 write
-                              (λ out size.
-                                let v = sum-at a b i in
-                                let next = set out i v ++ pad in
-                                let stores =
-                                  store-after a (b ++ (out ++ pad)) (b ++ next) (length b + i) v (
-                                    store-after b (out ++ pad) next i v
-                                      (store-in out pad i v (omega size))) in
-                                let shifted =
-                                  ap (λ k. storeCell (n + (k + i)) v (vector-memory a b out pad))
-                                    (sym b-size) in
-                                rw (out-address, cell-address (n + (n + i)), shifted ∙ stores) refl)
-                              (advance refl (record s10 { halted = true }) none (λ out size. refl)
-                                (done refl λ h. refl))))))
-              ])))))
+                          let v = sum-at a b i in
+                          let next = set out i v ++ pad in
+                          let stores =
+                            store-after a (b ++ (out ++ pad)) (b ++ next) (length b + i) v (
+                              store-after b (out ++ pad) next i v
+                                (store-in out pad i v (omega size))) in
+                          let shifted =
+                            ap (λ k. storeCell (n + (k + i)) v (vector-memory a b out pad))
+                              (sym b-size) in
+                          rw (out-address, cell-address (n + (n + i)), shifted ∙ stores) refl)
+                        (advance refl (record s10 { halted = true }) none (λ out size. refl)
+                          (done refl λ h. refl)))))),
+              rw in-range refl)
+      ] in
+    let p =
+      advance refl s1 none (λ out size. refl)
+        (advance refl s2 none (λ out size. refl)
+          (advance refl s3 none (λ out size. refl)
+            (advance refl s4 none (λ out size. refl)
+              (advance refl s5 none (λ out size. refl) tail.0)))) in
+    let five-more = λ (k : ℕ). suc (suc (suc (suc (suc k)))) in
+    (p,
+      ap five-more tail.1 ∙ elim (leb n i) as (λ past. five-more (cond past 2 6) ≡ cond past 7 11) [
+        | false ↦ refl
+        | true ↦ refl
+      ])
 
 -- A write only establishes another correct cell. A correct cell stays correct.
 abbrev Keeps : Memory → Memory → Memory → Memory → Type 0
@@ -158,6 +175,21 @@ keep-ready : {a b pad out next : Memory} {ids : List ℕ} {ts : List Local}
     → Ready a b pad next ids ts
 keep-ready keep empty = empty
 keep-ready keep (slot spec value rest) = slot spec (λ w. keep _ (value w)) (keep-ready keep rest)
+
+abbrev remaining :
+    {a b pad out : Memory} {ids : List ℕ} {ts : List Local} → Ready a b pad out ids ts → ℕ → ℕ
+remaining empty i = 0
+remaining (slot plan known rest) zero = plan-steps plan
+remaining (slot plan known rest) (suc i) = remaining rest i
+
+keep-remaining :
+    {a b pad out next : Memory} {ids : List ℕ} {ts : List Local} (keep : Keeps a b out next)
+    (ready : Ready a b pad out ids ts) (i : ℕ)
+    → remaining (keep-ready keep ready) i ≡ remaining ready i
+unfolding keep-ready
+keep-remaining keep empty i = refl
+keep-remaining keep (slot plan known rest) zero = refl
+keep-remaining keep (slot plan known rest) (suc i) = keep-remaining keep rest i
 
 footprint-live : {n i : ℕ} {access : Access} → Footprint n i access → i < n
 footprint-live (left h) = h
@@ -201,36 +233,52 @@ first-access ids n i (some (access, foot)) = (i, refl, foot)
 
 checked-turn : (a b pad out : Memory) (ids : List ℕ) (ts : List Local) (j : ℕ)
     → length out ≡ length a
-    → Ready a b pad out ids ts
-    → j < length ids
+    → (ready : Ready a b pad out ids ts) → j < length ids
     → (us : List Local) × (next : Memory) × (notice : Option Access) × (turn vectorAddCode j ts
           (vector-memory a b out pad)
         ≡ some (us, vector-memory a b next pad, notice))
       × (length next ≡ length a)
-      × Ready a b pad next ids us
-      × Keeps a b out next
+      × (after : Ready a b pad next ids us) × Keeps a b out next
       × AccessOK ids (length a) j notice
+      × ((i : ℕ) → remaining after i ≡ remaining ready i - turn-credit i j)
 checked-turn a b pad out [] [] j size empty valid = absurd omega
 checked-turn a b pad out [] (t ∷ ts) j size ready valid = elim ready [ ]
 checked-turn a b pad out (i ∷ ids) [] j size ready valid = elim ready [ ]
 checked-turn a b pad out (i ∷ ids) (t ∷ ts) zero size (slot (done stopped final) known rest) valid =
-    (t ∷ ts, out, none, rw stopped refl, size, slot (done stopped final) known rest, λ j old. old,
-      tt)
+    let before : Ready a b pad out (i ∷ ids) (t ∷ ts) = slot (done stopped final) known rest in
+    (t ∷ ts, out, none, rw stopped refl, size, before, λ j old. old, tt,
+      λ k. elim k as (λ q. remaining before q ≡ remaining before q - turn-credit q 0) [
+        | zero ↦ refl
+        | suc q ↦ sym (sub-zero (remaining rest q))
+      ])
 checked-turn a b pad out (i ∷ ids) (t ∷ ts) zero size
       (slot (advance live next e step plan) known rest) valid =
     let fact = effect-good a b out i _ e size known in
-    (next ∷ ts, update-output a b i e out, observe e, rw (step out size) refl, fact.0,
-      slot plan fact.2 (keep-ready fact.1 rest), fact.1, first-access ids (length a) i e)
+    let before : Ready a b pad out (i ∷ ids) (t ∷ ts) =
+      slot (advance live next e step plan) known rest in
+    let after = slot plan fact.2 (keep-ready fact.1 rest) in
+    (next ∷ ts, update-output a b i e out, observe e, rw (step out size) refl, fact.0, after,
+      fact.1, first-access ids (length a) i e,
+      λ k. elim k as (λ q. remaining after q ≡ remaining before q - turn-credit q 0) [
+        | zero ↦ sym (suc-sub-suc (plan-steps plan) 0 ∙ sub-zero (plan-steps plan))
+        | suc q ↦ keep-remaining fact.1 rest q ∙ sym (sub-zero (remaining rest q))
+      ])
 checked-turn a b pad out (i ∷ ids) (t ∷ ts) (suc j) size (slot spec known rest) valid =
     let r = checked-turn a b pad out ids ts j size rest omega in
-    (t ∷ r.0, r.1, r.2, rw r.3 refl, r.4, slot spec (λ w. r.6 i (known w)) r.5, r.6,
+    let before = slot spec known rest in
+    let after = slot spec (λ w. r.6 i (known w)) r.5 in
+    (t ∷ r.0, r.1, r.2, rw r.3 refl, r.4, after, r.6,
       elim r.2
           as (λ notice.
             AccessOK ids (length a) j notice → AccessOK (i ∷ ids) (length a) (suc j) notice) [
               | none ↦ λ h. h
               | some _ ↦ λ h. h
             ]
-        r.7)
+        r.7,
+      λ k. elim k as (λ q. remaining after q ≡ remaining before q - turn-credit q (suc j)) [
+        | zero ↦ sym (sub-zero (plan-steps spec))
+        | suc q ↦ r.8 q
+      ])
 
 abbrev Logged : List ℕ → ℕ → List Event → Type 0
 Logged ids n events = (e : Event) → Memᴰ e events → Attributed ids n e.thread e.access
@@ -254,30 +302,69 @@ snapshot ts a b out pad log = record {
 
 checked-run : (a b pad out : Memory) (ids schedule : List ℕ) (ts : List Local) (log : List Event)
     → length out ≡ length a
-    → Ready a b pad out ids ts
-    → Logged ids (length a) log
+    → (ready : Ready a b pad out ids ts) → Logged ids (length a) log
     → ValidSchedule schedule (length ids)
     → (us : List Local) × (next : Memory) × (events : List Event) × (length next ≡ length a)
       × (run-schedule vectorAddCode schedule (snapshot ts a b out pad log)
           ≡ some (snapshot us a b next pad events))
-      × Ready a b pad next ids us
-      × Logged ids (length a) events
+      × (after : Ready a b pad next ids us) × Logged ids (length a) events
+      × ((i : ℕ) → remaining after i ≡ remaining ready i - turn-count i schedule)
 checked-run a b pad out ids [] ts log size ready logging valid =
-    (ts, out, log, size, refl, ready, logging)
+    (ts, out, log, size, refl, ready, logging, λ i. sym (sub-zero (remaining ready i)))
 checked-run a b pad out ids (j ∷ js) ts log size ready logging valid =
     let r = checked-turn a b pad out ids ts j size ready valid.0 in
     let later =
       checked-run a b pad r.1 ids js r.0 (log-access j r.2 log) r.4 r.5
         (add-log ids (length a) j r.2 log r.7 logging) valid.1 in
-    (later.0, later.1, later.2, later.3, rw r.3 later.4, later.5, later.6)
+    (later.0, later.1, later.2, later.3, rw r.3 later.4, later.5, later.6,
+      λ i.
+        later.7 i
+        ∙ ap (λ k. k - turn-count i js) (r.8 i)
+        ∙ sym (sub-add-eq (remaining ready i) (turn-credit i j) (turn-count i js)))
 
 initial-ready : (a b out pad : Memory) (ids : List ℕ)
     → length b ≡ length a
     → Ready a b pad out ids (map (initial-local (length a)) ids)
 initial-ready a b out pad [] same = empty
 initial-ready a b out pad (i ∷ ids) same =
-    slot (initial-plan a b pad i same) (λ impossible. absurd (false≢true impossible))
+    slot (initial-plan a b pad i same).0 (λ impossible. absurd (false≢true impossible))
       (initial-ready a b out pad ids same)
+
+initial-remaining : (a b out pad : Memory) (ids : List ℕ) (same : length b ≡ length a) (i : ℕ)
+    → remaining (initial-ready a b out pad ids same) i ≤ 11
+unfolding initial-ready
+initial-remaining a b out pad [] same i = omega
+initial-remaining a b out pad (i ∷ ids) same zero =
+    let p = initial-plan a b pad i same in
+    let bound : cond (leb (length a) i) 7 11 ≤ 11 =
+      elim (leb (length a) i) as (λ past. cond past 7 11 ≤ 11) [ false ↦ omega | true ↦ omega ] in
+    subst (λ k. k ≤ 11) (sym p.1) bound
+initial-remaining a b out pad (i ∷ ids) same (suc q) = initial-remaining a b out pad ids same q
+
+plan-finished :
+    {a b pad : Memory} {i : ℕ} {written : Bool} {t : Local} (p : Plan a b pad i written t)
+    → plan-steps p ≡ 0
+    → t.halted ≡ true
+plan-finished (done stopped wrote) spent = stopped
+plan-finished (advance running next e step tail) spent = absurd omega
+
+ready-finished :
+    {a b pad out : Memory} {ids : List ℕ} {ts : List Local} (ready : Ready a b pad out ids ts)
+    → ((i : ℕ) → i < length ids → remaining ready i ≡ 0)
+    → AllHalted ts
+ready-finished empty spent = tt
+ready-finished (slot plan known rest) spent = (plan-finished plan (spent 0 omega),
+    ready-finished rest λ i inside. spent (suc i) (omega inside))
+
+pub vector-add-enough-turns : EveryScheduleFinishes
+vector-add-enough-turns a b out pad ids order b-size size valid enough =
+    let r =
+      checked-run a b pad out ids order (map (initial-local (length a)) ids) [] size
+        (initial-ready a b out pad ids b-size) (λ e seen. absurd (not-nil seen)) valid in
+    (snapshot r.0 a b r.1 pad r.2, r.4,
+      ready-finished r.5 λ i inside.
+        let bound = initial-remaining a b out pad ids b-size i in
+        r.7 i ∙ sub-eq-zero_of_le (omega (bound, enough i inside)))
 
 halted-wrote : {a b pad : Memory} {i : ℕ} {w : Bool} {t : Local}
     → Plan a b pad i w t
@@ -321,6 +408,24 @@ vector-add-every-order a b out pad ids order b-size size fits covers valid =
         ap (λ cells. vector-memory a b cells pad)
           (final-output a b r.1 b-size r.3
             λ j live. halted-known r.5 halted j live (covers j live)))
+
+pub vector-add-enough-turns-result : (a b out pad ids order : List ℕ)
+    → length b ≡ length a
+    → length out ≡ length a
+    → FitsAddresses (length a)
+    → Covers ids (length a)
+    → ValidSchedule order (length ids)
+    → EnoughTurns order (length ids)
+    → (final : Launch) × (vector-run ids order (length a) (vector-memory a b out pad) ≡ some final)
+      × AllHalted final.locals
+      × (final.memory ≡ vector-result a b pad)
+vector-add-enough-turns-result a b out pad ids order b-size size fits covers valid enough =
+    let finished = vector-add-enough-turns a b out pad ids order b-size size valid enough in
+    let correct = vector-add-every-order a b out pad ids order b-size size fits covers valid in
+    let same = some_inj.0 (sym correct.1 ∙ finished.1) in
+    let halted = subst (λ (s : Launch). AllHalted s.locals) (sym same) finished.2 in
+    (finished.0, finished.1, finished.2,
+      subst (λ (s : Launch). s.memory ≡ vector-result a b pad) same (correct.2 halted))
 
 -- Reads are below the output region. A write identifies its kernel index.
 write-cell : {n i : ℕ} {a : Access} → Footprint n i a → a.write ≡ true → a.cell ≡ n + (n + i)
@@ -418,7 +523,7 @@ finish-in-order a b pad count out pre [] log bounds b-size size halted =
     ([], snapshot (pre ++ []) a b out pad log, tt, refl, halted-append pre [] halted tt)
 finish-in-order a b pad count out pre (i ∷ ids) log bounds b-size size halted =
     let ts = map (initial-local (length a)) ids in
-    drain a b pad i count pre ts (omega bounds) out log size (initial-plan a b pad i b-size)
+    drain a b pad i count pre ts (omega bounds) out log size (initial-plan a b pad i b-size).0
       (λ impossible. absurd (false≢true impossible))
       λ next cells events done size'.
         let prefix = pre ++ [ next ] in

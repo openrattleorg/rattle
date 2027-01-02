@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Local AArch64 integer selection after register promotion. Match only
+// unshifted instructions. W writes zero the high half of the X register.
+use super::{BranchKind, DATA, DEST, LEFT, RIGHT, CodeBuf, fields};
+use crate::arm64::*;
+use crate::buf::FixupKind;
+
+const SF: u32 = 1 << 31;
+
+/// Recognizes the UBFM form that zero-extends a 32-bit value into an X register.
+fn extend(w: u32) -> bool {
+    w & !1023u32 == ubfm64(0, 0, 0, 31)
+}
+
+/// Recognizes unshifted ADD, SUB, AND, MUL, or ORR in either integer register width.
+fn arithmetic(w: u32) -> bool {
+    let op = (w | SF) & 0xffe0_fc00;
+    op == add_reg(0, 0, 0) || op == sub_reg(0, 0, 0) || op == and_reg(0, 0, 0)
+        || op == mul(0, 0, 0) || op == orr_reg(0, 0, 0)
+}
+
+/// Recognizes the MADD encoding, including MUL with a zero addend.
+fn multiply_add(w: u32) -> bool {
+    w & 0x7fe0_8000 == 0x1b00_0000
+}
+
+/// Recognizes either width of ADD or SUB with an unshifted immediate.
+fn immediate(w: u32) -> bool {
+    let op = (w | SF) & 0xffc0_0000;
+    op == add_imm(0, 0, 0) || op == sub_imm(0, 0, 0)
+}
+
+/// Tests whether a real GPR can be discarded according to the liveness mask, excluding register 31.
+fn dead(live: u32, reg: u32) -> bool {
+    reg != XZR && live & (1u32 << reg) == 0
+}
+
+// Fold a producer and its single adjacent consumer. A later write to the
+// temporary also kills the producer, even if the new result is live.
+/// Returns one instruction for an adjacent producer and consumer when the intermediate value can be dropped.
+fn pair(a: u32, b: u32, live: u32) -> Option<u32> {
+    let tmp = a & 31;
+    let rd = b & 31;
+    let rn = (b >> 5) & 31;
+    let rm = (b >> 16) & 31;
+    if tmp == XZR { return None; }
+    if a == movz(tmp, 65535, 0) && b == movk(tmp, 65535, 1) {
+        return Some(movn(tmp, 0, 0) & !SF);
+    }
+    // LSRV reads only the low six bits of its shift count.
+    if b == lsrv(rd, rn, tmp) && tmp != rn && (tmp == rd || dead(live, tmp)) {
+        if a & 0xffe0_0000 == movz(0, 0, 0) {
+            return Some(lsr_imm(rd, rn, (a >> 5) & 63));
+        }
+    }
+    let compare = b == cmp_reg(rn, rm);
+    let src = (a >> 16) & 31;
+    if a == mov_reg(tmp, src) && rn == tmp && rm != tmp {
+        if compare && dead(live, tmp) { return Some(cmp_reg(src, rm)); }
+        if multiply_add(b) && ((b >> 10) & 31) != tmp && (rd == tmp || dead(live, tmp)) {
+            return Some((b & !0x3e0u32) | (src << 5));
+        }
+    }
+    if !dead(live, tmp) && (compare || tmp != rd) { return None; }
+    // Register 31 in an ADD/SUB immediate can denote SP.
+    if tmp == rm && rn != tmp && rn != XZR && a & 0xfffe_0000 == movz(0, 0, 0) {
+        let n = (a >> 5) & 4095;
+        if compare { return Some(cmp_imm(rn, n)); }
+        if rd == XZR { return None; }
+        if b == add_reg(rd, rn, rm) { return Some(add_imm(rd, rn, n)); }
+        if b == sub_reg(rd, rn, rm) { return Some(sub_imm(rd, rn, n)); }
+        if b == and_reg(rd, rn, rm) && n == 63 { return Some(ubfm64(rd, rn, 0, 5)); }
+        if b == and_reg(rd, rn, rm) && n == 1 { return Some(ubfm64(rd, rn, 0, 0)); }
+    }
+    if rd == XZR { return None; }
+    if a & 0xffe0_0000 == movz(0, 0, 0) && b == ubfm64(rd, tmp, 0, 5) {
+        return Some(movz(rd, (a >> 5) & 63, 0));
+    }
+    if a == (movn(tmp, 0, 0) & !SF) {
+        if b == and_reg(rd, rn, tmp) && rn != tmp { return Some(ubfm64(rd, rn, 0, 31)); }
+        if b == (sub_reg(rd, tmp, rm) & !SF) && rm != tmp {
+            // (2^32 - 1) - x modulo 2^32 is MVN Wd, Wm.
+            return Some(0x2a20_03e0 | (rm << 16) | rd);
+        }
+    }
+    if a == mul(tmp, (a >> 5) & 31, (a >> 16) & 31) && rn == tmp && rm != tmp
+        && (b | SF) == add_reg(rd, rn, rm) {
+        // A narrow sum needs only the low word of the product.
+        return Some((a & 0x7fff_83e0) | (b & SF) | (rm << 10) | rd);
+    }
+    if arithmetic(a) || immediate(a) || multiply_add(a) {
+        if b == mov_reg(rd, tmp) { return Some((a & !31u32) | rd); }
+        if extend(b) && rn == tmp { return Some((a & !(SF | 31)) | rd); }
+    }
+    if b == mov_reg(rd, tmp) && (extend(a) || a & 0xffe0_ffe0 == 0x2a20_03e0) {
+        return Some((a & !31u32) | rd);
+    }
+    None
+}
+
+// CMP W agrees with CMP X of zero-extended operands on C and Z. Do not
+// use it for a signed condition, or where any other consumer sees NZCV.
+/// Removes two zero extensions before a compare whose caller only uses C and Z.
+fn compare32(a: u32, b: u32, c: u32, live: u32) -> Option<u32> {
+    let x = a & 31;
+    let y = b & 31;
+    if x == y || !dead(live, x) || !dead(live, y) || c != cmp_reg(x, y) { return None; }
+    let left = (a >> 5) & 31;
+    let right = (b >> 5) & 31;
+    if !extend(a) || !extend(b) || right == x { return None; }
+    Some(cmp_reg(left, right) & !SF)
+}
+
+/// Propagates the GPR liveness mask backward through one word, treating unknown encodings as reading everything.
+fn live_before(w: u32, mut live: u32) -> u32 {
+    let rd = w & 31;
+    let usage = fields(w);
+    if w & 0xff80_0000 == movk(0, 0, 0) { return live | (1u32 << rd); }
+    if multiply_add(w) {
+        if rd != XZR { live &= !(1u32 << rd); }
+        return live | (1u32 << ((w >> 5) & 31)) | (1u32 << ((w >> 16) & 31))
+            | (1u32 << ((w >> 10) & 31));
+    }
+    if usage == 0 { return u32::MAX; }
+    if rd != XZR && usage & DEST != 0 { live &= !(1u32 << rd); }
+    if usage & LEFT != 0 { live |= 1u32 << ((w >> 5) & 31); }
+    if usage & RIGHT != 0 { live |= 1u32 << ((w >> 16) & 31); }
+    if usage & DATA != 0 { live |= 1u32 << rd; }
+    live
+}
+
+impl CodeBuf {
+    /// Hoists eligible constants, then combines local integer operations and carry tests before resolving labels.
+    #[partial]
+    pub(crate) fn fold_integers(&mut self) {
+        self.lift_literals();
+        // The first scan exposes masks and removes dead copies. The second
+        // can then consume those masks and combine adjacent multiply/add.
+        self.select_integer();
+        self.select_integer();
+        self.fold_carry_tests();
+    }
+
+    /// Uses backward GPR liveness to fold integer sequences while respecting entry labels and relocation sites.
+    #[partial]
+    fn select_integer(&mut self) {
+        let n = self.words.len();
+        let mut target = vec![false; n];
+        let mut fixed = vec![false; n];
+        let mut incoming = vec![u32::MAX; n];
+        let mut unsigned = vec![false; n];
+        for label in &self.labels {
+            if let Some(pos) = label {
+                if let Some(f) = target.get_mut(*pos) { *f = true; }
+            }
+        }
+        for fix in &self.fixups {
+            if let Some(f) = fixed.get_mut(fix.word_idx) { *f = true; }
+            if let FixupKind::U32Offset { .. } = fix.kind {
+                if let Some(f) = fixed.get_mut(fix.word_idx.wrapping_add(1)) { *f = true; }
+            }
+        }
+        for patch in &self.patches {
+            let i = patch.word_idx;
+            if let Some(f) = fixed.get_mut(i) { *f = true; }
+            if let BranchKind::Flags(code) = patch.kind {
+                if let Some(f) = incoming.get_mut(i) { *f = u32::MAX << 18; }
+                if let Some(f) = unsigned.get_mut(i) { *f = matches!(code, 0 | 1 | 2 | 3 | 8 | 9); }
+            }
+        }
+        // A jump passes only values read before the target overwrites them.
+        // Stop at the first unknown word, keeping every other register live.
+        for patch in &self.patches {
+            let BranchKind::B = patch.kind else { continue; };
+            let Some(Some(pos)) = self.labels.get(patch.label) else { continue; };
+            let mut mask = u32::MAX;
+            for d in (0usize..8).rev() {
+                let pc = pos.wrapping_add(d);
+                let w = self.words.get(pc).copied().unwrap_or(0);
+                if fixed.get(pc).copied().unwrap_or(true) {
+                    mask = incoming.get(pc).copied().unwrap_or(u32::MAX);
+                } else {
+                    mask = live_before(w, mask);
+                }
+            }
+            if let Some(slot) = incoming.get_mut(patch.word_idx) { *slot = mask; }
+        }
+        let mut remove = vec![false; n];
+        let mut live = u32::MAX;
+        let mut i = n;
+        while i > 0 {
+            i = i.wrapping_sub(1);
+            let Some(&w) = self.words.get(i) else { break; };
+            let rd = w & 31;
+            let barrier = fixed.get(i).copied().unwrap_or(true);
+            if barrier && (w & 0xff80_0000 == movk(0, 0, 0) || w & 0xff80_0000 == movz(0, 0, 0)) {
+                // Link-time offsets have unknown values but known register uses.
+                live = live_before(w, live);
+            } else if barrier {
+                // As in keep_doubles, scratch GPRs don't survive a MIR flags branch.
+                live = incoming.get(i).copied().unwrap_or(u32::MAX);
+            } else if dead(live, rd) && (arithmetic(w) || extend(w) || w & 0xff80_0000 == movz(0, 0, 0)) {
+                if let Some(f) = remove.get_mut(i) { *f = true; }
+            } else {
+                let j = i.wrapping_sub(1);
+                let k = j.wrapping_sub(1);
+                if !target.get(i).copied().unwrap_or(true) && !fixed.get(j).copied().unwrap_or(true) {
+                    let a = self.words.get(j).copied().unwrap_or(0);
+                    if unsigned.get(i.wrapping_add(1)).copied().unwrap_or(false)
+                        && !target.get(j).copied().unwrap_or(true) && !fixed.get(k).copied().unwrap_or(true) {
+                        let first = self.words.get(k).copied().unwrap_or(0);
+                        if let Some(result) = compare32(first, a, w, live) {
+                            if let Some(slot) = self.words.get_mut(k) { *slot = result; }
+                            if let Some(f) = remove.get_mut(i) { *f = true; }
+                            if let Some(f) = remove.get_mut(j) { *f = true; }
+                            i = j;
+                            continue;
+                        }
+                    }
+                    if let Some(result) = pair(a, w, live) {
+                        if let Some(slot) = self.words.get_mut(j) { *slot = result; }
+                        if let Some(f) = remove.get_mut(i) { *f = true; }
+                        continue;
+                    }
+                }
+                live = live_before(w, live);
+            }
+        }
+        self.compact_integer(&remove);
+    }
+
+    /// Drops marked words and updates every recorded code position to the compacted stream.
+    #[partial]
+    fn compact_integer(&mut self, remove: &[bool]) {
+        let n = self.words.len();
+        let mut now = Vec::with_capacity(n.wrapping_add(1));
+        let mut out = Vec::with_capacity(n);
+        for (pc, &word) in self.words.iter().enumerate() {
+            now.push(out.len());
+            if !remove.get(pc).copied().unwrap_or(false) { out.push(word); }
+        }
+        now.push(out.len());
+        self.reindex(&now);
+        self.words = out;
+    }
+}
+
+// Unsigned x > UINT32_MAX - y is precisely carry from a 32-bit addition.
+// Both temporary values must die at the MIR branch. Only C is consumed.
+/// Extracts the two original GPRs from a complement-and-compare sequence that detects 32-bit carry.
+fn carry_test(words: &[u32], pc: usize) -> Option<(u32, u32)> {
+    let inv = *words.get(pc.wrapping_sub(3))?;
+    let ext = *words.get(pc.wrapping_sub(2))?;
+    let cmp = *words.get(pc.wrapping_sub(1))?;
+    if inv & 0xffe0_ffe0 != 0x2a20_03e0 || !extend(ext) { return None; }
+    let a = inv & 31;
+    let b = ext & 31;
+    let x = (ext >> 5) & 31;
+    let y = (inv >> 16) & 31;
+    if a == b || a >= 18 || b >= 18 || x == a || cmp != cmp_reg(b, a) { return None; }
+    Some((x, y))
+}
+
+impl CodeBuf {
+    /// Turns unsigned overflow comparisons into CMN or CCMN and makes the corresponding branch consume carry.
+    #[partial]
+    fn fold_carry_tests(&mut self) {
+        let n = self.words.len();
+        let mut target = vec![false; n];
+        // Only actual branch / ADR destinations can enter a guard.
+        // The emitter also binds unused labels at fallthrough edges.
+        for patch in &self.patches {
+            if let Some(Some(pos)) = self.labels.get(patch.label) {
+                if let Some(slot) = target.get_mut(*pos) { *slot = true; }
+            }
+        }
+        let mut remove = vec![false; n];
+        let mut branches = Vec::with_capacity(self.patches.len());
+        for mut p in self.patches.iter().copied() {
+            let i = p.word_idx;
+            if let BranchKind::Flags(8) = p.kind {
+                if let Some((x, y)) = carry_test(&self.words, i) {
+                    let a = i.wrapping_sub(3);
+                    let b = i.wrapping_sub(2);
+                    let c = i.wrapping_sub(1);
+                    if target.get(b).copied().unwrap_or(true) || target.get(c).copied().unwrap_or(true)
+                        || target.get(i).copied().unwrap_or(true) {
+                        branches.push(p);
+                        continue;
+                    }
+                    let mut test = 0x2b00_001f | (y << 16) | (x << 5); // CMN Wn, Wm
+                    // If both guards reject to the same label, conditionally
+                    // compare. A failed first guard sets NZCV=0010 (C=1).
+                    if let Some(prev) = branches.last().copied() {
+                        if let BranchKind::Flags(code) = prev.kind {
+                            if code < 14 && prev.word_idx == a.wrapping_sub(1)
+                                && self.labels.get(prev.label) == self.labels.get(p.label)
+                                && !target.get(a).copied().unwrap_or(true)
+                                && !target.get(prev.word_idx).copied().unwrap_or(true) {
+                                test = 0x3a40_0002 | (y << 16) | ((code ^ 1) << 12) | (x << 5);
+                                if let Some(f) = remove.get_mut(prev.word_idx) { *f = true; }
+                                let _ = branches.pop();
+                            }
+                        }
+                    }
+                    if let Some(w) = self.words.get_mut(a) { *w = test; }
+                    if let Some(f) = remove.get_mut(b) { *f = true; }
+                    if let Some(f) = remove.get_mut(c) { *f = true; }
+                    p.kind = BranchKind::Flags(2);
+                }
+            }
+            branches.push(p);
+        }
+        self.patches = branches;
+        self.compact_integer(&remove);
+    }
+}

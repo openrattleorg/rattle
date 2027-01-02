@@ -1,0 +1,49 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Replacing a vector by what a closure makes of it, where the closure may panic.
+
+use super::Vec;
+use super::block::Slots;
+use crate::intrinsics;
+use core::alloc::Allocator;
+use core::mem::size_of;
+use core::unwinding::Unfinished;
+
+/// What a closure may take out of its place and give back.
+pub trait Replaced {
+    fn replace<F: FnOnce(Self) -> Self>(place: &mut Self, work: F);
+}
+
+#[inline]
+pub fn replace_with<P: Replaced, F: FnOnce(P) -> P>(place: &mut P, work: F) {
+    P::replace(place, work)
+}
+
+/// The place holds an empty vector while `work` has the elements, so a panic loses them and nothing is dropped twice.
+impl<T, A: Allocator> Replaced for Vec<T, A> {
+    #[inline]
+    fn replace<F: FnOnce(Self) -> Self>(place: &mut Self, work: F) {
+        // The empty vector has a copy of the allocator, as `Global` allows. One that holds something may not be copied, so
+        // there a panic ends the program.
+        let _unfinished = if size_of::<A>() != 0 { Some(Unfinished::new()) } else { None };
+        let place: *mut Vec<T, A> = place;
+        let empty: Vec<T> = Vec::new();
+        let elements = unsafe { intrinsics::load(place) };
+        unsafe { (*place).header = empty.header };
+        intrinsics::forget(empty);
+        let value = work(elements);
+        unsafe { intrinsics::store(place, value) };
+    }
+}
+
+/// A block of slots has no empty value to leave in its place, so a panic in `work` ends the program.
+impl<T, A: Allocator> Replaced for Slots<T, A> {
+    #[inline]
+    fn replace<F: FnOnce(Self) -> Self>(place: &mut Self, work: F) {
+        let _unfinished = Unfinished::new();
+        let place: *mut Slots<T, A> = place;
+        let value = work(unsafe { intrinsics::load(place) });
+        unsafe { intrinsics::store(place, value) };
+    }
+}

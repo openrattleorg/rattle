@@ -1,0 +1,170 @@
+//! Pagination: a page of a known number of pages, moved by Previous and
+//! Next or by choosing a number. The current page is marked, long ranges
+//! keep the ends and a window around it, and every control is a native
+//! button, so Tab then Enter or Space is the keyboard.
+//!
+//! `Target::Item` and `Reply::chose` count the pages from 0, all of them,
+//! shown or not: item 0 is page 1. Focus only ever goes to the current page,
+//! which is always shown and has `aria-current`.
+
+use crate::part::Part;
+use crate::{Reply, Target};
+use ui::element::{BuildError, Element};
+
+/// The words of a pagination, in the user's language.
+pub struct Words<'a> {
+    /// "Previous".
+    pub previous: &'a str,
+    /// "Next".
+    pub next: &'a str,
+    /// The name of the button of a page, 1-based: "Page 3".
+    pub page: &'a dyn Fn(usize) -> String,
+}
+
+/// A page among `pages`, 1-based. With no pages there is no page, `0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pagination {
+    page: usize,
+    pages: usize,
+}
+
+impl Pagination {
+    /// The pagination over `pages` pages, on `page` clamped into them.
+    pub fn new(pages: usize, page: usize) -> Pagination {
+        let mut pagination = Pagination { page: 0, pages };
+        pagination.set(page);
+        pagination
+    }
+
+    /// The current page, 1-based, or `0` when there are no pages.
+    pub fn page(&self) -> usize {
+        self.page
+    }
+
+    /// The total page count, including pages not shown. `0` when empty.
+    pub fn pages(&self) -> usize {
+        self.pages
+    }
+
+    /// Goes to `page`, clamped into `1..=pages` (`0` with no pages).
+    /// Returns the page kept.
+    pub fn set(&mut self, page: usize) -> usize {
+        let pages = self.pages;
+        self.page = if pages == 0 { 0 } else { page.clamp(1, pages) };
+        self.page
+    }
+
+    /// The button of `page`, 1-based, was pressed: goes there. That button is
+    /// then gone or stands for another page, so the reply asks for focus to
+    /// move to the current page. The current page, or one that is not there,
+    /// does nothing.
+    pub fn press(&mut self, page: usize) -> Reply {
+        if page == 0 || page > self.pages || page == self.page {
+            return Reply::default();
+        }
+        self.page = page;
+        Reply { focus: Some(Target::Item(page - 1)), chose: Some(page - 1) }
+    }
+
+    /// Previous was pressed: goes one page back, if there is one. Focus stays
+    /// on the button, until the first page disables it: then the reply asks
+    /// for focus to move to the current page.
+    pub fn previous(&mut self) -> Reply {
+        let reply = self.press(self.page.saturating_sub(1));
+        Reply { focus: reply.focus.filter(|_| self.page == 1), ..reply }
+    }
+
+    /// Next was pressed: goes one page forward, if there is one. Focus stays
+    /// on the button, until the last page disables it: then the reply asks
+    /// for focus to move to the current page.
+    pub fn next(&mut self) -> Reply {
+        let reply = self.press(self.page.saturating_add(1));
+        Reply { focus: reply.focus.filter(|_| self.page == self.pages), ..reply }
+    }
+
+    /// The page numbers to show, `None` for a gap: all of them for up to
+    /// seven pages, otherwise a window of five around the current page
+    /// with the first and last page kept.
+    pub fn numbers(&self) -> Vec<Option<usize>> {
+        if self.pages == 0 {
+            return Vec::new();
+        }
+        if self.pages <= 7 {
+            return (1..=self.pages).map(Some).collect();
+        }
+        let start = self.page.saturating_sub(2).clamp(1, self.pages - 4);
+        let end = start + 4;
+        let mut numbers = Vec::new();
+        if start > 1 {
+            numbers.push(Some(1));
+            if start > 2 {
+                numbers.push(None);
+            }
+        }
+        numbers.extend((start..=end).map(Some));
+        if end < self.pages {
+            if end + 1 < self.pages {
+                numbers.push(None);
+            }
+            numbers.push(Some(self.pages));
+        }
+        numbers
+    }
+
+    /// The pagination, named `label`.
+    pub fn view(&self, label: &str, words: &Words) -> Result<Element, BuildError> {
+        let item = |part: Result<Element, BuildError>| Part::new("li", "item").child(part).build();
+        let previous = Part::new("button", "previous")
+            .attr("type", "button")
+            .attr("data-state", if self.page <= 1 { "disabled" } else { "enabled" })
+            .attr_if(self.page <= 1, "disabled", "")
+            .text(words.previous)
+            .build();
+        let next = Part::new("button", "next")
+            .attr("type", "button")
+            .attr("data-state", if self.page >= self.pages { "disabled" } else { "enabled" })
+            .attr_if(self.page >= self.pages, "disabled", "")
+            .text(words.next)
+            .build();
+        let numbers = self.numbers();
+        let mut pages = Vec::new();
+        for (at, number) in numbers.iter().enumerate() {
+            let Some(number) = number else { continue };
+            // A gap is a mark after the page before it, never a stop of its own.
+            let gap = numbers.get(at + 1) == Some(&None);
+            let text = number.to_string();
+            let part = if *number == self.page {
+                Part::new("span", "page")
+                    .attr("data-state", "active")
+                    .attr("aria-current", "page")
+                    .attr("tabindex", "-1")
+                    .text(&text)
+            } else {
+                Part::new("button", "page")
+                    .attr("type", "button")
+                    .attr("data-state", "inactive")
+                    .attr("aria-label", (words.page)(*number))
+                    .text(&text)
+            };
+            let part = if gap {
+                part.child(Part::new("span", "ellipsis").attr("aria-hidden", "true").text("…").build())
+            } else {
+                part
+            };
+            pages.push(item(part.build()));
+        }
+        // The number of items before Next changes from page to page. Its key
+        // keeps it the same element, so that focus stays on it.
+        let next = Part::new("li", "item").key("next").child(next).build();
+        Part::new("nav", "root")
+            .attr("aria-label", label)
+            .child(
+                Part::new("ul", "list")
+                    .child(item(previous))
+                    .children(pages)
+                    .child(next)
+                    .build(),
+            )
+            .build()
+    }
+}

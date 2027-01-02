@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors, 2026.
 
 //! The memory that a program starts with. It has one block for each static. See `Statics.antt`.
 
@@ -13,11 +14,12 @@ ghost { from RattleLemmas.Results use IfOk, OnOk };
 
 use crate::denotation::context::{Context, Evaluator, or_fault};
 use crate::denotation::operands::TypedPointer;
+use crate::language::bytes::Byte;
 use crate::language::value::{BlockId, Callee, Pointer, Symbol, Value};
 use crate::outcome::{Fault, Outcome, require};
 use base::ItemId;
 use layout::{Concrete, View};
-use mir::{Constant, Constants, List, Static, Term, TermIndex, Ty};
+use mir::{Constant, Constants, IntTy, List, Static, Term, TermIndex, Ty};
 use stack::{Machine, Step};
 
 #[derive(Drop)]
@@ -141,8 +143,27 @@ impl Evaluator<'_> {
             return Err(Outcome::NoRoomForStatic(id));
         }
 
-        let value = self.value_of_constant(&context, item.initial)?;
-        let bytes = self.encode(ty, &value)?;
+        let bytes = if let Constant::Aggregate(written, 0, fields) = &item.initial
+            && let Some(raw) = fields.as_bytes()
+            && !raw.is_empty()
+            && context.concrete(*written).ok() == Some(ty)
+            && let View::Array(element, count) = self.types.view(ty)
+            && self.types.view(element) == View::Scalar(Ty::Int(IntTy::U8))
+            && count == size
+            && raw.len() as u64 == count
+            && self.check_held(count).is_ok()
+        {
+            // These are exactly the fields that construct would check. Their layout
+            // has no tag or padding, and encoding a u8 adds no pointer provenance.
+            let mut bytes = Vec::with_capacity(raw.len());
+            for &byte in raw {
+                bytes.push(Byte::new(byte));
+            }
+            bytes
+        } else {
+            let value = self.value_of_constant(&context, item.initial)?;
+            self.encode(ty, &value)?
+        };
         let filled = self.world.memory.fill_static(block, bytes, has_cell);
         filled.ok_or(Outcome::NoRoomForStatic(id))
     }

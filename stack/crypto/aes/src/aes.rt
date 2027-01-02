@@ -1,0 +1,576 @@
+// The bit-sliced AES of aes.rt, with the contracts that Rattle proves: `bazel build //:aes` in stack/crypto checks them
+// against specs/Lib.antt here and the specification of //gcm, which is FIPS 197. Below this header, the file is the text that
+// aes.rt has between its marks `BEGIN aes/src/aes.rt` and `END aes/src/aes.rt`, once the clauses are taken out;
+// .github/scripts/proved_text.py checks that. Change both together.
+
+use core::marker::Model;
+use gcm::gcm::BlockCipher;
+
+/// Bit `b` of each of the 64 state bytes, in word `b`.
+type Planes = [u64; 8];
+
+/// SubBytes on all 64 lanes (FIPS 197 section 5.1.1): the inverse in GF(2^8) and the affine map, as the circuit of 115 gates
+/// that Boyar and Peralta found (ePrint 2009/191, with the names of the paper, whose bit 0 is the top one). The proof checks
+/// it against the S-box of the standard for all 256 bytes.
+#[inline(always)]
+#[total]
+fn sub_bytes(q: &mut Planes)
+    ensures { q.new ≡ specs.psub (2 ^ 64 - 1) q.old }
+{
+    let x0 = q[7];
+    let x1 = q[6];
+    let x2 = q[5];
+    let x3 = q[4];
+    let x4 = q[3];
+    let x5 = q[2];
+    let x6 = q[1];
+    let x7 = q[0];
+    // The linear part in front: 23 gates.
+    let y14 = x3 ^ x5;
+    let y13 = x0 ^ x6;
+    let y9 = x0 ^ x3;
+    let y8 = x0 ^ x5;
+    let t0 = x1 ^ x2;
+    let y1 = t0 ^ x7;
+    let y4 = y1 ^ x3;
+    let y12 = y13 ^ y14;
+    let y2 = y1 ^ x0;
+    let y5 = y1 ^ x6;
+    let y3 = y5 ^ y8;
+    let t1 = x4 ^ y12;
+    let y15 = t1 ^ x5;
+    let y20 = t1 ^ x1;
+    let y6 = y15 ^ x7;
+    let y10 = y15 ^ t0;
+    let y11 = y20 ^ y9;
+    let y7 = x7 ^ y11;
+    let y17 = y10 ^ y11;
+    let y19 = y10 ^ y8;
+    let y16 = t0 ^ y11;
+    let y21 = y13 ^ y16;
+    let y18 = x0 ^ y16;
+    // The inverse in GF(2^8), through GF(2^4) and GF(2^2): 62 gates.
+    let t2 = y12 & y15;
+    let t3 = y3 & y6;
+    let t4 = t3 ^ t2;
+    let t5 = y4 & x7;
+    let t6 = t5 ^ t2;
+    let t7 = y13 & y16;
+    let t8 = y5 & y1;
+    let t9 = t8 ^ t7;
+    let t10 = y2 & y7;
+    let t11 = t10 ^ t7;
+    let t12 = y9 & y11;
+    let t13 = y14 & y17;
+    let t14 = t13 ^ t12;
+    let t15 = y8 & y10;
+    let t16 = t15 ^ t12;
+    let t17 = t4 ^ t14;
+    let t18 = t6 ^ t16;
+    let t19 = t9 ^ t14;
+    let t20 = t11 ^ t16;
+    let t21 = t17 ^ y20;
+    let t22 = t18 ^ y19;
+    let t23 = t19 ^ y21;
+    let t24 = t20 ^ y18;
+    let t25 = t21 ^ t22;
+    let t26 = t21 & t23;
+    let t27 = t24 ^ t26;
+    let t28 = t25 & t27;
+    let t29 = t28 ^ t22;
+    let t30 = t23 ^ t24;
+    let t31 = t22 ^ t26;
+    let t32 = t31 & t30;
+    let t33 = t32 ^ t24;
+    let t34 = t23 ^ t33;
+    let t35 = t27 ^ t33;
+    let t36 = t24 & t35;
+    let t37 = t36 ^ t34;
+    let t38 = t27 ^ t36;
+    let t39 = t29 & t38;
+    let t40 = t25 ^ t39;
+    let t41 = t40 ^ t37;
+    let t42 = t29 ^ t33;
+    let t43 = t29 ^ t40;
+    let t44 = t33 ^ t37;
+    let t45 = t42 ^ t41;
+    let z0 = t44 & y15;
+    let z1 = t37 & y6;
+    let z2 = t33 & x7;
+    let z3 = t43 & y16;
+    let z4 = t40 & y1;
+    let z5 = t29 & y7;
+    let z6 = t42 & y11;
+    let z7 = t45 & y17;
+    let z8 = t41 & y10;
+    let z9 = t44 & y12;
+    let z10 = t37 & y3;
+    let z11 = t33 & y4;
+    let z12 = t43 & y13;
+    let z13 = t40 & y5;
+    let z14 = t29 & y2;
+    let z15 = t42 & y9;
+    let z16 = t45 & y14;
+    let z17 = t41 & y8;
+    // The linear part behind, with the affine map: 30 gates.
+    let t46 = z15 ^ z16;
+    let t47 = z10 ^ z11;
+    let t48 = z5 ^ z13;
+    let t49 = z9 ^ z10;
+    let t50 = z2 ^ z12;
+    let t51 = z2 ^ z5;
+    let t52 = z7 ^ z8;
+    let t53 = z0 ^ z3;
+    let t54 = z6 ^ z7;
+    let t55 = z16 ^ z17;
+    let t56 = z12 ^ t48;
+    let t57 = t50 ^ t53;
+    let t58 = z4 ^ t46;
+    let t59 = z3 ^ t54;
+    let t60 = t46 ^ t57;
+    let t61 = z14 ^ t57;
+    let t62 = t52 ^ t58;
+    let t63 = t49 ^ t58;
+    let t64 = z4 ^ t59;
+    let t65 = t61 ^ t62;
+    let t66 = z1 ^ t63;
+    let s0 = t59 ^ t63;
+    let s6 = t56 ^ t62 ^ 0xffff_ffff_ffff_ffff;
+    let s7 = t48 ^ t60 ^ 0xffff_ffff_ffff_ffff;
+    let t67 = t64 ^ t65;
+    let s3 = t53 ^ t66;
+    let s4 = t51 ^ t66;
+    let s5 = t47 ^ t65;
+    let s1 = t64 ^ s3 ^ 0xffff_ffff_ffff_ffff;
+    let s2 = t55 ^ t67 ^ 0xffff_ffff_ffff_ffff;
+    q[0] = s7;
+    q[1] = s6;
+    q[2] = s5;
+    q[3] = s4;
+    q[4] = s3;
+    q[5] = s2;
+    q[6] = s1;
+    q[7] = s0;
+}
+
+/// Row 0 in all 4 columns of every block: the lane of a byte is `16 * row + 4 * column + block`.
+const ROW0: u64 = 0x0000_0000_0000_ffff;
+/// Row 1, columns 0 to 2, and column 3.
+const ROW1_STAY: u64 = 0x0000_0000_0fff_0000;
+const ROW1_WRAP: u64 = 0x0000_0000_f000_0000;
+/// Row 2, columns 0 and 1, and columns 2 and 3.
+const ROW2_STAY: u64 = 0x0000_00ff_0000_0000;
+const ROW2_WRAP: u64 = 0x0000_ff00_0000_0000;
+/// Row 3, column 0, and columns 1 to 3.
+const ROW3_STAY: u64 = 0x000f_0000_0000_0000;
+const ROW3_WRAP: u64 = 0xfff0_0000_0000_0000;
+
+/// ShiftRows (section 5.1.2): row `r` of the state moves left by `r` columns, so the byte of column `c`
+/// comes from column `c + r`, wrapping. A column `4 * r` lanes up is a shift right by `4 * r`; the
+/// columns that wrap come from `16 - 4 * r` lanes down.
+#[inline(always)]
+#[total]
+fn shift_rows(q: &mut Planes)
+    ensures { q.new ≡ specs.psr q.old }
+{
+    let mut i = 0usize;
+    while i < 8 {
+        let x = q[i];
+        let mut out = x & ROW0;
+        out |= ((x >> 4) & ROW1_STAY) | ((x << 12) & ROW1_WRAP);
+        out |= ((x >> 8) & ROW2_STAY) | ((x << 8) & ROW2_WRAP);
+        out |= ((x >> 12) & ROW3_STAY) | ((x << 4) & ROW3_WRAP);
+        q[i] = out;
+        i += 1;
+    }
+}
+
+/// Exchanges the bits of `b` at `mask` with those `shift` places higher in `a`.
+#[inline(always)]
+#[total]
+fn swap_bits(a: u64, b: u64, shift: u32, mask: u64) -> (u64, u64)
+    requires { shift < 64 }
+    ensures { result ≡ (specs.sw_a a b shift mask, specs.sw_b a b shift mask) }
+{
+    let t = ((a >> shift) ^ b) & mask;
+    (a ^ (t << shift), b ^ t)
+}
+
+/// Bit `8 * m + b` of word `n` and bit `8 * m + n` of word `b` change places.
+#[inline(always)]
+#[total]
+fn ortho(q: &mut Planes)
+    ensures { q.new ≡ specs.orth q.old }
+{
+    let (a, b) = swap_bits(q[0], q[1], 1, 0x5555_5555_5555_5555);
+    let (c, d) = swap_bits(q[2], q[3], 1, 0x5555_5555_5555_5555);
+    let (e, f) = swap_bits(q[4], q[5], 1, 0x5555_5555_5555_5555);
+    let (g, h) = swap_bits(q[6], q[7], 1, 0x5555_5555_5555_5555);
+    let (a, c) = swap_bits(a, c, 2, 0x3333_3333_3333_3333);
+    let (b, d) = swap_bits(b, d, 2, 0x3333_3333_3333_3333);
+    let (e, g) = swap_bits(e, g, 2, 0x3333_3333_3333_3333);
+    let (f, h) = swap_bits(f, h, 2, 0x3333_3333_3333_3333);
+    let (a, e) = swap_bits(a, e, 4, 0x0f0f_0f0f_0f0f_0f0f);
+    let (b, f) = swap_bits(b, f, 4, 0x0f0f_0f0f_0f0f_0f0f);
+    let (c, g) = swap_bits(c, g, 4, 0x0f0f_0f0f_0f0f_0f0f);
+    let (d, h) = swap_bits(d, h, 4, 0x0f0f_0f0f_0f0f_0f0f);
+    *q = [a, b, c, d, e, f, g, h];
+}
+
+/// Four blocks into planes: bit `16 * row + 4 * column + block` of plane `b` is bit `b` of that byte, so that a row of
+/// the four states is 16 bits next to each other.
+#[inline(always)]
+#[total]
+fn to_planes(bytes: &[u8; 64]) -> Planes
+    ensures { specs.unslice result ≡ bytes.now }
+{
+    let mut q = [0u64; 8];
+    let mut n = 0usize;
+    while n < 8 {
+        let mut x = 0u64;
+        let mut m = 0usize;
+        while m < 8 {
+            let j = 8 * m + n;
+            x |= (bytes[16 * (j % 4) + 4 * (j / 4 % 4) + j / 16] as u64) << (8 * m);
+            m += 1;
+        }
+        q[n] = x;
+        n += 1;
+    }
+    ortho(&mut q);
+    q
+}
+
+/// The inverse of [`to_planes`].
+#[inline(always)]
+#[total]
+fn from_planes(q: &Planes) -> [u8; 64]
+    ensures { result ≡ specs.unslice q.now }
+{
+    let mut words = *q;
+    ortho(&mut words);
+    let mut bytes = [0u8; 64];
+    let mut n = 0usize;
+    while n < 8 {
+        let mut m = 0usize;
+        while m < 8 {
+            let j = 8 * m + n;
+            bytes[16 * (j % 4) + 4 * (j / 4 % 4) + j / 16] = ((words[n] >> (8 * m)) & 0xff) as u8;
+            m += 1;
+        }
+        n += 1;
+    }
+    bytes
+}
+
+/// The value of the next row down in the same column: the rows are 16 lanes apart, so this rotates the whole word.
+#[total]
+fn rotate_rows_1(x: u64) -> u64
+    ensures { result ≡ specs.rr1 x }
+{
+    (x >> 16) | (x << 48)
+}
+
+/// The value two rows down in the same column.
+#[total]
+fn rotate_rows_2(x: u64) -> u64
+    ensures { result ≡ specs.rr2 x }
+{
+    (x >> 32) | (x << 32)
+}
+
+/// MixColumns (section 5.1.3). Row `r` of a column becomes
+/// `2 * a_r ^ 3 * a_(r+1) ^ a_(r+2) ^ a_(r+3)`, which is `2 * (a_r ^ a_(r+1)) ^ a_(r+1) ^ a_(r+2) ^ a_(r+3)`.
+/// The last two are `a_r ^ a_(r+1)` of two rows down, so one rotation gives both.
+#[inline(always)]
+#[total]
+fn mix_columns(q: &mut Planes)
+    ensures { q.new ≡ specs.pmc q.old }
+{
+    let x0 = q[0];
+    let x1 = q[1];
+    let x2 = q[2];
+    let x3 = q[3];
+    let x4 = q[4];
+    let x5 = q[5];
+    let x6 = q[6];
+    let x7 = q[7];
+    let n0 = rotate_rows_1(x0);
+    let n1 = rotate_rows_1(x1);
+    let n2 = rotate_rows_1(x2);
+    let n3 = rotate_rows_1(x3);
+    let n4 = rotate_rows_1(x4);
+    let n5 = rotate_rows_1(x5);
+    let n6 = rotate_rows_1(x6);
+    let n7 = rotate_rows_1(x7);
+    let t0 = x0 ^ n0;
+    let t1 = x1 ^ n1;
+    let t2 = x2 ^ n2;
+    let t3 = x3 ^ n3;
+    let t4 = x4 ^ n4;
+    let t5 = x5 ^ n5;
+    let t6 = x6 ^ n6;
+    let t7 = x7 ^ n7;
+    let r0 = n0 ^ rotate_rows_2(t0);
+    let r1 = n1 ^ rotate_rows_2(t1);
+    let r2 = n2 ^ rotate_rows_2(t2);
+    let r3 = n3 ^ rotate_rows_2(t3);
+    let r4 = n4 ^ rotate_rows_2(t4);
+    let r5 = n5 ^ rotate_rows_2(t5);
+    let r6 = n6 ^ rotate_rows_2(t6);
+    let r7 = n7 ^ rotate_rows_2(t7);
+    // Multiplication by 2 (xtime): shift the bits up, and fold the top bit in as 0x1b.
+    q[0] = t7 ^ r0;
+    q[1] = t0 ^ t7 ^ r1;
+    q[2] = t1 ^ r2;
+    q[3] = t2 ^ t7 ^ r3;
+    q[4] = t3 ^ t7 ^ r4;
+    q[5] = t4 ^ r5;
+    q[6] = t5 ^ r6;
+    q[7] = t6 ^ r7;
+}
+
+/// AddRoundKey (section 5.1.4): the round key goes into all four states at once, because it is in all four slots.
+#[inline(always)]
+#[total]
+fn add_round_key(q: &mut Planes, key: &Planes)
+    ensures { q.new ≡ specs.pxk q.old key.now }
+{
+    let mut i = 0usize;
+    while i < 8 {
+        q[i] ^= key[i];
+        i += 1;
+    }
+}
+
+/// The rounds of the cipher (FIPS 197 section 5.1, Algorithm 1) on the planes, with the round keys in all four slots.
+#[total]
+fn cipher_planes(rounds: usize, round_keys: &[Planes; 15], q: &mut Planes)
+    requires { 1 ≤ rounds }
+    requires { rounds ≤ 14 }
+    ensures { q.new ≡ specs.pcipher rounds round_keys.now q.old }
+{
+    add_round_key(q, &round_keys[0]);
+    let mut round = 1usize;
+    while round < rounds {
+        sub_bytes(q);
+        shift_rows(q);
+        mix_columns(q);
+        add_round_key(q, &round_keys[round]);
+        round += 1;
+    }
+    sub_bytes(q);
+    shift_rows(q);
+    add_round_key(q, &round_keys[rounds]);
+}
+
+/// SubWord of the key schedule (FIPS 197 section 5.2): the S-box of 4 bytes, through the sliced code.
+#[total]
+fn sub_word(word: [u8; 4]) -> [u8; 4]
+    ensures { result ≡ specs.sub_word word }
+{
+    let mut bytes = [0u8; 64];
+    bytes[0] = word[0];
+    bytes[1] = word[1];
+    bytes[2] = word[2];
+    bytes[3] = word[3];
+    let mut q = to_planes(&bytes);
+    sub_bytes(&mut q);
+    let out = from_planes(&q);
+    [out[0], out[1], out[2], out[3]]
+}
+
+/// Round constant `j` of the key schedule (FIPS 197 section 5.2): `x^(j-1)` in GF(2^8), for the first 10. It is a public
+/// number and never a secret.
+#[total]
+fn rcon(j: usize) -> u8
+    requires { 1 ≤ j }
+    requires { j ≤ 10 }
+    ensures { result ≡ specs.gpow 2 (j - 1) }
+{
+    match j {
+        1 => 0x01,
+        2 => 0x02,
+        3 => 0x04,
+        4 => 0x08,
+        5 => 0x10,
+        6 => 0x20,
+        7 => 0x40,
+        8 => 0x80,
+        9 => 0x1b,
+        _ => 0x36,
+    }
+}
+
+/// The XOR of two words.
+#[total]
+fn xor4(a: [u8; 4], b: [u8; 4]) -> [u8; 4]
+    ensures { result ≡ specs.xor_bytes a b }
+{
+    [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
+}
+
+/// The `temp` of word `i` of the schedule (FIPS 197 section 5.2, Algorithms 2 and 3), from the word before it. `nk` is 4 or 8.
+#[total]
+fn schedule_temp(prev: [u8; 4], i: usize, nk: usize) -> [u8; 4]
+    requires { 4 ≤ nk }
+    requires { nk ≤ 8 }
+    requires { nk % 4 ≡ 0 }
+    requires { nk ≤ i }
+    requires { i < 4 * (nk + 7) }
+    ensures { result ≡ specs.temp_of prev i nk }
+{
+    if i % nk == 0 {
+        // RotWord, SubWord, then the round constant.
+        let s = sub_word([prev[1], prev[2], prev[3], prev[0]]);
+        [s[0] ^ rcon(i / nk), s[1], s[2], s[3]]
+    } else if nk > 6 && i % nk == 4 {
+        sub_word(prev)
+    } else {
+        prev
+    }
+}
+
+/// The expanded key (FIPS 197 section 5.2) as 4 bytes a word, 4 * (nk + 7) words of it (176 or 240 bytes), the rest zero.
+/// `key.len()` is 16 or 32.
+#[total]
+fn expand_key(key: &[u8]) -> [u8; 240]
+    requires { 16 ≤ length key.now }
+    requires { length key.now ≤ 32 }
+    requires { length key.now % 16 ≡ 0 }
+    ensures { specs.firsts (16 * (specs.rounds_of key.now + 1)) result ≡ specs.words_of key.now }
+{
+    let n = key.len();
+    let nk = n / 4;
+    let total = 4 * (nk + 7);
+    let mut w = [0u8; 240];
+    let mut j = 0usize;
+    while j < n {
+        w[j] = key[j];
+        j += 1;
+    }
+    let mut i = nk;
+    while i < total {
+        let prev = [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]];
+        let back = [w[4 * (i - nk)], w[4 * (i - nk) + 1], w[4 * (i - nk) + 2], w[4 * (i - nk) + 3]];
+        let v = xor4(back, schedule_temp(prev, i, nk));
+        w[4 * i] = v[0];
+        w[4 * i + 1] = v[1];
+        w[4 * i + 2] = v[2];
+        w[4 * i + 3] = v[3];
+        i += 1;
+    }
+    w
+}
+
+/// An AES key, expanded. AES-128 and AES-256 are the two that TLS 1.3 uses. Its model is the key.
+#[derive(Clone)]
+pub struct Aes {
+    rounds: usize,
+    /// Round key `r` in all 4 block slots, in the sliced form.
+    round_keys: [Planes; 15],
+    ghost keyed: { specs.keyed rounds round_keys },
+}
+
+impl Model for Aes {
+    ghost Value = { List ℕ };
+    ghost Aes = { λ rounds round_keys. specs.keyof rounds round_keys };
+}
+
+impl Aes {
+    /// AES-128: a 16-byte key, 10 rounds.
+    #[total]
+    pub fn new_128(key: &[u8; 16]) -> Aes
+        ensures { result ≡ key.now }
+    {
+        Aes::new(&key[..])
+    }
+
+    /// AES-256: a 32-byte key, 14 rounds.
+    #[total]
+    pub fn new_256(key: &[u8; 32]) -> Aes
+        ensures { result ≡ key.now }
+    {
+        Aes::new(&key[..])
+    }
+
+    #[total]
+    fn new(key: &[u8]) -> Aes
+        requires { 16 ≤ length key.now }
+        requires { length key.now ≤ 32 }
+        requires { length key.now % 16 ≡ 0 }
+        ensures { result ≡ key.now }
+    {
+        let w = expand_key(key);
+        let rounds = key.len() / 4 + 6;
+        let mut round_keys = [[0u64; 8]; 15];
+        let mut r = 0usize;
+        while r <= rounds {
+            let mut four = [0u8; 64];
+            let mut m = 0usize;
+            while m < 64 {
+                four[m] = w[16 * r + m % 16];
+                m += 1;
+            }
+            round_keys[r] = to_planes(&four);
+            r += 1;
+        }
+        Aes { rounds, round_keys }
+    }
+    /// Encrypts 4 independent blocks, one after the other in `input` (FIPS 197 section 5.1).
+    #[total]
+    pub fn encrypt_blocks(&self, input: &[u8; 64]) -> [u8; 64]
+        ensures {
+            (result ≡ specs.ecb self.now input.now 4)
+                × (length (specs.aes_encrypt self.now (specs.block input.now 0)) ≡ 16)
+                × (length (specs.aes_encrypt self.now (specs.block input.now 1)) ≡ 16)
+                × (length (specs.aes_encrypt self.now (specs.block input.now 2)) ≡ 16)
+                × (length (specs.aes_encrypt self.now (specs.block input.now 3)) ≡ 16)
+        }
+    {
+        let mut q = to_planes(input);
+        cipher_planes(self.rounds, &self.round_keys, &mut q);
+        from_planes(&q)
+    }
+
+    /// Encrypts one block. It costs as much as 4: use `encrypt_blocks` when there is more than one.
+    #[total]
+    pub fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16]
+        ensures { result ≡ specs.aes_encrypt self.now block.now }
+    {
+        let mut input = [0u8; 64];
+        let mut i = 0usize;
+        while i < 16 {
+            input[i] = block[i];
+            i += 1;
+        }
+        let out = self.encrypt_blocks(&input);
+        let mut one = [0u8; 16];
+        let mut j = 0usize;
+        while j < 16 {
+            one[j] = out[j];
+            j += 1;
+        }
+        one
+    }
+}
+
+/// What `Gcm` sees of an `Aes`: the blocks are encrypted under the key that the type invariant names.
+impl BlockCipher for Aes {
+    ghost key = { λ key. key };
+
+    #[total]
+    fn duplicate(&self) -> Aes {
+        self.clone()
+    }
+
+    #[total]
+    fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+        Aes::encrypt_block(self, block)
+    }
+
+    #[total]
+    fn encrypt_blocks(&self, input: &[u8; 64]) -> [u8; 64] {
+        Aes::encrypt_blocks(self, input)
+    }
+}

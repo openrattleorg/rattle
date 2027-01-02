@@ -19,7 +19,13 @@ if [[ -n "${RUSTFLAGS+x}${CARGO_ENCODED_RUSTFLAGS+x}" ]]; then
   exit 2
 fi
 
-out=$(realpath -m "${CARGO_TARGET_DIR:-target}")/pgo
+target=${CARGO_TARGET_DIR:-target}
+if [[ $OSTYPE == darwin* ]]; then
+  # macOS realpath cannot resolve a missing directory.
+  out=$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$target")/pgo
+else
+  out=$(realpath -m "$target")/pgo
+fi
 # Thin link-time optimization builds on many threads, and with the counts it is nearly as fast as fat.
 export CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 build() {

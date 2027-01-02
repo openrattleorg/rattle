@@ -43,11 +43,11 @@ crate() {
   step "$compiler" "$folder" "tests/wasm:$name" "$kind" "${@:5}" --edition "$name/2024" --lossy-casts "$name" \
     "${options[@]}" "$root"
 }
-crate "$native" wasm_cases tests/wasm/src/main.rs object --baseline
+crate "$native" wasm_cases tests/wasm/src/main.rt object --baseline
 link "$compiler" "$native" wasm_cases
 "$native/wasm_cases" > "$out/expected.txt"
-TARGET=$browser crate "$web" wasm_cases tests/wasm/src/main.rs bodies
-TARGET=$browser crate "$web" wasm_refused tests/wasm/refused/src/main.rs bodies
+TARGET=$browser crate "$web" wasm_cases tests/wasm/src/main.rt bodies
+TARGET=$browser crate "$web" wasm_refused tests/wasm/refused/src/main.rt bodies
 
 bodies=()
 for crate in $(TARGET=$browser crates library/std); do bodies+=("$web/$(name "$crate").bodies"); done

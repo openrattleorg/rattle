@@ -1,62 +1,55 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- `Slots<T>` owns a block of `Global`'s, as a vector does, with a slot in each place.
+-- `Slots<T, A>` owns its allocator and one of its blocks, as a vector does. There is a slot in each place.
 mod Slots {𝓁} where
-from Prim.Native.Nat use ℕ, ◌<◌
-from Rattle.alloc.specs.Vec use IsCapacity, allocation_if_any
-from Rattle.core.specs.Unsafe.Memory use size_of, values_at
-from Rattle.core.specs.Sequences.Slice use AreParts
-from Rattle.core.specs.Unsafe.Slot.Owning use decode, if_full
+from Rattle.alloc.specs.Vec use buffer, fields, shared_contents
+use Rattle.alloc.types {𝓁} as types
+from Rattle.core.specs.Unsafe.Allocator.Trait use life_of
+from Rattle.core.specs.Unsafe.Allocator.Words use HeapModel
+from Rattle.core.specs.Unsafe.Memory use IsSize
 pub from Rattle.core.specs.Unsafe.Slot.Owning use decode
 use Rattle.core.types {𝓁} as core
-from RattleLanguage.Types use Concrete, Declarations
-from RattleLanguage.Value use Pointer, Value
+from Prim.Native.Nat use ℕ
+from RattleLanguage.Types use Concrete, Declarations, instance_of, to_args
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
 from RattleOwnership.Builtin {𝓁} use freadable
-from RattleOwnership.Formula {𝓁} use Definition, Formula, fshared, ftrue, ◌⋆◌
-from RattleOwnership.Formula.Binders use fgiven, fsome
-from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Formula {𝓁} use Definition, fown, fshared, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome
+from RattleOwnership.Lifetime use meet
 from RattleOwnership.Model use Model, unlisted
 from RattleOwnership.Name {𝓁} use Name, concrete_of
-from RattleOwnership.Slice {𝓁} use HasLength
-from RattleOwnership.Values use HasLayout, HasType, IsPlace, pointer_of, slice_length, slice_start
-from RattleTriples.Locations use offset_by
+from RattleOwnership.Values use IsPlace, a_usize, field_pointer
 from native.List use length
-from std.List use List, [], ◌∷◌
+from std.List use [], ◌∷◌
 from std.Option use none
 from std.Path use ◌≡◌
 
 mod _ ⦃D : Declarations⦄ where
-  -- Its two fields are laid out as a slice's.
-  abbrev pub start_of : Value → Pointer
-  start_of v = pointer_of (slice_start v)
+  abbrev pub block_type : (slot : Concrete) → Concrete
+  block_type slot = instance_of types.vec-block-Block-head.id (to_args [ slot ])
 
-  abbrev pub IsBlock : (slot element : Concrete) → Model → Value → Type 0
-  IsBlock slot element m v =
-      (0 < slice_length v → HasLayout slot)
-      × HasLength (slice_length v) m
-      × IsCapacity element (slice_length v)
+  abbrev pub block : (slot : Concrete) (start : Pointer) (capacity : ℕ) → Value
+  block slot start capacity = aggregate (block_type slot) 0 (to_values [ ptr start, a_usize capacity ])
 
-  abbrev pub shared_slots : Name → (size : ℕ) → Lifetime → Pointer → List Model → Formula
-  shared_slots _ _ _ _ [] = ftrue
-  shared_slots T size κ p (m ∷ rest) =
-      if_full m (λ value. fshared T κ value p)
-      ⋆ shared_slots T size κ (offset_by p size) rest
-
-  abbrev pub definition : (self : Concrete) → Name → Definition
-  definition self T =
+  abbrev pub definition :
+      (self : Concrete) (heap : Model → HeapModel) (Extra T A : Name) → Definition
+  definition self heap Extra T A =
       let Slot = core.slot-Slot-name T in
+      let slot = concrete_of Slot in
       record {
         owned = λ m v.
-            fgiven (IsBlock (concrete_of Slot) (concrete_of T) m v)
-              (values_at Slot (start_of v) (unlisted m)
-                ⋆ allocation_if_any T (start_of v) (slice_length v));
-        lent = λ κ m p.
+            let slots = unlisted m in
             fsome
-              ((v : Value) × HasType self v × IsPlace self p × (length (unlisted m) ≡ slice_length v)
-                × AreParts Slot (start_of v) (length (unlisted m)))
+              ((start : Pointer) × Model
+                × (alloc : Value) × (fields self (block slot start (length slots)) alloc ≡ v))
+              λ z. fown A z.1 z.2 ⋆ buffer heap Extra Slot A z.1 z.0 (length slots) slots;
+        lent = λ κ m p.
+            let slots = unlisted m in
+            fsome (Pointer × Model × IsPlace self p × IsSize (length slots))
               λ z.
-                freadable self κ p z.0
-                ⋆ shared_slots T (size_of Slot) κ (start_of z.0) (unlisted m);
+                freadable (block_type slot) κ p (block slot z.0 (length slots))
+                ⋆ fshared A κ z.1 (field_pointer self 0 1 p)
+                ⋆ shared_contents Slot (meet κ (life_of A)) z.0 slots;
         pinned = none;
       }

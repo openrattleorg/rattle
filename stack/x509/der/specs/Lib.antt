@@ -1,0 +1,38 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from native.List use length, drop
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- Framing only (X.690 8.1.2, 8.1.3 and 10.1). The tag is the entire identifier
+-- octet. This reader allows one such octet and at most four length digits.
+-- The content comes from a byte slice. This model leaves its meaning to the caller.
+abbrev pub Valid : ℕ → List ℕ → Type 0
+Valid tag content = (tag < 256) × (tag % 32 < 31) × (length content < 4294967296)
+
+abbrev pub size : ℕ → List ℕ
+size n =
+    cond (ltb n 128) [ n ] (
+    cond (ltb n 256) [ 129, n ] (
+    cond (ltb n 65536) [ 130, n / 256, n % 256 ] (
+    cond (ltb n 16777216) [ 131, n / 65536, n / 256 % 256, n % 256 ]
+      [ 132, n / 16777216, n / 65536 % 256, n / 256 % 256, n % 256 ])))
+
+abbrev pub encode : ℕ → List ℕ → List ℕ
+encode tag content = tag ∷ (size (length content) ++ content)
+
+abbrev pub Reads : List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → Type 0
+Reads input start end tag content raw =
+    Valid tag content × (raw ≡ encode tag content)
+    × (drop start input ≡ raw ++ drop end input) × (end ≡ start + length raw) × (end ≤ length input)
+
+abbrev pub Refused : List ℕ → Type 0
+Refused xs = (tag : ℕ) (content more : List ℕ) → Valid tag content → xs ≡ encode tag content ++ more → ⊥
+
+abbrev pub value : ℕ → List ℕ → ℕ
+value v [] = v
+value v (b ∷ bs) = value (v * 256 + b) bs

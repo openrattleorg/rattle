@@ -2,12 +2,16 @@
 
 The unit tests cover the small pieces (text from strangers, the shape of verdicts, the trees). The end-to-end tests run the
 real bot, the real validator and real git against a throwaway repository, with a stand-in `gh` that serves pull requests,
-reviews and comments from a file and records what the bot posts. One case per way the bot can be wrong: a pull request
+reviews and comments from a file and records what the bot posts. Only the network is not real: a file of the test says what
+each `url` answers, and records that it was asked. One case per way the bot can be wrong: a pull request
 that is good, one that edits a workflow, one that changes a past line, one that adds two files, one with a link or a
 submodule, one whose text tries to break out of the comment, one that fell behind main, one that conflicts, one that
-moved while it was read, and the rules of the account (new names in 24 hours, approvals).
+moved while it was read, the rules of the account (new names in 24 hours, approvals), and the archives (what is asked for,
+how often, and what of it stays in the comment).
 """
 import contextlib
+import datetime
+import hashlib
 import io
 import json
 import os
@@ -18,6 +22,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -62,7 +67,7 @@ def done(value):
 m = re.fullmatch(r"repos/[^/]+/[^/]+/(.*)", path)
 rest = m.group(1) if m else path
 if method == "GET" and rest == "pulls":
-    items = [p for p in data["pulls"] if p["state"] == fields.get("state", "open")]
+    items = [p for p in data["pulls"] if fields.get("state", "open") in (p["state"], "all")]
     if fields.get("sort") == "updated":
         items.sort(key=lambda p: p["updated_at"], reverse=fields.get("direction") == "desc")
     else:
@@ -92,6 +97,26 @@ sys.stderr.write("fake gh: no route for %s %s\n" % (method, path)); sys.exit(1)
 '''
 
 
+# The real validator, whose downloads come from `net.json`, a map of url to a file or to the code of a refusal. Each request
+# is a line of `asked.txt`. It runs in isolated mode with an empty environment, so the paths are written into it.
+VALIDATOR = r'''import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("real_validator", %(real)r)
+V = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(V)
+def fetch(self, url, size):
+    with open(%(asked)r, "a") as file:
+        file.write(url + "\n")
+    there = json.load(open(%(net)r)).get(url, "dl-unreachable")
+    if there == "crash":
+        sys.exit(4)
+    if there.startswith("dl-"):
+        raise V._no(there, "the stand-in for the network says so")
+    return open(there, "rb").read()
+V.Download.fetch = fetch
+sys.exit(V.main())
+'''
+
+
 def run(cwd, *args, env=None, data=None):
     full = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
                 GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
@@ -116,6 +141,15 @@ class World:
         self.checkout = self.root / "checkout"
         self.bin = self.root / "bin"
         self.data = self.root / "gh.json"
+        self.scripts = self.root / "scripts"
+        self.asked = self.root / "asked.txt"
+        self.net = {}  # what a url answers, if not the archive that `line` made for it
+        self.now = NOW
+        self.scripts.mkdir()
+        shutil.copy(BOT, self.scripts / BOT.name)
+        (self.scripts / "crate_index.py").write_text(VALIDATOR % {
+            "real": str(SCRIPTS / "crate_index.py"), "asked": str(self.asked), "net": str(self.root / "net.json")})
+        self.asked.write_text("")
         self.bin.mkdir()
         (self.bin / "gh").write_text(FAKE_GH)
         (self.bin / "gh").chmod(0o755)
@@ -211,15 +245,29 @@ class World:
     def validate(self, *extra):
         """Run the bot's job 1. Returns (verdicts by pull request number, errors, log)."""
         self.clone()
+        self.answer()
         out = self.root / "out.txt"
         out.write_text("")
-        done = subprocess.run([sys.executable, "-B", str(BOT), "validate", "--repo", REPO, "--index", str(self.checkout), "--now", NOW, *extra],
+        done = subprocess.run([sys.executable, "-B", str(self.scripts / BOT.name), "validate", "--repo", REPO, "--index", str(self.checkout),
+                               "--now", self.now, *extra],
                               capture_output=True, env=self.env(GITHUB_OUTPUT=str(out)))
         text = done.stdout.decode() + done.stderr.decode()
         assert done.returncode == 0, text
         lines = dict(line.split("=", 1) for line in out.read_text().splitlines())
         verdicts = {v["pr"]: v for v in json.loads(lines["verdicts"])}
         return verdicts, int(lines["errors"]), text
+
+    def answer(self):
+        """Write down what the urls answer: the archives of `line`, and `net` before them."""
+        answers = {}
+        for number, (url, data) in enumerate(ARCHIVES.items()):
+            path = self.root / ("archive-%d.zip" % number)
+            path.write_bytes(data)
+            answers[url] = str(path)
+        (self.root / "net.json").write_text(json.dumps(answers | self.net))
+
+    def downloads(self):
+        return self.asked.read_text().split()
 
     def comment(self, verdicts, *extra):
         done = subprocess.run([sys.executable, "-B", str(BOT), "comment", "--repo", REPO, *extra], capture_output=True,
@@ -228,10 +276,26 @@ class World:
         return done.returncode, done.stdout.decode() + done.stderr.decode()
 
 
-def line(vers, sha="2d8d4cbcf54706f73b19de2cd9d26c9d427e01355ece7bc15af6aaf5908a96f9", **more):
-    record = {"t": "version", "vers": vers, "url": "https://github.com/someone/http/releases/download/v%s/http-%s.zip" % (vers, vers),
-              "sha256": sha, "size": 48500, "crates": ["http"], "requires": {"ascii": "0.2.0"}, "description": "An HTTP/1.1 parser",
-              "license": "Apache-2.0"}
+ARCHIVES = {}  # the good archive of each url that `line` named
+
+
+def archive_of(name, vers):
+    """A package's zip, with a manifest that `line`'s record is made from."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as file:
+        for path, text in (("Rattle.json", json.dumps({"name": name, "version": vers, "crates": {name: {}}, "requires": {"ascii": "0.2.0"}})),
+                           (name + "/src/lib.rt", "//! A crate.\n")):
+            file.writestr(zipfile.ZipInfo("%s-%s/%s" % (name, vers, path)), text)
+    return buffer.getvalue()
+
+
+def line(vers, sha=None, name="http", **more):
+    """The record of a good archive, which the stand-in network serves. `sha` and `more` make it another record."""
+    url = "https://github.com/someone/%s/releases/download/v%s/%s-%s.zip" % (name, vers, name, vers)
+    data = archive_of(name, vers)
+    ARCHIVES[url] = data
+    record = {"t": "version", "vers": vers, "url": url, "sha256": sha or hashlib.sha256(data).hexdigest(), "size": len(data),
+              "crates": [name], "requires": {"ascii": "0.2.0"}, "description": "An HTTP/1.1 parser", "license": "Apache-2.0"}
     record.update(more)
     return (json.dumps(record, separators=(",", ":")) + "\n").encode()
 
@@ -243,8 +307,11 @@ def appended(extra):
     return {HTTP: vector_files()[HTTP] + extra}
 
 
-NEW_PACKAGE = (b'{"t":"owners","github":[{"id":1000001,"login":"someone"}]}\n'
-               + line("0.1.0").replace(b'"http"', b'"parser"').replace(b"http-0.1.0", b"parser-0.1.0").replace(b"someone/http", b"someone/parser"))
+def new_package(name):
+    return b'{"t":"owners","github":[{"id":1000001,"login":"someone"}]}\n' + line("0.1.0", name=name)
+
+
+NEW_PACKAGE = new_package("parser")
 
 
 class Pieces(unittest.TestCase):
@@ -290,6 +357,10 @@ class Pieces(unittest.TestCase):
             self.assertIn(code, V.CODES)
         for _, (rule, _, _) in V.CODES.items():
             self.assertTrue(rule in B.RULES or rule == "build", rule)
+        for code, (rule, status, _) in V.ARCHIVE_CODES.items():
+            self.assertIn(rule, B.RULES)
+            self.assertIn(status, B.HEADLINE)
+            self.assertTrue(B._CODE.fullmatch(code) and len(code) <= 40, code)
 
     def test_safe_path(self):
         for bad in ("", "/x", "a//b", "a/../b", "./a", "a/.git/x", ".GIT/x", "a\\b", "a/\0"):
@@ -300,14 +371,18 @@ class Pieces(unittest.TestCase):
             self.assertFalse(B.safe_path(long), long[:20])
 
     def good(self, **more):
-        item = {"pr": 7, "head": "a" * 40, "status": "ok", "code": "", "rule": "", "detail": "fine"}
+        item = {"pr": 7, "head": "a" * 40, "status": "ok", "code": "", "rule": "", "detail": "fine",
+                "archive": {"at": NOW, "sha256": "b" * 64}}
         item.update(more)
         return item
 
     def test_verdicts_are_checked_strictly(self):
-        B.parse_verdicts(json.dumps([self.good()]))
+        for good in ({}, {"archive": None}, {"archive": {"at": NOW, "sha256": None}}):
+            B.parse_verdicts(json.dumps([self.good(**good)]))
         for bad in ({"pr": "7"}, {"pr": 0}, {"head": "A" * 40}, {"head": "a" * 39}, {"status": "merge"}, {"code": "A b"}, {"code": "x" * 41},
-                    {"rule": "V9"}, {"detail": 5}, {"detail": "x" * 2001}, {"extra": 1}):
+                    {"rule": "V9"}, {"detail": 5}, {"detail": "x" * 2001}, {"extra": 1}, {"archive": "b" * 64}, {"archive": {"at": NOW}},
+                    {"archive": {"at": "now", "sha256": None}}, {"archive": {"at": NOW, "sha256": "B" * 64}},
+                    {"archive": {"at": NOW, "sha256": None, "extra": 1}}):
             with self.assertRaises(B.BotError, msg=str(bad)):
                 B.parse_verdicts(json.dumps([self.good(**bad)]))
         with self.assertRaises(B.BotError):
@@ -331,10 +406,39 @@ class Pieces(unittest.TestCase):
 
     def test_a_passing_comment_says_in_its_first_line_what_was_not_checked(self):
         """A maintainer who reads only the bold line must not read a pass of the whole index rule set."""
-        body = B.render(self.good(status="ok", code="", rule=""))
-        first = body.splitlines()[1]
-        self.assertIn("V1 to V3", first)
-        self.assertIn("archive is not checked", first)
+        first = B.render(self.good()).splitlines()[1]
+        self.assertIn("passes V1 to V6, and V7 is not checked", first)
+        body = B.render(self.good(archive=None))  # a yank, say: no archive was asked for, and the comment claims none
+        self.assertIn("passes V1 to V3, and adds no archive", body.splitlines()[1])
+        self.assertNotIn("V6", body)
+
+    def reading(self, **more):
+        return B.reading_of(self.good(**more))
+
+    def test_the_readings_of_a_comment_come_back_as_they_were_and_nothing_in_them_ends_the_line(self):
+        nasty = self.reading(status="refuse", code="zip-crc", rule="V5", detail="--> ``` @everyone <!-- ")
+        body = B.render(self.good(), [nasty, self.reading()])
+        self.assertEqual(B.readings_in({"body": body}), [nasty, self.reading()])
+        self.assertNotIn("everyone", body)
+        self.assertEqual(B.readings_in(None), [])
+        self.assertEqual(B.readings_in({"body": B.render(self.good())}), [])
+
+    def test_readings_that_are_not_in_the_bots_form_are_no_empty_list(self):
+        good = self.reading()
+        for bad in ([dict(good, head="x")], [dict(good, at="now")], [dict(good, sha256="x")], [dict(good, status="merge")], [dict(good, code="A b")],
+                    [dict(good, rule="V9")], [dict(good, detail=1)], [dict(good, extra="")], [5], {}, None):
+            with self.assertRaises(B.PullProblem, msg=str(bad)):
+                B.readings_in({"body": "first\n" + B.readings_line(bad)})
+        for text in ("*** -->", "e30", "e30= -->", ""):
+            with self.assertRaises(B.PullProblem, msg=text):
+                B.readings_in({"body": "first\n" + B.READINGS + text})
+
+    def test_a_list_in_the_reason_is_not_the_bots(self):
+        """The key of a record is quoted in the reason, and may be written like the bot's own line."""
+        for text in (B.READINGS, B.readings_line([self.reading()]), "\n%s\n" % B.readings_line([self.reading()])):
+            refused = self.good(status="refuse", code="key-unknown", rule="V1", detail="the record has the key " + text, archive=None)
+            self.assertEqual(B.readings_in({"body": B.render(refused)}), [], text)
+            self.assertEqual(B.readings_in({"body": B.render(refused, [self.reading()])}), [self.reading()], text)
 
     def test_a_tree_written_by_links_equals_one_written_whole(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -420,12 +524,157 @@ class EndToEnd(unittest.TestCase):
         self.world.pull(1, appended(line("0.1.2", sha="2D8D" + "0" * 60)))
         self.verdict_of(1, status="refuse", code="sha256-form")
 
-    def test_a_wrong_but_well_formed_hash_passes_until_the_download_is_checked(self):
-        # V4 is not in the validator yet: a hash that no archive has looks right. This is why the comment says that a
-        # maintainer checks it by hand. The test fails the day the bot checks it, and then says so in the comment.
+    # The archive of a version, V4 to V6.
+
+    def test_the_archive_of_a_version_is_downloaded_and_read(self):
+        self.world.pull(1, appended(line("0.1.2")))
+        found = self.verdict_of(1, status="ok", archive={"at": NOW, "sha256": hashlib.sha256(archive_of("http", "0.1.2")).hexdigest()})
+        self.assertIn("the archive of http 0.1.2 has 2 entries", found["detail"])
+        self.assertEqual(self.world.downloads(), ["https://github.com/someone/http/releases/download/v0.1.2/http-0.1.2.zip"])
+
+    def test_an_archive_that_is_not_the_records_is_refused_with_the_rule(self):
+        other = self.world.root / "other.zip"
+        other.write_bytes(archive_of("evil", "0.1.4"))
+        url = "https://github.com/someone/http/releases/download/v0.1.%d/http-0.1.%d.zip"
         self.world.pull(1, appended(line("0.1.2", sha="0" * 64)))
-        found = self.verdict_of(1, status="ok")
-        self.assertIn("V4 to V7", B.render(found))
+        self.world.pull(2, appended(line("0.1.3", crates=["http", "http_more"])))
+        self.world.pull(3, appended(line("0.1.4", sha=hashlib.sha256(other.read_bytes()).hexdigest(), size=other.stat().st_size)))
+        self.world.pull(4, appended(line("0.1.5")))
+        self.world.net = {url % (4, 4): str(other), url % (5, 5): "dl-timeout"}
+        verdicts, errors, text = self.world.validate()
+        self.assertEqual(errors, 0, text)
+        self.assertEqual({n: (v["status"], v["code"], v["rule"]) for n, v in verdicts.items()}, {
+            1: ("refuse", "dl-hash", "V4"), 2: ("refuse", "manifest-mismatch", "V6"), 3: ("refuse", "zip-name-prefix", "V5"),
+            4: ("refuse", "dl-timeout", "V4")})
+        self.assertIsNone(verdicts[4]["archive"]["sha256"])  # nothing came, and it counts all the same
+
+    def test_nothing_is_downloaded_for_a_change_that_v1_to_v3_do_not_pass_or_that_adds_no_version(self):
+        self.world.pull(1, appended(line("0.1.2")), author=OTHER, login="newcomer")
+        self.world.pull(2, appended(b'{"t":"yank","vers":"0.1.1","reason":"broken"}\n'))
+        verdicts, errors, text = self.world.validate()
+        self.assertEqual((errors, verdicts[1]["code"], verdicts[2]["status"]), (0, "owner-author", "ok"), text)
+        self.assertEqual([v["archive"] for v in verdicts.values()], [None, None])
+        self.assertEqual(self.world.downloads(), [])
+
+    def test_an_archive_is_asked_for_once_for_a_commit_and_the_answer_stays(self):
+        self.world.pull(1, appended(line("0.1.2")))
+        self.world.pull(2, appended(line("0.1.3")))
+        self.world.net = {"https://github.com/someone/http/releases/download/v0.1.3/http-0.1.3.zip": "dl-unreachable"}
+        first, _, _ = self.world.validate()
+        self.world.comment(first)
+        before = [self.comments_of(n)[0]["body"] for n in (1, 2)]
+        self.world.net, self.world.now = {}, "2026-12-23T12:00:00Z"  # it answers now, days later: a refusal is no retry
+        again, errors, text = self.world.validate()
+        self.assertEqual((errors, again), (0, first), text)
+        self.assertEqual(len(self.world.downloads()), 2)
+        self.world.comment(again)
+        self.assertEqual([self.comments_of(n)[0]["body"] for n in (1, 2)], before)
+        self.push(2, line("0.1.3", description="again"))
+        self.verdict_of(2, status="ok")
+        self.assertEqual(len(self.world.downloads()), 3)
+
+    def push(self, number, extra, **more):
+        """Another commit for a pull request that exists."""
+        self.world.load()
+        self.world.state["pulls"] = [p for p in self.world.state["pulls"] if p["number"] != number]
+        return self.world.pull(number, appended(extra), **more)
+
+    def test_an_answer_that_is_kept_does_not_hide_a_change_that_is_no_longer_good(self):
+        self.world.pull(1, appended(line("0.1.2")))
+        verdicts, _, _ = self.world.validate()
+        self.world.comment(verdicts)
+        self.world.main_commit(appended(line("0.1.2")))  # the same version landed by another way
+        self.assertNotEqual(self.verdict_of(1)["status"], "ok")
+
+    def fill(self, number, count, at, author=AUTHOR, state="closed", updated=NOW):
+        """An earlier pull request whose comment says that `count` archives were read."""
+        self.world.merged(number, author, updated)
+        self.world.state["pulls"][-1].update(state=state, labels=[{"name": B.HOLD_LABEL}])  # an open one is counted, not read
+        item = {"pr": number, "head": "0" * 40, "status": "ok", "code": "", "rule": "", "detail": "", "archive": {"at": at, "sha256": None}}
+        readings = [dict(B.reading_of(item), head="%040x" % n) for n in range(count)]
+        self.world.state["comments"][str(number)] = [{"id": 900 + number, "body": B.render(item, readings),
+                                                      "user": {"login": B.BOT_LOGIN, "type": "Bot"}}]
+        self.world.save()
+
+    def test_the_eleventh_archive_of_an_account_in_24_hours_waits(self):
+        self.fill(10, 6, "2026-12-20T08:00:00Z", state="open")
+        self.fill(11, 1, "2026-12-19T11:35:00Z", updated="2026-12-19T11:00:00Z")  # just inside: its run may have asked at 12:00
+        self.fill(12, 1, "2026-12-20T08:00:00Z", state="open", updated="2026-12-01T00:00:00Z")  # open for long, read today
+        for number, vers in ((1, "0.1.2"), (2, "0.1.3"), (3, "0.1.4")):
+            self.world.pull(number, appended(line(vers)))
+        verdicts, errors, text = self.world.validate()
+        self.assertEqual(errors, 0, text)
+        self.assertEqual(sorted(v["status"] for v in verdicts.values()), ["hold", "ok", "ok"], text)  # this run's own two count too
+        [held] = [v for v in verdicts.values() if v["status"] == "hold"]
+        self.assertEqual((held["code"], held["rule"], held["archive"]), ("download-rate", "V4", None))
+        self.assertEqual(len(self.world.downloads()), 2)
+        self.world.comment(verdicts)
+        self.world.now = "2026-12-21T07:00:00Z"  # those of 10 and 12 still count, that of 11 no longer does
+        self.assertEqual(self.verdict_of(held["pr"])["status"], "ok")
+
+    def test_what_is_not_this_accounts_archive_in_24_hours_is_not_counted(self):
+        self.fill(10, 9, "2026-12-20T08:00:00Z")
+        self.fill(11, 10, "2026-12-20T08:00:00Z", author=OTHER)
+        self.fill(12, 10, "2026-12-19T11:34:59Z")
+        self.fill(13, 10, "2026-12-20T08:00:00Z")
+        self.world.state["comments"]["13"][0]["user"] = {"login": "mallory", "type": "User"}  # anyone can write such a comment
+        self.world.pull(1, appended(line("0.1.2")))
+        self.verdict_of(1, status="ok")
+
+    def test_a_comment_of_a_stranger_does_not_answer_for_the_archive(self):
+        sha = self.world.pull(1, appended(line("0.1.2", sha="0" * 64)))
+        item = {"pr": 1, "head": sha, "status": "ok", "code": "", "rule": "", "detail": "", "archive": {"at": NOW, "sha256": "0" * 64}}
+        self.world.state["comments"]["1"] = [{"id": 5, "body": B.render(item, [B.reading_of(item)]), "user": {"login": "mallory", "type": "User"}}]
+        self.world.save()
+        self.verdict_of(1, status="refuse", code="dl-hash")
+
+    def test_a_download_counts_even_if_the_pull_request_moved_on_or_was_closed(self):
+        self.world.pull(1, appended(line("0.1.2")))
+        self.world.pull(2, appended(line("0.1.3")))
+        verdicts, _, _ = self.world.validate()
+        self.world.state["pulls"][0]["head"]["sha"] = "c" * 40
+        self.world.state["pulls"][1]["state"] = "closed"
+        self.world.save()
+        self.assertEqual(self.world.comment(verdicts)[0], 0)
+        for number in (1, 2):
+            [comment] = self.comments_of(number)
+            self.assertIn("of commit `%s`" % verdicts[number]["head"][:7], comment["body"])
+            self.assertEqual([it["head"] for it in B.readings_in(comment)], [verdicts[number]["head"]])
+
+    def test_a_new_commit_keeps_the_readings_of_the_older_ones(self):
+        heads = [self.world.pull(1, appended(line("0.1.2")))]
+        self.world.comment(self.world.validate()[0])
+        heads.append(self.push(1, line("0.1.2", sha="0" * 64)))
+        self.world.comment(self.world.validate()[0])
+        self.push(1, line("0.1.2", sha="2D8D" + "0" * 60))  # refused by V1: nothing is asked for
+        self.world.comment(self.world.validate()[0])
+        [comment] = self.comments_of(1)
+        self.assertIn("sha256-form", comment["body"])
+        self.assertEqual([it["head"] for it in B.readings_in(comment)], heads)
+
+    def test_an_archive_that_breaks_the_validator_waits_and_is_not_asked_for_again(self):
+        self.world.pull(1, appended(line("0.1.2")))
+        self.world.net = {"https://github.com/someone/http/releases/download/v0.1.2/http-0.1.2.zip": "crash"}
+        found = self.verdict_of(1, status="hold", code="archive-unread", rule="bot")
+        self.world.comment({1: found})
+        self.assertEqual(self.verdict_of(1), found)
+        self.assertEqual(len(self.world.downloads()), 1)
+
+    def test_an_answer_about_another_commit_or_archive_is_not_believed(self):
+        record = line("0.1.2")
+        good = {"number": 1, "head": "a" * 40, "archive_sha256": json.loads(record)["sha256"], "status": "ok", "code": "", "rule": "", "detail": "x"}
+        real = B.run_validator, B.bot_comment, B.recent_downloads
+        B.bot_comment, B.recent_downloads = (lambda *a: None), (lambda *a: 0)
+        pr = {"number": 1, "head": {"sha": "a" * 40}, "user": {"id": AUTHOR}}
+        now = datetime.datetime(2026, 12, 20, 12, tzinfo=datetime.timezone.utc)
+        try:
+            for change, status in (({}, "ok"), ({"number": 2}, "hold"), ({"head": "b" * 40}, "hold"), ({"archive_sha256": "0" * 64}, "hold"),
+                                   ({"archive_sha256": None}, "hold"), ({"archive_sha256": 5}, "hold"), ({"status": "refuse", "rule": "V9"}, "hold")):
+                B.run_validator = lambda *a, change=change: good | change
+                found = B.check_archive(REPO, pr, "http", record, self.tmp.name, "v", now, self.tmp.name, {})
+                self.assertEqual(found["status"], status, change)
+        finally:
+            B.run_validator, B.bot_comment, B.recent_downloads = real
 
     def test_two_files_are_refused(self):
         self.world.pull(1, appended(line("0.1.2")) | {"packages/pa/parser.json": NEW_PACKAGE})
@@ -576,8 +825,7 @@ class EndToEnd(unittest.TestCase):
         """Merged ones were all that counted: four pull requests opened in one window each saw only the merged ones."""
         self.world.merged(10, AUTHOR, "2026-12-20T08:00:00Z")
         for number in (1, 2, 3):
-            self.world.pull(number, {"packages/p%d/p%dname.json" % (number, number): NEW_PACKAGE
-                                     .replace(b"parser", b"p%dname" % number)})
+            self.world.pull(number, {"packages/p%d/p%dname.json" % (number, number): new_package("p%dname" % number)})
             self.world.state["files"][str(number)] = [{"filename": "packages/p%d/p%dname.json" % (number, number), "status": "added"}]
         self.world.save()
         verdicts, errors, text = self.world.validate()
@@ -589,11 +837,11 @@ class EndToEnd(unittest.TestCase):
     def test_the_open_pull_requests_of_another_account_and_the_newer_ones_do_not_count(self):
         self.world.merged(11, AUTHOR, "2026-12-20T08:00:00Z")
         self.world.merged(12, AUTHOR, "2026-12-20T08:00:00Z")
-        self.world.pull(5, {"packages/pq/pqname.json": NEW_PACKAGE.replace(b"parser", b"pqname")}, author=OTHER)  # not a good pull request, and open
+        self.world.pull(5, {"packages/pq/pqname.json": new_package("pqname")}, author=OTHER)  # not a good pull request, and open
         self.world.state["files"]["5"] = [{"filename": "packages/pq/pqname.json", "status": "added"}]
         self.world.pull(7, {"packages/pa/parser.json": NEW_PACKAGE})
         self.world.state["files"]["7"] = [{"filename": "packages/pa/parser.json", "status": "added"}]
-        self.world.pull(8, {"packages/p8/p8name.json": NEW_PACKAGE.replace(b"parser", b"p8name")})
+        self.world.pull(8, {"packages/p8/p8name.json": new_package("p8name")})
         self.world.state["files"]["8"] = [{"filename": "packages/p8/p8name.json", "status": "added"}]
         self.world.save()
         verdicts, errors, text = self.world.validate()
@@ -724,14 +972,16 @@ class EndToEnd(unittest.TestCase):
         self.world.pull(1, appended(line("0.1.2")), updated="2026-12-20T11:00:00Z")
         self.world.pull(2, appended(line("0.1.3")), updated="2026-12-20T10:00:00Z")
         self.world.clone()
-        real = B.check_pull
+        self.world.answer()
+        real = B.check_pull, B.__file__
+        B.__file__ = str(self.world.scripts / BOT.name)  # so that it finds the validator with the stand-in network
 
         def first_kills_the_reader(repo_dir, repo, pr, main_oid, main_tree, main_dir, blobs, *rest):
             if pr["number"] == 1:
                 blobs.process.kill()
                 blobs.process.wait()
                 blobs.read("0" * 40)  # a write to a dead process
-            return real(repo_dir, repo, pr, main_oid, main_tree, main_dir, blobs, *rest)
+            return real[0](repo_dir, repo, pr, main_oid, main_tree, main_dir, blobs, *rest)
 
         old = dict(os.environ)
         os.environ.update(self.world.env())
@@ -744,7 +994,7 @@ class EndToEnd(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 B.cmd_validate(args)
         finally:
-            B.check_pull = real
+            B.check_pull, B.__file__ = real
             os.environ.clear()
             os.environ.update(old)
         lines = dict(line_.split("=", 1) for line_ in out.read_text().splitlines())
@@ -808,7 +1058,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.comments_of(1)[0]["body"], B.MARKER + "head=x -->")  # untouched
 
     def test_a_verdict_for_a_commit_that_is_no_longer_the_head_is_not_posted(self):
-        self.world.pull(1, appended(line("0.1.2")))
+        self.world.pull(1, appended(b"x\n"))
         verdicts, _, _ = self.world.validate()
         self.world.state["pulls"][0]["head"]["sha"] = "c" * 40  # pushed after job 1
         self.world.save()
@@ -817,7 +1067,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.comments_of(1), [])
 
     def test_a_pull_request_that_was_closed_meanwhile_gets_no_comment(self):
-        self.world.pull(1, appended(line("0.1.2")))
+        self.world.pull(1, appended(b"x\n"))
         verdicts, _, _ = self.world.validate()
         self.world.state["pulls"][0]["state"] = "closed"
         self.world.save()

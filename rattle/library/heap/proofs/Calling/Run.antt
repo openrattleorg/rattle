@@ -50,6 +50,22 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
         (specs.known p ⋆ specs.whole_block p i ⋆ specs.run run)
         λ result. specs.run run ⋆ specs.unless_kept result p i
 
+  abbrev pub run_join_at : (p : specs.Page) (i : ℕ) (runs : Pointer) (is_small : Bool) → Spec
+  run_join_at p i runs is_small =
+      giving a_bool
+        [ (raw_pointer_type, ptr runs),
+          (raw_pointer_type, ptr (specs.page_at p)),
+          (raw_pointer_type, ptr (specs.block_at p i)),
+          (bool_type, Value.bool is_small) ]
+        (specs.known p ⋆ specs.whole_block p i ⋆ specs.runs runs)
+        λ result. specs.runs runs ⋆ specs.unless_kept result p i
+
+  abbrev pub run_end_all : (runs : Pointer) → Spec
+  run_end_all runs =
+      giving nothing_much
+        [ (raw_pointer_type, ptr runs) ]
+        (specs.runs runs) λ _. specs.runs runs
+
   abbrev pub run_restart : (run : Pointer) (page : Pointer) → Spec
   run_restart run page = record {
     arguments = [
@@ -101,6 +117,32 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                 (and_scalar here.basics _ (Value.bool is_small) itself))))
                 λ _. asking_fallibly refl B.wanted ⦃free = here.allocates⦄ tt)
           (any_out here.basics a_bool)
+
+    pub to_run_join_at :
+        Lists uses (calls_function contracts.run-join_at-contract)
+        → (p : specs.Page) (i : ℕ) (runs : Pointer) (is_small : Bool)
+        → Call B τ t (callee contracts.run-join_at-contract) (run_join_at p i runs is_small)
+    to_run_join_at listed p i runs is_small =
+        calling here contracts.run-join_at-contract (record {}) listed
+          (passing_ghost (record { p = p; i = i }) (run_join_at p i runs is_small))
+          (tt, refl) refl (one_down here)
+          (before (refl, refl)
+            ⨾ only_starred (and_scalar here.basics _ (ptr runs) (and_scalar here.basics _ (ptr
+                (specs.page_at p)) (and_scalar here.basics _ (ptr (specs.block_at p i))
+                (and_scalar here.basics _ (Value.bool is_small) itself))))
+                λ _. asking_fallibly refl B.wanted ⦃free = here.allocates⦄ tt)
+          (any_out here.basics a_bool)
+
+    pub to_run_end_all :
+        Lists uses (calls_function contracts.run-end_all-contract)
+        → (runs : Pointer)
+        → Call B τ t (callee contracts.run-end_all-contract) (run_end_all runs)
+    to_run_end_all listed runs =
+        calling here contracts.run-end_all-contract (record {}) listed
+          (passing tt (run_end_all runs)) (tt, refl) refl (one_down here)
+          (only_starred (and_scalar here.basics _ (ptr runs) itself)
+                λ _. asking_fallibly refl B.wanted ⦃free = here.allocates⦄ tt)
+          (any_out here.basics nothing_much)
 
     pub to_run_restart :
         Lists uses (calls_function private_contracts.run-restart-contract)
@@ -184,6 +226,47 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                   (fact1.1 along_it), Value.bool is_small ]) itself
               (any_in G a_bool)
               (body B t here τ p i run is_small)
+
+  pub in_run_join_at :
+      ((B : Budget) (t : Thread) (here : Here goals.run-join_at-uses B t) (τ : Token)
+          (p : specs.Page) (i : ℕ) (runs : Pointer) (is_small : Bool)
+        → Body here τ src.run-join_at (run_join_at p i runs is_small))
+      → goals.run-join_at
+  in_run_join_at body G B x uses _ _ =
+      starting_plain src.run-join_at contracts.run-join_at-contract B x refl
+        λ allocates g τ t _ suits typed. do
+          let p = (ghost_of g.0).p
+          let i = (ghost_of g.0).i
+          let runs = nth_pointer g.0.values 0
+          let is_small = nth_flag g.0.values 3
+          have [ "pre" ] [ "arguments", "requires", "fact1", "pre" ] itself
+          are ←
+              learn [ "arguments" ]
+                (arguments_read G [ a_pointer, a_pointer, a_pointer, a_flag ] g.0.models g.0.values
+                    typed)
+          fact1 ← learn [ "fact1" ] itself
+          let here = entered goals.run-join_at-uses G uses allocates suits
+          by_body here τ src.run-join_at (run_join_at p i runs is_small) refl refl typed
+              (are ∙ λ along_it. [ ptr runs, ptr (fact1.0 along_it), ptr
+                  (fact1.1 along_it), Value.bool is_small ]) itself
+              (any_in G a_bool)
+              (body B t here τ p i runs is_small)
+
+  pub in_run_end_all :
+      ((B : Budget) (t : Thread) (here : Here goals.run-end_all-uses B t) (τ : Token)
+          (runs : Pointer)
+        → Body here τ src.run-end_all (run_end_all runs))
+      → goals.run-end_all
+  in_run_end_all body G B x uses _ _ =
+      starting_plain src.run-end_all contracts.run-end_all-contract B x refl
+        λ allocates g τ t _ suits typed. do
+          let runs = nth_pointer g.0.values 0
+          have [ "pre" ] [ "arguments", "requires", "pre" ] itself
+          are ← learn [ "arguments" ] (arguments_read G [ a_pointer ] g.0.models g.0.values typed)
+          let here = entered goals.run-end_all-uses G uses allocates suits
+          by_body here τ src.run-end_all (run_end_all runs) refl refl typed
+              are itself (any_in G nothing_much)
+              (body B t here τ runs)
 
   pub in_run_restart :
       ((B : Budget) (t : Thread) (here : Here goals.run-restart-uses B t) (τ : Token)

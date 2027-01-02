@@ -193,6 +193,29 @@ fn linux_is_not_a_host_that_spells() {
     assert_eq!(Arguments::for_this_host(words(&all)).expect("it parses"), words(&all));
 }
 
+#[test]
+fn the_folders_of_a_copied_tree_are_found() {
+    assert_eq!(paths::copied_roots("/a/out/it", "/b/out/it"), Some(("/a", "/b")));
+    assert_eq!(paths::copied_roots("C:/a/out/it", "D:/b/c/out/it"), Some(("C:/a", "D:/b/c")));
+    // The file's own name doesn't count, and one folder is no copy of itself.
+    assert_eq!(paths::copied_roots("/a/out/.", "/a/out/it"), None);
+    assert_eq!(paths::copied_roots("/a/out/.", "/a/new/it"), Some(("/a/out", "/a/new")));
+
+    let copy = |path: &str, whole: &str, new: &str| paths::copy_of(path, whole, "/a", new);
+    let absolute = |path: &str| copy(path, path, "/b");
+    assert_eq!(absolute("/a/src/lib.rt"), Some(String::from("/b/src/lib.rt")));
+    assert_eq!(absolute("/ab/src/lib.rt"), None);
+    assert_eq!(absolute("/c/src/lib.rt"), None);
+    // A relative path is found from the current folder, which may be in the new tree already.
+    let found = Some(String::from("/a/copy/lib.rt"));
+    assert_eq!(copy("lib.rt", "/a/copy/lib.rt", "/a/copy"), found);
+    assert_eq!(copy("lib.rt", "/a/lib.rt", "/a/copy"), found);
+    assert_eq!(copy("/a/copy/lib.rt", "/a/copy/lib.rt", "/a/copy"), Some(String::from("/a/copy/copy/lib.rt")));
+
+    let whole = paths::with_slashes("C:\\a\\out");
+    assert_eq!(whole.as_str(), "C:/a/out");
+}
+
 const ROOT_FILES: [(&str, &str); 4] = [
     ("src/lib.rt", "mod a;"),
     ("src/a.rt", "mod b;"),

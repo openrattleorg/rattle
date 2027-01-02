@@ -18,7 +18,7 @@ libs=core,os,access,heap,global,alloc,std
 options=(); for name in ${libs//,/ }; do options+=(--interface "$lib/$name.interface" --codegen-interface "$lib/$name.codegen-interface"); done
 mkdir -p "$out"
 
-# The table: the runtime's 13 functions, then what the program calls in the order of the closed list (`check_mapped.py --uses`).
+# The table: the runtime's 14 functions, then what the program calls in the order of the closed list (`check_mapped.py --uses`).
 # The runtime adds `TlsAlloc`, `TlsGetValue` and `TlsSetValue` to a program that has callbacks, and to no other.
 k=kernel32.dll!
 printing=${k}GetConsoleMode,${k}WriteConsoleW,${k}GetFileType,ws2_32.dll!WSAGetLastError,ws2_32.dll!send,ws2_32.dll!sendto,ws2_32.dll!getsockopt

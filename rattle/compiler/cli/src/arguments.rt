@@ -31,6 +31,7 @@ steps:
   interface ROOT          write what other crates are checked against
   codegen-interface ROOT  write the layouts that other crates' code needs
   shims ROOT              write the source that the crate's extern \"Rust\" blocks call
+  analysis ROOT           write what the checker knows about places in the source
   mir ROOT                write the crate's MIR
   bodies ROOT             write the crate's MIR, for the next two steps
   export BODIES           write the generic and inline bodies that other crates may copy
@@ -59,8 +60,12 @@ options:
   -g, --debug-info          make build write tables for addr2line, gdb and perf, which map each
                             function's first instruction to the line of its `fn`, and say which
                             types it takes and gives; the lines inside a function and its variables
-                            have none yet, and no segment loads the tables; the ARM64 targets have
-                            none at all yet, and refuse it
+                            have none yet. With no level it uses `--baseline` and says so. The
+                            baseline generator's code gets tables to unwind by; other code gets
+                            none, so with `-O3` or `--fuel` a backtrace may stop early. No segment
+                            loads the tables. The ARM64 targets have none at all yet, and
+                            refuse it
+  --diagnostic-format json  write one JSON report to stdout for a single build
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build
   --watch                   the same, but each time that one of its files changes
@@ -121,7 +126,8 @@ options:
   --records FILE            the .contracts.records of each crate below, even indirectly, which make a
                             trial over its cache faster
   --unproved-module MODULE  prove only as much of it as the other modules use
-  --bodies FILE             a crate's bodies, which guide a verdict's optimizations
+  --bodies FILE             a crate's bodies, which guide a verdict's optimizations; for object with
+                            --whole-program, those of a crate that keeps an object of its own
   --foreign-stack BYTES     with --image or archive, how much stack foreign code can count on
                             (default: 100 KiB)
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
@@ -182,7 +188,7 @@ options of link and verdict:
   --table-space BYTES  room for the tables that generic code builds (default: 256 MiB)
 
 option of the steps that read source and write no proof (interface, codegen-interface, shims,
-mir, bodies, expand, test-list, and object with --baseline or -O3), and of link:
+mir, analysis, bodies, expand, test-list, and object with --baseline or -O3), and of link:
   --target NAME     x86_64-linux (default), or x86_64-windows, for which a file NAME.windows.rt
                     takes the place of NAME.rt where both are there. A step that makes or checks
                     a proof refuses it, since nothing models Windows yet. build takes it only in a
@@ -200,12 +206,13 @@ mir, bodies, expand, test-list, and object with --baseline or -O3), and of link:
 
 option of theorem, and of verdict with no --image:
   --processor NAME  x86-64-v3 (default) or x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI
-                    too. A theorem has the code of each `asm fn` that runs on it, and a verdict
+                    and IFMA too. A theorem has the code of each `asm fn` that runs on it, and a verdict
                     with such code holds only on it
 
 `ulimit -s` sets the size of the main thread's stack, and of each thread that names no size. If it
 exceeds memory and swap, the main thread may use all of those, and the others get --stack-size. If
-Linux refuses a size, all get --stack-size or less. An executable that runs out of stack, even as it
+Linux refuses a size, all get --stack-size or less. On Windows, which has no `ulimit`, all get
+--stack-size, at least 256 KiB, and Windows commits that much memory for each. An executable that runs out of stack, even as it
 starts, or of table space stops with SIGTRAP and no message, unless memory runs out first. If
 `ulimit -v` or `ulimit -d` is less than the table space, Linux kills it with SIGSEGV.";
 
@@ -216,6 +223,7 @@ pub enum Step {
     CodegenInterface,
     Shims,
     Mir,
+    Analysis,
     Object,
     Imports,
     Bodies,
@@ -234,6 +242,7 @@ pub enum Step {
     TestList,
 }
 
+/// Pairs the requested architecture and system for source selection and backend dispatch.
 #[derive(Clone, Copy)]
 pub enum Target {
     Arm64Macos,
@@ -294,9 +303,13 @@ pub struct Arguments<'a> {
     pub logic: Vec<&'a str>,
     pub logic_hashes: Option<&'a str>,
     pub is_incremental: bool,
+    /// Whether `build` writes its errors to standard output as JSON too.
+    pub json_diagnostics: bool,
     pub watches: bool,
     /// `-g`: tables for debuggers, of the functions of the crates that build compiles from source.
     pub has_debug_info: bool,
+    /// `-g` with no level chose the baseline generator, whose frames the tables can describe.
+    pub debug_picks_baseline: bool,
     pub is_untracked: bool,
     pub is_sliced: bool,
     pub is_trial: bool,
@@ -370,6 +383,8 @@ impl<'a> Arguments<'a> {
             logic_hashes: None,
             is_incremental: false,
             has_debug_info: false,
+            debug_picks_baseline: false,
+            json_diagnostics: false,
             watches: false,
             is_untracked: false,
             is_sliced: false,
@@ -476,7 +491,20 @@ impl<'a> Arguments<'a> {
             ));
         }
         arguments.check_incremental()?;
+        if arguments.has_debug_info
+            && arguments.level.is_none()
+            && arguments.fuel.is_none()
+            && matches!(arguments.step, Step::Build)
+        {
+            arguments.level = Some(Level::Baseline);
+            arguments.debug_picks_baseline = true;
+        }
         arguments.check_debug_info()?;
+        if arguments.json_diagnostics
+            && (!matches!(arguments.step, Step::Build) || arguments.is_incremental)
+        {
+            return Err(String::from("error: --diagnostic-format needs a single build"));
+        }
         arguments.check_level()?;
         if arguments.export_output.is_some() && !matches!(arguments.step, Step::Bodies) {
             return Err(String::from("error: only `bodies` takes `--export-output`"));
@@ -664,6 +692,7 @@ impl<'a> Arguments<'a> {
             | Step::CodegenInterface
             | Step::Shims
             | Step::Mir
+            | Step::Analysis
             | Step::Bodies
             | Step::Expand
             | Step::Lint
@@ -690,9 +719,16 @@ impl<'a> Arguments<'a> {
     /// the program that writes a module (`compiler/backend/wasm`) reads what `bodies` wrote.
     fn check_target(&self, links_windows: bool) -> Result<(), String> {
         if self.arm64().is_some() {
+            // The objects that unwind are x86-64 code, and the linker would put them in a program for this target.
+            if self.unwinds {
+                return Err(String::from(
+                    "error: no panic unwinds on ARM64 yet, so an ARM64 target takes no `--panic unwind`",
+                ));
+            }
             return match self.step {
                 Step::Build | Step::Arm64Link | Step::Verdict | Step::Interface | Step::CodegenInterface
-                | Step::Shims | Step::Mir | Step::Bodies | Step::Expand | Step::Lint | Step::TestList => Ok(()),
+                | Step::Shims | Step::Mir | Step::Analysis | Step::Bodies | Step::Expand | Step::Lint
+                | Step::TestList => Ok(()),
                 _ => Err(String::from(
                     "error: only `build`, `arm64-link`, `verdict` and the steps that read source and write neither machine code nor a proof take an ARM64 target",
                 )),
@@ -724,6 +760,7 @@ impl<'a> Arguments<'a> {
             | Step::CodegenInterface
             | Step::Shims
             | Step::Mir
+            | Step::Analysis
             | Step::Bodies
             | Step::Expand
             | Step::Lint
@@ -793,6 +830,7 @@ impl<'a> Arguments<'a> {
         Some((os, self.cpu.unwrap_or(usual_cpu)))
     }
 
+    /// Accepts an explicit CPU only on ARM64 code-generating steps without MIR-only output.
     fn check_cpu(&self) -> Result<(), String> {
         if self.cpu.is_none() {
             return Ok(());
@@ -881,8 +919,7 @@ impl<'a> Arguments<'a> {
 
     /// A step also reads source files that no argument names.
     fn may_read(&self, path: &str) -> bool {
-        path.ends_with(".rt")
-            || (path.ends_with(".rs") && !matches!(self.step, Step::Shims))
+        ((path.ends_with(".rt") || path.ends_with(".rs")) && !matches!(self.step, Step::Shims))
             || path.ends_with(".antt")
             || (matches!(self.step, Step::Build) && is_of_a_built_crate(path))
             || has_name(&self.inputs, path)
@@ -899,6 +936,11 @@ impl<'a> Arguments<'a> {
 
     pub fn level(&self) -> Level {
         self.level.unwrap_or(Level::Dev)
+    }
+
+    /// Whether `-g` may build code whose frames no unwind table describes.
+    pub fn debugs_without_frames(&self) -> bool {
+        self.has_debug_info && !matches!(self.level(), Level::Baseline)
     }
 
     /// Whether to tell of each function that a pass gave up on. A default build doesn't, and nor
@@ -978,6 +1020,13 @@ impl<'a> Arguments<'a> {
 
     fn set(&mut self, option: &str, value: &'a str) -> Result<(), String> {
         match option {
+            "--diagnostic-format" => {
+                self.json_diagnostics = match value {
+                    "json" => true,
+                    "text" => false,
+                    _ => return Err(String::from("error: --diagnostic-format takes text or json")),
+                };
+            }
             "--crate-name" => self.crate_name = parse_name(value)?,
             "--library-crates" => self.library_crates = parse_names(value)?,
             "--feature" => self.features.push(parse_feature(value)?),
@@ -1086,6 +1135,7 @@ fn writes_unproved(step: Step) -> bool {
         | Step::CodegenInterface
         | Step::Shims
         | Step::Mir
+        | Step::Analysis
         | Step::Object
         | Step::Imports
         | Step::Bodies
@@ -1109,8 +1159,13 @@ fn is_of_a_built_crate(path: &str) -> bool {
     )
 }
 
+/// Splits a `NAME=PATH` word. A second `=` is refused: with it, the word could be split in two ways, and a file's name
+/// could then say which file is read in its place.
 pub fn name_and_path(word: &str) -> Result<(&str, &str), String> {
-    word.split_once("=").ok_or_else(|| format!("error: expected NAME=PATH, and found `{word}`"))
+    match word.split_once("=") {
+        Some((name, path)) if path.split_once("=").is_none() => Ok((name, path)),
+        _ => Err(format!("error: expected NAME=PATH with one `=`, and found `{word}`")),
+    }
 }
 
 fn parse_step(word: &str) -> Result<Step, String> {
@@ -1120,6 +1175,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "codegen-interface" => Ok(Step::CodegenInterface),
         "shims" => Ok(Step::Shims),
         "mir" => Ok(Step::Mir),
+        "analysis" => Ok(Step::Analysis),
         "object" => Ok(Step::Object),
         "bodies" => Ok(Step::Bodies),
         "export" => Ok(Step::Export),
@@ -1211,6 +1267,8 @@ fn parse_folder(word: &str) -> Result<(&str, &str), String> {
     }
 }
 
+/// Reads an `--env` argument as `CRATE/NAME=VALUE`, and returns the crate's name and the
+/// `NAME=VALUE` part of it.
 fn parse_variable(word: &str) -> Result<(&str, &str), String> {
     match word.split_once('/') {
         Some((krate, setting)) if setting.contains('=') => Ok((parse_name(krate)?, setting)),
@@ -1220,6 +1278,8 @@ fn parse_variable(word: &str) -> Result<(&str, &str), String> {
     }
 }
 
+/// Reads the optimization level: `-O3`, which runs every pass, or `--baseline`, which uses only
+/// the baseline generator.
 fn parse_level(word: &str) -> Result<Level, String> {
     match word {
         "-O3" => Ok(Level::O3),
@@ -1230,6 +1290,7 @@ fn parse_level(word: &str) -> Result<Level, String> {
     }
 }
 
+/// Reads `--fuel`: how many times its size a dev build's function may have specialized.
 fn parse_fuel(word: &str) -> Result<u32, String> {
     match word.parse::<u32>() {
         Ok(fuel) => Ok(fuel),
@@ -1237,6 +1298,7 @@ fn parse_fuel(word: &str) -> Result<u32, String> {
     }
 }
 
+/// Reads a count that has to be positive, as `--threads` does.
 fn parse_count(word: &str) -> Result<usize, String> {
     match word.parse::<usize>() {
         Ok(count) if count > 0 => Ok(count),
@@ -1244,6 +1306,7 @@ fn parse_count(word: &str) -> Result<usize, String> {
     }
 }
 
+/// Reads an effort limit, as `--max-type-depth` and the others do, which has to be below 2^32.
 fn parse_limit(word: &str) -> Result<u32, String> {
     match word.parse::<u32>() {
         Ok(limit) => Ok(limit),
@@ -1251,6 +1314,7 @@ fn parse_limit(word: &str) -> Result<u32, String> {
     }
 }
 
+/// Reads an amount, as `--seed` and the effort's maxima do, which has to be below 2^64.
 fn parse_amount(word: &str) -> Result<u64, String> {
     match word.parse::<u64>() {
         Ok(amount) => Ok(amount),
@@ -1258,6 +1322,7 @@ fn parse_amount(word: &str) -> Result<u64, String> {
     }
 }
 
+/// Reads `--stack-size`'s bytes, and refuses one above [`runtime::MAX_STACK_BYTES`].
 fn parse_stack_size(word: &str) -> Result<u64, String> {
     let (size, most) = (parse_size(word)?, runtime::MAX_STACK_BYTES);
     if size > most {
@@ -1292,7 +1357,7 @@ fn default_target(step: Step) -> Target {
     }
 }
 
-/// `arm64-linux` is another name for `aarch64-linux`.
+/// Reads `--target`'s name, one of [`TARGETS`]. `arm64-linux` is another name for `aarch64-linux`.
 pub(crate) fn parse_target(word: &str) -> Result<Target, String> {
     for &(name, target) in TARGETS {
         if name == word {
@@ -1305,6 +1370,7 @@ pub(crate) fn parse_target(word: &str) -> Result<Target, String> {
     Err(format!("error: unknown target `{word}`"))
 }
 
+/// Reads `--cpu`: which atomic instructions an ARM64 program may use.
 fn parse_cpu(word: &str) -> Result<Arm64Cpu, String> {
     match word {
         "armv8.0-a" => Ok(Arm64Cpu::Armv80A),
@@ -1315,6 +1381,7 @@ fn parse_cpu(word: &str) -> Result<Arm64Cpu, String> {
     }
 }
 
+/// Reads a number of bytes, as `--table-space` and `--foreign-stack` do.
 fn parse_size(word: &str) -> Result<u64, String> {
     match word.parse::<u64>() {
         Ok(size) => Ok(size),

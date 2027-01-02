@@ -59,16 +59,9 @@ INTERFACE_DIFFERENCES = {
         ("", "use crate::os::windows::net::{names, resolve};", "the hosts file's place, and which names are `localhost`"),
     ],
     "settings": [
-        ("use crate::fs;", "", "of_system no longer reads /etc/resolv.conf, and an interface is not named by a file"),
+        ("use crate::fs;", "", "of_system no longer reads /etc/resolv.conf"),
         ("use crate::io::{self, ErrorKind};", "use crate::io;", "ErrorKind was for the missing resolv.conf"),
-        ("use crate::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, parse};",
-         "use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, parse};", "of_system makes an IPv6 server"),
         ("", "use crate::os::windows::net::resolve;", "of_system asks Windows for the servers"),
-        ("use crate::string::String;", "", "index_of_name built a path"),
-        ("#[partial]", "", "index_of_name is gone with /sys/class/net"),
-        ("#[never_panics]", "", "index_of_name is gone with /sys/class/net"),
-        ("#[unconfined]", "", "index_of_name is gone with /sys/class/net"),
-        ("fn index_of_name(name: &str) -> Option<u32>", "", "there is no /sys/class/net on Windows"),
     ],
     "strings": [
         ("", "use crate::os::windows::env::buffers::next_size;", "temp_dir's buffer grows by `next_size`, which ends"),

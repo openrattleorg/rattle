@@ -1,0 +1,41 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The unused payload is dropped before the call returns, the selected one only afterwards.
+
+#![dialect(Rust)]
+
+use std::cell::Cell;
+
+struct Mark<'a>(u32, &'a Cell<u32>);
+
+impl Drop for Mark<'_> {
+    fn drop(&mut self) {
+        self.1.set(self.1.get() * 10 + self.0);
+    }
+}
+
+fn check<T>(log: &Cell<u32>, kept: T, discarded: u32, both: u32) {
+    assert_eq!(log.get(), discarded);
+    drop(kept);
+    assert_eq!(log.replace(0), both);
+}
+
+fn main() {
+    let log = Cell::new(0);
+    let ok = || Ok::<_, Mark>(Mark(1, &log));
+    let err = || Err::<Mark, _>(Mark(2, &log));
+    check(&log, ok().ok(), 0, 1);
+    check(&log, err().ok(), 2, 2);
+    check(&log, ok().unwrap_or(Mark(3, &log)), 3, 31);
+    check(&log, err().unwrap_or(Mark(3, &log)), 2, 23);
+
+    for success in [true, false] {
+        let other = || if success { Ok(Mark(3, &log)) } else { Err(Mark(4, &log)) };
+        let id = if success { 3 } else { 4 };
+        check(&log, ok().and(other()), 1, 10 + id);
+        check(&log, err().and(other()), id, id * 10 + 2);
+        check(&log, ok().or(other()), id, id * 10 + 1);
+        check(&log, err().or(other()), 2, 20 + id);
+    }
+}

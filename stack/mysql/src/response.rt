@@ -1,0 +1,336 @@
+#![dialect(Rust)]
+
+//! MySQL Protocol 4.1 responses with classic EOF packets. The execute reply
+//! carries its own column definitions, even after a successful prepare.
+//! DECIMAL keeps every digit as text. BIT and GEOMETRY keep their raw bytes.
+//! DATE, TIME, DATETIME, TIMESTAMP and unknown result types are unsupported.
+
+use crate::wire::Wire;
+use crate::{Error, QueryResult, Value};
+use std::io::{Read, Write};
+
+// Bound both the payloads and their expansion into owned values. A row of
+// binary NULLs needs only one bit per value on the wire.
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_COLUMNS: usize = 4096;
+const MAX_ROWS: usize = 65_536;
+const MAX_VALUES: usize = 1_048_576;
+
+/// The unread suffix of one MySQL packet.
+struct Packet<'a>(&'a [u8]);
+
+impl<'a> Packet<'a> {
+    /// Consume a field only if all its bytes are present.
+    fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
+        let (part, rest) = self.0.split_at_checked(length).ok_or(Error::Protocol("short packet"))?;
+        self.0 = rest;
+        Ok(part)
+    }
+
+    /// Read a fixed-width field into an array for little-endian decoding.
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let (part, rest) = self.0.split_first_chunk().ok_or(Error::Protocol("short fixed field"))?;
+        self.0 = rest;
+        Ok(*part)
+    }
+
+    /// Consume a one-byte field.
+    fn byte(&mut self) -> Result<u8, Error> {
+        Ok(self.take(1)?[0])
+    }
+
+    /// Read a length-encoded integer, rejecting NULL and reserved prefixes.
+    fn length(&mut self) -> Result<u64, Error> {
+        match self.byte()? {
+            0xfb | 0xff => Err(Error::Protocol("invalid length-encoded integer")),
+            0xfc => Ok(u16::from_le_bytes(self.fixed()?) as u64),
+            0xfd => {
+                let [a, b, c] = self.fixed()?;
+                Ok(u32::from_le_bytes([a, b, c, 0]) as u64)
+            }
+            0xfe => Ok(u64::from_le_bytes(self.fixed()?)),
+            n => Ok(n as u64),
+        }
+    }
+
+    /// Read a length-prefixed byte string without allocating from the declared size.
+    fn string(&mut self) -> Result<&'a [u8], Error> {
+        let length = usize::try_from(self.length()?).map_err(|_| Error::TooLarge("field length"))?;
+        self.take(length)
+    }
+
+    /// Require the last field to end at the packet boundary.
+    fn end(&self) -> Result<(), Error> {
+        if !self.0.is_empty() {
+            return Err(Error::Protocol("trailing bytes in packet"));
+        }
+        Ok(())
+    }
+}
+
+/// Reject flags that would leave another result or an open cursor to process.
+fn status(flags: u16) -> Result<u16, Error> {
+    if flags & 0x0008 != 0 {
+        return Err(Error::Protocol("multiple results are unsupported"));
+    }
+    if flags & 0x0040 != 0 {
+        return Err(Error::Protocol("unexpected server cursor"));
+    }
+    Ok(flags)
+}
+
+/// Read the status at the end of a metadata or row block.
+fn eof(packet: &[u8]) -> Result<u16, Error> {
+    if packet.len() != 5 || packet[0] != 0xfe {
+        return Err(Error::Protocol("expected classic EOF"));
+    }
+    status(u16::from_le_bytes([packet[3], packet[4]]))
+}
+
+/// Decode an OK reply into statement counters and session status.
+pub(crate) fn ok(packet: &[u8]) -> Result<(QueryResult, u16), Error> {
+    let mut input = Packet(packet);
+    if input.byte()? != 0 {
+        return Err(Error::Protocol("expected OK"));
+    }
+    let affected_rows = input.length()?;
+    let last_insert_id = input.length()?;
+    let flags = status(u16::from_le_bytes(input.fixed()?))?;
+    input.take(2)?; // Warning count. Any remaining bytes are the optional info message.
+    Ok((QueryResult { columns: Vec::new(), rows: Vec::new(), affected_rows, last_insert_id }, flags))
+}
+
+/// Reject invalid text instead of replacing bytes in a result.
+fn utf8(bytes: &[u8]) -> Result<&str, Error> {
+    std::str::from_utf8(bytes).map_err(|_| Error::Protocol("invalid UTF-8 in result"))
+}
+
+/// The fields of a column definition needed to interpret its values.
+struct Column {
+    code: u8,
+    unsigned: bool,
+    collation: u16,
+}
+
+/// Read a ColumnDefinition41 and borrow its display name.
+fn definition(packet: &[u8]) -> Result<(&str, Column), Error> {
+    let mut input = Packet(packet);
+    for _ in 0..4 {
+        input.string()?; // Catalog, schema, table and original table.
+    }
+    let name = utf8(input.string()?)?;
+    input.string()?; // Original column name.
+    if input.length()? != 12 {
+        return Err(Error::Protocol("invalid column definition length"));
+    }
+    let collation = u16::from_le_bytes(input.fixed()?);
+    input.take(4)?; // Display length.
+    let code = input.byte()?;
+    let unsigned = u16::from_le_bytes(input.fixed()?) & 0x0020 != 0;
+    input.take(3)?; // Decimals and two reserved bytes.
+    input.end()?;
+    Ok((name, Column { code, unsigned, collation }))
+}
+
+/// Charge each response payload against the budget for this result.
+fn packet<S: Read + Write>(wire: &mut Wire<S>, remaining: &mut usize) -> Result<Vec<u8>, Error> {
+    let bytes = wire.read()?;
+    *remaining = remaining.checked_sub(bytes.len()).ok_or(Error::TooLarge("result payload"))?;
+    Ok(bytes)
+}
+
+/// Discard one parameter or result metadata block from COM_STMT_PREPARE.
+pub(crate) fn metadata<S: Read + Write>(wire: &mut Wire<S>, count: usize) -> Result<(), Error> {
+    if count > u16::MAX as usize {
+        return Err(Error::TooLarge("prepare metadata count"));
+    }
+    let mut remaining = MAX_BYTES;
+    for _ in 0..count {
+        definition(&packet(wire, &mut remaining)?)?;
+    }
+    if count != 0 {
+        eof(&packet(wire, &mut remaining)?)?;
+    }
+    Ok(())
+}
+
+/// How a value is represented after accounting for column flags and collation.
+enum Kind {
+    Integer { bits: u32, unsigned: bool },
+    Float,
+    Double,
+    Text,
+    Bytes,
+    Null,
+}
+
+impl Column {
+    /// Select a decoder from the column's type, character set and unsigned flag.
+    fn kind(&self) -> Result<Kind, Error> {
+        // Codes from MySQL's enum_field_types. A TEXT and a BLOB may
+        // share a code. Only collation 63 denotes the binary character set.
+        let bits = match self.code {
+            1 => 8,       // TINY
+            2 | 13 => 16, // SHORT, YEAR
+            9 => 24,      // INT24
+            3 => 32,      // LONG
+            8 => 64,      // LONGLONG
+            4 => return Ok(Kind::Float),
+            5 => return Ok(Kind::Double),
+            6 => return Ok(Kind::Null),
+            0 | 245 | 246 => return Ok(Kind::Text), // DECIMAL, JSON, NEWDECIMAL
+            16 | 255 => return Ok(Kind::Bytes), // BIT, GEOMETRY
+            15 | 247..=254 => return Ok(if self.collation == 63 { Kind::Bytes } else { Kind::Text }),
+            _ => return Err(Error::Protocol("unsupported result column type")),
+        };
+        Ok(Kind::Integer { bits, unsigned: self.unsigned })
+    }
+}
+
+/// Decode the declared integer width and reject values outside its range.
+fn integer(input: &mut Packet, binary: bool, bits: u32, unsigned: bool) -> Result<Value, Error> {
+    let invalid = Error::Protocol("invalid integer in result");
+    // MEDIUMINT uses a four-byte slot in the binary protocol.
+    let width = if bits == 24 { 4 } else { (bits / 8) as usize };
+    let shift = 64 - bits;
+    if unsigned {
+        let value = if binary {
+            let mut bytes = [0; 8];
+            bytes[..width].copy_from_slice(input.take(width)?);
+            u64::from_le_bytes(bytes)
+        } else {
+            utf8(input.string()?)?.parse::<u64>().map_err(|_| Error::Protocol("invalid unsigned integer"))?
+        };
+        if value > u64::MAX >> shift {
+            return Err(invalid);
+        }
+        Ok(Value::UInt(value))
+    } else {
+        let value = if binary {
+            let raw = input.take(width)?;
+            let mut bytes = if raw[width - 1] & 0x80 == 0 { [0; 8] } else { [0xff; 8] };
+            bytes[..width].copy_from_slice(raw);
+            i64::from_le_bytes(bytes)
+        } else {
+            utf8(input.string()?)?.parse::<i64>().map_err(|_| Error::Protocol("invalid signed integer"))?
+        };
+        if value < i64::MIN >> shift || value > i64::MAX >> shift {
+            return Err(invalid);
+        }
+        Ok(Value::Int(value))
+    }
+}
+
+/// Parse at the precision of the column and reject nonzero values rounded to zero.
+fn text_float(text: &str, single: bool) -> Result<f64, Error> {
+    let number = if single {
+        text.parse::<f32>().map_err(|_| Error::Protocol("invalid FLOAT"))? as f64
+    } else {
+        text.parse::<f64>().map_err(|_| Error::Protocol("invalid DOUBLE"))?
+    };
+    // A nonzero significand can round to zero even when parsing succeeds.
+    if number == 0.0 && text.bytes().take_while(|&b| b != b'e' && b != b'E').any(|b| matches!(b, b'1'..=b'9')) {
+        return Err(Error::Protocol("floating-point underflow"));
+    }
+    Ok(number)
+}
+
+/// Decode a non-NULL field using the format of this command.
+fn value(input: &mut Packet, binary: bool, kind: &Kind) -> Result<Value, Error> {
+    let number = match kind {
+        Kind::Integer { bits, unsigned } => return integer(input, binary, *bits, *unsigned),
+        Kind::Text => return Ok(Value::Text(utf8(input.string()?)?.to_owned())),
+        Kind::Bytes => return Ok(Value::Bytes(input.string()?.to_vec())),
+        Kind::Null => return Err(Error::Protocol("non-NULL value in NULL column")),
+        Kind::Float if binary => f32::from_le_bytes(input.fixed()?) as f64,
+        Kind::Double if binary => f64::from_le_bytes(input.fixed()?),
+        Kind::Float => text_float(utf8(input.string()?)?, true)?,
+        Kind::Double => text_float(utf8(input.string()?)?, false)?,
+    };
+    if !number.is_finite() {
+        return Err(Error::Protocol("non-finite float in result"));
+    }
+    Ok(Value::Float(number))
+}
+
+/// Read one row, taking NULLs from the binary bitmap or the text field prefix.
+fn row(packet: &[u8], binary: bool, kinds: &[Kind]) -> Result<Vec<Value>, Error> {
+    let mut input = Packet(packet);
+    let bitmap = if binary {
+        if input.byte()? != 0 {
+            return Err(Error::Protocol("invalid binary row header"));
+        }
+        // Two reserved bits precede the first result column.
+        input.take((kinds.len() + 2 + 7) / 8)?
+    } else {
+        &[]
+    };
+    let mut values = Vec::with_capacity(kinds.len());
+    for (i, kind) in kinds.iter().enumerate() {
+        let null = if binary {
+            let bit = i + 2;
+            bitmap[bit / 8] & (1 << (bit % 8)) != 0
+        } else if input.0.first() == Some(&0xfb) {
+            input.byte()?;
+            true
+        } else {
+            false
+        };
+        values.push(if null { Value::Null } else { value(&mut input, binary, kind)? });
+    }
+    input.end()?;
+    Ok(values)
+}
+
+/// Limit the number of rows and the total size of the value matrix.
+fn check_row_count(rows: usize, columns: usize) -> Result<(), Error> {
+    if rows > MAX_ROWS || rows > MAX_VALUES / columns {
+        return Err(Error::TooLarge("too many rows or values"));
+    }
+    Ok(())
+}
+
+/// Collect one OK or result set through its final status packet.
+pub(crate) fn read<S: Read + Write>(wire: &mut Wire<S>, binary: bool) -> Result<(QueryResult, u16), Error> {
+    let mut remaining = MAX_BYTES;
+    let header = packet(wire, &mut remaining)?;
+    if header[0] == 0 {
+        return ok(&header);
+    }
+    if header[0] == 0xfb {
+        return Err(Error::Protocol("LOCAL INFILE is unsupported"));
+    }
+    let mut input = Packet(&header);
+    let count = input.length()?;
+    input.end()?;
+    if count == 0 {
+        return Err(Error::Protocol("empty result header"));
+    }
+    if count > MAX_COLUMNS as u64 {
+        return Err(Error::TooLarge("too many result columns"));
+    }
+    let count = count as usize;
+    let mut columns = Vec::with_capacity(count);
+    let mut kinds = Vec::with_capacity(count);
+    for _ in 0..count {
+        let bytes = packet(wire, &mut remaining)?;
+        let (name, column) = definition(&bytes)?;
+        columns.push(name.to_owned());
+        kinds.push(column.kind()?);
+    }
+    eof(&packet(wire, &mut remaining)?)?;
+    let mut rows = Vec::new();
+    loop {
+        let bytes = packet(wire, &mut remaining)?;
+        // A length-encoded first field can also start with 0xfe.
+        if bytes[0] == 0xfe && bytes.len() < 9 {
+            let flags = eof(&bytes)?;
+            return Ok((QueryResult { columns, rows, affected_rows: 0, last_insert_id: 0 }, flags));
+        }
+        check_row_count(rows.len() + 1, count)?;
+        rows.push(row(&bytes, binary, &kinds)?);
+    }
+}
+
+#[cfg(test)]
+mod tests;

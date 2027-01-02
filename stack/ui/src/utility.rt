@@ -1,0 +1,245 @@
+#![dialect(Rust)]
+
+//! Utility classes: the style sheet made from the classes a page uses,
+//! with no Node install. See issue #326.
+//!
+//! Owns: the utility vocabulary (`rule`), finding the classes a page uses
+//! (`used`), the sheet for them (`sheet`) and `Live`, which says when a
+//! page in development needs a new sheet. Never absorbs: the head
+//! (`head.rt`), hand-written rules (`style.rt`) or rendering.
+//!
+//! ```ignore
+//! let page = Node::new("div")?.attr("class", "flex gap-2 p-4 hover:bg-blue")?;
+//! let css = utility::sheet(&Element::node(page));
+//! ```
+//!
+//! The vocabulary: `p`, `px`, `py`, `pt`, `pb`, `pl`, `pr`, `m` (and the
+//! same sides), `gap`, `w` and `h` with a step of 0.25rem (`p-4` is 1rem),
+//! `m-auto`, `mx-auto`, `w-full`, `h-full`; `block`, `inline-block`,
+//! `flex`, `grid`, `hidden`, `flex-col`, `flex-wrap`, `items-*`,
+//! `justify-*`; `text-xs` to `text-3xl`, `font-bold`, `font-normal`,
+//! `text-left|center|right`, `text-COLOR`, `bg-COLOR`, `border`,
+//! `rounded`, `rounded-lg`, `rounded-full`. A class may start with
+//! `hover:` or `focus:` (state) and `sm:`, `md:` or `lg:` (screen width).
+//! Other classes are left alone: they are the page's own.
+//!
+//! The properties it keeps, tested in `tests/utility.rt`: a page using
+//! three utilities gets exactly their three rules, each once, in a fixed
+//! order; a variant reaches only its state or width; `Live` gives a new
+//! sheet when a class is added and none when nothing new is used.
+
+use std::collections::BTreeSet;
+
+use crate::element::Element;
+use crate::head;
+
+const COLORS: [(&str, &str); 8] = [
+    ("black", "#000"),
+    ("white", "#fff"),
+    ("gray", "#6b7280"),
+    ("red", "#dc2626"),
+    ("green", "#16a34a"),
+    ("blue", "#2563eb"),
+    ("yellow", "#ca8a04"),
+    ("orange", "#ea580c"),
+];
+
+const SIZES: [(&str, &str); 7] = [
+    ("xs", "0.75rem"),
+    ("sm", "0.875rem"),
+    ("base", "1rem"),
+    ("lg", "1.125rem"),
+    ("xl", "1.25rem"),
+    ("2xl", "1.5rem"),
+    ("3xl", "1.875rem"),
+];
+
+const WIDTHS: [(&str, &str); 3] = [("sm", "640px"), ("md", "768px"), ("lg", "1024px")];
+
+/// A step of the spacing scale as CSS: `4` is `1rem`, `0` is `0`.
+fn step(n: &str) -> Option<String> {
+    if n.is_empty() || n.len() > 3 || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = n.parse().ok()?;
+    Some(if n == 0 { "0".to_string() } else { format!("{}rem", n as f64 / 4.0) })
+}
+
+/// The properties a spacing prefix sets.
+fn sides(prefix: &str) -> Option<&'static [&'static str]> {
+    Some(match prefix {
+        "p" => &["padding"],
+        "px" => &["padding-left", "padding-right"],
+        "py" => &["padding-top", "padding-bottom"],
+        "pt" => &["padding-top"],
+        "pb" => &["padding-bottom"],
+        "pl" => &["padding-left"],
+        "pr" => &["padding-right"],
+        "m" => &["margin"],
+        "mx" => &["margin-left", "margin-right"],
+        "my" => &["margin-top", "margin-bottom"],
+        "mt" => &["margin-top"],
+        "mb" => &["margin-bottom"],
+        "ml" => &["margin-left"],
+        "mr" => &["margin-right"],
+        "gap" => &["gap"],
+        "w" => &["width"],
+        "h" => &["height"],
+        _ => return None,
+    })
+}
+
+fn set(props: &[&str], value: &str) -> String {
+    props.iter().map(|p| format!("{p}: {value};")).collect::<Vec<_>>().join(" ")
+}
+
+/// The declarations of a utility without its variants, or `None` if the
+/// class is not one.
+fn declarations(class: &str) -> Option<String> {
+    let fixed = match class {
+        "block" => "display: block;",
+        "inline-block" => "display: inline-block;",
+        "flex" => "display: flex;",
+        "grid" => "display: grid;",
+        "hidden" => "display: none;",
+        "flex-col" => "flex-direction: column;",
+        "flex-wrap" => "flex-wrap: wrap;",
+        "items-start" => "align-items: flex-start;",
+        "items-center" => "align-items: center;",
+        "items-end" => "align-items: flex-end;",
+        "justify-start" => "justify-content: flex-start;",
+        "justify-center" => "justify-content: center;",
+        "justify-end" => "justify-content: flex-end;",
+        "justify-between" => "justify-content: space-between;",
+        "font-bold" => "font-weight: 700;",
+        "font-normal" => "font-weight: 400;",
+        "text-left" => "text-align: left;",
+        "text-center" => "text-align: center;",
+        "text-right" => "text-align: right;",
+        "border" => "border: 1px solid;",
+        "rounded" => "border-radius: 0.25rem;",
+        "rounded-lg" => "border-radius: 0.5rem;",
+        "rounded-full" => "border-radius: 9999px;",
+        "w-full" => "width: 100%;",
+        "h-full" => "height: 100%;",
+        "m-auto" => "margin: auto;",
+        "mx-auto" => "margin-left: auto; margin-right: auto;",
+        _ => "",
+    };
+    if !fixed.is_empty() {
+        return Some(fixed.to_string());
+    }
+    let (prefix, rest) = class.split_once('-')?;
+    if prefix == "text" {
+        if let Some((_, size)) = SIZES.iter().find(|(name, _)| *name == rest) {
+            return Some(format!("font-size: {size};"));
+        }
+    }
+    if prefix == "text" || prefix == "bg" {
+        let (_, hex) = COLORS.iter().find(|(name, _)| *name == rest)?;
+        let prop = if prefix == "text" { "color" } else { "background-color" };
+        return Some(format!("{prop}: {hex};"));
+    }
+    Some(set(sides(prefix)?, &step(rest)?))
+}
+
+/// `class` written as a selector: `:` and `.` escaped.
+fn selector(class: &str) -> String {
+    let mut out = String::from(".");
+    for c in class.chars() {
+        if c == ':' || c == '.' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The rule for one class, with its variants, or `None` if it is not a
+/// utility.
+pub fn rule(class: &str) -> Option<String> {
+    ranked_rule(class).map(|(_, css)| css)
+}
+
+// Rank zero is unqualified; the other ranks follow the breakpoint table.
+fn ranked_rule(class: &str) -> Option<(usize, String)> {
+    let mut base = class;
+    let mut state = "";
+    let mut width = None;
+    while let Some((variant, rest)) = base.split_once(':') {
+        match variant {
+            "hover" | "focus" if state.is_empty() => state = variant,
+            "sm" | "md" | "lg" if width.is_none() => width = WIDTHS.iter().position(|(n, _)| *n == variant),
+            _ => return None,
+        }
+        base = rest;
+    }
+    let decls = declarations(base)?;
+    let pseudo = if state.is_empty() { String::new() } else { format!(":{state}") };
+    let rule = format!("{}{pseudo} {{ {decls} }}", selector(class));
+    Some(match width {
+        Some(index) => {
+            let (_, pixels) = WIDTHS[index];
+            (index + 1, format!("@media (min-width: {pixels}) {{ {rule} }}"))
+        }
+        None => (0, rule),
+    })
+}
+
+/// Every class the page's `class` attributes name.
+pub fn used(page: &Element) -> BTreeSet<String> {
+    fn walk(element: &Element, found: &mut BTreeSet<String>) {
+        let Element::Node(node) = element else { return };
+        for (name, value) in node.attrs() {
+            if name == "class" {
+                found.extend(value.split_whitespace().map(str::to_string));
+            }
+        }
+        for child in node.children() {
+            walk(child, found);
+        }
+    }
+    let mut found = BTreeSet::new();
+    walk(page, &mut found);
+    found
+}
+
+/// The rules of the utilities among `classes`: plain first, then the
+/// breakpoints from narrowest to widest, with class order kept within each.
+pub fn sheet_for(classes: &BTreeSet<String>) -> String {
+    let mut rules: Vec<_> = classes.iter().filter_map(|class| ranked_rule(class)).collect();
+    rules.sort_by_key(|(rank, _)| *rank);
+    rules.into_iter().map(|(_, css)| css).collect::<Vec<_>>().join(" ")
+}
+
+/// The sheet for the utilities `page` uses.
+pub fn sheet(page: &Element) -> String {
+    sheet_for(&used(page))
+}
+
+/// The head entry holding the page's utility sheet.
+pub fn attach(page: &Element) -> Element {
+    head::style(&sheet(page))
+}
+
+/// The utilities a page in development has used so far, so that a class
+/// added while it runs gets its rule at once.
+#[derive(Debug, Default)]
+pub struct Live {
+    known: BTreeSet<String>,
+}
+
+impl Live {
+    pub fn new() -> Live {
+        Live::default()
+    }
+
+    /// The new whole sheet if `page` uses a utility not seen before, else
+    /// `None`. Classes once seen stay, so a class that comes and goes does
+    /// not rewrite the sheet each time.
+    pub fn update(&mut self, page: &Element) -> Option<String> {
+        let before = self.known.len();
+        self.known.extend(used(page).into_iter().filter(|c| rule(c).is_some()));
+        (self.known.len() != before).then(|| sheet_for(&self.known))
+    }
+}

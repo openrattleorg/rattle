@@ -12,7 +12,7 @@
 //! it, the code tables of the block being read, and a few numbers. Nothing
 //! grows with the input or with the limit.
 //!
-//! The properties kept, tested in `decoder_tests.rs`:
+//! The properties kept, tested in `decoder_tests.rt`:
 //! - bits are taken from the input a byte at a time and only when a field
 //!   needs them, so the machine never takes a byte past the end of the
 //!   stream, and a field that is not all there yet takes nothing back out

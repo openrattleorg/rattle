@@ -14,8 +14,16 @@ DIFFERENT = {
     "library_net__options": (0, lambda text: text.replace(b"64 1\n", b"128 1\n", 1)),
 }
 
-# A program that ends differently on Windows, as KEY: (CATEGORY, WHY). A program that has none of these is in `skipped.json` (it has
-# no meaning on Windows) or passes. The categories:
+# A program that ends differently on Windows. Each entry may be a structured dict:
+#   {"category": ..., "why": ..., "status": ..., "output": b"..." | "transform": fn, "build_failed": "build_failed" | "link_failed"}
+# so that ../std/compare.py accepts only that exact difference (optional fields default to the Linux/DIFFERENT expectation, and
+# `build_failed` is accepted only when explicitly declared). Legacy `(category, why)` tuples are still accepted only for non-fatal,
+# non-empty output differences: build/link failures, timeouts, unexpected crashes, and unexpected empty output always fail.
+#
+# All six entries below remain legacy tuples until a real Windows run records their exact stdout and exit status (do not guess
+# expected Windows runtime output without running the Windows Rattle compiler).
+#
+# A program that has none of these is in `skipped.json` (it has no meaning on Windows) or passes. The categories:
 #   by design   `os/windows` says in its own documentation that Windows cannot do it as Linux does.
 #   missing     a Linux call that still answers -38 (ENOSYS) or another error on Windows, and that a program may need.
 #   test        the test depends on a detail of Linux that Windows does not share.

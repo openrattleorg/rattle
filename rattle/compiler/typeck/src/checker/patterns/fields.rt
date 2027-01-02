@@ -176,6 +176,9 @@ impl<'src> Checker<'src> {
     {
         'fields: while let Some((position, source)) = fields.positions.next() {
             let (field, ty) = self.field_of(fields.whole, position, fields.positions.count, source);
+            if self.is_moved(ty) && !matches!(source.kind(), syntax::PatternKind::Wildcard) {
+                return Step::Done(self.reject_test(fields.test, Error::UnalignedPattern));
+            }
             let subject = match fields.whole {
                 Whole::Variant(it) => fields.test.subject.field(ty, it.variant, field),
                 _ => fields.test.subject.part(ty),
@@ -257,6 +260,9 @@ impl<'src> Checker<'src> {
                 Err(error) => return Step::Done(self.reject_test(test, error)),
             };
             let source = written.pattern();
+            if self.is_moved(ty) && !matches!(source.kind(), syntax::PatternKind::Wildcard) {
+                return Step::Done(self.reject_test(test, Error::UnalignedPattern));
+            }
             let subject = test.subject.field(ty, constructor.variant, field);
             let Some(plain) = self.plain_pattern(source, subject) else {
                 fields.next = index + 1;

@@ -1,14 +1,18 @@
 // Modified by Anthropic, 2026-12-13
+// Modified by the Open Rattle contributors, 2026.
 
 //! A search for bytes in linear time, with no allocation. It tries each position where the needle's ends match until a
 //! long match fails, and then turns to the Two-Way algorithm, which has to study the needle first.
 //!
 //! With `is_back`, both are read from their ends, and a position counts from there.
 
-use crate::slice::words::{LANES, match_bits};
+use crate::slice::words::{LANES, match_bits, match_bits_wide};
 
 /// A match that fails within this many bytes costs too little to matter.
 const SHORT_MATCH: usize = 8;
+
+/// How many positions `ruled_out_wide` takes.
+const WIDE: usize = 32;
 
 /// The needle's first position from `start` on.
 #[inline(always)]
@@ -84,6 +88,18 @@ fn next_candidate(text: &[u8], needle: &[u8], start: usize, is_back: bool) -> us
     }
 
     let mut position = start;
+    // Twice as many positions at once, while that many are left.
+    if !is_back && text_len - position >= WIDE && text_len - position - WIDE >= len - 1 {
+        // The last byte, unless it is the first again, which would rule out little.
+        let other = if needle[len - 1] != first { len - 1 } else { other_place(needle) };
+        while text_len - position >= WIDE && text_len - position - WIDE >= len - 1 {
+            let passed = ruled_out_wide(text, needle, position, other);
+            if passed < WIDE {
+                return position + passed;
+            }
+            position += WIDE;
+        }
+    }
     while text_len - position >= LANES && text_len - position - LANES >= len - 1 {
         let passed = ruled_out(text, needle, position, is_back);
         if passed < LANES {
@@ -105,6 +121,49 @@ fn ruled_out(text: &[u8], needle: &[u8], start: usize, is_back: bool) -> usize
     let end = if is_back { text_len - start } else { start + last + LANES };
     let bits = match_bits(needle[0], text, end - last) & match_bits(needle[last], text, end);
     if is_back { bits.leading_zeros() as usize } else { bits.trailing_zeros() as usize }
+}
+
+/// `ruled_out` for 32 positions, read from the front. It tests the needle's first byte and the one at `other`.
+#[inline(always)]
+fn ruled_out_wide(text: &[u8], needle: &[u8], start: usize, other: usize) -> usize
+    requires { other < length needle.now × start + length needle.now + 31 ≤ length text.now }
+    ensures within { result ≤ 32 }
+    ensures absent { specs.two_way.Nowhere (specs.two_way.Occurs false text.now needle.now) start (start + result) }
+{
+    let bits = match_bits_wide(needle[0], text, start + WIDE) & match_bits_wide(needle[other], text, start + other + WIDE);
+    bits.trailing_zeros() as usize
+}
+
+/// A byte near the needle's end to test beside the first, when the last is the first again: the least common one that
+/// differs from the first, or the last if there is none. It stays a call, to keep the code of the search small.
+#[inline(never)]
+fn other_place(needle: &[u8]) -> usize
+    requires { 0 < length needle.now }
+    ensures within { result < length needle.now }
+{
+    let len = needle.len();
+    let last = len - 1;
+    let (mut best, mut score) = (last, u8::MAX);
+    let mut at = last;
+    while at > 1 && len - at < 16 {
+        at -= 1;
+        if needle[at] != needle[0] && commonness(needle[at]) < score {
+            best = at;
+            score = commonness(needle[at]);
+        }
+    }
+    best
+}
+
+/// The higher, the more common the byte is in English text and in code. This only picks which bytes to test first.
+#[inline(always)]
+fn commonness(byte: u8) -> u8 {
+    match byte {
+        b' ' | b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 3,
+        b'h' | b'l' | b'd' | b'c' | b'u' | b'm' | b'\n' | b'0'..=b'9' => 2,
+        b'a'..=b'z' => 1,
+        _ => 0,
+    }
 }
 
 // ---- Studying the needle

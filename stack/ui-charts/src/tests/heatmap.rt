@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+use super::{attrs, parts, table::rows, texts, words};
+use crate::Chart;
+
+#[test]
+fn a_heatmap_shades_each_cell_and_leaves_a_gap_where_a_value_is_missing() {
+    let chart = Chart::new("visits", "Visits", &["Mon", "Tue", "Wed"])
+        .series("Morning", &[Some(1.0), None, Some(3.0)])
+        .series("Evening", &[Some(2.0), Some(4.0), Some(0.0)])
+        .heatmap(&words())
+        .unwrap();
+    assert_eq!(attrs(&chart, "root", "data-chart"), ["heatmap"]);
+    // 6 cells in row order: Morning Mon/Tue/Wed, Evening Mon/Tue/Wed.
+    let fills = attrs(&chart, "cell", "fill");
+    assert_eq!(fills, ["currentColor", "none", "currentColor", "currentColor", "currentColor", "currentColor"]);
+    let opacities: Vec<f64> = parts(&chart, "cell")
+        .iter()
+        .filter_map(|node| super::attr(node, "fill-opacity"))
+        .map(|value| value.parse().unwrap())
+        .collect();
+    // 1,3,2,4,0 over 0..4 => shares 0.25,0.75,0.5,1.0,0.0 => opacities 0.33,0.78,0.55,1.0,0.1
+    assert_eq!(opacities.len(), 5);
+    assert!((opacities[0] - 0.33).abs() < 0.02, "{opacities:?}");
+    assert!((opacities[1] - 0.78).abs() < 0.02, "{opacities:?}");
+    assert!((opacities[2] - 0.55).abs() < 0.02, "{opacities:?}");
+    assert!((opacities[3] - 1.0).abs() < 0.02, "{opacities:?}");
+    assert!((opacities[4] - 0.1).abs() < 0.02, "{opacities:?}");
+    // Missing cell has no fill-opacity and a clear outline.
+    let missing = parts(&chart, "cell")[1];
+    assert_eq!(super::attr(missing, "fill"), Some("none"));
+    assert_eq!(super::attr(missing, "fill-opacity"), None);
+    assert_eq!(super::attr(missing, "stroke"), Some("currentColor"));
+    // Row names and column labels.
+    assert_eq!(texts(&chart, "row"), ["Morning", "Evening"]);
+    assert_eq!(texts(&chart, "label"), ["Mon", "Tue", "Wed"]);
+    // Legend shows shades and a missing entry.
+    let legend = texts(&chart, "legend-item");
+    assert!(legend.last().unwrap().contains("No data"), "{legend:?}");
+    assert!(legend.len() >= 2);
+    assert!(texts(&chart, "missing").is_empty());
+}
+
+#[test]
+fn an_empty_heatmap_says_so() {
+    let empty = Chart::new("none", "None", &[]).heatmap(&words()).unwrap();
+    assert_eq!(texts(&empty, "missing"), ["No data"]);
+    assert!(attrs(&empty, "cell", "fill").is_empty());
+    assert!(texts(&empty, "legend-item").is_empty());
+
+    let unknown = Chart::new("none", "None", &["Mon", "Tue", "Wed", "Thu"])
+        .series("Morning", &[None, Some(f64::NAN), Some(f64::INFINITY), Some(1e301)])
+        .heatmap(&words())
+        .unwrap();
+    assert_eq!(texts(&unknown, "missing"), ["No data"]);
+    assert_eq!(attrs(&unknown, "cell", "fill"), ["none", "none", "none", "none"]);
+    assert!(texts(&unknown, "legend-item").is_empty());
+}
+
+#[test]
+fn one_number_and_negative_numbers_get_shades() {
+    let one = Chart::new("one", "One", &["Jan"]).series("Tea", &[Some(50.0)]).heatmap(&words()).unwrap();
+    assert_eq!(attrs(&one, "cell", "fill"), ["currentColor"]);
+    let opacity: f64 = super::attr(parts(&one, "cell")[0], "fill-opacity").unwrap().parse().unwrap();
+    assert!((opacity - 0.55).abs() < 0.05, "one number sits in the middle: {opacity}");
+
+    let chart = Chart::new("temps", "Temps", &["Mon", "Tue", "Wed"])
+        .series("Day", &[Some(-2.0), Some(0.0), Some(2.0)])
+        .heatmap(&words())
+        .unwrap();
+    let opacities: Vec<f64> = parts(&chart, "cell")
+        .iter()
+        .filter_map(|node| super::attr(node, "fill-opacity"))
+        .map(|value| value.parse().unwrap())
+        .collect();
+    assert!((opacities[0] - 0.1).abs() < 0.02, "lowest: {opacities:?}");
+    assert!((opacities[1] - 0.55).abs() < 0.02, "middle: {opacities:?}");
+    assert!((opacities[2] - 1.0).abs() < 0.02, "highest: {opacities:?}");
+    assert!(opacities[0] < opacities[1] && opacities[1] < opacities[2]);
+}
+
+#[test]
+fn the_table_has_the_same_numbers_for_a_screen_reader() {
+    let chart = Chart::new("visits", "Visits", &["Mon", "Tue"])
+        .series("Morning", &[Some(1.0), None])
+        .series("Evening", &[Some(-2.0), Some(3.0)]);
+    let expected = [
+        ["Month", "Morning", "Evening"],
+        ["Mon", "1", "-2"],
+        ["Tue", "No data", "3"],
+    ];
+    assert_eq!(rows(&chart.heatmap(&words()).unwrap()), expected);
+}

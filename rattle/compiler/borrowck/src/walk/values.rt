@@ -621,6 +621,9 @@ impl Walk {
         self.new_reference(action, place, pointee)
     }
 
+    /// Gives the reference to `place` an origin of its own, held by the statement: it lends the
+    /// place to that origin and joins the origin's region with the pointee's. Gives back the
+    /// joined regions, which are the reference's.
     fn new_reference(&mut self, action: Action, place: PlaceId, pointee: Regions) -> Regions
         requires ready { IsWalk self.old }
         requires place { HasPlace self.old.facts place }
@@ -635,6 +638,8 @@ impl Walk {
         self.relations.concat(own, pointee)
     }
 
+    /// Lends `place` to `origin`: shared when the action is a `Borrow`, unique for any other.
+    /// It first requires the path to outlive the origin, as [`require_path_outlives`] says.
     fn lend(&mut self, action: Action, place: PlaceId, origin: OriginId)
         requires ready { IsWalk self.old }
         requires place { HasPlace self.old.facts place }
@@ -680,6 +685,8 @@ impl Walk {
         shorten_dyn(&mut self.relations, context, ty, regions)
     }
 
+    /// Records the loan that `kind` makes of `place` to `origin`, issued at the next step. A
+    /// place that is aliased, behind a `&` or a raw pointer, restricts nothing, so it gets none.
     fn add_loan(&mut self, kind: LoanKind, place: PlaceId, origin: OriginId)
         requires ready { IsWalk self.old }
         requires place { HasPlace self.old.facts place }
@@ -725,6 +732,8 @@ impl Walk {
         }
     }
 
+    /// One projection of [`require_path_outlives`]: through a deref that is indirect, or that no
+    /// borrow sits behind, the parent's regions outlive `origin`, for the loan goes through them.
     #[inline]
     fn require_step_outlives(
         &mut self,
@@ -760,6 +769,9 @@ impl Walk {
         self.summary.are_plain(&[ty]) && context.closures.is_empty()
     }
 
+    /// Makes a value of `ty` from its variant and its fields' operands. A plain type relates no
+    /// lifetimes; any other gets new regions of its own, with each field's operand regions
+    /// related to its place within them. Gives back the value's regions.
     fn construct(
         &mut self,
         context: &Context<'_>,
@@ -827,6 +839,8 @@ fn give_field(
     subtype(relations, shape, given, wanted);
 }
 
+/// The action that an access makes: `Shared` borrows, `Unique` borrows mutably, `Pinned`
+/// pins, and an owning access moves, in place when the value is pinned.
 fn action_of(access: Access) -> Action {
     match access {
         Access::Shared => Action::Borrow,

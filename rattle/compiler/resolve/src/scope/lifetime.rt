@@ -408,12 +408,16 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// Records which side of a function signature's parameters or result is being resolved, so that
+    /// lifetime elision can see where a written lifetime appears.
     fn start_side(&mut self, is_in_result: bool)
         ensures { Stays self.old self.new }
     {
         self.binders.start_arrow(is_in_result);
     }
 
+    /// Looks up a lifetime written by name outside any binder: `'static` or one the item declares,
+    /// without the leading `'`. Returns `None` when no such lifetime is in scope.
     fn find_free(&self, name: &str) -> Option<Lifetime> {
         if name == "static" {
             return Some(Lifetime::Static);
@@ -426,6 +430,8 @@ impl<'a> Scope<'a> {
         None
     }
 
+    /// Refuses a lifetime name a declaration or binder cannot take: `'_`, one already bound by an
+    /// enclosing binder, or one already declared on the item. Expects the name to start with `'`.
     fn check_unused(&self, name: Ident<'a>) -> Outcome<()> {
         let text = bare(name)?;
         if text == "_" || self.binders.has(text) || self.find_free(text).is_some() {
@@ -455,6 +461,8 @@ fn has_one_only_in_result(types: &Inference, goals: &[Goal], output: Ty, inputs:
     false
 }
 
+/// Returns a lifetime identifier's name without its leading `'`, or an internal error if the token
+/// is not a lifetime (it has no `'`).
 fn bare(name: Ident<'_>) -> Outcome<&str> {
     name.as_str()
         .strip_prefix("'")

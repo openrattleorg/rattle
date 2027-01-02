@@ -5,6 +5,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 typedef struct { float x, y; } Point;
 typedef struct { double weight; int32_t count; } Mixed;
@@ -26,8 +27,8 @@ static int64_t with_dirty_registers(void) {
     return wide(dirt | 0xFFFFFFFF, dirt | 200, dirt | 0xFFFFFED4, dirt | 60000, dirt | 1);
 }
 
-// Returns the number of the first check that fails, or 0.
-uint8_t call_each(void) {
+// The number of the first check that fails, or 0.
+static int first_failure(void) {
     Point sum = add_points((Point){1.5, 2}, (Point){0.25, -4});
     if (sum.x != 1.75 || sum.y != -2) return 1;
 
@@ -45,4 +46,12 @@ uint8_t call_each(void) {
     if (narrow_sum(-1, 200, -300, 60000, true) != 59900) return 6;
     if (with_dirty_registers() != 59900) return 7;
     return negated(5) == -5 ? 0 : 8;
+}
+
+// Returns 100 if each check passes. A failure ends the program here, since its number would go back through
+// an adapter, and a broken one could make it look like a pass.
+uint8_t call_each(void) {
+    int failed = first_failure();
+    if (failed) _Exit(failed);
+    return 100;
 }

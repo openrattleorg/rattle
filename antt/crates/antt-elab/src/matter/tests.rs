@@ -2359,3 +2359,32 @@ fn a_pair_of_levels_that_waited_is_said_once_where_the_reason_names_the_same_two
         )
     );
 }
+
+/// A waited comparison one of whose sides could not be written out says so, instead of
+/// leaving the placeholder quoted without a word on it.
+#[test]
+fn a_waited_pair_with_an_unwritten_side_says_so() {
+    use super::clauses::{PairThatWaited, SidesThatWaited, Waited};
+    use super::reason::Reason;
+    use super::{NotWritten, ShownTerm, type_mismatch};
+    let finding = type_mismatch::Finding::ComparisonFailedAfterWaiting {
+        pair: Box::new(PairThatWaited {
+            beneath: None,
+            sides: SidesThatWaited::Values {
+                left: ShownTerm::NotWritten(NotWritten::TooManySteps),
+                right: ShownTerm::NotWritten(NotWritten::APretype),
+            },
+        }),
+        reason: Reason(Vec::new()),
+        waited: Box::new(Waited {
+            shown: Reason(Vec::new()),
+            holed: Reason(Vec::new()),
+        }),
+    };
+    let said = crate::message::Message::of(finding).to_string();
+    assert!(
+        said.contains("a side could not be written out within the step limit"),
+        "{said}"
+    );
+    assert!(said.contains("had to wait for a metavariable"), "{said}");
+}

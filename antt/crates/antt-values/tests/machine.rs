@@ -694,3 +694,42 @@ fn what_is_made_for_all_tasks_has_a_limit_of_its_own() {
         }
     }
 }
+
+/// The writer writes a node for each dimension of an extension type: a count past what can be held is a limit before any is written.
+#[test]
+fn an_extension_type_of_too_many_dimensions_is_not_written_out() {
+    task(NO_LIMIT, |m| {
+        let ty = nat_type(m);
+        let ext = m.out().mk(Node::Ext(u32::MAX, ty, &[]));
+        let said = m.catch(|m| _ = Writer::default().term(m, ext));
+        let past = [Limit::Bytes, Limit::Memory].map(|it| Err(Stopped::Limit(it)));
+        assert!(past.contains(&said), "{said:?}");
+    });
+}
+
+/// Each extension type that is built keeps a list of its names. One long one is taken whole; every prefix of it would
+/// keep lists that grow with the square of its length, and is refused.
+#[test]
+fn every_prefix_of_a_long_extension_type_is_refused() {
+    // (the wire's numbers of the tags `I0` and `EXT`)
+    let (i0, ext) = (17, 31);
+    let dims = 3000u16;
+    let count = dims + 1;
+    // (`I0` and, above it, binders of the one name "i")
+    let mut part = vec![
+        0x80 | count as u8,
+        (count >> 7) as u8,
+        i0,
+        ext,
+        0,
+        1,
+        b'i',
+        1,
+    ];
+    (1..dims).for_each(|_| part.extend([ext, 0, 1]));
+    let all = Vec::from_iter(1..=u32::from(dims));
+    task(NO_LIMIT, |m| {
+        assert!(m.terms_from(&part, &[u32::from(dims)]).is_ok());
+        assert!(m.terms_from(&part, &all).is_err());
+    });
+}

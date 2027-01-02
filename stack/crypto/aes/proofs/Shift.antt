@@ -1,0 +1,176 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- ShiftRows on planes: the words that `shift_rows` has not reached are as they were, and those it has are shifted.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌, ◌*◌, ◌-◌
+from Rattle.aes.crate.proofs.Blocks use pos-lt, block-get, block-len, ext16, unslice-get, unslice-len
+from Rattle.aes.specs use pos, bitat, lane, lane_from, psr, psr_from, sr_src, srw, unslice
+from Rattle.gcm.specs use block, shift_rows
+from native.Bits use digit_laws, test_bit, test_bit_def
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, get_or-map_of_lt, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Bool use Bool, beq, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+from RattleGenerated.Prelude use ◌≢◌
+
+pub psr-len : (q : List ℕ) (i : ℕ) → length (psr_from q i) ≡ length q
+psr-len q zero = refl
+psr-len q (suc i) = length-set (psr_from q i) i (srw (get_or q i 0)) ∙ psr-len q i
+
+pub psr-get : (q : List ℕ) (i k : ℕ) → i ≤ k → get_or (psr_from q i) k 0 ≡ get_or q k 0
+psr-get q zero k h = refl
+psr-get q (suc i) k h = get_or-set-ne (psr_from q i) i k (srw (get_or q i 0)) 0 (λ e. grind_qf only (e, h)) ∙ psr-get q i k (grind_qf only (h))
+
+pub psr-done : (q : List ℕ) (i n : ℕ) → length q ≡ 8 → n < i → i ≤ 8 → get_or (psr_from q i) n 0 ≡ srw (get_or q n 0)
+psr-done q zero n hl h1 h2 = grind_qf only (h1)
+psr-done q (suc i) n hl h1 h2 =
+    elim (leb (suc n) i) as (λ c. leb (suc n) i ≡ c → get_or (psr_from q (suc i)) n 0 ≡ srw (get_or q n 0))
+      [ true ↦ λ e. get_or-set-ne (psr_from q i) i n (srw (get_or q i 0)) 0 (λ e2. grind_qf only (e, e2)) ∙ psr-done q i n hl (grind_qf only (e)) (grind_qf only (h2))
+      | false ↦ λ e.
+          let veq : n ≡ i = grind_qf only (e, h1) in
+          ap (λ m. get_or (psr_from q (suc i)) m 0) veq
+          ∙ get_or-set_same (psr_from q i) i (srw (get_or q i 0)) 0 (grind_qf only (psr-len q i, hl, h2))
+          ∙ ap (λ m. srw (get_or q m 0)) (sym veq) ] refl
+
+-- ---- The masks, lane by lane
+
+abbrev pub mk_ok : (m : ℕ) (f : ℕ → Bool) → ℕ → Bool
+mk_ok m f zero = true
+mk_ok m f (suc j) = cond (beq (eqb (m / 2 ^ j % 2) 1) (f j)) (mk_ok m f j) false
+
+pub beq-true : (x y : Bool) → beq x y ≡ true → x ≡ y
+beq-true true true h = refl
+beq-true true false h = grind_qf only (h)
+beq-true false true h = grind_qf only (h)
+beq-true false false h = refl
+
+pub mk-at : (m : ℕ) (f : ℕ → Bool) (n j : ℕ) → mk_ok m f n ≡ true → j < n → test_bit m j ≡ f j
+mk-at m f zero j h hj = grind_qf only (hj)
+mk-at m f (suc n) j h hj =
+    elim (beq (eqb (m / 2 ^ n % 2) 1) (f n)) as (λ c. beq (eqb (m / 2 ^ n % 2) 1) (f n) ≡ c → cond c (mk_ok m f n) false ≡ true → test_bit m j ≡ f j)
+      [ true ↦ λ e h2.
+          elim (leb (suc j) n) as (λ c. leb (suc j) n ≡ c → test_bit m j ≡ f j)
+            [ true ↦ λ e2. mk-at m f n j h2 (grind_qf only (e2))
+            | false ↦ λ e2.
+                let veq : j ≡ n = grind_qf only (e2, hj) in
+                ap (λ w. test_bit m w) veq ∙ test_bit_def m n ∙ beq-true _ _ e ∙ ap f (sym veq) ] refl
+      | false ↦ λ e h2. grind_qf only (h2) ] refl h
+
+abbrev pub row : ℕ → ℕ
+row j = j / 16
+
+abbrev pub col : ℕ → ℕ
+col j = j % 16 / 4
+
+abbrev pub f0 : ℕ → Bool
+f0 j = eqb (row j) 0
+
+abbrev pub f1s : ℕ → Bool
+f1s j = cond (eqb (row j) 1) (ltb (col j) 3) false
+
+abbrev pub f1w : ℕ → Bool
+f1w j = cond (eqb (row j) 1) (eqb (col j) 3) false
+
+abbrev pub f2s : ℕ → Bool
+f2s j = cond (eqb (row j) 2) (ltb (col j) 2) false
+
+abbrev pub f2w : ℕ → Bool
+f2w j = cond (eqb (row j) 2) (leb 2 (col j)) false
+
+abbrev pub f3s : ℕ → Bool
+f3s j = cond (eqb (row j) 3) (eqb (col j) 0) false
+
+abbrev pub f3w : ℕ → Bool
+f3w j = cond (eqb (row j) 3) (leb 1 (col j)) false
+
+pub m0-ok : mk_ok 0x000000000000ffff f0 64 ≡ true
+m0-ok = refl
+pub m1s-ok : mk_ok 0x000000000fff0000 f1s 64 ≡ true
+m1s-ok = refl
+pub m1w-ok : mk_ok 0x00000000f0000000 f1w 64 ≡ true
+m1w-ok = refl
+pub m2s-ok : mk_ok 0x000000ff00000000 f2s 64 ≡ true
+m2s-ok = refl
+pub m2w-ok : mk_ok 0x0000ff0000000000 f2w 64 ≡ true
+m2w-ok = refl
+pub m3s-ok : mk_ok 0x000f000000000000 f3s 64 ≡ true
+m3s-ok = refl
+pub m3w-ok : mk_ok 0xfff0000000000000 f3w 64 ≡ true
+m3w-ok = refl
+
+pub tb-srw : (x j : ℕ) → j < 64 → test_bit (srw x) j ≡ test_bit x (sr_src j)
+tb-srw x j hj =
+    simp digit_laws
+      (grind_qf (mk-at 0x000000000000ffff f0 64 j m0-ok hj, mk-at 0x000000000fff0000 f1s 64 j m1s-ok hj, mk-at 0x00000000f0000000 f1w 64 j m1w-ok hj,
+                 mk-at 0x000000ff00000000 f2s 64 j m2s-ok hj, mk-at 0x0000ff0000000000 f2w 64 j m2w-ok hj,
+                 mk-at 0x000f000000000000 f3s 64 j m3s-ok hj, mk-at 0xfff0000000000000 f3w 64 j m3w-ok hj))
+
+-- ---- Bit j of a shifted word is bit sr_src j of the word
+
+pub bitat-test : (n j : ℕ) → bitat n j ≡ cond (test_bit n j) 1 0
+bitat-test n j = grind_qf (test_bit_def n j)
+
+pub bitat-srw : (x j : ℕ) → j < 64 → bitat (srw x) j ≡ bitat x (sr_src j)
+bitat-srw x j hj = bitat-test (srw x) j ∙ ap (λ c. cond c 1 0) (tb-srw x j hj) ∙ sym (bitat-test x (sr_src j))
+
+pub lane-psr-from : (q : List ℕ) (j n : ℕ) → length q ≡ 8 → j < 64 → n ≤ 8 → lane_from (psr q) j n ≡ lane_from q (sr_src j) n
+lane-psr-from q j zero hl hj hn = refl
+lane-psr-from q j (suc n) hl hj hn =
+    ap₂ (λ a b. a + b * 2 ^ n) (lane-psr-from q j n hl hj (grind_qf only (hn)))
+        (ap (λ w. bitat w j) (psr-done q 8 n hl (grind_qf only (hn)) (grind_qf only (hn))) ∙ bitat-srw (get_or q n 0) j hj)
+
+pub lane-psr : (q : List ℕ) (j : ℕ) → length q ≡ 8 → j < 64 → lane (psr q) j ≡ lane q (sr_src j)
+lane-psr q j hl hj = lane-psr-from q j 8 hl hj omega
+
+-- ---- ShiftRows of the standard, as lanes
+
+abbrev pub src16 : ℕ → ℕ
+src16 i = 4 * ((i / 4 + i % 4) % 4) + i % 4
+
+abbrev pub idl : List ℕ
+idl = [ 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11 ]
+
+abbrev pub idl_ok : ℕ → Bool
+idl_ok zero = true
+idl_ok (suc i) = cond (eqb (get_or idl i 0) (src16 i)) (idl_ok i) false
+
+pub idl-all : idl_ok 16 ≡ true
+idl-all = refl
+
+pub idl-at : (n i : ℕ) → idl_ok n ≡ true → i < n → get_or idl i 0 ≡ src16 i
+idl-at zero i h hi = grind_qf only (hi)
+idl-at (suc n) i h hi =
+    elim (eqb (get_or idl n 0) (src16 n)) as (λ c. eqb (get_or idl n 0) (src16 n) ≡ c → cond c (idl_ok n) false ≡ true → get_or idl i 0 ≡ src16 i)
+      [ true ↦ λ e h2.
+          elim (leb (suc i) n) as (λ c. leb (suc i) n ≡ c → get_or idl i 0 ≡ src16 i)
+            [ true ↦ λ e2. idl-at n i h2 (grind_qf only (e2))
+            | false ↦ λ e2.
+                let veq : i ≡ n = grind_qf only (e2, hi) in
+                ap (λ w. get_or idl w 0) veq ∙ grind_qf only (e) ∙ ap src16 (sym veq) ] refl
+      | false ↦ λ e h2. grind_qf only (h2) ] refl h
+
+pub sr-map : (s : List ℕ) → shift_rows s ≡ map (λ k. get_or s k 0) idl
+sr-map s = refl
+
+pub sr-get : (s : List ℕ) (i : ℕ) → i < 16 → get_or (shift_rows s) i 0 ≡ get_or s (src16 i) 0
+sr-get s i hi = ap (λ l. get_or l i 0) (sr-map s) ∙ get_or-map_of_lt idl 0 0 i (λ k. get_or s k 0) hi ∙ ap (λ k. get_or s k 0) (idl-at 16 i idl-all hi)
+
+-- ShiftRows on the planes is ShiftRows of the standard on each of the four states.
+pub psr-block : (q : List ℕ) (b : ℕ) → length q ≡ 8 → b < 4
+    → block (unslice (psr q)) b ≡ shift_rows (block (unslice q) b)
+psr-block q b hl hb =
+    ext16 (block (unslice (psr q)) b) (shift_rows (block (unslice q) b))
+      (block-len (unslice (psr q)) b (grind_qf only (unslice-len (psr q), hb)))
+      refl
+      (λ i hi.
+          let n : ℕ = 16 * b + i in
+          let m : ℕ = 16 * b + src16 i in
+          block-get (unslice (psr q)) b i hi
+          ∙ unslice-get (psr q) n (grind_qf only (hb, hi))
+          ∙ lane-psr q (pos n) hl (pos-lt n (grind_qf only (hb, hi)))
+          ∙ ap (lane q) (let e : sr_src (pos n) ≡ pos m = omega (hb, hi) in e)
+          ∙ sym (unslice-get q m (omega (hb, hi)))
+          ∙ sym (block-get (unslice q) b (src16 i) (omega (hi)))
+          ∙ sym (sr-get (block (unslice q) b) i hi))

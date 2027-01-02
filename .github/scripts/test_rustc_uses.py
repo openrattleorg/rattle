@@ -94,14 +94,63 @@ class Commit(unittest.TestCase):
 
     def test_a_commit_with_no_call_outside_antt_passes(self):
         self.assertEqual(self.main({"made-up/a.sh": f"# {R} -O a.rs\n", "antt/build.sh": f"{C} build\n"}), (0, ""))
-        self.assertEqual(self.main({}), (0, ""))
+
+    def test_a_search_that_finds_no_file_at_all_has_not_passed(self):
+        # antt/ names its build tool on every page. A search that finds not even that searched nothing.
+        with self.assertRaises(SystemExit) as ended:
+            self.main({})
+        self.assertIn("found 0 files of the commit that name a Rust tool", str(ended.exception))
+
+    def test_the_whole_commit_is_read_wherever_the_check_is_started(self):
+        # Started in a folder, git lists and searches that folder alone: the check judged a part of the tree, or crashed.
+        import os, subprocess, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            run = lambda *args: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args], cwd=tmp, check=True, capture_output=True)
+            run("init", "-q")
+            Path(tmp, "deep").mkdir()
+            Path(tmp, "deep/in.rt").write_text("#![dialect(Rust)]\ncargo build\n")
+            Path(tmp, "top.rt").write_text("#![dialect(Rust)]\ncargo build\n")
+            run("add", "-A")
+            run("commit", "-qm", "two files")
+            before = os.getcwd()
+            os.chdir(Path(tmp, "deep"))
+            try:
+                listed = U.git("ls-tree", "-r", "--name-only", "HEAD").decode().split()
+            finally:
+                os.chdir(before)
+        self.assertEqual(sorted(listed), ["deep/in.rt", "top.rt"])
+
+    def test_a_git_that_fails_is_not_read_as_a_commit_without_calls(self):
+        import os, subprocess, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            before = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with self.assertRaises(SystemExit) as ended:
+                    U.git("show", "no-such-commit-of-this-test:no-file")
+                # Status 1 of a search says that no line was found, and is no failure where the caller says so.
+                found = U.git("grep", "-q", "a line", ok=(0, 1))
+            finally:
+                os.chdir(before)
+        self.assertIn("rustc_uses: git show failed", str(ended.exception))
+        self.assertEqual(found, b"")
 
     def test_a_listed_file_may_have_exactly_its_calls(self):
         two = {"made-up/a.sh": f"{C} build\n{C} test\n"}
         self.assertEqual(self.main(two, {"made-up/a.sh": 2}), (0, ""))
         self.assertIn("one more came in", self.main(two, {"made-up/a.sh": 1})[1])
         self.assertIn("take the difference off LEFT", self.main(two, {"made-up/a.sh": 3})[1])
-        self.assertIn("take the difference off LEFT", self.main({}, {"made-up/a.sh": 1})[1])
+        self.assertIn("take the difference off LEFT", self.main({"antt/build.sh": f"{C} build\n"}, {"made-up/a.sh": 1})[1])
+
+    def test_a_translation_may_repeat_the_lines_of_its_english_page_and_no_others(self):
+        english = {"README.md": f"```\n{C} build\n```\n"}
+        copy = {**english, "docs/i18n/README.zh-tw.md": english["README.md"]}
+        self.assertEqual(self.main(copy, {"README.md": 1}), (0, ""))
+        for text in (f"```\n{C} test\n```\n", f"```\n{C} build\n{C} build\n```\n"):
+            self.assertIn("README.zh.md", self.main({**english, "docs/i18n/README.zh.md": text}, {"README.md": 1})[1])
+        self.assertIn("docs/other.md", self.main({**english, "docs/other.md": english["README.md"]}, {"README.md": 1})[1])
 
     def test_one_git_reads_every_file_of_a_commit(self):
         files = {"made-up/a.sh": "two words  # \u00fcber\n", "made-up/empty.sh": "", "made-up/b.sh": "two\nlines"}

@@ -614,6 +614,13 @@ pub struct ModuleReport {
     /// abstract definitions too. An axiom that the module declares is here only if one of its items mentions it. The list
     /// is the same whether the module was elaborated, loaded, left unopened or stands as judged. [`axioms_rested_on`] reads it.
     pub rests_on: Vec<RestedOn>,
+    /// The modules that its public rows denote, by their whole names: `pub use q.Bad as Bad`, a `mod` alias, a facade of a facade, and its own public children. A user of the module can name
+    /// whatever those modules hold, so [`rests::close_over_whole_passes`] adds what they rest on to [`ModuleReport::rests_on`]. Read from the file's `passes` lines or from the scope of the check, which
+    /// write and read the same rows. (C104)
+    pub passes_whole: Vec<String>,
+    /// Only where [`rests::close_over_whole_passes`] added names to [`ModuleReport::rests_on`]: the list as the module's file states it, which what a part's content is tied to goes by
+    /// ([`below::Stated::tie`]), so that no file goes stale for it.
+    pub rests_on_as_written: Option<Vec<RestedOn>>,
     /// Whether the check was asked for this module. `false`: it is here because something that was asked for imports it, or
     /// [`LibraryChecked::count_by_use`] said so. Then its axioms count for the check's verdict only where what was asked for rests on them.
     pub asked_for: bool,
@@ -886,6 +893,8 @@ impl ModuleReport {
             tactic_calls: None,
             handles: Vec::new(),
             rests_on: Vec::new(),
+            passes_whole: Vec::new(),
+            rests_on_as_written: None,
             asked_for: true,
             not_accepted: Vec::new(),
         }

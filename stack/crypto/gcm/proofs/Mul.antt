@@ -1,0 +1,707 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `mul` of src/ghash.rt needs, section 1: the carry-less product is linear over XOR in each factor, it takes a power of
+-- two out of the second factor, and it splits at the place where the first factor is cut.
+--
+-- A trap for the next proof: `clm a b 64` has a literal for its last argument, so `rw` (and the printed goal) unfold it 64
+-- steps deep, and a pattern that names `clm a b 64` is then not found. Where `clm x y 64` or `clm x y 128` occurs, build the
+-- equation as a chain (`∙`, `ap`, `ap₂`) with the lemmas of this file, and do not `rw` in the goal.
+-- The same holds for `reverse_low 64`, `reverse_low 128` and for `mulh` (its loop runs 128 steps): this file keeps them closed in
+-- `Q`, `R` and in statements about `mulh x y` that are used only through `mulh-spec`, and gives the digits of `Q` and `R`
+-- (`Q-digit`, `R-digit`) to `simp` in place of those of `reverse_low`.
+
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.gcm.specs use block_of_words, clm, clm_high, clm_low, mul_from, mulh, reverse64, reverse_low, words_of_block
+from Rattle.gcm.crate.proofs.Bits use reverse_low-digit, reverse_low-lt
+from Rattle.gcm.crate.proofs.Clmul use bf, bf-zero
+from native.Bits use eq_of_test_bit-eq_of_lt, test_bit, test_bit_def, test_bit_of_lt-two-pow
+from Rattle.gcm.crate.proofs.Clmul use mod-pow-suc, mul-pow-suc
+from native.Nat use div-div-eq-div-mul, mod-eq_of_lt, mul_comm, pow-suc
+from native.Bits use bit_xor-div-two-pow, bit_xor-mul-two-pow, bit_xor_assoc, bit_xor_comm, bit_xor_self, bit_xor_step, bit_xor-zero, digit_laws, eq_of_test_bit-eq, mul-two-pow-bit_xor, zero-bit_xor
+from native.Bits use two-pow-le-two-pow, two-pow-pos, bit_xor-lt-two-pow, bit_xor-mod-two-pow, mul-two-pow-lt-two-pow
+from native.Bool use eqb, ltb
+from std.Bool use ◌&&◌
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from native.List use get_elem?, get_or
+from RattleGenerated.Prelude use None, Option, Some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- Four numbers XORed in the other grouping.
+pub xor-swap : (p u q v : ℕ) → bit_xor (bit_xor p u) (bit_xor q v) ≡ bit_xor (bit_xor p q) (bit_xor u v)
+xor-swap p u q v = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+-- The low bit of a number picks `y` or nothing; two such picks XOR to the pick of the XORed numbers.
+pub pick-xor : (m n y : ℕ) → m < 2 → n < 2
+    → cond (eqb ((m + n) % 2) 1) y 0 ≡ bit_xor (cond (eqb m 1) y 0) (cond (eqb n 1) y 0)
+pick-xor zero zero y hm hn = refl
+pick-xor zero (suc zero) y hm hn = sym (zero-bit_xor y)
+pick-xor (suc zero) zero y hm hn = sym (bit_xor-zero y)
+pick-xor (suc zero) (suc zero) y hm hn = sym (bit_xor_self y)
+pick-xor (suc (suc m)) n y hm hn = absurd omega
+pick-xor m (suc (suc n)) y hm hn = absurd omega
+
+pub clm-xor-left : (a b y n : ℕ) → clm (bit_xor a b) y n ≡ bit_xor (clm a y n) (clm b y n)
+clm-xor-left a b y zero = refl
+clm-xor-left a b y (suc n) =
+    let h1 : bit_xor a b / 2 ≡ bit_xor (a / 2) (b / 2) = bit_xor-div-two-pow 1 a b in
+    let h2 : bit_xor a b % 2 ≡ (a % 2 + b % 2) % 2 = omega (bit_xor_step a b) in
+    let h3 : bit_xor (clm (a / 2) y n) (clm (b / 2) y n) * 2
+        ≡ bit_xor (clm (a / 2) y n * 2) (clm (b / 2) y n * 2) = bit_xor-mul-two-pow 1 _ _ in
+    rw (h1, h2, clm-xor-left (a / 2) (b / 2) y n, h3, pick-xor (a % 2) (b % 2) y omega omega)
+      (xor-swap _ _ _ _)
+
+pub pick-xor-right : (c : Bool) (y z : ℕ) → cond c (bit_xor y z) 0 ≡ bit_xor (cond c y 0) (cond c z 0)
+pick-xor-right true y z = refl
+pick-xor-right false y z = refl
+
+pub clm-xor-right : (x y z n : ℕ) → clm x (bit_xor y z) n ≡ bit_xor (clm x y n) (clm x z n)
+clm-xor-right x y z zero = refl
+clm-xor-right x y z (suc n) =
+    let h3 : bit_xor (clm (x / 2) y n) (clm (x / 2) z n) * 2
+        ≡ bit_xor (clm (x / 2) y n * 2) (clm (x / 2) z n * 2) = bit_xor-mul-two-pow 1 _ _ in
+    rw (clm-xor-right (x / 2) y z n, h3, pick-xor-right (eqb (x % 2) 1) y z) (xor-swap _ _ _ _)
+
+pub pick-scale : (c : Bool) (y k : ℕ) → cond c (y * 2 ^ k) 0 ≡ cond c y 0 * 2 ^ k
+pick-scale true y k = refl
+pick-scale false y k = omega
+
+pub clm-scale : (x y k n : ℕ) → clm x (y * 2 ^ k) n ≡ clm x y n * 2 ^ k
+clm-scale x y k zero = omega
+clm-scale x y k (suc n) =
+    let e : clm (x / 2) y n * 2 ^ k * 2 ≡ clm (x / 2) y n * 2 * 2 ^ k = grind_qf in
+    let h : bit_xor (cond (eqb (x % 2) 1) y 0) (clm (x / 2) y n * 2) * 2 ^ k
+        ≡ bit_xor (cond (eqb (x % 2) 1) y 0 * 2 ^ k) (clm (x / 2) y n * 2 * 2 ^ k) = bit_xor-mul-two-pow k _ _ in
+    rw (pick-scale (eqb (x % 2) 1) y k, clm-scale (x / 2) y k n, e, h) refl
+
+pub pick-one : (m : ℕ) → m < 2 → cond (eqb m 1) 1 0 ≡ m
+pick-one zero h = refl
+pick-one (suc zero) h = refl
+pick-one (suc (suc m)) h = absurd omega
+
+pub clm-one : (x n : ℕ) → clm x 1 n ≡ x % 2 ^ n
+clm-one x zero = let e : x % 2 ^ 0 ≡ 0 = omega in sym e
+clm-one x (suc n) =
+    let c : bit_xor (x / 2 % 2 ^ n * 2) (x % 2) ≡ x / 2 % 2 ^ n * 2 + x % 2 = mul-two-pow-bit_xor 1 _ _ omega in
+    rw (clm-one (x / 2) n, pick-one (x % 2) omega, bit_xor_comm (x % 2) (x / 2 % 2 ^ n * 2), c)
+      (sym (mod-pow-suc x n))
+
+pub clm-135 : (x n : ℕ) → x < 2 ^ n → clm x 135 n ≡ bit_xor (bit_xor (bit_xor (x * 2 ^ 0) (x * 2 ^ 1)) (x * 2 ^ 2)) (x * 2 ^ 7)
+clm-135 x n h =
+    let c : 135 ≡ bit_xor (bit_xor (bit_xor (1 * 2 ^ 0) (1 * 2 ^ 1)) (1 * 2 ^ 2)) (1 * 2 ^ 7) = refl in
+    let t : (k : ℕ) → clm x (1 * 2 ^ k) n ≡ x * 2 ^ k =
+        λ k. clm-scale x 1 k n ∙ ap (λ v. v * 2 ^ k) (clm-one x n ∙ mod-eq_of_lt h) in
+    rw (c, clm-xor-right x _ _ n, clm-xor-right x _ _ n, clm-xor-right x _ _ n, t 0, t 1, t 2, t 7) refl
+
+pub div-pow-suc : (x m : ℕ) → x / 2 ^ suc m ≡ x / 2 / 2 ^ m
+div-pow-suc x m = ap (λ d. x / d) (pow-suc 2 m ∙ mul_comm (2 ^ m) 2) ∙ sym (div-div-eq-div-mul x 2 (2 ^ m))
+
+-- The product of `m + n` bits of the first factor: the product of its low `m` bits, and the rest moved up by `m`.
+pub clm-split : (x y m n : ℕ) → clm x y (m + n) ≡ bit_xor (clm x y m) (clm (x / 2 ^ m) y n * 2 ^ m)
+clm-split x y zero n =
+    let z : 0 + n ≡ n = omega in
+    let e : x / 2 ^ 0 ≡ x = omega in
+    let f : clm x y n * 2 ^ 0 ≡ clm x y n = omega in
+    rw (z, e, f, zero-bit_xor (clm x y n)) refl
+clm-split x y (suc m) n =
+    let h : bit_xor (clm (x / 2) y m) (clm (x / 2 / 2 ^ m) y n * 2 ^ m) * 2
+        ≡ bit_xor (clm (x / 2) y m * 2) (clm (x / 2 / 2 ^ m) y n * 2 ^ m * 2) = bit_xor-mul-two-pow 1 _ _ in
+    let s : suc m + n ≡ suc (m + n) = omega in
+    rw (s, clm-split (x / 2) y m n, div-pow-suc x m, mul-pow-suc (clm (x / 2 / 2 ^ m) y n) m, h)
+      (sym (bit_xor_assoc _ _ _))
+
+pub clm-mod : (x y n : ℕ) → clm (x % 2 ^ n) y n ≡ clm x y n
+clm-mod x y zero = refl
+clm-mod x y (suc n) =
+    let e = mod-pow-suc x n in
+    let a1 : x % 2 ^ suc n % 2 ≡ x % 2 = omega e in
+    let a2 : x % 2 ^ suc n / 2 ≡ x / 2 % 2 ^ n = omega e in
+    rw (a1, a2, clm-mod (x / 2) y n) refl
+
+-- ---- Section 2: Karatsuba. A factor of two words is `a + b * 2^64`.
+
+-- The product with a second factor of two words, for a first factor of one.
+pub kar-word : (a c d : ℕ) → c < 2 ^ 64 → clm a (c + d * 2 ^ 64) 64 ≡ bit_xor (clm a c 64) (clm a d 64 * 2 ^ 64)
+kar-word a c d hc =
+    let t : bit_xor (d * 2 ^ 64) c ≡ d * 2 ^ 64 + c = mul-two-pow-bit_xor 64 d c hc in
+    let e : c + d * 2 ^ 64 ≡ bit_xor c (d * 2 ^ 64) = omega (t, bit_xor_comm c (d * 2 ^ 64)) in
+    rw (e, clm-xor-right a c (d * 2 ^ 64) 64, clm-scale a d 64 64) refl
+
+-- The middle term of Karatsuba: the product of the sums, less the two products at the ends.
+abbrev pub kar-mid : (a b c d : ℕ) → ℕ
+kar-mid a b c d = bit_xor (bit_xor (clm (bit_xor a b) (bit_xor c d) 64) (clm a c 64)) (clm b d 64)
+
+pub xor-kar : (P Q R S : ℕ) → bit_xor (bit_xor P (Q * 2 ^ 64)) (bit_xor R (S * 2 ^ 64) * 2 ^ 64)
+    ≡ bit_xor (bit_xor P (bit_xor (bit_xor (bit_xor (bit_xor P Q) (bit_xor R S)) P) S * 2 ^ 64)) (S * 2 ^ 128)
+xor-kar P Q R S = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+-- The 128-bit product of two numbers of two words each, from the three products of one word by one.
+pub kar : (a b c d : ℕ) → a < 2 ^ 64 → c < 2 ^ 64
+    → clm (a + b * 2 ^ 64) (c + d * 2 ^ 64) 128
+      ≡ bit_xor (bit_xor (clm a c 64) (kar-mid a b c d * 2 ^ 64)) (clm b d 64 * 2 ^ 128)
+kar a b c d ha hc =
+    let sp : clm (a + b * 2 ^ 64) (c + d * 2 ^ 64) 128
+        ≡ bit_xor (clm (a + b * 2 ^ 64) (c + d * 2 ^ 64) 64) (clm ((a + b * 2 ^ 64) / 2 ^ 64) (c + d * 2 ^ 64) 64 * 2 ^ 64)
+        = clm-split (a + b * 2 ^ 64) (c + d * 2 ^ 64) 64 64 in
+    let h1 : (a + b * 2 ^ 64) % 2 ^ 64 ≡ a = omega in
+    let h2 : (a + b * 2 ^ 64) / 2 ^ 64 ≡ b = omega in
+    let m1 : clm (a + b * 2 ^ 64) (c + d * 2 ^ 64) 64 ≡ clm a (c + d * 2 ^ 64) 64 =
+        sym (clm-mod (a + b * 2 ^ 64) (c + d * 2 ^ 64) 64) ∙ ap (λ t. clm t (c + d * 2 ^ 64) 64) h1 in
+    let full : clm (bit_xor a b) (bit_xor c d) 64
+        ≡ bit_xor (bit_xor (clm a c 64) (clm a d 64)) (bit_xor (clm b c 64) (clm b d 64)) =
+        clm-xor-left a b (bit_xor c d) 64 ∙ ap₂ bit_xor (clm-xor-right a c d 64) (clm-xor-right b c d 64) in
+    let t1 : clm (a + b * 2 ^ 64) (c + d * 2 ^ 64) 64 ≡ bit_xor (clm a c 64) (clm a d 64 * 2 ^ 64) =
+        m1 ∙ kar-word a c d hc in
+    let t2 : clm ((a + b * 2 ^ 64) / 2 ^ 64) (c + d * 2 ^ 64) 64 * 2 ^ 64
+        ≡ bit_xor (clm b c 64) (clm b d 64 * 2 ^ 64) * 2 ^ 64 =
+        ap (λ t. t * 2 ^ 64) (ap (λ u. clm u (c + d * 2 ^ 64) 64) h2 ∙ kar-word b c d hc) in
+    let mid : kar-mid a b c d
+        ≡ bit_xor (bit_xor (bit_xor (bit_xor (clm a c 64) (clm a d 64)) (bit_xor (clm b c 64) (clm b d 64))) (clm a c 64)) (clm b d 64) =
+        ap (λ t. bit_xor (bit_xor t (clm a c 64)) (clm b d 64)) full in
+    sp ∙ ap₂ bit_xor t1 t2 ∙ xor-kar (clm a c 64) (clm a d 64) (clm b c 64) (clm b d 64)
+      ∙ ap (λ m. bit_xor (bit_xor (clm a c 64) (m * 2 ^ 64)) (clm b d 64 * 2 ^ 128)) (sym mid)
+
+-- ---- Section 3: the reduction by x^128 = x^7 + x^2 + x + 1, as the code of `mul` does it.
+
+-- `h` times x^7 + x^2 + x + 1, the numbers as polynomials over GF(2): the XOR of four shifted copies.
+unfoldable pub E : ℕ → ℕ
+E h = bit_xor (bit_xor (bit_xor (h * 2 ^ 0) (h * 2 ^ 1)) (h * 2 ^ 2)) (h * 2 ^ 7)
+
+pub E-xor : (a b : ℕ) → E (bit_xor a b) ≡ bit_xor (E a) (E b)
+unfolding E
+E-xor a b = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub E-double : (h : ℕ) → E (h * 2) ≡ E h * 2
+unfolding E
+E-double h = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub E-small : (b : ℕ) → b < 2 → E b < 256
+unfolding E
+E-small zero h = omega
+E-small (suc zero) h = omega
+E-small (suc (suc b)) h = absurd omega
+
+pub E-lt : (h k : ℕ) → h < 2 ^ k → E h < 2 ^ (k + 7)
+unfolding E
+E-lt h k hh =
+    let t0 : h * 2 ^ 0 < 2 ^ (k + 7) = mul-two-pow-lt-two-pow k 0 (k + 7) h hh omega in
+    let t1 : h * 2 ^ 1 < 2 ^ (k + 7) = mul-two-pow-lt-two-pow k 1 (k + 7) h hh omega in
+    let t2 : h * 2 ^ 2 < 2 ^ (k + 7) = mul-two-pow-lt-two-pow k 2 (k + 7) h hh omega in
+    let t7 : h * 2 ^ 7 < 2 ^ (k + 7) = mul-two-pow-lt-two-pow k 7 (k + 7) h hh omega in
+    bit_xor-lt-two-pow (k + 7) _ _ (bit_xor-lt-two-pow (k + 7) _ _ (bit_xor-lt-two-pow (k + 7) _ _ t0 t1) t2) t7
+
+-- A number of up to 255 bits, reduced to 128: the bits from 128 up are folded down, and what that pushes past 127 once more.
+unfoldable pub fold : ℕ → ℕ
+fold c = bit_xor (bit_xor (c % 2 ^ 128) (E (c / 2 ^ 128) % 2 ^ 128)) (E (E (c / 2 ^ 128) / 2 ^ 128))
+
+pub xor-six : (a b c d e f : ℕ) → bit_xor (bit_xor (bit_xor a b) (bit_xor c d)) (bit_xor e f)
+    ≡ bit_xor (bit_xor (bit_xor a c) e) (bit_xor (bit_xor b d) f)
+xor-six a b c d e f = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub fold-xor : (a b : ℕ) → fold (bit_xor a b) ≡ bit_xor (fold a) (fold b)
+unfolding fold
+fold-xor a b =
+    let ea = E (a / 2 ^ 128) in
+    let eb = E (b / 2 ^ 128) in
+    rw (bit_xor-mod-two-pow 128 a b, bit_xor-div-two-pow 128 a b, E-xor (a / 2 ^ 128) (b / 2 ^ 128),
+        bit_xor-mod-two-pow 128 ea eb, bit_xor-div-two-pow 128 ea eb, E-xor (ea / 2 ^ 128) (eb / 2 ^ 128))
+      (xor-six _ _ _ _ _ _)
+
+pub fold-id : (y : ℕ) → y < 2 ^ 128 → fold y ≡ y
+unfolding fold E
+fold-id y h =
+    let e : y / 2 ^ 128 ≡ 0 = omega in
+    rw (e, mod-eq_of_lt h, bit_xor-zero y, bit_xor-zero y) refl
+
+-- One step of multiplication by x, reduced: the number doubles, and what leaves the 128 bits comes back as x^7 + x^2 + x + 1.
+unfoldable pub xt : ℕ → ℕ
+xt a = bit_xor (a * 2 % 2 ^ 128) (E (a / 2 ^ 127))
+
+pub xor-fin : (a b e d f : ℕ) → bit_xor (bit_xor a (bit_xor b e)) (bit_xor d f)
+    ≡ bit_xor (bit_xor (bit_xor a b) d) (bit_xor e f)
+xor-fin a b e d f = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub fd-lhs : (c : ℕ) → fold (c * 2)
+    ≡ bit_xor (bit_xor (c * 2 % 2 ^ 128) (bit_xor (E (c / 2 ^ 128) * 2 % 2 ^ 128) (E (c % 2 ^ 128 / 2 ^ 127))))
+        (bit_xor (E (E (c / 2 ^ 128) / 2 ^ 128) * 2) (E (E (c / 2 ^ 128) % 2 ^ 128 / 2 ^ 127)))
+unfolding fold
+fd-lhs c =
+    let hb2 : c % 2 ^ 128 / 2 ^ 127 < 2 = omega in
+    let u : c * 2 / 2 ^ 128 ≡ c / 2 ^ 128 * 2 + c % 2 ^ 128 / 2 ^ 127 = omega in
+    let t : bit_xor (c / 2 ^ 128 * 2) (c % 2 ^ 128 / 2 ^ 127) ≡ c / 2 ^ 128 * 2 + c % 2 ^ 128 / 2 ^ 127 =
+        mul-two-pow-bit_xor 1 (c / 2 ^ 128) (c % 2 ^ 128 / 2 ^ 127) hb2 in
+    let hb : c * 2 / 2 ^ 128 ≡ bit_xor (c / 2 ^ 128 * 2) (c % 2 ^ 128 / 2 ^ 127) = u ∙ sym t in
+    let hE : E (c * 2 / 2 ^ 128) ≡ bit_xor (E (c / 2 ^ 128) * 2) (E (c % 2 ^ 128 / 2 ^ 127)) =
+        ap E hb ∙ E-xor _ _ ∙ ap (λ v. bit_xor v (E (c % 2 ^ 128 / 2 ^ 127))) (E-double (c / 2 ^ 128)) in
+    let es : E (c % 2 ^ 128 / 2 ^ 127) < 256 = E-small _ hb2 in
+    let eb : E (c % 2 ^ 128 / 2 ^ 127) % 2 ^ 128 ≡ E (c % 2 ^ 128 / 2 ^ 127) = mod-eq_of_lt (omega es) in
+    let hm : E (c * 2 / 2 ^ 128) % 2 ^ 128
+        ≡ bit_xor (E (c / 2 ^ 128) * 2 % 2 ^ 128) (E (c % 2 ^ 128 / 2 ^ 127)) =
+        ap (λ v. v % 2 ^ 128) hE ∙ bit_xor-mod-two-pow 128 _ _
+        ∙ ap (λ v. bit_xor (E (c / 2 ^ 128) * 2 % 2 ^ 128) v) eb in
+    let z : E (c % 2 ^ 128 / 2 ^ 127) / 2 ^ 128 ≡ 0 = omega es in
+    let w : E (c / 2 ^ 128) * 2 / 2 ^ 128
+        ≡ bit_xor (E (c / 2 ^ 128) / 2 ^ 128 * 2) (E (c / 2 ^ 128) % 2 ^ 128 / 2 ^ 127) =
+        let v : E (c / 2 ^ 128) * 2 / 2 ^ 128 ≡ E (c / 2 ^ 128) / 2 ^ 128 * 2 + E (c / 2 ^ 128) % 2 ^ 128 / 2 ^ 127 = omega in
+        v ∙ sym (mul-two-pow-bit_xor 1 (E (c / 2 ^ 128) / 2 ^ 128) (E (c / 2 ^ 128) % 2 ^ 128 / 2 ^ 127) omega) in
+    let hd : E (c * 2 / 2 ^ 128) / 2 ^ 128
+        ≡ bit_xor (E (c / 2 ^ 128) / 2 ^ 128 * 2) (E (c / 2 ^ 128) % 2 ^ 128 / 2 ^ 127) =
+        ap (λ v. v / 2 ^ 128) hE ∙ bit_xor-div-two-pow 128 _ _ ∙ ap₂ bit_xor w z ∙ bit_xor-zero _ in
+    let hF : E (E (c * 2 / 2 ^ 128) / 2 ^ 128)
+        ≡ bit_xor (E (E (c / 2 ^ 128) / 2 ^ 128) * 2) (E (E (c / 2 ^ 128) % 2 ^ 128 / 2 ^ 127)) =
+        ap E hd ∙ E-xor _ _ ∙ ap (λ v. bit_xor v (E (E (c / 2 ^ 128) % 2 ^ 128 / 2 ^ 127))) (E-double _) in
+    rw (hm, hF) refl
+
+pub fd-rhs : (c : ℕ) → c < 2 ^ 254 → xt (fold c)
+    ≡ bit_xor (bit_xor (bit_xor (c * 2 % 2 ^ 128) (E (c / 2 ^ 128) * 2 % 2 ^ 128)) (E (E (c / 2 ^ 128) / 2 ^ 128) * 2))
+        (bit_xor (E (c % 2 ^ 128 / 2 ^ 127)) (E (E (c / 2 ^ 128) % 2 ^ 128 / 2 ^ 127)))
+unfolding xt fold
+fd-rhs c hc =
+    let hH : c / 2 ^ 128 < 2 ^ 126 = omega in
+    let hT : E (c / 2 ^ 128) < 2 ^ (126 + 7) = E-lt (c / 2 ^ 128) 126 hH in
+    let ho : E (c / 2 ^ 128) / 2 ^ 128 < 2 ^ 5 = omega hT in
+    let hEo : E (E (c / 2 ^ 128) / 2 ^ 128) < 2 ^ (5 + 7) = E-lt _ 5 ho in
+    let S1 : bit_xor (bit_xor (c % 2 ^ 128) (E (c / 2 ^ 128) % 2 ^ 128)) (E (E (c / 2 ^ 128) / 2 ^ 128)) * 2
+        ≡ bit_xor (bit_xor (c % 2 ^ 128 * 2) (E (c / 2 ^ 128) % 2 ^ 128 * 2)) (E (E (c / 2 ^ 128) / 2 ^ 128) * 2) =
+        bit_xor-mul-two-pow 1 _ _ ∙ ap (λ v. bit_xor v (E (E (c / 2 ^ 128) / 2 ^ 128) * 2)) (bit_xor-mul-two-pow 1 _ _) in
+    let eq1 : c % 2 ^ 128 * 2 % 2 ^ 128 ≡ c * 2 % 2 ^ 128 = omega in
+    let eq2 : E (c / 2 ^ 128) % 2 ^ 128 * 2 % 2 ^ 128 ≡ E (c / 2 ^ 128) * 2 % 2 ^ 128 = omega in
+    let S2 : bit_xor (bit_xor (c % 2 ^ 128 * 2) (E (c / 2 ^ 128) % 2 ^ 128 * 2)) (E (E (c / 2 ^ 128) / 2 ^ 128) * 2) % 2 ^ 128
+        ≡ bit_xor (bit_xor (c * 2 % 2 ^ 128) (E (c / 2 ^ 128) * 2 % 2 ^ 128)) (E (E (c / 2 ^ 128) / 2 ^ 128) * 2) =
+        bit_xor-mod-two-pow 128 _ _
+        ∙ ap₂ bit_xor (bit_xor-mod-two-pow 128 _ _ ∙ ap₂ bit_xor eq1 eq2) (mod-eq_of_lt (omega hEo)) in
+    let z : E (E (c / 2 ^ 128) / 2 ^ 128) / 2 ^ 127 ≡ 0 = omega hEo in
+    let D2 : bit_xor (bit_xor (c % 2 ^ 128) (E (c / 2 ^ 128) % 2 ^ 128)) (E (E (c / 2 ^ 128) / 2 ^ 128)) / 2 ^ 127
+        ≡ bit_xor (c % 2 ^ 128 / 2 ^ 127) (E (c / 2 ^ 128) % 2 ^ 128 / 2 ^ 127) =
+        bit_xor-div-two-pow 127 _ _ ∙ ap₂ bit_xor (bit_xor-div-two-pow 127 _ _) z ∙ bit_xor-zero _ in
+    rw (S1, S2, D2, E-xor (c % 2 ^ 128 / 2 ^ 127) (E (c / 2 ^ 128) % 2 ^ 128 / 2 ^ 127)) refl
+
+pub fold-double : (c : ℕ) → c < 2 ^ 254 → fold (c * 2) ≡ xt (fold c)
+fold-double c hc =
+    fd-lhs c ∙ xor-fin _ _ _ _ _ ∙ sym (fd-rhs c hc)
+
+-- ---- Section 4: the loop of the specification, with the bits of the factors in the other order.
+
+pub xt-xor : (a b : ℕ) → xt (bit_xor a b) ≡ bit_xor (xt a) (xt b)
+unfolding xt
+xt-xor a b =
+    let m1 : bit_xor a b * 2 ≡ bit_xor (a * 2) (b * 2) = bit_xor-mul-two-pow 1 a b in
+    rw (m1, bit_xor-mod-two-pow 128 (a * 2) (b * 2), bit_xor-div-two-pow 127 a b, E-xor (a / 2 ^ 127) (b / 2 ^ 127))
+      (sym (xor-swap _ _ _ _))
+
+pub xt-zero : xt 0 ≡ 0
+unfolding xt E
+xt-zero = refl
+
+pub xt-pick : (c : Bool) (v : ℕ) → xt (cond c v 0) ≡ cond c (xt v) 0
+xt-pick true v = refl
+xt-pick false v = xt-zero
+
+-- Multiplication of `v` by the bits of `X`, from the lowest: the bit of `X` picks `v`, and the rest is one step of x higher.
+pub Hh : (X V n : ℕ) → ℕ
+Hh X V zero = 0
+Hh X V (suc n) = bit_xor (cond (eqb (X % 2) 1) V 0) (xt (Hh (X / 2) V n))
+
+pub Hh-xt : (Y V n : ℕ) → Hh Y (xt V) n ≡ xt (Hh Y V n)
+unfolding Hh
+Hh-xt Y V zero = sym xt-zero
+Hh-xt Y V (suc n) =
+    ap₂ bit_xor (sym (xt-pick (eqb (Y % 2) 1) V)) (ap xt (Hh-xt (Y / 2) V n)) ∙ sym (xt-xor _ _)
+
+-- The loop of Algorithm 1 with its numbers in the other order: `V` is moved up by one step at each bit of `X`.
+pub mf : (X Z V n : ℕ) → ℕ
+mf X Z V zero = Z
+mf X Z V (suc n) = mf (X / 2) (bit_xor Z (cond (eqb (X % 2) 1) V 0)) (xt V) n
+
+pub mf-Hh : (X Z V n : ℕ) → mf X Z V n ≡ bit_xor Z (Hh X V n)
+unfolding mf Hh
+mf-Hh X Z V zero = sym (bit_xor-zero Z)
+mf-Hh X Z V (suc n) =
+    mf-Hh (X / 2) (bit_xor Z (cond (eqb (X % 2) 1) V 0)) (xt V) n
+    ∙ ap (λ t. bit_xor (bit_xor Z (cond (eqb (X % 2) 1) V 0)) t) (Hh-xt (X / 2) V n)
+    ∙ bit_xor_assoc _ _ _
+
+pub pick-lt : (c : Bool) (y w : ℕ) → y < 2 ^ w → cond c y 0 < 2 ^ w
+pick-lt true y w h = h
+pick-lt false y w h = omega (two-pow-pos w)
+
+pub clm-lt : (x y w n : ℕ) → y < 2 ^ w → clm x y (suc n) < 2 ^ (w + n)
+clm-lt x y w zero h =
+    let e : 2 ^ (w + 0) ≡ 2 ^ w = omega in
+    rw (e, bit_xor-zero (cond (eqb (x % 2) 1) y 0)) (pick-lt (eqb (x % 2) 1) y w h)
+clm-lt x y w (suc n) h =
+    let ih = clm-lt (x / 2) y w n h in
+    let e : 2 ^ (w + suc n) ≡ 2 ^ (w + n) * 2 = grind_qf (pow-suc 2 (w + n)) in
+    let le : 2 ^ w ≤ 2 ^ (w + suc n) = two-pow-le-two-pow w (w + suc n) omega in
+    bit_xor-lt-two-pow (w + suc n) _ _ (omega (pick-lt (eqb (x % 2) 1) y w h, le)) (omega (ih, e))
+
+pub fold-pick : (c : Bool) (v : ℕ) → v < 2 ^ 128 → fold (cond c v 0) ≡ cond c v 0
+fold-pick true v h = fold-id v h
+fold-pick false v h = fold-id 0 omega
+
+pub clm-254 : (x v n : ℕ) → v < 2 ^ 128 → n ≤ 127 → clm x v n < 2 ^ 254
+clm-254 x v zero h hn = omega
+clm-254 x v (suc k) h hn =
+    omega (clm-lt x v 128 k h, two-pow-le-two-pow (128 + k) 254 omega)
+
+-- Algorithm 1 as a sum of bits: the product `fold` of the carry-less product, for up to 128 bits of the first factor.
+pub Hh-fold : (X V n : ℕ) → V < 2 ^ 128 → n ≤ 128 → Hh X V n ≡ fold (clm X V n)
+unfolding Hh
+Hh-fold X V zero h hn = sym (fold-id 0 omega)
+Hh-fold X V (suc n) h hn =
+    ap₂ bit_xor (sym (fold-pick (eqb (X % 2) 1) V h)) (ap xt (Hh-fold (X / 2) V n h omega) ∙ sym (fold-double _ (clm-254 (X / 2) V n h omega)))
+    ∙ sym (fold-xor _ _)
+
+-- ---- Section 5: the bits of a block in the other order.
+
+-- `reverse_low 128`, kept closed: it has a literal for its first argument, and would unfold 128 steps.
+unfoldable pub R : ℕ → ℕ
+R x = reverse_low 128 x
+
+pub R-digit : (x i : ℕ) → test_bit (R x) i ≡ (ltb i 128 && test_bit x (127 - i))
+unfolding R
+R-digit x i = let e : 128 - 1 - i ≡ 127 - i = omega in rw e (reverse_low-digit 128 x i)
+
+pub R-xor : (a b : ℕ) → R (bit_xor a b) ≡ bit_xor (R a) (R b)
+R-xor a b = eq_of_test_bit-eq _ _ λ i. simp (digit_laws, R-digit) grind_qf
+
+pub R-zero : R 0 ≡ 0
+R-zero = eq_of_test_bit-eq _ _ λ i. simp (digit_laws, R-digit) grind_qf
+
+-- The bit that leaves on the right when the number is read the other way round is the top bit of the number.
+pub R-low : (x : ℕ) → x < 2 ^ 128 → R x % 2 ≡ x / 2 ^ 127
+unfolding bf
+R-low x h =
+    let t : test_bit (R x) 0 ≡ test_bit x 127 = R-digit x 0 in
+    let m : x / 2 ^ 127 % 2 ≡ x / 2 ^ 127 = omega in
+    sym (bf-zero (R x)) ∙ ap (λ u. cond u 1 0) t ∙ ap (λ u. cond u 1 0) (test_bit_def x 127)
+    ∙ ap (λ u. cond (eqb u 1) 1 0) m ∙ pick-one _ omega
+
+-- The product of two bits: one number `v` is picked or not by the bit `b`.
+pub R-pick : (z v b : ℕ) → b < 2 → R (bit_xor z (b * v)) ≡ bit_xor (R z) (cond (eqb b 1) (R v) 0)
+R-pick z v zero h =
+    let e : 0 * v ≡ 0 = omega in
+    rw (e, bit_xor-zero z) (sym (bit_xor-zero _))
+R-pick z v (suc zero) h =
+    let e : 1 * v ≡ v = omega in
+    rw e (R-xor z v)
+R-pick z v (suc (suc b)) h = absurd omega
+
+-- Moving the first factor one place to the left, in the numbers of the loop, is moving its reversal one place to the right.
+pub R-shift : (x : ℕ) → R (x * 2 % 2 ^ 128) ≡ R x / 2
+R-shift x = eq_of_test_bit-eq _ _ λ i. simp (digit_laws, R-digit) grind_qf
+
+pub R-lt : (x : ℕ) → R x < 2 ^ 128
+unfolding R
+R-lt x = reverse_low-lt 128 x
+
+pub bf-top : (x : ℕ) → x < 2 ^ 128 → bf x 127 ≡ x / 2 ^ 127
+unfolding bf
+bf-top x h =
+    let m : x / 2 ^ 127 % 2 ≡ x / 2 ^ 127 = omega in
+    ap (λ u. cond u 1 0) (test_bit_def x 127) ∙ ap (λ u. cond (eqb u 1) 1 0) m ∙ pick-one _ omega
+
+-- The top bit of the reversed number is the bit on the right of the number.
+pub R-top : (v : ℕ) → R v / 2 ^ 127 ≡ v % 2
+unfolding bf
+R-top v = sym (bf-top (R v) (R-lt v)) ∙ ap (λ u. cond u 1 0) (R-digit v 127) ∙ bf-zero v
+
+pub R-half : (v : ℕ) → v < 2 ^ 128 → R (v / 2) ≡ R v * 2 % 2 ^ 128
+R-half v h = eq_of_test_bit-eq _ _ λ i. simp (digit_laws, R-digit) (grind_qf (test_bit_of_lt-two-pow 128 v 128 h omega))
+
+-- One step of Algorithm 1 for `v`, read the other way round, is `xt`.
+pub R-step : (v m : ℕ) → v < 2 ^ 128 → v % 2 ≡ m → m < 2
+    → R (bit_xor (v / 2) (m * (0xe1 * 2 ^ 120))) ≡ xt (R v)
+unfolding xt E R
+R-step v zero h hm hlt =
+    let top : reverse_low 128 v / 2 ^ 127 ≡ 0 = R-top v ∙ hm in
+    let e0 : 0 * (0xe1 * 2 ^ 120) ≡ 0 = omega in
+    rw (top, e0, bit_xor-zero (v / 2)) (R-half v h ∙ sym (bit_xor-zero _))
+R-step v (suc zero) h hm hlt =
+    let top : reverse_low 128 v / 2 ^ 127 ≡ 1 = R-top v ∙ hm in
+    rw (top, R-xor (v / 2) (1 * (0xe1 * 2 ^ 120))) (ap₂ bit_xor (R-half v h) refl)
+R-step v (suc (suc m)) h hm hlt = absurd omega
+
+pub R-R : (z : ℕ) → z < 2 ^ 128 → R (R z) ≡ z
+R-R z h = eq_of_test_bit-eq_of_lt 128 _ _ (R-lt (R z)) h λ i hi.
+    simp (digit_laws, R-digit) (grind_qf (R-digit z (127 - i)))
+
+pub pick-prod-lt : (b v k : ℕ) → b < 2 → v < 2 ^ k → b * v < 2 ^ k
+pick-prod-lt zero v k hb hv = omega (two-pow-pos k)
+pick-prod-lt (suc zero) v k hb hv = omega
+pick-prod-lt (suc (suc b)) v k hb hv = absurd omega
+
+-- Algorithm 1 of the specification is the loop `mf` on the numbers read the other way round.
+pub MF : (n x z v : ℕ) → x < 2 ^ 128 → z < 2 ^ 128 → v < 2 ^ 128
+    → mul_from x z v n ≡ R (mf (R x) (R z) (R v) n)
+unfolding mf
+MF zero x z v hx hz hv = sym (R-R z hz)
+MF (suc n) x z v hx hz hv =
+    let hz2 : bit_xor z (x / 2 ^ 127 * v) < 2 ^ 128 =
+        bit_xor-lt-two-pow 128 z _ hz (pick-prod-lt (x / 2 ^ 127) v 128 omega hv) in
+    let hv2 : bit_xor (v / 2) (v % 2 * (0xe1 * 2 ^ 120)) < 2 ^ 128 =
+        bit_xor-lt-two-pow 128 (v / 2) _ omega (pick-prod-lt (v % 2) (0xe1 * 2 ^ 120) 128 omega omega) in
+    let ih = MF n (x * 2 % 2 ^ 128) (bit_xor z (x / 2 ^ 127 * v)) (bit_xor (v / 2) (v % 2 * (0xe1 * 2 ^ 120)))
+        omega hz2 hv2 in
+    let b : x / 2 ^ 127 ≡ R x % 2 = sym (R-low x hx) in
+    rw (ih, R-shift x, R-step v (v % 2) hv refl omega, R-pick z v (x / 2 ^ 127) omega, b) refl
+
+pub mulh-spec : (x y : ℕ) → x < 2 ^ 128 → y < 2 ^ 128 → mulh x y ≡ R (Hh (R x) (R y) 128)
+unfolding mulh
+mulh-spec x y hx hy =
+    MF 128 x 0 y hx omega hy
+    ∙ ap R (ap (λ z. mf (R x) z (R y) 128) R-zero ∙ mf-Hh _ _ _ _ ∙ zero-bit_xor _)
+
+-- ---- Section 6: the four words of the product, and the words of its reduction.
+
+-- The product of two numbers of two words, as the four words `r0` to `r3` of Karatsuba make it, each cut to 64 bits.
+abbrev pub Cw : (r0 r1 r2 r3 : ℕ) → ℕ
+Cw r0 r1 r2 r3 = bit_xor (bit_xor (bit_xor (r0 % 2 ^ 64) (r1 % 2 ^ 64 * 2 ^ 64)) (r2 % 2 ^ 64 * 2 ^ 128)) (r3 % 2 ^ 64 * 2 ^ 192)
+
+pub Cw-low : (r0 r1 r2 r3 : ℕ) → Cw r0 r1 r2 r3 % 2 ^ 128 ≡ bit_xor (r0 % 2 ^ 64) (r1 % 2 ^ 64 * 2 ^ 64)
+Cw-low r0 r1 r2 r3 = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub Cw-high : (r0 r1 r2 r3 : ℕ) → Cw r0 r1 r2 r3 / 2 ^ 128 ≡ bit_xor (r2 % 2 ^ 64) (r3 % 2 ^ 64 * 2 ^ 64)
+Cw-high r0 r1 r2 r3 = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+-- The high half of a product, `h`, as two words, times x^7 + x^2 + x + 1: the low word, the high word, and what leaves.
+pub T-lo : (u v : ℕ) → E (bit_xor (u % 2 ^ 64) (v % 2 ^ 64 * 2 ^ 64)) % 2 ^ 64
+    ≡ bit_xor (bit_xor (bit_xor (u % 2 ^ 64) (u % 2 ^ 64 * 2 ^ 1 % 2 ^ 64)) (u % 2 ^ 64 * 2 ^ 2 % 2 ^ 64)) (u % 2 ^ 64 * 2 ^ 7 % 2 ^ 64)
+unfolding E
+T-lo u v = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub T-mid : (u v : ℕ) → E (bit_xor (u % 2 ^ 64) (v % 2 ^ 64 * 2 ^ 64)) / 2 ^ 64 % 2 ^ 64
+    ≡ bit_xor (bit_xor (bit_xor (v % 2 ^ 64) (bit_or (v % 2 ^ 64 * 2 ^ 1 % 2 ^ 64) (u % 2 ^ 64 / 2 ^ 63)))
+        (bit_or (v % 2 ^ 64 * 2 ^ 2 % 2 ^ 64) (u % 2 ^ 64 / 2 ^ 62))) (bit_or (v % 2 ^ 64 * 2 ^ 7 % 2 ^ 64) (u % 2 ^ 64 / 2 ^ 57))
+unfolding E
+T-mid u v = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub T-top : (u v : ℕ) → E (bit_xor (u % 2 ^ 64) (v % 2 ^ 64 * 2 ^ 64)) / 2 ^ 128
+    ≡ bit_xor (bit_xor (v % 2 ^ 64 / 2 ^ 63) (v % 2 ^ 64 / 2 ^ 62)) (v % 2 ^ 64 / 2 ^ 57)
+unfolding E
+T-top u v = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+-- What leaves the 128 bits when the high half is multiplied by x^7 + x^2 + x + 1: the top bits of `v`, as `over` of the code.
+abbrev pub over : (v : ℕ) → ℕ
+over v = bit_xor (bit_xor (v % 2 ^ 64 / 2 ^ 63) (v % 2 ^ 64 / 2 ^ 62)) (v % 2 ^ 64 / 2 ^ 57)
+
+-- ... and that, folded once more, as `over_folded` of the code.
+abbrev pub overf : (v : ℕ) → ℕ
+overf v = bit_xor (bit_xor (bit_xor (over v) (over v * 2 ^ 1 % 2 ^ 64)) (over v * 2 ^ 2 % 2 ^ 64)) (over v * 2 ^ 7 % 2 ^ 64)
+
+pub OF-lo : (v : ℕ) → E (over v) % 2 ^ 64 ≡ overf v
+unfolding E
+OF-lo v = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub OF-hi : (v : ℕ) → E (over v) / 2 ^ 64 ≡ 0
+unfolding E
+OF-hi v = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub fold-Cw : (r0 r1 r2 r3 : ℕ) → fold (Cw r0 r1 r2 r3)
+    ≡ bit_xor (bit_xor (bit_xor (r0 % 2 ^ 64) (r1 % 2 ^ 64 * 2 ^ 64))
+        (E (bit_xor (r2 % 2 ^ 64) (r3 % 2 ^ 64 * 2 ^ 64)) % 2 ^ 128)) (E (over r3))
+unfolding fold
+fold-Cw r0 r1 r2 r3 =
+    rw (Cw-low r0 r1 r2 r3, Cw-high r0 r1 r2 r3, T-top r2 r3) refl
+
+pub split-lo : (a b t w : ℕ) → bit_xor (bit_xor (bit_xor (a % 2 ^ 64) (b % 2 ^ 64 * 2 ^ 64)) (t % 2 ^ 128)) w % 2 ^ 64
+    ≡ bit_xor (bit_xor (a % 2 ^ 64) (t % 2 ^ 64)) (w % 2 ^ 64)
+split-lo a b t w = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub split-hi : (a b t w : ℕ) → bit_xor (bit_xor (bit_xor (a % 2 ^ 64) (b % 2 ^ 64 * 2 ^ 64)) (t % 2 ^ 128)) w / 2 ^ 64
+    ≡ bit_xor (bit_xor (b % 2 ^ 64) (t / 2 ^ 64 % 2 ^ 64)) (w / 2 ^ 64)
+split-hi a b t w = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+-- The low word of the reduced product, from the four words of the product, in the order of the code.
+pub F-lo : (r0 r1 r2 r3 : ℕ) → fold (Cw r0 r1 r2 r3) % 2 ^ 64
+    ≡ bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (r0 % 2 ^ 64) (r2 % 2 ^ 64)) (r2 % 2 ^ 64 * 2 ^ 1 % 2 ^ 64))
+        (r2 % 2 ^ 64 * 2 ^ 2 % 2 ^ 64)) (r2 % 2 ^ 64 * 2 ^ 7 % 2 ^ 64)) (overf r3)
+F-lo r0 r1 r2 r3 =
+    ap (λ t. t % 2 ^ 64) (fold-Cw r0 r1 r2 r3) ∙ split-lo r0 r1 _ _
+    ∙ ap₂ (λ a b. bit_xor (bit_xor (r0 % 2 ^ 64) a) b) (T-lo r2 r3) (OF-lo r3)
+    ∙ eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub F-hi : (r0 r1 r2 r3 : ℕ) → fold (Cw r0 r1 r2 r3) / 2 ^ 64
+    ≡ bit_xor (bit_xor (bit_xor (bit_xor (r1 % 2 ^ 64) (r3 % 2 ^ 64))
+        (bit_or (r3 % 2 ^ 64 * 2 ^ 1 % 2 ^ 64) (r2 % 2 ^ 64 / 2 ^ 63)))
+        (bit_or (r3 % 2 ^ 64 * 2 ^ 2 % 2 ^ 64) (r2 % 2 ^ 64 / 2 ^ 62)))
+        (bit_or (r3 % 2 ^ 64 * 2 ^ 7 % 2 ^ 64) (r2 % 2 ^ 64 / 2 ^ 57))
+F-hi r0 r1 r2 r3 =
+    ap (λ t. t / 2 ^ 64) (fold-Cw r0 r1 r2 r3) ∙ split-hi r0 r1 _ _
+    ∙ ap₂ (λ a b. bit_xor (bit_xor (r1 % 2 ^ 64) a) b) (T-mid r2 r3) (OF-hi r3)
+    ∙ eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub F-lt : (r0 r1 r2 r3 : ℕ) → fold (Cw r0 r1 r2 r3) < 2 ^ 128
+F-lt r0 r1 r2 r3 =
+    let w : E (over r3) < 2 ^ 64 = omega (OF-hi r3) in
+    let a : bit_xor (r0 % 2 ^ 64) (r1 % 2 ^ 64 * 2 ^ 64) < 2 ^ 128 =
+        bit_xor-lt-two-pow 128 _ _ omega (mul-two-pow-lt-two-pow 64 64 128 (r1 % 2 ^ 64) omega omega) in
+    rw (fold-Cw r0 r1 r2 r3)
+      (bit_xor-lt-two-pow 128 _ _ (bit_xor-lt-two-pow 128 _ _ a omega) omega)
+
+-- ---- Section 7: from words to blocks.
+
+-- `reverse64`, kept closed for the same reason as `R`.
+unfoldable pub Q : ℕ → ℕ
+Q x = reverse_low 64 x
+
+pub Q-digit : (x i : ℕ) → test_bit (Q x) i ≡ (ltb i 64 && test_bit x (63 - i))
+unfolding Q
+Q-digit x i = let e : 64 - 1 - i ≡ 63 - i = omega in rw e (reverse_low-digit 64 x i)
+
+pub Q-lt : (x : ℕ) → Q x < 2 ^ 64
+unfolding Q
+Q-lt x = reverse_low-lt 64 x
+
+pub Q-Q : (x : ℕ) → x < 2 ^ 64 → Q (Q x) ≡ x
+Q-Q x h = eq_of_test_bit-eq_of_lt 64 _ _ (Q-lt (Q x)) h λ i hi.
+    simp (digit_laws, Q-digit) (grind_qf (Q-digit x (63 - i)))
+
+pub Q-reverse64 : (x : ℕ) → reverse64 x ≡ Q x
+unfolding Q
+Q-reverse64 x = refl
+
+-- A number of two words, each cut to 64 bits.
+abbrev pub cw : (l h : ℕ) → ℕ
+cw l h = bit_xor (l % 2 ^ 64) (h % 2 ^ 64 * 2 ^ 64)
+
+pub clm-words : (n : ℕ) → n < 2 ^ 128 → n ≡ cw (n % 2 ^ 64) (n / 2 ^ 64)
+clm-words n h =
+    let hh : n / 2 ^ 64 % 2 ^ 64 ≡ n / 2 ^ 64 = omega in
+    let l : n % 2 ^ 64 % 2 ^ 64 ≡ n % 2 ^ 64 = omega in
+    let t : bit_xor (n / 2 ^ 64 * 2 ^ 64) (n % 2 ^ 64) ≡ n / 2 ^ 64 * 2 ^ 64 + n % 2 ^ 64 =
+        mul-two-pow-bit_xor 64 (n / 2 ^ 64) (n % 2 ^ 64) omega in
+    rw (hh, l, bit_xor_comm (n % 2 ^ 64) (n / 2 ^ 64 * 2 ^ 64), t) omega
+
+pub kar-gen : (l0 h0 l1 h1 l2 h2 : ℕ)
+    → bit_xor (bit_xor (cw l0 h0) (bit_xor (bit_xor (cw l1 h1) (cw l0 h0)) (cw l2 h2) * 2 ^ 64)) (cw l2 h2 * 2 ^ 128)
+      ≡ Cw l0 (bit_xor h0 (bit_xor (bit_xor l1 l0) l2)) (bit_xor l2 (bit_xor (bit_xor h1 h0) h2)) h2
+kar-gen l0 h0 l1 h1 l2 h2 = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub cw-sum : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → cw a b ≡ a + b * 2 ^ 64
+cw-sum a b ha hb =
+    let t : bit_xor (b * 2 ^ 64) a ≡ b * 2 ^ 64 + a = mul-two-pow-bit_xor 64 b a ha in
+    rw (mod-eq_of_lt ha, mod-eq_of_lt hb, bit_xor_comm a (b * 2 ^ 64), t) omega
+
+pub kar-Cw : (a b c d : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+    → clm (a + b * 2 ^ 64) (c + d * 2 ^ 64) 128
+      ≡ Cw (clm_low a c) (bit_xor (clm_high a c) (bit_xor (bit_xor (clm_low (bit_xor a b) (bit_xor c d)) (clm_low a c)) (clm_low b d)))
+          (bit_xor (clm_low b d) (bit_xor (bit_xor (clm_high (bit_xor a b) (bit_xor c d)) (clm_high a c)) (clm_high b d)))
+          (clm_high b d)
+kar-Cw a b c d ha hb hc hd =
+    let hab : bit_xor a b < 2 ^ 64 = bit_xor-lt-two-pow 64 a b ha hb in
+    let hcd : bit_xor c d < 2 ^ 64 = bit_xor-lt-two-pow 64 c d hc hd in
+    let l1 : clm a c 64 < 2 ^ 128 = omega (clm-lt a c 64 63 hc) in
+    let l2 : clm (bit_xor a b) (bit_xor c d) 64 < 2 ^ 128 = omega (clm-lt (bit_xor a b) (bit_xor c d) 64 63 hcd) in
+    let l3 : clm b d 64 < 2 ^ 128 = omega (clm-lt b d 64 63 hd) in
+    let w1 = clm-words (clm a c 64) l1 in
+    let w2 = clm-words (clm (bit_xor a b) (bit_xor c d) 64) l2 in
+    let w3 = clm-words (clm b d 64) l3 in
+    kar a b c d ha hc
+    ∙ ap₂ bit_xor (ap₂ bit_xor w1 (ap (λ t. t * 2 ^ 64) (ap₂ bit_xor (ap₂ bit_xor w2 w1) w3)))
+        (ap (λ t. t * 2 ^ 128) w3)
+    ∙ kar-gen _ _ _ _ _ _
+
+pub R-cw : (a b : ℕ) → R (bit_xor (Q a * 2 ^ 64) (Q b)) ≡ cw a b
+R-cw a b = eq_of_test_bit-eq _ _ λ i. simp (digit_laws, R-digit, Q-digit) grind_qf
+
+pub R-split : (f : ℕ) → R f ≡ bit_xor (Q (f % 2 ^ 64) * 2 ^ 64) (Q (f / 2 ^ 64))
+R-split f = eq_of_test_bit-eq _ _ λ i. simp (digit_laws, R-digit, Q-digit) grind_qf
+
+pub R-block : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → R (Q a * 2 ^ 64 + Q b) ≡ a + b * 2 ^ 64
+R-block a b ha hb =
+    let s : bit_xor (Q a * 2 ^ 64) (Q b) ≡ Q a * 2 ^ 64 + Q b = mul-two-pow-bit_xor 64 (Q a) (Q b) (Q-lt b) in
+    rw (sym s, R-cw a b) (cw-sum a b ha hb)
+
+pub words-of-R : (f : ℕ) → f < 2 ^ 128 → words_of_block (R f) ≡ (f % 2 ^ 64) ∷ (f / 2 ^ 64) ∷ []
+words-of-R f h =
+    let s : bit_xor (Q (f % 2 ^ 64) * 2 ^ 64) (Q (f / 2 ^ 64)) ≡ Q (f % 2 ^ 64) * 2 ^ 64 + Q (f / 2 ^ 64) =
+        mul-two-pow-bit_xor 64 (Q (f % 2 ^ 64)) (Q (f / 2 ^ 64)) (Q-lt _) in
+    let m : R f ≡ Q (f % 2 ^ 64) * 2 ^ 64 + Q (f / 2 ^ 64) = R-split f ∙ s in
+    let q1 = Q-lt (f % 2 ^ 64) in
+    let q2 = Q-lt (f / 2 ^ 64) in
+    let d1 : R f / 2 ^ 64 ≡ Q (f % 2 ^ 64) = omega (m, q1, q2) in
+    let d2 : R f % 2 ^ 64 ≡ Q (f / 2 ^ 64) = omega (m, q1, q2) in
+    rw (Q-reverse64 (R f / 2 ^ 64), Q-reverse64 (R f % 2 ^ 64), d1, d2, Q-Q (f % 2 ^ 64) omega, Q-Q (f / 2 ^ 64) omega) refl
+
+-- The four words of the product of `a + b * 2^64` and `c + d * 2^64` that `mul` forms, and their reduction.
+abbrev pub Cm : (a b c d : ℕ) → ℕ
+Cm a b c d = Cw (clm_low a c) (bit_xor (clm_high a c) (bit_xor (bit_xor (clm_low (bit_xor a b) (bit_xor c d)) (clm_low a c)) (clm_low b d)))
+    (bit_xor (clm_low b d) (bit_xor (bit_xor (clm_high (bit_xor a b) (bit_xor c d)) (clm_high a c)) (clm_high b d)))
+    (clm_high b d)
+
+pub mulh-words : (a b c d : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+    → mulh (Q a * 2 ^ 64 + Q b) (Q c * 2 ^ 64 + Q d) ≡ R (fold (Cm a b c d))
+mulh-words a b c d ha hb hc hd =
+    let hx : Q a * 2 ^ 64 + Q b < 2 ^ 128 = omega (Q-lt a, Q-lt b) in
+    let hy : Q c * 2 ^ 64 + Q d < 2 ^ 128 = omega (Q-lt c, Q-lt d) in
+    let hY : c + d * 2 ^ 64 < 2 ^ 128 = omega in
+    mulh-spec _ _ hx hy
+    ∙ ap R (ap₂ (λ u v. Hh u v 128) (R-block a b ha hb) (R-block c d hc hd)
+        ∙ Hh-fold (a + b * 2 ^ 64) (c + d * 2 ^ 64) 128 hY omega
+        ∙ ap fold (kar-Cw a b c d ha hb hc hd))
+
+pub mul-lo : (p0 p1 q0 q1 s0 s1 ov ovf lo : ℕ) → p0 < 2 ^ 64 → p1 < 2 ^ 64 → q0 < 2 ^ 64 → q1 < 2 ^ 64 → s0 < 2 ^ 64
+    → s1 < 2 ^ 64
+    → ov ≡ bit_xor (bit_xor (s1 / 2 ^ 63) (s1 / 2 ^ 62)) (s1 / 2 ^ 57)
+    → ovf ≡ bit_xor (bit_xor (bit_xor ov (ov * 2 ^ 1 % 2 ^ 64)) (ov * 2 ^ 2 % 2 ^ 64)) (ov * 2 ^ 7 % 2 ^ 64)
+    → lo ≡ bit_xor (bit_xor (bit_xor (bit_xor (bit_xor p0 (bit_xor s0 (bit_xor (bit_xor q1 p1) s1)))
+        (bit_xor s0 (bit_xor (bit_xor q1 p1) s1) * 2 ^ 1 % 2 ^ 64))
+        (bit_xor s0 (bit_xor (bit_xor q1 p1) s1) * 2 ^ 2 % 2 ^ 64))
+        (bit_xor s0 (bit_xor (bit_xor q1 p1) s1) * 2 ^ 7 % 2 ^ 64)) ovf
+    → lo ≡ fold (Cw p0 (bit_xor p1 (bit_xor (bit_xor q0 p0) s0)) (bit_xor s0 (bit_xor (bit_xor q1 p1) s1)) s1) % 2 ^ 64
+mul-lo p0 p1 q0 q1 s0 s1 ov ovf lo hp0 hp1 hq0 hq1 hs0 hs1 hov hovf hlo =
+    let r2 : bit_xor s0 (bit_xor (bit_xor q1 p1) s1) < 2 ^ 64 =
+        bit_xor-lt-two-pow 64 _ _ hs0 (bit_xor-lt-two-pow 64 _ _ (bit_xor-lt-two-pow 64 _ _ hq1 hp1) hs1) in
+    let f = F-lo p0 (bit_xor p1 (bit_xor (bit_xor q0 p0) s0)) (bit_xor s0 (bit_xor (bit_xor q1 p1) s1)) s1 in
+    let e : overf s1 ≡ ovf = rw (mod-eq_of_lt hs1, sym hov, sym hovf) refl in
+    hlo ∙ sym (f ∙ rw (mod-eq_of_lt hp0, mod-eq_of_lt r2, e) refl)
+
+pub mul-hi : (p0 p1 q0 q1 s0 s1 hi : ℕ) → p0 < 2 ^ 64 → p1 < 2 ^ 64 → q0 < 2 ^ 64 → q1 < 2 ^ 64 → s0 < 2 ^ 64
+    → s1 < 2 ^ 64
+    → hi ≡ bit_xor (bit_xor (bit_xor (bit_xor (bit_xor p1 (bit_xor (bit_xor q0 p0) s0)) s1)
+        (bit_or (s1 * 2 ^ 1 % 2 ^ 64) (bit_xor s0 (bit_xor (bit_xor q1 p1) s1) / 2 ^ 63)))
+        (bit_or (s1 * 2 ^ 2 % 2 ^ 64) (bit_xor s0 (bit_xor (bit_xor q1 p1) s1) / 2 ^ 62)))
+        (bit_or (s1 * 2 ^ 7 % 2 ^ 64) (bit_xor s0 (bit_xor (bit_xor q1 p1) s1) / 2 ^ 57))
+    → hi ≡ fold (Cw p0 (bit_xor p1 (bit_xor (bit_xor q0 p0) s0)) (bit_xor s0 (bit_xor (bit_xor q1 p1) s1)) s1) / 2 ^ 64
+mul-hi p0 p1 q0 q1 s0 s1 hi hp0 hp1 hq0 hq1 hs0 hs1 hhi =
+    let r1 : bit_xor p1 (bit_xor (bit_xor q0 p0) s0) < 2 ^ 64 =
+        bit_xor-lt-two-pow 64 _ _ hp1 (bit_xor-lt-two-pow 64 _ _ (bit_xor-lt-two-pow 64 _ _ hq0 hp0) hs0) in
+    let r2 : bit_xor s0 (bit_xor (bit_xor q1 p1) s1) < 2 ^ 64 =
+        bit_xor-lt-two-pow 64 _ _ hs0 (bit_xor-lt-two-pow 64 _ _ (bit_xor-lt-two-pow 64 _ _ hq1 hp1) hs1) in
+    let f = F-hi p0 (bit_xor p1 (bit_xor (bit_xor q0 p0) s0)) (bit_xor s0 (bit_xor (bit_xor q1 p1) s1)) s1 in
+    hhi ∙ sym (f ∙ rw (mod-eq_of_lt r1, mod-eq_of_lt r2, mod-eq_of_lt hs1) refl)
+
+pub bw : (a b : ℕ) → block_of_words (a ∷ b ∷ []) ≡ Q a * 2 ^ 64 + Q b
+bw a b = ap₂ (λ u v. u * 2 ^ 64 + v) (Q-reverse64 a) (Q-reverse64 b)
+
+pub mul-final : (a b c d : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+    → words_of_block (mulh (Q a * 2 ^ 64 + Q b) (Q c * 2 ^ 64 + Q d))
+      ≡ (fold (Cm a b c d) % 2 ^ 64) ∷ (fold (Cm a b c d) / 2 ^ 64) ∷ []
+mul-final a b c d ha hb hc hd =
+    ap words_of_block (mulh-words a b c d ha hb hc hd) ∙ words-of-R _ (F-lt _ _ _ _)
+
+-- ---- Section 8: reading the items of the two blocks, and the whole of `mul`.
+
+pub unwrap : Option ℕ → ℕ
+unwrap None = 0
+unwrap (Some v) = v
+
+pub get_or-unwrap : (l : List ℕ) (i : ℕ) → get_or l i 0 ≡ unwrap (get_elem? l i)
+unfolding unwrap
+get_or-unwrap [] i = refl
+get_or-unwrap (x ∷ xs) zero = refl
+get_or-unwrap (x ∷ xs) (suc i) = get_or-unwrap xs i
+
+pub isitem : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ Some v → get_or l i 0 ≡ v
+unfolding unwrap
+isitem l i v h = get_or-unwrap l i ∙ ap unwrap h
+
+-- The words of the product, reduced, as a function of the six words that the three calls of `clmul` return.
+abbrev pub CwOf : (p0 p1 q0 q1 s0 s1 : ℕ) → ℕ
+CwOf p0 p1 q0 q1 s0 s1 = fold (Cw p0 (bit_xor p1 (bit_xor (bit_xor q0 p0) s0)) (bit_xor s0 (bit_xor (bit_xor q1 p1) s1)) s1)
+
+pub CwOf-congr : (p0 p1 q0 q1 s0 s1 P0 P1 Q0 Q1 S0 S1 : ℕ) → p0 ≡ P0 → p1 ≡ P1 → q0 ≡ Q0 → q1 ≡ Q1 → s0 ≡ S0 → s1 ≡ S1
+    → CwOf p0 p1 q0 q1 s0 s1 ≡ CwOf P0 P1 Q0 Q1 S0 S1
+CwOf-congr p0 p1 q0 q1 s0 s1 P0 P1 Q0 Q1 S0 S1 e0 e1 e2 e3 e4 e5 = rw (e0, e1, e2, e3, e4, e5) refl

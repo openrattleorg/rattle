@@ -1,0 +1,56 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::Error;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+pub(super) struct Browser(Option<Receiver<bool>>);
+
+impl Browser {
+    pub(super) fn start(address: &str) -> Result<Browser, Error> {
+        Self::start_with(address, foreign::browser::open_https)
+    }
+
+    fn start_with(address: &str, open: impl FnOnce(&str) -> bool + Send + 'static) -> Result<Browser, Error> {
+        let address = address.to_owned();
+        let (send, receive) = mpsc::channel();
+        // Keep the loopback attempt responsive while the shell hands the URL to the browser on a fresh COM thread.
+        std::thread::Builder::new().spawn(move || {
+            let _ = send.send(open(&address));
+        }).map_err(|_| Error::Browser)?;
+        Ok(Browser(Some(receive)))
+    }
+
+    pub(super) fn poll(&mut self) -> Result<(), Error> {
+        let Some(receive) = &self.0 else { return Ok(()) };
+        match receive.try_recv() {
+            Ok(true) => self.0 = None,
+            Err(TryRecvError::Empty) => (),
+            Ok(false) | Err(TryRecvError::Disconnected) => return Err(Error::Browser),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_launcher_gets_one_https_argument_and_reports_failure() {
+        const URL: &str = "https://login.example/authorize?client_id=abc&state=xyz";
+        let mut browser = Browser::start_with(URL, |address| {
+            assert_eq!(address, URL);
+            false
+        }).unwrap();
+        let receive = browser.0.take().unwrap();
+        assert_eq!(receive.recv_timeout(Duration::from_secs(20)), Ok(false));
+        let (send, receive) = mpsc::channel();
+        send.send(false).unwrap();
+        browser.0 = Some(receive);
+        assert_eq!(browser.poll(), Err(Error::Browser));
+    }
+}

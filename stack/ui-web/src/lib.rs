@@ -22,8 +22,12 @@ pub mod hydration;
 pub mod js;
 pub mod languages;
 pub mod lazy;
+pub mod media;
 pub mod notify;
+pub mod opened;
+pub mod passkey;
 pub mod print;
+pub mod safe_area;
 pub mod script;
 pub mod share;
 #[cfg(not(target_arch = "wasm32"))]
@@ -164,7 +168,7 @@ fn is_tick(mut input: &[u8]) -> bool {
 
 /// The first frame kind of the standard events that are not in `DELIVERED`:
 /// `TYPED + n` is `ui_state::events::names()[n]`. Its payload is that
-/// event's numbers and texts (`typed.rs`).
+/// event's numbers and texts (`typed.rt`).
 pub const TYPED: u32 = 5;
 
 fn steps(input: &mut &[u8]) -> Option<Vec<usize>> {

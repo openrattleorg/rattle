@@ -1,0 +1,229 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Ordered parallel operations on a borrowed slice.
+
+use std::cmp::Ordering;
+use std::lang::rust::native::sync::Mutex;
+use std::ops::Range;
+use std::thread;
+
+/// The most workers to start and the number of input items to take at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parallel {
+    workers: usize,
+    chunk_size: usize,
+}
+
+impl Parallel {
+    /// Both sizes must be nonzero. A call never starts more workers than it has chunks.
+    pub fn new(workers: usize, chunk_size: usize) -> Option<Parallel> {
+        if workers == 0 || chunk_size == 0 {
+            return None;
+        }
+        Some(Parallel { workers, chunk_size })
+    }
+
+    /// Apply `f` to the items and return the results in input order. Calls to `f` may overlap.
+    pub fn map<T: Sync, U: Send, F: Fn(&T) -> U + Sync>(&self, items: &[T], f: F) -> Vec<U> {
+        self.collect(items, &|chunk: &[T]| chunk.iter().map(&f).collect())
+    }
+
+    /// Keep a copy of each item that `keep` accepts, in input order.
+    pub fn filter<T: Clone + Send + Sync, F: Fn(&T) -> bool + Sync>(&self, items: &[T], keep: F) -> Vec<T> {
+        self.collect(items, &|chunk: &[T]| chunk.iter().filter(|item: &&T| keep(*item)).cloned().collect())
+    }
+
+    /// Add signed integers in input order, returning `None` if any prefix
+    /// does not fit in an `i64`. An empty slice sums to zero.
+    pub fn checked_sum(&self, items: &[i64]) -> Option<i64> {
+        self.checked_sum_by(items, |item| *item)
+    }
+
+    /// Like `checked_sum`, after mapping each item to an `i64`.
+    /// Mapping can overlap and is not short-circuited by a sum overflow.
+    pub fn checked_sum_by<T: Sync, F: Fn(&T) -> i64 + Sync>(&self, items: &[T], value: F) -> Option<i64> {
+        self.collect_with(
+            items,
+            &|chunk: &[T]| Sum::of(chunk, &value),
+            |part| part.add_to(0),
+            |ordered| {
+                let mut total = 0;
+                for sum in ordered {
+                    total = sum.add_to(total)?;
+                }
+                Some(total)
+            },
+        )
+    }
+
+    /// Return a stably sorted copy, leaving the input slice unchanged.
+    pub fn sort<T: Clone + Ord + Send + Sync>(&self, items: &[T]) -> Vec<T> {
+        self.sort_by(items, |left, right| left.cmp(right))
+    }
+
+    /// Return a sorted copy using a total ordering. Equal items keep their input order.
+    /// Comparisons within chunks may overlap; the caller merges the sorted chunks.
+    pub fn sort_by<T, F>(&self, items: &[T], compare: F) -> Vec<T>
+    where
+        T: Clone + Send + Sync,
+        F: Fn(&T, &T) -> Ordering + Sync,
+    {
+        self.collect_with(items, &|chunk: &[T]| {
+            let mut sorted = chunk.to_vec();
+            sorted.sort_by(&compare);
+            sorted
+        }, |part| part, |parts| merge_parts(parts, &compare))
+    }
+
+    /// Run `work` on the chunks and collect its results in slice order.
+    fn collect<T: Sync, U: Send, F: Fn(&[T]) -> Vec<U> + Sync>(&self, items: &[T], work: &F) -> Vec<U> {
+        self.collect_with(items, work, |part| part, |ordered| {
+            let mut output = Vec::new();
+            for part in ordered {
+                output.extend(part);
+            }
+            output
+        })
+    }
+
+    /// Combine the worker results in slice order. The single-worker case needs no join.
+    fn collect_with<T, U, R, F, S, G>(&self, items: &[T], work: &F, single: S, combine: G) -> R
+    where
+        T: Sync,
+        U: Send,
+        F: Fn(&[T]) -> U + Sync,
+        S: FnOnce(U) -> R,
+        G: FnOnce(Vec<U>) -> R,
+    {
+        let count = items.len().div_ceil(self.chunk_size);
+        if count == 0 {
+            return combine(Vec::new());
+        }
+        let workers = self.workers.min(count);
+        if workers == 1 {
+            return single(work(items));
+        }
+
+        // Give each worker a consecutive span, sharing out any extra chunks first.
+        let each = count / workers;
+        let extra = count % workers;
+        let queues: Vec<_> = (0..workers).map(|worker| {
+            let start = worker * each + worker.min(extra);
+            let end = start + each + usize::from(worker < extra);
+            Mutex::new(start..end)
+        }).collect();
+        let chunk_size = self.chunk_size;
+        let ordered = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let queues = &queues;
+            for worker in 0..workers {
+                handles.push(scope.spawn(move || {
+                    let mut parts = Vec::new();
+                    while let Some(index) = take(queues, worker) {
+                        let start = index * chunk_size;
+                        let len = chunk_size.min(items.len() - start);
+                        parts.push((index, work(&items[start..start + len])));
+                    }
+                    parts
+                }));
+            }
+
+            let mut ordered: Vec<Option<U>> = (0..count).map(|_| None).collect();
+            for handle in handles {
+                for (index, part) in handle.join().expect("a parallel worker panicked") {
+                    ordered[index] = Some(part);
+                }
+            }
+            ordered.into_iter().map(|part| part.expect("each chunk was taken once")).collect()
+        });
+        combine(ordered)
+    }
+}
+
+/// A chunk's total and the extremes of its partial sums, including zero.
+struct Sum {
+    total: i128,
+    least: i128,
+    most: i128,
+}
+
+impl Sum {
+    /// Sum the values and record the least and greatest prefix sums, including zero.
+    fn of<T, F: Fn(&T) -> i64>(items: &[T], value: &F) -> Sum {
+        let mut sum = Sum { total: 0, least: 0, most: 0 };
+        // At most 2^64 - 1 items, each of magnitude at most 2^63:
+        // every exact partial sum fits in a signed 128-bit integer.
+        for item in items {
+            sum.total += value(item) as i128;
+            sum.least = sum.least.min(sum.total);
+            sum.most = sum.most.max(sum.total);
+        }
+        sum
+    }
+
+    /// Add this chunk if every prefix stays in the signed 64-bit range.
+    fn add_to(&self, before: i64) -> Option<i64> {
+        let before = before as i128;
+        // Shift the whole chunk's prefix range by the preceding chunks' sum.
+        // Checking both ends detects even overflow that a later value cancels.
+        if before + self.least < i64::MIN as i128 || before + self.most > i64::MAX as i128 {
+            return None;
+        }
+        Some((before + self.total) as i64)
+    }
+}
+
+/// Merge adjacent runs in rounds so each item moves at most once per round.
+fn merge_parts<T, F: Fn(&T, &T) -> Ordering>(mut parts: Vec<Vec<T>>, compare: &F) -> Vec<T> {
+    while parts.len() > 1 {
+        let mut next = Vec::with_capacity(parts.len().div_ceil(2));
+        let mut pairs = parts.into_iter();
+        while let Some(left) = pairs.next() {
+            if let Some(right) = pairs.next() {
+                next.push(merge_sorted(left, right, compare));
+            } else {
+                next.push(left);
+            }
+        }
+        parts = next;
+    }
+    parts.pop().unwrap_or_default()
+}
+
+/// Move two sorted runs into one, keeping the left run first on equal keys.
+fn merge_sorted<T, F: Fn(&T, &T) -> Ordering>(left: Vec<T>, right: Vec<T>, compare: &F) -> Vec<T> {
+    let mut output = Vec::with_capacity(left.len() + right.len());
+    let mut left = left.into_iter().peekable();
+    let mut right = right.into_iter().peekable();
+    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+        // Equal keys in the left run came from earlier in the input.
+        if compare(a, b) == Ordering::Greater {
+            output.push(right.next().unwrap());
+        } else {
+            output.push(left.next().unwrap());
+        }
+    }
+    output.extend(left);
+    output.extend(right);
+    output
+}
+
+/// Take the next index from this worker's range, or the last from a peer's range.
+/// No two queues are locked at once, and no lock is held while a callback runs.
+fn take(queues: &[Mutex<Range<usize>>], worker: usize) -> Option<usize> {
+    if let Some(index) = queues[worker].lock().next() {
+        return Some(index);
+    }
+    for queue in queues[worker + 1..].iter().chain(queues[..worker].iter()) {
+        if let Some(index) = queue.lock().next_back() {
+            return Some(index);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

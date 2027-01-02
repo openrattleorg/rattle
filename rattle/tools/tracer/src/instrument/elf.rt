@@ -102,10 +102,18 @@ impl Executable {
         if section_named(file, ".symtab").is_none() {
             return Err("has no symbols");
         }
-        Executable::read_tables(file).ok_or("is damaged")
+        Executable::read_tables(file, true).ok_or("is damaged")
     }
 
-    fn read_tables(file: &[u8]) -> Option<Executable> {
+    /// As `parse`, but it finds no functions, so the file needs neither symbols nor a known section.
+    pub fn parse_any(file: &[u8]) -> Result<Executable, &'static str> {
+        if !file.starts_with(&MAGIC) || number(file, MACHINE, 2) != Some(X86_64) {
+            return Err("isn't an executable for x86-64");
+        }
+        Executable::read_tables(file, false).ok_or("is damaged")
+    }
+
+    fn read_tables(file: &[u8], finds_functions: bool) -> Option<Executable> {
         let (start, count) = (number(file, SEGMENTS, 8)?, number(file, SEGMENT_COUNT, 2)?);
         let segments = file.get(start..start + count * SEGMENT_BYTES)?.to_vec();
         let mut end = 0;
@@ -119,7 +127,7 @@ impl Executable {
         }
         Some(Executable {
             entry: number(file, ENTRY, 8)?,
-            functions: functions(file)?,
+            functions: if finds_functions { functions(file)? } else { Vec::new() },
             end: round_up(end, PAGE_BYTES),
             segments,
         })

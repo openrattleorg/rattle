@@ -10,7 +10,11 @@
 //! `.debug_line`, which one compile unit in `.debug_info` points to. That unit spans all of `.text`, and
 //! has the functions with their types (`entries.rt`).
 //!
-//! This runs on the file that `elf::write` wrote. It fills in the three headers that `write` left
+//! `.debug_frame` says how to unwind from each function that the baseline generator wrote, since it
+//! saves `rbp` in a way that a debugger doesn't guess. Other code gets no entry, so a debugger is told
+//! nothing wrong about it.
+//!
+//! This runs on the file that `elf::write` wrote. It fills in the four headers that `write` left
 //! empty, writes `.shstrtab` again with their names, and puts the new sections after the header
 //! table. The table keeps its size and its place, so the bytes before it stay as they were, the
 //! first page and every segment included, and so does the build id.
@@ -27,7 +31,7 @@ use object::Run;
 use std::collections::HashMap;
 
 /// The names of the sections, in the order of their headers.
-const NAMES: [&str; 3] = [".debug_abbrev", ".debug_info", ".debug_line"];
+const NAMES: [&str; 4] = [".debug_abbrev", ".debug_info", ".debug_line", ".debug_frame"];
 
 /// From `minimum_instruction_length` to `standard_opcode_lengths`, with a `line_base` of -5.
 const LINE_PARAMETERS: [u8; 18] = [1, 1, 1, 0xfb, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1];
@@ -53,6 +57,46 @@ const DW_LNCT_DIRECTORY_INDEX: u8 = 2;
 const DW_FORM_STRING: u8 = 0x08;
 
 const DW_FORM_UDATA: u8 = 0x0f;
+
+const DW_CFA_ADVANCE_LOC: u8 = 0x40;
+
+/// `DW_CFA_offset` for `rbp` (register 6) and for the return address (column 16), and
+/// `DW_CFA_restore` for `rbp`.
+const DW_CFA_OFFSET_RBP: u8 = 0x86;
+
+const DW_CFA_OFFSET_RA: u8 = 0x90;
+
+const DW_CFA_RESTORE_RBP: u8 = 0xc6;
+
+const DW_CFA_REMEMBER_STATE: u8 = 0x0a;
+
+const DW_CFA_RESTORE_STATE: u8 = 0x0b;
+
+const DW_CFA_DEF_CFA_REGISTER: u8 = 0x0d;
+
+const DW_CFA_DEF_CFA_OFFSET: u8 = 0x0e;
+
+/// The registers' numbers in DWARF: `rbp` is 6 and `rsp` is 7.
+const RBP: u8 = 6;
+
+const RSP: u8 = 7;
+
+/// What the baseline generator writes first in a function: `lea -8(%rsp),%rsp`,
+/// `mov %rbp,(%rsp)` and `lea (%rsp),%rbp`. It saves the frame pointer without a `push`, so a
+/// debugger's guess at the prologue fails, and this says what happened.
+const PROLOGUE: [u8; 13] = [
+    0x48, 0x8d, 0x64, 0x24, 0xf8, 0x48, 0x89, 0x2c, 0x24, 0x48, 0x8d, 0x2c, 0x24,
+];
+
+/// Where `PROLOGUE` has moved the stack pointer, and where it has saved `rbp`.
+const AFTER_LEA: usize = 5;
+
+const AFTER_SAVE: usize = 9;
+
+/// What it writes before a `ret`: `lea 0(%rbp),%rsp`, `mov (%rsp),%rbp`, `lea 8(%rsp),%rsp`, `ret`.
+const EPILOGUE: [u8; 14] = [
+    0x48, 0x8d, 0x65, 0x00, 0x48, 0x8b, 0x2c, 0x24, 0x48, 0x8d, 0x64, 0x24, 0x08, 0xc3,
+];
 
 /// Where a section is in the file, and in memory if it is loaded.
 #[derive(Clone, Copy)]
@@ -93,19 +137,21 @@ pub fn with_lines(file: Rope, info: &DebugInfo, directory: &str) -> Option<Rope>
     let files = files_of(&found, &info.functions);
     let lines = line_table(&found, &info.functions, &files, directory)?;
     let unit = debug_entries(&found, info, &files, directory, text)?;
+    let frames = frame_table(&file, &symbols, index_of(Section::Text), text)?;
 
     // The new sections follow the table, in the order of their headers, and then their names.
     let abbreviations_at = file.len();
     let unit_at = abbreviations_at.checked_add(ABBREVIATIONS.len())?;
     let lines_at = unit_at.checked_add(unit.len())?;
-    let names_at = lines_at.checked_add(lines.len())?;
+    let frames_at = lines_at.checked_add(lines.len())?;
+    let names_at = frames_at.checked_add(frames.len())?;
     let mut new_names = section_names;
     let mut tail = table
         .get(..usize::from(SHSTRTAB_INDEX) * SECTION_BYTES as usize)?
         .to_vec();
     let shstrtab_name = u32::try_from(number(&table, usize::from(SHSTRTAB_INDEX) * 64, 4)?).ok()?;
     let mut headers = Vec::new();
-    let sizes = [ABBREVIATIONS.len(), unit.len(), lines.len()];
+    let sizes = [ABBREVIATIONS.len(), unit.len(), lines.len(), frames.len()];
     let mut at = abbreviations_at;
     for index in 0..NAMES.len() {
         let (size, name) = (*sizes.get(index)?, *NAMES.get(index)?);
@@ -126,11 +172,145 @@ pub fn with_lines(file: Rope, info: &DebugInfo, directory: &str) -> Option<Rope>
     tail.extend_from_slice(&ABBREVIATIONS);
     tail.extend_from_slice(&unit);
     tail.extend_from_slice(&lines);
+    tail.extend_from_slice(&frames);
     tail.append(&mut new_names);
 
     let mut runs = runs_before(file, table_at);
     runs.push(Run::new(tail, 0));
     Rope::from_runs(runs)
+}
+
+/// `.debug_frame`: how to find the caller's frame from each function of `.text` that begins with
+/// `PROLOGUE`, so that a debugger can unwind from any point of it. Such a function begins with the
+/// stack pointer at the return address, saves `rbp` and takes it as the frame's base, and each
+/// `EPILOGUE` takes that back.
+fn frame_table(file: &Rope, symbols: &[u8], text_index: u16, text: Header) -> Option<Vec<u8>> {
+    let mut functions = Vec::new();
+    for entry in symbols.chunks(SYMBOL_BYTES as usize) {
+        if let Some(it) = text_function(entry, text_index) {
+            functions.push(it);
+        }
+    }
+    functions.sort_unstable();
+
+    // The common entry: the return address is at the stack pointer, which is the frame's base.
+    let mut section = Vec::new();
+    let mut common = vec![4, 0, 8, 0, 1, 0x78, 16, 0x0c, RSP, 8, DW_CFA_OFFSET_RA, 1];
+    common.resize(common.len().saturating_add(4), 0);
+    put_u32s(&mut section, &[u32::try_from(common.len().checked_add(4)?).ok()?, u32::MAX]);
+    section.append(&mut common);
+
+    // Of two functions that overlap, the first stays.
+    let code = read(file, text.offset, text.size)?;
+    let mut end = 0u64;
+    for (address, size) in functions {
+        if end <= address {
+            end = address.saturating_add(size);
+            if let Some(mut entry) = frame_entry(&code, text, address, size) {
+                section.append(&mut entry);
+            }
+        }
+    }
+    Some(section)
+}
+
+/// A function in `.text`: its address and its size.
+fn text_function(entry: &[u8], text_index: u16) -> Option<(u64, u64)> {
+    let (info, home, size) = (
+        number(entry, 4, 1)?,
+        number(entry, 6, 2)?,
+        number(entry, 16, 8)?,
+    );
+    if info % 16 != STT_FUNC as usize || home != usize::from(text_index) || size == 0 {
+        return None;
+    }
+    Some((number(entry, 8, 8)? as u64, size as u64))
+}
+
+/// The entry of one function: its length, a pointer to the common entry, its range and its steps.
+/// Gives `None` for one that doesn't begin with `PROLOGUE`.
+fn frame_entry(code: &[u8], text: Header, address: u64, size: u64) -> Option<Vec<u8>> {
+    let from = usize::try_from(address.checked_sub(text.address)?).ok()?;
+    let body = code.get(from..from.checked_add(usize::try_from(size).ok()?)?)?;
+    if !body.starts_with(&PROLOGUE) {
+        return None;
+    }
+    let mut entry = Vec::new();
+    put_u32s(&mut entry, &[0]);
+    put_u64s(&mut entry, &[address, size]);
+    put_frame_steps(&mut entry, body);
+    let padding = entry.len().wrapping_add(4).wrapping_neg() % 8;
+    entry.append(&mut vec![0; padding]);
+
+    let mut out = Vec::new();
+    put_u32s(&mut out, &[u32::try_from(entry.len()).ok()?]);
+    out.append(&mut entry);
+    Some(out)
+}
+
+/// The steps of a function that begins with `PROLOGUE`.
+fn put_frame_steps(out: &mut Vec<u8>, body: &[u8]) {
+    let mut at = 0usize;
+    put_advance(out, &mut at, AFTER_LEA);
+    out.extend_from_slice(&[DW_CFA_DEF_CFA_OFFSET, 16]);
+    put_advance(out, &mut at, AFTER_SAVE);
+    out.extend_from_slice(&[DW_CFA_OFFSET_RBP, 2]);
+    put_advance(out, &mut at, PROLOGUE.len());
+    out.extend_from_slice(&[DW_CFA_DEF_CFA_REGISTER, RBP]);
+
+    let mut resume = PROLOGUE.len();
+    for from in PROLOGUE.len()..body.len() {
+        if from >= resume && is_epilogue(body, from) {
+            put_epilogue(out, &mut at, from);
+            resume = from.saturating_add(EPILOGUE.len());
+        }
+    }
+}
+
+/// Whether the end of a frame, the bytes of `EPILOGUE`, begins at `from`.
+fn is_epilogue(body: &[u8], from: usize) -> bool {
+    match body.get(from..) {
+        Some(rest) => rest.starts_with(&EPILOGUE),
+        None => false,
+    }
+}
+
+/// The steps for an `EPILOGUE` that begins at `from`: the stack pointer is the base again, `rbp` is
+/// the caller's, and at the `ret` the frame is just the return address. What follows is as before.
+fn put_epilogue(out: &mut Vec<u8>, at: &mut usize, from: usize) {
+    put_advance(out, at, from);
+    out.push(DW_CFA_REMEMBER_STATE);
+    put_advance(out, at, from.saturating_add(4));
+    out.extend_from_slice(&[DW_CFA_DEF_CFA_REGISTER, RSP]);
+    put_advance(out, at, from.saturating_add(8));
+    out.push(DW_CFA_RESTORE_RBP);
+    put_advance(out, at, from.saturating_add(13));
+    out.extend_from_slice(&[DW_CFA_DEF_CFA_OFFSET, 8]);
+    put_advance(out, at, from.saturating_add(14));
+    out.push(DW_CFA_RESTORE_STATE);
+}
+
+/// Moves the location that the steps describe from `at` to `to`.
+fn put_advance(out: &mut Vec<u8>, at: &mut usize, to: usize) {
+    let delta = to.saturating_sub(*at);
+    *at = to;
+    if delta == 0 {
+        return;
+    }
+    if delta < 64 {
+        out.push(DW_CFA_ADVANCE_LOC | delta as u8);
+    } else if delta < 256 {
+        out.extend_from_slice(&[2, delta as u8]);
+    } else if delta < 65536 {
+        out.push(3);
+        put_u16s(out, &[delta as u16]);
+    } else {
+        out.push(4);
+        match u32::try_from(delta) {
+            Ok(wide) => put_u32s(out, &[wide]),
+            Err(_) => put_u32s(out, &[u32::MAX]),
+        }
+    }
 }
 
 /// A section that isn't loaded.

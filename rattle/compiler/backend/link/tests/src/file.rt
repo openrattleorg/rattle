@@ -12,7 +12,7 @@ use debug_info::{
     DebugInfo, Encoding, Enum, Field, Function, Shape, Signature, Struct, Tag, Type, Variant,
 };
 use link::elf::lines::with_lines;
-use object::{Contents, Data, Declaration, Definition, Object, Rope, Run, Symbol};
+use object::{Code, Contents, Data, Declaration, Definition, Object, Rope, Run, Symbol};
 
 const BUILD_ID: usize = 1;
 
@@ -145,10 +145,11 @@ const SECTIONS: &str = "
 .shstrtab           3 0      0   5112     88 0 0    1  0
                     0 0      0      0      0 0 0    0  0
                     0 0      0      0      0 0 0    0  0
+                    0 0      0      0      0 0 0    0  0
                     0 0      0      0      0 0 0    0  0";
 
-/// The columns are the type, flags, address, offset, size, link, info, alignment and entry size. The last three
-/// headers are empty, for a debug build's line tables.
+/// The columns are the type, flags, address, offset, size, link, info, alignment and entry size. The last four
+/// headers are empty, for a debug build's line tables and frame table.
 #[test]
 fn the_sections_are_as_listed() {
     let file = executable("constant", 7);
@@ -289,12 +290,13 @@ fn line_tables_follow_the_header_table() {
     let table = number(&plain, 40, 8);
     assert!(with.get(..table) == plain.get(..table));
     assert!(with.len() > plain.len());
-    assert_eq!(number(&with, 60, 2), 19);
+    assert_eq!(number(&with, 60, 2), 20);
 
     for (index, name) in [
         (16, ".debug_abbrev"),
         (17, ".debug_info"),
         (18, ".debug_line"),
+        (19, ".debug_frame"),
     ] {
         assert_eq!(section_name(&with, index), name);
         assert_eq!(section_name(&plain, index), "");
@@ -306,6 +308,34 @@ fn line_tables_follow_the_header_table() {
     let rows = section(&with, 18);
     let start = [0, 9, 2, 0, 0x30, 0, 0, 0, 0, 0, 0];
     assert!((0..rows.len()).any(|at| rows.get(at..at + start.len()) == Some(&start[..])));
+
+    // The frame table is the common entry alone, since no function here saves `rbp`.
+    let frames = section(&with, 19);
+    assert_eq!(frames.len(), 24);
+    assert_eq!(frames.get(..8), Some(&[20, 0, 0, 0, 0xff, 0xff, 0xff, 0xff][..]));
+}
+
+/// A function that begins as the baseline generator begins one gets an entry, which follows its
+/// prologue and its epilogue.
+#[test]
+fn a_framed_function_has_a_frame_entry() {
+    let code = vec![
+        0x48, 0x8d, 0x64, 0x24, 0xf8, 0x48, 0x89, 0x2c, 0x24, 0x48, 0x8d, 0x2c, 0x24, 0x48, 0x8d,
+        0x65, 0x00, 0x48, 0x8b, 0x2c, 0x24, 0x48, 0x8d, 0x64, 0x24, 0x08, 0xc3,
+    ];
+    let framed = define("function", Contents::Code(Code::new(code, Vec::new())));
+    let plain = link_on(1, vec![object_of(vec![framed])]).expect("the program links");
+    let with = with_line_tables(&plain).expect("the linker wrote the file");
+
+    // The steps come after the common entry, the entry's length, the common entry's offset, the
+    // function's address and its size.
+    let frames = section(&with, 19);
+    let steps = [
+        0x45, 0x0e, 16, 0x44, 0x86, 2, 0x44, 0x0d, 6, 0x0a, 0x44, 0x0d, 7, 0x44, 0xc6, 0x45, 0x0e,
+        8, 0x41, 0x0b,
+    ];
+    assert_eq!(frames.get(28..32), Some(&[0, 0, 0, 0][..]));
+    assert_eq!(frames.get(48..68), Some(&steps[..]));
 }
 
 #[test]

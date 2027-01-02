@@ -237,6 +237,8 @@ const NOT_READ: &[&str] = &[
     "clauses/WhereHelperOfAnotherMember.antt: gf",
     "clauses/WhereLaterHelperNotInScope.antt: f",
     "clauses/WhereOuterNotInScope.antt: loop",
+    "core/ABlockShowsNothingToApply.antt: Applied",
+    "core/ABlockTakesNoTerms.antt: brought",
     "core/ANamePartAfterALambdaIsItsBodys.antt: wrong",
     "core/APartBesideAPatternAbbrevOrATakenName.antt: above_a_declaration",
     "core/APartBesideAPatternAbbrevOrATakenName.antt: above_an_open",
@@ -244,6 +246,7 @@ const NOT_READ: &[&str] = &[
     "core/APartBesideAPatternAbbrevOrATakenName.antt: in_a_clause",
     "core/APartBesideAPatternAbbrevOrATakenName.antt: own",
     "core/APartBesideAPatternAbbrevOrATakenName.antt: signed",
+    "core/APathBeginsAtABlockBelow.antt: got",
     "core/APreludeNameAboveTheFilesOwn.antt: bad",
     "core/ASigmaBindersOperatorHasNoFixityInItsBody.antt: bad",
     "core/AWordThatIsADefinitionAndAPartOfAnOperator.antt: bad",
@@ -288,14 +291,16 @@ const NOT_READ: &[&str] = &[
     "records/LabelTwiceInARecordType.antt: a",
     "records/OpenClash.antt: ◌∙◌",
     "records/OpenHidesNothing.antt: M",
+    "records/PubOpenOfAPrivateField.antt: Outer",
     "records/RecordPatternHoldsAConstructor.antt: f",
     "records/RecordPatternNamesAFieldTwice.antt: f",
+    "records/TwoDotsInARecordsValue.antt: both",
     "signatures/ModuleParameterRebound.antt: thrice",
 ];
 
 /// How many functions of the reject fixtures loop by this reading and are not admitted by antt either.
 /// In the other trees of the repository, which other gates hold admitted whole, there is to be none.
-const REFUSED_TOO: usize = 20;
+const REFUSED_TOO: usize = 26;
 
 /// At least so many functions are read in the repository's trees, and at least so many descend in each tree listed: set
 /// just under the figures, so that no part of a tree drops out of sight unseen.

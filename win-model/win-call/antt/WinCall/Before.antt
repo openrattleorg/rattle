@@ -1,0 +1,133 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What must hold when a thread calls an imported function. The moment is the one after the call
+-- instruction: the return address is on the stack, so `rsp` is 8 less than at the call.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from WinCall.Machine use Assumed, Moment, Program, bytesAt, gpr, seen, wordAt
+from WinCall.Widths use paramBits
+from WinUser.Api use Api
+from WinUser.Bytes use larger
+from WinUser.Rows use row
+from WinUser.Signature use Arg, Param
+use X86.Base.Bits
+from X86.State.Mxcsr use toBits
+from X86.State.Regs use Gpr, UserRegs
+from X86.State.X87 use X87Control-toBits
+from X86.Std.BitVec use ◌#◌, ◌&&&◌
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- The word that carries argument `k`: four in registers, the others above the shadow space. Argument
+-- `k` lies at `rsp + 8 * k` at the call.
+unfoldable pub argumentWord : (see : ℕ → ℕ) → UserRegs → (k : ℕ) → ℕ
+argumentWord _ u zero = gpr u Gpr.rcx
+argumentWord _ u (suc zero) = gpr u Gpr.rdx
+argumentWord _ u (suc (suc zero)) = gpr u Gpr.r8
+argumentWord _ u (suc (suc (suc zero))) = gpr u Gpr.r9
+argumentWord see u (suc (suc (suc (suc k)))) = wordAt see (gpr u Gpr.rsp + 40 + 8 * k)
+
+-- The word carries this argument. The bits above the width may be anything.
+abbrev pub Carries : (see : ℕ → ℕ) (bits word : ℕ) → Arg → Type 0
+Carries _ bits w (Arg.num v) = w % 2 ^ bits ≡ v
+Carries _ _ w Arg.null = w ≡ 0
+Carries see _ w (Arg.bytes b) = bytesAt see w (length b) ≡ b
+Carries _ _ _ (Arg.room _) = Unit
+Carries see _ w (Arg.cell b) = bytesAt see w (length b) ≡ b
+
+-- From argument `k` on, the machine passes these arguments for these parameters.
+abbrev pub ArgumentsAt : Api → (see : ℕ → ℕ) → UserRegs → (k : ℕ) → List Param → List Arg → Type 0
+ArgumentsAt _ _ _ _ [] [] = Unit
+ArgumentsAt api see u k (p ∷ params) (a ∷ args) =
+    Carries see (paramBits api k p) (argumentWord see u k) a
+    × ArgumentsAt api see u (suc k) params args
+ArgumentsAt _ _ _ _ _ _ = ⊥
+
+-- A buffer of the program that the call may use.
+pub record Span : Type 0 where
+  pub start : ℕ
+  pub size : ℕ
+  pub read : Bool
+  pub written : Bool
+
+unfoldable pub inSpan : Span → (address : ℕ) → Bool
+inSpan s a = leb s.start a && ltb a (s.start + s.size)
+
+unfoldable pub spanOf : (word : ℕ) → Arg → List Span
+spanOf _ (Arg.num _) = []
+spanOf _ Arg.null = []
+spanOf w (Arg.bytes b) = [ record { start = w; size = length b; read = true; written = false } ]
+spanOf w (Arg.room n) = [ record { start = w; size = n; read = false; written = true } ]
+spanOf w (Arg.cell b) = [ record { start = w; size = length b; read = true; written = true } ]
+
+unfoldable pub spansFrom : (see : ℕ → ℕ) → UserRegs → (k : ℕ) → List Arg → List Span
+spansFrom _ _ _ [] = []
+spansFrom see u k (a ∷ args) = spanOf (argumentWord see u k) a ++ spansFrom see u (suc k) args
+
+unfoldable pub spans : Program → (thread : ℕ) → Moment → List Arg → List Span
+spans P t x args = spansFrom (seen P t x.memory) x.user 0 args
+
+-- They share no byte, or the call writes neither. An empty one shares no byte with any.
+unfoldable pub compatible : Span → Span → Bool
+compatible s r =
+    not (s.written || r.written)
+    || ((eqb s.size 0 || eqb r.size 0)
+        || (leb (s.start + s.size) r.start || leb (r.start + r.size) s.start))
+
+unfoldable pub compatibleAll : Span → List Span → Bool
+compatibleAll _ [] = true
+compatibleAll s (r ∷ rest) = compatible s r && compatibleAll s rest
+
+unfoldable pub areApart : List Span → Bool
+areApart [] = true
+areApart (s ∷ rest) = compatibleAll s rest && areApart rest
+
+-- The end of the shadow space, or of the arguments on the stack if there are more than four.
+unfoldable pub argumentsEnd : Moment → List Arg → ℕ
+argumentsEnd x args = gpr x.user Gpr.rsp + 8 + 8 * larger 4 (length args)
+
+-- The part of the thread's stack that the call may use for itself: its arguments, the shadow space,
+-- the return address and everything below.
+unfoldable pub isScratch : Program → (thread : ℕ) → Moment → List Arg → (address : ℕ) → Bool
+isScratch P t x args a = leb (P.stackLow t) a && ltb a (argumentsEnd x args)
+
+pub record IsLent (P : Program) (t : ℕ) (x : Moment) (args : List Arg) (s : Span) : Type 0 where
+  pub notNull : 0 < s.size → 0 < s.start
+  pub fits : s.start + s.size ≤ 2 ^ 64
+  pub owned : (a : ℕ) → inSpan s a ≡ true → P.own a ≡ true
+  pub usable : s.written ≡ true → (a : ℕ) → inSpan s a ≡ true → P.usable a ≡ true
+  pub readable : s.read ≡ true → (a : ℕ) → inSpan s a ≡ true → P.readable a ≡ true
+  pub clear : (a : ℕ) → inSpan s a ≡ true → isScratch P t x args a ≡ false
+
+abbrev pub AllLent : Program → (thread : ℕ) → Moment → (args : List Arg) → List Span → Type 0
+AllLent _ _ _ _ [] = Unit
+AllLent P t x args (s ∷ rest) = IsLent P t x args s × AllLent P t x args rest
+
+-- Bits 6 to 15 of MXCSR: denormals are zero, the masks, the rounding and flush to zero.
+unfoldable pub mxcsrControl : UserRegs → ℕ
+mxcsrControl u = Bits.toNat (toBits u.mxcsr &&& 0xFFC0 # 32)
+
+unfoldable pub x87Control : UserRegs → ℕ
+x87Control u = Bits.toNat (X87Control-toBits u.x87.control)
+
+pub record Before (P : Program) (A : Assumed) (t : ℕ) (api : Api) (args : List Arg) (x : Moment)
+    : Type 0 where
+  -- `rsp` was a multiple of 16 at the call.
+  pub aligned : gpr x.user Gpr.rsp % 16 ≡ 8
+  pub direction : x.user.flags.df ≡ false
+  -- All exceptions masked, round to nearest, denormals kept.
+  pub mxcsr : mxcsrControl x.user ≡ 0x1F80
+  -- The same, with a significand of 53 bits.
+  pub x87 : x87Control x.user ≡ 0x27F
+  -- The stack that the function may need, the return address, the shadow space and the arguments.
+  pub low : P.stackLow t + A.stackBytes api ≤ gpr x.user Gpr.rsp
+  pub stack : (a : ℕ)
+      → gpr x.user Gpr.rsp ≤ a + A.stackBytes api
+      → a < argumentsEnd x args
+      → (P.own a ≡ true) × (P.usable a ≡ true)
+  pub arguments : ArgumentsAt api (seen P t x.memory) x.user 0 (row api).params args
+  pub lent : AllLent P t x args (spans P t x args)
+  pub apart : areApart (spans P t x args) ≡ true

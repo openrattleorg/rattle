@@ -20,9 +20,12 @@ function ask(call, body) {
 // again when one of them changes.
 const dark = matchMedia("(prefers-color-scheme: dark)");
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
+// A Linux view can supply an appearance before the first document script runs.
+let appearance = globalThis.__appAppearance ?? null;
 let told = "";
 function tell() {
-    const scheme = dark.matches ? "dark" : "light", motion = calm.matches ? "reduce" : "no-preference";
+    const scheme = appearance ?? (dark.matches ? "dark" : "light");
+    const motion = calm.matches ? "reduce" : "no-preference";
     const now = [innerWidth, innerHeight, scheme, motion].join(" ");
     if (now === told) return false;
     // Not `ask`: an answer the app has yet to read stays in `memory`.
@@ -65,8 +68,25 @@ if (window === window.top) globalThis.__app = (name, detail, ask) => {
 };
 
 if (window === window.top) {
+    const style = document.documentElement.style;
+    let previous;
+    function applyAppearance() {
+        if (appearance === null) {
+            if (previous) style.setProperty("color-scheme", ...previous);
+            previous = undefined;
+        } else {
+            previous ??= [style.getPropertyValue("color-scheme"), style.getPropertyPriority("color-scheme")];
+            style.setProperty("color-scheme", appearance);
+        }
+    }
     const changed = () => {
         if (tell()) globalThis.__app("window-change", {}, false);
+    };
+    applyAppearance();
+    globalThis.__appSetColorScheme = scheme => {
+        appearance = scheme;
+        applyAppearance();
+        changed();
     };
     addEventListener("resize", changed);
     for (const preference of [dark, calm]) preference.addEventListener("change", changed);

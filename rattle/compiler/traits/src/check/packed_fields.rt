@@ -1,0 +1,45 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which types a `packed` struct's fields may have, where they may not be aligned.
+
+ghost { from Rattle.traits.specs.Solving use Continues, IsReady };
+ghost { from Rattle.types.specs.Known use IsIn };
+
+use crate::Error;
+use crate::check::union_fields::is_copy;
+use crate::proved::Solver;
+use types::proved::Inference;
+use types::{Definition, Head, Item, LangItem};
+
+/// Every use of such a field copies it, and a drop would need a reference to it. So its type has to
+/// be `Copy`. The field is declared as `core`'s `Moved` of that type.
+pub(super) fn check_packed_fields(
+    solver: &Solver<'_>,
+    inference: &mut Inference,
+    item: &Item,
+    definition: &Definition,
+) -> Result<(), Error>
+    requires ready { IsReady solver.now inference.old }
+    requires item { IsIn solver.now.items.now item.now }
+    ensures { Continues solver.now inference.old inference.new }
+{
+    let (Some(only), Some(moved), Some(copy)) = (
+        definition.variants().first(),
+        solver.items().lang(LangItem::Moved),
+        solver.items().known_lang(LangItem::Copy),
+    ) else {
+        return Ok(());
+    };
+    for field in only.fields() {
+        let ty = field.ty();
+        if item.table().has(ty)
+            && item.table().head_at(ty) == Head::Named(moved)
+            && let Some(&value) = item.table().children_at(ty).first()
+            && !is_copy(solver, inference, item, copy, value)
+        {
+            return Err(Error::PackedFieldNotCopy);
+        }
+    }
+    Ok(())
+}

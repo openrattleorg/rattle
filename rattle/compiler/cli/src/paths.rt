@@ -4,6 +4,8 @@
 //! How a source root is spelled for the loader. The loader splits a path at `/` only, and a Windows program
 //! gets paths with `\`, so it spells each source root with `/` first (see [`crate::host`]). Nothing here asks
 //! what the host is, so every host compiles it and a test on Linux can call it.
+//!
+//! Also where the files of a tree are, once the tree was moved or copied.
 
 /// The path with each `\` as `/`, so that `C:\x\lib.rt` is `C:/x/lib.rt`. Windows reads both. The error names
 /// the path as it was written, for a form that has no such spelling:
@@ -27,11 +29,16 @@ pub fn slashed(path: &str) -> Result<String, String> {
         ));
     }
 
+    Ok(with_slashes(path))
+}
+
+/// The path with each `\` as `/`, whatever its form.
+pub fn with_slashes(path: &str) -> String {
     let mut spelled = String::new();
     for c in path.chars() {
         spelled.push(if c == '\\' { '/' } else { c });
     }
-    Ok(spelled)
+    spelled
 }
 
 /// A word of `build`, which is `NAME=ROOT,DEPENDENCY...`, with its root spelled by [`slashed`]. A crate that is
@@ -55,4 +62,39 @@ pub fn slashed_crate(word: &str) -> Result<String, String> {
         spelled.push_str(dependencies);
     }
     Ok(spelled)
+}
+
+/// The folders that a file's old tree and its new one have in each other's place, if it was moved or copied
+/// to another folder: `/a/out/it` and `/b/out/it` give `/a` and `/b`. The file's own name doesn't count.
+pub fn copied_roots<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
+    let ((mut old, _), (mut new, _)) = (old.rsplit_once('/')?, new.rsplit_once('/')?);
+    if old == new {
+        return None;
+    }
+    while let (Some((above_old, name)), Some((above_new, other))) = (
+        old.rsplit_once('/'),
+        new.rsplit_once('/'),
+    )
+        && name == other
+    {
+        (old, new) = (above_old, above_new);
+    }
+    Some((old, new))
+}
+
+/// Where this path leads in the new tree, if it is in the old one.
+fn moved(path: &str, old: &str, new: &str) -> Option<String> {
+    let rest = path.strip_prefix(old)?;
+    if rest.starts_with('/') { Some(format!("{new}{rest}")) } else { None }
+}
+
+/// The new tree's copy of a file of the old one. `whole` is `path` as it reads from the root, by way of the current
+/// folder if `path` is relative. So a relative path already leads to the copy when that folder is in the new tree, and
+/// of two trees that lie in each other it is in the inner one.
+pub fn copy_of(path: &str, whole: &str, old: &str, new: &str) -> Option<String> {
+    let is_inside = |inner: &str, outer: &str| moved(inner, outer, outer).is_some();
+    if path != whole && is_inside(whole, new) && (is_inside(new, old) || !is_inside(whole, old)) {
+        return Some(String::from(whole));
+    }
+    moved(whole, old, new)
 }

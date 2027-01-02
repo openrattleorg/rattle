@@ -27,7 +27,8 @@ specialize() {
 
 # front CRATE ROOT DEPENDENCY...
 front() {
-    local name kind words=()
+    # `build --unproved` keeps the low bits of each `as`. The steps do so only for a crate that this names.
+    local name kind words=(--lossy-casts "$1")
     for name in "${@:3}"; do
         words+=(--interface "$name.interface" --codegen-interface "$name.codegen-interface")
     done

@@ -1,0 +1,76 @@
+// Copyright 2026 The Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// rustc's adapters ask their source for `count` and `last`, which a type may answer without a walk. Here `Chain`,
+// `Peekable` and `Skip` have neither of their own and `Enumerate` has no `count`, so they walk the source by `next`.
+// `StepBy` takes its first item by `nth(0)` and not by `next`. The numbers are the same for a source that keeps the
+// trait's rules, but what it does on the way isn't. Nothing warns of it. Where rustc 1.97.1 prints other lines, they
+// are in a comment.
+
+/// 1, 2 and 3.
+struct Traced(u32);
+
+impl Iterator for Traced {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        println!("next");
+        if self.0 == 3 {
+            return None;
+        }
+        self.0 += 1;
+        Some(self.0)
+    }
+
+    fn nth(&mut self, n: usize) -> Option<u32> {
+        println!("nth({n})");
+        if n >= 3 - self.0 as usize {
+            self.0 = 3;
+            return None;
+        }
+        self.0 += n as u32 + 1;
+        Some(self.0)
+    }
+
+    fn count(self) -> usize {
+        println!("count");
+        3 - self.0 as usize
+    }
+
+    fn last(self) -> Option<u32> {
+        println!("last");
+        if self.0 == 3 { None } else { Some(3) }
+    }
+}
+
+fn main() {
+    println!("chain");
+    // rustc: count, count, 6
+    println!("{}", Traced(0).chain(Traced(0)).count());
+    // rustc: last, last, Some(3)
+    println!("{:?}", Traced(0).chain(Traced(0)).last());
+
+    println!("enumerate");
+    // rustc: count, 3
+    println!("{}", Traced(0).enumerate().count());
+
+    println!("peekable");
+    // rustc: count, 3
+    println!("{}", Traced(0).peekable().count());
+    // rustc: last, Some(3)
+    println!("{:?}", Traced(0).peekable().last());
+
+    println!("skip");
+    // rustc: nth(0), count, 2
+    println!("{}", Traced(0).skip(1).count());
+    // rustc: nth(0), last, Some(3)
+    println!("{:?}", Traced(0).skip(1).last());
+
+    println!("step_by");
+    // rustc: next, nth(1), nth(1), 2
+    println!("{}", Traced(0).step_by(2).count());
+    // rustc: next, nth(1), nth(1), Some(3)
+    println!("{:?}", Traced(0).step_by(2).last());
+}

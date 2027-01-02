@@ -1,0 +1,51 @@
+#![dialect(Rust)]
+
+//! Exercises native close delivery while JavaScript is waiting in an alert.
+
+pub fn run() {
+    use foreign_gtk::{self as webview, Act, Follow, Happened, Request, Response, Window};
+
+    struct Alert(bool);
+
+    impl Drop for Alert {
+        fn drop(&mut self) {
+            println!("alert app dropped");
+        }
+    }
+
+    impl webview::Program for Alert {
+        fn serve(&mut self, _: u64, _: &Request<'_>) -> Response {
+            let page = r#"<!doctype html><body style="background:#c50010">
+                <button onclick="alert('Waiting in a script alert')">Alert</button></body>"#;
+            Response { status: 200, content_type: "text/html".to_owned(), body: page.as_bytes().to_vec() }
+        }
+
+        fn happened(&mut self, _: u64, what: Happened) {
+            if what == Happened::CloseAsked {
+                println!("alert app requested quit");
+                ui_desktop::quit();
+            }
+        }
+
+        fn chosen(&mut self, _: u64) {}
+        fn pressed(&mut self, _: u64) {}
+        fn refused(&mut self, _: u64, _: webview::hotkey::Refusal) {}
+
+        fn next(&mut self) -> Option<(u64, Act)> {
+            if !std::mem::take(&mut self.0) {
+                return None;
+            }
+            Some((1, Act::Open(Window {
+                title: "Linux script alert".to_owned(), size: (340.0, 240.0), min_size: (0.0, 0.0),
+                resizable: false, title_bar: true, visible: true, parent: None,
+            })))
+        }
+    }
+
+    let app = webview::App {
+        title: "Linux script alert", visible: true, scheme: "app", url: "app://localhost/",
+        follow: |url: &str, _| if url == "app://localhost/" { Follow::Here } else { Follow::Refuse },
+    };
+    webview::run(&app, Box::new(Alert(true))).unwrap();
+    println!("alert run returned");
+}

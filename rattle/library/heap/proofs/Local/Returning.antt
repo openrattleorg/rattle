@@ -19,7 +19,7 @@ from Rattle.heap.crate.proofs.Calling.Pages {𝓁} use to_page_owner
 from Rattle.heap.crate.proofs.Calling.Recent {𝓁} use
     in_local_free_kept, in_local_free_recent, in_local_free_slowly, to_local_free_kept,
     to_local_free_quickly, to_local_free_slowly, to_recent_push, to_recent_take
-from Rattle.heap.crate.proofs.Calling.Run {𝓁} use to_run_end, to_run_free_other, to_run_join
+from Rattle.heap.crate.proofs.Calling.Run {𝓁} use to_run_end_all, to_run_free_other, to_run_join_at
 from Rattle.heap.crate.proofs.Laws.Basics {𝓁} use cond_out
 from Rattle.heap.crate.proofs.Laws.Fields {𝓁} use at_its_start, masked_within
 from Rattle.heap.crate.proofs.Local.Parts {𝓁} use known_words
@@ -30,6 +30,7 @@ from Rattle.heap.crate.proofs.Page.Lease {𝓁} use delayed_block_back, leased_b
 from Rattle.heap.crate.proofs.Recent.Laws {𝓁} use first_block
 from Rattle.heap.specs.Basics use token
 from Rattle.heap.specs.Layout use block_at, inside
+from Rattle.heap.specs.Lent use runs
 from Rattle.heap.specs.Pages use delayed_block, known, whole_block
 from Rattle.heap.specs.Recent use kept, recent
 from Rattle.heap.specs.Segments use delayed_blocks
@@ -114,7 +115,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
               let direct : size ≤ 1024 = grind only is_direct
               have [ "rest" ] [ "state", "rest" ] itself
               addressing refl sound.0
-              (bin, _, is_tight) ← call (to_size_bin_of here refl size omega) [] "_" refl itself
+              (bin, _, is_tight, _) ← call (to_size_bin_of here refl size omega) [] "_" refl itself
               let (small, tight) = is_tight direct
               let fits = tight P.block_size is_block.0.block_size has_room
               is_kept ←
@@ -143,17 +144,37 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
             meet not_kept refl itself
           meet not_kept refl itself
     have [ "rest" ] ("state" ∷ parts) itself
-    addressing refl sound.0
+    have [ "known" ] [ "known", "copy" ] (known_words P)
+    id ← call (to_page_owner here refl P i) [ "copy", "permit" ] "owner" refl itself
+    have [ "owner" ] [ "logged", "permit" ] itself
     past_copies refl
     assigning refl
-    joined ←
-        call (to_run_join here refl P i (local_field H 9) _) [ "known", "permit", "bytes", "run" ]
-          "run" refl (mono itself (assoc' _ _ _))
-    have [ "run" ] [ "run", "block" ] itself
-    apart ← branching refl λ _. do
-      returning refl
-      leave _ [ "state", "recent", "run" ] refl tt refl itself
-    have [ "block" ] [ "known", "permit", "bytes" ] (cond_out false _ _ apart)
+    have [ "permit", "bytes" ] [ "block" ] itself
+    meeting 0 [ "state", "recent", "run", "known", "block" ] "left"
+        (mean (state H running)
+          ∗ mean (recent (local_field H 5))
+          ∗ mean (runs (local_field H 9))
+          ∗ mean (known P)
+          ∗ mean (whole_block P i))
+        λ not_joined. do
+          _ ← branching refl λ _. do
+            addressing refl sound.0
+            past_copies refl
+            assigning refl
+            joined ←
+                call (to_run_join_at here refl P i (local_field H 9) _) [ "known", "block", "run" ]
+                  "run" refl itself
+            have [ "run" ] [ "run", "block" ] itself
+            apart ← branching refl λ _. do
+              returning refl
+              leave _ [ "state", "recent", "run" ] refl tt refl itself
+            have [ "block" ] [ "known", "block" ] (cond_out false _ _ apart)
+            have [ "state", "recent", "run", "known", "block" ] [ "left" ] itself
+            meet not_joined refl itself
+          have [ "state", "recent", "run", "known", "block" ] [ "left" ] itself
+          meet not_joined refl itself
+    have [ "left" ] [ "state", "recent", "run", "known", "block" ] itself
+    have [ "block" ] [ "permit", "bytes" ] itself
     past_copies refl
     _ ← call (to_segment_of here refl (block_at P i)) [] "_" refl itself
     rewriting_latest refl (ap ptr (masked_within P i 0 (block_at P i) is_block (at_its_start P i is_block)))
@@ -233,7 +254,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
     have [ "pre" ] [ "state", "recent", "run" ] itself
     is_sound ← learn [ "state" ] (state_sound H running [])
     addressing refl is_sound.0
-    _ ← call (to_run_end here refl (local_field H 9)) [ "run" ] "run" refl itself
+    _ ← call (to_run_end_all here refl (local_field H 9)) [ "run" ] "run" refl itself
     have [ "state", "recent" ] [ "pre" ] itself
     past_copies refl
     (bin, at_most) ← looping bins (0, omega) [ "pre" ] "pre" refl itself

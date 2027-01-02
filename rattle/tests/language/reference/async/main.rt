@@ -1,0 +1,503 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+// The statements of docs/language/async.md that hold as in Rust.
+
+use std::cell::Cell;
+use std::future::{self, Future, IntoFuture, Ready};
+use std::num::ParseIntError;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{self, Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::Duration;
+
+struct Alarm {
+    rang: AtomicBool,
+    sleeper: Thread,
+}
+
+impl Wake for Alarm {
+    fn wake(self: Arc<Self>) {
+        self.rang.store(true, Ordering::Release);
+        self.sleeper.unpark();
+    }
+}
+
+// reference: future.run
+fn run<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let alarm = Arc::new(Alarm { rang: AtomicBool::new(false), sleeper: thread::current() });
+    let waker = Waker::from(alarm.clone());
+    let mut context = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        while !alarm.rang.swap(false, Ordering::Acquire) {
+            thread::park();
+        }
+    }
+}
+
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+// reference: future.write
+struct Pause {
+    is_over: bool,
+}
+
+impl Future for Pause {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        if self.is_over {
+            return Poll::Ready(());
+        }
+        self.is_over = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+fn pause() -> Pause {
+    Pause { is_over: false }
+}
+
+struct Loud(&'static str);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+async fn add(a: u32, b: u32) -> u32 {
+    println!("adding {} and {}", a, b);
+    a + b
+}
+
+async fn steps(name: &str) -> usize {
+    println!("{} 1", name);
+    pause().await;
+    println!("{} 2", name);
+    name.len()
+}
+
+// reference: async.lazy
+fn lazy() {
+    drop(add(1, 1));
+    let sum = add(1, 2);
+    let block = async { println!("in the block") };
+    let closure = async |n: u32| println!("in the closure {}", n);
+    let called = closure(5);
+    println!("nothing has run");
+    println!("{}", run(sum));
+    run(block);
+    run(called);
+}
+
+// reference: await.resume
+fn resume() {
+    let mut future = pin!(async { steps("resume").await + 1 });
+    println!("{:?}", poll_once(future.as_mut()));
+    println!("between");
+    println!("{:?}", poll_once(future.as_mut()));
+}
+
+async fn both<A: Future, B: Future>(first: A, second: B) -> (A::Output, B::Output) {
+    let (mut first, mut second) = (pin!(first), pin!(second));
+    let (mut one, mut two) = (None, None);
+    future::poll_fn(move |context| {
+        if one.is_none() {
+            if let Poll::Ready(output) = first.as_mut().poll(context) {
+                one = Some(output);
+            }
+        }
+        if two.is_none() {
+            if let Poll::Ready(output) = second.as_mut().poll(context) {
+                two = Some(output);
+            }
+        }
+        if one.is_none() || two.is_none() {
+            return Poll::Pending;
+        }
+        Poll::Ready((one.take().unwrap(), two.take().unwrap()))
+    })
+    .await
+}
+
+// reference: await.order
+fn order() {
+    run(async {
+        let (first, second) = (steps("a"), steps("b"));
+        first.await;
+        second.await;
+    });
+    println!("{:?}", run(both(steps("c"), steps("dd"))));
+}
+
+// reference: await.reference
+fn reference() {
+    run(async {
+        let mut pinned = pin!(steps("pinned"));
+        println!("{}", poll_once(pinned.as_mut()).is_pending());
+        println!("{}", pinned.as_mut().await);
+        let mut boxed = Box::pin(steps("boxed"));
+        println!("{}", (&mut boxed).await);
+    });
+}
+
+struct Request {
+    retries: u32,
+}
+
+impl IntoFuture for Request {
+    type Output = u32;
+    type IntoFuture = Ready<u32>;
+
+    fn into_future(self) -> Ready<u32> {
+        future::ready(self.retries + 1)
+    }
+}
+
+// reference: await.into
+fn into() {
+    println!("{}", run(async { Request { retries: 1 }.await }));
+}
+
+// reference: async.capture
+fn counts(numbers: Vec<u32>) -> impl Future<Output = usize> {
+    async move { numbers.len() }
+}
+
+fn takes(text: String) -> impl Future<Output = String> {
+    async { text }
+}
+
+fn capture() {
+    println!("{}", run(takes("taken".to_string())));
+    let mut total = 1;
+    run(async { total += 5 });
+    println!("{} {}", total, run(counts(vec![1, 2, 3])));
+}
+
+// reference: async.leave
+fn leave(text: &str) -> &'static str {
+    let parsed = run(async {
+        let number: i32 = text.parse()?;
+        if number < 0 {
+            return Ok(false);
+        }
+        println!("{} isn't negative", number);
+        Ok::<bool, ParseIntError>(true)
+    });
+    match parsed {
+        Ok(true) => "true",
+        Ok(false) => "false",
+        Err(_) => "an error",
+    }
+}
+
+// reference: async.recursion
+async fn fibonacci(n: u32) -> u32 {
+    if n < 2 {
+        return n;
+    }
+    Box::pin(fibonacci(n - 1)).await + Box::pin(fibonacci(n - 2)).await
+}
+
+// reference: async.trait
+trait Load {
+    async fn load(&self, key: u32) -> u32;
+    fn size(&self) -> impl Future<Output = u32>;
+    async fn twice(&self, key: u32) -> u32 {
+        self.load(key).await + self.load(key).await
+    }
+}
+
+struct Memory(u32);
+
+impl Load for Memory {
+    async fn load(&self, key: u32) -> u32 {
+        pause().await;
+        self.0 + key
+    }
+
+    async fn size(&self) -> u32 {
+        self.0
+    }
+}
+
+async fn use_it<L: Load>(from: &L) -> u32 {
+    from.twice(1).await + from.size().await
+}
+
+async fn holds(_first: Loud, _: Loud) {
+    let _early = Loud("early");
+    let _late = Loud("late");
+    pause().await;
+    println!("the body ends");
+}
+
+// reference: future.drop
+fn dropped() {
+    println!("-- never polled");
+    drop(holds(Loud("first"), Loud("second")));
+    println!("-- polled once");
+    let mut future = Box::pin(holds(Loud("first"), Loud("second")));
+    println!("{:?}", poll_once(future.as_mut()));
+    drop(future);
+    println!("-- finished");
+    let mut future = Box::pin(holds(Loud("first"), Loud("second")));
+    println!("{:?}", poll_once(future.as_mut()));
+    println!("{:?}", poll_once(future.as_mut()));
+    println!("still here");
+}
+
+struct Holder {
+    _held: Loud,
+}
+
+impl Future for Holder {
+    type Output = u32;
+
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u32> {
+        Poll::Ready(7)
+    }
+}
+
+fn holder(_: &Loud) -> Holder {
+    Holder { _held: Loud("the future") }
+}
+
+// reference: await.drop
+fn awaited() {
+    run(async {
+        let pair = (holder(&Loud("the argument")).await, println!("the same statement"));
+        println!("{:?}", pair);
+    });
+}
+
+struct Answer {
+    value: Option<u32>,
+    waker: Option<Waker>,
+    polls: u32,
+}
+
+struct Question<'a> {
+    shared: &'a (Mutex<Answer>, Condvar),
+}
+
+impl Future for Question<'_> {
+    type Output = u32;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<u32> {
+        let mut answer = self.shared.0.lock().unwrap();
+        answer.polls += 1;
+        if let Some(value) = answer.value {
+            return Poll::Ready(value);
+        }
+        answer.waker = Some(context.waker().clone());
+        self.shared.1.notify_one();
+        Poll::Pending
+    }
+}
+
+// reference: waker.wake
+fn woken() {
+    let shared = (Mutex::new(Answer { value: None, waker: None, polls: 0 }), Condvar::new());
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let answer = shared.1.wait_while(shared.0.lock().unwrap(), |it| it.polls == 0).unwrap();
+            // Nobody has called the waker yet, so there is no second poll to wait for, however long this is.
+            let moment = Duration::from_millis(50);
+            let (mut answer, _) = shared.1.wait_timeout_while(answer, moment, |it| it.polls == 1).unwrap();
+            answer.value = Some(42);
+            let waker = answer.waker.take().unwrap();
+            drop(answer);
+            waker.wake();
+        });
+        println!("{}", run(Question { shared: &shared }));
+    });
+    println!("{} polls", shared.0.lock().unwrap().polls);
+}
+
+struct Bell(AtomicU32);
+
+impl Wake for Bell {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// reference: waker.clone
+fn cloned() {
+    let bell = Arc::new(Bell(AtomicU32::new(0)));
+    let waker = Waker::from(bell.clone());
+    let copy = waker.clone();
+    println!("{} {}", waker.will_wake(&copy), waker.will_wake(Waker::noop()));
+    copy.wake_by_ref();
+    copy.wake();
+    waker.wake();
+    println!("{}", bell.0.load(Ordering::Relaxed));
+}
+
+// reference: future.ready
+fn ready() {
+    println!("{}", run(future::ready(3)));
+    let mut never = pin!(future::pending::<u32>());
+    println!("{:?} {:?}", poll_once(never.as_mut()), poll_once(never.as_mut()));
+    let mut left = 2;
+    let countdown = future::poll_fn(|context| {
+        if left > 0 {
+            left -= 1;
+            context.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready("done")
+    });
+    println!("{}", run(countdown));
+    let mut inner = pin!(steps("inner"));
+    let outer = future::poll_fn(move |context| {
+        let length = task::ready!(inner.as_mut().poll(context));
+        println!("the inner one is ready");
+        Poll::Ready(length * 10)
+    });
+    println!("{}", run(outer));
+}
+
+async fn change(total: &Mutex<u32>) {
+    {
+        let mut total = total.lock().unwrap();
+        *total += 1;
+    }
+    pause().await;
+    let last = total.lock().unwrap().checked_sub(1);
+    if let Some(last) = last {
+        pause().await;
+        println!("it was {}", last);
+    }
+}
+
+// reference: async.send, async.send-borrowed
+fn sent() {
+    static TOTAL: Mutex<u32> = Mutex::new(5);
+    let future = change(&TOTAL);
+    thread::spawn(move || run(future)).join().unwrap();
+    println!("{}", TOTAL.lock().unwrap());
+}
+
+async fn length(text: String) -> usize {
+    text.len()
+}
+
+// reference: future.impl-unpin
+fn unpin() -> impl Future<Output = u32> + Unpin {
+    future::ready(1)
+}
+
+// reference: future.box
+fn borrowed_box<'a>(text: &'a str) -> Pin<Box<dyn Future<Output = usize> + Send + 'a>> {
+    Box::pin(steps(text))
+}
+
+fn boxed() {
+    let futures: Vec<Pin<Box<dyn Future<Output = usize> + Send>>> =
+        vec![Box::pin(steps("first")), Box::pin(length("ab".to_string())), Box::pin(async { 1 })];
+    let sum = thread::spawn(move || {
+        run(async {
+            let mut sum = 0;
+            for future in futures {
+                sum += future.await;
+            }
+            sum
+        })
+    });
+    println!("{}", sum.join().unwrap());
+    let text = String::from("borrowed");
+    println!("{}", run(borrowed_box(&text)));
+}
+
+// reference: closure.bound
+async fn call_twice<F: Fn(u32) -> R, R: Future<Output = u32>>(call: F) -> u32 {
+    call(1).await + call(2).await
+}
+
+async fn call_once<F: FnOnce(u32) -> R, R: Future>(call: F) -> R::Output {
+    call(3).await
+}
+
+struct Pair(u32, u32);
+
+impl Pair {
+    fn sum(&self) -> u32 {
+        self.0 + self.1
+    }
+}
+
+// reference: closure.async, closure.change, closure.owned, await.where
+fn closures() {
+    let name = String::from("four");
+    println!("{}", run(call_twice(async |n| {
+        pause().await;
+        n + name.len() as u32
+    })));
+    let mut total = 1;
+    run(call_once(async |n| total += n));
+    println!("{}", total);
+    println!("{}", run(call_once(async move |n| name.len() as u32 + n)));
+    let mut own = 1;
+    println!("{}", run(call_once(async move |n| {
+        own += n;
+        own
+    })));
+    let pair = Pair(1, 2);
+    println!("{}", run(call_once(async move |n| pair.sum() + n)));
+    let cell = Cell::new(4);
+    println!("{}", run(call_once(async move |n| cell.get() + n)));
+    let (name, pair) = (String::from("five"), Pair(3, 4));
+    let (name, pair) = (&name, &pair);
+    println!("{}", run(call_twice(async move |n| n + name.len() as u32 + pair.sum())));
+    let seen = Cell::new(0);
+    let see = async |n: u32| seen.set(seen.get() + n);
+    run(see(1));
+    run(see(2));
+    println!("{}", seen.get());
+}
+
+// reference: closure.lent
+async fn lend<F>(call: F) -> usize
+where
+    F: for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = usize> + 'a>>,
+{
+    let text = String::from("lent");
+    call(&text).await
+}
+
+fn main() {
+    lazy();
+    resume();
+    order();
+    reference();
+    into();
+    capture();
+    println!("{} {} {}", leave("1"), leave("-1"), leave("x"));
+    println!("{}", run(fibonacci(10)));
+    println!("{}", run(use_it(&Memory(10))));
+    dropped();
+    awaited();
+    woken();
+    cloned();
+    ready();
+    sent();
+    println!("{:?}", poll_once(Pin::new(&mut unpin())));
+    boxed();
+    closures();
+    println!("{}", run(lend(|text| Box::pin(async move { text.len() }))));
+}

@@ -1,0 +1,22 @@
+#![dialect(Rust)]
+
+//! A typed function as a handler: an event's JSON in, the answer's JSON out.
+//!
+//! Owns: what the caller is told when there is no answer.
+//! Never absorbs: the runtime loop, which is `runtime`'s.
+
+use crate::runtime::failure;
+use json::Wire;
+
+/// Why a handler has no answer. Whoever invoked the function reads this text,
+/// unlike that of `server::Failure`, so keep internal details out of it. It is
+/// `'static`, so nothing from the event gets into it by accident.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandlerError(pub &'static str);
+
+/// The output as JSON, or the text for the runtime API's `error` path.
+pub(crate) fn call<I: Wire, O: Wire>(event: &str, handler: impl Fn(I) -> Result<O, HandlerError>) -> Result<String, String> {
+    let input = json::from_str(event).map_err(|unreadable| failure("BadEvent", &format!("{unreadable:?}")))?;
+    let output = handler(input).map_err(|HandlerError(reason)| failure("HandlerError", reason))?;
+    Ok(json::to_string(&output))
+}

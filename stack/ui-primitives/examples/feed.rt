@@ -1,0 +1,82 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A feed of park news. Each command is an app event. The first view is
+//! a tree and events give the last change as web patches and a focus reply.
+
+use ui::diff::diff;
+use ui::element::{Element, Node};
+use ui_primitives::feed::{Feed, Focus, Post, Reply, Words};
+use ui_primitives::Key;
+
+const WORDS: Words<'static> = Words {
+    label: "Park news",
+    loading: "Loading more news",
+    failed: "Could not load more news",
+    ended: "End of the news",
+    empty: "There are no posts",
+    retry: "Try again",
+};
+
+fn view(feed: &Feed) -> Element {
+    let titles = ["Pond", "Garden", "Trail", "Orchard", "Playground", "Meadow"];
+    feed.view(&WORDS, |index: usize| {
+        let title = titles[index % titles.len()];
+        let link = Node::new("a").unwrap().attr("href", "#park").unwrap()
+            .child(Element::text("Read the update")).unwrap();
+        let button = Node::new("button").unwrap().attr("type", "button").unwrap()
+            .child(Element::text("Save the post")).unwrap();
+        let body = Node::new("div").unwrap().with_children(vec![
+            Element::text(title), Element::node(link), Element::node(button),
+        ]).unwrap();
+        Post { label: title, body: Element::node(body) }
+    }).unwrap()
+}
+
+fn event(feed: &mut Feed, input: &str) -> Reply {
+    let (name, index) = input.split_once(':').unwrap_or((input, ""));
+    let post = index.parse::<usize>().ok();
+    match name {
+        "next" => return feed.key(post, Key::PageDown, false),
+        "previous" => return feed.key(post, Key::PageUp, false),
+        "before" => return feed.key(post, Key::Home, true),
+        "after" => return feed.key(post, Key::End, true),
+        "retry" => return feed.retry(),
+        "visible" => return Reply { request_more: feed.visible_through(post), ..Reply::default() },
+        "focus" => return Reply { request_more: feed.focus_post(post.unwrap()), ..Reply::default() },
+        "added" => {
+            let count = post.unwrap();
+            assert_eq!(feed.added(count), count != 0);
+        }
+        "failed" => feed.failed(),
+        "ended" => feed.ended(),
+        _ => panic!("unknown feed event {input}"),
+    }
+    Reply::default()
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut feed = Feed::new(args.next().unwrap().parse().unwrap());
+    let mut current = view(&feed);
+    let mut frame = String::new();
+    ui_web::tree(&current, &mut frame);
+    println!("{{\"tree\":{frame}}}");
+    for input in args {
+        let reply = event(&mut feed, &input);
+        let next = view(&feed);
+        frame.clear();
+        ui_web::list(&diff(&current, &next), &mut frame, ui_web::patch);
+        let focus = match reply.focus {
+            None => "null".to_string(),
+            Some(Focus::Feed) => "\"feed\"".to_string(),
+            Some(Focus::Before) => "\"before\"".to_string(),
+            Some(Focus::After) => "\"after\"".to_string(),
+            Some(Focus::Post(post)) => format!("\"post-{post}\""),
+        };
+        println!("{{\"patches\":{frame},\"focus\":{focus},\"handled\":{},\"request\":{}}}", reply.handled, reply.request_more);
+        current = next;
+    }
+}

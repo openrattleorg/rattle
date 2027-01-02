@@ -216,11 +216,28 @@ Step 7 'a build with --image FILE.dll builds a program that runs' {
     ''
 }
 
-# 8: -O3. It reads a built crate's bodies (.rtb), which std\ lacks, so rattle.exe first makes them from the library's sources. Then
-# every program is built with --whole-program, and the first one also with every crate compiled by itself, which takes longer. The
-# builds run one after another, since each reserves the memory for its tables. A file with step 1's bytes was not optimized.
+# 8: -O3. First smoke-test the prebuilt std\NAME.rtb files shipped beside std\NAME.interface/.codegen-interface/.object, then
+# rebuild them from the library's sources so `rattle.exe bodies` is also exercised. Then every program is built with
+# --whole-program, and the first one also with every crate compiled by itself, which takes longer. The builds run one after
+# another, since each reserves the memory for its tables. A file with step 1's bytes was not optimized.
 Step 8 "with -O3 the $($all.Count) programs build, run and print what expected.txt says" {
     if ($all.Count -eq 0) { return 'there are no programs' }
+    foreach ($n in $names) {
+        if (-not (Test-Path "$std\$n.rtb")) { return "missing shipped $std\$n.rtb" }
+        Copy-Item "$std\$n.rtb" "$lib\$n.rtb" -Force
+    }
+    $sn = $all[0].Name
+    $shippedExe = "$out\$sn.shipped.whole.exe"
+    $sr = Build 'app' "$($all[0].FullName)\main.rt" $shippedExe @('--whole-program') '-O3'
+    if ($sr.Code -ne 0) { return "shipped std\*.rtb $sn -O3 --whole-program build exit $($sr.Code): $($sr.Text.Trim())" }
+    if ($sr.Text -notmatch 'nothing models Windows, so nothing about this program is proved') { return "shipped std\*.rtb ${sn}: the build did not say that nothing is proved: $($sr.Text.Trim())" }
+    if ((Sha $shippedExe) -eq (Sha "$out\$sn.exe")) { return "shipped std\*.rtb ${sn}: the file is the one that --baseline gives" }
+    $sgot = & $shippedExe 2>&1 | Out-String
+    $scode = $LASTEXITCODE
+    $swant = [IO.File]::ReadAllText("$($all[0].FullName)\expected.txt")
+    if ($scode -ne 0) { return "shipped std\*.rtb $sn ran with exit $scode" }
+    if ($sgot.Replace("`r`n", "`n") -ne $swant.Replace("`r`n", "`n")) { return "shipped std\*.rtb $sn printed other text" }
+    foreach ($n in $names) { Remove-Item "$lib\$n.rtb" -Force }
     $below = @{ core = @(); global = @('core'); os = @('core'); access = @('core', 'os'); heap = @('core', 'access', 'os')
         alloc = @('core', 'global'); std = @('core', 'access', 'alloc', 'global', 'heap', 'os') }
     $jobs = @()

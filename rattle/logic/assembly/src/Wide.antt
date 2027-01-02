@@ -56,6 +56,30 @@ selected size (suc count) first mask vector =
     let rest = selected size count (suc first) mask vector in
     cond (has_bit mask first) (lane size first vector + 2 ^ bits size * rest) rest
 
+-- The high bits of `high` and then `low`, moved left by `count`, which wraps at `n` bits.
+abbrev pub funnel_left : (n high low count : ℕ) → ℕ
+funnel_left n high low count = high * 2 ^ (count % n) % 2 ^ n + low / 2 ^ (n - count % n)
+
+-- The low bits of `high` and then `low`, moved right by `count`, which wraps at `n` bits.
+abbrev pub funnel_right : (n low high count : ℕ) → ℕ
+funnel_right n low high count = low / 2 ^ (count % n) + high * 2 ^ (n - count % n) % 2 ^ n
+
+abbrev pub funnel : (is_left : Bool) (n first second count : ℕ) → ℕ
+funnel is_left n first second count =
+    cond is_left (funnel_left n first second count) (funnel_right n first second count)
+
+-- The low `n` bits of `x`, turned by `count`, which wraps at `n`.
+abbrev pub rotated : (is_left : Bool) (n x count : ℕ) → ℕ
+rotated is_left n x count =
+    cond is_left ((x * 2 ^ (count % n) + x / 2 ^ (n - count % n)) % 2 ^ n)
+      ((x * 2 ^ (n - count % n) + x / 2 ^ (count % n)) % 2 ^ n)
+
+-- The sum of `sum` and 52 bits of the product of the low 52 bits of `a` and `b`.
+abbrev pub with_product_52 : (is_high : Bool) (sum a b : ℕ) → ℕ
+with_product_52 is_high sum a b =
+    let product = a % 2 ^ 52 * (b % 2 ^ 52) in
+    (sum + cond is_high (product / 2 ^ 52) (product % 2 ^ 52)) % 2 ^ 64
+
 pub data Order : Type 0 where
   same different before not_after not_before after : Order
 
@@ -92,6 +116,19 @@ pub data Wide : Type 0 where
   -- The destination holds the indices.
   look_up_in_place : Size → (to low : ℕ) → Source → Wide
   count_bits : Count → Width → (to : ℕ) → Source → Wide
+  -- Each lane turns by the count, which wraps at the lane's bits.
+  rotate : (is_left : Bool) → Width → (to from count : ℕ) → Wide
+  -- Each lane of `a` turns by the source's lane.
+  rotate_by : (is_left : Bool) → Width → (to a : ℕ) → Source → Wide
+  -- Each lane of `a` moves by the count, and takes the bits that it lacks from the source's lane.
+  funnel_shift : (is_left : Bool) → Width → (to a : ℕ) → Source → (count : ℕ) → Wide
+  -- Each lane of the destination moves by the source's lane, and takes its bits from `a`.
+  funnel_shift_by : (is_left : Bool) → Width → (to a : ℕ) → Source → Wide
+  -- It adds to the destination's lanes of 64 bits.
+  add_product_52 : (is_high : Bool) (to a : ℕ) → Source → Wide
+  -- Each byte is eight bits of the source's lane of 64 bits, from the bit that the byte of `a`
+  -- names, and they wrap.
+  pick_bytes : (to a : ℕ) → Source → Wide
   broadcast : Size → (to : ℕ) → Source → Wide
   broadcast_general : Size → (to : ℕ) → Register → Wide
   broadcast_block : (to : ℕ) → Address → Wide
@@ -153,6 +190,25 @@ wide_step (look_up_in_place size to low from) s = fetch 64 from s λ high. fill 
 wide_step (count_bits o w to from) s =
     fetch 64 from s
       λ n. fill to s (size_of w) λ k. counted o (bits (size_of w)) (lane (size_of w) k n)
+wide_step (rotate is_left w to from count) s =
+    let at = lane (size_of w) in
+    fill to s (size_of w) λ k. rotated is_left (bits (size_of w)) (at k (s.vector from)) count
+wide_step (rotate_by is_left w to a from) s = fetch 64 from s λ b.
+    let at = lane (size_of w) in
+    fill to s (size_of w) λ k. rotated is_left (bits (size_of w)) (at k (s.vector a)) (at k b)
+wide_step (funnel_shift is_left w to a from count) s = fetch 64 from s λ b.
+    let at = lane (size_of w) in
+    fill to s (size_of w) λ k. funnel is_left (bits (size_of w)) (at k (s.vector a)) (at k b) count
+wide_step (funnel_shift_by is_left w to a from) s = fetch 64 from s λ b.
+    let at = lane (size_of w) in
+    fill to s (size_of w)
+      λ k. funnel is_left (bits (size_of w)) (at k (s.vector to)) (at k (s.vector a)) (at k b)
+wide_step (add_product_52 is_high to a from) s = fetch 64 from s λ b. fill to s size64 λ k.
+    with_product_52 is_high (lane size64 k (s.vector to)) (lane size64 k (s.vector a))
+      (lane size64 k b)
+wide_step (pick_bytes to a from) s = fetch 64 from s λ b. fill to s size8 λ k.
+    funnel_right 64 (lane size64 (k / 8) b) (lane size64 (k / 8) b) (lane size8 k (s.vector a))
+    % 2 ^ 8
 wide_step (broadcast size to from) s =
     fetch (bytes size) from s λ n. fill to s size λ _. lane size 0 n
 wide_step (broadcast_general size to r) s = fill to s size λ _. low_part size r s

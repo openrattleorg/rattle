@@ -27,6 +27,7 @@ ghost { from RattleLemmas.Results use IfErr, IfOk };
 use super::Checker;
 use super::calls::Site;
 use super::derefs::Derefs;
+use super::sizes::Passed;
 use super::slices::{Operand, Unsized};
 use super::steps::{Rest, Step, done};
 use crate::context::Context;
@@ -35,7 +36,7 @@ use base::{SmallVec, Span};
 pub(super) use pointers::dyn_form;
 use pointers::holder_of;
 use resolve::Method;
-use types::{Access, Head, Item, LangItem, Owner, Ty};
+use types::{Access, Head, Item, ItemKind, LangItem, Owner, Ty};
 
 /// A method, with the receiver as it takes it.
 #[derive(Clone, Copy)]
@@ -91,6 +92,8 @@ impl<'src> Checker<'src> {
         let mut in_scope = self.methods_if(!is_crowded, name);
         self.lookup_result = self.telling_head(site.expected);
         let mut derefs = Derefs::new();
+        // What the impls that were gone past only call. The method that is found must be that trait's.
+        let mut passed = Passed::Nothing;
         loop {
             let ty = self.cx.ty(place);
             if self.head(ty) == Head::Error
@@ -103,9 +106,21 @@ impl<'src> Checker<'src> {
                 in_scope = self.methods_for(ty, is_unsized, name);
             }
             let search = self.look_up(place, is_unsized, name, in_scope.as_slice());
+            passed = passed.and(match &search {
+                Ok(Some((found, _))) if !is_unsized && !self.cx.are_equal(ty, found.self_ty) =>
+                    self.passed_over_box(ty, name, in_scope.as_slice()),
+                Ok(None) if !is_unsized => self.passed_over(ty, name, in_scope.as_slice()),
+                _ => Passed::Nothing,
+            });
+            if matches!(passed, Passed::Other) {
+                return done(self.reject_skipped(name_span));
+            }
             if let Some(own) = self.pin_method(ty, name)
                 && !matches!(search, Ok(Some((pick, _))) if self.comes_before(pick, own))
             {
+                if !matches!(passed, Passed::Nothing) {
+                    return done(self.reject_skipped(name_span));
+                }
                 return done(self.call_pin_method(site, own, place));
             }
 
@@ -115,6 +130,9 @@ impl<'src> Checker<'src> {
                 }
                 Ok(Some((pick, _))) if self.turns_on_a_reading(pick, in_scope.as_slice()) => {
                     return done(self.reject(name_span, Error::Unsupported(Feature::TwoWitnesses)));
+                }
+                Ok(Some((found, _))) if self.is_of_other_trait(found.method, passed) => {
+                    return done(self.reject_skipped(name_span));
                 }
                 Ok(Some((found, is_in_doubt))) => {
                     let pick = self.on_pointer(found);
@@ -152,6 +170,35 @@ impl<'src> Checker<'src> {
             self.cx.ty(place),
             in_scope.as_slice(),
         ))
+    }
+
+    /// Whether it isn't a method of the trait that the impls which were gone past call.
+    fn is_of_other_trait(&self, method: Method<'src>, passed: Passed) -> bool {
+        let Passed::Forwarding(trait_id) = passed else {
+            return false;
+        };
+        let owner = method.signature.owner();
+        let own = match owner {
+            // The impl for `str` or `[T]` is an inherent one that keeps its trait.
+            Owner::Impl(id) => match self.cx.items().find(id) {
+                Some(item) => match item.kind() {
+                    ItemKind::Impl(it) => it.unsized_trait(),
+                    _ => None,
+                },
+                None => None,
+            },
+            _ => owner.enclosing_trait(),
+        };
+        own != Some(trait_id)
+    }
+
+    /// rustc would take an impl that `?Sized` gives. Going on would run another one.
+    #[cold]
+    fn reject_skipped(&mut self, span: Span) -> Expr
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let skipped = resolve::Error::Unsupported(resolve::Feature::UnsizedArgument);
+        self.reject(span, Error::Unresolved(skipped))
     }
 
     #[inline]

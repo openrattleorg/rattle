@@ -1,0 +1,180 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Turns the tree of a pattern into steps.
+
+use crate::Refused;
+use crate::parser::{Node, Pattern, Place, Set};
+
+/// How many groups a pattern may have that uses all steps it may have. One with fewer steps may have more groups.
+/// A search keeps two places for each group and way, and may copy all of them for each character.
+const GROUPS: usize = 100;
+
+/// What a way through the pattern does next. Numbers of steps are places in `Program::steps`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Step {
+    /// Reads a character of this set and goes on with the next step.
+    One(usize),
+    /// Goes on with the next step at this kind of place.
+    At(Place),
+    /// Keeps this place in the text under this number and goes on with the next step. Number 0 is the start of the
+    /// match and is never kept by a step. The group `n` starts at number `2 * n - 1` and ends at number `2 * n`.
+    Keep(usize),
+    /// Goes on elsewhere.
+    Jump(usize),
+    /// Goes on in both places, and prefers the first.
+    Split(usize, usize),
+    /// The pattern has matched.
+    Done,
+}
+
+/// The steps of a pattern, the sets they name, and the names of the groups.
+#[derive(Clone, Debug)]
+pub(crate) struct Program {
+    pub(crate) steps: Vec<Step>,
+    pub(crate) sets: Vec<Set>,
+    pub(crate) names: Vec<Option<String>>,
+    /// The ASCII characters that a match can start with, as bits, if it has to read one and if they aren't all.
+    pub(crate) first: Option<u128>,
+}
+
+impl Program {
+    /// Writes the steps of a pattern, `most` of them at most.
+    pub(crate) fn new(pattern: Pattern, most: usize) -> Result<Program, Refused> {
+        // A search keeps two places for each group, also for one that has no steps, such as `(a){0}`.
+        if pattern.names.len() > most {
+            return Err(Refused { at: 0, why: "the pattern has too many groups" });
+        }
+        let mut writer = Writer { steps: Vec::new(), most };
+        writer.node(&pattern.root)?;
+        writer.add(Step::Done)?;
+        if pattern.names.len().saturating_mul(writer.steps.len()) > most.saturating_mul(GROUPS) {
+            return Err(Refused { at: 0, why: "the pattern has too many groups for so many steps" });
+        }
+        let first = first(&writer.steps, &pattern.sets);
+        Ok(Program { steps: writer.steps, sets: pattern.sets, names: pattern.names, first })
+    }
+}
+
+/// Goes all ways from the first step to those that read a character. A way that stops at a place in the text goes on
+/// here, so there may be too many characters, but never too few.
+fn first(steps: &[Step], sets: &[Set]) -> Option<u128> {
+    let mut seen = vec![false; steps.len()];
+    let mut used = vec![false; sets.len()];
+    let mut waiting = vec![0];
+    while let Some(step) = waiting.pop() {
+        if seen[step] {
+            continue;
+        }
+        seen[step] = true;
+        match steps[step] {
+            Step::One(set) => used[set] = true,
+            Step::At(_) | Step::Keep(_) => waiting.push(step + 1),
+            Step::Jump(to) => waiting.push(to),
+            Step::Split(one, other) => waiting.extend([one, other]),
+            Step::Done => return None,
+        }
+    }
+    let used: Vec<&Set> = sets.iter().zip(used).filter(|&(_, used): &(&Set, bool)| used).map(|(set, _)| set).collect();
+    let mut bits = 0;
+    for byte in 0..128u8 {
+        if used.iter().any(|set: &&Set| set.has(char::from(byte))) {
+            bits |= 1 << byte;
+        }
+    }
+    if bits == u128::MAX { None } else { Some(bits) }
+}
+
+/// The steps so far.
+struct Writer {
+    steps: Vec<Step>,
+    most: usize,
+}
+
+impl Writer {
+    /// Adds a step and gives its number.
+    fn add(&mut self, step: Step) -> Result<usize, Refused> {
+        if self.steps.len() >= self.most {
+            return Err(Refused { at: 0, why: "the pattern has too many steps" });
+        }
+        self.steps.push(step);
+        Ok(self.steps.len() - 1)
+    }
+
+    /// Lets a split choose between the step after it and the one that is written next.
+    fn meet(&mut self, split: usize, greedy: bool) {
+        let (inside, after) = (split + 1, self.steps.len());
+        self.steps[split] = if greedy { Step::Split(inside, after) } else { Step::Split(after, inside) };
+    }
+
+    /// Writes the steps of one part.
+    fn node(&mut self, node: &Node) -> Result<(), Refused> {
+        match node {
+            Node::Empty => {}
+            Node::One(set) => _ = self.add(Step::One(*set))?,
+            Node::At(place) => _ = self.add(Step::At(*place))?,
+            Node::Group(number, node) => {
+                self.add(Step::Keep(2 * number - 1))?;
+                self.node(node)?;
+                self.add(Step::Keep(2 * number))?;
+            }
+            Node::Sequence(nodes) => {
+                for node in nodes {
+                    self.node(node)?;
+                }
+            }
+            Node::Either(nodes) => {
+                let mut ends = Vec::new();
+                for (number, node) in nodes.iter().enumerate() {
+                    if number + 1 == nodes.len() {
+                        self.node(node)?;
+                        break;
+                    }
+                    let split = self.add(Step::Jump(0))?;
+                    self.node(node)?;
+                    ends.push(self.add(Step::Jump(0))?);
+                    self.meet(split, true);
+                }
+                for end in ends {
+                    self.steps[end] = Step::Jump(self.steps.len());
+                }
+            }
+            Node::Repeat { node, least, most, greedy } => self.repeat(node, *least, *most, *greedy)?,
+        }
+        Ok(())
+    }
+
+    /// Writes a part as often as it is repeated.
+    fn repeat(&mut self, node: &Node, least: u32, most: Option<u32>, greedy: bool) -> Result<(), Refused> {
+        // The last round that has to be there is also the one that an endless repetition returns to.
+        let plain = if most.is_none() { least.saturating_sub(1) } else { least };
+        for _ in 0..plain {
+            self.node(node)?;
+        }
+        let Some(most) = most else {
+            let skip = if least == 0 { Some(self.add(Step::Jump(0))?) } else { None };
+            let round = self.steps.len();
+            self.node(node)?;
+            // The choice after a round is a step of its own. So after a round that read nothing it leads on behind the
+            // repetition, and not into the same round again.
+            let again = self.add(Step::Jump(0))?;
+            let after = self.steps.len();
+            self.steps[again] = if greedy { Step::Split(round, after) } else { Step::Split(after, round) };
+            if let Some(skip) = skip {
+                self.meet(skip, greedy);
+            }
+            return Ok(());
+        };
+        let mut skips = Vec::new();
+        for _ in least..most {
+            skips.push(self.add(Step::Jump(0))?);
+            self.node(node)?;
+        }
+        for skip in skips {
+            self.meet(skip, greedy);
+        }
+        Ok(())
+    }
+}

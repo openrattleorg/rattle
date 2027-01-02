@@ -1,4 +1,5 @@
 -- Copyright 2026 Anthropic PBC
+-- Modified by the Rattle Foundation contributors, 2026.
 -- SPDX-License-Identifier: Apache-2.0
 
 -- What the tactic leaves of `String` and `fmt`.
@@ -9,15 +10,18 @@ pub mod Debug
 pub mod Derived
 pub mod Facts
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.alloc.contracts use boxed-text-BoxStr-read-Hidden
+from Rattle.alloc.specs.Texts use KeepsText
 use Rattle.alloc.specs.Lists as Lists
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
 from Rattle.core.specs.Lemmas.Traits.Cmp use text_total, ties
 from Rattle.core.specs.Lemmas.Text.Str use
-    test_append, test_ascii, test_cut, test_in, test_lowercase, test_out, test_uppercase
+    between, boundary_in_whole, test_append, test_ascii, test_cut, test_in, test_lowercase, test_out,
+    test_uppercase
 from Rattle.core.specs.Lemmas.Text.Utf8 use utf8_encode
 from Rattle.core.specs.Text.Char use to_ascii_lowercase, to_ascii_uppercase
-from Rattle.core.specs.Text.Str use is_utf8, repeated
-from Rattle.core.specs.Text.Utf8 use IsLast, Takes, encode, last_bits
+from Rattle.core.specs.Text.Str use IsBoundary, is_utf8, repeated
+from Rattle.core.specs.Text.Utf8 use IsLast, IsUtf8, Takes, encode, last_bits
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.std.specs.Borrow use contents
 from Rattle.std.specs.Fmt use Fits, Formatter, Text, Writes, WritesSome, hole_text, is_ok, is_stated
@@ -26,11 +30,84 @@ from std.Bool use false, Bool, true
 use Rattle.std.crate.needs {𝓁} as needs
 from native.List use
     drop, drop_left, length, length-eq-zero_iff, take, take-append-drop, take_left,
-    take_of_length-le
+    take-append_of_le, take_of_length-le
 from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- At the end of a string there is no next byte. After a push that byte might
+-- exist, so use the UTF-8 of the new fragment at the join, not just its length.
+before_extending : (old : List ℕ) → KeepsText old old
+before_extending old =
+    (take_of_length-le old omega,
+     subst (λ text. IsBoundary text (length old)) (append-nil old) (between old [] refl))
+
+after_pushing : {old before more after : List ℕ}
+    → KeepsText old before → after ≡ before ++ more → IsUtf8 more → KeepsText old after
+after_pushing {old} {before} {more} kept pushed valid =
+    subst (KeepsText old) (sym pushed)
+      (take-append_of_le (length old) before more kept.1.0 ∙ kept.0,
+       boundary_in_whole (before ++ more) (length old) (length before)
+         (subst (λ text. IsBoundary text (length old)) (sym (take_left before more)) kept.1)
+         (between before more (test_in valid)))
+
+pub string-impl-Extend-char-for-String-extend-loop-item-init :
+    needs.string-impl-Extend-char-for-String-extend-loop-item-init-goal
+string-impl-Extend-char-for-String-extend-loop-item-init _ it = before_extending it.args.self.old
+
+pub string-impl-Extend-char-for-String-extend-loop-item-preserved :
+    needs.string-impl-Extend-char-for-String-extend-loop-item-preserved-goal
+string-impl-Extend-char-for-String-extend-loop-item-preserved _ it =
+    after_pushing it.loop-item.invariant it.push.ensures.value (utf8_encode it.in-Some.field-0 grind)
+
+pub string-impl-Extend-a-char-for-String-extend-loop-item-init :
+    needs.string-impl-Extend-a-char-for-String-extend-loop-item-init-goal
+string-impl-Extend-a-char-for-String-extend-loop-item-init _ it = before_extending it.args.self.old
+
+pub string-impl-Extend-a-char-for-String-extend-loop-item-preserved :
+    needs.string-impl-Extend-a-char-for-String-extend-loop-item-preserved-goal
+string-impl-Extend-a-char-for-String-extend-loop-item-preserved _ it =
+    after_pushing it.loop-item.invariant it.push.ensures.value (utf8_encode it.in-Some.field-0.now grind)
+
+pub string-impl-Extend-a-str-for-String-extend-loop-item-init :
+    needs.string-impl-Extend-a-str-for-String-extend-loop-item-init-goal
+string-impl-Extend-a-str-for-String-extend-loop-item-init _ it = before_extending it.args.self.old
+
+pub string-impl-Extend-a-str-for-String-extend-loop-item-preserved :
+    needs.string-impl-Extend-a-str-for-String-extend-loop-item-preserved-goal
+string-impl-Extend-a-str-for-String-extend-loop-item-preserved _ it =
+    after_pushing it.loop-item.invariant it.push_str.ensures.value it.push_str.ensures.is_utf8
+
+pub string-impl-Extend-String-for-String-extend-loop-item-init :
+    needs.string-impl-Extend-String-for-String-extend-loop-item-init-goal
+string-impl-Extend-String-for-String-extend-loop-item-init _ it = before_extending it.args.self.old
+
+pub string-impl-Extend-String-for-String-extend-loop-item-preserved :
+    needs.string-impl-Extend-String-for-String-extend-loop-item-preserved-goal
+string-impl-Extend-String-for-String-extend-loop-item-preserved _ it =
+    after_pushing it.loop-item.invariant it.push_str.ensures.value it.push_str.ensures.is_utf8
+
+pub borrow-cow-impl-Extend-CowStr-a-for-String-extend-loop-item-init :
+    needs.borrow-cow-impl-Extend-CowStr-a-for-String-extend-loop-item-init-goal
+borrow-cow-impl-Extend-CowStr-a-for-String-extend-loop-item-init _ it = before_extending it.args.self.old
+
+pub borrow-cow-impl-Extend-CowStr-a-for-String-extend-loop-item-preserved :
+    needs.borrow-cow-impl-Extend-CowStr-a-for-String-extend-loop-item-preserved-goal
+borrow-cow-impl-Extend-CowStr-a-for-String-extend-loop-item-preserved _ it =
+    after_pushing it.loop-item.invariant it.push_str.ensures.value it.push_str.ensures.is_utf8
+
+pub string-box_str-impl-Extend-BoxStr-for-String-extend-loop-item-init :
+    ⦃the-boxed-text-BoxStr-read : boxed-text-BoxStr-read-Hidden {𝓁}⦄
+    → needs.string-box_str-impl-Extend-BoxStr-for-String-extend-loop-item-init-goal
+string-box_str-impl-Extend-BoxStr-for-String-extend-loop-item-init _ it = before_extending it.args.self.old
+
+pub string-box_str-impl-Extend-BoxStr-for-String-extend-loop-item-preserved :
+    ⦃the-boxed-text-BoxStr-read : boxed-text-BoxStr-read-Hidden {𝓁}⦄
+    → needs.string-box_str-impl-Extend-BoxStr-for-String-extend-loop-item-preserved-goal
+string-box_str-impl-Extend-BoxStr-for-String-extend-loop-item-preserved _ it =
+    after_pushing it.loop-item.invariant it.push_str.ensures.value it.push_str.ensures.is_utf8
+
 no_bytes : (bytes : List ℕ) → length bytes ≡ 0 → bytes ≡ []
 no_bytes [] _ = refl
 no_bytes (_ ∷ _) h = absurd (grind only h)

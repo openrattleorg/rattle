@@ -49,7 +49,7 @@ from pathlib import Path
 
 import crate_index as B
 import crate_site as SITE
-from test_crate_site_markup import BIDI, Scan, check_headers_file, check_markup, html_files, policy_of, scan
+from crate_site_markup import BIDI, Scan, check_headers_file, check_markup, html_files, policy_of, scan
 
 HERE = Path(__file__).resolve().parent
 VECTORS = HERE / "crate_index_vectors"
@@ -439,7 +439,7 @@ def scenario_words(S):
         # what `requires` means today, said once, only where it applies
         http = page("http")
         if flat(http).count(S.REQUIRES_NOTE) != 1:
-            problems.append("a version with `requires` does not say that the Bazel rules do not read them: %r" % flat(http)[:300])
+            problems.append("a version with `requires` does not say to list what it requires: %r" % flat(http)[:300])
         if '<dt>Depends on</dt><dd><a href="../alone/">alone</a> <span class="v">1.0.0+</span><br><a href="../ascii/">ascii</a> <span class="v">0.2.0+</span></dd>' not in http:
             problems.append("the requirements of http are not links with their versions")
         for name in ("alone", "ascii"):

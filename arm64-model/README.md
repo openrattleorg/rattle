@@ -9,7 +9,7 @@ has no dependencies beyond Lean core. Tracking issue:
 64-bit A64, user mode. Decode, encode and execute for:
 
 - `ADD`/`SUB`, immediate and register variants (the register variant takes
-  an LSL shift amount only)
+  an LSL, LSR or ASR shift amount; ROR does not decode)
 - `ADD`/`SUB` immediate shifted by 12, `ADR`, `MOVZ`/`MOVK`/`MOVN`
 - `ADC`/`ADCS`/`SBC`/`SBCS`, `MADD`/`MSUB` (so `MUL`), `UMULH`/`SMULH`,
   `UDIV`/`SDIV`
@@ -18,7 +18,13 @@ has no dependencies beyond Lean core. Tracking issue:
   `REV` and `REV16`
 - `CSEL`/`CSINC` (so `CSET`)
 - `LDR`/`STR` of 8, 16, 32 and 64 bits, unsigned offset scaled by the width,
-  and `LDUR`/`STUR` of the same widths; the narrow loads fill with zeros
+  register offset (`UXTW`, `LSL`, `SXTW`, `SXTX`, with and without the shift),
+  and `LDUR`/`STUR` of the same widths; the narrow loads fill with zeros. The
+  same widths have `LDR`/`STR` pre-index and post-index forms (imm9, signed);
+  a writeback that would target the same general-purpose register as the data
+  register does not decode
+- `LDRSB`, `LDRSH` and `LDRSW`, unsigned offset scaled by the width, signed
+  loads that extend the sign (to 32 or 64 bits)
 - `LDAR`/`STLR`, and `SWPAL`, `CASAL`, `LDADDAL`, `LDCLRAL`, `LDEORAL`,
   `LDSETAL` and signed and unsigned `LDMAXAL`/`LDMINAL`, of every width, as one
   thread sees them
@@ -28,11 +34,12 @@ has no dependencies beyond Lean core. Tracking issue:
   `Rt2`, `LDP` into one register twice) do not decode
 - `B`, `BL`, `RET`, `BR`, `BLR`
 - `NOP`, `YIELD` and `DMB ISH`, which change nothing that one thread sees
-- `ADDS`/`SUBS`, immediate and register (LSL only), which set NZCV;
+- `ADDS`/`SUBS`, immediate and register (LSL, LSR or ASR), which set NZCV;
   `CMP` and `CMN` are these with `Rd = 31`
 - `AND`/`ORR`/`EOR`/`ANDS` and `BIC`/`ORN`/`EON`/`BICS`, shifted register
-  (LSL only). `MOV Xd, Xm` is `ORR Xd, XZR, Xm`, `MVN Xd, Xm` is
-  `ORN Xd, XZR, Xm` and `TST` is `ANDS` with `Rd = 31`
+  (LSL, LSR, ASR or ROR). `MOV Xd, Xm` is `ORR Xd, XZR, Xm`,
+  `MVN Xd, Xm` is `ORN Xd, XZR, Xm` and `TST` is `ANDS` with
+  `Rd = 31`
 - `B.cond` (all sixteen condition codes), `CBZ`/`CBNZ`, `TBZ`/`TBNZ`
 - `AND`/`ORR`/`EOR`/`ANDS`, immediate: any 64-bit bitmask immediate
   (`and x0, x1, #0xff`, `mov x0, #0x5555555555555555`, `tst x1, #0xf0`);
@@ -43,8 +50,9 @@ has no dependencies beyond Lean core. Tracking issue:
 
 - In double and single precision: `FADD`, `FSUB`, `FMUL`, `FDIV`, `FMADD`,
   `FMSUB`, `FNMADD`, `FMAX`/`FMIN`, `FMAXNM`/`FMINNM`, `FABS`, `FNEG`, `FSQRT`,
-  `FRINTN`/`FRINTP`/`FRINTM`/`FRINTZ`/`FRINTA`, `FCMP` of two registers,
-  `FCVT` between the two, `FMOV` to and from a general register, and
+  `FRINTN`/`FRINTP`/`FRINTM`/`FRINTZ`/`FRINTA`, `FCMP` and `FCMPE` of two
+  registers, `FCSEL` of three registers and a condition, `FCVT` between the
+  two, `FMOV` to and from a general register, and
   `FCVTZS`/`FCVTZU`/`SCVTF`/`UCVTF` with W and X registers
 - `CNT Vd.8B`, `ADDV Bd, Vn.8B` and `UMOV Wd, Vn.B[0]`, which together count
   the bits of a register
@@ -79,12 +87,12 @@ immediate (so `and sp, x1, #0xfffffffffffffff0`). Everywhere else it is XZR: rea
 yield zero and writes are discarded. An SP that is not 16-byte aligned is
 not checked; hardware faults on a load or store through one.
 
-Out of scope: other 32-bit variants, shifted-register forms beyond LSL,
-other loads and stores (`LDNP`/`STNP`, sign-extending loads, register
-offsets, pre- and post-index `LDR`/`STR`), exclusive loads and stores and
+Out of scope: other 32-bit variants, shifted-register forms beyond LSL/LSR/ASR
+(and ROR for the logical ones), other loads and stores (`LDNP`/`STNP`, register
+offsets), exclusive loads and stores and
 `CLREX` (the state has no monitor), other orderings of the atomic forms, the
 rest of the system instructions, floating point in half precision and on
-vectors, `FCSEL`, `FCMPE` and the other floating-point and
+vectors, the other floating-point and
 SIMD forms not listed above, and faults, including
 the SP alignment fault and that of an atomic form at an unaligned address.
 

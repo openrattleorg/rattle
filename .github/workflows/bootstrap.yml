@@ -223,9 +223,11 @@ jobs:
 
   # The new compiler on the programs of rattle/tests (#1493), after both uploads
   # are compared. A failed comparison still lets us see the program results.
+  # Also after a push: a pull request runs them only when it changes that lane, so
+  # three tests stayed broken on main until the weekly build (#2151).
   programs:
-    needs: [second, same]
-    if: "!cancelled() && needs.second.result == 'success'"
+    needs: [last, second, same]
+    if: "!cancelled() && (needs.second.result == 'success' || needs.last.result == 'success')"
     uses: ./.github/workflows/rattle-programs.yml
     permissions:
       contents: read
@@ -238,7 +240,9 @@ jobs:
   pin:
     name: offer this compiler to the pull requests' tests
     needs: [same, programs]
-    if: github.ref == 'refs/heads/main' && github.repository == 'openrattleorg/rattle'
+    # Each build skips `last` or `second`, and without a word on the state of the
+    # jobs before it GitHub skips a job when any of those was skipped.
+    if: "!cancelled() && needs.same.result == 'success' && needs.programs.result == 'success' && github.ref == 'refs/heads/main' && github.repository == 'openrattleorg/rattle'"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

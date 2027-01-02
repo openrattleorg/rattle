@@ -1,0 +1,142 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A closure captures the fields that an `if let` or a `while let` binds, as it does for a `match`, and not all of the value.
+//! So what is beside them stays outside, is dropped there, and can be used there. rustc captures this way from 1.100 on.
+
+#![dialect(Rust)]
+
+struct Noisy(&'static str);
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        println!("  drop {}", self.0);
+    }
+}
+
+struct Pair {
+    first: Option<Noisy>,
+    second: Noisy,
+    count: u32,
+}
+
+fn pair(first: &'static str, second: &'static str) -> Pair {
+    Pair {
+        first: Some(Noisy(first)),
+        second: Noisy(second),
+        count: 3,
+    }
+}
+
+fn empty(second: &'static str) -> Pair {
+    Pair {
+        first: None,
+        second: Noisy(second),
+        count: 3,
+    }
+}
+
+/// Calls it and drops it, so what it captured by value is gone when this returns.
+fn call(name: &str, closure: impl FnOnce()) {
+    println!("{name}");
+    closure();
+    println!("  returned");
+}
+
+fn main() {
+    {
+        let value = pair("a1", "a2");
+        call("match", || match value {
+            Pair { first: Some(_first), .. } => println!("  matched"),
+            _ => {}
+        });
+    }
+    {
+        let value = pair("b1", "b2");
+        call("if let", || {
+            if let Pair { first: Some(_first), .. } = value {
+                println!("  matched");
+            }
+        });
+    }
+    {
+        let value = pair("c1", "c2");
+        call("while let", || {
+            while let Pair { first: Some(_first), .. } = value {
+                println!("  matched");
+                break;
+            }
+        });
+    }
+    {
+        let value = pair("d1", "d2");
+        call("a chain", || {
+            if let Pair { first: Some(_first), .. } = value
+                && value.count == 3
+            {
+                println!("  matched");
+            }
+        });
+    }
+    {
+        // It only tests the number, so even a `move` closure takes nothing else.
+        let value = pair("e1", "e2");
+        call("a test", move || {
+            if let Pair { count: 3, .. } = value {
+                println!("  matched");
+            }
+        });
+    }
+    {
+        let value = pair("f1", "f2");
+        let closure = || {
+            if let Pair { first: Some(_first), .. } = value {
+                println!("  matched");
+            }
+        };
+        let beside = value.second;
+        call("used beside it", closure);
+        println!("  still here: {}", beside.0);
+    }
+    // What a pattern doesn't match is captured the same way, so the closure doesn't take the field beside it.
+    {
+        let value = empty("g2");
+        call("if let, no match", || {
+            if let Pair { first: Some(_first), .. } = value {
+                println!("  matched");
+            }
+        });
+        println!("  after");
+    }
+    {
+        let value = empty("h2");
+        call("else, no match", || {
+            if let Pair { first: Some(_first), .. } = value {
+                println!("  matched");
+            } else {
+                println!("  missed");
+            }
+        });
+        println!("  after");
+    }
+    {
+        let value = empty("i2");
+        call("while let, no match", || {
+            while let Pair { first: Some(_first), .. } = value {
+                println!("  matched");
+                break;
+            }
+        });
+        println!("  after");
+    }
+    {
+        let value = empty("j2");
+        call("a move closure, no match", move || {
+            if let Pair { first: Some(_first), .. } = value {
+                println!("  matched");
+            }
+        });
+        println!("  after");
+        drop(value.second);
+    }
+}

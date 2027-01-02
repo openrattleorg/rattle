@@ -7,6 +7,39 @@
 
 use arena::Arena;
 use std::alloc::{Allocator, Global};
+use std::ops::{Index, IndexMut};
+
+ghost { from Rattle.core.specs.Sequences.Slice use HasAt };
+ghost { from native.List use set };
+
+// These three operations must finish even if the allocator's methods never return.
+fn empty_in<T, A: Allocator>(alloc: A) -> Vec<T, A>
+    ensures { result ≡ [] }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    Vec::new_in(alloc)
+}
+
+fn last<'a, T, A: Allocator + 'a>(items: &'a Vec<T, A>) -> &'a T
+    requires { 0 < length items.now }
+    ensures { HasAt items.now (length items.now - 1) result.now }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    Index::index(items, items.len() - 1)
+}
+
+fn replace_at<T, A: Allocator>(items: &mut Vec<T, A>, index: usize, value: T) -> T
+    requires { index < length items.old }
+    ensures previous { HasAt items.old index result }
+    ensures writes { items.new ≡ set items.old index value }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    std::mem::replace(IndexMut::index_mut(items, index), value)
+}
 
 fn push_twice<A: Allocator>(numbers: &mut Vec<u8, A>, number: u8)
     ensures { length numbers.new ≡ length numbers.old + 2 }
@@ -18,11 +51,14 @@ fn push_twice<A: Allocator>(numbers: &mut Vec<u8, A>, number: u8)
 fn main() -> u8 {
     let Ok(arena) = Arena::new_in(12, Global) else { return 1 };
     let Ok(unaligned) = Arena::new_in(1, &*arena) else { return 1 };
-    let _empty: Vec<u128, _> = Vec::new_in(&*unaligned);
+    let _empty: Vec<u128, _> = empty_in(&*unaligned);
 
     let mut numbers = Vec::with_capacity_in(1, &*arena);
     push_twice(&mut numbers, 20);
-    numbers[1] = 22;
+    let old = replace_at(&mut numbers, 1, 22);
+    if old != 20 || *last(&numbers) != 22 {
+        return 4;
+    }
     let mut copy = numbers.clone();
 
     let Err(_) = numbers.try_reserve(8) else { return 2 };

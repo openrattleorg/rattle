@@ -33131,3 +33131,60 @@ fn a_long_comparison_that_fails_late_is_shown_by_its_part() {
     let deep = said(format!("z {}", far("z")), format!("z {}", far("(s z)")));
     assert!(deep.contains("(right): `j a (j a "), "{deep}");
 }
+
+/// A refusal of a text reached through a symbolic link quotes none of it, whether the file is checked or imported: the link may lead
+/// to a key or a token. A link to a file of antt's is checked as the file is.
+#[test]
+fn a_text_reached_through_a_link_is_not_quoted_in_its_refusal() {
+    let tree = Tree::new(
+        "link-not-quoted",
+        &[
+            ("antt-project.json", r#"{"name":"l"}"#),
+            (
+                "src/Lib.antt",
+                "mod Importer\nmod Linked\nmod Main\nmod Plain\nmod Token\n",
+            ),
+            ("secret", "not_a_secret\n"),
+            ("good", "pub data N : Type 0 where\n  z : N\n"),
+            ("src/Plain.antt", "not_a_secret\n"),
+            ("src/Importer.antt", "use l.Token\n"),
+            (
+                "src/Main.antt",
+                "from l.Linked use N\n\nabbrev t : N → N\nt x = x\n",
+            ),
+        ],
+    );
+    if !crate::tests::try_link("../secret", tree.path("src/Token.antt"))
+        || !crate::tests::try_link("../good", tree.path("src/Linked.antt"))
+    {
+        return;
+    }
+    let said = |rel: &str| -> Vec<String> {
+        let c = check_file(&tree, rel);
+        (c.stopped.iter())
+            .chain(c.modules.iter().flat_map(|m| &m.stopped))
+            .chain(c.decls.iter().flat_map(|d| &d.errors))
+            .map(|e| e.words().into_owned())
+            .collect()
+    };
+    // (a file that is no link is quoted: the words below are left out for the link alone)
+    let plain = said("src/Plain.antt");
+    assert!(
+        plain.iter().any(|it| it.contains("not_a_secret")),
+        "{plain:?}"
+    );
+    for rel in ["src/Token.antt", "src/Importer.antt"] {
+        let refused = said(rel);
+        assert!(
+            refused.iter().any(|it| it.contains("symbolic link")),
+            "{rel}: {refused:?}"
+        );
+        assert!(
+            !refused.iter().any(|it| it.contains("not_a_secret")),
+            "{rel}: {refused:?}"
+        );
+    }
+    for rel in ["src/Linked.antt", "src/Main.antt"] {
+        assert_eq!(said(rel), [""; 0], "{rel}");
+    }
+}

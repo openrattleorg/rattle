@@ -33,7 +33,7 @@ pub fn interface(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
             disk::remove_old(path)?;
             open_for_codegen(arguments, pool)?
         }
-        None => open(arguments, pool)?,
+        None => open_lazily(arguments, arguments.tests, pool)?,
     };
     let outcome = session.interface(pool);
     check_layouts(arguments, &session)?;
@@ -122,7 +122,7 @@ fn add_layouts(versions: &mut Versions, interface: &Interface, layouts: &Arc<Uni
 
 #[unconfined]
 pub fn mir(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
-    let mut session = open(arguments, pool)?;
+    let mut session = open_lazily(arguments, arguments.tests, pool)?;
     let mir = match session.check(pool) {
         Ok(batches) => Ok((
             whole_crate(&batches),
@@ -130,7 +130,18 @@ pub fn mir(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
         )),
         Err(errors) => Err(errors),
     };
+    check_layouts(arguments, &session)?;
     finish(arguments, session, mir)
+}
+
+#[unconfined]
+pub fn analysis(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let mut session = open_lazily(arguments, arguments.tests, pool)?;
+    let checked = session.check(pool);
+    check_layouts(arguments, &session)?;
+    checked.map_err(|errors| render::errors(&session, &errors))?;
+    let text = crate::analysis::methods(&session)?;
+    disk::write(arguments.output, text.as_bytes())
 }
 
 #[unconfined]
@@ -176,10 +187,10 @@ pub fn add_own_versions(versions: &mut Versions, interface: &Interface, layouts:
 
 #[unconfined]
 pub fn shims(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
-    let mut session = open(arguments, pool)?;
-    let source = session
-        .shims(pool)
-        .map_err(|errors| render::errors(&session, &errors))?;
+    let mut session = open_lazily(arguments, arguments.tests, pool)?;
+    let source = session.shims(pool);
+    check_layouts(arguments, &session)?;
+    let source = source.map_err(|errors| render::errors(&session, &errors))?;
     disk::write(arguments.output, source.as_bytes())
 }
 
@@ -197,6 +208,7 @@ pub fn link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     link_inputs(arguments, inputs, &DebugInfo::new(), pool)
 }
 
+/// Reads saved MIR units, validates their item IDs, and writes an executable for the selected ARM64 target.
 #[unconfined]
 pub fn arm64_link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     let Some((os, cpu)) = arguments.arm64() else {
@@ -255,11 +267,21 @@ pub fn link_inputs(
     if let Some(path) = arguments.image {
         return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
     }
-    check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
-
+    let crossings = stored::load_crossings(&inputs, pool)?;
     let main = ItemId::root(arguments.crate_name).child("main");
-    let needed = stored::load_reached(&inputs, main, pool)?;
-    parallel::leave(pool, inputs);
+    let needed = if adapters::needs_image(&crossings).is_none() {
+        let reached = stored::load_reached(&inputs, main, pool)?;
+        parallel::leave(pool, inputs);
+        reached
+    } else if let Some(name) = adapters::only_in_image(&crossings) {
+        return Err(format!("error: {}", messages::needs_image(name.as_str())));
+    } else {
+        // It checks that no name is exported twice.
+        boundary_of(arguments, &crossings)?;
+        let objects = adapters::add_joined(stored::load_whole(inputs, pool)?, arguments.limits)
+            .map_err(|error| format!("error: {}", messages::adapter_error(&error)))?;
+        pruned(objects, vec![main], pool)
+    };
 
     let (limits, config) = (arguments.limits, arguments.runtime());
     let program = codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(
@@ -421,6 +443,7 @@ fn read_objects(
     Ok((all, objects))
 }
 
+/// Opens each input file, giving the versions read and the opened inputs.
 #[unconfined]
 pub fn open_objects(
     arguments: &Arguments<'_>,
@@ -435,6 +458,7 @@ pub fn open_objects(
     Ok((all, inputs))
 }
 
+/// The message for a build error, worded specially for a link and for a Windows link.
 pub fn link_error(arguments: &Arguments<'_>, error: &BuildError) -> String {
     let main = format!("{}::main", arguments.crate_name);
     match error {
@@ -446,15 +470,12 @@ pub fn link_error(arguments: &Arguments<'_>, error: &BuildError) -> String {
     }
 }
 
+/// The message for an error reading the image at `path`.
 pub fn image_error(path: &str, error: &hosted::Error) -> String {
     format!("error: {}", messages::image_error(path, error))
 }
 
-#[unconfined]
-pub fn open(arguments: &Arguments<'_>, pool: &Pool) -> Result<Session, String> {
-    open_with(arguments, arguments.tests, pool)
-}
-
+/// Loads the session from the arguments, decoding everything at once.
 #[unconfined]
 pub fn open_with(arguments: &Arguments<'_>, tests: Tests, pool: &Pool) -> Result<Session, String> {
     let (session, ..) = load(arguments, tests, Decoding::AtOnce, pool)?;
@@ -496,6 +517,7 @@ enum Decoding {
     OnFirstUse,
 }
 
+/// Reads the interfaces and the root file into a session, with the settings the arguments give.
 #[unconfined]
 fn load(
     arguments: &Arguments<'_>,
@@ -554,6 +576,7 @@ fn load(
     }
 }
 
+/// Reads each dependency interface, checking its unwinding and adding its versions and checksums.
 #[unconfined]
 fn read_interfaces(
     arguments: &Arguments<'_>,
@@ -579,6 +602,7 @@ fn read_interfaces(
     Ok(interfaces)
 }
 
+/// Reads one interface file, giving its versions, the interface, and its checksum if asked for.
 #[unconfined]
 fn read_interface(
     path: &str,
@@ -590,6 +614,7 @@ fn read_interface(
     Ok((versions, interface, sum))
 }
 
+/// The file's checksum, when the step wants it summed, and none otherwise.
 fn sum_if_asked(
     path: &str,
     file: &[u8],
@@ -602,6 +627,7 @@ fn sum_if_asked(
     }
 }
 
+/// Reads each codegen interface file, adding its versions and checksums.
 #[unconfined]
 fn read_codegen_interfaces(
     arguments: &Arguments<'_>,
@@ -621,6 +647,10 @@ fn read_codegen_interfaces(
     Ok(interfaces)
 }
 
+/// Reads the codegen interface file at `path`, and returns its versions and layouts. With
+/// `Decoding::AtOnce` or `Summed` the items are decoded at once, so a damaged file fails here;
+/// with `Decoding::OnFirstUse` they stay stored, and are decoded when an item is first used, as
+/// [`check_layouts`] notes.
 fn layouts_in(
     path: &str,
     file: Vec<u8>,
@@ -649,6 +679,10 @@ pub fn check_layouts(arguments: &Arguments<'_>, session: &Session) -> Result<(),
     Ok(())
 }
 
+/// Opens a session for a step that writes a codegen interface, as [`interface`] and
+/// [`codegen_interface`] do. It is [`open_for_linking`], so it needs a `--codegen-interface`
+/// for each `--interface`, but drops the versions of the interfaces that it read, which these
+/// steps do not use.
 #[unconfined]
 pub fn open_for_codegen(arguments: &Arguments<'_>, pool: &Pool) -> Result<Session, String> {
     let (session, _) = open_for_linking(arguments, pool)?;
@@ -671,6 +705,8 @@ pub fn open_for_linking(
     Ok((session, used))
 }
 
+/// Puts the functions and declarations of every batch into one [`Unit`], which the [`mir`] step
+/// writes as a single file.
 pub fn whole_crate(batches: &[Arc<Unit>]) -> Unit {
     let (mut functions, mut declarations) = (Vec::new(), Vec::new());
     for batch in batches {

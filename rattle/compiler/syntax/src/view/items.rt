@@ -410,6 +410,7 @@ impl<'a> View<'a> for BodyText<'a> {
 impl<'a> BodyText<'a> {
     ghost { from Rattle.syntax.specs.Views use body_text_of };
 
+    /// The brace block this body is written in, which the other methods read from.
     #[inline(always)]
     fn node(self) -> Subtree<'a>
         ensures { (result ≡ self.node) × Plays result Role.braces }
@@ -417,10 +418,12 @@ impl<'a> BodyText<'a> {
         self.node
     }
 
+    /// From the opening `{` to the closing `}`.
     pub fn span(self) -> Span {
         self.node().span()
     }
 
+    /// The body as an `Input` to parse or scan. Positions in it count bytes from the body's `{`.
     pub fn input(self) -> crate::Input<'a>
         ensures {
             (input_of result ≡ body_text_of self) × (length result.text.now ≤ MAX_FILE_BYTES)
@@ -429,6 +432,7 @@ impl<'a> BodyText<'a> {
         self.node().input()
     }
 
+    /// The body's text, from its `{` to its `}`, as `parse_body` reads it.
     pub fn as_str(self) -> &'a str
         ensures { length result.now ≤ MAX_FILE_BYTES }
     {
@@ -436,6 +440,7 @@ impl<'a> BodyText<'a> {
     }
 }
 
+/// A `struct` or `union` declaration, as `ItemKind::Struct` and `ItemKind::Union` hold it.
 #[derive(Clone, Copy)]
 pub struct Struct<'a> {
     name: Ident<'a>,
@@ -445,24 +450,28 @@ pub struct Struct<'a> {
 }
 
 impl<'a> Struct<'a> {
+    /// The name it is declared with, as in `struct NAME { .. }` or `union NAME { .. }`.
     pub fn name(self) -> Ident<'a>
         ensures { result ≡ self.name }
     {
         self.name
     }
 
+    /// Its generic parameters, those in `<..>`. Empty when there are none.
     pub fn generics(self) -> List<'a, Generic<'a>>
         ensures { result ≡ self.generics }
     {
         self.generics
     }
 
+    /// The parts of its `where` clause. Empty when there is no `where`.
     pub fn predicates(self) -> List<'a, Predicate<'a>>
         ensures { result ≡ self.predicates }
     {
         self.predicates
     }
 
+    /// Its fields: none for `struct S;`, tuple for `struct S(T);`, named for `struct S { x: T }`.
     pub fn fields(self) -> Fields<'a>
         ensures { result ≡ self.fields }
     {
@@ -470,6 +479,8 @@ impl<'a> Struct<'a> {
     }
 }
 
+/// The fields of a struct or a variant: `Unit` for `struct S;` or `V`, `Tuple` for `struct S(T);`
+/// or `V(T)`, and `Named` for `struct S { x: T }` or `V { x: T }`.
 #[derive(Clone, Copy)]
 pub enum Fields<'a> {
     Unit,
@@ -497,6 +508,7 @@ impl<'a> View<'a> for Fields<'a> {
     }
 }
 
+/// One field of a struct, union or enum variant, as written: its attributes, visibility and kind.
 #[derive(Clone, Copy)]
 pub struct Field<'a> {
     attributes: List<'a, Attribute<'a>>,
@@ -505,18 +517,21 @@ pub struct Field<'a> {
 }
 
 impl<'a> Field<'a> {
+    /// The attributes written on this field, in the order written.
     pub fn attributes(self) -> List<'a, Attribute<'a>>
         ensures { result ≡ self.attributes }
     {
         self.attributes
     }
 
+    /// The field's visibility, as written. A field with no `pub` marker is `Visibility::Private`.
     pub fn visibility(self) -> Visibility<'a>
         ensures { result ≡ self.visibility }
     {
         self.visibility
     }
 
+    /// The field's kind: a real field with a type, or a ghost field with a term type.
     pub fn kind(self) -> FieldKind<'a>
         ensures { result ≡ self.kind }
     {
@@ -557,16 +572,22 @@ impl<'a> View<'a> for Field<'a> {
     }
 }
 
+/// The shape of a field: either a real field or a ghost field.
 #[derive(Clone, Copy)]
 pub enum FieldKind<'a> {
+    /// A real field: `is_pinned` is true for a `pin` field, `name` is `None` for a tuple field,
+    /// and `ty` is the field's type.
     Real {
         is_pinned: bool,
         name: Option<Ident<'a>>,
         ty: Type<'a>,
     },
+    /// A ghost field (`ghost name: { ty }`), which carries a name and a term type rather than a
+    /// runtime type.
     Ghost { name: Ident<'a>, ty: Term<'a> },
 }
 
+/// An enum declaration: its name, generic parameters, predicates and variants.
 #[derive(Clone, Copy)]
 pub struct Enum<'a> {
     name: Ident<'a>,
@@ -576,24 +597,29 @@ pub struct Enum<'a> {
 }
 
 impl<'a> Enum<'a> {
+    /// The enum's name, as written.
     pub fn name(self) -> Ident<'a>
         ensures { result ≡ self.name }
     {
         self.name
     }
 
+    /// The generic parameters in `<..>` after the enum's name, with their bounds and defaults.
     pub fn generics(self) -> List<'a, Generic<'a>>
         ensures { result ≡ self.generics }
     {
         self.generics
     }
 
+    /// The `where` clauses, `logic l` declarations and level bounds written on the enum. A later
+    /// pass resolves them.
     pub fn predicates(self) -> List<'a, Predicate<'a>>
         ensures { result ≡ self.predicates }
     {
         self.predicates
     }
 
+    /// The variants declared in the enum body, in the order written.
     pub fn variants(self) -> List<'a, Variant<'a>>
         ensures { result ≡ self.variants }
     {
@@ -601,6 +627,7 @@ impl<'a> Enum<'a> {
     }
 }
 
+/// One variant of an enum, as written: its attributes, name, fields and optional discriminant.
 #[derive(Clone, Copy)]
 pub struct Variant<'a> {
     attributes: List<'a, Attribute<'a>>,
@@ -610,24 +637,31 @@ pub struct Variant<'a> {
 }
 
 impl<'a> Variant<'a> {
+    /// The attributes written on this variant; the resolver reads `#[default]` and `#[non_exhaustive]`
+    /// here.
     pub fn attributes(self) -> List<'a, Attribute<'a>>
         ensures { result ≡ self.attributes }
     {
         self.attributes
     }
 
+    /// The variant's name, as written.
     pub fn name(self) -> Ident<'a>
         ensures { result ≡ self.name }
     {
         self.name
     }
 
+    /// The variant's fields: `Fields::Unit` for a bare variant, `Fields::Tuple` for `Name(..)` and
+    /// `Fields::Named` for `Name { .. }`.
     pub fn fields(self) -> Fields<'a>
         ensures { result ≡ self.fields }
     {
         self.fields
     }
 
+    /// The discriminant expression written after `=`, if any. It is only an expression here; a later
+    /// pass evaluates it in the enum's `repr`, or as an `isize` without one.
     pub fn discriminant(self) -> Option<Expr<'a>>
         ensures { result ≡ self.discriminant }
     {
@@ -656,6 +690,8 @@ impl<'a> View<'a> for Variant<'a> {
     }
 }
 
+/// A trait declaration: its header (name, generics, supertraits and predicates) and the items
+/// written in its body.
 #[derive(Clone, Copy)]
 pub struct Trait<'a> {
     name: Ident<'a>,
@@ -666,30 +702,39 @@ pub struct Trait<'a> {
 }
 
 impl<'a> Trait<'a> {
+    /// The trait's name, as written.
     pub fn name(self) -> Ident<'a>
         ensures { result ≡ self.name }
     {
         self.name
     }
 
+    /// The generic parameters in `<..>` after the trait's name, with their bounds and defaults.
     pub fn generics(self) -> List<'a, Generic<'a>>
         ensures { result ≡ self.generics }
     {
         self.generics
     }
 
+    /// The bounds written after `:` in the trait's header, such as `Shape` in `trait Circle: Shape`.
+    /// Each holds for `Self`; a later pass resolves them and rejects a cycle.
     pub fn supertraits(self) -> List<'a, Bound<'a>>
         ensures { result ≡ self.supertraits }
     {
         self.supertraits
     }
 
+    /// The `where` clauses, `logic l` declarations and level bounds such as `l >= 1` written on
+    /// the trait. A later pass resolves them; `supertraits` holds only the bounds written directly
+    /// after `:`.
     pub fn predicates(self) -> List<'a, Predicate<'a>>
         ensures { result ≡ self.predicates }
     {
         self.predicates
     }
 
+    /// The items written in the trait's body, in the order written. Each is an `Item`, so a
+    /// caller reads its `kind` to tell methods, associated types, constants and ghosts apart.
     pub fn members(self) -> List<'a, Item<'a>>
         ensures { result ≡ self.members }
     {
@@ -741,24 +786,30 @@ pub struct Impl<'a> {
 }
 
 impl<'a> Impl<'a> {
+    /// The generics written after `impl`, before the trait or type.
     pub fn generics(self) -> List<'a, Generic<'a>>
         ensures { result ≡ self.generics }
     {
         self.generics
     }
 
+    /// The `!` or `?` written before the trait, or `Positive` when the impl has neither. A
+    /// negative impl withholds its trait from the type; a later pass checks which traits may be
+    /// withheld, and from which type.
     pub fn polarity(self) -> Polarity
         ensures { result ≡ self.polarity }
     {
         self.polarity
     }
 
+    /// The trait named in the header, or `None` for an inherent impl.
     pub fn trait_path(self) -> Option<Path<'a>>
         ensures { result ≡ self.trait_path }
     {
         self.trait_path
     }
 
+    /// The type the impl is for: the one after `for`, or the whole type of an inherent impl.
     pub fn self_type(self) -> Type<'a>
         ensures { result ≡ self.self_type }
     {
@@ -772,12 +823,15 @@ impl<'a> Impl<'a> {
         self.name
     }
 
+    /// The parts of the impl's `where`, in the order written.
     pub fn predicates(self) -> List<'a, Predicate<'a>>
         ensures { result ≡ self.predicates }
     {
         self.predicates
     }
 
+    /// The items written in the impl's body, in the order written. A later pass refuses any
+    /// member of a negative impl.
     pub fn members(self) -> List<'a, Item<'a>>
         ensures { result ≡ self.members }
     {

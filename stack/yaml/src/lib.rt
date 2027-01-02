@@ -1,0 +1,47 @@
+#![dialect(Rust)]
+
+//! An alias-free, bounded YAML 1.2 configuration subset (issue #2332).
+//! The reader and deterministic flow writer are pure and do no I/O.
+//! See the README for the forms this first part does not read.
+
+mod block;
+mod inline;
+mod scalar;
+mod write;
+
+#[cfg(test)]
+mod tests;
+
+pub use write::{emit, Unwritable};
+
+/// The largest document read or written, in UTF-8 bytes.
+pub const MAX_SIZE: usize = 1 << 20;
+/// The largest number of collections on a path through a document.
+pub const MAX_DEPTH: usize = 64;
+
+/// A YAML value in the supported subset. Mapping keys are strings.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    Float(f64),
+    String(String),
+    Sequence(Vec<Value>),
+    /// Members in document order. The reader and writer refuse duplicates.
+    Mapping(Vec<(String, Value)>),
+}
+
+/// Why the reader stopped, with a 1-based line and UTF-8 byte column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub line: usize,
+    pub column: usize,
+    pub why: &'static str,
+}
+
+/// Reads one document. An empty document has the value `Null`.
+/// Anchors, aliases and explicit tags are refused and never expanded.
+pub fn parse(text: &str) -> Result<Value, Refused> {
+    block::read(text)
+}

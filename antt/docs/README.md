@@ -35,6 +35,7 @@ Everything longer is here, one topic per file.
 | `layout.md` | the folders, the gate and each command |
 | `what-accepted-says.md` | what a verdict says, and what the cache adds to the trusted base |
 | `soundness-record.md` | every wrong yes found, by layer, with dates; the nets that look for them; what is argued and not proved; the public record of Lean, Agda and Verus |
+| [`soundness-tests.md`](soundness-tests.md) | for each row that the soundness record closes with nothing left: the test in the tree that a search matched to it, or that the search found none |
 | `soundness-ledger.md` | of the old kernel: invariants I1–I18, the areas in which checkers of this kind go wrong, what is outside published theorems |
 | `debug-only-checks.md` | every `debug_assert!` and `debug_assertions` in the crates, by file and item, and why it may stay; the rule; the gate compares the table with the code |
 | `elaborator/` | the elaborator's specification, one file per chapter (`README.md` indexes them): pipeline, lexing/layout/mixfix, scope checking, the bidirectional rules, metavariables, the compiler of matches (`matches/`, with its own numbering) and the derived definitions, the report and the formatter; these files are kept one sentence per line |

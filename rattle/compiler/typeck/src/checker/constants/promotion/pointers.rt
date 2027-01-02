@@ -6,13 +6,22 @@
 ghost { from Rattle.typeck.specs.Ids use Grows, HasExpr, HasTy };
 ghost { from RattleLemmas.Quantifiers use All };
 
+use super::hides_fields;
 use crate::checker::Checker;
 use crate::tree::is_in;
 use crate::{Computing, Expr, ExprKind};
 use base::{SmallVec, Span};
 use std::collections::HashSet;
-use types::Ty;
+use types::{Definition, Head, ItemKind, Ty};
 use walk::{Preorder, Seen};
+
+/// Whether the first variant has a public field, which other crates see beside its private ones.
+fn shows_a_field(definition: &Definition) -> bool {
+    match definition.variants().first() {
+        Some(only) => only.fields().iter().any(|it| it.is_public()),
+        None => false,
+    }
+}
 
 impl Checker<'_> {
     /// Each expression that gives a raw pointer, and the parts that the pointer may come from.
@@ -28,6 +37,39 @@ impl Checker<'_> {
             }
         }
         sources
+    }
+
+    /// Whether any type that has been made is a raw pointer or has one in a field, unless another crate hides all of its fields.
+    pub(crate) fn may_hold_pointers(&self) -> bool {
+        if self.cx.any_is_raw_pointer() {
+            return true;
+        }
+        let (mut waiting, mut seen) = (self.cx.named_types(), HashSet::new());
+        while let Some(id) = waiting.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(item) = self.cx.items().find(id) else {
+                continue;
+            };
+            let ItemKind::Type(definition) = item.kind() else {
+                continue;
+            };
+            if hides_fields(definition) && !shows_a_field(definition) {
+                continue;
+            }
+            let table = item.table();
+            for index in 0..table.len() {
+                let head = table.head_at(Ty::from_index(index));
+                if self.cx.is_raw_pointer(head) {
+                    return true;
+                }
+                if let Head::Named(part) = head {
+                    waiting.push(part);
+                }
+            }
+        }
+        false
     }
 
     /// The `const` blocks that make a raw pointer. It may come from any borrow in them.

@@ -168,10 +168,7 @@ fn later<T: Types>(node: &NodeRecord<T>, place: &PatPlace<T>) -> bool {
 
 /// The constructor that the path has taken at a place that it has split: the label has it there.
 fn taken_at<T: Types>(label: &Label<T>, place: &PatPlace<T>) -> Option<T::Con> {
-    let mut slot = *label.columns.get(place.column)?;
-    for step in place.path.iter() {
-        slot = label.row(slot).parts.at(*step)?;
-    }
+    let slot = label.slot_at(place.column, &place.path)?;
     match &label.row(slot).parts {
         Parts::Con(c, _) => Some(*c),
         Parts::Whole | Parts::Tuple(..) => None,

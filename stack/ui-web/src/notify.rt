@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+
+//! System notifications, over `script`: ask the person for permission
+//! (`request`), show one (`show`), take it away (`close`), and hear what
+//! became of it.
+//!
+//! Owns: the snippets that talk to the browser, and reading their answers.
+//! Never absorbs: the channel rules and running a snippet, which stay
+//! `script`'s, or push messages from a server, which need a service worker.
+//!
+//! The property it keeps, tested in `tests/notify.rt`: a title, body, tag or
+//! icon is written as JSON, so no text a caller passes adds code to a
+//! snippet.
+
+use crate::js::Answer;
+use crate::script::{ScriptError, post, run};
+use json::{Value, encode};
+
+/// A notification. Only the title is required.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Notification<'a> {
+    pub title: &'a str,
+    pub body: Option<&'a str>,
+    /// A new notification replaces the one shown with the same tag.
+    pub tag: Option<&'a str>,
+    /// The address of an image.
+    pub icon: Option<&'a str>,
+}
+
+/// Whether the page may show notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    Granted,
+    Denied,
+    /// The person has not answered: call `request` from a click.
+    NotAsked,
+    /// This browser has no notifications.
+    Unsupported,
+}
+
+/// What came back on the channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Update {
+    /// The answer to `request`. Also the answer to `show` when the page has
+    /// no permission, in which case nothing was shown.
+    Permission(Permission),
+    Shown,
+    Clicked,
+    /// It is gone: the person, the system or `close` took it away.
+    Closed,
+    /// It could not be shown, with the browser's reason if it gave one.
+    Failed(String),
+}
+
+impl Update {
+    /// Reads the detail of a custom event on the channel. `None` when it is
+    /// not one that these snippets send.
+    pub fn read(detail: &str) -> Option<Update> {
+        match Answer::read(detail)? {
+            Answer::Message(value) => match value.as_str()? {
+                "shown" => Some(Update::Shown),
+                "clicked" => Some(Update::Clicked),
+                _ => None,
+            },
+            Answer::Done(value) => match value.as_str()? {
+                "closed" => Some(Update::Closed),
+                "granted" => Some(Update::Permission(Permission::Granted)),
+                "denied" => Some(Update::Permission(Permission::Denied)),
+                "default" => Some(Update::Permission(Permission::NotAsked)),
+                "unsupported" => Some(Update::Permission(Permission::Unsupported)),
+                _ => None,
+            },
+            Answer::Failed(why) => Some(Update::Failed(why)),
+        }
+    }
+}
+
+/// The snippet `request` sends.
+pub const REQUEST: &str = "const kind = globalThis.Notification;
+return kind ? await kind.requestPermission() : \"unsupported\";";
+
+/// The snippet `show` sends.
+pub fn show_snippet(notification: &Notification<'_>) -> String {
+    let text = |s: &str| Value::String(s.to_owned());
+    let options = [("body", notification.body), ("tag", notification.tag), ("icon", notification.icon)];
+    let options = options.iter().filter_map(|(name, value)| Some(((*name).to_owned(), text((*value)?)))).collect();
+    format!(
+        "const kind = globalThis.Notification;
+if (kind?.permission !== \"granted\") return kind?.permission ?? \"unsupported\";
+const shown = new kind({}, {});
+return await new Promise((done, fail) => {{
+    shown.onshow = () => channel.send(\"shown\");
+    shown.onclick = () => channel.send(\"clicked\");
+    shown.onclose = () => done(\"closed\");
+    shown.onerror = () => fail(\"the system did not show it\");
+    channel.onmessage = () => shown.close();
+}});",
+        encode(&text(notification.title)),
+        encode(&Value::Object(options))
+    )
+}
+
+/// Asks the person whether the page may show notifications. Browsers only
+/// ask during a click or a key press. `Update::Permission` comes back on
+/// `channel`, without asking again if the person already chose.
+pub fn request(channel: &str) -> Result<(), ScriptError> {
+    run(channel, REQUEST)
+}
+
+/// Shows `notification`. What becomes of it comes back on `channel`. It
+/// stays when the app stops or shows another on the same channel, so give
+/// those you must tell apart their own channels.
+pub fn show(channel: &str, notification: &Notification<'_>) -> Result<(), ScriptError> {
+    run(channel, &show_snippet(notification))
+}
+
+/// Takes away the last notification shown on `channel`.
+pub fn close(channel: &str) -> Result<(), ScriptError> {
+    post(channel, Value::Null)
+}

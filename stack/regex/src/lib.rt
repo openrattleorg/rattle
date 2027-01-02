@@ -1,0 +1,163 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Regular expressions whose search takes time linear in the text, whatever the pattern.
+//!
+//! `parser` reads a pattern into a tree, `program` turns the tree into a list of steps, and `search` runs every
+//! possible way through the steps side by side, one character at a time. No way is ever tried a second time, so there
+//! is no pattern that makes a search explode.
+
+mod all;
+mod fold;
+mod parser;
+mod program;
+mod search;
+
+#[cfg(test)]
+mod tests;
+
+pub use all::{CapturesAll, FindAll, Split};
+
+use std::fmt;
+
+/// How many steps a pattern may have with `Regex::new`.
+pub const MAX_STEPS: usize = 10_000;
+
+/// How deep groups may be nested.
+pub const MAX_DEPTH: usize = 200;
+
+/// Why a pattern was refused, and at which byte of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub at: usize,
+    pub why: &'static str,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{} (at byte {} of the pattern)", self.why, self.at)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Where a match is, as byte offsets into the text. Both lie between characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Match {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// A pattern that is ready to search with.
+#[derive(Clone, Debug)]
+pub struct Regex {
+    program: program::Program,
+}
+
+impl Regex {
+    /// Reads a pattern of at most `MAX_STEPS` steps.
+    pub fn new(pattern: &str) -> Result<Regex, Refused> {
+        Regex::with_steps(pattern, MAX_STEPS)
+    }
+
+    /// Reads a pattern of at most `most` steps. A search takes at most about as many operations as the pattern has
+    /// steps for each character, and a repetition such as `a{100}` has the steps of `a` 100 times.
+    pub fn with_steps(pattern: &str, most: usize) -> Result<Regex, Refused> {
+        Ok(Regex { program: program::Program::new(parser::parse(pattern)?, most)? })
+    }
+
+    /// Whether the pattern matches anywhere in the text.
+    pub fn is_match(&self, text: &str) -> bool {
+        search::Search::new(&self.program, 1).run(text, 0, true).is_some()
+    }
+
+    /// The first match in the text. Of several that start there, it is the one that prefers the earlier alternative
+    /// of `a|b`, one more round of `a*`, and one round fewer of `a*?`.
+    pub fn find(&self, text: &str) -> Option<Match> {
+        let (places, end) = search::Search::new(&self.program, 1).run(text, 0, false)?;
+        Some(Match { start: places[0], end })
+    }
+
+    /// The first match in the text, with what each group matched.
+    pub fn captures<'a>(&'a self, text: &'a str) -> Option<Captures<'a>> {
+        self.captures_all(text).next()
+    }
+
+    /// All matches in the text, each after the one before. A match that reads nothing and lies right at the end of the
+    /// one before is left out.
+    ///
+    /// Each search is linear in the rest of the text. So is the whole, unless the pattern has to look far ahead for
+    /// short matches, as `.*x|a` does in a text of many `a` without an `x`. Then it takes up to the square.
+    pub fn find_all<'a>(&'a self, text: &'a str) -> FindAll<'a> {
+        FindAll::new(&self.program, text)
+    }
+
+    /// The same matches as `find_all`, with what each group matched.
+    pub fn captures_all<'a>(&'a self, text: &'a str) -> CapturesAll<'a> {
+        CapturesAll::new(&self.program, text)
+    }
+
+    /// The text with each match of `find_all` replaced by what `with` makes of it.
+    pub fn replace_all(&self, text: &str, mut with: impl FnMut(&Captures<'_>) -> String) -> String {
+        let mut replaced = String::new();
+        let mut from = 0;
+        for captures in self.captures_all(text) {
+            let whole = captures.whole();
+            replaced.push_str(&text[from..whole.start]);
+            replaced.push_str(&with(&captures));
+            from = whole.end;
+        }
+        replaced.push_str(&text[from..]);
+        replaced
+    }
+
+    /// What lies before, between and behind the matches of `find_all`. So there is always one piece more than matches.
+    pub fn split<'a>(&'a self, text: &'a str) -> Split<'a> {
+        Split::new(&self.program, text)
+    }
+}
+
+/// A match and the places of its groups. The group 0 is the whole match, and the others are numbered from 1 on in the
+/// order of their opening parentheses.
+#[derive(Clone, Debug)]
+pub struct Captures<'a> {
+    program: &'a program::Program,
+    text: &'a str,
+    /// As `program::Step::Keep` numbers them.
+    places: Vec<usize>,
+    end: usize,
+}
+
+impl<'a> Captures<'a> {
+    /// The whole match.
+    pub fn whole(&self) -> Match {
+        Match { start: self.places[0], end: self.end }
+    }
+
+    /// Where a group matched. A group in a repetition has the place of its last round. `None` if this match goes past
+    /// the group, or if there is no group with this number.
+    pub fn get(&self, group: usize) -> Option<Match> {
+        if group == 0 {
+            return Some(self.whole());
+        }
+        if group > self.program.names.len() {
+            return None;
+        }
+        let (start, end) = (self.places[2 * group - 1], self.places[2 * group]);
+        if end == search::NOWHERE { None } else { Some(Match { start, end }) }
+    }
+
+    /// The text that a group matched.
+    pub fn text(&self, group: usize) -> Option<&'a str> {
+        let found = self.get(group)?;
+        Some(&self.text[found.start..found.end])
+    }
+
+    /// The text that the group `(?<name>…)` matched.
+    pub fn name(&self, name: &str) -> Option<&'a str> {
+        let number = self.program.names.iter().position(|known: &Option<String>| known.as_deref() == Some(name))?;
+        self.text(number + 1)
+    }
+}

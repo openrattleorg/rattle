@@ -53,6 +53,7 @@ pub struct Interner {
 }
 
 impl Interner {
+    /// Starts per-piece numbering and an empty worklist of dependencies for the linker.
     pub fn new() -> Self {
         Interner {
             callee_map: HashMap::new(),
@@ -68,6 +69,7 @@ impl Interner {
         }
     }
 
+    /// Schedules a dependency at its first encounter, preserving worklist order.
     pub fn enqueue(&mut self, key: ItemKey) {
         if !self.queued.contains_key(&key) {
             self.queued.insert(key, true);
@@ -75,6 +77,7 @@ impl Interner {
         }
     }
 
+    /// Assigns or reuses an instantiation ID and schedules its machine code for emission.
     pub fn intern_callee(&mut self, id: ItemId, args: Vec<Concrete>) -> u64 {
         let key = CalleeKey { id, args };
         if let Some(&cid) = self.callee_map.get(&key) {
@@ -96,6 +99,7 @@ impl Interner {
         cid
     }
 
+    /// Shares the callee's ID and schedules both its code and its address descriptor.
     pub fn intern_descriptor(&mut self, id: ItemId, args: Vec<Concrete>) -> u64 {
         let cid = self.intern_callee(id, args);
         self.enqueue(ItemKey {
@@ -106,6 +110,7 @@ impl Interner {
         cid
     }
 
+    /// Assigns a local ID to a concrete witness and schedules its dispatch table.
     pub fn intern_table(&mut self, c: Concrete) -> u64 {
         if let Some(&tid) = self.table_map.get(&c) {
             self.enqueue(ItemKey {
@@ -126,6 +131,7 @@ impl Interner {
         tid
     }
 
+    /// Assigns a local ID to a system-call name and schedules its runtime wrapper.
     pub fn intern_syscall(&mut self, name: &str) -> u64 {
         let s = String::from(name);
         if let Some(&sid) = self.syscall_map.get(&s) {
@@ -147,6 +153,7 @@ impl Interner {
         sid
     }
 
+    /// Assigns a local ID to an adapter item and schedules its ABI bridge.
     pub fn intern_foreign(&mut self, adapter_id: ItemId) -> u64 {
         let bits = adapter_id.to_bits();
         if let Some(&fid) = self.foreign_map.get(&bits) {
@@ -168,6 +175,7 @@ impl Interner {
         fid
     }
 
+    /// Queues ordinary statics and maps input bounds directly to the runtime slot.
     pub fn note_static(&mut self, id: ItemId) -> ItemKey {
         if id == ItemId::input_bounds() {
             return ItemKey {
@@ -185,6 +193,7 @@ impl Interner {
         key
     }
 
+    /// Queues a thread-local declaration under its source item ID.
     pub fn note_local(&mut self, id: ItemId) -> ItemKey {
         let key = ItemKey {
             kind: KIND_LOCAL,

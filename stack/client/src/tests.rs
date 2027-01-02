@@ -3,14 +3,14 @@
 //! loopback sockets, against `server` and against a hand-written peer.
 
 use crate::request::Request;
-use crate::response::{chunk_error, chunk_limits, framing, parse_head, Framing, Head, Parsed};
+use crate::response::{chunk_error, chunk_limits, framing, parse_head, parse_more, Framing, Head, Parsed};
 use http::chunked::Decoder;
 use crate::url::Url;
-use crate::{open, receive, resolve, send, Error, Options, Response, Within, MAX_INTERIM, WRITE_SLICE};
+use crate::{open, receive, resolve, send, unless_ended, Error, Options, Response, Within, MAX_INTERIM, WRITE_SLICE};
 use http::response::Response as Served;
 use http::router::Router;
 use server::{serve, Call, Handler};
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -62,6 +62,69 @@ fn only_tls_and_this_machine_are_private() {
     }
     for open in ["http://example.org/", "http://localhost.example.org/", "http://127.0.0.1.example.org/", "http://notlocalhost/", "http://192.168.0.1/", "http://0.0.0.0/", "http://[::]/", "http://[::ffff:192.0.2.1]/"] {
         assert!(!url(open).is_private(), "{open}");
+    }
+}
+
+/// The examples of RFC 3986 section 5.4 that stay `http`, fragments dropped.
+#[test]
+fn a_reference_is_read_at_a_url_as_rfc_3986_says() {
+    let base = url("http://a/b/c/d;p?q");
+    let cases = [
+        ("g", "http://a/b/c/g"),
+        ("./g", "http://a/b/c/g"),
+        ("g/", "http://a/b/c/g/"),
+        ("/g", "http://a/g"),
+        ("//g", "http://g/"),
+        ("?y", "http://a/b/c/d;p?y"),
+        ("g?y", "http://a/b/c/g?y"),
+        ("#s", "http://a/b/c/d;p?q"),
+        ("g?y#s", "http://a/b/c/g?y"),
+        (";x", "http://a/b/c/;x"),
+        ("", "http://a/b/c/d;p?q"),
+        (".", "http://a/b/c/"),
+        ("./", "http://a/b/c/"),
+        ("..", "http://a/b/"),
+        ("../g", "http://a/b/g"),
+        ("../..", "http://a/"),
+        ("../../g", "http://a/g"),
+        ("../../../../g", "http://a/g"),
+        ("/./g", "http://a/g"),
+        ("/../g", "http://a/g"),
+        ("g.", "http://a/b/c/g."),
+        ("..g", "http://a/b/c/..g"),
+        ("./../g", "http://a/b/g"),
+        ("./g/.", "http://a/b/c/g/"),
+        ("g/../h", "http://a/b/c/h"),
+        ("g;x=1/../y", "http://a/b/c/y"),
+        ("g?y/../x", "http://a/b/c/g?y/../x"),
+        ("g#s/../x", "http://a/b/c/g"),
+        ("g//h", "http://a/b/c/g//h"),
+    ];
+    for (reference, text) in cases {
+        let joined = base.join(reference).unwrap_or_else(|e| panic!("{reference:?} gave {e:?}"));
+        assert_eq!(joined.to_string(), text, "{reference:?}");
+        assert_eq!(Url::parse(text), Ok(joined), "{reference:?}");
+    }
+}
+
+#[test]
+fn a_reference_keeps_what_it_does_not_name_and_obeys_the_rules_of_a_url() {
+    let base = url("https://[::1]:8443/a/b");
+    let cases = [
+        ("c", "https://[::1]:8443/a/c"),
+        ("/x:y", "https://[::1]:8443/x:y"),
+        ("./x:y", "https://[::1]:8443/a/x:y"),
+        ("//other:9/p", "https://other:9/p"),
+        ("//other", "https://other/"),
+        ("HTTP://other/x/../y", "http://other/y"),
+    ];
+    for (reference, text) in cases {
+        let joined = base.join(reference).unwrap_or_else(|e| panic!("{reference:?} gave {e:?}"));
+        assert_eq!(joined.to_string(), text, "{reference:?}");
+    }
+    let refused = ["ftp://other/", "mailto:a@b", "http:g", "//user@other/", "///p", "a b", "/a\r\nb", "?\u{e9}", "//ho st/"];
+    for reference in refused {
+        assert!(matches!(base.join(reference), Err(Error::BadUrl(_))), "{reference:?} gave {:?}", base.join(reference));
     }
 }
 
@@ -230,6 +293,22 @@ fn every_prefix_of_a_head_is_incomplete_never_refused() {
     for cut in 0..input.len() {
         assert_eq!(parse_head(&input.as_bytes()[..cut], &options()), Ok(Parsed::Incomplete), "cut at {cut}");
     }
+}
+
+#[test]
+fn the_search_for_a_blank_line_resumes_and_starts_over_after_an_interim_answer() {
+    let first = b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
+    let next = b"HTTP/1.1 200 OK\r\n\r\nbody";
+    let mut seen = 0;
+    for cut in 0..first.len() {
+        assert_eq!(parse_more(&first[..cut], &options(), &mut seen), Ok(Parsed::Incomplete));
+        assert_eq!(seen, cut);
+    }
+    let Ok(Parsed::Done(head, used)) = parse_more(first, &options(), &mut seen) else { panic!() };
+    assert_eq!((head.status, used), (103, first.len()));
+    assert_eq!(seen, 0);
+    let Ok(Parsed::Done(head, used)) = parse_more(next, &options(), &mut seen) else { panic!() };
+    assert_eq!((head.status, &next[used..]), (200, &b"body"[..]));
 }
 
 #[test]
@@ -708,6 +787,43 @@ fn an_opened_chunked_body_may_be_longer_than_a_body_that_is_held_and_a_broken_on
 }
 
 #[test]
+fn an_opened_answer_keeps_its_head_when_the_first_chunk_is_broken() {
+    let head = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let bad_chunk = b"zz\r\n";
+
+    // One write: head and bad first chunk arrive together.
+    let mut together = head.to_vec();
+    together.extend_from_slice(bad_chunk);
+    let (address, thread) = peer(together, usize::MAX);
+    let mut opened = open(&get(&format!("http://{address}/s")), &options()).unwrap();
+    assert_eq!(opened.head.status, 503);
+    assert_eq!(opened.head.header("retry-after"), Some("7"));
+    let mut buf = [0u8; 8];
+    assert_eq!(opened.body.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    drop(opened);
+    thread.join().unwrap();
+
+    // Two writes: head arrives first, bad first chunk follows after `open` returns.
+    let (listener, address) = bind();
+    let (go, wait) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 1024];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        stream.write_all(head).unwrap();
+        wait.recv().unwrap();
+        let _ = stream.write_all(bad_chunk);
+    });
+    let mut opened = open(&get(&format!("http://{address}/s")), &options()).unwrap();
+    assert_eq!(opened.head.status, 503);
+    assert_eq!(opened.head.header("retry-after"), Some("7"));
+    go.send(()).unwrap();
+    assert_eq!(opened.body.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    drop(opened);
+    thread.join().unwrap();
+}
+
+#[test]
 fn a_peer_that_trickles_a_size_line_cannot_hold_a_read_of_an_opened_body() {
     let (listener, address) = bind();
     let thread = std::thread::spawn(move || {
@@ -752,8 +868,7 @@ fn a_peer_that_sends_a_broken_answer_gets_an_error() {
 }
 
 #[test]
-// On macOS and Windows the reset that the close sends drops the answer the client had not read yet.
-#[cfg_attr(target_os = "macos", ignore = "macOS drops unread data when the peer resets")]
+// On Windows the reset that the close sends drops the answer the client had not read yet.
 #[cfg_attr(windows, ignore = "Windows drops unread data when the peer resets")]
 fn an_answer_sent_before_the_body_was_read_still_counts() {
     let (listener, address) = bind();
@@ -848,6 +963,28 @@ fn refusals_timeouts_and_a_trickling_peer_are_told_apart() {
 }
 
 #[test]
+fn a_connection_that_was_reset_says_so_and_not_that_its_timeout_was_refused() {
+    let (listener, address) = bind();
+    for write in [true, false] {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream.write_all(b"unread").unwrap();
+        let theirs = listener.accept().unwrap().0;
+        theirs.peek(&mut [0]).unwrap();
+        // Closed with bytes still unread: that is a reset.
+        drop(theirs);
+        std::thread::sleep(Duration::from_millis(150));
+        let mut within = Within { stream, deadline: Instant::now() + Duration::from_secs(5) };
+        let error = if write { within.write(b"x") } else { within.read(&mut [0]) }.unwrap_err();
+        let ended = [io::ErrorKind::ConnectionReset, io::ErrorKind::ConnectionAborted, io::ErrorKind::BrokenPipe];
+        assert!(ended.contains(&error.kind()), "write: {write}, {error}");
+    }
+    // The same refusal on every system, and nothing else is left out.
+    assert!(unless_ended(Err(io::ErrorKind::InvalidInput.into())).is_ok());
+    let other = unless_ended(Err(io::ErrorKind::PermissionDenied.into()));
+    assert_eq!(other.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
 fn a_write_is_given_at_most_a_slice_so_the_deadline_is_checked_between_slices() {
     // On macOS the timeout of a socket counts each wait for room, not the
     // whole `write`, so a large one to a slow reader never ends. A reader
@@ -911,15 +1048,16 @@ fn looking_up_a_host_has_the_deadline_too() {
     assert_eq!(refused, Err(Error::Connect(std::io::ErrorKind::NotFound)));
 }
 mod secure;
-// The live tests start `openssl`, and Rattle's std has no `process::Child`: they are built where a panic unwinds.
+// The live tests start `openssl`, and Rattle's std has no `process::Child`: they are in no build until it does.
 // Their server listens on a Unix socket.
-#[cfg(all(unix, panic = "unwind"))]
+#[cfg(all(unix, panic = "unwind", panic = "abort"))]
 mod tls;
-#[cfg(all(unix, panic = "unwind"))]
+#[cfg(all(unix, panic = "unwind", panic = "abort"))]
 mod client_auth;
 mod expect100;
 mod cookie;
 mod public_suffix;
 mod websocket;
 mod pool;
+mod proxy;
 mod pooled_tls;

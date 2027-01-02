@@ -5,6 +5,7 @@
 
 use super::Plan;
 use super::cost::is_stop;
+use super::unwinding::{Seen, Watch};
 use crate::walk::holds_bodies;
 use mir::{AllStatements, Body, BodyList, FunctionRef, Statement, Walk};
 use std::collections::HashSet;
@@ -32,10 +33,12 @@ fn is_target(statement: &Statement<'_>) -> bool {
 fn jumps_out(statement: &Statement<'_>) -> bool {
     let mut later = BodyList::new();
     later.enter(statement, is_target(statement) as u32);
-    let mut left = MOST_READ;
+    let (mut left, mut watch) = (MOST_READ, Watch::NOTHING);
     while let Some((mut next, targets)) = later.pop() {
         while let Some(inner) = &next.next() {
+            let is_test = watch.see(inner) == Seen::Test;
             match inner {
+                Statement::Cond(_, _, on_false) if is_test => later.push(on_false.clone(), targets),
                 Statement::Return(_) => return true,
                 Statement::Exit(depth) if *depth >= targets => return true,
                 _ if left == 0 => return false,
@@ -51,12 +54,21 @@ fn jumps_out(statement: &Statement<'_>) -> bool {
 /// is taken to go on.
 pub fn ending_of(mut body: Body<'_>) -> Ending {
     let (mut ending, mut is_after_jumps) = (Ending::GoesOn, false);
-    let mut checked = None;
+    let (mut checked, mut watch) = (None, Watch::NOTHING);
     loop {
         let here = body.clone();
         let Some(statement) = body.next() else {
             break;
         };
+        if watch.see(&statement) == Seen::Test
+            && let Statement::Cond(_, _, on_false) = &statement
+        {
+            if is_ending(body.clone()) {
+                body = on_false.clone();
+            }
+            (ending, is_after_jumps) = (Ending::GoesOn, false);
+            continue;
+        }
         // What follows a loop or a branch may be unreachable because every way out of that jumps.
         ending = if is_stop(&statement) && (ending == Ending::Aborts || !is_after_jumps) {
             Ending::Aborts
@@ -102,9 +114,10 @@ pub fn may_go_on(statement: &Statement<'_>) -> bool {
 
 /// The callees of the calls that are in no arm, up to the first `if` that returns.
 pub fn add_usual_calls(body: Body<'_>, callees: &mut HashSet<u64>) {
-    let mut walk = Walk::new(body);
+    let (mut walk, mut watch) = (Walk::new(body), Watch::NOTHING);
     loop {
         while let Some(statement) = walk.next() {
+            let is_test = watch.see(&statement) == Seen::Test;
             match statement {
                 Statement::Call(_, FunctionRef::Function(id, _), _) => {
                     callees.insert(id.to_bits());
@@ -112,6 +125,7 @@ pub fn add_usual_calls(body: Body<'_>, callees: &mut HashSet<u64>) {
                 Statement::WithStorage(_, _, inner)
                 | Statement::Block(inner)
                 | Statement::Loop(inner) => walk.enter(inner, ()),
+                Statement::Cond(_, _, on_false) if is_test => walk.enter(on_false, ()),
                 Statement::Cond(_, on_true, on_false) => {
                     if ending_of(on_true) == Ending::Returns
                         || ending_of(on_false) == Ending::Returns
@@ -130,14 +144,22 @@ pub fn add_usual_calls(body: Body<'_>, callees: &mut HashSet<u64>) {
 
 /// Whether it makes a call that isn't cold, on a way that doesn't abort.
 pub fn makes_calls(body: Body<'_>, plan: &Plan<'_>) -> bool {
-    let mut later = BodyList::new();
+    let (mut later, mut watch) = (BodyList::new(), Watch::NOTHING);
     later.push(body, false);
     while let Some((mut next, is_arm)) = later.pop() {
         if is_arm && ending_of(next.clone()) == Ending::Aborts {
             continue;
         }
         while let Some(statement) = &next.next() {
-            if matches!(statement, Statement::Call(..)) && !plan.calls_cold(statement) {
+            let seen = watch.see(statement);
+            if seen == Seen::Test
+                && let Statement::Cond(_, _, on_false) = statement
+            {
+                later.push(on_false.clone(), false);
+                continue;
+            }
+            if seen == Seen::Other
+                && matches!(statement, Statement::Call(..)) && !plan.calls_cold(statement) {
                 if !aborts_at_once(next.clone()) {
                     return true;
                 }
@@ -175,8 +197,15 @@ fn is_ending(mut rest: Body<'_>) -> bool {
 
 /// Whether the body aborts before it branches.
 pub fn aborts_at_once(mut body: Body<'_>) -> bool {
+    let mut watch = Watch::NOTHING;
     while let Some(statement) = body.next() {
+        let is_test = watch.see(&statement) == Seen::Test;
         match statement {
+            Statement::Cond(_, _, on_false) if is_test => {
+                if is_ending(body.clone()) {
+                    body = on_false;
+                }
+            }
             Statement::WithStorage(_, _, inner) => body = inner,
             Statement::Assign(..) | Statement::Store(..) | Statement::Call(..) => {}
             last => return is_stop(&last),
@@ -187,12 +216,18 @@ pub fn aborts_at_once(mut body: Body<'_>) -> bool {
 
 /// How the body ends, if that is soon and nothing jumps elsewhere first.
 pub fn early_ending(mut body: Body<'_>) -> Ending {
-    let mut left = MOST_READ;
+    let (mut left, mut watch) = (MOST_READ, Watch::NOTHING);
     while left > 0
         && let Some(statement) = body.next()
     {
         left -= 1;
+        let is_test = watch.see(&statement) == Seen::Test;
         match statement {
+            Statement::Cond(_, _, on_false) if is_test => {
+                if is_ending(body.clone()) {
+                    body = on_false;
+                }
+            }
             Statement::Return(_) => return Ending::Returns,
             Statement::Exit(depth) => return Ending::Exits(depth),
             Statement::WithStorage(_, _, inner) if is_ending(body.clone()) => body = inner,

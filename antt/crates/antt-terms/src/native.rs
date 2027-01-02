@@ -30,6 +30,7 @@
 //!
 //! The trait lives here; its implementations live in `crates/antt-native`, where their dependencies go.
 
+use crate::error::{Error, ErrorKind};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -152,7 +153,9 @@ pub trait ScalarLiterals: Send + Sync {
     fn parse(&self, text: &str) -> Option<Vec<u8>>;
     /// The definitions this extension computes natively on literal arguments, by the names they
     /// are admitted under (`Prim.Native.Nat.◌+◌`). An operation is named elsewhere by its index here.
-    /// Each is bound to its definition by [`crate::Globals::bind_native_op`].
+    /// Each is bound to its definition by [`crate::Globals::bind_native_op`]. Every operation
+    /// listed here must be handled by [`ScalarLiterals::reduce`]; the default `reduce` refuses
+    /// with an error.
     fn ops(&self) -> &'static [&'static str] {
         &[]
     }
@@ -160,8 +163,21 @@ pub trait ScalarLiterals: Send + Sync {
     /// The answer must be what the definition's checked body evaluates to on the same
     /// arguments; for a sealed definition, what its term evaluates to under its own face alone. The kernel cannot check
     /// that: it is what the flag trusts. It does check that the answer has the definition's result type.
-    fn reduce(&self, op: usize, _args: &[&[u8]]) -> Produced {
-        unimplemented!("the extension lists operation #{op} in `ops` but does not define `reduce`")
+    ///
+    /// An error is a clean refusal rather than an answer: [`ErrorKind::Internal`] when `op` is not
+    /// an operation that this extension lists or the number of arguments does not match what the
+    /// extension expects; [`ErrorKind::InvalidLiteral`] when an argument is not a canonical
+    /// payload; or [`ErrorKind::ResourceLimit`] when a canonical argument is past a bound that
+    /// [`ScalarLiterals::cost`] charges past every step limit (the kernel charges `cost` before
+    /// calling `reduce`, so it refuses such a call before `reduce` runs; a direct call returns this
+    /// error). An extension that lists operations in [`ScalarLiterals::ops`] must define this
+    /// method; the default returns an [`ErrorKind::Internal`] error rather than panicking when an
+    /// operation is evaluated.
+    fn reduce(&self, op: usize, _args: &[&[u8]]) -> Result<Produced, Error> {
+        Err(Error::new(
+            ErrorKind::Internal,
+            format!("the extension lists operation #{op} in `ops` but does not define `reduce`"),
+        ))
     }
     /// The steps to charge for [`ScalarLiterals::reduce`] on these arguments, before it runs: a
     /// function of the arguments alone, in proportion to the work, so that a task's step count
@@ -770,5 +786,64 @@ mod tests {
         static BAD: Ext = Ext("Nat", &[]);
         static ONLY: [ExtensionRef; 1] = [&BAD];
         NativeRegistry::new(&ONLY);
+    }
+
+    /// An extension that lists an operation in `ops` but does not define `reduce`.
+    #[derive(Debug)]
+    struct NoReduce;
+
+    impl NativeExtension for NoReduce {
+        fn name(&self) -> &'static str {
+            "noreduce"
+        }
+        fn summary(&self) -> &'static str {
+            "lists an operation without defining reduce"
+        }
+        fn scalar(&self) -> Option<&dyn ScalarLiterals> {
+            Some(self)
+        }
+    }
+
+    impl ScalarLiterals for NoReduce {
+        fn sort(&self) -> &'static str {
+            "Prim.Native.NoReduce.T"
+        }
+        fn shape(&self) -> &'static [&'static [Field]] {
+            &[&[]]
+        }
+        fn witness(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn peel(&self, _: &[u8]) -> Peeled {
+            Peeled {
+                con: 0,
+                fields: Vec::new(),
+            }
+        }
+        fn construct(&self, _: u32, _: &[&[u8]]) -> Vec<u8> {
+            Vec::new()
+        }
+        fn is_canonical(&self, bytes: &[u8]) -> bool {
+            bytes.is_empty()
+        }
+        fn print(&self, _: &[u8]) -> String {
+            String::new()
+        }
+        fn parse(&self, text: &str) -> Option<Vec<u8>> {
+            text.is_empty().then(Vec::new)
+        }
+        fn ops(&self) -> &'static [&'static str] {
+            &["Prim.Native.NoReduce.op"]
+        }
+    }
+
+    #[test]
+    fn an_extension_with_ops_but_no_reduce_returns_an_error_instead_of_panicking() {
+        let err = NoReduce.reduce(0, &[]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(
+            err.to_string().contains("does not define `reduce`"),
+            "{err}"
+        );
     }
 }

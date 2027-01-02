@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+
+//! How long `Connection::run_transaction` waits before it runs a transaction
+//! again. The decision whether to is `Error::is_conflict`.
+
+use crate::NonceSource;
+use std::time::Duration;
+
+/// The first pause is at most this long, and each later one at most twice the one before.
+const FIRST: Duration = Duration::from_millis(10);
+const LONGEST: Duration = Duration::from_secs(1);
+
+/// The pause after the `failed`-th attempt (from 1): between half of the bound
+/// and the whole of it. The random half keeps two transactions that met from
+/// meeting again at the same moment. Without random bytes it is the whole bound.
+pub fn pause(failed: u32, random: NonceSource) -> Duration {
+    let doublings = failed.saturating_sub(1).min(10);
+    let half = FIRST.saturating_mul(1 << doublings).min(LONGEST) / 2;
+    let mut bytes = [0xff; 2];
+    if random(&mut bytes).is_err() {
+        bytes = [0xff; 2];
+    }
+    half + half * u32::from(u16::from_be_bytes(bytes)) / u32::from(u16::MAX)
+}

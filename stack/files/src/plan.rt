@@ -1,0 +1,185 @@
+//! What to answer for a file that exists: status, fields and which bytes.
+//!
+//! Owns: `check_method` and `plan`, the whole decision of a response, as
+//! data. The numbers it needs (length, modification time, now) are
+//! arguments, so no test needs a file, a clock or a socket.
+//! Never absorbs: opening or reading the file, or writing the answer
+//! (`serve`).
+//! The properties it keeps, tested in `tests.rs`: only `GET` and `HEAD` are
+//! served; any other method is 405 with `Allow: GET, HEAD` (RFC 9110 section
+//! 15.5.6); a whole file is 200 with `Content-Type`, `X-Content-Type-Options:
+//! nosniff`, `ETag`, `Last-Modified` and `Accept-Ranges: bytes`; the
+//! preconditions come before `Range` (section 13.2.2, and 14.2: a `Range` is
+//! ignored when the answer would be 304); a 304 carries the `ETag` and
+//! `Last-Modified` and no body (section 15.4.5), a 412 neither; one satisfiable
+//! range is 206 with `Content-Range: bytes first-last/length` and exactly
+//! those bytes; an unsatisfiable one is 416 with `Content-Range: bytes */length`;
+//! `Range` is only for `GET` (section 14.2), so `HEAD` says what `GET`
+//! says, whole; with `If-Range` false, `Range` is ignored and the whole file
+//! goes out; a compressed form goes out only when `Accept-Encoding` asks for
+//! its coding, and then `ETag`, `Content-Range` and the length are those of
+//! the form, `Content-Type` that of the original, and `Content-Encoding` is on
+//! the 200 and the 206; where there was a form to choose, every answer of
+//! `plan` says `Vary: Accept-Encoding`; `If-Range` with a date is false
+//! wherever a file may have forms, also when it has none now: `gzip` gives its
+//! file the time of the original, so the date may be that of a form which was
+//! sent before and is gone.
+
+use crate::condition::{self, Conditions, Validators, Verdict};
+use crate::mime;
+use crate::range::{self, Selection};
+use http::negotiate;
+use http::request::Request;
+
+/// What is known of the file that is sent: the original, or a compressed form of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Meta<'a> {
+    /// The last name of the path, for the content type: that of the original.
+    pub name: &'a str,
+    pub len: u64,
+    /// The modification time: seconds since the epoch, and nanoseconds.
+    pub secs: i64,
+    pub nanos: u32,
+    /// The content coding of a compressed form, None for the original.
+    pub coding: Option<&'a str>,
+    /// Whether `Accept-Encoding` chose between the original and other forms.
+    pub varies: bool,
+    /// Whether the file may have, or have had, compressed forms: then a date does not tell them apart.
+    pub may_have_forms: bool,
+}
+
+/// The answer, as data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub status: u16,
+    pub headers: Vec<(&'static str, String)>,
+    /// The first byte and how many bytes of the file to send, if any.
+    pub body: Option<(u64, u64)>,
+    /// More than one range: (first, last) inclusive, for a multipart/byteranges body.
+    pub parts: Vec<(u64, u64)>,
+    /// The content type of the file, for the parts of a multipart/byteranges body.
+    pub part_type: String,
+    /// The total length of the file.
+    pub len: u64,
+}
+
+/// The answer to a method that is not `GET` or `HEAD`, or None.
+pub fn check_method(method: &str) -> Option<Plan> {
+    match method {
+        "GET" | "HEAD" => None,
+        _ => Some(Plan { status: 405, headers: vec![("Allow", "GET, HEAD".to_string())], body: None, parts: Vec::new(), part_type: String::new(), len: 0 }),
+    }
+}
+
+/// Which of the compressed `forms` (their codings, the preferred first) to
+/// send, or None for the original. At equal weight a form goes before the
+/// original. A request that refuses every form and the original gets the
+/// original, as it does from a file without forms.
+pub fn choose_form(request: &Request, forms: &[&'static str]) -> Option<&'static str> {
+    let accept = negotiate::parse(&field(request, "accept-encoding").unwrap_or_default());
+    // No field, an empty one or one that cannot be read: `choose_encoding` would take the first offer.
+    if accept.is_empty() {
+        return None;
+    }
+    let mut offers = forms.to_vec();
+    offers.push("identity");
+    let chosen = negotiate::choose_encoding(&accept, &offers)?;
+    forms.iter().copied().find(|coding| *coding == chosen)
+}
+
+/// The answer to `request` (a `GET` or `HEAD`) for the file `meta`, at `now`.
+pub fn plan(request: &Request, meta: &Meta, now: i64) -> Plan {
+    let mut v = Validators::new(meta.len, meta.secs, meta.nanos, now);
+    if let Some(coding) = meta.coding {
+        // Length and time can be the same in two forms.
+        v.opaque = format!("{}-{coding}", v.opaque);
+    }
+    v.date_strong = v.date_strong && !meta.may_have_forms;
+    let conditions = Conditions {
+        if_match: field(request, "if-match"),
+        if_unmodified_since: field(request, "if-unmodified-since"),
+        if_none_match: field(request, "if-none-match"),
+        if_modified_since: field(request, "if-modified-since"),
+        if_range: field(request, "if-range"),
+    };
+    let mut headers = Vec::new();
+    if meta.varies {
+        headers.push(("Vary", "Accept-Encoding".to_string()));
+    }
+    let validators = [("ETag", v.etag()), ("Last-Modified", crate::date::format(v.last_modified))];
+    match condition::evaluate(&request.method, &conditions, &v, now) {
+        Verdict::NotModified => {
+            headers.extend(validators);
+            return Plan { status: 304, headers, body: None, parts: Vec::new(), part_type: String::new(), len: 0 };
+        }
+        Verdict::PreconditionFailed => return Plan { status: 412, headers, body: None, parts: Vec::new(), part_type: String::new(), len: 0 },
+        Verdict::Proceed => {}
+    }
+    let wanted = field(request, "range");
+    let if_range_ok = conditions.if_range.as_deref().map_or(true, |field| condition::if_range_holds(field, &v, now));
+    let applies = request.method == "GET" && if_range_ok;
+    let selection = match &wanted {
+        Some(value) if applies => range::select(value, meta.len),
+        _ => Selection::Whole,
+    };
+    // A compressed form is one coded byte stream; a multipart/byteranges body would
+    // be uncoded text. Send the whole coded file instead.
+    let selection = match selection {
+        Selection::Parts(_) if meta.coding.is_some() => Selection::Whole,
+        other => other,
+    };
+    match &selection {
+        Selection::Unsatisfiable => {
+            headers.push(("Content-Range", format!("bytes */{}", meta.len)));
+            return Plan { status: 416, headers, body: None, parts: Vec::new(), part_type: String::new(), len: meta.len };
+        }
+        Selection::Whole => headers.extend(validators),
+        Selection::Partial { first, last } => {
+            headers.extend(validators);
+            headers.push(("Content-Range", format!("bytes {first}-{last}/{}", meta.len)));
+        }
+        Selection::Parts(_) => {
+            headers.extend(validators);
+        }
+    }
+    if let Some(coding) = meta.coding {
+        headers.push(("Content-Encoding", coding.to_string()));
+    }
+    let content_type = mime::content_type(meta.name).to_string();
+    match &selection {
+        Selection::Parts(ranges) => {
+            let boundary = boundary(meta, ranges);
+            headers.push(("Content-Type", format!("multipart/byteranges; boundary={boundary}")));
+            headers.push(("X-Content-Type-Options", "nosniff".to_string()));
+            headers.push(("Accept-Ranges", "bytes".to_string()));
+            Plan { status: 206, headers, body: None, parts: ranges.clone(), part_type: content_type.clone(), len: meta.len }
+        }
+        _ => {
+            headers.push(("Content-Type", content_type));
+            headers.push(("X-Content-Type-Options", "nosniff".to_string()));
+            headers.push(("Accept-Ranges", "bytes".to_string()));
+            match selection {
+                Selection::Partial { first, last } => Plan { status: 206, headers, body: Some((first, last - first + 1)), parts: Vec::new(), part_type: String::new(), len: meta.len },
+                _ => Plan { status: 200, headers, body: Some((0, meta.len)), parts: Vec::new(), part_type: String::new(), len: meta.len },
+            }
+        }
+    }
+}
+
+/// A boundary name for a multipart/byteranges body.
+fn boundary(meta: &Meta, ranges: &[(u64, u64)]) -> String {
+    let mut out = String::from("rattle-files");
+    out.push_str(&format!("-{:x}-{:x}", meta.len, meta.secs as u64));
+    if let Some((first, last)) = ranges.first() {
+        out.push_str(&format!("-{first:x}-{last:x}"));
+    }
+    out.push_str(&format!("-{}", ranges.len()));
+    out
+}
+
+/// All the lines of a field, joined with `, `: None when it is absent.
+fn field(request: &Request, name: &str) -> Option<String> {
+    let lines: Vec<&str> =
+        request.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect();
+    if lines.is_empty() { None } else { Some(lines.join(", ")) }
+}

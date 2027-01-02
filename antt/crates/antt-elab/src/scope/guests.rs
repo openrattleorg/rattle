@@ -77,6 +77,29 @@ impl<'a, 't> Scoper<'a, 't> {
         )
     }
 
+    /// The syntax whose uses are known by `word`, its word or else its opener. The lexer reads every `word` of the text as that syntax's. So if an operator here has it for a part
+    /// too, one text has two meanings.
+    fn syntax_opened_by(&self, word: &str) -> Lookup<(&Arc<ModuleExports>, &str)> {
+        match self.syntax.iter().find(|(o, ..)| o == word) {
+            None => Lookup::Nothing,
+            Some(_) if self.ops_at(self.locals.len()).is_part(word) => Lookup::Several,
+            Some((_, exports, export, ..)) => Lookup::One((exports, export)),
+        }
+    }
+
+    /// The refusal of a use for which [`Self::syntax_opened_by`] finds an operator too.
+    #[cold]
+    fn opens_an_operator_too(&self, word: &str) -> String {
+        use fixity::Operators;
+        let here = self.ops_at(self.locals.len());
+        let operators = here.with_part(word).into_iter();
+        let operators = operators.map(|op| format!("`{}`", crate::names::shown(&here.name(op))));
+        format!(
+            "`{word}` begins a use of imported syntax, and is a name part of an operator in scope too ({}): bring one of them in `as` another name",
+            Vec::from_iter(operators).join(", ")
+        )
+    }
+
     /// One use of imported syntax: the node that the exporting module's plug-in builds for it.
     /// Never inlined, as [`Self::item_qname`] is not.
     #[inline(never)]
@@ -90,12 +113,14 @@ impl<'a, 't> Scoper<'a, 't> {
             .strip_suffix(['(', '{'])
             .filter(|w| !w.is_empty())
             .unwrap_or(known_by);
-        let Some((_, exports, export, ..)) = self.syntax.iter().find(|(o, ..)| o == known_by)
-        else {
+        let (exports, export) = match self.syntax_opened_by(known_by) {
+            Lookup::One((exports, export)) => (Arc::clone(exports), export.to_string()),
+            Lookup::Several => return self.err(whole, self.opens_an_operator_too(known_by)),
             // (the lexer took the pair from a header line, and a line that is refused stops the file)
-            return self.internal(whole, format_args!("`{opener}` was read as the opener of imported syntax, and no import brought it in"));
+            _ => {
+                return self.internal(whole, format_args!("`{opener}` was read as the opener of imported syntax, and no import brought it in"));
+            }
         };
-        let (exports, export) = (Arc::clone(exports), export.clone());
         if self.pattern_mode {
             return self.finds_cold(whole, |_| crate::matter::scope::Finding::SyntaxInAPattern {
                 syntax: Self::as_it_is_kept(&export),
@@ -837,7 +862,8 @@ impl<'a, 't> Scoper<'a, 't> {
             (Some(_), ..) | (None, Lent::Refused(_), Some(_)) => {}
             (None, Lent::Refused(reason), None) => {
                 self.names_alone.push(name.to_string());
-                (self.hidden).push(name.to_string(), Hidden::ByTheHost(reason));
+                let (why, at) = (Hidden::ByTheHost(reason), HiddenAt::default());
+                (self.hidden).hide(name.to_string(), why, at, &mut self.ops);
             }
             (None, _, Some((first, _))) => self.names_alone.push(first.to_string()),
             (None, _, None) => {

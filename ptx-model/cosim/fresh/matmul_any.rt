@@ -1,0 +1,47 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![targets("x86_64-linux")]
+
+unsafe extern "C" {
+    safe fn rattle_gpu_block_index_x() -> u32;
+    safe fn rattle_gpu_block_dim_x() -> u32;
+    safe fn rattle_gpu_thread_index_x() -> u32;
+}
+
+/// Multiplies packed rows-by-inner and inner-by-columns FP32 matrices.
+///
+/// # Safety
+/// The pointers must cover the full matrices, with the output disjoint from both inputs.
+/// Empty inputs need no storage. All three cell counts must fit in u32.
+/// The launch is one-dimensional with at least `rows` blocks and a positive block width.
+/// If `columns` is positive, `columns - 1` plus the block width must fit in u32.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matmul_any(
+    left: *const f32, right: *const f32, output: *mut f32, rows: u32, inner: u32, columns: u32,
+) {
+    let row = rattle_gpu_block_index_x();
+    if row < rows {
+        let stride = rattle_gpu_block_dim_x();
+        let mut column = rattle_gpu_thread_index_x();
+        let left_row = row.wrapping_mul(inner);
+        while column < columns {
+            let mut sum = 0.0f32;
+            if inner > 0 {
+                // Seed the fold with the first product, preserving a lone negative zero.
+                sum = unsafe { *left.add(left_row as usize) * *right.add(column as usize) };
+                let mut k = 1u32;
+                while k < inner {
+                    let a = left_row.wrapping_add(k);
+                    let b = k.wrapping_mul(columns).wrapping_add(column);
+                    let product = unsafe { *left.add(a as usize) * *right.add(b as usize) };
+                    sum = sum + product;
+                    k = k.wrapping_add(1);
+                }
+            }
+            let cell = row.wrapping_mul(columns).wrapping_add(column);
+            unsafe { *output.add(cell as usize) = sum };
+            column = column.wrapping_add(stride);
+        }
+    }
+}

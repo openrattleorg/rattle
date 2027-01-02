@@ -194,6 +194,9 @@ below-append limit (x ∷ xs) ys = grind (append_assoc, below-append limit xs ys
 | `get_or`, push and pop, `==` on slices | `with_elements`, `with_lists` | `Rattle.core.specs.Lemmas.Auto` |
 | `1 << k` | `with_powers` | The same |
 | `get_or` of `++`, `take`, `drop`, `set` | `elements`, `lengths` | `native.List` |
+| The `sum` of a list, `sum_by f` of its elements, or `count_by test`, by `ghost { from native.List use sum, sum_by, count_by };` (those you use) | `sums`; in an index loop, `sum-take-suc xs i 0 bound`, `sum_by-take-suc f xs i d bound` or `count_by-take-suc test xs i d bound` | The same |
+| Whether `all test` or `any test` of a list holds | `all-append`, `any-append`; at an index, `get_or_of_all`, `all_of_get_or`, `any_of_get_or`, `all-take-suc` | The same |
+| The largest element, `max_of` | `max_of-append`; `max_of-take-suc xs i 0 bound`, `get_or-le-max_of`, `max_of-le` | The same |
 | `get_elem?` of those, loops over indices, swaps | `at_front`, `at_back`, `at_take`, `at_set_same`, `at_set_other`, `take_next`, `drop_next`, `swap_permutes` | The imports above |
 | One bit of a word (`test_bit`), masks | `digit_laws`, `bit_laws` | `native.Bits` |
 | Iterator adapters and `collect` | `with_iterators` | `Rattle.alloc.specs.Lemmas.Collecting` |
