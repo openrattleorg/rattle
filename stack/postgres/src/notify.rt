@@ -25,6 +25,7 @@
 //! the record wrong.
 
 use crate::error::Error;
+use crate::identifier;
 use crate::message::Backend;
 use std::collections::VecDeque;
 
@@ -40,7 +41,7 @@ pub struct Notification {
 /// The most bytes a channel name may have. PostgreSQL's `NAMEDATALEN` is 64
 /// including the terminating NUL, and a longer identifier is truncated, so a
 /// name over the limit would not be the name the server listens on.
-pub const MAX_CHANNEL_BYTES: usize = 63;
+pub const MAX_CHANNEL_BYTES: usize = identifier::MAX_BYTES;
 
 fn no_nul(text: &str, what: &'static str) -> Result<(), Error> {
     if text.as_bytes().contains(&0) { Err(Error::BadRequest(what)) } else { Ok(()) }
@@ -52,23 +53,11 @@ fn no_nul(text: &str, what: &'static str) -> Result<(), Error> {
 /// delimited identifier) and a name over `MAX_CHANNEL_BYTES` (the server
 /// would truncate it).
 pub fn quote_channel(name: &str) -> Result<String, Error> {
-    no_nul(name, "the channel name has a NUL byte")?;
-    if name.is_empty() {
-        return Err(Error::BadRequest("the channel name is empty; PostgreSQL refuses a zero-length delimited identifier"));
-    }
-    if name.len() > MAX_CHANNEL_BYTES {
-        return Err(Error::BadRequest("the channel name is longer than 63 bytes; PostgreSQL would truncate it"));
-    }
-    let mut out = String::with_capacity(name.len() + 2);
-    out.push('"');
-    for c in name.chars() {
-        if c == '"' {
-            out.push('"');
-        }
-        out.push(c);
-    }
-    out.push('"');
-    Ok(out)
+    identifier::quote(name).map_err(|why| match why {
+        identifier::Invalid::Nul => Error::BadRequest("the channel name has a NUL byte"),
+        identifier::Invalid::Empty => Error::BadRequest("the channel name is empty; PostgreSQL refuses a zero-length delimited identifier"),
+        identifier::Invalid::TooLong => Error::BadRequest("the channel name is longer than 63 bytes; PostgreSQL would truncate it"),
+    })
 }
 
 /// The text as a SQL escape string literal, for `NOTIFY "channel", E'payload'`.

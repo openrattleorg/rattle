@@ -2595,7 +2595,7 @@ fn vector_rows_use_text_without_a_fixed_oid() {
 
 #[test]
 fn vector_nearest_queries_bind_values_and_read_scripted_answers() {
-    use crate::{ToParam, Vector, VectorDistance};
+    use crate::{Vector, VectorDistance, VectorQuery};
 
     // With target [1,0] the three candidates are [2,0], [4,3], [1,0.25].
     // Their L2 distances are 1, sqrt(18), 0.25; negative products -2, -4, -1;
@@ -2606,13 +2606,13 @@ fn vector_nearest_queries_bind_values_and_read_scripted_answers() {
         (VectorDistance::Cosine, "<=>", [("1", "[2,0]"), ("3", "[1,0.25]")]),
     ];
     let target = Vector::new(2, vec![1.0, 0.0]).unwrap();
-    let limit = 2i64;
-    let params: [&dyn ToParam; 2] = [&target, &limit];
-    let values: Vec<Option<String>> = params.iter().map(|value| value.to_param()).collect();
     for (distance, expected_operator, answer) in cases {
-        let sql = format!("SELECT id, embedding FROM items ORDER BY embedding {} $1::vector LIMIT $2::bigint", distance.operator());
-        let frames = split_frames(&frontend::query(&sql, &values).unwrap());
-        let expected_sql = format!("\0SELECT id, embedding FROM items ORDER BY embedding {expected_operator} $1::vector LIMIT $2::bigint\0\0\0");
+        let query = VectorQuery::new(None, "items", "embedding", 2, &target, distance, 2).unwrap();
+        let values: Vec<Option<String>> = query.params().iter().map(|value| value.to_param()).collect();
+        let frames = split_frames(&frontend::query(query.sql(), &values).unwrap());
+        let expected_sql = format!(
+            "\0SELECT * FROM \"items\" WHERE \"embedding\" IS NOT NULL ORDER BY \"embedding\" {expected_operator} $1::vector LIMIT $2::bigint\0\0\0"
+        );
         assert_eq!(frames[0], (b'P', expected_sql.as_bytes().to_vec()));
         assert_eq!(frames[1], (b'B', b"\0\0\0\0\0\x02\0\0\0\x05[1,0]\0\0\0\x012\0\0".to_vec()));
 
@@ -2636,6 +2636,50 @@ fn vector_nearest_queries_bind_values_and_read_scripted_answers() {
                 _ => [1.0, 0.25],
             };
             assert_eq!(row.get_vector(1).unwrap().unwrap().as_slice(), &expected, "{embedding}");
+        }
+    }
+}
+
+#[test]
+fn vector_query_names_are_exact_and_values_stay_in_parameters() {
+    use crate::{Vector, VectorDistance, VectorQuery};
+
+    let target = Vector::new(1, vec![7.5]).unwrap();
+    let query = VectorQuery::new(
+        Some("search.v1"), "item\"log", "Vector", 1, &target, VectorDistance::Euclidean, u32::MAX,
+    ).unwrap();
+    assert_eq!(
+        query.sql(),
+        r#"SELECT * FROM "search.v1"."item""log" WHERE "Vector" IS NOT NULL ORDER BY "Vector" <-> $1::vector LIMIT $2::bigint"#
+    );
+    let [vector, limit] = query.params();
+    assert_eq!(vector.to_param().as_deref(), Some("[7.5]"));
+    assert_eq!(limit.to_param().as_deref(), Some("4294967295"));
+}
+
+#[test]
+fn vector_query_rejects_bad_names_and_dimensions_before_use() {
+    use crate::{Vector, VectorDistance, VectorQuery};
+
+    let target = Vector::new(1, vec![1.0]).unwrap();
+    let distance = VectorDistance::Euclidean;
+    assert!(matches!(
+        VectorQuery::new(None, "items", "embedding", 2, &target, distance, 5),
+        Err(Error::BadValue("vector has the wrong dimension"))
+    ));
+    let longest = "é".repeat(31) + "x";
+    let too_long = "é".repeat(32);
+    assert!(VectorQuery::new(Some(&longest), &longest, &longest, 1, &target, distance, 0).is_ok());
+    for name in ["", "item\0name", too_long.as_str()] {
+        for (schema, table, column) in [
+            (Some(name), "items", "embedding"),
+            (None, name, "embedding"),
+            (None, "items", name),
+        ] {
+            assert!(matches!(
+                VectorQuery::new(schema, table, column, 1, &target, distance, 5),
+                Err(Error::BadRequest(_))
+            ), "{schema:?} {table:?} {column:?}");
         }
     }
 }

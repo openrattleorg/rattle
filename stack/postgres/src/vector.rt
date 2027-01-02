@@ -6,6 +6,7 @@
 //! Text parameters and results for pgvector's dense `vector` type.
 
 use crate::error::Error;
+use crate::identifier;
 use crate::message::Format;
 use crate::param::ToParam;
 use crate::row::Row;
@@ -132,5 +133,58 @@ impl VectorDistance {
             VectorDistance::NegativeInnerProduct => "<#>",
             VectorDistance::Cosine => "<=>",
         }
+    }
+}
+
+/// A nearest-neighbour SELECT and the two values to bind to it.
+///
+/// The database determines distances and row order, including ties. The
+/// statement returns every column of each selected row, and skips NULL vectors.
+pub struct VectorQuery<'a> {
+    sql: String,
+    target: &'a Vector,
+    limit: i64,
+}
+
+impl<'a> VectorQuery<'a> {
+    /// Build a query for a column of known `dimension`. The table and column
+    /// are exact names (not SQL); pass the schema separately or use `None`
+    /// to let PostgreSQL find the table on its search path.
+    ///
+    /// The pgvector type and operators must be visible to the session. Name
+    /// and dimension checks use only the arguments, not database metadata.
+    pub fn new(
+        schema: Option<&str>, table: &str, column: &str, dimension: usize,
+        target: &'a Vector, distance: VectorDistance, limit: u32,
+    ) -> Result<Self, Error> {
+        if target.dimension() != dimension {
+            return Err(Error::BadValue("vector has the wrong dimension"));
+        }
+        let name = |name| identifier::quote(name).map_err(|why| match why {
+            identifier::Invalid::Nul => Error::BadRequest("a vector query name has a NUL byte"),
+            identifier::Invalid::Empty => Error::BadRequest("a vector query name is empty"),
+            identifier::Invalid::TooLong => Error::BadRequest("a vector query name is longer than 63 bytes"),
+        });
+        let table = name(table)?;
+        let table = match schema {
+            Some(schema) => format!("{}.{table}", name(schema)?),
+            None => table,
+        };
+        let column = name(column)?;
+        let operator = distance.operator();
+        let sql = format!(
+            "SELECT * FROM {table} WHERE {column} IS NOT NULL ORDER BY {column} {operator} $1::vector LIMIT $2::bigint"
+        );
+        Ok(Self { sql, target, limit: i64::from(limit) })
+    }
+
+    /// The SQL for `Connection::query`: the vector and limit are placeholders.
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// The values for the same query, in placeholder order.
+    pub fn params(&self) -> [&dyn ToParam; 2] {
+        [self.target, &self.limit]
     }
 }

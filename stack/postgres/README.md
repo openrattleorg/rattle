@@ -152,31 +152,34 @@ and that every `f32` element is finite. Results are read by `Row::get_vector`;
 `None` is SQL NULL. The type OID is assigned by each database installation,
 so the getter checks the text rather than requiring a fixed OID.
 
-For a table `items` with an `embedding vector(3)` column:
+For a table `items` with an `id` column followed by `embedding vector(3)`,
+build a nearest-neighbour query with `VectorQuery`:
 
 ```rust
-use postgres::{Vector, VectorDistance};
+use postgres::{Vector, VectorDistance, VectorQuery};
 
 let target = Vector::new(3, vec![1.0, 0.0, 0.5])?;
-let limit = 5i64;
-let distance = VectorDistance::Euclidean;
-let sql = format!(
-    "SELECT id, embedding FROM items ORDER BY embedding {} $1::vector LIMIT $2::bigint",
-    distance.operator(),
-);
-let rows = db.query(&sql, &[&target, &limit])?;
+let nearest = VectorQuery::new(None, "items", "embedding", 3, &target, VectorDistance::Euclidean, 5)?;
+let rows = db.query(nearest.sql(), &nearest.params())?;
 for row in &rows {
     println!("{:?} {:?}", row.get_i64(0)?, row.get_vector(1)?);
 }
 ```
 
-Only the fixed enum operator goes into the statement: `Euclidean` uses `<->`,
-`NegativeInnerProduct` uses `<#>`, and `Cosine` uses `<=>`. The vector, the
-limit and any additional filter values go in Bind parameters. The application
-supplies the SQL and the expected dimension; the client does not inspect the
-table schema. The extension ranks the results. This does not add binary
-vectors, index management, ORM helpers, or a proof of the server's ranking.
-Tests use scripted protocol answers rather than a live pgvector server.
+The schema (if supplied), table and column are exact names, not SQL
+fragments. Use `Some("app")` for a table in schema `app`, or `None` to use
+the session's search path. The pgvector type and operators must be visible to
+the session. The query checks the vector's dimension against the supplied
+column dimension, without inspecting the database. It returns all columns,
+skips NULL embeddings, and sends the target and row limit as separate Bind
+parameters. PostgreSQL ranks the results; the order of tied rows is not fixed.
+
+For a custom projection or filter, write the SQL and bind its values with
+`query` directly. `VectorDistance::operator()` gives the fixed SQL operator:
+`<->` for Euclidean, `<#>` for negative inner product, and `<=>` for cosine.
+This does not add binary vectors, index management, ORM helpers, or a proof
+of the server's ranking. Tests use scripted protocol answers rather than a
+live pgvector server.
 
 ## A pool of connections
 
