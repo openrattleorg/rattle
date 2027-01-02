@@ -20,6 +20,7 @@ use crate::frame;
 use crate::lookup::{self, Found};
 use crate::place::{path_of, plain, units, uri_of};
 use crate::report::{self, Problem};
+use crate::signature;
 use crate::source::{Source, What};
 use crate::symbols::{symbols, Symbol};
 use crate::uses;
@@ -68,6 +69,8 @@ pub struct Server {
     has_versions: bool,
     /// Whether the editor prefers plain text for hover.
     plain_hover: bool,
+    /// Next request id, only for editors supporting inlay hint refresh.
+    next_refresh: Option<u64>,
 }
 
 /// Serves until the editor says to exit or closes the input. Gives whether it
@@ -112,6 +115,7 @@ impl Server {
         Server {
             state: State::New, workspace, check, shown: HashSet::new(),
             has_root: false, searches: Searches::default(), has_tree: false, has_versions: false, plain_hover: false,
+            next_refresh: None,
         }
     }
 
@@ -148,7 +152,7 @@ impl Server {
                 self.notice(method, asked);
                 Vec::new()
             }
-            // An answer to a request, and this server makes none.
+            // A refresh needs no further action when the editor answers.
             (None, _) => Vec::new(),
         }
     }
@@ -165,19 +169,22 @@ impl Server {
                 let can = |path| capability(path) == Some(&Value::Bool(true));
                 self.has_tree = can(["textDocument", "documentSymbol", "hierarchicalDocumentSymbolSupport"]);
                 self.has_versions = can(["workspace", "workspaceEdit", "documentChanges"]);
+                self.next_refresh = can(["workspace", "inlayHint", "refreshSupport"]).then_some(0);
                 // Formats are in preference order. Keep Markdown if none is known.
                 if let Some(Value::Array(formats)) = capability(["textDocument", "hover", "contentFormat"]) {
                     self.plain_hover = formats.iter().filter_map(Value::as_str)
                         .find(|&kind| matches!(kind, "plaintext" | "markdown")) == Some("plaintext");
                 }
                 self.state = State::Ready;
-                Ok(abilities())
+                Ok(abilities(self.check.analyzes()))
             }
             (State::New, _) => Err((NOT_INITIALIZED, "`initialize` comes first".to_owned())),
             (State::ShutDown | State::Ended(_), _) => Err((INVALID_REQUEST, "the server is shut down".to_owned())),
             (State::Ready, "textDocument/hover") => Ok(self.hover(asked).unwrap_or(Value::Null)),
+            (State::Ready, "textDocument/inlayHint") => Ok(Value::Array(self.inlay_hints(asked).unwrap_or_default())),
             (State::Ready, "textDocument/definition") => Ok(self.definition(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/completion") => Ok(self.completion(asked).unwrap_or(Value::Null)),
+            (State::Ready, "textDocument/signatureHelp") => Ok(self.signature(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/references") => Ok(self.references(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/documentSymbol") => Ok(self.symbols(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/prepareRename") => self.rename(asked, false),
@@ -239,6 +246,14 @@ impl Server {
         }
         let mut messages = self.searches.answers();
         messages.extend(self.diagnostics(now));
+        if self.check.refresh_hints && let Some(id) = &mut self.next_refresh {
+            self.check.refresh_hints = false;
+            *id += 1;
+            messages.push(object([
+                ("jsonrpc", string("2.0")), ("id", string(&format!("hints-{id}"))),
+                ("method", string("workspace/inlayHint/refresh")),
+            ]));
+        }
         messages
     }
 
@@ -341,11 +356,39 @@ impl Server {
     /// The file and the byte that a request is about.
     fn place(&mut self, asked: &Value) -> Option<(PathBuf, usize)> {
         let path = path_of(asked.get("textDocument")?.get("uri")?.as_str()?)?;
-        let position = asked.get("position")?;
-        let count = |name| Some(position.get(name)?.as_f64()?.max(0.0) as usize);
-        let (line, column) = (count("line")?, count("character")?);
         let source = self.asked(&path)?;
-        Some((path, source.lines.offset(&source.text, line, column)))
+        Some((path, offset(&source, asked.get("position")?)?))
+    }
+
+    /// Only a simple let or let mut without a written type needs a hint.
+    fn inlay_hints(&mut self, asked: &Value) -> Option<Vec<Value>> {
+        let path = path_of(asked.get("textDocument")?.get("uri")?.as_str()?)?;
+        let source = self.asked(&path)?;
+        let range = asked.get("range")?;
+        let bounds = offset(&source, range.get("start")?)?..offset(&source, range.get("end")?)?;
+        let bindings = self.check.bindings(&mut self.workspace, &path)?;
+        let mut place = crate::symbols::positions(&source.text);
+        let mut hints = Vec::new();
+        let first = source.tokens.partition_point(|token| token.end < bounds.start);
+        for (i, token) in source.tokens.iter().enumerate().skip(first) {
+            if token.end >= bounds.end {
+                break;
+            }
+            if !source.is(i + 1, "=") || matches!(source.word(i), None | Some("_")) {
+                continue;
+            }
+            let before = if i > 0 && source.word(i - 1) == Some("mut") { 2 } else { 1 };
+            if i < before || source.word(i - before) != Some("let") {
+                continue;
+            }
+            let span = source.analysis_offset(token.start)..source.analysis_offset(token.end);
+            if let Some(Some(ty)) = bindings.get(&span) {
+                hints.push(object([
+                    ("position", position(place(token.end))), ("label", string(&format!(": {ty}"))), ("kind", number(1)),
+                ]));
+            }
+        }
+        Some(hints)
     }
 
     fn found(&mut self, asked: &Value) -> Option<Vec<Found>> {
@@ -452,6 +495,20 @@ impl Server {
         let (kind, separator) = if self.plain_hover { ("plaintext", "\n\n") } else { ("markdown", "\n\n---\n\n") };
         let contents = object([("kind", string(kind)), ("value", Value::String(parts.join(separator)))]);
         Some(object([("contents", contents)]))
+    }
+
+    /// The answer to `textDocument/signatureHelp`. `None` when the function is not certain.
+    fn signature(&mut self, asked: &Value) -> Option<Value> {
+        let (path, offset) = self.place(asked)?;
+        let found = signature::signature(&mut self.workspace, &path, offset)?;
+        let parameters = found.parameters.iter().map(|text| object([("label", string(text))]));
+        let mut entries = vec![("label", string(&found.label)), ("parameters", Value::Array(parameters.collect()))];
+        if !found.docs.is_empty() {
+            entries.push(("documentation", object([("kind", string("markdown")), ("value", string(&found.docs))])));
+        }
+        let signatures = Value::Array(vec![object(entries)]);
+        let active = Value::Number(found.active as f64);
+        Some(object([("signatures", signatures), ("activeSignature", number(0)), ("activeParameter", active)]))
     }
 
     fn completion(&mut self, asked: &Value) -> Option<Value> {
@@ -644,18 +701,21 @@ fn root(asked: &Value) -> Option<PathBuf> {
     uri.and_then(path_of)
 }
 
-fn abilities() -> Value {
+fn abilities(analysis: bool) -> Value {
     let sync = object([("openClose", Value::Bool(true)), ("change", number(1)), ("save", Value::Bool(true))]);
     let triggers = Value::Array(vec![string("."), string(":")]);
+    let in_call = Value::Array(vec![string("("), string(",")]);
     let abilities = object([
         ("textDocumentSync", sync),
         ("hoverProvider", Value::Bool(true)),
+        ("inlayHintProvider", Value::Bool(analysis)),
         ("definitionProvider", Value::Bool(true)),
         ("referencesProvider", Value::Bool(true)),
         ("documentSymbolProvider", Value::Bool(true)),
         ("workspaceSymbolProvider", Value::Bool(true)),
         ("renameProvider", object([("prepareProvider", Value::Bool(true))])),
         ("completionProvider", object([("triggerCharacters", triggers)])),
+        ("signatureHelpProvider", object([("triggerCharacters", in_call)])),
     ]);
     object([("capabilities", abilities), ("serverInfo", object([("name", string("rattle-lsp"))]))])
 }
@@ -731,11 +791,19 @@ fn range_of(source: &Source, at: &Range<usize>) -> Value {
     range(place(at.start), place(at.end))
 }
 
+/// Convert an editor position in UTF-16 units to a byte in the source.
+fn offset(source: &Source, position: &Value) -> Option<usize> {
+    let count = |name| Some(position.get(name)?.as_f64()?.max(0.0) as usize);
+    Some(source.lines.offset(&source.text, count("line")?, count("character")?))
+}
+
+/// Encode a line and a UTF-16 column as a protocol position.
+fn position([line, column]: [usize; 2]) -> Value {
+    object([("line", Value::Number(line as f64)), ("character", Value::Number(column as f64))])
+}
+
 fn range(start: [usize; 2], end: [usize; 2]) -> Value {
-    let place = |[line, column]: [usize; 2]| {
-        object([("line", Value::Number(line as f64)), ("character", Value::Number(column as f64))])
-    };
-    object([("start", place(start)), ("end", place(end))])
+    object([("start", position(start)), ("end", position(end))])
 }
 
 /// A successful JSON-RPC response with the request's id.

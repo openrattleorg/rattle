@@ -64,6 +64,16 @@ pub fn range_of(all: &Crate, module: usize, ty: &Type, depth: usize) -> Option<(
     }
 }
 
+/// What is known of a constant's value. Without it, a constant that names another one twice, which names
+/// a third one twice, and so on, would be read twice as often at each step.
+#[derive(Clone, Copy, Default)]
+pub struct Known {
+    /// The value, and how much deeper than where it starts its reading goes.
+    value: Option<(i128, usize)>,
+    /// The least depth from which it was not read. From a deeper one it isn't either.
+    failed: Option<usize>,
+}
+
 /// A number, and the range of its type if the expression says it.
 #[derive(Clone, Copy)]
 struct Value {
@@ -77,6 +87,8 @@ struct Reader<'a> {
     tokens: &'a [Token],
     at: usize,
     depth: usize,
+    /// The deepest that `depth` has been, here or in a constant that is named.
+    deepest: usize,
     /// The range of the type that the whole has.
     wanted: (i128, i128),
     /// Whether a number that doesn't say its type was shifted left. It lost the bits that its type
@@ -116,9 +128,15 @@ impl Reader<'_> {
         if number < least || number > most || misread { None } else { Some(Value { number, ty }) }
     }
 
-    fn expression(&mut self, least: u32) -> Option<Value> {
+    /// One level deeper, if that isn't too deep.
+    fn enter(&mut self) -> bool {
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
+        self.deepest = self.deepest.max(self.depth);
+        self.depth <= MAX_DEPTH
+    }
+
+    fn expression(&mut self, least: u32) -> Option<Value> {
+        if !self.enter() {
             return None;
         }
         let mut value = self.operand()?;
@@ -159,8 +177,7 @@ impl Reader<'_> {
         match self.tokens.get(self.at)? {
             Token::Sign('-') => {
                 self.at += 1;
-                self.depth += 1;
-                if self.depth > MAX_DEPTH {
+                if !self.enter() {
                     return None;
                 }
                 let value = self.prefixed()?;
@@ -190,38 +207,63 @@ impl Reader<'_> {
                     }
                     self.at += 2;
                 }
-                named(self.all, self.module, &path, self.depth)
+                let (value, deepest) = named(self.all, self.module, &path, self.depth);
+                self.deepest = self.deepest.max(deepest);
+                value
             }
             _ => None,
         }
     }
 }
 
-/// A constant's value, or that of `u8::MAX` and its like.
-fn named(all: &Crate, module: usize, path: &[String], depth: usize) -> Option<Value> {
+/// A constant's value, or that of `u8::MAX` and its like, and the deepest that reading it went.
+fn named(all: &Crate, module: usize, path: &[String], depth: usize) -> (Option<Value>, usize) {
     if let [ty, end] = path && let Some((least, most)) = range(ty) {
-        return match end.as_str() {
+        let value = match end.as_str() {
             "MIN" => Some(Value { number: least, ty: Some((least, most)) }),
             "MAX" => Some(Value { number: most, ty: Some((least, most)) }),
             "BITS" => Some(Value { number: (most - least + 1).trailing_zeros() as i128, ty: range("u32") }),
             _ => None,
         };
+        return (value, depth);
     }
-    let Found::Item(index) = all.find(module, path, true) else { return None };
+    let nothing = (None, depth);
+    let Found::Item(index) = all.find(module, path, true) else { return nothing };
     let (item, home) = &all.items[index];
-    let Kind::Const(ty, value) = &item.kind else { return None };
+    let Kind::Const(ty, value) = &item.kind else { return nothing };
     if item.condition.is_some() {
-        return None;
+        return nothing;
     }
-    let ty = range_of(all, *home, ty, 0)?;
-    Some(Value { number: read(all, *home, value, ty, depth)?, ty: Some(ty) })
+    let Some(ty) = range_of(all, *home, ty, 0) else { return nothing };
+    let known = all.constants.borrow().get(&index).copied().unwrap_or_default();
+    if let Some((number, height)) = known.value {
+        let fits = depth + height <= MAX_DEPTH;
+        return (if fits { Some(Value { number, ty: Some(ty) }) } else { None }, depth + height);
+    }
+    if known.failed.is_some_and(|from| depth >= from) {
+        return nothing;
+    }
+    let (number, deepest) = read_from(all, *home, value, ty, depth);
+    let known = match number {
+        Some(number) => Known { value: Some((number, deepest - depth)), ..known },
+        None => Known { failed: Some(known.failed.map_or(depth, |from| from.min(depth))), ..known },
+    };
+    all.constants.borrow_mut().insert(index, known);
+    (number.map(|number| Value { number, ty: Some(ty) }), deepest)
 }
 
 /// The value of an integer's expression in `module`, whose type has the range `wanted`, if it is one
 /// that is read.
 pub fn read(all: &Crate, module: usize, tokens: &[Token], wanted: (i128, i128), depth: usize) -> Option<i128> {
-    let mut reader = Reader { all, module, tokens, at: 0, depth, wanted, shifted: false };
-    let value = reader.expression(0)?;
-    let value = reader.checked(value.number, value.ty)?;
-    if reader.at == tokens.len() && value.number >= wanted.0 && value.number <= wanted.1 { Some(value.number) } else { None }
+    read_from(all, module, tokens, wanted, depth).0
+}
+
+/// `read`, and the deepest that it went.
+fn read_from(all: &Crate, module: usize, tokens: &[Token], wanted: (i128, i128), depth: usize) -> (Option<i128>, usize) {
+    let mut reader = Reader { all, module, tokens, at: 0, depth, deepest: depth, wanted, shifted: false };
+    let number = reader.expression(0).and_then(|value| reader.checked(value.number, value.ty)).and_then(|value| {
+        let whole = reader.at == tokens.len() && value.number >= wanted.0 && value.number <= wanted.1;
+        whole.then_some(value.number)
+    });
+    (number, reader.deepest)
 }

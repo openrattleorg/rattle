@@ -27,13 +27,16 @@ An app's folder has its pages at the top (`index.html` and any other
   hyphens starting with a letter, and a folder that is already there.
 - `serve` listens on 127.0.0.1 only. A path that ends in `/` gets that
   folder's `index.html`; everything else is `files`, which never leaves the
-  folder and hides dot files.
+  folder and hides dot files. A request for another host than `localhost`,
+  `*.localhost`, `127.0.0.1` or `[::1]` gets a 403, so that a web page can't
+  read the folder through a name that its owner points at 127.0.0.1.
 - `serve` reloads hot (issue #263). Each page gets a small script that
   listens on `/__app/changes`; the server looks at the folder four times a
   second. A changed style sheet is swapped in place, a changed page patches
   only the text and attributes that changed (so what your scripts did stays),
-  and any other change, or a file that comes or goes, reloads the page. Dot
-  files and `dist/` are not watched.
+  and any other change, or a file that comes or goes, reloads the page. So does
+  a style sheet that the page doesn't link itself, such as one that another
+  sheet imports. Dot files and `dist/` are not watched.
 - `bundle` writes `assets/` under hashed names, its style sheets and scripts
   minified (`assets --minify-css --minify-js`), then each page with its
   `src`, `href`, `srcset`, `imagesrcset`, `poster` and `url(...)` in a `style`
@@ -97,7 +100,9 @@ looks at the answer with [`ui_desktop::native`](../ui-desktop/README.md). A `.de
 
 The app is made beside its place and moved there once it is whole and its
 signature checks, so a failure leaves the earlier app. Only an app with the same
-`id` is ever replaced. A link among the resources is refused.
+`id` is ever replaced. A link among the resources is refused, and so is a link anywhere on the way to
+them or to the icon. `icon` and `resources` are places inside the folder of `app.json`: a path that starts with a slash or
+a drive, or has `..` in it, is an error (a cloned project's `app.json` is not to pull your files into an app).
 
 It does not send the app to Apple to be notarised, which others' Macs ask for
 before they open it without a warning, and it does not build the program or join two
@@ -185,7 +190,57 @@ To install into another folder: `msiexec /i Shop-1.0-x64.msi INSTALLDIR="D:\Shop
   input gives the same bytes, dated 1 January 2000.
 - The package is not signed, so Windows warns that it does not know the publisher.
 
-Android and iOS packages are still to come.
+## An Android APK
+
+`app package PROGRAM --apk` packages a built browser-target WebAssembly
+program for Android. It reads the same `app.json` settings as the desktop
+packages and writes `dist/ID-VERSION.apk`. The program must implement the `ui-web` host ABI and target
+`wasm32-unknown-unknown`; this command packages an existing program and does
+not compile it. Rattle does not yet compile programs for the browser (#779).
+
+For example, with `app.json` beside the project:
+
+`app package target/shop.wasm --apk`
+
+Rattle cannot yet start a process (#779), so an app built with Rattle cannot
+invoke this wrapper. For now, run the builder directly from the repository
+root:
+
+```sh
+python3 -B stack/ui-web/android/build.py dist \
+  --program target/shop.wasm \
+  --app-name Shop \
+  --app-id com.example.shop \
+  --version 1.0.0
+```
+
+The Android application ID must have lowercase package-name parts separated by
+dots; each part starts with a letter and contains lowercase letters, numbers or
+underscores. The full ID is limited to 155 characters. Android version-code fields
+must each be at most 999. The optional
+128, 256, 512 or 1024 pixel PNG icon becomes the launcher icon. Files under
+`resources` are included under `Resources/` in the APK and can be
+loaded from the app with paths such as `/Resources/data.json`.
+
+Requirements are Python 3, a JDK with `javac` and `keytool`, Android
+SDK platform `android-36`, and build-tools `36.0.0` (including
+`aapt2`, `d8`, `zipalign` and `apksigner`). Set
+`ANDROID_HOME` to the SDK root. The APK gets a generated temporary debug
+key by default, which is suitable for local installation and testing. For a
+release key, pass the keystore and alias and name environment variables that
+hold the passwords:
+
+`app package target/shop.wasm --apk --keystore release.p12 --keystore-type PKCS12 --key-alias shop --ks-pass-env RATTLE_STORE_PASSWORD --key-pass-env RATTLE_KEY_PASSWORD`
+
+The passwords are read from those environment variables and are not passed on
+the command line to Android's signer. Use `JKS` when that is the
+keystore's format. The command verifies the completed APK signature before
+writing the final artifact. The emulator test is
+`python3 -B stack/ui-web/test_android.py`; it packages a small test Wasm fixture with metadata, icon and resources,
+installs the APK, opens it in Android WebView, fetches a packaged resource,
+rotates the device, and verifies the app ID, version and label.
+
+iOS packaging is still to come.
 
 ## A GitHub release
 

@@ -28,8 +28,9 @@ use crate::terms::{call, list, variable, word};
 use crate::values::{Arguments, Node, Region, Trail, Value, Values};
 use antt::Term;
 use binding::asked;
-pub use binding::{identified, passed_name, whole_name, with_values};
+pub use binding::{identified, in_mir_name, passed_name, whole_name, with_values};
 use drafts::Naming;
+pub use by_lifetimes::lifetimes_taken;
 pub use lives::meet;
 use types::{HeadRef, ImplRef, ItemRef, KindRef, ParameterRef, TraitImplRef, TraitRef, TypeRef};
 
@@ -168,6 +169,36 @@ impl<'a> Generics<'a> {
         }
         generics.bind_laws(matches!(item.kind(), KindRef::Function(_)) || is_of_future(item))?;
         Ok(generics)
+    }
+
+    /// Discover the law witnesses of another future before substituting the caller's arguments.
+    /// Writing a full header here would describe types, which can ask for another future's laws.
+    pub(crate) fn for_future_laws(item: ItemRef<'a>) -> Result<(Self, Vec<Value<'a>>), Error> {
+        let mut header = Generics::with_lifetimes(item, &[], Naming::new());
+        for (index, parameter) in item.parameters().into_iter().enumerate() {
+            if matches!(item.first_unshared_parameter(), Some(first) if first as usize == index) {
+                header.first_shared = header.routes.len();
+            }
+            let value = match parameter {
+                ParameterRef::Type(name) => header.bind_type(String::from(name), true),
+                ParameterRef::Const(name) => header.values.add(Node::Constant(String::from(name))),
+                ParameterRef::Witness(bound) => header.law_witness(bound)?,
+            };
+            header.own.values.push(value);
+        }
+
+        let mut laws = Vec::new();
+        for (_, witness, closure, _) in &header.called {
+            if needs_call_law(&header.values, witness, closure, &header.unconditional) {
+                laws.push(witness.clone());
+            }
+        }
+        for bound in &header.cloning {
+            if exact_clones::is_exact(&header.values, &header.cloning, bound) {
+                laws.push(bound.witness.clone());
+            }
+        }
+        Ok((header, laws))
     }
 
     /// The same, with the trait's own witness.
@@ -607,6 +638,16 @@ impl<'a> Generics<'a> {
     }
 }
 
+/// Whether a law says that this closure can always be called. A later route to the same closure needs none of its own.
+fn needs_call_law<'a>(
+    values: &Values<'a>,
+    witness: &Value<'a>,
+    closure: &Value<'a>,
+    unconditional: &[Value<'a>],
+) -> bool {
+    closure.is_among(unconditional) && !values.is_later_route(witness)
+}
+
 /// A caller shows that each `Unconditional` closure's `pre` always holds. The law's first argument only sets its universe.
 fn unconditional_laws<'a>(
     values: &mut Values<'a>,
@@ -615,7 +656,7 @@ fn unconditional_laws<'a>(
 ) -> Result<Vec<(String, Binder<'a>)>, Error> {
     let mut laws = Vec::new();
     for (bound, witness, closure, arguments) in called {
-        if closure.is_among(unconditional) && !values.is_later_route(witness) {
+        if needs_call_law(values, witness, closure, unconditional) {
             let pre = Term::project(variable(bound), "pre");
             let mut law = call(pre, vec![Term::Innermost(1), Term::Innermost(0)]);
             law = Term::pi(

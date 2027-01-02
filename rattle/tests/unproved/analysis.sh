@@ -31,3 +31,8 @@ EOF
 printf 'method\tsrc/lib.rt\t95\t102\tsrc/types.rt\t92\t95\n' > expected
 printf 'method\tsrc/lib.rt\t89\t103\tsrc/types.rt\t44\t47\n' >> expected
 diff -u expected analysis
+
+echo 'pub fn f() -> u8 { let x = 1u8 + 1; x }' > src/lib.rt
+"$rattle" analysis src/lib.rt --crate-name sample --output analysis
+printf 'binding\tsrc/lib.rt\t23\t24\tu8\n' > expected
+diff -u expected analysis

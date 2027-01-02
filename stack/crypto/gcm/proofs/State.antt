@@ -1,0 +1,66 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `GHash::update_block` of src/ghash.rt needs: the state as the number of the standard, the XOR of two blocks in words,
+-- and a block that `words_of_block` makes into words and `block_of_words` back.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.gcm.specs use be_num, block_of_words, mulh, reverse64, words_of_block
+from Rattle.gcm.crate.proofs.Mul use Q, Q-digit, Q-lt, Q-Q, Q-reverse64, Hh, R, R-lt, bw, isitem, mulh-spec, xor-swap
+from native.Bits use bit_xor-lt-two-pow, bit_xor-mul-two-pow, digit_laws, eq_of_test_bit-eq, mul-two-pow-bit_xor
+from native.List use get_elem?, get_or
+from RattleGenerated.Prelude use Option, Some
+from std.List use List, [], ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub Q-xor : (a b : ℕ) → Q (bit_xor a b) ≡ bit_xor (Q a) (Q b)
+Q-xor a b = eq_of_test_bit-eq _ _ λ i. simp (digit_laws, Q-digit) grind_qf
+
+-- The XOR of two blocks, word by word.
+pub xor-words : (a b c d : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+    → block_of_words (bit_xor a c ∷ bit_xor b d ∷ [])
+      ≡ bit_xor (block_of_words (a ∷ b ∷ [])) (block_of_words (c ∷ d ∷ []))
+xor-words a b c d ha hb hc hd =
+    let s1 : Q a * 2 ^ 64 + Q b ≡ bit_xor (Q a * 2 ^ 64) (Q b) = sym (mul-two-pow-bit_xor 64 (Q a) (Q b) (Q-lt b)) in
+    let s2 : Q c * 2 ^ 64 + Q d ≡ bit_xor (Q c * 2 ^ 64) (Q d) = sym (mul-two-pow-bit_xor 64 (Q c) (Q d) (Q-lt d)) in
+    let s3 : Q (bit_xor a c) * 2 ^ 64 + Q (bit_xor b d) ≡ bit_xor (Q (bit_xor a c) * 2 ^ 64) (Q (bit_xor b d)) =
+      sym (mul-two-pow-bit_xor 64 (Q (bit_xor a c)) (Q (bit_xor b d)) (Q-lt _)) in
+    bw (bit_xor a c) (bit_xor b d) ∙ s3
+      ∙ ap₂ (λ u v. bit_xor (u * 2 ^ 64) v) (Q-xor a c) (Q-xor b d)
+      ∙ ap (λ u. bit_xor u (bit_xor (Q b) (Q d))) (bit_xor-mul-two-pow 64 (Q a) (Q c))
+      ∙ sym (xor-swap (Q a * 2 ^ 64) (Q b) (Q c * 2 ^ 64) (Q d))
+      ∙ sym (ap₂ bit_xor (bw a b ∙ s1) (bw c d ∙ s2))
+
+-- A block of two words that are items of a list.
+pub bow-items : (w : List ℕ) (a b : ℕ) → get_elem? w 0 ≡ Some a → get_elem? w 1 ≡ Some b
+    → block_of_words w ≡ Q a * 2 ^ 64 + Q b
+bow-items w a b ia ib = ap₂ (λ u v. reverse64 u * 2 ^ 64 + reverse64 v) (isitem w 0 a ia) (isitem w 1 b ib) ∙ bw a b
+
+-- The words of a number below 2^128, and the number of those words.
+pub bow-wob : (n : ℕ) → n < 2 ^ 128 → block_of_words (words_of_block n) ≡ n
+bow-wob n h =
+    let e1 : Q (reverse64 (n / 2 ^ 64)) ≡ n / 2 ^ 64 = ap Q (Q-reverse64 _) ∙ Q-Q _ omega in
+    let e2 : Q (reverse64 (n % 2 ^ 64)) ≡ n % 2 ^ 64 = ap Q (Q-reverse64 _) ∙ Q-Q _ omega in
+    bw _ _ ∙ ap₂ (λ u v. u * 2 ^ 64 + v) e1 e2 ∙ omega
+
+-- The product of two blocks is a block.
+pub mulh-lt : (x y : ℕ) → x < 2 ^ 128 → y < 2 ^ 128 → mulh x y < 2 ^ 128
+mulh-lt x y hx hy =
+    let r : R (Hh (R x) (R y) 128) < 2 ^ 128 = R-lt _ in
+    omega (mulh-spec x y hx hy, r)
+
+pub Q-zero : Q 0 ≡ 0
+Q-zero = eq_of_test_bit-eq _ _ λ i. simp (digit_laws, Q-digit) grind_qf
+
+-- The state after the block `x` is the product of the state and the block, as the standard has it.
+pub step-words : (y0 y1 b0 b1 : ℕ) → y0 < 2 ^ 64 → y1 < 2 ^ 64 → b0 < 2 ^ 64 → b1 < 2 ^ 64
+    → block_of_words (bit_xor y0 b0 ∷ bit_xor y1 b1 ∷ [])
+      ≡ bit_xor (Q y0 * 2 ^ 64 + Q y1) (Q b0 * 2 ^ 64 + Q b1)
+step-words y0 y1 b0 b1 h0 h1 h2 h3 = xor-words y0 y1 b0 b1 h0 h1 h2 h3 ∙ ap₂ bit_xor (bw y0 y1) (bw b0 b1)
+
+-- A block is below 2^128, whatever the list.
+pub bow-lt : (w : List ℕ) → block_of_words w < 2 ^ 128
+bow-lt w =
+    let a : reverse64 (get_or w 0 0) ≡ Q (get_or w 0 0) = Q-reverse64 _ in
+    let b : reverse64 (get_or w 1 0) ≡ Q (get_or w 1 0) = Q-reverse64 _ in
+    omega (a, b, Q-lt (get_or w 0 0), Q-lt (get_or w 1 0))

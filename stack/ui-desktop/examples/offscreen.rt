@@ -3,6 +3,7 @@
 //! A host program with a panel in a corner of its own picture, as a game would have one: it draws the panel into its
 //! own memory, and clicks and types in it with no window and no person. `test.py` runs it.
 
+use std::env::consts::OS;
 use std::time::{Duration, Instant};
 use ui::element::{Element, Node};
 use ui_desktop::menu::{self, Item, Menu};
@@ -13,13 +14,16 @@ use ui_state::events::{Control, Event};
 use ui_state::runtime::{App, Outbox};
 use ui_state::shortcuts::Shortcut;
 
-/// Counts the clicks on its button and shows what was typed: a bar of 10 pixels for each click and each letter.
+/// Counts clicks, shows the drag state, and marks each expected result from editing the text field.
 struct Panel;
 
 #[derive(Default)]
 struct State {
     clicks: usize,
     typed: String,
+    forward_deletes: u8,
+    dragging: bool,
+    released_at: Option<(f64, f64)>,
     /// Tells the host that the app was stopped.
     _held: Option<Held>,
 }
@@ -46,13 +50,25 @@ impl App for Panel {
                 menu::choose("add");
                 if state.clicks == 1 {
                     let all = Modifiers { shift: true, ctrl: true, alt: true, meta: true };
-                    shortcuts::register("go", &Shortcut::new("F17", all)).unwrap();
+                    let result = shortcuts::register("go", &Shortcut::new("F17", all));
+                    if OS == "linux" {
+                        assert_eq!(result, Err(Error::Unsupported));
+                        println!("global shortcut unsupported");
+                    } else {
+                        result.unwrap();
+                    }
                 }
             }
             ("chosen", _) => state.clicks += 1,
             ("refused", event) => println!("{:?}", WindowEvent::read(&event).unwrap()),
             ("typed", Event::Input { value: "bye" }) => ui_desktop::this().unwrap().close(),
             ("typed", Event::Input { value }) => state.typed = value.to_owned(),
+            ("press", Event::Pointer(_, _)) => state.dragging = true,
+            ("release", Event::Pointer(_, pointer)) if state.dragging => {
+                state.dragging = false;
+                state.released_at = Some((pointer.x, pointer.y));
+            }
+            ("key", Event::KeyDown { key: "Delete" }) => state.forward_deletes += 1,
             ("key", Event::KeyDown { key: "Escape" }) => ui_desktop::quit(),
             _ => {}
         }
@@ -65,11 +81,33 @@ impl App for Panel {
         };
         let button = node("button", "button").attr("data-on-click", "add").unwrap();
         let field = node("input", "field").attr("data-on-input", "typed").unwrap();
+        let drag = node("div", "drag").attr("data-on-pointerdown", "press").unwrap()
+            .attr("data-on-pointerup", "release").unwrap();
+        let color = if state.dragging { "rgb(0, 0, 200)" }
+            else if state.released_at == Some((165.0, 45.0)) { "rgb(0, 120, 0)" }
+            else { "white" };
+        let drag = drag.attr("style", &format!("background: {color}")).unwrap();
+        // On GTK each Delete checkpoint also requires the standard DOM key name.
+        let edit = match state.typed.as_str() {
+            "a\u{e9}\u{6f22}xyz" => 1,
+            "a\u{e9}\u{6f22}xy" => 2,
+            "\u{e9}\u{6f22}xy" if OS != "linux" || state.forward_deletes == 1 => 3,
+            "\u{e9}12\u{6f22}xy" => 4,
+            "12\u{6f22}xy" if OS != "linux" || state.forward_deletes == 2 => 5,
+            _ => 0,
+        };
+        let typed = node("div", "typed");
+        let typed = if edit == 0 {
+            typed.attr("hidden", "").unwrap()
+        } else {
+            typed.attr("style", &format!("left: {}px", edit * 10)).unwrap()
+        };
         let all = [
             Element::node(button),
             bar("clicks", state.clicks),
             Element::node(field),
-            bar("typed", state.typed.chars().count()),
+            Element::node(typed),
+            Element::node(drag),
             Element::node(node("div", "moving")),
         ];
         let main = node("main", "panel").attr("data-on-keydown", "key").unwrap();
@@ -87,7 +125,8 @@ const STYLE: &[u8] = b"body { margin: 0; background: white } .panel > * { positi
     .button:hover { background: rgb(0, 120, 0) }
     .clicks { top: 50px; height: 10px; background: rgb(0, 0, 200) }
     .field { top: 70px; width: 150px; height: 20px; box-sizing: border-box }
-    .typed { top: 100px; height: 10px; background: rgb(0, 0, 200) }
+    .typed { top: 100px; width: 10px; height: 10px; background: rgb(0, 0, 200) }
+    .panel > .drag { top: 40px; left: 150px; width: 45px; height: 15px }
     .panel > .moving { top: 10px; left: 0; width: 10px; height: 10px; background: rgb(200, 40, 0);
         animation: move 0.1s forwards } @keyframes move { to { left: 150px } }";
 const RED: [u8; 3] = [200, 40, 0];
@@ -117,6 +156,18 @@ impl Screen {
         }
         println!("{what}");
     }
+
+    /// Moves the caret to the start using the editing keys supported by this platform.
+    fn move_to_input_start(&mut self, position: usize) {
+        if OS == "macos" {
+            // Home scrolls the document on macOS. Move the input's caret with Left.
+            for _ in 0..position {
+                self.panel.key(Key::Left);
+            }
+        } else {
+            self.panel.key(Key::Home);
+        }
+    }
 }
 
 fn main() {
@@ -139,6 +190,14 @@ fn main() {
     screen.panel.move_to(20.0, 20.0);
     screen.until("hover", 85, 35, GREEN);
 
+    if OS == "linux" {
+        screen.panel.press(155.0, 45.0);
+        screen.until("pointer down", 178, 45, BLUE);
+        screen.panel.move_to(165.0, 45.0);
+        screen.panel.release(f64::NAN, 45.0);
+        screen.until("pointer up at the last position", 178, 45, GREEN);
+    }
+
     // Beside the button nothing counts, nor does a press that lets go elsewhere. The keys come after all of these,
     // so once they show, the clicks are counted.
     screen.panel.click(95.0, 20.0);
@@ -153,13 +212,18 @@ fn main() {
     }
     screen.panel.click(30.0, 80.0);
     screen.panel.text("a\u{e9}\u{6f22}xyz");
+    screen.until("initial text", 15, 105, BLUE);
     screen.panel.key(Key::Backspace);
-    screen.panel.key(Key::Home);
+    screen.until("backspace", 25, 105, BLUE);
+    screen.move_to_input_start(5);
     screen.panel.key(Key::Delete);
+    screen.until("delete at start", 35, 105, BLUE);
     screen.panel.key(Key::Right);
     screen.panel.text("12");
-    screen.until("typed", 65, 105, BLUE); // a sixth letter, and no seventh
-    assert!(screen.is(75, 105, WHITE), "six letters");
+    screen.until("typed", 45, 105, BLUE);
+    screen.move_to_input_start(3);
+    screen.panel.key(Key::Delete);
+    screen.until("forward delete", 55, 105, BLUE);
     assert!(screen.is(35, 55, BLUE) && screen.is(45, 55, WHITE), "three clicks");
     println!("clicked 3 times");
 

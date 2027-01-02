@@ -106,6 +106,12 @@ impl<'a> LineIndex<'a> {
     }
 
     pub fn range_json(&self, start: usize, end: usize) -> Value {
+        // A diagnostic on the CR alone would otherwise shrink to an empty range.
+        let end = if start < end && self.text.as_bytes().get(end - 1..=end) == Some(b"\r\n") {
+            end + 1
+        } else {
+            end
+        };
         json!({"start": self.position_json(start), "end": self.position_json(end.max(start))})
     }
 

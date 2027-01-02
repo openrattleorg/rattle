@@ -1,0 +1,307 @@
+#![dialect(Rust)]
+
+//! GTK native file panels. The run owns one chooser, and shows it after answering the page.
+
+pub use foreign::panel_types::*;
+
+use super::gtk::{Api, Callback, Ptr};
+use super::{Object, Running, active, callback, wake};
+use std::ffi::{CStr, CString, c_char, c_int, c_ulong};
+use std::mem::transmute;
+use std::ptr::{null, null_mut};
+
+const OPEN: c_int = 0;
+const SAVE: c_int = 1;
+const FOLDER: c_int = 2;
+const ACCEPT: c_int = -3;
+
+/// Owns the GTK chooser reference and destroys the chooser when it is dropped.
+struct Dialog {
+    object: Object,
+    response: c_ulong,
+}
+
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        let Object { ptr, api } = self.object;
+        // SAFETY: the dialog and its handler are live. GTK may retain the object after destroy.
+        // Disconnect while we still own a reference, then hide the dialog and release its resources.
+        unsafe {
+            if self.response != 0 {
+                (api.disconnect)(ptr, self.response);
+            }
+            (api.dialog_destroy)(ptr);
+        }
+    }
+}
+
+/// Keeps a chooser and its one-shot answer attached to the window that asked.
+struct Open {
+    window: u64,
+    dialog: Dialog,
+    started: bool,
+    visible: bool,
+    wanted: Option<Wanted>,
+    answer: Answer,
+}
+
+/// Tracks the pending chooser and those waiting for native teardown.
+#[derive(Default)]
+pub(super) struct Panels {
+    pending: Option<Open>,
+    dismissed: Vec<Dialog>,
+}
+
+/// Schedules a file panel, with the same single-panel rule as on macOS.
+pub fn show(window: u64, panel: &Panel<'_>, answer: Answer) -> Result<(), NotShown> {
+    let run = active().filter(|run| !run.stopping.get()).ok_or(NotShown::NoWindow)?;
+    let shown = run.shown(window).ok_or(NotShown::NoWindow)?;
+    if run.panels.borrow().pending.is_some() {
+        return Err(NotShown::AlreadyOpen);
+    }
+    let dialog = make(&run, shown.window, panel);
+    let wanted = match panel.kind {
+        Kind::Open { folders, .. } => Some(Wanted { folders, extensions: panel.extensions.to_vec() }),
+        Kind::Save { .. } => None,
+    };
+    let visible = shown.visible;
+    run.panels.borrow_mut().pending = Some(Open { window, dialog, started: false, visible, wanted, answer });
+    wake();
+    Ok(())
+}
+
+/// The names that have this ending, in any case, as GTK's list and the desktop's portal match them.
+fn pattern(extension: &str) -> String {
+    let any_case = |letter: char| match letter.is_ascii_alphabetic() {
+        true => format!("[{}{}]", letter.to_ascii_lowercase(), letter.to_ascii_uppercase()),
+        false => letter.to_string(),
+    };
+    format!("*.{}", extension.chars().map(any_case).collect::<String>())
+}
+
+/// Configures a native chooser without showing it while the page is being answered.
+fn make(run: &Running, parent: Ptr, panel: &Panel<'_>) -> Dialog {
+    let api = run.api;
+    let action = match panel.kind {
+        Kind::Open { folders: true, .. } => FOLDER,
+        Kind::Open { folders: false, .. } => OPEN,
+        Kind::Save { .. } => SAVE,
+    };
+    let title = CString::new(panel.message).unwrap_or_default();
+    let title = if title.as_bytes().is_empty() { null() } else { title.as_ptr() };
+    // SAFETY: parent is a live GtkWindow on this thread. The chooser copies strings and returns an
+    // owned reference. NULL labels select GTK defaults. No dialog is shown or run here.
+    unsafe {
+        let ptr = (api.chooser_new)(title, parent, action, null(), null());
+        let object = Object { ptr, api };
+        (api.dialog_modal)(ptr, 1);
+        match panel.kind {
+            Kind::Open { many, .. } => (api.chooser_multiple)(ptr, many as c_int),
+            Kind::Save { name } => {
+                (api.chooser_confirm)(ptr, 1);
+                let has_ending = panel.extensions.iter().any(|extension| {
+                    name.strip_suffix(extension.as_str()).is_some_and(|stem| stem.ends_with('.'))
+                });
+                let suggested = match panel.extensions.first() {
+                    Some(extension) if !has_ending => format!("{name}.{extension}"),
+                    _ => name.to_owned(),
+                };
+                let name = CString::new(suggested).unwrap_or_default();
+                (api.chooser_name)(ptr, name.as_ptr());
+            }
+        }
+        if action != FOLDER && !panel.extensions.is_empty() {
+            let filter = (api.filter_new)();
+            for extension in panel.extensions {
+                if !extension.contains(['*', '?']) {
+                    if let Ok(pattern) = CString::new(pattern(extension)) {
+                        (api.filter_pattern)(filter, pattern.as_ptr());
+                    }
+                }
+            }
+            // GTK sinks the GtkFileFilter's floating reference.
+            (api.chooser_filter)(ptr, filter);
+        }
+        let response = (api.connect)(ptr, c"response".as_ptr(),
+            transmute::<unsafe extern "C" fn(Ptr, c_int, Ptr), Callback>(answered), null_mut(), None, 0);
+        Dialog { object, response }
+    }
+}
+
+/// Cancels one window's pending answer and defers native teardown until after the request.
+pub fn dismiss(window: u64) {
+    if let Some(run) = active() {
+        let open = run.panels.borrow_mut().pending.take_if(|open| open.window == window);
+        if let Some(open) = open {
+            run.panels.borrow_mut().dismissed.push(open.dialog);
+            callback(&run, (), || drop(open.answer));
+            wake();
+        }
+    }
+}
+
+/// Drops the pending chooser for this window before GTK destroys its parent.
+pub(super) fn dismiss_now(run: &Running, window: u64) {
+    let open = run.panels.borrow_mut().pending.take_if(|open| open.window == window);
+    callback(run, (), || drop(open));
+}
+
+/// Releases all choosers and pending answers when the run ends.
+pub(super) fn clear(run: &Running) {
+    let panels = std::mem::take(&mut *run.panels.borrow_mut());
+    callback(run, (), || drop(panels));
+}
+
+/// Destroys retired choosers and starts the next pending request after page work.
+pub(super) fn dispatch(run: &Running) {
+    let dismissed = std::mem::take(&mut run.panels.borrow_mut().dismissed);
+    drop(dismissed);
+    if run.stopping.get() {
+        return;
+    }
+    let start = {
+        let mut panels = run.panels.borrow_mut();
+        let Some(open) = panels.pending.as_mut().filter(|open| !open.started) else { return };
+        open.started = true;
+        (open.dialog.object.ptr, open.visible)
+    };
+    if start.1 {
+        // SAFETY: the pending panel owns this GtkNativeDialog and no state borrow spans show.
+        unsafe { (run.api.dialog_show)(start.0) };
+    } else {
+        finish(run, start.0, 0);
+    }
+}
+
+/// GTK calls this when the user accepts or dismisses the chooser.
+unsafe extern "C" fn answered(dialog: Ptr, response: c_int, _: Ptr) {
+    if let Some(run) = active() {
+        finish(&run, dialog, response);
+    }
+}
+
+/// Takes the pending answer once and delivers the selected paths or a cancellation.
+fn finish(run: &Running, dialog: Ptr, response: c_int) {
+    let open = run.panels.borrow_mut().pending.take_if(|open| open.dialog.object.ptr == dialog);
+    if let Some(open) = open {
+        callback(run, (), || {
+            if run.stopping.get() {
+                return;
+            }
+            let paths = if response == ACCEPT { filenames(run.api, dialog) } else { Vec::new() };
+            let fits = open.wanted.is_none_or(|wanted| paths.iter().all(|path: &String| wanted.fits(path)));
+            (open.answer)(if fits { paths } else { Vec::new() });
+        });
+    }
+}
+
+/// What a panel that opens something may answer with. GTK shows only such files in its list, but its chooser also takes
+/// a typed name of another file, or of none.
+struct Wanted {
+    folders: bool,
+    extensions: Vec<String>,
+}
+
+impl Wanted {
+    /// Checks that the path is there, as a folder or a file, and that a file has one of the endings if there are any.
+    fn fits(&self, path: &str) -> bool {
+        if !std::fs::metadata(path).is_ok_and(|found| found.is_dir() == self.folders) { return false; }
+        let path = path.to_ascii_lowercase();
+        let ending = |extension: &String| path.ends_with(&format!(".{}", extension.to_ascii_lowercase()));
+        self.folders || self.extensions.is_empty() || self.extensions.iter().any(ending)
+    }
+}
+
+/// Matches the GLib list node that holds a filename returned by GTK.
+#[repr(C)]
+struct List {
+    data: Ptr,
+    next: *const List,
+}
+
+/// Copies the selected paths and frees the list GTK transferred.
+fn filenames(api: &Api, dialog: Ptr) -> Vec<String> {
+    // SAFETY: the caller retains the live chooser. GTK transfers the list and all filename allocations.
+    let files = unsafe { (api.chooser_filenames)(dialog) };
+    let mut next = files.cast::<List>() as *const List;
+    let mut paths = Vec::new();
+    while !next.is_null() {
+        // SAFETY: GTK returned a valid GSList with one NUL-terminated filename per node.
+        let entry = unsafe { &*next };
+        let name = unsafe { CStr::from_ptr(entry.data.cast::<c_char>()) };
+        let Ok(path) = name.to_str() else {
+            // The shared event carries Unicode paths. Treat an unrepresentable selection as cancellation.
+            paths.clear();
+            break;
+        };
+        paths.push(path.to_owned());
+        next = entry.next;
+    }
+    // SAFETY: every list node and its data are ours. GLib frees each string, then the nodes.
+    unsafe { (api.list_free)(files, api.free) };
+    paths
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        static TEARDOWN: RefCell<Vec<(usize, c_ulong)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records the chooser and its response-handler ID.
+    unsafe extern "C" fn disconnect(dialog: Ptr, handler: c_ulong) {
+        TEARDOWN.with_borrow_mut(|calls| calls.push((dialog as usize, handler)));
+    }
+
+    /// Records native destruction while GTK may still hold a reference.
+    unsafe extern "C" fn destroy(dialog: Ptr) {
+        TEARDOWN.with_borrow_mut(|calls| calls.push((dialog as usize, 0)));
+    }
+
+    /// Records release of the application's reference.
+    unsafe extern "C" fn unref(dialog: Ptr) {
+        TEARDOWN.with_borrow_mut(|calls| calls.push((dialog as usize, 1)));
+    }
+
+    /// Checks that only what is there, and has an ending that the program asked for, can be opened.
+    pub(crate) fn check_wanted() {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let made = MADE.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!("foreign-gtk-panel-{}-{made}", std::process::id()));
+        std::fs::create_dir_all(folder.join("folder.txt")).unwrap();
+        for name in ["note.txt", "NOTE2.TXT", "notetxt"] { std::fs::write(folder.join(name), "").unwrap(); }
+        let fits = |name: &str, folders: bool, extensions: &[&str]| {
+            let extensions = extensions.iter().map(|extension| (*extension).to_owned()).collect();
+            Wanted { folders, extensions }.fits(folder.join(name).to_str().unwrap())
+        };
+        let answers = [
+            fits("note.txt", false, &["png", "txt"]), fits("NOTE2.TXT", false, &["txt"]), fits("notetxt", false, &[]),
+            fits("folder.txt", true, &["png"]),
+        ];
+        let refusals = [
+            fits("missing.txt", false, &["txt"]), fits("missing", true, &[]), fits("note.txt", false, &["png"]),
+            fits("notetxt", false, &["txt"]), fits("folder.txt", false, &["txt"]), fits("note.txt", true, &[]),
+        ];
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(answers, [true; 4]);
+        assert_eq!(refusals, [false; 6]);
+        assert_eq!(pattern("txt"), "*.[tT][xX][tT]");
+        assert_eq!(pattern("tar.B2"), "*.[tT][aA][rR].[bB]2");
+    }
+
+    /// Checks that a retired chooser cannot deliver responses during or after its destruction.
+    pub(crate) fn check_retired_panel() {
+        let mut api = Api::stub();
+        api.disconnect = disconnect;
+        api.dialog_destroy = destroy;
+        api.unref = unref;
+        let api = Box::leak(Box::new(api));
+        TEARDOWN.with_borrow_mut(Vec::clear);
+        drop(Dialog { object: Object { api, ptr: 42usize as Ptr }, response: 7 });
+        TEARDOWN.with_borrow(|calls| assert_eq!(calls.as_slice(), &[(42, 7), (42, 0), (42, 1)]));
+    }
+}

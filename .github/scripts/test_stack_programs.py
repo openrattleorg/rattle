@@ -83,8 +83,8 @@ class Asked(unittest.TestCase):
 class WhatRattleShBuildsWhenAsked(Asked):
     def setUp(self):
         super().setUp()
-        (self.root / "package" / "std").mkdir(parents=True)
-        (self.root / "package" / "std" / "std.rti").write_text("")
+        (self.root / "package" / "std-unwind").mkdir(parents=True)
+        (self.root / "package" / "std-unwind" / "std.rti").write_text("")
         stand_in(self.root / "package" / "rattle")
         stand_in(self.root / "cc")
         harness = self.root / "rattle" / "bazel" / "harness"
@@ -102,7 +102,12 @@ class WhatRattleShBuildsWhenAsked(Asked):
         self.assertIn("  form: built", result.stdout)
         steps = [call for call in calls if "--crate-name" in call and call[call.index("--crate-name") + 1] == "form"]
         self.assertEqual([call[0] for call in steps], ["interface", "bodies", "object", "link"])
+        for call in calls:
+            self.assertIn("--panic unwind", " ".join(call))
+            self.assertEqual({Path(part).parent.name for part in call if Path(part).stem in ("core", "std")}, {"std-unwind"})
         self.assertEqual(calls[-4:], steps, "after the libraries")
+        optimized = [call[call.index("--crate-name") + 1] for call in calls if "-O3" in call]
+        self.assertEqual(optimized, ["crypto"])
         asked = self.out / "asked"
         self.assertIn(str(self.source), steps[0])
         self.assertEqual([Path(part).name for part in steps[0] if part.endswith(".rti") and "/lib/" in part],

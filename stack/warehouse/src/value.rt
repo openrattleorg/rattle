@@ -1,0 +1,304 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! What a cell of the warehouse holds, and how it is written and read in JSON.
+
+use aws::base64;
+use datetime::zone::Offset;
+use datetime::DateTime;
+use json::Value as Json;
+
+/// How deep records may be in records: the most that a table can have.
+const MOST_DEEP: usize = 15;
+
+/// The type of a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    Bool,
+    Int,
+    Float,
+    Text,
+    Bytes,
+    Numeric,
+    BigNumeric,
+    Timestamp,
+    Date,
+    Time,
+    DateTime,
+    Json,
+    Record,
+    /// Any other, such as `GEOGRAPHY`. Its values are read as the text that the service sends.
+    Other,
+}
+
+impl Type {
+    /// The service names some types in two ways.
+    fn read(name: &str) -> Type {
+        match name {
+            "BOOL" | "BOOLEAN" => Type::Bool,
+            "INT64" | "INTEGER" => Type::Int,
+            "FLOAT64" | "FLOAT" => Type::Float,
+            "STRING" => Type::Text,
+            "BYTES" => Type::Bytes,
+            "NUMERIC" => Type::Numeric,
+            "BIGNUMERIC" => Type::BigNumeric,
+            "TIMESTAMP" => Type::Timestamp,
+            "DATE" => Type::Date,
+            "TIME" => Type::Time,
+            "DATETIME" => Type::DateTime,
+            "JSON" => Type::Json,
+            "RECORD" | "STRUCT" => Type::Record,
+            _ => Type::Other,
+        }
+    }
+
+    /// Its name as the type of a parameter, if it can be one.
+    fn name(self) -> Option<&'static str> {
+        Some(match self {
+            Type::Bool => "BOOL",
+            Type::Int => "INT64",
+            Type::Float => "FLOAT64",
+            Type::Text => "STRING",
+            Type::Bytes => "BYTES",
+            Type::Numeric => "NUMERIC",
+            Type::BigNumeric => "BIGNUMERIC",
+            Type::Timestamp => "TIMESTAMP",
+            Type::Date => "DATE",
+            Type::Time => "TIME",
+            Type::DateTime => "DATETIME",
+            Type::Json => "JSON",
+            Type::Record | Type::Other => return None,
+        })
+    }
+}
+
+/// The value of a cell or of a parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+    /// A decimal number as text, since no number type here holds all of its digits.
+    Numeric(String),
+    BigNumeric(String),
+    /// Microseconds since 1970 in UTC, before it below zero.
+    Timestamp(i64),
+    /// `2026-12-31`.
+    Date(String),
+    /// `23:59:59.999999`.
+    Time(String),
+    /// `2026-12-31T23:59:59`, of no time zone. Redshift writes a space for the `T`.
+    DateTime(String),
+    /// JSON as text.
+    Json(String),
+    /// The type of the elements, for a list that has none too.
+    Array(Type, Vec<Value>),
+    /// Each field with its name.
+    Record(Vec<(String, Value)>),
+    /// The text of a value of another type.
+    Other(String),
+}
+
+impl Value {
+    /// The type of the value, if it has one of its own.
+    fn kind(&self) -> Option<Type> {
+        Some(match self {
+            Value::Null | Value::Array(..) => return None,
+            Value::Bool(_) => Type::Bool,
+            Value::Int(_) => Type::Int,
+            Value::Float(_) => Type::Float,
+            Value::Text(_) => Type::Text,
+            Value::Bytes(_) => Type::Bytes,
+            Value::Numeric(_) => Type::Numeric,
+            Value::BigNumeric(_) => Type::BigNumeric,
+            Value::Timestamp(_) => Type::Timestamp,
+            Value::Date(_) => Type::Date,
+            Value::Time(_) => Type::Time,
+            Value::DateTime(_) => Type::DateTime,
+            Value::Json(_) => Type::Json,
+            Value::Record(_) => Type::Record,
+            Value::Other(_) => Type::Other,
+        })
+    }
+
+    /// The text that the service reads as this value, if it is a single one that the warehouse can hold.
+    pub(crate) fn text(&self) -> Option<String> {
+        Some(match self {
+            Value::Null | Value::Array(..) | Value::Record(_) => return None,
+            Value::Bool(yes) => yes.to_string(),
+            Value::Int(number) => number.to_string(),
+            Value::Float(number) if number.is_nan() => "NaN".to_string(),
+            Value::Float(number) if number.is_infinite() => if *number > 0.0 { "Infinity" } else { "-Infinity" }.to_string(),
+            Value::Float(number) => format!("{number:?}"),
+            Value::Bytes(bytes) => base64::encode(bytes),
+            Value::Timestamp(micros) => timestamp(*micros)?,
+            Value::Text(text) | Value::Numeric(text) | Value::BigNumeric(text) | Value::Date(text) | Value::Time(text)
+            | Value::DateTime(text) | Value::Json(text) | Value::Other(text) => text.clone(),
+        })
+    }
+
+    /// Its type and value, as the service wants them of a parameter. The error says why it cannot be one.
+    pub(crate) fn parameter(&self) -> Result<(Json, Json), &'static str> {
+        const TYPE: &str = "a parameter is not a record or of a type that this crate does not know";
+        const OUTSIDE: &str = "a timestamp is of the years 1 to 9999";
+        let named = |kind: Type| kind.name().map(|name| object(vec![("type", string(name))])).ok_or(TYPE);
+        let value = |text: String| object(vec![("value", Json::String(text))]);
+        match self {
+            Value::Null => Err("a parameter is not null: write IS NULL in the SQL"),
+            Value::Array(kind, elements) => {
+                let one = |element: &Value| {
+                    if element.kind() != Some(*kind) {
+                        return Err("each element of a list is of the type of the list");
+                    }
+                    element.text().map(value).ok_or(OUTSIDE)
+                };
+                let whole = object(vec![("type", string("ARRAY")), ("arrayType", named(*kind)?)]);
+                let elements = elements.iter().map(one).collect::<Result<Vec<Json>, _>>()?;
+                Ok((whole, object(vec![("arrayValues", Json::Array(elements))])))
+            }
+            _ => {
+                let kind = named(self.kind().ok_or(TYPE)?)?;
+                Ok((kind, value(self.text().ok_or(OUTSIDE)?)))
+            }
+        }
+    }
+
+    /// As a cell of a row to load. The error is the reason in one word.
+    fn cell(&self, deep: usize) -> Result<Json, &'static str> {
+        match self {
+            Value::Null => Ok(Json::Null),
+            Value::Bool(yes) => Ok(Json::Bool(*yes)),
+            Value::Array(kind, elements) => {
+                if elements.iter().any(|element| element.kind() != Some(*kind)) {
+                    return Err("mixedList");
+                }
+                Ok(Json::Array(elements.iter().map(|element| element.cell(deep)).collect::<Result<_, _>>()?))
+            }
+            Value::Record(fields) => record(fields, deep + 1),
+            _ => self.text().map(Json::String).ok_or("outOfRange"),
+        }
+    }
+}
+
+/// The fields as one JSON object, whose names are those of columns, none twice.
+pub(crate) fn record(fields: &[(String, Value)], deep: usize) -> Result<Json, &'static str> {
+    if deep > MOST_DEEP {
+        return Err("tooDeep");
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut cells = Vec::with_capacity(fields.len());
+    for (name, value) in fields {
+        if !is_name(name, 300) {
+            return Err("badColumnName");
+        }
+        // The service does not tell `Name` from `name`.
+        if !names.insert(name.to_ascii_lowercase()) {
+            return Err("repeatedColumn");
+        }
+        cells.push((name.clone(), value.cell(deep)?));
+    }
+    Ok(Json::Object(cells.into()))
+}
+
+/// Letters, digits and `_`, with no digit first.
+pub(crate) fn is_name(text: &str, most: usize) -> bool {
+    text.len() <= most
+        && text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A column of an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub name: String,
+    pub kind: Type,
+    /// Each cell is a list of values of this type.
+    pub list: bool,
+    /// The fields of a record.
+    pub fields: Vec<Column>,
+}
+
+/// The columns that a schema names. `None` if it is not one.
+pub(crate) fn columns(schema: &Json) -> Option<Vec<Column>> {
+    let Json::Array(fields) = schema.get("fields")? else { return None };
+    let one = |field: &Json| {
+        let kind = Type::read(field.get("type")?.as_str()?);
+        Some(Column {
+            name: field.get("name")?.as_str()?.to_string(),
+            kind,
+            list: field.get("mode").and_then(Json::as_str) == Some("REPEATED"),
+            fields: if kind == Type::Record { columns(field)? } else { Vec::new() },
+        })
+    };
+    fields.iter().map(one).collect()
+}
+
+/// The cells of a row, `{"f":[{"v":..},..]}`. `None` if they are not of these columns.
+pub(crate) fn cells(columns: &[Column], row: &Json) -> Option<Vec<Value>> {
+    let Json::Array(cells) = row.get("f")? else { return None };
+    if cells.len() != columns.len() {
+        return None;
+    }
+    columns.iter().zip(cells).map(|(column, cell)| read(column, cell.get("v")?)).collect()
+}
+
+/// A cell of BigQuery, a list or a single value.
+fn read(column: &Column, cell: &Json) -> Option<Value> {
+    if !column.list {
+        return if *cell == Json::Null { Some(Value::Null) } else { single(column, cell) };
+    }
+    let Json::Array(elements) = cell else { return None };
+    let elements = elements.iter().map(|element| single(column, element.get("v")?)).collect::<Option<_>>()?;
+    Some(Value::Array(column.kind, elements))
+}
+
+/// One value of a cell of BigQuery.
+fn single(column: &Column, cell: &Json) -> Option<Value> {
+    if column.kind == Type::Record {
+        let names = column.fields.iter().map(|field| field.name.clone());
+        return Some(Value::Record(names.zip(cells(&column.fields, cell)?).collect()));
+    }
+    let text = cell.as_str()?;
+    let owned = || text.to_string();
+    Some(match column.kind {
+        Type::Bool => Value::Bool(text.parse().ok()?),
+        Type::Int => Value::Int(text.parse().ok()?),
+        Type::Float => Value::Float(text.parse().ok()?),
+        Type::Timestamp => Value::Timestamp(text.parse().ok()?),
+        Type::Bytes => Value::Bytes(base64::decode(text)?),
+        Type::Text => Value::Text(owned()),
+        Type::Numeric => Value::Numeric(owned()),
+        Type::BigNumeric => Value::BigNumeric(owned()),
+        Type::Date => Value::Date(owned()),
+        Type::Time => Value::Time(owned()),
+        Type::DateTime => Value::DateTime(owned()),
+        Type::Json => Value::Json(owned()),
+        Type::Record | Type::Other => Value::Other(owned()),
+    })
+}
+
+/// A JSON object with these members.
+pub(crate) fn object(fields: Vec<(&str, Json)>) -> Json {
+    Json::Object(fields.into_iter().map(|(name, value)| (name.to_string(), value)).collect())
+}
+
+/// A JSON string.
+pub(crate) fn string(text: &str) -> Json {
+    Json::String(text.to_string())
+}
+
+/// RFC 3339 in UTC, for the years that the warehouse has.
+fn timestamp(micros: i64) -> Option<String> {
+    utc(micros.div_euclid(1_000_000), u32::try_from(micros.rem_euclid(1_000_000)).ok()? * 1000)
+}
+
+/// The same for whole seconds since 1970 and the nanoseconds after those.
+pub(crate) fn utc(seconds: i64, nanos: u32) -> Option<String> {
+    let time = DateTime::from_unix(seconds, nanos, Offset::east(0)?)?;
+    (1..=9999).contains(&time.date().year()).then(|| time.rfc3339())
+}

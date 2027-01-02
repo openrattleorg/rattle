@@ -8,6 +8,7 @@ use engine::Mode;
 use files::Memory;
 use limits::{CompilationConfig, EffortConfig};
 use pool::Pool;
+use resolve::Interface;
 
 const ROOT: &str = "src/lib.rt";
 
@@ -15,14 +16,25 @@ const INNER: &str = "src/inner.rt";
 
 #[derive(Drop)]
 struct Editor {
+    krate: &'static str,
+    below: Vec<Interface>,
     session: Session,
     files: Memory,
 }
 
 impl Editor {
     fn new() -> Self {
+        Editor::of("std", Vec::new())
+    }
+
+    /// Of a crate that depends on those whose interfaces are `below`.
+    fn of(krate: &'static str, below: Vec<Interface>) -> Self {
+        let mut session = open_as(Mode::Incremental, krate);
+        session.set_interfaces(below.clone());
         Editor {
-            session: open(Mode::Incremental),
+            krate,
+            below,
+            session,
             files: Memory::new(),
         }
     }
@@ -38,17 +50,32 @@ impl Editor {
 
     /// Also checks that the session gives a clean build's MIR or errors.
     fn compiles(&mut self) -> bool {
-        let clean = build(&mut open(Mode::OneShot), &self.files);
+        let mut session = open_as(Mode::OneShot, self.krate);
+        session.set_interfaces(self.below.clone());
+        let clean = build(&mut session, &self.files);
         assert_eq!(build(&mut self.session, &self.files), clean);
         clean.is_ok()
     }
 }
 
+/// The interface of a crate that depends on none.
+fn interface_of(krate: &str, text: &str) -> Interface {
+    let (mut session, pool, mut files) = (open_as(Mode::OneShot, krate), Pool::new(1), Memory::new());
+    files.insert(ROOT, text.as_bytes().to_vec());
+    session.load(&files, ROOT, &pool).ok().expect("it loads");
+    let interface = session.interface(&pool).map_err(|errors| format!("{errors:?}"));
+    interface.expect("it has no error")
+}
+
 /// With this name, the crate can declare an intrinsic.
 fn open(mode: Mode) -> Session {
+    open_as(mode, "std")
+}
+
+fn open_as(mode: Mode, krate: &str) -> Session {
     Session::new(
         mode,
-        "std",
+        krate,
         CompilationConfig::default(),
         EffortConfig::default(),
         Vec::new(),
@@ -425,6 +452,62 @@ fn a_body_decides_whether_its_result_is_send() {
         );
     }
     assert!(matches!(interfaces.as_slice(), [a, b, c] if !a.is_same(b) && a.is_same(c)));
+}
+
+/// A call may go past an impl for a reference only while the impl's method just passes it on.
+#[test]
+fn a_caller_follows_whether_a_method_passes_its_calls_on() {
+    let core = "pub mod marker { pub trait Sized {} }";
+    let std = "#[lang = \"prelude\"] pub mod prelude { pub use crate::{Copy, Drop}; }
+        #[lang = \"copy\"] pub trait Copy {}
+        #[lang = \"drop\"] pub trait Drop { fn drop(&mut self); }
+        #[lang = \"drop_for_copy\"] impl<T: Copy> Drop for T { fn drop(&mut self); }
+        #[lang = \"drop_for_mut\"] impl<'a, T> Drop for &'a mut T { fn drop(&mut self); }
+        #[lang = \"non_null\"] pub struct NonNull<T>;
+        impl<T> Copy for NonNull<T> {}
+        #[lang = \"ref_slice\"] pub struct RefSlice<'a, T>(NonNull<T>, usize);
+        impl<T> Copy for RefSlice<'_, T> {}
+        #[lang = \"mut_slice\"] pub struct MutSlice<'a, T>(NonNull<T>, usize);
+        #[lang = \"ref_str\"] pub struct RefStr<'a>(&'a [u8]);
+        impl Copy for RefStr<'_> {}";
+    let mut editor = Editor::of("app", vec![interface_of("core", core), interface_of("std", std)]);
+    let user = "pub fn user(text: &&str) -> u8 { text.passed(1, 2) }";
+    editor.save(ROOT, &format!("#![dialect(Rust)] mod inner; use inner::Passed; {user}"));
+
+    let declared = "pub trait Passed { fn passed(&self, first: u8, second: u8) -> u8; }";
+    let own = "impl Passed for str { fn passed(&self, first: u8, _second: u8) -> u8 { first } }";
+    for (arguments, more, compiles) in [
+        ("first, second", "", true),
+        ("second, first", "", false),
+        ("first, second", "", true),
+        ("first, second", "struct More;", true),
+        ("second, first", "struct More;", false),
+        ("second, first", "", false),
+        ("first, second", "struct More;", true),
+    ] {
+        let method = format!(
+            "fn passed(&self, first: u8, second: u8) -> u8 {{ (**self).passed({arguments}) }}"
+        );
+        let passing = format!("impl<T: ?Sized + Passed> Passed for &T {{ {method} }}");
+        editor.save(INNER, &format!("#![dialect(Rust)] use core::marker::Sized; {declared} {own} {passing} {more}"));
+        assert_eq!(editor.compiles(), compiles);
+    }
+
+    // By `&mut self`, a method of the same name in a new trait could come first.
+    let user = "pub fn user(bytes: &mut &mut [u8]) { bytes.put_back() }";
+    editor.save(ROOT, &format!("#![dialect(Rust)] mod inner; use inner::Reset; {user}"));
+    let declared = "pub trait Reset { fn put_back(&mut self); }";
+    let own = "impl Reset for [u8] { fn put_back(&mut self) {} }";
+    let method = "fn put_back(&mut self) { (**self).put_back() }";
+    let passing = format!("impl<T: ?Sized + Reset> Reset for &mut T {{ {method} }}");
+    for (more, compiles) in [
+        ("", true),
+        ("pub trait Other { fn put_back(&self); }", false),
+        ("", true),
+    ] {
+        editor.save(INNER, &format!("#![dialect(Rust)] use core::marker::Sized; {declared} {own} {passing} {more}"));
+        assert_eq!(editor.compiles(), compiles);
+    }
 }
 
 #[test]

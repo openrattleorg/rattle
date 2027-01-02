@@ -16,10 +16,11 @@
 use client::url::Url;
 use client::{Options, Roots};
 use metrics::{Counter, Registry};
+use std::cell::Cell;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 mod otlp;
 mod queue;
@@ -30,6 +31,9 @@ mod tests;
 pub use queue::{MAX_LINE, MAX_LINES, MAX_QUEUE};
 
 use queue::Queue;
+
+/// The longest answer that is read.
+const MAX_ANSWER: usize = 4 * 1024 * 1024;
 
 /// Gives the header fields that prove who sends, for a URL and a body: a key, a token, or a signature of the body. It
 /// runs on the exporter's thread before each request, so it may fetch a new token.
@@ -45,6 +49,8 @@ pub struct Settings {
     pub roots: Option<Arc<Roots>>,
     /// How often metrics are sent, and the longest that a line waits. Ten seconds.
     pub interval: Duration,
+    /// The longest that one request takes, from the connection to the end of the answer. Ten seconds.
+    pub timeout: Duration,
     /// No fields.
     pub sign: Sign,
     /// The wait before the second try. It doubles each time.
@@ -58,6 +64,7 @@ impl Settings {
             service: service.to_string(),
             roots: None,
             interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(10),
             sign: Arc::new(|_, _| Vec::new()),
             retry: Duration::from_secs(1),
         }
@@ -126,8 +133,9 @@ impl Exporter {
         let worker = send::Worker {
             address: settings.address.trim_end_matches('/').to_string(),
             options: Options {
-                timeout: Duration::from_secs(10),
-                max_body: 64 * 1024,
+                timeout: settings.timeout,
+                // What the protocol recommends.
+                max_body: MAX_ANSWER,
                 tls: settings.roots.clone(),
                 ..Options::default()
             },
@@ -136,6 +144,7 @@ impl Exporter {
             queue: Arc::clone(&queue),
             dropped: dropped.clone(),
             started: SystemTime::now(),
+            resume: Cell::new(Instant::now()),
         };
         std::thread::Builder::new().name("telemetry".to_string()).spawn(move || worker.run()).map_err(|_| Error::Thread)?;
         Ok(Exporter { queue, dropped })

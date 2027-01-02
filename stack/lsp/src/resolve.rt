@@ -1,0 +1,679 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Which one function a call means, by the language's own rules: blocks hide
+//! what is around them, modules do not see it, and imports are followed.
+//!
+//! `lookup` gives every namesake; this gives one declaration, or none as soon
+//! as anything is in doubt. It knows no types but those that are written out.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::lookup::{named, Named};
+use crate::source::{Impl, Source, What, KEYWORDS};
+use crate::workspace::Workspace;
+
+/// The most scopes that one call is looked for in.
+const MAX_SCOPES: usize = 500;
+
+/// How deeply the braces of an import are read inside one another.
+const MAX_DEPTH: usize = 32;
+
+/// A file or the braces of a block or module in it, by the token that opens them.
+#[derive(Clone, Debug, PartialEq)]
+struct Scope {
+    path: PathBuf,
+    open: Option<usize>,
+}
+
+/// What a path names.
+#[derive(Clone, Debug, PartialEq)]
+enum Item {
+    Module(Scope),
+    /// Which of a file's `decls`.
+    Decl(PathBuf, usize),
+}
+
+/// Why there is no answer.
+#[derive(Debug, PartialEq)]
+enum Miss {
+    /// Nothing that was read declares it.
+    Absent,
+    Unsure,
+}
+
+/// A type and a function can have the same name.
+#[derive(Clone, Copy, PartialEq)]
+enum Space {
+    Type,
+    Value,
+}
+
+/// One name that a `use` brings.
+struct Import {
+    /// The token `use`.
+    at: usize,
+    path: Vec<String>,
+    /// `None` for `*`.
+    name: Option<String>,
+    is_public: bool,
+}
+
+/// Follows the paths of one crate, for at most `left` more scopes.
+struct Resolver<'a> {
+    workspace: &'a mut Workspace,
+    files: Vec<PathBuf>,
+    /// The imports that are being followed.
+    busy: Vec<(PathBuf, usize, Vec<String>)>,
+    left: usize,
+}
+
+/// The function that the name at a token calls: its file, and which of its `decls`.
+pub fn called(workspace: &mut Workspace, path: &Path, token: usize) -> Option<(PathBuf, usize)> {
+    let files = workspace.crate_of(path);
+    let mut resolver = Resolver { workspace, files, busy: Vec::new(), left: MAX_SCOPES };
+    let Ok(Item::Decl(path, decl)) = resolver.called(path, token) else {
+        return None;
+    };
+    let source = resolver.source(&path).ok()?;
+    (source.decls[decl].what == What::Fn).then_some((path, decl))
+}
+
+impl Resolver<'_> {
+    /// Only files of the crate are read.
+    fn source(&mut self, path: &Path) -> Result<Arc<Source>, Miss> {
+        let is_ours = self.files.iter().any(|f| f == path);
+        self.workspace.source(path).filter(|_| is_ours).ok_or(Miss::Unsure)
+    }
+
+    /// What the name at a token names, when that is certain.
+    fn called(&mut self, path: &Path, token: usize) -> Result<Item, Miss> {
+        let source = self.source(path)?;
+        let name = source.word(token).ok_or(Miss::Unsure)?;
+        if is_before(&source, token, ".") && !is_before(&source, token, "..") {
+            let of = self.receiver(path, &source, token - 1)?;
+            return self.member(&of, name, true);
+        }
+        let mut names = path_to(&source, token).ok_or(Miss::Unsure)?.0;
+        if names.len() == 1 {
+            return self.follow(path, token, &names, Space::Value);
+        }
+        names.pop();
+        match self.follow(path, token, &names, Space::Type)? {
+            Item::Module(scope) => self.level(&scope, name, Space::Value, true),
+            of => self.member(&of, name, false),
+        }
+    }
+
+    /// The type of the value before a dot, if that is `self` or a variable whose type
+    /// is written out.
+    fn receiver(&mut self, path: &Path, source: &Source, dot: usize) -> Result<Item, Miss> {
+        let value = dot.checked_sub(1).ok_or(Miss::Unsure)?;
+        if is_before(source, value, ".") || is_before(source, value, "::") {
+            return Err(Miss::Unsure);
+        }
+        let at = source.tokens[value].start;
+        if source.word(value) == Some("self") {
+            let around = source.decls.iter().filter(|d| d.what == What::Fn && d.whole.contains(&at));
+            let method = around.min_by_key(|d| d.whole.len()).filter(|d| d.member).ok_or(Miss::Unsure)?;
+            // A `self: Rc<Self>` has the methods of `Rc` first.
+            return if takes_self(source, token_of(source, method.at.start)) { self.own_type(path, value) } else { Err(Miss::Unsure) };
+        }
+        let Some(Named::Variable(bind)) = named(source, value) else {
+            return Err(Miss::Unsure);
+        };
+        let colon = token_of(source, source.binds[bind].at.start) + 1;
+        if !source.is(colon, ":") || source.is(colon, "::") {
+            return Err(Miss::Unsure);
+        }
+        let mut last = after_reference(source, colon + 1);
+        while source.is(last + 1, "::") && source.word(last + 3).is_some() {
+            last += 3;
+        }
+        let end = if source.is(last + 1, "<") { angles_end(source, last + 1).ok_or(Miss::Unsure)? } else { last };
+        let (names, _) = path_to(source, last).ok_or(Miss::Unsure)?;
+        if ![",", ")", "=", ";", "|"].iter().any(|mark| source.is(end + 1, mark)) {
+            return Err(Miss::Unsure);
+        }
+        self.follow(path, last, &names, Space::Type)
+    }
+
+    /// What `Self` is at a token.
+    fn own_type(&mut self, path: &Path, token: usize) -> Result<Item, Miss> {
+        let source = self.source(path)?;
+        let mut at = token;
+        while let Some(open) = brace(&source, at) {
+            if let Some(of) = source.impls.iter().find(|i| i.open == open) {
+                return self.type_of(path, &source, of);
+            }
+            let start = source.tokens[open].start;
+            let is_owner = |name: &str| source.owners.iter().any(|(owner, braces)| owner == name && braces.start == start);
+            let is_it = |d: &crate::source::Decl| d.what == What::Trait && d.whole.contains(&start) && is_owner(&d.name);
+            if let Some(decl) = source.decls.iter().position(is_it) {
+                return Ok(Item::Decl(path.to_owned(), decl));
+            }
+            at = open;
+        }
+        Err(Miss::Absent)
+    }
+
+    /// The type that an `impl` is for, if it is a plain one: not `&P` or `[P]`.
+    fn type_of(&mut self, path: &Path, source: &Source, of: &Impl) -> Result<Item, Miss> {
+        let token = of.ty.ok_or(Miss::Unsure)?;
+        let (names, first) = path_to(source, token).ok_or(Miss::Unsure)?;
+        let before = first.checked_sub(1).ok_or(Miss::Unsure)?;
+        let is_plain = match source.word(before) {
+            Some("for") => true,
+            Some("impl") => !of.is_of_trait,
+            _ => !of.is_of_trait && source.is(before, ">"),
+        };
+        if is_plain { self.follow(path, token, &names, Space::Type) } else { Err(Miss::Unsure) }
+    }
+
+    /// What a path that is written at a token means.
+    fn follow(&mut self, path: &Path, token: usize, names: &[String], space: Space) -> Result<Item, Miss> {
+        let source = self.source(path)?;
+        let space_of = |i: usize| if i + 1 == names.len() { space } else { Space::Type };
+        let here = module_of(path, &source, token);
+        let mut item = match names.first().ok_or(Miss::Unsure)?.as_str() {
+            "crate" => Item::Module(self.root(here)?),
+            "self" => Item::Module(here),
+            "super" => Item::Module(self.parent(&here)?),
+            "Self" => self.own_type(path, token)?,
+            name => self.scoped(path, &source, token, name, space_of(0))?,
+        };
+        for (i, name) in names.iter().enumerate().skip(1) {
+            let Item::Module(scope) = item else {
+                return Err(Miss::Unsure);
+            };
+            item = if name == "super" { Item::Module(self.parent(&scope)?) } else { self.level(&scope, name, space_of(i), true)? };
+        }
+        Ok(item)
+    }
+
+    /// What a single name means at a token: the closest scope around it that has it.
+    fn scoped(&mut self, path: &Path, source: &Source, token: usize, name: &str, space: Space) -> Result<Item, Miss> {
+        if space == Space::Type && is_generic(source, token, name) {
+            return Err(Miss::Unsure);
+        }
+        let mut at = token;
+        loop {
+            let open = brace(source, at);
+            match self.level(&Scope { path: path.to_owned(), open }, name, space, true) {
+                Err(Miss::Absent) => {}
+                known => return known,
+            }
+            match open {
+                Some(open) if !is_module(source, open) => at = open,
+                _ => return Err(Miss::Absent),
+            }
+        }
+    }
+
+    /// What a name means in one scope alone; from outside, only what is public.
+    fn level(&mut self, scope: &Scope, name: &str, space: Space, is_inside: bool) -> Result<Item, Miss> {
+        self.left = self.left.checked_sub(1).ok_or(Miss::Unsure)?;
+        let source = self.source(&scope.path)?;
+        if has_unread(&source, name) {
+            return Err(Miss::Unsure);
+        }
+        let is_here = |token: usize| brace(&source, token) == scope.open;
+        let fits = |what: What| match space {
+            Space::Type => matches!(what, What::Mod | What::Struct | What::Enum | What::Union | What::Trait | What::Type),
+            Space::Value => matches!(what, What::Fn | What::Const | What::Static | What::Struct),
+        };
+        let code = |decl: usize| &source.text[source.decls[decl].shown.clone()];
+        let declared: Vec<usize> = (0..source.decls.len())
+            .filter(|&i| {
+                let decl = &source.decls[i];
+                !decl.member && decl.name == name && fits(decl.what) && (is_inside || code(i).starts_with("pub"))
+            })
+            .filter(|&i| is_here(token_of(&source, source.decls[i].at.start)))
+            .collect();
+        if let Some(&first) = declared.first() {
+            // One for each system, say, and here they are the same.
+            let is_same = |&i: &usize| i == first || (source.decls[i].what == What::Fn && code(i) == code(first));
+            return if declared.iter().all(is_same) { self.item(&scope.path, &source, first) } else { Err(Miss::Unsure) };
+        }
+
+        let imports: Vec<Import> = imports(&source).into_iter().filter(|i| is_inside || i.is_public).collect();
+        let brings = |i: &&Import| i.name.as_deref() == Some(name);
+        // Inside a macro's braces, say, nothing tells where it brings the name, or whether its `*` does.
+        if imports.iter().filter(|i| i.name.is_none() || brings(i)).any(|i| in_macro(&source, i.at)) {
+            return Err(Miss::Unsure);
+        }
+        let mut found: Vec<Item> = Vec::new();
+        for import in imports.iter().filter(brings).filter(|i| is_here(i.at)) {
+            match self.imported(&scope.path, import, space) {
+                None => {}
+                Some(Ok(item)) if found.is_empty() || found[0] == item => found = vec![item],
+                Some(_) => return Err(Miss::Unsure),
+            }
+        }
+        if let Some(item) = found.pop() {
+            return Ok(item);
+        }
+        let mut is_sure = true;
+        for import in imports.iter().filter(|i| i.name.is_none() && is_here(i.at)) {
+            // What is around a module is in its sight, private or not.
+            let is_around = import.path.iter().all(|name| matches!(name.as_str(), "super" | "self" | "crate"));
+            let one = match self.imported(&scope.path, import, Space::Type) {
+                None => continue,
+                Some(Ok(Item::Module(module))) => self.level(&module, name, space, is_around),
+                Some(Ok(Item::Decl(path, of))) if !self.has_variant(&path, of, name)? => continue,
+                Some(_) => Err(Miss::Unsure),
+            };
+            match one {
+                Ok(item) if found.is_empty() || found[0] == item => found = vec![item],
+                Err(Miss::Absent) => {}
+                Ok(_) => return Err(Miss::Unsure),
+                Err(Miss::Unsure) => is_sure = false,
+            }
+        }
+        // The compiler refuses a name that two of them bring, so one is enough.
+        found.pop().ok_or(if is_sure { Miss::Absent } else { Miss::Unsure })
+    }
+
+    /// What an import leads to, or `None` if this is asked to follow that import.
+    fn imported(&mut self, path: &Path, import: &Import, space: Space) -> Option<Result<Item, Miss>> {
+        let this = (path.to_owned(), import.at, import.path.clone());
+        if self.busy.contains(&this) {
+            return None;
+        }
+        self.busy.push(this);
+        let item = self.follow(path, import.at, &import.path, space);
+        self.busy.pop();
+        Some(item)
+    }
+
+    /// Whether a type has a variant with this name, or could have.
+    fn has_variant(&mut self, path: &Path, of: usize, name: &str) -> Result<bool, Miss> {
+        let source = self.source(path)?;
+        let of = &source.decls[of];
+        let mut inside = source.decls.iter().filter(|d| of.whole.contains(&d.at.start));
+        Ok(!matches!(of.what, What::Enum | What::Struct | What::Union) || inside.any(|d| d.what == What::Variant && d.name == name))
+    }
+
+    /// A file's declaration: itself, or the scope of a module.
+    fn item(&mut self, path: &Path, source: &Source, decl: usize) -> Result<Item, Miss> {
+        let about = &source.decls[decl];
+        if about.what != What::Mod {
+            return Ok(Item::Decl(path.to_owned(), decl));
+        }
+        if about.elsewhere {
+            let path = self.file_of(path, source, decl).ok_or(Miss::Unsure)?;
+            return Ok(Item::Module(Scope { path, open: None }));
+        }
+        let open = token_of(source, about.at.start) + 1;
+        Ok(Item::Module(Scope { path: path.to_owned(), open: Some(open) }))
+    }
+
+    /// The file of a `mod NAME;`, unless an attribute or a module around it moves it.
+    fn file_of(&mut self, path: &Path, source: &Source, decl: usize) -> Option<PathBuf> {
+        let about = &source.decls[decl];
+        let is_moved = source.text[about.whole.start..about.at.start].contains("path");
+        if is_moved || brace(source, token_of(source, about.at.start)).is_some() {
+            return None;
+        }
+        self.workspace.module_file(path, about).map(|found| found.path)
+    }
+
+    /// The module that holds `module`.
+    fn parent(&mut self, module: &Scope) -> Result<Scope, Miss> {
+        if let Some(open) = module.open {
+            let source = self.source(&module.path)?;
+            return Ok(module_of(&module.path, &source, open));
+        }
+        let mut parents = Vec::new();
+        for file in self.files.clone() {
+            let Ok(source) = self.source(&file) else {
+                continue;
+            };
+            for (i, decl) in source.decls.iter().enumerate().filter(|(_, d)| d.elsewhere) {
+                if self.file_of(&file, &source, i).as_ref() == Some(&module.path) {
+                    parents.push(module_of(&file, &source, token_of(&source, decl.at.start)));
+                }
+            }
+        }
+        // A file can be a module of both the library and the program.
+        match parents.pop() {
+            Some(parent) if parents.is_empty() => Ok(parent),
+            Some(_) => Err(Miss::Unsure),
+            None => Err(Miss::Absent),
+        }
+    }
+
+    /// The crate's own module, if its file is where one starts.
+    fn root(&mut self, mut module: Scope) -> Result<Scope, Miss> {
+        for _ in 0..MAX_DEPTH {
+            match self.parent(&module) {
+                Ok(parent) => module = parent,
+                Err(Miss::Unsure) => return Err(Miss::Unsure),
+                Err(Miss::Absent) => {
+                    let name = |path: Option<&Path>| path.and_then(Path::file_stem).and_then(|n| n.to_str()).map(str::to_owned);
+                    let is_root = matches!(name(Some(&module.path)).as_deref(), Some("lib" | "main"))
+                        || matches!(name(module.path.parent()).as_deref(), Some("bin" | "tests" | "examples" | "benches"));
+                    return if is_root { Ok(module) } else { Err(Miss::Unsure) };
+                }
+            }
+        }
+        Err(Miss::Unsure)
+    }
+
+    /// The function with this name of a type or trait, or a type's constant, which can hold one.
+    fn member(&mut self, of: &Item, name: &str, is_method: bool) -> Result<Item, Miss> {
+        let Item::Decl(path, decl) = of else {
+            return Err(Miss::Unsure);
+        };
+        let source = self.source(path)?;
+        let about = &source.decls[*decl];
+        // Which file has it and which of its `decls` it is, whether a trait's, and whether it is sure.
+        let mut all: Vec<(PathBuf, usize, bool, bool)> = Vec::new();
+        if about.what == What::Trait {
+            let own = |d: &crate::source::Decl| d.what == What::Fn && d.member && d.name == name && about.whole.contains(&d.at.start);
+            all.extend((0..source.decls.len()).filter(|&i| own(&source.decls[i])).map(|i| (path.clone(), i, true, true)));
+        } else if self.has_variant(path, *decl, name)? {
+            return Err(Miss::Unsure);
+        } else {
+            let files = self.files.clone();
+            // A method that an empty `impl Trait for` brings can come before the type's own, as its receiver decides.
+            let mut bringing: Vec<String> = Vec::new();
+            if is_method {
+                for file in &files {
+                    bringing.extend(self.source(file).map(|source| traits_with(&source, name)).unwrap_or_default());
+                }
+                for file in files.iter().take(if bringing.is_empty() { 0 } else { files.len() }) {
+                    let Ok(source) = self.source(file) else {
+                        continue;
+                    };
+                    let brought = |i: &Import| i.path.last().is_some_and(|last| bringing.contains(last));
+                    let others: Vec<String> = imports(&source).into_iter().filter(brought).filter_map(|i| i.name).collect();
+                    bringing.extend(others);
+                }
+            }
+            for file in files {
+                let Ok(source) = self.source(&file) else {
+                    continue;
+                };
+                if !source.text.contains(name) && bringing.is_empty() {
+                    continue;
+                }
+                if has_unread(&source, name) {
+                    return Err(Miss::Unsure);
+                }
+                for one in &source.impls {
+                    // `P::name` can be a constant that holds a function. It comes before a trait's function too.
+                    let is_it = |what: What| what == What::Fn || !is_method && what == What::Const;
+                    let is_in_it = |d: &crate::source::Decl| is_it(d.what) && d.name == name && one.whole.contains(&d.at.start);
+                    let has = |i: &usize| {
+                        let d = &source.decls[*i];
+                        is_in_it(d) && brace(&source, token_of(&source, d.at.start)) == Some(one.open)
+                    };
+                    let own = (0..source.decls.len()).find(has);
+                    let brings = || (0..one.open).any(|i| {
+                        one.head.contains(&source.tokens[i].start) && source.word(i).is_some_and(|word| bringing.iter().any(|b| b == word))
+                    });
+                    if own.is_none() && !(one.is_of_trait && brings()) {
+                        continue;
+                    }
+                    let written = one.ty.and_then(|of| Some((of, source.word(of)?)));
+                    // It can be for every type, or for this one in a way that is not clear.
+                    let is_close = written.is_none_or(|(of, name)| name == about.name || is_generic(&source, of, name));
+                    let is_sure = match self.type_of(&file, &source, one) {
+                        Ok(item) if item == *of => true,
+                        // Another name for some type, which can be this one.
+                        Ok(Item::Decl(at, i)) if self.source(&at)?.decls[i].what == What::Type => false,
+                        Err(_) if is_close => false,
+                        _ => continue,
+                    };
+                    let Some(own) = own else {
+                        return Err(Miss::Unsure);
+                    };
+                    all.push((file.clone(), own, one.is_of_trait, is_sure));
+                }
+            }
+        }
+        // `P::name` is the type's own before any trait's. For `p.name` that depends on types.
+        if !is_method && all.iter().any(|(_, _, is_of_trait, _)| !is_of_trait) {
+            all.retain(|(_, _, is_of_trait, _)| !is_of_trait);
+        }
+        let (Some((path, own, _, true)), true) = (all.pop(), all.is_empty()) else {
+            return Err(Miss::Unsure);
+        };
+        let source = self.source(&path)?;
+        if is_method && !takes_self(&source, token_of(&source, source.decls[own].at.start)) {
+            return Err(Miss::Unsure);
+        }
+        Ok(Item::Decl(path, own))
+    }
+}
+
+/// Whether the crate has a macro of its own with this name, or brings one.
+pub fn has_own_macro(workspace: &mut Workspace, path: &Path, name: &str) -> bool {
+    workspace.crate_of(path).iter().any(|file| {
+        workspace.source(file).filter(|source| source.text.contains(name)).is_some_and(|source| {
+            let is_rules = |i: usize| i > 1 && source.word(i - 2) == Some("macro_rules") && source.is(i - 1, "!");
+            (0..source.tokens.len()).any(|i| source.word(i) == Some(name) && is_rules(i))
+                || imports(&source).iter().any(|i| i.name.as_deref() == Some(name))
+        })
+    })
+}
+
+/// The token that starts at a byte.
+pub fn token_of(source: &Source, start: usize) -> usize {
+    source.tokens.partition_point(|t| t.start < start)
+}
+
+/// Whether these marks end just before a token.
+pub fn is_before(source: &Source, token: usize, marks: &str) -> bool {
+    token.checked_sub(marks.len()).is_some_and(|at| source.is(at, marks))
+}
+
+/// The names of the path that ends with a token, and the first one's token.
+fn path_to(source: &Source, mut token: usize) -> Option<(Vec<String>, usize)> {
+    let mut names = vec![source.word(token)?.to_owned()];
+    while is_before(source, token, "::") {
+        token = token.checked_sub(3)?;
+        names.insert(0, source.word(token)?.to_owned());
+    }
+    Some((names, token))
+}
+
+/// The token of the `>` that closes this `<`.
+pub fn angles_end(source: &Source, open: usize) -> Option<usize> {
+    let (mut at, mut depth) = (open, 0usize);
+    while at < source.tokens.len() && !source.is(at, ";") {
+        if source.is(at, "<") {
+            depth += 1;
+        } else if source.is(at, ">") && !is_before(source, at + 1, "->") && !is_before(source, at + 1, "=>") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at);
+            }
+        }
+        at = source.after(at);
+    }
+    None
+}
+
+/// The token of the `<` that this `>` closes, if both are in the same brackets.
+pub fn angles_start(source: &Source, close: usize) -> Option<usize> {
+    let is_arrow = |at: usize| is_before(source, at + 1, "->") || is_before(source, at + 1, "=>");
+    if is_arrow(close) {
+        return None;
+    }
+    let from = source.opening(close).map_or(0, |open| open + 1);
+    let mut depth = 0usize;
+    for at in (from..=close).rev().take_while(|&at| !source.is(at, ";")) {
+        if source.is(at, "<") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at);
+            }
+        } else if source.is(at, ">") && !is_arrow(at) {
+            depth += 1;
+        }
+    }
+    None
+}
+
+/// The `(` of a function's parameters, from the token of its name.
+pub fn parameters(source: &Source, name: usize) -> Option<usize> {
+    let open = if source.is(name + 1, "<") { angles_end(source, name + 1)? + 1 } else { name + 1 };
+    source.is(open, "(").then_some(open)
+}
+
+/// The token after `&'a mut` and the like.
+fn after_reference(source: &Source, mut at: usize) -> usize {
+    use crate::lexer::Kind;
+    while source.is(at, "&") || source.word(at) == Some("mut") || source.tokens.get(at).is_some_and(|t| t.kind == Kind::Lifetime) {
+        at += 1;
+    }
+    at
+}
+
+/// Whether a function has `self` without a type of its own.
+fn takes_self(source: &Source, name: usize) -> bool {
+    let first = parameters(source, name).map(|open| after_reference(source, open + 1));
+    first.is_some_and(|first| source.word(first) == Some("self") && !source.is(first + 1, ":"))
+}
+
+/// The closest `{` around a token, but for that of `extern "C" { }`, which is no scope.
+fn brace(source: &Source, token: usize) -> Option<usize> {
+    let mut at = token;
+    loop {
+        at = source.opening(at)?;
+        let word = |back: usize| at.checked_sub(back).and_then(|i| source.word(i));
+        let is_extern = word(1) == Some("extern") || (word(1).is_none() && word(2) == Some("extern"));
+        if source.is(at, "{") && !is_extern {
+            return Some(at);
+        }
+    }
+}
+
+/// Whether a token is in the brackets of a macro's call or of its rules.
+fn in_macro(source: &Source, token: usize) -> bool {
+    let mut at = token;
+    while let Some(open) = source.opening(at) {
+        let marked = |mark: usize| mark > 0 && source.is(mark, "!") && source.word(mark - 1).is_some_and(|w| !KEYWORDS.contains(&w));
+        if (open > 0 && marked(open - 1)) || (open > 1 && marked(open - 2)) {
+            return true;
+        }
+        at = open;
+    }
+    false
+}
+
+/// Whether a `{` is that of `mod NAME { }`.
+fn is_module(source: &Source, open: usize) -> bool {
+    open >= 2 && source.word(open - 1).is_some() && source.word(open - 2) == Some("mod")
+}
+
+/// The module that a token is in.
+fn module_of(path: &Path, source: &Source, token: usize) -> Scope {
+    let mut open = brace(source, token);
+    while let Some(block) = open.filter(|&o| !is_module(source, o)) {
+        open = brace(source, block);
+    }
+    Scope { path: path.to_owned(), open }
+}
+
+/// Whether a file has a declaration of this name that was not read as one, such as
+/// in a macro's braces or in a block of a function.
+fn has_unread(source: &Source, name: &str) -> bool {
+    const ITEMS: [&str; 9] = ["fn", "struct", "enum", "union", "trait", "type", "mod", "const", "static"];
+    (1..source.tokens.len()).any(|i| {
+        let start = source.tokens[i].start;
+        source.word(i) == Some(name)
+            && source.word(i - 1).is_some_and(|before| ITEMS.contains(&before))
+            && !is_before(source, i - 1, "*")
+            && !source.decls.iter().any(|d| d.at.start == start)
+            && !source.in_clause(start)
+    })
+}
+
+/// The traits of a file with a method of this name that has a body, so that an impl need not write it.
+fn traits_with(source: &Source, name: &str) -> Vec<String> {
+    let has_body = |d: &crate::source::Decl| source.text.get(d.whole.clone()).is_some_and(|text| text.trim_end().ends_with('}'));
+    let is_it = |d: &crate::source::Decl| d.what == What::Fn && d.member && d.name == name && has_body(d);
+    let has_it = |d: &&crate::source::Decl| {
+        d.what == What::Trait && source.decls.iter().any(|method| is_it(method) && d.whole.contains(&method.at.start))
+    };
+    source.decls.iter().filter(has_it).map(|d| d.name.clone()).collect()
+}
+
+/// Whether a name is a generic parameter where a token is.
+fn is_generic(source: &Source, token: usize, name: &str) -> bool {
+    let at = source.tokens[token].start;
+    let of_decls = source.decls.iter().filter(|d| d.whole.contains(&at)).map(|d| token_of(source, d.at.start) + 1);
+    let of_impls = source.impls.iter().filter(|i| i.whole.contains(&at)).filter_map(|i| {
+        let head = token_of(source, i.head.start)..i.open;
+        head.clone().find(|&t| source.word(t) == Some("impl")).map(|t| t + 1)
+    });
+    of_decls.chain(of_impls).filter(|&open| source.is(open, "<")).any(|open| {
+        let end = angles_end(source, open).unwrap_or(open);
+        (open + 1..end).any(|t| {
+            source.word(t) == Some(name) && (source.is(t - 1, "<") || source.is(t - 1, ",") || source.word(t - 1) == Some("const"))
+        })
+    })
+}
+
+/// Every name that a file's `use` declarations bring.
+fn imports(source: &Source) -> Vec<Import> {
+    let mut all = Vec::new();
+    for at in 0..source.tokens.len() {
+        if source.word(at) == Some("use") && !source.in_clause(source.tokens[at].start) && at + 1 < source.tokens.len() {
+            let is_public = at > 0 && (source.word(at - 1) == Some("pub") || source.is(at - 1, ")"));
+            let mut names = Vec::new();
+            tree(source, at + 1, &mut Vec::new(), &mut names, 0);
+            all.extend(names.into_iter().map(|(path, name)| Import { at, path, name, is_public }));
+        }
+    }
+    all
+}
+
+/// Reads `a::{b as c, d::*}` into each path with the name that it brings.
+fn tree(source: &Source, mut at: usize, path: &mut Vec<String>, names: &mut Vec<(Vec<String>, Option<String>)>, depth: usize) {
+    let known = path.len();
+    loop {
+        if source.is(at, "::") {
+            // Of `::a`, a crate, nothing is known: no name is empty.
+            if path.is_empty() {
+                path.push(String::new());
+            }
+            at += 2;
+        } else if let Some(name) = source.word(at) {
+            path.push(name.to_owned());
+            at += 1;
+            if source.is(at, "::") {
+                continue;
+            }
+            if name == "self" && path.len() > 1 {
+                path.pop();
+            }
+            let new = if source.word(at) == Some("as") { source.word(at + 1).map(str::to_owned) } else { path.last().cloned() };
+            names.extend(new.map(|new| (path.clone(), Some(new))));
+            break;
+        } else if source.is(at, "*") {
+            names.push((path.clone(), None));
+            break;
+        } else if source.is(at, "{") && depth < MAX_DEPTH {
+            let end = (source.after(at) - 1).min(source.tokens.len());
+            at += 1;
+            while at < end {
+                tree(source, at, path, names, depth + 1);
+                while at < end && !source.is(at, ",") {
+                    at = source.after(at);
+                }
+                at += 1;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    path.truncate(known);
+}

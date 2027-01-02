@@ -18,9 +18,11 @@
 //! the AWS documentation where the values are ones we are sure of (marked in
 //! comments), and against self-computed values otherwise.
 //!
-//! The secret key is never printed: the `Debug` of `Credentials` hides it.
+//! The secret key and the token of temporary keys are never printed: the
+//! `Debug` of `Credentials` hides them.
 
 use crate::encode::{encode_query, Param};
+use crate::role::Role;
 use crypto::{hmac_sha256, sha256};
 
 /// The algorithm identifier used in SigV4.
@@ -33,6 +35,10 @@ pub const TERMINATOR: &str = "aws4_request";
 /// included in the signature.
 pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 
+/// The payload hash of a request with no body: the SHA-256 of nothing. The sign-in tokens of AWS databases are presigned
+/// with it.
+pub const EMPTY_PAYLOAD: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 /// The length of a SHA-256 digest in bytes.
 pub const DIGEST_LEN: usize = 32;
 
@@ -43,6 +49,8 @@ pub struct Credentials {
     pub access_key: String,
     secret_key: String,
     pub session_token: Option<String>,
+    /// Where `current` finds the keys, if they are a role's.
+    pub(crate) role: Option<Role>,
 }
 
 impl Credentials {
@@ -52,6 +60,7 @@ impl Credentials {
             access_key: access_key.to_string(),
             secret_key: secret_key.to_string(),
             session_token: None,
+            role: None,
         }
     }
 
@@ -75,6 +84,9 @@ impl std::fmt::Debug for Credentials {
             .field("secret_key", &"[redacted]");
         if self.session_token.is_some() {
             s.field("session_token", &"[redacted]");
+        }
+        if self.role.is_some() {
+            s.field("of_a_role", &true);
         }
         s.finish()
     }
@@ -159,6 +171,17 @@ impl Header {
     }
 }
 
+/// `value` with each run of spaces inside it as one space.
+fn one_space(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c != ' ' || !out.ends_with(' ') {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Builds the canonical request and returns it with the signed headers list.
 ///
 /// `method` is the HTTP method (uppercase).
@@ -177,6 +200,8 @@ fn canonical_request(
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     let mut canonical_headers = String::new();
     let mut signed_headers = String::new();
+    // One line for each name: the values of a header given twice are joined
+    // with a comma, and a run of spaces inside a value counts as one.
     let mut i = 0;
     while i < sorted.len() {
         let name = &sorted[i].name;
@@ -186,11 +211,11 @@ fn canonical_request(
         signed_headers.push_str(name);
         canonical_headers.push_str(name);
         canonical_headers.push(':');
-        canonical_headers.push_str(&sorted[i].value);
+        canonical_headers.push_str(&one_space(&sorted[i].value));
         i += 1;
         while i < sorted.len() && &sorted[i].name == name {
             canonical_headers.push(',');
-            canonical_headers.push_str(&sorted[i].value);
+            canonical_headers.push_str(&one_space(&sorted[i].value));
             i += 1;
         }
         canonical_headers.push('\n');
@@ -303,6 +328,23 @@ pub fn presign(
     host: &str,
     expires: u32,
 ) -> Vec<Param> {
+    presign_payload(credentials, method, uri, query, date, region, service, host, expires, UNSIGNED_PAYLOAD)
+}
+
+/// `presign` with the payload hash that the service expects: `UNSIGNED_PAYLOAD`, or `EMPTY_PAYLOAD`.
+#[allow(clippy::too_many_arguments)]
+pub fn presign_payload(
+    credentials: &Credentials,
+    method: &str,
+    uri: &str,
+    query: &[(String, String)],
+    date: &Date,
+    region: &str,
+    service: &str,
+    host: &str,
+    expires: u32,
+    payload_hash: &str,
+) -> Vec<Param> {
     let amz_date = date.amz_date();
     let date_stamp = date.date_stamp();
     let scope = format!("{date_stamp}/{region}/{service}/{TERMINATOR}");
@@ -330,7 +372,7 @@ pub fn presign(
         .collect();
     all_params.extend(result.iter().cloned());
     let query_string = encode_query(&all_params);
-    let (canonical, _signed) = canonical_request(method, uri, &query_string, &[host_header], UNSIGNED_PAYLOAD);
+    let (canonical, _signed) = canonical_request(method, uri, &query_string, &[host_header], payload_hash);
     let to_sign = string_to_sign(date, &scope, &canonical);
     let key = signing_key(credentials.secret(), &date_stamp, region, service);
     let signature = hex_digest(&hmac_sha256(&key, to_sign.as_bytes()));

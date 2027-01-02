@@ -1,0 +1,120 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a file of calls holds.
+//!
+//! A first line, then a record for each system call: ten little-endian words of 8 bytes, which are
+//! the thread's id, the call's number, its six arguments, its result, and the length of the payload
+//! that follows.
+
+#![dialect(Rust)]
+
+pub const MAGIC: &str = "Rattle calls 1\n";
+
+pub const HEADER_WORDS: usize = 10;
+
+mod names;
+
+use crate::format::read;
+
+const READS_AND_WRITES: [u64; 4] = [0, 1, 17, 18];
+/// These take the place in the file too.
+const WITH_AN_OFFSET: [u64; 2] = [17, 18];
+const CLOSE: u64 = 3;
+const OPENAT: u64 = 257;
+const EXITS: [u64; 2] = [60, 231];
+const EXIT_GROUP: u64 = 231;
+
+/// The low half of `AT_FDCWD`, which is -100.
+const AT_FDCWD: u32 = 0xffff_ff9c;
+
+/// The calls as lines like those of `strace`, each starting with the thread's id.
+pub fn text(file: &[u8]) -> Result<String, String> {
+    lines(file).map_err(|reason| String::from(reason))
+}
+
+/// The lines of a whole file, or the reason why it can't be read.
+fn lines(file: &[u8]) -> Result<String, &'static str> {
+    if !file.starts_with(MAGIC.as_bytes()) {
+        return Err("isn't a file of calls");
+    }
+    // The whole text is made before any of it is printed, so a bad file prints nothing.
+    let mut text = String::new();
+    let mut at = MAGIC.len();
+    while at < file.len() {
+        let mut words = [0u64; HEADER_WORDS];
+        for index in 0..HEADER_WORDS {
+            words[index] = read(file, at + 8 * index, 8).ok_or("ends inside a record")?;
+        }
+        at += 8 * HEADER_WORDS;
+        if ((file.len() - at) as u64) < words[HEADER_WORDS - 1] {
+            return Err("ends inside a payload");
+        }
+        let end = at + words[HEADER_WORDS - 1] as usize;
+        text.push_str(&line(&words, &file[at..end]));
+        at = end;
+    }
+    Ok(text)
+}
+
+/// The line of one call, and after an `exit_group` the line that says how the process ended.
+fn line(words: &[u64; HEADER_WORDS], payload: &[u8]) -> String {
+    let (thread, number, arguments) = (words[0], words[1], &words[2..8]);
+    let result = words[8] as i64;
+    let name = match names::name(number) {
+        Some(name) => String::from(name),
+        None => format!("syscall_{number}"),
+    };
+    if EXITS.contains(&number) {
+        let status = arguments[0] & 0xff;
+        let call = format!("{thread} {name}({status}) = ?\n");
+        // `exit` ends one thread, and the process may go on to end with another status.
+        if number != EXIT_GROUP {
+            return call;
+        }
+        return format!("{call}{thread} +++ exited with {status} +++\n");
+    }
+    let shown = if READS_AND_WRITES.contains(&number) {
+        let moved = format!("{}, {}, {}", arguments[0] as i32, bytes(payload), arguments[2]);
+        if WITH_AN_OFFSET.contains(&number) {
+            format!("{moved}, {}", arguments[3] as i64)
+        } else {
+            moved
+        }
+    } else if number == CLOSE {
+        format!("{}", arguments[0] as i32)
+    } else if number == OPENAT {
+        let directory = if arguments[0] as u32 == AT_FDCWD {
+            String::from("AT_FDCWD")
+        } else {
+            format!("{}", arguments[0] as i32)
+        };
+        let path = if payload.last() == Some(&0) {
+            &payload[..payload.len() - 1]
+        } else {
+            payload
+        };
+        let mode = if arguments[3] == 0 {
+            String::from("0")
+        } else {
+            format!("0{:o}", arguments[3])
+        };
+        format!("{directory}, {}, {:#x}, {mode}", bytes(path), arguments[2])
+    } else {
+        format!(
+            "{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}",
+            arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]
+        )
+    };
+    format!("{thread} {name}({shown}) = {result}\n")
+}
+
+/// Every byte as `\xHH`, in quotes.
+fn bytes(payload: &[u8]) -> String {
+    let mut shown = String::from("\"");
+    for byte in payload {
+        shown.push_str(&format!("\\x{byte:02x}"));
+    }
+    shown.push('"');
+    shown
+}

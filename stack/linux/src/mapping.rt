@@ -1,0 +1,299 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A mapping that owns its pages.
+//!
+//! Another process may change or shorten a mapped file at any time. So the safe methods copy bytes in and out
+//! with volatile accesses and never lend out a slice of the pages.
+
+use std::ffi::{c_int, c_long, c_void};
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::ops::Range;
+use std::os::fd::AsRawFd;
+use std::ptr;
+
+unsafe extern "C" {
+    /// Maps pages, at an address of Linux's choice if `at` is null, or gives -1.
+    fn mmap(at: *mut c_void, size: usize, access: c_int, flags: c_int, file: c_int, offset: i64) -> *mut c_void;
+    /// Gives pages back.
+    fn munmap(at: *mut c_void, size: usize) -> c_int;
+    /// Changes the access of pages.
+    fn mprotect(at: *mut c_void, size: usize, access: c_int) -> c_int;
+    /// Writes changed pages of a shared mapping to its file.
+    fn msync(at: *mut c_void, size: usize, flags: c_int) -> c_int;
+    /// A number of the system, such as the size of a page.
+    fn sysconf(name: c_int) -> c_long;
+    /// Where this thread's `errno` is.
+    fn __errno_location() -> *mut c_int;
+}
+
+const PROT_READ: c_int = 1;
+const PROT_WRITE: c_int = 2;
+pub(crate) const MAP_SHARED: c_int = 1;
+const MAP_PRIVATE: c_int = 2;
+const MAP_ANONYMOUS: c_int = 0x20;
+const MS_SYNC: c_int = 4;
+const SC_PAGESIZE: c_int = 30;
+
+/// The error of the last C call on this thread.
+pub(crate) fn last_error() -> io::Error {
+    // SAFETY: it gives the address of this thread's own errno, which is always readable.
+    io::Error::from_raw_os_error(unsafe { *__errno_location() })
+}
+
+/// The error for an argument that can't be right.
+pub(crate) fn invalid(why: &'static str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, why)
+}
+
+/// The size of a page of memory, a power of two.
+pub fn page_size() -> usize {
+    // SAFETY: it only reads a number of the system.
+    unsafe { sysconf(SC_PAGESIZE) as usize }
+}
+
+/// What the program may do with a page, the least first. No page is ever executable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Access {
+    /// Any access ends the program.
+    None,
+    Read,
+    ReadWrite,
+}
+
+impl Access {
+    /// The `PROT_` bits.
+    fn flags(self) -> c_int {
+        match self {
+            Access::None => 0,
+            Access::Read => PROT_READ,
+            Access::ReadWrite => PROT_READ | PROT_WRITE,
+        }
+    }
+}
+
+/// Where a write to a mapped file goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    /// Into the file, and every other shared mapping of it sees it at once.
+    Shared,
+    /// Into a copy of the page that only this mapping has.
+    Private,
+}
+
+/// Neighboring pages with the same access, which end before page `end`.
+#[derive(Clone, Copy)]
+struct Part {
+    end: usize,
+    access: Access,
+}
+
+/// Mapped pages, which are given back when it is dropped.
+pub struct Mapping {
+    /// The first page.
+    at: *mut u8,
+    /// How many pages.
+    pages: usize,
+    page: usize,
+    /// The bytes before the first one that the caller asked for.
+    skip: usize,
+    len: usize,
+    shared: bool,
+    /// The access of every page, in order. The last one ends at `pages`.
+    parts: Vec<Part>,
+}
+
+// SAFETY: the pages belong to the mapping and not to a thread, and `&self` methods only read them.
+unsafe impl Send for Mapping {}
+// SAFETY: as above.
+unsafe impl Sync for Mapping {}
+
+impl Mapping {
+    /// New pages of zeros with room for `len` bytes, which the program may read and write.
+    pub fn anonymous(len: usize) -> io::Result<Mapping> {
+        Mapping::map(-1, 0, len, Access::ReadWrite, MAP_PRIVATE | MAP_ANONYMOUS)
+    }
+
+    /// `len` bytes of `file` from `offset` on, which don't have to start or end at a page.
+    /// They have to be in the file now. If the file is shortened later, touching a page that lies wholly behind its
+    /// new end ends the program with `SIGBUS`.
+    pub fn file(file: &File, offset: u64, len: usize, access: Access, share: Share) -> io::Result<Mapping> {
+        let end = offset.checked_add(len as u64).ok_or_else(|| invalid("the range ends behind every file"))?;
+        if end > file.metadata()?.len() {
+            return Err(invalid("the range ends behind the file"));
+        }
+        let flags = if share == Share::Shared { MAP_SHARED } else { MAP_PRIVATE };
+        Mapping::map(file.as_raw_fd(), offset, len, access, flags)
+    }
+
+    /// Maps the pages that hold `len` bytes from `offset` on. `file` is -1 for memory without one.
+    pub(crate) fn map(file: c_int, offset: u64, len: usize, access: Access, flags: c_int) -> io::Result<Mapping> {
+        if len == 0 {
+            return Err(invalid("a mapping can't be empty"));
+        }
+        let page = page_size();
+        let skip = (offset % page as u64) as usize;
+        let size = len.checked_add(skip).and_then(|size| size.checked_next_multiple_of(page))
+            .filter(|size| *size <= isize::MAX as usize).ok_or_else(|| invalid("the mapping is too large"))?;
+        let start = i64::try_from(offset - skip as u64).map_err(|_| invalid("the offset is too large"))?;
+        // SAFETY: with no address asked for, Linux picks pages that nothing else uses.
+        let at = unsafe { mmap(ptr::null_mut(), size, access.flags(), flags, file, start) };
+        if at as isize == -1 {
+            return Err(last_error());
+        }
+        let pages = size / page;
+        let parts = vec![Part { end: pages, access }];
+        Ok(Mapping { at: at as *mut u8, pages, page, skip, len, shared: flags & MAP_SHARED != 0, parts })
+    }
+
+    /// How many bytes were asked for. It is never 0.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The first byte that was asked for, for calls that need its address. The pages stay until the mapping is dropped.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.at.wrapping_add(self.skip)
+    }
+
+    /// The same, for writing.
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.at.wrapping_add(self.skip)
+    }
+
+    /// The bytes as a slice, without a copy.
+    ///
+    /// # Safety
+    /// While the slice lives, every page has to be readable, and nothing may change the bytes or shorten the file:
+    /// no other mapping, no write to the file, and no other process.
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: as the caller says, and `map` refuses more than isize::MAX bytes.
+        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) }
+    }
+
+    /// Copies the bytes from `offset` on into `into`.
+    pub fn read(&self, offset: usize, into: &mut [u8]) -> io::Result<()> {
+        let from = self.checked(offset, into.len(), false)?;
+        // SAFETY: `checked` says that the pages are mapped and may be read, and `into` is the caller's own.
+        unsafe { copy(from, into.as_mut_ptr(), into.len()) };
+        Ok(())
+    }
+
+    /// Copies `bytes` to `offset`.
+    pub fn write(&mut self, offset: usize, bytes: &[u8]) -> io::Result<()> {
+        let to = self.checked(offset, bytes.len(), true)?;
+        // SAFETY: `checked` says that the pages are mapped and may be written, and `&mut self` that no slice of them lives.
+        unsafe { copy(bytes.as_ptr(), to, bytes.len()) };
+        Ok(())
+    }
+
+    /// The address of `offset`, if the `len` bytes there are in the mapping and their pages allow the access.
+    fn checked(&self, offset: usize, len: usize, writes: bool) -> io::Result<*mut u8> {
+        if offset > self.len || len > self.len - offset {
+            return Err(invalid("the bytes are not in the mapping"));
+        }
+        if len > 0 {
+            let (first, last) = ((self.skip + offset) / self.page, (self.skip + offset + len - 1) / self.page);
+            let mut start = 0;
+            for part in &self.parts {
+                let allowed = part.access == Access::ReadWrite || !writes && part.access == Access::Read;
+                if start <= last && first < part.end && !allowed {
+                    return Err(io::Error::new(ErrorKind::PermissionDenied, "a page doesn't allow this access"));
+                }
+                start = part.end;
+            }
+        }
+        Ok(self.at.wrapping_add(self.skip + offset))
+    }
+
+    /// Changes what the program may do with every page that holds one of the bytes in `range`.
+    /// A shared mapping of a file that isn't open for writing can't become writable.
+    pub fn protect(&mut self, range: Range<usize>, access: Access) -> io::Result<()> {
+        let pages = self.pages_of(&range)?;
+        // SAFETY: these pages belong to this mapping, and `&mut self` says that no slice of them lives.
+        let answer = unsafe {
+            mprotect(self.at.wrapping_add(pages.start * self.page) as *mut c_void, pages.len() * self.page, access.flags())
+        };
+        let error = (answer != 0).then(last_error);
+        // Linux may have changed some of the pages before it refused one. Each then has its old access or the new one,
+        // so only what both allow is sure.
+        self.set(pages, |old| if error.is_none() { access } else { old.min(access) });
+        error.map_or(Ok(()), Err)
+    }
+
+    /// Notes the access that `now` makes of the old one for each of `pages`.
+    fn set(&mut self, pages: Range<usize>, now: impl Fn(Access) -> Access) {
+        let mut parts: Vec<Part> = Vec::with_capacity(self.parts.len() + 2);
+        let mut start = 0;
+        for part in &self.parts {
+            let inside = start.max(pages.start)..part.end.min(pages.end);
+            let mut pieces = vec![(part.end.min(pages.start), part.access)];
+            if inside.start < inside.end {
+                pieces.push((inside.end, now(part.access)));
+            }
+            pieces.push((part.end, part.access));
+            for (end, access) in pieces {
+                if end <= start {
+                    continue;
+                }
+                match parts.last_mut() {
+                    Some(last) if last.access == access => last.end = end,
+                    _ => parts.push(Part { end, access }),
+                }
+                start = end;
+            }
+        }
+        self.parts = parts;
+    }
+
+    /// The pages that hold the bytes in `range`, which can't be empty.
+    fn pages_of(&self, range: &Range<usize>) -> io::Result<Range<usize>> {
+        if range.start >= range.end || range.end > self.len {
+            return Err(invalid("the range is empty or not in the mapping"));
+        }
+        Ok((self.skip + range.start) / self.page..(self.skip + range.end - 1) / self.page + 1)
+    }
+
+    /// Waits until the bytes in `range` that were written to a shared mapping are in the file on the disk.
+    pub fn flush(&self, range: Range<usize>) -> io::Result<()> {
+        if !self.shared {
+            return Err(invalid("only a shared mapping writes to a file"));
+        }
+        let pages = self.pages_of(&range)?;
+        // SAFETY: these pages belong to this mapping, and the call doesn't change them.
+        let answer = unsafe {
+            msync(self.at.wrapping_add(pages.start * self.page) as *mut c_void, pages.len() * self.page, MS_SYNC)
+        };
+        if answer == 0 { Ok(()) } else { Err(last_error()) }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: the pages are this mapping's own, and nothing borrowed from it is left.
+        unsafe { munmap(self.at as *mut c_void, self.pages * self.page) };
+    }
+}
+
+/// Copies `len` bytes that another process may change meanwhile, eight at a time where both sides allow it.
+///
+/// # Safety
+/// `from` must be readable and `to` writable for `len` bytes, and they must not overlap.
+unsafe fn copy(from: *const u8, to: *mut u8, len: usize) {
+    let mut done = 0;
+    while done < len {
+        let (source, target) = (from.wrapping_add(done), to.wrapping_add(done));
+        // SAFETY: fewer than `len` bytes are done, and a word is only copied where eight are left and both are aligned.
+        unsafe {
+            if len - done >= 8 && (source as usize | target as usize) % 8 == 0 {
+                ptr::write_volatile(target as *mut u64, ptr::read_volatile(source as *const u64));
+                done += 8;
+            } else {
+                ptr::write_volatile(target, ptr::read_volatile(source));
+                done += 1;
+            }
+        }
+    }
+}

@@ -4,24 +4,33 @@
 #![dialect(Rust)]
 
 //! `cloud_jobs`: jobs that a cloud keeps or starts, for apps that run on more than one machine or not all the time. See
-//! issue #1426. `sqs` sends jobs to a queue of Amazon SQS and runs those that are in it; `schedule` checks that a
-//! request to run a job on a schedule comes from Google Cloud Scheduler.
+//! issue #1426. `sqs` (Amazon SQS), `pubsub` (Google Cloud Pub/Sub), `azure` (Azure Queue Storage) and `oracle` (Oracle
+//! Cloud Queue) send jobs to a queue and run those that are in it, all with the same calls; `schedule` checks that a
+//! request to run a job on a schedule comes from the cloud's scheduler.
 //!
-//! Owns: `Job`, `Once`, `Recent`, and the two modules. Never absorbs: jobs inside one server (`jobs`), or making and
-//! changing queues and schedules in the cloud.
+//! Owns: `Job`, `Once`, `Recent`, `Error`, `Outcome`, and the modules. Never absorbs: jobs inside one server (`jobs`), or
+//! making and changing queues and schedules in the cloud.
 //!
 //! The properties it keeps, tested in `tests.rt`: a job leaves the queue only after it succeeded, or was done before;
 //! one that fails or panics comes back, after a wait that doubles; one delivered twice runs once, as far as `Once`
 //! remembers; a request is taken as a scheduled call only with a token that the cloud signed, for this address, for this
 //! account and for now; neither a job nor a key of the account is in `Debug` output or in an error.
 
+use json::Value;
 use std::collections::VecDeque;
-use std::sync::{Mutex, PoisonError};
+use std::fmt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+pub mod azure;
+pub mod oracle;
+pub mod pubsub;
 pub mod schedule;
 pub mod sqs;
 #[cfg(test)]
 mod tests;
+mod web;
 
 /// A job out of a queue.
 #[derive(Clone, PartialEq, Eq)]
@@ -33,14 +42,88 @@ pub struct Job {
     /// How many times it was delivered, this one included. The queue says that this is close, not exact.
     pub tries: u32,
     /// What the queue wants back to delete it.
-    receipt: String,
+    receipt: Receipt,
+    /// The second since 1970 from which on the queue has dropped it, where a job must not be hidden for longer.
+    ends: Option<i64>,
 }
 
 /// Without the body, which a log should not have by accident.
-impl std::fmt::Debug for Job {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Job {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Job({:?}, delivered {} times)", self.id, self.tries)
     }
+}
+
+/// Azure gives another one with each change, so all clones of a job share it.
+#[derive(Clone)]
+struct Receipt(Arc<Mutex<String>>);
+
+impl Receipt {
+    /// The receipt of this moment.
+    fn lock(&self) -> MutexGuard<'_, String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl From<&str> for Receipt {
+    fn from(text: &str) -> Receipt {
+        Receipt(Arc::new(Mutex::new(text.to_string())))
+    }
+}
+
+impl PartialEq for Receipt {
+    fn eq(&self, other: &Receipt) -> bool {
+        // One lock at a time: the two may be the same.
+        let mine = self.lock().clone();
+        mine == *other.lock()
+    }
+}
+
+impl Eq for Receipt {}
+
+/// Why a request was not done. No text in it is or holds a job, a key or a token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The address or the name of the queue, or the account's key, is not one that is used here. Says why.
+    BadQueue(&'static str),
+    /// The queue would not take this job. Says why. Nothing was sent.
+    BadJob(&'static str),
+    /// There is no access token, or no signature. Says why.
+    Token(String),
+    /// The queue refused: the status, and its word for it if there is one.
+    Service(u16, String),
+    /// No answer. A job may have been sent.
+    Connection(client::Error),
+    /// The answer is not what the service sends.
+    Unreadable,
+    /// `Once` did not work: its text.
+    Once(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::BadQueue(why) | Error::BadJob(why) => f.write_str(why),
+            Error::Token(why) => write!(f, "cannot show who asks: {why}"),
+            Error::Service(status, word) => write!(f, "the queue answered {status} {word}"),
+            Error::Connection(error) => write!(f, "no answer: {error:?}"),
+            Error::Unreadable => f.write_str("the answer cannot be read"),
+            Error::Once(why) => write!(f, "cannot tell which jobs were done: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// What came of one job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It succeeded, and is deleted.
+    Done,
+    /// It was done before and delivered again. It did not run, and is deleted.
+    Repeated,
+    /// It failed or panicked: why, and after which time it comes back.
+    Failed(String, Duration),
 }
 
 /// Remembers which jobs were done, since a cloud may deliver one twice. With several machines this is a table in a
@@ -76,4 +159,65 @@ impl Once for Recent {
         }
         Ok(())
     }
+}
+
+/// A queue that has given out a job.
+trait Held {
+    /// Takes the job out of the queue for good.
+    fn delete(&self, job: &Job) -> Result<(), Error>;
+    /// Lets the queue give the job out again after `time`, or sooner where the queue allows no such wait. Returns the
+    /// wait that it was told.
+    fn give_back(&self, job: &Job, time: Duration) -> Result<Duration, Error>;
+}
+
+/// The longest wait after a job failed, where the queue allows it.
+const LONGEST_RETRY: Duration = Duration::from_secs(3600);
+
+/// Runs a job that `queue` gave out, and deletes it if it succeeded. `retry` is the wait after the first failure, and
+/// the longest one.
+fn finish(queue: &impl Held, job: &Job, retry: (Duration, Duration), once: &dyn Once, run: impl FnOnce(&Job) -> Result<(), String>) -> Result<Outcome, Error> {
+    // If this fails, the job comes back when it is no longer hidden.
+    if once.is_done(&job.id).map_err(Error::Once)? {
+        queue.delete(job)?;
+        return Ok(Outcome::Repeated);
+    }
+    match catch_unwind(AssertUnwindSafe(|| run(job))).unwrap_or_else(|_| Err("it panicked".to_string())) {
+        Ok(()) => {
+            // First this: if the job is not deleted after all, it comes back and is known.
+            let known = once.set_done(&job.id);
+            queue.delete(job)?;
+            known.map_err(Error::Once)?;
+            Ok(Outcome::Done)
+        }
+        Err(why) => {
+            let time = queue.give_back(job, wait_after(job.tries, retry))?;
+            Ok(Outcome::Failed(why, time))
+        }
+    }
+}
+
+/// The wait after a job has failed for the time `tries`, in whole seconds, since that is what each queue is told.
+fn wait_after(tries: u32, (first, longest): (Duration, Duration)) -> Duration {
+    let doubled = 1u32.checked_shl(tries.saturating_sub(1)).unwrap_or(u32::MAX);
+    Duration::from_secs(whole(first.saturating_mul(doubled).min(longest)))
+}
+
+/// One member of a JSON object.
+fn field(name: &str, value: Value) -> (String, Value) {
+    (name.to_string(), value)
+}
+
+/// A JSON string.
+fn text(text: &str) -> Value {
+    Value::String(text.to_string())
+}
+
+/// Whole seconds, rounded up, so that nothing happens too early.
+fn whole(time: Duration) -> u64 {
+    time.as_secs() + u64::from(time.subsec_nanos() > 0)
+}
+
+/// Whole seconds, rounded up, so that nothing happens too early.
+fn seconds(time: Duration) -> Value {
+    Value::Number(whole(time) as f64)
 }

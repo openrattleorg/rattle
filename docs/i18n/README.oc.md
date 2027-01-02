@@ -53,7 +53,7 @@ Mandatz quin problèma o pull request que siá sens paur. Blocam jamai degun per
 
 - **Còdi:** lo lengatge, lo compilador e las bibliotècas centralas dins [`rattle/`](../../rattle/README.md); lo verificador de pròvas dins [`antt/`](../../antt/README.md); la pila d'aplicacions web dins [`stack/`](../../stack/README.md). Son indèx de crates mòstra çò que fa cada crate e de qué depend.
 - **Documentacion:** la [guida del lengatge](../../rattle/docs/GUIDE.md) es dins `rattle/docs/`. Lo [`docs/`](../../docs/templates/project-yaml/README.md) de la raiç conten los formularis YAML del projècte; [`stack/docs/`](../../stack/docs/README.md) es l'esplech que construís las paginas API.
-- **Estat:** per veire çò que marcha ara, començatz per l'[indèx de crates](../../stack/README.md) o la [presa en carga de las plataformas](../../README.md#platform-support). [PLAN](../../PLAN.yaml) es las cibles actualas, [TODO](../../TODO.yaml) lo trabalh dobèrt concret, e [ROADMAP](../../ROADMAP.yaml) lista las cibles de plataforma a long tèrme.
+- **Estat:** per veire çò que marcha ara, començatz per l'[indèx de crates](../../stack/README.md) o la [presa en carga de las plataformas](../STATUS.md#platform-support). [PLAN](../../PLAN.yaml) es las cibles actualas, [TODO](../../TODO.yaml) lo trabalh dobèrt concret, e [ROADMAP](../../ROADMAP.yaml) lista las cibles de plataforma a long tèrme.
 
 ## Ensajatz-lo en dètz minutas
 
@@ -1218,7 +1218,7 @@ Los compiladors, pilòts e pucas dels vendeires son de confiança, pas provats.
 | Mac | Compilar e metre en cache AnTT sus Apple silicon: [cossí](../../antt/docs/building-on-macos.md) | non |
 | Pròvas e exemples | Novèls programas verificats dins [exemples](../../rattle/examples) | òc |
 | Compilador e bibliotècas | Diagnostics, foncions de bibliotèca amb contractes | òc |
-| Recèrca | Las [questions dobèrtas](../../README.md#open-questions) çai jos | dobrissètz primièr una fichièra |
+| Recèrca | Las [questions dobèrtas](../ABOUT.md#open-questions) çai jos | dobrissètz primièr una fichièra |
 
 Sus un Mac començatz per [AnTT](../../antt/docs/building-on-macos.md): se compila en mens de dètz minutas. Lo compilador Rattle complet se compila sus x86-64 Linux e pren d'oras; sus un Mac marcha x86-64 Linux dins una maquina virtuala. Las cibles son Linux, macOS, Windows, iOS, Android, lo web, ARM64, RISC-V e GPUs. Cadauna a una fichièra de seguiment dins la [fuèlha de rota](../../ROADMAP.yaml).
 

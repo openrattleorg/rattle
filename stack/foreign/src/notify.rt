@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+//! Notices of the program in macOS's Notification Center (issue 350): what the user said to them, the question, and
+//! handing one over.
+//!
+//! Owns the calls to `UserNotifications.framework`, which is opened with `dlopen`, for the reason `webview` gives.
+//! macOS ends a program that asks for its center from outside an app, so `in_app` is looked at first, every time.
+//! Never absorbs what an answer means, which `ui_desktop::native` says.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::null_mut;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Duration;
+
+use crate::platform::{Block, pooled};
+use crate::webview::{Id, RTLD_LAZY, Sel, class, dlopen, sel, send, send_for_int, send_id, string, text};
+
+#[allow(clashing_extern_declarations)]
+unsafe extern "C" {
+    #[link_name = "objc_msgSend"]
+    /// A message with one block.
+    fn send_block(to: Id, sel: Sel, block: *const Block) -> Id;
+    #[link_name = "objc_msgSend"]
+    /// A message with a number and a block.
+    fn send_int_block(to: Id, sel: Sel, a: usize, block: *const Block) -> Id;
+    #[link_name = "objc_msgSend"]
+    /// A message with an object and a block, which may be null.
+    fn send_id_block(to: Id, sel: Sel, a: Id, block: *const Block) -> Id;
+    #[link_name = "objc_msgSend"]
+    /// A message with three objects.
+    fn send_three(to: Id, sel: Sel, a: Id, b: Id, c: Id) -> Id;
+    /// Starts a class under this parent and name.
+    fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
+    /// Makes the started class usable.
+    fn objc_registerClassPair(class: Id);
+    /// Gives the started class a method with these encoded types.
+    fn class_addMethod(class: Id, sel: Sel, run: *const c_void, types: *const c_char) -> bool;
+}
+
+/// How long `status` waits for macOS, which answers from another process.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// One question of `status` with a place of its own for the answer, so that an answer which comes too late cannot be
+/// taken for the answer to a later question.
+#[repr(C)]
+pub(crate) struct Question {
+    /// What macOS is given. It has to stay first: `settled` finds the rest through it.
+    block: Block,
+    said: Mutex<Option<isize>>,
+    told: Condvar,
+}
+
+/// The questions that macOS has answered, to be asked again. It may read a block after the answer, so none is freed.
+static ANSWERED_QUESTIONS: Mutex<Vec<&'static Question>> = Mutex::new(Vec::new());
+
+impl Question {
+    /// An answered question made new, or another one.
+    pub(crate) fn take() -> &'static Self {
+        let spare = ANSWERED_QUESTIONS.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        let Some(question) = spare else {
+            let block = Block::new(settled as *const c_void);
+            return Box::leak(Box::new(Self { block, said: Mutex::new(None), told: Condvar::new() }));
+        };
+        *question.said.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        question
+    }
+
+    /// Writes down the answer.
+    pub(crate) fn settle(&self, status: isize) {
+        *self.said.lock().unwrap_or_else(PoisonError::into_inner) = Some(status);
+        self.told.notify_all();
+    }
+
+    /// The answer, once it is there. A question without one in time is not asked again: its answer may still come.
+    pub(crate) fn wait(&'static self, patience: Duration) -> Option<isize> {
+        let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        let waited = self.told.wait_timeout_while(said, patience, |said| said.is_none());
+        let status = *waited.unwrap_or_else(PoisonError::into_inner).0;
+        if status.is_some() {
+            ANSWERED_QUESTIONS.lock().unwrap_or_else(PoisonError::into_inner).push(self);
+        }
+        status
+    }
+}
+
+static ANSWERED: Block = Block::new(answered as *const c_void);
+
+/// Called on a thread of the system's with the `UNNotificationSettings`.
+unsafe extern "C" fn settled(question: *const Block, settings: Id) {
+    // SAFETY: the settings are live during the call, and the method gives an `NSInteger`. The block is the first field
+    // of a `Question`, which is never freed, and `status` passed a pointer to all of it.
+    unsafe {
+        let status = send_for_int(settings, sel(c"authorizationStatus"));
+        (*question.cast::<Question>()).settle(status);
+    }
+}
+
+/// Called on a thread of the system's when the user has answered. The answer is not lost: `status` has it.
+unsafe extern "C" fn answered(_: *const Block, _: bool, _: Id) {}
+
+/// Whether the framework is there. Without it its classes are null.
+pub(crate) fn load() -> bool {
+    const FRAMEWORK: &CStr = c"/System/Library/Frameworks/UserNotifications.framework/UserNotifications";
+    // SAFETY: a C string.
+    unsafe { !dlopen(FRAMEWORK.as_ptr(), RTLD_LAZY).is_null() }
+}
+
+/// Whether the running program is in an app with an identifier. Only then does macOS know whose the notices are.
+pub fn in_app() -> bool {
+    // SAFETY: `load` brought the classes of Foundation too. The methods give an `NSString` or null.
+    load() && pooled(|| unsafe {
+        let bundle = send(class(c"NSBundle"), sel(c"mainBundle"));
+        text(send(bundle, sel(c"bundlePath"))).ends_with(".app") && !text(send(bundle, sel(c"bundleIdentifier"))).is_empty()
+    })
+}
+
+/// The object that macOS keeps for the program's notices. To be called in a pool, after `in_app` said yes.
+fn center() -> Id {
+    // SAFETY: a class method with no arguments. It throws outside an app only.
+    unsafe { send(class(c"UNUserNotificationCenter"), sel(c"currentNotificationCenter")) }
+}
+
+/// What macOS has written down for this app: 0 not asked yet, 1 refused, 2 allowed, 3 allowed but shown only in the
+/// list. `None` outside an app, or if macOS did not answer in two seconds. Shows nothing to the user.
+pub fn status() -> Option<isize> {
+    if !in_app() {
+        return None;
+    }
+    let question = Question::take();
+    // SAFETY: the block is never freed, takes the one object of the method and may be called on any thread.
+    pooled(|| unsafe {
+        let block = std::ptr::from_ref(question).cast::<Block>();
+        send_block(center(), sel(c"getNotificationSettingsWithCompletionHandler:"), block);
+    });
+    question.wait(PATIENCE)
+}
+
+/// Has macOS ask the user, if it has not before, and returns at once. `false` outside an app, where nothing is asked.
+pub fn ask() -> bool {
+    const BADGE: usize = 1; // UNAuthorizationOptionBadge
+    const ALERT: usize = 4; // UNAuthorizationOptionAlert
+    if !in_app() {
+        return false;
+    }
+    let method = sel(c"requestAuthorizationWithOptions:completionHandler:");
+    // SAFETY: the block is a static that takes the `BOOL` and the error of the method, and does nothing on any thread.
+    pooled(|| unsafe { send_int_block(center(), method, BADGE | ALERT, &raw const ANSWERED) });
+    true
+}
+
+/// A `UNNotificationRequest` to show this at once. To be called in a pool, after `load`.
+pub(crate) fn request(name: &str, title: &str, body: &str) -> Id {
+    // SAFETY: the classes are there, and each method takes the `NSString` or the content it is given; no trigger means
+    // at once.
+    unsafe {
+        let content = send(class(c"UNMutableNotificationContent"), sel(c"new"));
+        let content = send(content, sel(c"autorelease"));
+        send_id(content, sel(c"setTitle:"), string(title));
+        send_id(content, sel(c"setBody:"), string(body));
+        let make = sel(c"requestWithIdentifier:content:trigger:");
+        send_three(class(c"UNNotificationRequest"), make, string(name), content, null_mut())
+    }
+}
+
+/// Without a delegate macOS shows no notice while the program is in front.
+unsafe extern "C" fn present(_: Id, _: Sel, _: Id, _: Id, done: *const Block) {
+    const LIST: usize = 1 << 3; // UNNotificationPresentationOptionList
+    const BANNER: usize = 1 << 4; // UNNotificationPresentationOptionBanner
+    // SAFETY: `done` is a live block that takes the options, by the method's declaration.
+    unsafe {
+        let run = std::mem::transmute::<*const c_void, unsafe extern "C" fn(*const Block, usize)>((*done).invoke);
+        run(done, LIST | BANNER);
+    }
+}
+
+/// The one delegate, which lives as long as the program.
+pub(crate) fn delegate() -> Id {
+    static MADE: Mutex<usize> = Mutex::new(0);
+    let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
+    if *made == 0 {
+        let method = sel(c"userNotificationCenter:willPresentNotification:withCompletionHandler:");
+        // SAFETY: the lock lets one thread through, once: the class pair is registered after its method, which has the
+        // documented type.
+        *made = unsafe {
+            let new = objc_allocateClassPair(class(c"NSObject"), c"OpenRattleNotices".as_ptr(), 0);
+            class_addMethod(new, method, present as *const c_void, c"v@:@@@?".as_ptr());
+            objc_registerClassPair(new);
+            send(new, sel(c"new")) as usize
+        };
+    }
+    *made as Id
+}
+
+/// Hands macOS a notice to show at once; one with the same `name` takes the place of the last. `false` outside an app.
+/// `true` says only that macOS was given it: it is not asked whether it took it, and it drops the notice without a word
+/// when the user has not allowed notices, so ask `status` first.
+pub fn show(name: &str, title: &str, body: &str) -> bool {
+    if !in_app() {
+        return false;
+    }
+    // SAFETY: the center keeps the request, and refers to a delegate that stays. A host program's own is left alone.
+    // The method may have no block.
+    pooled(|| unsafe {
+        let center = center();
+        if send(center, sel(c"delegate")).is_null() {
+            send_id(center, sel(c"setDelegate:"), delegate());
+        }
+        let add = sel(c"addNotificationRequest:withCompletionHandler:");
+        send_id_block(center, add, request(name, title, body), std::ptr::null());
+    });
+    true
+}

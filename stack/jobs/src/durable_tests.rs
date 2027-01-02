@@ -179,6 +179,30 @@ fn a_torn_last_record_is_dropped_at_every_truncation() {
 }
 
 #[test]
+fn replay_crosses_a_buffer_boundary_and_cuts_only_the_torn_mark() {
+    let path = tempdir("buffer").join("queue.log");
+    // Four bytes of the second header fit in the first 8 KiB. The body
+    // then takes more than a buffer, followed by two short marks.
+    let fill = 8192 - 4 - enqueue_record(1, 1, "a", &[]).len();
+    let mut bytes = enqueue_record(1, 1, "a", &vec![7; fill]);
+    let payload = vec![9; 24 * 1024];
+    bytes.extend(enqueue_record(2, 1, "b", &payload));
+    bytes.extend(mark_record(2, 1));
+    let kept = bytes.len();
+    bytes.extend_from_slice(&mark_record(2, 2)[..15]);
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut q = open(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes[..kept]);
+    let job = q.take().unwrap();
+    assert_eq!(job.id, 2);
+    assert_eq!(job.payload, payload);
+    q.done(job.id).unwrap();
+    drop(q);
+    assert_eq!(open(&path).unwrap().pending(), 0);
+}
+
+#[test]
 fn corruption_is_refused() {
     let dir = tempdir("corrupt");
     let path = dir.join("queue.log");
@@ -446,9 +470,8 @@ fn a_refused_queue_keeps_no_lock_while_children_start() {
     let dir = tempdir("refused-lock");
     let path = dir.join("queue.log");
     std::fs::write(&path, mark_record(5, 1)).unwrap();
-    let starting = std::sync::atomic::AtomicBool::new(true);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let children = scope.spawn(|| {
             for _ in 0..200 {
                 std::process::Command::new(std::env::current_exe().unwrap())
                     .arg("--list")
@@ -456,10 +479,10 @@ fn a_refused_queue_keeps_no_lock_while_children_start() {
                     .status()
                     .unwrap();
             }
-            starting.store(false, Ordering::Relaxed);
         });
         let mut locked = 0;
-        while starting.load(Ordering::Relaxed) {
+        // (not a flag that the thread sets at its end: it would stay unset after a panic there)
+        while !children.is_finished() {
             match Durable::open(&path) {
                 Err(Error::Corrupt) => {}
                 Err(Error::Locked) => locked += 1,

@@ -120,10 +120,11 @@ A ping is answered with a pong of the same payload while the state is `Open`. A 
 ## Over a socket
 
 ```rust
-use ws::{blocking::Socket, connection::Connection, decode::{Limits, Message}, handshake::accept};
+use ws::{blocking::Socket, connection::Connection, decode::{Limits, Message}, handshake::{accept, Refusal}};
 
-// In a server handler: answer the handshake and take the socket.
+// In a server handler: check the origin, answer the handshake and take the socket.
 match accept(call.request, &[]) {
+    Ok(handshake) if !handshake.origin_is_one_of(&["https://app.example.com"]) => Refusal::Forbidden.response(),
     Ok(handshake) => handshake.response().switching(|stream, early| {
         let mut socket = Socket::new(stream, Connection::server(Limits::new(1 << 20)), early);
         while let Ok(Some(Message::Text(text))) = socket.recv() {
@@ -134,7 +135,7 @@ match accept(call.request, &[]) {
 }
 ```
 
-`recv` gives data messages in order and answers what is owed on the way: a pong for each ping, the close that ends the handshake. It gives `None` once the peer's close is answered. A fault of the peer sends its close frame once and is an `InvalidData` error; a stream that ends before a close is `UnexpectedEof`. `close` sends ours and reads until the peer's, dropping messages that come in between (section 7.1.2). Timeouts are the stream's own: set them on `get_ref()`.
+`recv` gives data messages in order and answers what is owed on the way: a pong for each ping, the close that ends the handshake. It gives `None` once the peer's close is answered. A fault of the peer sends its close frame once and is an `InvalidData` error; a stream that ends before a close is `UnexpectedEof`. `close` sends ours and reads until the peer's, dropping messages that come in between (section 7.1.2). Timeouts are the stream's own: set them on `get_ref()`. After a write that failed, every later send is an error.
 
 `recv_piece` reads a message in pieces ([above](#a-message-in-pieces): they are not a message until the piece with `last`). It answers what `recv` answers. Once it has given a piece of a message it never gives `None` before the piece with `last`: the peer's close there (answered first) and the end of the stream are `UnexpectedEof` errors, a fault is `InvalidData`, and every call after such a close or fault is `UnexpectedEof` again until `skip_message` gives the message up. A close that comes before any piece of a message was given is the plain close, `None`. `recv` in the middle of a message in pieces is an `InvalidInput` error that reads nothing and closes nothing. `skip_message` drops the rest of the message, and `close` does so by itself. A read of the stream that fails, with a timeout too, loses nothing: make the same call again (the same one, since the call may have read the first bytes of the next message, which is then its to read).
 

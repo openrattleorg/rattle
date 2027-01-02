@@ -1,0 +1,55 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What follows from the definitions of Lib.antt about sizes. A caller needs it to show that a hasher is never
+-- given more than it can count.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Rattle.sha256.specs use H0, Holds, K, add_each, after_rounds, bytes, compress, digest, get_or, hash_blocks, pad, round, schedule, sha256
+from native.List use drop, length, length-append, length-drop, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+round-length : (k w : ℕ) (l : List ℕ) → length (round k w l) ≡ length l
+round-length _ _ [] = refl
+round-length _ _ (_ ∷ []) = refl
+round-length _ _ (_ ∷ _ ∷ []) = refl
+round-length _ _ (_ ∷ _ ∷ _ ∷ []) = refl
+round-length _ _ (_ ∷ _ ∷ _ ∷ _ ∷ []) = refl
+round-length _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) = refl
+round-length _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) = refl
+round-length _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) = refl
+round-length _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) = refl
+round-length _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) = refl
+
+rounds-length : (W vars : List ℕ) (t : ℕ) → length (after_rounds W vars t) ≡ length vars
+rounds-length W vars zero = refl
+rounds-length W vars (suc t) = round-length _ _ (after_rounds W vars t) ∙ rounds-length W vars t
+
+sums-length : (xs ys : List ℕ) → length xs ≡ length ys → length (add_each xs ys) ≡ length ys
+sums-length [] [] _ = refl
+sums-length [] (_ ∷ _) same = same
+sums-length (_ ∷ _) [] _ = refl
+sums-length (_ ∷ xs) (_ ∷ ys) same = ap suc (sums-length xs ys (omega same))
+
+-- A hash value has eight words.
+pub hash-length : (P : List ℕ) (i : ℕ) → length (hash_blocks H0 P i) ≡ 8
+hash-length P zero = refl
+hash-length P (suc i) =
+    let H = hash_blocks H0 P i in
+    let W = schedule (take 64 (drop (64 * i) P)) in
+    sums-length (after_rounds W H 64) H (rounds-length W H 64) ∙ hash-length P i
+
+digest-length : (H : List ℕ) → length (digest H) ≡ 4 * length H
+digest-length [] = refl
+digest-length (x ∷ H) = length-append (bytes x) (digest H) ∙ omega (digest-length H)
+
+-- A digest has 32 bytes.
+pub sha256-length : (m : List ℕ) → length (sha256 m) ≡ 32
+sha256-length m =
+    let N = length (pad m) / 64 in
+    digest-length (hash_blocks H0 (pad m) N) ∙ ap (4 *◌) (hash-length (pad m) N)
+
+-- After a message, less than a block waits in the buffer, and the count is the message's length.
+pub holds-sizes : {state buf : List ℕ} {len : ℕ} (m : List ℕ) → Holds state buf len m → (length buf < 64) × (len ≡ length m)
+holds-sizes m holds = (rw holds.1 (rw (length-drop (64 * (length m / 64)) m) omega), holds.2)

@@ -68,6 +68,165 @@ pub fn f(x: u8, y: u8) -> u8
     y
 }
 
+// ---- A triple reads as `total`, but is about a run that needn't end: MisplacedBinder
+
+pub fn f(x: u8) -> u8
+    spec {
+        λ run. partial (λ _ _. no_effects) (λ _ _. ⊤) run (λ _ x result. result ≡ x)
+            × total (λ _ _. no_effects) (λ _ _. ⊤) (record run { has_total_bounds = false }) (λ _ x result. result ≡ x)
+    }
+{
+    loop {}
+}
+
+// ---- The same with an account: MisplacedBinder
+
+pub fn f(x: u8) -> u8
+    spec {
+        λ run. partial_triple (λ _ _ _. any_effects) (λ _ _ _. ⊤) run (λ _ _ _ _ _. ⊤)
+            × ((n : ℕ) → total_triple (λ _ _ _. any_effects) (λ _ _ _. ⊤) (record run { has_total_bounds = false }) (λ _ _ x result _. result ≡ x))
+    }
+{
+    x
+}
+
+// ---- A triple is about any other call: MisplacedBinder
+
+pub fn f(x: u8) -> u8
+    spec {
+        λ run. partial (λ _ _. no_effects) (λ _ _. ⊤) run (λ _ _ _. ⊤)
+            × ((other : _) → (other ≡ run → ⊥)
+                → partial (λ _ _. no_effects) (λ _ _. ⊤) other (λ _ x result. result ≡ x))
+    }
+{
+    0
+}
+
+// ---- `performs_only` is about any other call: MisplacedBinder
+
+pub fn f(x: u8) -> u8
+    spec { λ run. (other : _) → (other ≡ run → ⊥) → performs_only (λ _ _. no_effects) other }
+{
+    x
+}
+
+// ---- A `let` gives a changed run a name: MisplacedBinder
+
+pub fn f(x: u8) -> u8
+    spec {
+        λ run. let other = record run { has_total_bounds = false } in
+            total (λ _ _. no_effects) (λ _ _. ⊤) other (λ _ x result. result ≡ x)
+    }
+{
+    x
+}
+
+// ---- A `let` gives a changed run the same name: MisplacedBinder
+
+pub fn f(x: u8) -> u8
+    spec {
+        λ run. let run = record run { has_total_bounds = false } in
+            total (λ _ _. no_effects) (λ _ _. ⊤) run (λ _ x result. result ≡ x)
+    }
+{
+    x
+}
+
+// ---- A pattern binds the run's name again: MisplacedBinder
+
+pub fn f(x: u8) -> u8
+    spec {
+        λ run. (other : _) → (other ≡ run → ⊥)
+            → elim (Some other) [
+                None ↦ performs_only (λ _ _. any_effects) run
+                | Some run ↦ performs_only (λ _ _. any_effects) run
+            ]
+    }
+{
+    x
+}
+
+// ---- A quantifier binds it again, in marks: MisplacedBinder
+
+pub fn f(x: u8) -> u8
+    spec {
+        λ run. (other : _) → (other ≡ run → ⊥) → («run» : _) → «run» ≡ other
+            → performs_only (λ _ _. any_effects) run
+    }
+{
+    x
+}
+
+// ---- A `do` gives a changed run the same name: MisplacedBinder
+
+pub fn f(x: u8) -> u8
+    spec {
+        λ run. do
+            let run = record run { has_total_bounds = false }
+            performs_only (λ _ _. any_effects) run
+    }
+{
+    x
+}
+
+// ---- An import renames a triple: MisplacedBinder
+
+ghost { from RattleGenerated.Prelude.Triples use total as ends_always };
+
+pub fn f(x: u8) -> u8
+    spec {
+        λ run. ends_always (λ _ _. any_effects) (λ _ _. ⊤) (record run { has_total_bounds = false }) (λ _ x result. result ≡ x)
+    }
+{
+    x
+}
+
+// ---- A triple is behind an imported module's name: MisplacedBinder
+
+ghost { use RattleGenerated.Prelude.Triples as Triples };
+
+pub fn f(x: u8) -> u8
+    spec {
+        λ run. Triples.total (λ _ _. any_effects) (λ _ _. ⊤) (record run { has_total_bounds = false }) (λ _ x result. result ≡ x)
+    }
+{
+    x
+}
+
+// ---- An import may rename a limit, and a fact with an operator may stand in parentheses: accepted
+
+ghost { from RattleGenerated.Prelude.Allowed use any_effects as anything };
+
+pub fn f(x: u8) -> u8
+    spec { λ run. partial (λ _ _. anything) (λ _ _. ⊤) run (λ _ x result. result ≡ x) × (run ≡ run) }
+{
+    x
+}
+
+// ---- A comment in an import names no triple: accepted
+
+ghost {
+    from RattleGenerated.Prelude.Allowed use any_effects as anything -- Not for total.
+};
+
+pub fn f(x: u8) -> u8
+    spec { λ run. partial (λ _ _. anything) (λ _ _. ⊤) run (λ _ x result. result ≡ x) }
+{
+    x
+}
+
+// ---- The run may have any name: accepted
+
+pub fn f(x: u8) -> u8
+    spec {
+        λ call. partial (λ _ _. any_effects) (λ _ _. ⊤) call (λ _ x result. result ≡ x)
+            × ((n : ℕ) → n < 9 → partial (λ _ _. any_effects) (λ _ x. x ≡ n) (call) (λ _ _ result. result ≡ n))
+            × performs_only (λ _ _. any_effects) call
+    }
+{
+    x
+}
+
 // ---- A triple with an account renames the parameters: MisplacedBinder
 
 pub fn f(x: u8, y: u8)

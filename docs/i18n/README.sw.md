@@ -53,7 +53,7 @@ Jisikie huru kutuma suala au pull request yoyote. Hatumpigi marufuku yeyote kwa 
 
 - **Msimbo:** [`rattle/`](../../rattle/README.md) ina lugha, kompaila na maktaba ya kawaida; [`antt/`](../../antt/README.md) ni kikagua uthibitisho; [`stack/`](../../stack/README.md) ni rafu ya programu za wavuti. Faharasa yake ya crates inaonyesha kazi ya kila moja na tegemezi zake.
 - **Nyaraka:** [Miongozo ya lugha](../../rattle/docs/GUIDE.md) imo katika `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ya mzizi ina violezo vya YAML vya mradi; [`stack/docs/`](../../stack/docs/README.md) ni zana inayozalisha kurasa za API.
-- **Hali:** Anza na [faharasa ya crates](../../stack/README.md) au [usaidizi wa majukwaa](../../README.md#platform-support) kuona kinachofanya kazi sasa. [PLAN](../../PLAN.yaml) inaorodhesha malengo ya sasa, [TODO](../../TODO.yaml) kazi mahususi zilizo wazi, na [ROADMAP](../../ROADMAP.yaml) malengo ya muda mrefu ya majukwaa.
+- **Hali:** Anza na [faharasa ya crates](../../stack/README.md) au [usaidizi wa majukwaa](../STATUS.md#platform-support) kuona kinachofanya kazi sasa. [PLAN](../../PLAN.yaml) inaorodhesha malengo ya sasa, [TODO](../../TODO.yaml) kazi mahususi zilizo wazi, na [ROADMAP](../../ROADMAP.yaml) malengo ya muda mrefu ya majukwaa.
 
 ## Ijaribu kwa dakika kumi
 
@@ -1218,7 +1218,7 @@ Kompaila, viendeshi na chipu za watengenezaji zinaaminiwa, hazijathibitishwa.
 | Mac | AnTT inajengwa na kuhifadhiwa kwenye akiba kwenye Apple silicon: [jinsi](../../antt/docs/building-on-macos.md) | Hapana |
 | Uthibitisho na mifano | Programu mpya zilizohakikiwa kati ya [mifano](../../rattle/examples) | Ndiyo |
 | Kompaila na maktaba | Uchunguzi wa makosa, vitendaji vya maktaba vyenye mikataba | Ndiyo |
-| Utafiti | [Maswali yaliyo wazi](../../README.md#open-questions) hapa chini | Fungua suala kwanza |
+| Utafiti | [Maswali yaliyo wazi](../ABOUT.md#open-questions) hapa chini | Fungua suala kwanza |
 
 Kwenye Mac, anza na [AnTT](../../antt/docs/building-on-macos.md): inajengwa kwa takriban dakika kumi. Kompaila kamili ya Rattle inajengwa kwenye x86-64 Linux na inachukua saa kadhaa; mashine pepe ya x86-64 Linux husaidia kwenye Mac. Malengo ni Linux, macOS, Windows, iOS, Android, wavuti, ARM64, RISC-V na GPU. [Ramani ya kazi](../../ROADMAP.yaml) ina suala la kufuatilia kwa kila moja.
 

@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Open Rattle contributors.
 
 //! Loops. The author gives an invariant and a measure, which read the variables by name.
 
@@ -22,7 +23,7 @@ use crate::flow::broken::IsBuilt;
 use crate::flow::control::Target;
 use crate::flow::flags::Flag;
 use crate::handles::steps::{Join, Rule};
-use crate::handles::{Body, Place, Step, Variable};
+use crate::handles::{Body, Place, Point, Step, Variable};
 use crate::ownership::lengths::KeptLength;
 use crate::ownership::values::field_of;
 use crate::terms::expr::{Binder, Braces, Expr, count};
@@ -36,6 +37,8 @@ use types::{Access, Head, Scalar};
 
 pub(crate) struct Loop<'a> {
     name: String,
+    /// The `loop` itself.
+    point: Point<'a>,
     label: u32,
     pub(crate) head: State<'a>,
     before: NamedRecord<'a>,
@@ -142,6 +145,7 @@ impl<'a> Builder<'a> {
 
         let it = Arc::new(Loop {
             name: String::from(name),
+            point: self.walk.point,
             label: label.number,
             head: self.resume(outside),
             before,
@@ -183,7 +187,12 @@ impl<'a> Builder<'a> {
     pub(crate) fn end_loop(&mut self, it: &Loop<'a>) -> Result<(), Unsupported> {
         self.walk.targets.pop();
         if self.walk.is_reachable {
+            // The walk is still at the body's last statement, which may be a `break`.
+            let earlier = self.asked.goals.len();
             self.go_again(it, None)?;
+            for goal in self.asked.goals.iter_mut().skip(earlier) {
+                goal.point = it.point;
+            }
         }
         Ok(())
     }

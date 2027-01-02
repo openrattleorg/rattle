@@ -53,7 +53,7 @@ Ipadara an bisan ano nga problema o pull request nga waray kahadlok. Diri gud ka
 
 - **Code:** an yinaknan, compiler ngan panguna nga mga librarya aada ha [`rattle/`](../../rattle/README.md); an nagsususi han pamatuod ha [`antt/`](../../antt/README.md); an web app nga stack ha [`stack/`](../../stack/README.md). An iya crate index nagpapakita han ginbubuhat han kada crate ngan han iya ginsasarigan.
 - **Mga dokumento:** an [giya ha yinaknan](../../rattle/docs/GUIDE.md) aada ha `rattle/docs/`. An [`docs/`](../../docs/templates/project-yaml/README.md) ha gamot may mga porma nga YAML han proyekto; an [`stack/docs/`](../../stack/docs/README.md) amo an galamiton nga naghihimo han mga panid han API.
-- **Kahimtang:** basi makita kon ano an nadalagan yana, tikang ha [crate index](../../stack/README.md) o ha [suporta ha plataporma](../../README.md#platform-support). An [PLAN](../../PLAN.yaml) amo an yana nga mga katuyoan, an [TODO](../../TODO.yaml) an konkreto nga abrido nga trabaho, ngan an [ROADMAP](../../ROADMAP.yaml) naglilista han maiha nga mga katuyoan ha plataporma.
+- **Kahimtang:** basi makita kon ano an nadalagan yana, tikang ha [crate index](../../stack/README.md) o ha [suporta ha plataporma](../STATUS.md#platform-support). An [PLAN](../../PLAN.yaml) amo an yana nga mga katuyoan, an [TODO](../../TODO.yaml) an konkreto nga abrido nga trabaho, ngan an [ROADMAP](../../ROADMAP.yaml) naglilista han maiha nga mga katuyoan ha plataporma.
 
 ## Sariha ha napulo ka minuto
 
@@ -1218,7 +1218,7 @@ An mga compiler, driver ngan chip han mga vendor gin-tatapuran, diri napamatud-a
 | Mac | Himoa ngan i-cache an AnTT ha Apple silicon: [paonan-o](../../antt/docs/building-on-macos.md) | diri |
 | Mga pamatuod ngan pananglitan | Bag-o nga ginsusi nga mga programa ha [mga pananglitan](../../rattle/examples) | oo |
 | Compiler ngan mga librarya | Diagnostics, mga function han librarya nga may kontrata | oo |
-| Research | An [abrido nga mga pakiana](../../README.md#open-questions) ha ubos | abrihi anay an issue |
+| Research | An [abrido nga mga pakiana](../ABOUT.md#open-questions) ha ubos | abrihi anay an issue |
 
 Ha Mac tikang ha [AnTT](../../antt/docs/building-on-macos.md): nahihimo ini ha ubos hin napulo ka minuto. An bug-os nga Rattle compiler nahihimo ha x86-64 Linux ngan naiha hin mga oras; ha Mac an x86-64 Linux nadalagan ha virtual machine. An mga katuyoan amo an Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V ngan mga GPU. An kada usa may tracking issue ha [roadmap](../../ROADMAP.yaml).
 

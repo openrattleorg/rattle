@@ -82,11 +82,21 @@ class SupportMatrix(unittest.TestCase):
         # indexed properly".
         _, page, readme, files = real()
         self.assertNotRegex(page, r"<img|<svg|\.svg|<picture|<canvas")
-        for path in [ROOT / "README.md", *ROOT.glob(sm.TRANSLATED)]:
+        every = sorted([*files, "original", "forks"])
+        for path in [ROOT / sm.STATUS, *ROOT.glob(sm.TRANSLATED)]:
             whole = path.read_text(encoding="utf-8")
             self.assertNotRegex(whole, r"/(tables/[a-z0-9-]+|forks(-dark)?)\.svg", path.name)
-            names = sm.TABLE.findall(whole)
-            self.assertEqual(sorted(names), sorted([*files, "original", "forks"]), path.name)
+            names = sorted(sm.TABLE.findall(whole))
+            # A translated README holds every table until the short English one is translated, then none: never a part.
+            self.assertIn(names, [every] if path.name == "STATUS.md" else [every, []], path.name)
+        # The owner, 2 Jan 2027: "tidy up our website and github readme to be like rust, it's too messy with too many
+        # checkpoint etc, confusing". The counted tables stand in docs/STATUS.md and site/status.html, and the two
+        # front pages link to them.
+        for front, link in (("README.md", "](docs/STATUS.md)"), ("site/index.html", 'href="/status"')):
+            whole = (ROOT / front).read_text(encoding="utf-8")
+            self.assertNotRegex(whole, r"<!-- (table:|support:start|original:start|forks:start)|<table", front)
+            self.assertIn(link, whole, front)
+        self.assertLess(len((ROOT / "README.md").read_text(encoding="utf-8").splitlines()), 150)
 
     def test_the_readme_and_the_site_show_the_same_tables(self):
         # The owner, 22 Dec 2026: "make sure tables on github and website is
@@ -138,7 +148,7 @@ class SupportMatrix(unittest.TestCase):
         d["grids"].append({"id": "l", "kind": "list", "area": "cloud", "title": "Cloud", "columns": ["S", "W", "D", "I"]})
         texts = [sm.render(d, "md"), sm.render(d, "html")]
         if (ROOT / sm.DATA).is_file():
-            texts += [real()[1], *((ROOT / rel).read_text(encoding="utf-8") for rel in ("README.md", "site/index.html"))]
+            texts += [real()[1], *((ROOT / rel).read_text(encoding="utf-8") for rel in (sm.STATUS, sm.STATUS_PAGE))]
         for text in texts:
             self.assertNotRegex(text, r"<details|<summary|\bhidden\b[^<]*><table")
 
@@ -223,7 +233,7 @@ class SupportMatrix(unittest.TestCase):
         text = (root / sm.functionality_checklist.NAME).read_text(encoding="utf-8")
         rows = sm.functionality_checklist.parse(text)[1]
         _, page, _, files = real()
-        readme = (root / "README.md").read_text(encoding="utf-8")
+        readme = (root / sm.STATUS).read_text(encoding="utf-8")
         shown = {g["area"] for g in grids.values() if g.get("kind") in ("platforms", "list")}
         self.assertEqual({r["area"] for r in rows} - shown, {"platform"})  # that one is the first grid
         for row in rows:
@@ -344,7 +354,7 @@ class SupportMatrix(unittest.TestCase):
         cells = re.findall(r"<t[hd](?: [^>]*)?>(.*?)</t[hd]>", text)
         self.assertEqual(re.sub(f"[🟩🟨🟥{sm.JOINER}]", "", words_of(drawn["original"])), re.sub(r"\s", "", html.unescape("".join(cells))))
         self.assertIn(drawn["original"], md)
-        for name in ("README.md", "site/index.html"):
+        for name in (sm.STATUS, sm.STATUS_PAGE):
             whole = (ROOT / name).read_text(encoding="utf-8")
             self.assertLess(whole.index(sm.ORIGINAL[1]), whole.index(sm.START), name)
             self.assertEqual(whole.count(d["original"]["title"]), 1, name)
@@ -455,7 +465,7 @@ class SupportMatrix(unittest.TestCase):
             rows = table[:table.index("</table>")].count("<tr>") - 1
             if "by-platforms" in table[:60]:
                 self.assertLessEqual(rows, 20, table[:200])
-        readme = (root / "README.md").read_text(encoding="utf-8")
+        readme = (root / sm.STATUS).read_text(encoding="utf-8")
         block = readme[readme.index(sm.START):readme.index(sm.END)]
         self.assertEqual(block.count("<!-- table:"), tables)
         # On a phone the whole grid is the desktop one zoomed out, headers

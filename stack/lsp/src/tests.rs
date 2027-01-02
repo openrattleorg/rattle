@@ -17,6 +17,7 @@ use crate::place::{path_of, uri_of, Lines};
 use crate::report::{problems, Place};
 #[cfg(unix)]
 use crate::shadow::Shadow;
+use crate::signature::{signature, Signature};
 use crate::source::Source;
 use crate::symbols::{symbols, Symbol};
 use crate::uses::{references, rename};
@@ -155,9 +156,54 @@ fn columns_count_utf_16_units() {
     assert_eq!(lines.place(text, z), (1, 3));
     assert_eq!(lines.offset(text, 1, 3), z);
     assert_eq!(lines.line(text, 0), "a");
+    // Both bytes of CRLF are at the end of the same line.
+    assert_eq!(lines.place(text, 2), (0, 1));
     // Past the end of a line, and of the file.
     assert_eq!(lines.offset(text, 0, 99), 1);
     assert_eq!(lines.offset(text, 99, 0), text.len());
+}
+
+#[test]
+fn line_endings_keep_comments_and_positions_on_the_same_line() {
+    let text = "// heading\rfn f() {}\r\né𝄞z\n\r";
+    let lines = Lines::new(text);
+    let z = text.find('z').unwrap();
+    assert_eq!(lines.place(text, z), (2, 3));
+    assert_eq!(lines.offset(text, 2, 3), z);
+    assert_eq!(lines.line(text, 1), "fn f() {}");
+    assert_eq!(lines.offset(text, 3, 1), text.len() - 1);
+    assert_eq!(lines.place(text, text.len()), (4, 0));
+    let source = "// old file\rstruct P {\r    a: u8,\r}\rfn f() { <|>P; }";
+    let matches = found(&[("src/lib.rt", source)]);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].code, "struct P {\n    a: u8,\n}");
+}
+
+#[test]
+fn an_incomplete_escape_stops_at_the_end_of_its_line() {
+    for end in ["\r", "\n", "\r\n"] {
+        for start in ["'\\x", "'\\"] {
+            let text = format!("{start}{end}struct P;");
+            let lexed = lex(&text);
+            let words: Vec<&str> = lexed.tokens.iter().filter(|t| t.kind == Kind::Word).map(|t| &text[t.start..t.end]).collect();
+            assert_eq!(words, ["struct", "P"], "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn a_hover_counts_lines_separated_by_cr() {
+    for fields in [38, 39] {
+        let mut item = String::from("struct P {\r");
+        for i in 0..fields {
+            item.push_str(&format!("    field{i}: u8,\r"));
+        }
+        item.push('}');
+        let text = format!("{item}\rfn f() {{ <|>P; }}");
+        let matches = found(&[("src/lib.rt", &text)]);
+        let wanted = if fields == 38 { item.replace('\r', "\n") } else { String::from("struct P") };
+        assert_eq!(matches[0].code, wanted);
+    }
 }
 
 #[test]
@@ -391,6 +437,30 @@ fn a_rename_changes_each_place_and_no_other() {
     let files = [("src/lib.rt", "mod part; use part::{<|>go}; fn f() { go(); part::go(); }"), ("src/part.rt", "pub fn go() {}")];
     let new = ["mod part; use part::{n}; fn f() { n(); part::n(); }", "pub fn n() {}"];
     assert_eq!(renamed(&files, "n").unwrap(), new);
+}
+
+#[test]
+fn a_rename_in_a_file_that_is_not_read_whole_is_refused() {
+    // The macro's words use up what may be spent on looking ahead, and from there on no variable is known:
+    // the parameter of `g` would keep its name, and its use would not.
+    let after = "fn target() {}\nfn g(_: u8, target: u8) -> u8 { target }\nfn h(own: u8) -> u8 { own }\n";
+    let text = format!("m! {{ {} }}\n{after}", "let ".repeat(2_000));
+    // (deeper than the items of a file are read)
+    let deep = format!("{}{}\n{after}", "mod a { ".repeat(40), "} ".repeat(40));
+    for text in [text, deep] {
+        for (asked, name) in [("fn target", "target"), ("fn h(own", "own")] {
+            let at = text.find(asked).unwrap() + asked.len() - name.len();
+            let asked = format!("{}<|>{}", &text[..at], &text[at..]);
+            let error = renamed(&[("src/lib.rt", &asked)], "n").expect_err(name);
+            // (a variable that was not read is not known at all)
+            let unread = name == "own" && error.contains("is not declared in this workspace");
+            assert!(unread || error.contains("too intricate to be read whole"), "{error}");
+        }
+    }
+    // A file without the name takes no part.
+    let other = format!("m! {{ {} }}", "let ".repeat(2_000));
+    let files = [("src/lib.rt", "mod a;\nfn <|>target() {}"), ("src/a.rt", other.as_str())];
+    assert!(renamed(&files, "n").is_ok());
 }
 
 #[test]
@@ -932,6 +1002,203 @@ fn completion_offers_what_can_be_named_there() {
     }
 }
 
+/// The label at the cursor, with the parameter that it is in between `[ ]`.
+fn call_at(files: &[(&str, &str)]) -> Option<String> {
+    let Signature { label, parameters, active, .. } = at_cursor(files, signature)?;
+    let Some(active) = parameters.get(active) else {
+        return Some(label);
+    };
+    assert_eq!(label.matches(active.as_str()).count(), 1, "{label}");
+    Some(label.replace(active.as_str(), &format!("[{active}]")))
+}
+
+#[test]
+fn a_call_shows_its_parameters() {
+    let text = "/// Adds.\nfn add(\n    a: Map<u8, u8>, // one\n    r#b: fn(u8, u8) -> u8,\n) -> u8\nrequires { a }\n{}\nfn none() {}\n";
+    for (code, shown) in [
+        ("add(<|>)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(1<|>, 2)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(1,<|> 2)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add::<u8, u8>(1, <|>", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        // Which commas are the call's own.
+        ("add((1, 2), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add((1, <|>2), 3)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(|x, y| x, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(&mut |x, y| x, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(|x, <|>y| x)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(x | y, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x || y, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(M::<A, B>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x < y, <|>z > 1)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x<y, <|>z>(1))", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(M:: <A, B>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(make::<A, <|>B>(), 2)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(make::<A, <|>", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(<A as Tr<B, C>>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(<Map<A, B>>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x as m::Map<A, B>, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(|x| -> Map<A, B> { x }, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(1 << 2, <|>3 >> 1)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add::<u8, Map<u8, u8>>(<|>)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(&|x, y| x, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(\", <|>\", 1)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(none(<|>), 2)", "fn none()"),
+        ("add(none(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("println!(\"{}\", add(<|>))", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+    ] {
+        let text = format!("{text}fn main() {{ {code}; }}");
+        assert_eq!(call_at(&[("src/lib.rt", &text)]).as_deref(), Some(shown), "{code}");
+    }
+    let text = format!("{text}fn main() {{ add(<|>) }}");
+    assert_eq!(at_cursor(&[("src/lib.rt", &text)], signature).unwrap().docs, "Adds.");
+    for code in [
+        "add<|>(1)", "add(1)<|>", "add(1, 2, <|>)", "add(1\nlet x = <|>1", "add(make::<A, 1\nlet x = <|>1", "add({ <|> }, 1)", "(<|>1, 2)", "add(1)(<|>)", "other(<|>)",
+        "add(other(<|>))", "if (<|>add) {}", "println!(<|>)", "add(println!(<|>), 1)", "mine!(add(<|>))", "macro_rules! m { () => { add(<|>) } }",
+        "let add = 1; add(<|>)", "fn inner(<|>) {}", "fn inner<T>() -> (<|>T, T) {}", "match x { _ if add::<u8, u8>(1, 2) => (<|>1, 2) }", "std::add(<|>)", "x.add(<|>)", "#[add(<|>)] let x = 1", "prove! { add(<|>) }",
+    ] {
+        let text = text.replace("add(<|>) }", &format!("{code}; }}"));
+        assert_eq!(call_at(&[("src/lib.rt", &text)]), None, "{code}");
+    }
+    // A macro of the crate's own can have the name of one that is known.
+    for own in ["macro_rules! println { ($($t:tt)*) => {} }", "use other::{a, b as println};"] {
+        let text = text.replace("add(<|>) }", "println!(add(<|>)) }");
+        assert!(call_at(&[("src/lib.rt", &text)]).is_some());
+        assert_eq!(call_at(&[("src/lib.rt", &text), ("src/own.rt", own)]), None, "{own}");
+    }
+}
+
+#[test]
+fn a_call_means_the_function_that_is_in_scope() {
+    let other = ("src/geo.rt", "pub fn go(geo: u8) {} fn hidden(geo: u8) {} pub mod deep { pub fn go(deep: u8) {} pub fn up() { super::go(1) } }\n\
+                                pub use self::deep::go as down;");
+    for (text, shown) in [
+        // The closest one, and none that a module hides.
+        ("fn go(a: u8) {} fn f() { fn go(b: u8) {} go(<|>) }", Some("fn go([b: u8])")),
+        ("fn go(a: u8) {} fn f() { fn go(b: u8) {} } fn g() { go(<|>) }", Some("fn go([a: u8])")),
+        ("fn go(a: u8) {} mod m { fn f() { go(<|>) } }", None),
+        ("fn go(a: u8) {} mod m { fn go(b: u8) {} } fn f() { m::go(<|>) }", Some("fn go([b: u8])")),
+        ("fn go(a: u8) {} mod m { fn f() { super::go(<|>) } }", Some("fn go([a: u8])")),
+        ("fn go(a: u8) {} mod m { use super::*; fn f() { go(<|>) } }", Some("fn go([a: u8])")),
+        ("fn go(a: u8) {} mod m { mod n { use crate::*; fn f() { go(<|>) } } }", Some("fn go([a: u8])")),
+        ("extern \"C\" { pub fn go(c: u8); } fn f() { go(<|>) }", Some("pub fn go([c: u8])")),
+        // An import, also in a block, comes before what is around it.
+        ("mod geo; use geo::go; fn f() { go(<|>) }", Some("pub fn go([geo: u8])")),
+        ("mod geo; use crate::geo::{deep::{self, go as gone}, go}; fn f() { gone(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; use crate::geo::{deep::{self}, go}; fn f() { deep::go(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; fn go(a: u8) {} fn f() { use geo::go; go(<|>) }", Some("pub fn go([geo: u8])")),
+        ("mod geo; fn go(a: u8) {} fn f() { use geo::*; go(<|>) }", Some("pub fn go([geo: u8])")),
+        ("mod geo; fn f() { geo::deep::go(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; fn f() { geo::down(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; use geo::*; fn f() { hidden(<|>) }", None),
+        ("mod geo; fn f() { go(<|>) }", None),
+        // What is not read here could be another one.
+        ("fn go(a: u8) {} fn f() { use std::fs::go; go(<|>) }", None),
+        ("fn go(a: u8) {} fn f() { use std::fs::*; go(<|>) }", None),
+        ("fn go(a: u8) {} fn f() { if x { fn go(b: u8) {} go(<|>) } }", None),
+        ("mod geo; use geo::*; cfg_if! { if a { fn go(b: u8) {} } } fn f() { go(<|>) }", None),
+        ("mod geo; use geo::*; cfg_if! { if a { use b::go; } } fn f() { go(<|>) }", None),
+        ("fn go(a: u8) {} macro_rules! m { () => { use geo::*; } } fn f() { m!(); go(<|>) }", None),
+        ("#[path = \"other.rt\"] mod geo; fn f() { geo::go(<|>) }", None),
+        ("#[a] fn go(a: u8) {} #[b] fn go(b: u8) {} fn f() { go(<|>) }", None),
+        ("#[a] fn go(a: u8) {} #[b] fn go(a: u8) {} fn f() { go(<|>) }", Some("fn go([a: u8])")),
+        ("use go::go; fn f() { go(<|>) }", None),
+        ("const go: fn(u8) = a; fn f() { go(<|>) }", None),
+        ("struct go(u8); fn f() { go(<|>) }", None),
+    ] {
+        assert_eq!(call_at(&[("src/lib.rt", text), other]).as_deref(), shown, "{text}");
+    }
+    let sides = "enum Side { go(u8) } use Side::*; mod m { pub fn go(a: u8) {} } use m::*; fn f() { go(<|>) }";
+    assert_eq!(call_at(&[("src/lib.rt", sides)]).as_deref(), Some("pub fn go([a: u8])"));
+
+    // From a module's own file up, if it has one place in the crate.
+    let part = ("src/part.rt", "fn f() { super::go(crate::go(<|>)) }");
+    let lib = ("src/lib.rt", "mod part; fn go(lib: u8) {}");
+    assert_eq!(call_at(&[part, lib]).as_deref(), Some("fn go([lib: u8])"));
+    assert_eq!(call_at(&[part, lib, ("src/main.rt", "mod part; fn go(main: u8) {}")]), None);
+    assert_eq!(call_at(&[part, ("src/lib.rt", "fn go(lib: u8) {}")]), None);
+    // Beside a file outside the workspace, nothing is read.
+    let files = [("a/lib.rt", "mod geo; fn f() { geo::go(<|>) }"), ("a/geo.rt", "pub fn go(a: u8) {}")];
+    assert!(at_cursor(&files, signature).is_some());
+    let outside = at_cursor(&files, |workspace, path, offset| {
+        workspace.root.push("b");
+        signature(workspace, path, offset)
+    });
+    assert_eq!(outside, None);
+    assert_eq!(call_at(&[("src/part.rt", "fn go(a: u8) {} fn f() { crate::go(<|>) }"), ("src/lib.rt", "")]), None);
+}
+
+#[test]
+fn a_method_is_the_one_of_the_type_that_is_written() {
+    let types = "struct P; impl P { fn new(p: u8) {} fn len(&self, p: u8) { } fn own(self: Rc<Self>, p: u8) {} }\n\
+                 struct Q<T>(T); impl<T> Q<T> { fn new(q: u8) {} fn len(&self, q: u8) {} }\n\
+                 trait Tr { fn area(&self, tr: u8); fn twice(&self) { self.area(1) } }\n\
+                 impl Tr for P { fn area(&self, p: u8) {} fn new(tr: u8) {} }\nimpl Tr for &P { fn odd(self, p: u8) {} }\n\
+                 enum E { new(u8) } impl E { fn new(e: u8) {} }\ntype Alias = P;\n";
+    for (code, shown) in [
+        ("fn f() { P::new(<|>) }", Some("fn new([p: u8])")),
+        ("fn f() { Q::new(<|>) }", Some("fn new([q: u8])")),
+        ("fn f(x: P) { x.len(<|>) }", Some("fn len(&self, [p: u8])")),
+        ("fn f(x: &'a mut Q<Map<u8, P>>) { x.len(<|>) }", Some("fn len(&self, [q: u8])")),
+        ("fn f() { let x: crate::Q<u8> = y; x.len(<|>) }", Some("fn len(&self, [q: u8])")),
+        ("fn f() { g(|x: P| x.len(<|>)) }", Some("fn len(&self, [p: u8])")),
+        ("fn f() { g(&mut |x: P| x.len(<|>)) }", Some("fn len(&self, [p: u8])")),
+        ("fn f() { g(&|x: P| x.len(<|>)) }", Some("fn len(&self, [p: u8])")),
+        ("fn f() { P::len(<|>) }", Some("fn len([&self], p: u8)")),
+        ("fn f(x: P) { x.area(<|>) }", Some("fn area(&self, [p: u8])")),
+        ("fn f() { Tr::area(x, <|>) }", Some("fn area(&self, [tr: u8])")),
+        ("impl P { fn f(&self) { self.len(<|>) } }", Some("fn len(&self, [p: u8])")),
+        ("impl P { fn f() { Self::new(<|>) } }", Some("fn new([p: u8])")),
+        ("mod m { struct P; impl P { fn new(m: u8) {} } fn f() { P::new(<|>) } }", Some("fn new([m: u8])")),
+        ("mod m { struct P; impl P { fn new(m: u8) {} } fn f() { super::P::new(<|>) } }", Some("fn new([p: u8])")),
+        // Its type is not written, or not one whose methods are all known.
+        ("fn f() { let x = P; x.len(<|>) }", None),
+        ("fn f(x: P) { x.y.len(<|>) }", None),
+        ("fn f(x: P) { y().len(<|>) }", None),
+        ("fn f(x: Rc<P>) { x.len(<|>) }", None),
+        ("fn f(x: [P]) { x.len(<|>) }", None),
+        ("fn f(x: P + Q) { x.len(<|>) }", None),
+        ("fn f(x: Alias) { x.len(<|>) }", None),
+        ("fn f(x: &P) { x.odd(<|>) }", None),
+        ("fn f(x: P) { x.new(<|>) }", None),
+        ("fn f() { E::new(<|>) }", None),
+        ("fn f() { P::area::new(<|>) }", None),
+        ("fn f<P: Tr>(x: P) { x.len(<|>) }", None),
+        ("impl<P> Tr for Vec<P> { fn f(x: P) { x.len(<|>) } }", None),
+        ("impl P { fn f(self: Rc<Self>) { self.len(<|>) } }", None),
+        ("fn f(x: P) { use std::fs::P; let x: P = y; x.len(<|>) }", None),
+        ("impl<T> Other for T { fn len(&self, t: u8) {} } fn f(x: P) { x.len(<|>) }", None),
+        ("impl<T> Other for T { fn new(t: u8) {} } fn f() { P::new(<|>) }", Some("fn new([p: u8])")),
+        ("impl Other for Alias { fn len(&self, o: bool) {} } fn f(mut x: P) { x.len(<|>) }", None),
+        ("impl Q<u8> { fn len(&self, b: u8) {} } fn f(x: Q<u8>) { x.len(<|>) }", None),
+        // A method that the trait brings can come first, as with `&self` before the type's own `&mut self`.
+        ("trait Len { fn len(&self, b: bool) {} } impl Len for P {} fn f(x: P) { x.len(<|>) }", None),
+        ("trait Len { fn len(&self, b: bool) {} } impl<T> Len for T {} fn f(x: P) { x.len(<|>) }", None),
+        ("trait Len { fn len(&self, b: bool) {} } use Len as L; impl L for P {} fn f(x: P) { x.len(<|>) }", None),
+        ("trait Len { fn len(&self, b: bool); } impl Len for P {} fn f(x: P) { x.len(<|>) }", Some("fn len(&self, [p: u8])")),
+        ("trait Len { fn len(&self, b: bool) {} } impl Len for Q<u8> {} fn f(x: P) { x.len(<|>) }", Some("fn len(&self, [p: u8])")),
+        ("trait Len { fn len(&self, b: bool) {} } impl Len for P {} fn f() { P::len(<|>) }", Some("fn len([&self], p: u8)")),
+        // The type's own constant can hold another function than the trait's.
+        ("trait Go { fn go(b: bool); } impl Go for P { fn go(b: bool) {} } fn f() { P::go(<|>) }", Some("fn go([b: bool])")),
+        ("fn t(a: u8) {} trait Go { fn go(b: bool); } impl Go for P { fn go(b: bool) {} } impl P { const go: fn(u8) = t; } fn f() { P::go(<|>) }", None),
+    ] {
+        assert_eq!(call_at(&[("src/lib.rt", &format!("{types}{code}"))]).as_deref(), shown, "{code}");
+    }
+    // The type and its methods can each have a file.
+    let files = [
+        ("src/lib.rt", "mod a; mod b; use a::P as R; fn f(x: &R) { x.len(<|>) }"),
+        ("src/a.rt", "pub struct P;"),
+        ("src/b.rt", "struct P; impl P { fn len(&self, b: u8) {} } impl super::a::P { pub fn len(&self, a: u8) {} }"),
+    ];
+    assert_eq!(call_at(&files).as_deref(), Some("pub fn len(&self, [a: u8])"));
+    // So can the trait and its empty impl.
+    let files = [
+        ("src/lib.rt", "mod a; mod b; struct P; impl P { fn len(&mut self, p: u8) {} } fn f(mut x: P) { x.len(<|>) }"),
+        ("src/a.rt", "pub trait Len { fn len(&self, a: bool) {} }"),
+        ("src/b.rt", "impl super::a::Len for super::P {}"),
+    ];
+    assert_eq!(call_at(&files), None);
+}
+
 #[test]
 fn any_text_can_be_read() {
     let text = include_str!("source.rt");
@@ -944,6 +1211,19 @@ fn any_text_can_be_read() {
                 let source = crate::source::Source::new(part.to_owned());
                 assert!(source.binds.iter().all(|b| b.live.start <= b.live.end && b.live.end <= part.len()));
                 assert!(source.decls.iter().all(|d| part[d.shown.clone()].contains(&d.name)), "{part}");
+            }
+        }
+    }
+    let calls = "use a::{b, c::*}; impl<T> P<T> { fn go(&self, x: P) { x.go(Self::go(|a, b| <c>::go::<T>(1, ), !m!(go(";
+    let mut workspace = Workspace::default();
+    workspace.root = PathBuf::from("/no such folder");
+    let path = workspace.root.join("lib.rt");
+    for (at, _) in calls.char_indices() {
+        for part in [&calls[..at], &calls[at..]] {
+            let open = crate::workspace::Open { uri: String::new(), version: Value::Null, source: Source::new(part.to_owned()).into() };
+            workspace.open.insert(path.clone(), open);
+            for offset in 0..=part.len() {
+                signature(&mut workspace, &path, offset);
             }
         }
     }
@@ -1135,6 +1415,55 @@ fn location_starts(answer: &str) -> Vec<(usize, usize)> {
         let read = |key| start.get(key).unwrap().as_f64().unwrap() as usize;
         (read("line"), read("character"))
     }).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn type_hints_follow_the_checked_bindings_in_the_requested_range() {
+    let text = "/* 𝄞 */ let x = 1u8 + 1;\nlet mut y = x;\nlet z: u8 = y;\nlet n = 0;";
+    let mut report = String::new();
+    for (name, ty) in [("x", "u8"), ("y", "u8"), ("z", "u8"), ("n", "u8"), ("n", "i32")] {
+        let start = text.find(name).unwrap();
+        let end = start + name.len();
+        report.push_str(&format!("binding\tsrc/lib.rt\t{start}\t{end}\t{ty}\n"));
+    }
+    let script = format!("printf '%s' '{report}' > \"$1\"
+        printf 'warning: checked\\n --> src/lib.rt:1:1\\n'
+        ! grep -q bad src/lib.rt");
+    let mut editor = Editor::new(&["sh", "-c", &script, "check", "{analysis}"], &[("src/lib.rt", "")]);
+    let uri = editor.folder.uri("src/lib.rt");
+    let ask = |editor: &mut Editor, first: usize, line: usize, last: usize| {
+        let range = format!(r#"{{"start":{{"line":0,"character":{first}}},"end":{{"line":{line},"character":{last}}}}}"#);
+        let params = format!(r#"{{"textDocument":{{"uri":"{uri}"}},"range":{range}}}"#);
+        let answer = json::decode(&editor.ask("textDocument/inlayHint", &params)).unwrap();
+        let Value::Array(hints) = answer.get("result").unwrap() else { panic!("{answer:?}") };
+        hints.iter().map(|hint| {
+            assert_eq!(hint.get("kind").unwrap().as_f64(), Some(1.0));
+            assert_eq!(hint.get("label").unwrap().as_str(), Some(": u8"));
+            let at = hint.get("position").unwrap();
+            let read = |key| at.get(key).unwrap().as_f64().unwrap() as usize;
+            (read("line"), read("character"))
+        }).collect::<Vec<_>>()
+    };
+    let all = |editor: &mut Editor| ask(editor, 0, 4, 0);
+    // The compiler strips the BOM and counts bytes. The editor counts UTF-16 units.
+    let text = format!("\u{feff}{text}");
+    let x = text[..text.find("x =").unwrap() + 1].encode_utf16().count();
+    editor.open("src/lib.rt", &text);
+    assert!(all(&mut editor).is_empty());
+    assert_eq!(editor.check().len(), 1);
+    assert_eq!(ask(&mut editor, x, 1, 9), [(0, x)]);
+    assert_eq!(ask(&mut editor, x + 1, 1, 10), [(1, 9)]);
+    // Neither the annotated z nor the conflicting records for n give a hint.
+    assert_eq!(all(&mut editor), [(0, x), (1, 9)]);
+    fs::write(editor.folder.0.join("src/other.rt"), "type T = bool;").unwrap();
+    assert!(all(&mut editor).is_empty());
+    editor.check();
+    assert_eq!(all(&mut editor).len(), 2);
+    editor.change("src/lib.rt", &format!("{text} bad"));
+    assert!(all(&mut editor).is_empty());
+    editor.check();
+    assert!(all(&mut editor).is_empty());
 }
 
 #[cfg(unix)]
@@ -1651,6 +1980,12 @@ fn a_session_answers_each_request() {
     let answer = editor.ask("textDocument/completion", &place);
     assert!(answer.contains(r#"{"label":"go","kind":3,"sortText":"1go","detail":"fn go()"}"#), "{answer}");
 
+    let call = |character: usize| place.replace(r#""character":10"#, &format!(r#""character":{character}"#));
+    assert!(editor.ask("textDocument/signatureHelp", &call(12)).contains(
+        r##""result":{"signatures":[{"label":"fn go()","parameters":[],"documentation":{"kind":"markdown","value":"Doc."}}],"activeSignature":0,"activeParameter":0}"##
+    ));
+    assert!(editor.ask("textDocument/signatureHelp", &call(8)).contains(r#""result":null"#));
+
     assert!(editor.ask("textDocument/hover", "{}").contains(r#""result":null"#));
     let asked = |more: &str| format!("{},{more}}}", place.strip_suffix('}').unwrap());
     let used = r#""range":{"start":{"line":2,"character":9},"end":{"line":2,"character":11}}"#;
@@ -1901,7 +2236,11 @@ fn the_editor_extension_shows_what_the_server_says() {
         for stream in listener.incoming() {
             let stream = stream.unwrap();
             let input = io::BufReader::new(stream.try_clone().unwrap());
-            let server = Server::new(COMPILER.iter().map(|w| (*w).to_owned()).collect());
+            let script = format!("if grep -q 'let x =' src/lib.rt; then
+                printf 'binding\\tsrc/lib.rt\\t13\\t14\\tu8\\n' > \"$1\"
+            fi\n{}", COMPILER[2]);
+            let command = ["sh", "-c", &script, "check", "{analysis}"];
+            let server = Server::new(command.iter().map(|w| (*w).to_owned()).collect());
             sender.send(run(input, stream, server).unwrap()).unwrap();
         }
     });
@@ -1939,4 +2278,37 @@ fn the_server_ends_as_the_editor_asks() {
         assert_eq!(output.matches("Content-Length").count(), answers, "{output}");
         assert_eq!(output.contains("-32002"), answers == 3);
     }
+}
+
+#[test]
+fn hover_over_a_declaration_with_wide_blanks_does_not_cut_one() {
+    // The first line is indented by one byte, the second starts with a blank of three: moving the text
+    // left by one byte cut that blank in two, and the server stopped.
+    let text = "struct P {\n x: Map<u8,\n\u{3000}u8>,\n}\nfn f() { p.<|>x; }";
+    let hovered = found(&[("src/lib.rt", text)]);
+    assert_eq!(hovered.len(), 1);
+    assert_eq!(hovered[0].code, "x: Map<u8,\n\u{3000}u8>");
+    let text = "struct P {\n\tx: Map<u8,\n\u{a0}\u{a0}u8>,\n}\nfn f() { p.<|>x; }";
+    assert_eq!(found(&[("src/lib.rt", text)])[0].code, "x: Map<u8,\n\u{a0}\u{a0}u8>");
+}
+
+#[test]
+fn text_that_looks_ahead_from_each_word_is_read_in_one_pass() {
+    // Each of these makes every word look for the end of a statement, an arm or a pattern, which is not
+    // there: n words cost n * n steps, and a file of a megabyte kept the server busy for minutes.
+    let n = 40_000;
+    for word in ["fn ", "let ", "for ", "=> ", "a => ", "where ", "if let "] {
+        let text = word.repeat(n);
+        let (tell, hear) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let source = crate::source::Source::new(text);
+            let _ = tell.send(source.tokens.len());
+        });
+        let tokens = hear.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(tokens.is_ok(), "{word:?} repeated {n} times was not read in 20 seconds");
+    }
+    // Code that someone wrote is nowhere near the limit.
+    let code = "fn f(x: u8) {\nlet y = 1;\nfor z in x { match z { A(w) => w, _ => y } }\n}\n".repeat(2_000);
+    let source = crate::source::Source::new(code);
+    assert_eq!(source.binds.len(), 2_000 * 4, "x, y, z and w of each copy are found");
 }

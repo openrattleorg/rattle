@@ -1,0 +1,59 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The number that RFC 7748 reads from the 32 bytes of a scalar is below 2^255, so that the ladder sees all its bits.
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌*◌, ◌<◌, ◌^◌
+from native.Bits use bit_and-le_right, bit_or-lt-two-pow
+from native.List use get_or, length, length-set, set
+from native.Nat use pow-suc
+from specs use decodeLittleEndian, decodeScalar25519
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes l = (length l ≡ 32) × ((i : ℕ) → get_or l i 0 < 256)
+
+below : (n : ℕ) (l : List ℕ)
+    → length l ≡ suc n
+    → ((i : ℕ) → get_or l i 0 < 256)
+    → get_or l n 0 < 128
+    → decodeLittleEndian l < 128 * 256 ^ n
+below n [] e _ _ = absurd omega
+below zero [ x ] _ _ top = omega top
+below zero (x ∷ (y ∷ rest)) e _ _ = absurd omega
+below (suc n) (x ∷ rest) e all top =
+    let first : x < 256 = all 0 in
+    let more = below n rest omega (λ i. all (suc i)) top in omega (pow-suc 256 n, first, more)
+
+all_set : (l : List ℕ) (j v : ℕ)
+    → v < 256
+    → ((i : ℕ) → get_or l i 0 < 256)
+    → (i : ℕ) → get_or (set l j v) i 0 < 256
+all_set [] j v h all i = all i
+all_set (x ∷ rest) zero v h all zero = h
+all_set (x ∷ rest) zero v h all (suc i) = all (suc i)
+all_set (x ∷ rest) (suc j) v h all zero = all zero
+all_set (x ∷ rest) (suc j) v h all (suc i) = all_set rest j v h (λ i. all (suc i)) i
+
+at_set : (l : List ℕ) (j v : ℕ) → j < length l → get_or (set l j v) j 0 ≡ v
+at_set [] j v h = absurd omega
+at_set (x ∷ rest) zero v h = refl
+at_set (x ∷ rest) (suc j) v h = at_set rest j v omega
+
+pub scalar_below : (k : List ℕ) → Bytes k → decodeScalar25519 k < 2 ^ 255
+scalar_below k (e, all) =
+    let v0 = bit_and (get_or k 0 0) 248 in
+    let k1 = set k 0 v0 in
+    let v1 = bit_and (get_or k1 31 0) 127 in
+    let k2 = set k1 31 v1 in
+    let v2 = bit_or (get_or k2 31 0) 64 in
+    let e1 : length k1 ≡ 32 = length-set k 0 v0 ∙ e in
+    let e2 : length k2 ≡ 32 = length-set k1 31 v1 ∙ e1 in
+    let e3 : length (set k2 31 v2) ≡ 32 = length-set k2 31 v2 ∙ e2 in
+    let s0 : v0 < 256 = omega (bit_and-le_right (get_or k 0 0) 248) in
+    let s1 : v1 < 128 = omega (bit_and-le_right (get_or k1 31 0) 127) in
+    let r2 : get_or k2 31 0 ≡ v1 = at_set k1 31 v1 omega in
+    let s2 : v2 < 2 ^ 7 = bit_or-lt-two-pow 7 (get_or k2 31 0) 64 omega omega in
+    let r3 : get_or (set k2 31 v2) 31 0 ≡ v2 = at_set k2 31 v2 omega in
+    below 31 (set k2 31 v2) e3
+      (all_set k2 31 v2 omega (all_set k1 31 v1 omega (all_set k 0 v0 s0 all))) omega

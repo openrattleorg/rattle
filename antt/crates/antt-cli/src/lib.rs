@@ -5039,6 +5039,10 @@ fn info(
         ));
         ExitCode::from(2)
     };
+    // (a path that names a file is that file, though it hold a colon, as a folder `run:1` does)
+    if std::path::Path::new(spec).is_file() {
+        return info_of_file(spec, json, no_cache, step_limit, natives, out);
+    }
     let stretch = a_stretch(spec);
     // (a colon in a folder name before `/`, or of a drive letter as in `C:\dir\f.antt`, is part of the file)
     let from = stretch.map_or(spec, |(from, _)| from);
@@ -6190,7 +6194,16 @@ fn take_flags(
     let is_told = !is(&["info", "tokens", "interface"]);
     let on_trust = is_told && take_flag(args, "--interfaces");
     let links = args.iter().position(|a| a == "--recheck-links");
-    let links = links.filter(|k| is_told && k + 1 < args.len());
+    let links = links.filter(|_| is_told);
+    // (as for the lists of the flags above: a missing DIR is said, and not read from the next flag)
+    if let Some(k) = links
+        && args.get(k + 1).is_none_or(|dir| dir.starts_with('-'))
+    {
+        say(format_args!(
+            "antt: --recheck-links takes a DIR, the folder that holds the records of all the steps"
+        ));
+        return Err(ExitCode::from(2));
+    }
     let interfaces = match links.and_then(|k| args.drain(k..k + 2).next_back()) {
         Some(folder) => Taken::Linked(folder.into()),
         None if on_trust => Taken::Unlinked,
@@ -6319,12 +6332,16 @@ fn command(kernel: Option<kernel::Given>) -> ExitCode {
         out.line(format_args!("{help}"));
         return out.ends(ExitCode::SUCCESS);
     }
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
+    // (`--version` is no command and has no help of its own, so a help word beside it asks for antt's)
+    let of_version = of.is_some_and(|cmd| cmd == "--version");
+    if of_version
+        || matches!(
+            args.first().map(String::as_str),
+            Some("help" | "--help" | "-h")
+        )
+    {
         // `antt help NAME` for no command says so, as `antt NAME --help` does (#130)
-        if let Some(cmd) = of {
+        if let Some(cmd) = of.filter(|_| !of_version) {
             return not_a_command(cmd);
         }
         out.line(format_args!("{}", usage_text(registry)));

@@ -8,9 +8,9 @@
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from RattleGenerated.Prelude use Bool, None, Ok, Option, Result, Some, Err, false, true
-from Rattle.chacha20.specs use block, encrypt
+from Rattle.chacha20.specs use block, encrypt, encrypt_length, encrypt_twice
 from Rattle.core.specs.Numbers.Bits use little_endian
-from Rattle.poly1305.specs use pad16, poly1305_mac
+from Rattle.poly1305.specs use pad16, poly1305_mac, poly1305_mac_length
 from native.List use get_elem?, length, take
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use refl, ◌≡◌
@@ -54,6 +54,18 @@ mac key nonce aad ciphertext = poly1305_mac (mac_data aad ciphertext) (otk key n
 -- A sealed message: the ciphertext, then the tag over it.
 abbrev pub sealed : (key nonce aad plaintext : List ℕ) → List ℕ
 sealed key nonce aad plaintext = crypt key nonce plaintext ++ mac key nonce aad (crypt key nonce plaintext)
+
+-- What a record layer needs of this AEAD, as theorems about the definitions above (they are proved from ChaCha20 and
+-- Poly1305 of the two crates under this one): encrypting twice under one key and nonce gives the message back
+-- (RFC 8439, 2.4: "decrypting is the same function"), encrypting keeps the length, and a tag is 16 bytes.
+pub crypt_involutive : (key nonce plain : List ℕ) → crypt key nonce (crypt key nonce plain) ≡ plain
+crypt_involutive key nonce plain = encrypt_twice key 1 nonce plain
+
+pub crypt_length : (key nonce plain : List ℕ) → length (crypt key nonce plain) ≡ length plain
+crypt_length key nonce plain = encrypt_length key 1 nonce plain
+
+pub mac_length : (key nonce aad ciphertext : List ℕ) → length (mac key nonce aad ciphertext) ≡ 16
+mac_length key nonce aad ciphertext = poly1305_mac_length (mac_data aad ciphertext) (otk key nonce)
 
 -- RFC 8439, section 2.8.2: the example of the AEAD, key 80 81 ... 9f. It pins `otk` (the ChaCha20 block at counter 0),
 -- the counter 1 of the data, the zeros and the two length words of `mac_data`: the kernel computes the published

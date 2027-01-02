@@ -450,6 +450,8 @@ impl Flow {
         }
     }
 
+    /// Marks every `Value::Move` in `values` as may-be-empty, since it moves out of its place.
+    /// Other values move nothing.
     fn take_all(&mut self, values: &[Value])
         ensures { self.new ≡ self.old }
     {
@@ -472,6 +474,8 @@ impl Flow {
         }
     }
 
+    /// Marks the whole of each piece whose part is `Empty` as may-be-empty: a whole is
+    /// incomplete until every piece of it is back.
     #[inline]
     fn empty_incomplete_wholes(&mut self)
         ensures { self.new ≡ self.old }
@@ -484,6 +488,8 @@ impl Flow {
         }
     }
 
+    /// Sets the state bits for every part that is filled and emptied with `place`, following
+    /// its `within` chain.
     #[inline]
     fn set(&mut self, place: Place, bits: u64)
         ensures { self.new ≡ self.old }
@@ -496,6 +502,7 @@ impl Flow {
         }
     }
 
+    /// The parts a statement about `place` affects, or `UNAFFECTED` when none were recorded.
     #[inline]
     fn of(&self, place: Place) -> Affected
         ensures within { past result.within ≤ self.now.within }
@@ -507,6 +514,8 @@ impl Flow {
             .unwrap_or(UNAFFECTED)
     }
 
+    /// Records a drop for each part released with `whole` that is not `Empty`, flagging it when
+    /// its fullness is `Either`, and marks every such part, empty or not, as may-be-empty.
     fn release(&mut self, position: usize, span: Span, whole: Place)
         ensures { self.new ≡ self.old }
     {
@@ -526,6 +535,8 @@ impl Flow {
         }
     }
 
+    /// Records, for each live value at an `await`, whether it may be dropped there: the
+    /// fullness of a `Value::Copy` variable, or `Full` for any other value.
     fn suspend(&mut self, parts: &[Place], live: &[Value])
         ensures { self.new ≡ self.old }
     {
@@ -562,6 +573,11 @@ impl Flow {
         number
     }
 
+    /// Opens an opener statement and returns its handle, or `None` for any other statement.
+    /// A branch and a switch start a choice from the current state; after a switch nothing is
+    /// reached until its first arm begins. An `await` suspends the live values, empties its
+    /// future, writes its destination, and saves the state after it while restoring the state
+    /// before it.
     #[inline(always)]
     fn open(&mut self, draft: &Draft, parts: &[Place], op: Op) -> Option<Open>
         requires { HasOp draft.now op }
@@ -596,12 +612,16 @@ impl Flow {
         })
     }
 
+    /// Starts a new choice whose arms all begin in `start`, swapping the choice around it aside
+    /// until it closes.
     fn open_choice(&mut self, start: State) -> Open
         ensures { self.new ≡ self.old }
     {
         Open::Choice(replace(&mut self.arms, Arms::starting_in(start)))
     }
 
+    /// Ends the current arm of a choice: joins its state into what earlier arms brought to the
+    /// end, and restarts from the state each arm begins in.
     fn next_arm(&mut self)
         ensures { self.new ≡ self.old }
     {
@@ -610,6 +630,10 @@ impl Flow {
         self.state.join(&self.arms.start);
     }
 
+    /// Closes the statement `it` opened, joining back any exits to its level. A choice joins in
+    /// what its earlier arms brought to the end and restores the arms around it, a loop merges
+    /// into its top and clears, and an `await` restores the state saved after it; a block needs
+    /// nothing more.
     fn close(&mut self, level: Level, it: Open)
         ensures { self.new ≡ self.old }
     {

@@ -5,7 +5,7 @@
 //! Object types are opaque. The signatures follow the corresponding installed headers, including
 //! gboolean and the C enums (c_int), guint (c_uint), gssize (isize) and gint64 (i64).
 
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
 use std::mem::transmute;
 use std::sync::OnceLock;
 
@@ -17,8 +17,16 @@ pub(super) type Ptr = *mut c_void;
 pub(super) struct Rectangle {
     pub(super) x: c_int,
     pub(super) y: c_int,
-    _width: c_int,
-    _height: c_int,
+    pub(super) width: c_int,
+    pub(super) height: c_int,
+}
+
+/// Matches GDK's keymap entry for a hardware key, group and shift level.
+#[repr(C)]
+pub(super) struct KeymapKey {
+    pub(super) keycode: c_uint,
+    pub(super) group: c_int,
+    pub(super) level: c_int,
 }
 
 type Destroy = unsafe extern "C" fn(Ptr);
@@ -26,6 +34,8 @@ type ClosureNotify = unsafe extern "C" fn(Ptr, Ptr);
 type AsyncReady = unsafe extern "C" fn(Ptr, Ptr, Ptr);
 type SchemeRequest = unsafe extern "C" fn(Ptr, Ptr);
 type Source = unsafe extern "C" fn(Ptr) -> c_int;
+/// Matches the GLib callback for a ready or failed file descriptor.
+type FdSource = unsafe extern "C" fn(c_int, c_int, Ptr) -> c_int;
 pub(super) type Callback = unsafe extern "C" fn();
 
 unsafe extern "C" {
@@ -38,6 +48,32 @@ unsafe extern "C" {
 
 const RTLD_NOW: c_int = 2; // RTLD_LOCAL is zero on Linux.
 
+/// Keeps a shared library loaded while its native function pointers are in use.
+pub(super) struct Library(Ptr);
+
+impl Library {
+    /// Loads a shared library for immediate symbol resolution.
+    pub(super) fn open(name: &CStr) -> Option<Self> {
+        // SAFETY: the soname is NUL-terminated and these are valid dlopen flags.
+        let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
+        (!handle.is_null()).then(|| Self(handle))
+    }
+
+    /// Finds the address of a named symbol in the loaded library.
+    pub(super) fn symbol(&self, name: &CStr) -> Option<Ptr> {
+        // SAFETY: this handle is live and the symbol name is NUL-terminated.
+        let address = unsafe { dlsym(self.0, name.as_ptr()) };
+        (!address.is_null()).then_some(address)
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: this is the reference from one successful dlopen.
+        unsafe { dlclose(self.0) };
+    }
+}
+
 pub(super) fn is_main_thread() -> bool {
     // SAFETY: these libc calls take no arguments and have no caller preconditions.
     unsafe { gettid() == getpid() }
@@ -47,6 +83,15 @@ macro_rules! api {
     ($($name:ident: $symbol:literal ($($arg:ty),*) -> $out:ty;)*) => {
         pub(super) struct Api {
             $(pub(super) $name: unsafe extern "C" fn($($arg),*) -> $out,)*
+        }
+
+        #[cfg(test)]
+        impl Api {
+            /// Supplies inert GTK callbacks so tests can replace only the calls they record.
+            pub(super) fn stub() -> Self {
+                $(unsafe extern "C" fn $name($(_: $arg),*) -> $out { Default::default() })*
+                Self { $($name,)* }
+            }
         }
 
         fn load(handle: Ptr) -> Option<Api> {
@@ -74,6 +119,8 @@ api! {
     loop_run: c"g_main_loop_run" (Ptr) -> ();
     loop_quit: c"g_main_loop_quit" (Ptr) -> ();
     loop_unref: c"g_main_loop_unref" (Ptr) -> ();
+    iterate: c"g_main_context_iteration" (Ptr, c_int) -> c_int;
+    offscreen_window: c"gtk_offscreen_window_new" () -> Ptr;
     window_new: c"gtk_window_new" (c_int) -> Ptr;
     window_title: c"gtk_window_set_title" (Ptr, *const c_char) -> ();
     window_size: c"gtk_window_set_default_size" (Ptr, c_int, c_int) -> ();
@@ -93,7 +140,11 @@ api! {
     widget_minimum: c"gtk_widget_set_size_request" (Ptr, c_int, c_int) -> ();
     widget_width: c"gtk_widget_get_allocated_width" (Ptr) -> c_int;
     widget_height: c"gtk_widget_get_allocated_height" (Ptr) -> c_int;
+    widget_window: c"gtk_widget_get_window" (Ptr) -> Ptr;
+    translate: c"gtk_widget_translate_coordinates" (Ptr, Ptr, c_int, c_int, *mut c_int, *mut c_int) -> c_int;
     display: c"gdk_display_get_default" () -> Ptr;
+    display_name: c"gdk_display_get_name" (Ptr) -> *const c_char;
+    root_window: c"gdk_get_default_root_window" () -> Ptr;
     primary_monitor: c"gdk_display_get_primary_monitor" (Ptr) -> Ptr;
     monitor_geometry: c"gdk_monitor_get_geometry" (Ptr, *mut Rectangle) -> ();
     type_from_name: c"g_type_from_name" (*const c_char) -> usize;
@@ -106,9 +157,75 @@ api! {
     sandbox_set: c"webkit_web_context_set_sandbox_enabled" (Ptr, c_int) -> ();
     sandbox_get: c"webkit_web_context_get_sandbox_enabled" (Ptr) -> c_int;
     register_scheme: c"webkit_web_context_register_uri_scheme" (Ptr, *const c_char, SchemeRequest, Ptr, Option<Destroy>) -> ();
+    scheme_manager: c"webkit_web_context_get_security_manager" (Ptr) -> Ptr;
+    scheme_secure: c"webkit_security_manager_register_uri_scheme_as_secure" (Ptr, *const c_char) -> ();
+    box_new: c"gtk_box_new" (c_int, c_int) -> Ptr;
+    box_pack: c"gtk_box_pack_start" (Ptr, Ptr, c_int, c_int, c_uint) -> ();
+    box_reorder: c"gtk_box_reorder_child" (Ptr, Ptr, c_int) -> ();
+    preferred_height: c"gtk_widget_get_preferred_height" (Ptr, *mut c_int, *mut c_int) -> ();
+    ref_sink: c"g_object_ref_sink" (Ptr) -> Ptr;
+    menu_bar: c"gtk_menu_bar_new" () -> Ptr;
+    menu_new: c"gtk_menu_new" () -> Ptr;
+    menu_item: c"gtk_menu_item_new_with_label" (*const c_char) -> Ptr;
+    menu_check: c"gtk_check_menu_item_new_with_label" (*const c_char) -> Ptr;
+    check_set: c"gtk_check_menu_item_set_active" (Ptr, c_int) -> ();
+    menu_separator: c"gtk_separator_menu_item_new" () -> Ptr;
+    menu_append: c"gtk_menu_shell_append" (Ptr, Ptr) -> ();
+    menu_submenu: c"gtk_menu_item_set_submenu" (Ptr, Ptr) -> ();
+    menu_sensitive: c"gtk_widget_set_sensitive" (Ptr, c_int) -> ();
+    menu_activate: c"gtk_menu_item_activate" (Ptr) -> ();
+    menu_popup: c"gtk_menu_popup_at_pointer" (Ptr, Ptr) -> ();
+    menu_popup_at_rect: c"gtk_menu_popup_at_rect" (Ptr, Ptr, *const Rectangle, c_int, c_int, Ptr) -> ();
+    accel_group: c"gtk_accel_group_new" () -> Ptr;
+    accel_attach: c"gtk_window_add_accel_group" (Ptr, Ptr) -> ();
+    accelerator: c"gtk_widget_add_accelerator" (Ptr, *const c_char, Ptr, c_uint, c_int, c_int) -> ();
+    unicode_key: c"gdk_unicode_to_keyval" (c_uint) -> c_uint;
+    keymap: c"gdk_keymap_get_for_display" (Ptr) -> Ptr;
+    keymap_modifiers: c"gdk_keymap_map_virtual_modifiers" (Ptr, *mut c_uint) -> c_int;
+    keymap_entries: c"gdk_keymap_get_entries_for_keyval" (Ptr, c_uint, *mut *mut KeymapKey, *mut c_int) -> c_int;
+    event_type: c"gdk_event_get_event_type" (Ptr) -> c_int;
+    event_window: c"gdk_event_get_window" (Ptr) -> Ptr;
+    event_new: c"gdk_event_new" (c_int) -> Ptr;
+    event_device: c"gdk_event_set_device" (Ptr, Ptr) -> ();
+    seat: c"gdk_display_get_default_seat" (Ptr) -> Ptr;
+    seat_pointer: c"gdk_seat_get_pointer" (Ptr) -> Ptr;
+    seat_keyboard: c"gdk_seat_get_keyboard" (Ptr) -> Ptr;
+    widget_event: c"gtk_widget_event" (Ptr, Ptr) -> c_int;
+    widget_focus: c"gtk_widget_grab_focus" (Ptr) -> ();
+    send_focus: c"gtk_widget_send_focus_change" (Ptr, Ptr) -> c_int;
+    now: c"g_get_monotonic_time" () -> i64;
+    duplicate: c"g_strdup" (*const c_char) -> *mut c_char;
+    object_ref: c"g_object_ref" (Ptr) -> Ptr;
+    event_copy: c"gdk_event_copy" (Ptr) -> Ptr;
+    event_free: c"gdk_event_free" (Ptr) -> ();
+    signal_block: c"g_signal_handler_block" (Ptr, c_ulong) -> ();
+    signal_unblock: c"g_signal_handler_unblock" (Ptr, c_ulong) -> ();
+    edit: c"webkit_web_view_execute_editing_command" (Ptr, *const c_char) -> ();
+
     view_new: c"webkit_web_view_new_with_context" (Ptr) -> Ptr;
+    view_uri: c"webkit_web_view_get_uri" (Ptr) -> *const c_char;
+    view_settings: c"webkit_web_view_get_settings" (Ptr) -> Ptr;
+    media_stream: c"webkit_settings_set_enable_media_stream" (Ptr, c_int) -> ();
+    user_media_type: c"webkit_user_media_permission_request_get_type" () -> usize;
+    media_camera: c"webkit_user_media_permission_is_for_video_device" (Ptr) -> c_int;
+    media_microphone: c"webkit_user_media_permission_is_for_audio_device" (Ptr) -> c_int;
+    media_display: c"webkit_user_media_permission_is_for_display_device" (Ptr) -> c_int;
+    permission_allow: c"webkit_permission_request_allow" (Ptr) -> ();
+    permission_deny: c"webkit_permission_request_deny" (Ptr) -> ();
     load_uri: c"webkit_web_view_load_uri" (Ptr, *const c_char) -> ();
     zoom: c"webkit_web_view_set_zoom_level" (Ptr, f64) -> ();
+    snapshot: c"webkit_web_view_get_snapshot" (Ptr, c_int, c_int, Ptr, Option<AsyncReady>, Ptr) -> ();
+    snapshot_finish: c"webkit_web_view_get_snapshot_finish" (Ptr, Ptr, *mut Ptr) -> Ptr;
+    cancel_new: c"g_cancellable_new" () -> Ptr;
+    cancel: c"g_cancellable_cancel" (Ptr) -> ();
+    image_for_data: c"cairo_image_surface_create_for_data" (*mut u8, c_int, c_int, c_int, c_int) -> Ptr;
+    surface_destroy: c"cairo_surface_destroy" (Ptr) -> ();
+    surface_flush: c"cairo_surface_flush" (Ptr) -> ();
+    drawing_new: c"cairo_create" (Ptr) -> Ptr;
+    drawing_source: c"cairo_set_source_surface" (Ptr, Ptr, f64, f64) -> ();
+    drawing_paint: c"cairo_paint" (Ptr) -> ();
+    drawing_status: c"cairo_status" (Ptr) -> c_int;
+    drawing_destroy: c"cairo_destroy" (Ptr) -> ();
     evaluate: c"webkit_web_view_evaluate_javascript" (Ptr, *const c_char, isize, *const c_char, *const c_char, Ptr, Option<AsyncReady>, Ptr) -> ();
     user_content: c"webkit_web_view_get_user_content_manager" (Ptr) -> Ptr;
     user_scripts_clear: c"webkit_user_content_manager_remove_all_scripts" (Ptr) -> ();
@@ -142,9 +259,26 @@ api! {
     policy_ignore: c"webkit_policy_decision_ignore" (Ptr) -> ();
     launch_uri: c"g_app_info_launch_default_for_uri_async" (*const c_char, Ptr, Ptr, Option<AsyncReady>, Ptr) -> ();
 
+    chooser_new: c"gtk_file_chooser_native_new" (*const c_char, Ptr, c_int, *const c_char, *const c_char) -> Ptr;
+    chooser_multiple: c"gtk_file_chooser_set_select_multiple" (Ptr, c_int) -> ();
+    chooser_confirm: c"gtk_file_chooser_set_do_overwrite_confirmation" (Ptr, c_int) -> ();
+    chooser_name: c"gtk_file_chooser_set_current_name" (Ptr, *const c_char) -> ();
+    chooser_filenames: c"gtk_file_chooser_get_filenames" (Ptr) -> Ptr;
+    chooser_filter: c"gtk_file_chooser_add_filter" (Ptr, Ptr) -> ();
+    filter_new: c"gtk_file_filter_new" () -> Ptr;
+    filter_pattern: c"gtk_file_filter_add_pattern" (Ptr, *const c_char) -> ();
+    dialog_modal: c"gtk_native_dialog_set_modal" (Ptr, c_int) -> ();
+    dialog_show: c"gtk_native_dialog_show" (Ptr) -> ();
+    dialog_destroy: c"gtk_native_dialog_destroy" (Ptr) -> ();
+    list_free: c"g_slist_free_full" (Ptr, Destroy) -> ();
+    free: c"g_free" (Ptr) -> ();
+
     unref: c"g_object_unref" (Ptr) -> ();
     connect: c"g_signal_connect_data" (Ptr, *const c_char, Callback, Ptr, Option<ClosureNotify>, c_int) -> c_ulong;
+    disconnect: c"g_signal_handler_disconnect" (Ptr, c_ulong) -> ();
     idle_add: c"g_idle_add_full" (c_int, Source, Ptr, Option<Destroy>) -> c_uint;
+    seconds_add: c"g_timeout_add_seconds_full" (c_int, c_uint, Source, Ptr, Option<Destroy>) -> c_uint;
+    fd_add: c"g_unix_fd_add_full" (c_int, c_int, c_int, FdSource, Ptr, Option<Destroy>) -> c_uint;
     source_remove: c"g_source_remove" (c_uint) -> c_int;
 }
 

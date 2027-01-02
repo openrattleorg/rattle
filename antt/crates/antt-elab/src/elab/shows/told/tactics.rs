@@ -573,8 +573,8 @@ impl<'x, 't, 'a, 'g, 'v> Maker<'x, 't, 'a, 'g, 'v> {
 }
 
 fn not_taken(refusal: &ElabError) -> Option<matter::Added> {
-    use grind::told::Finding::{CountMet, NotLookedInto};
-    let (CountMet { not_taken, .. } | NotLookedInto { not_taken, .. }) =
+    // (one that met a count names them itself)
+    let grind::told::Finding::NotLookedInto { not_taken, .. } =
         refusal.message.matter()?.by_a_tactic()?.as_a()?
     else {
         return None;

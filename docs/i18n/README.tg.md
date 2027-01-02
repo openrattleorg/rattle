@@ -53,7 +53,7 @@ Open Rattle fork-и кушодаасоси ҷамъиятии Rattle аст, з�
 
 - **Код:** [`rattle/`](../../rattle/README.md) забон, компилятор ва standard library-ро дар бар мегирад; [`antt/`](../../antt/README.md) proof checker аст; [`stack/`](../../stack/README.md) stack-и барномаи веб. Индекси crate-и он нишон медиҳад, ки ҳар crate чӣ мекунад ва ба чӣ вобаста аст.
 - **Ҳуҷҷатҳо:** [дастури забон](../../rattle/docs/GUIDE.md) зери `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) дар реша қолабҳои YAML-и лоиҳаро нигоҳ медорад; [`stack/docs/`](../../stack/docs/README.md) абзорест, ки саҳифаҳои API месозад.
-- **Ҳолат:** барои донистани он чи ҳоло кор мекунад, аз [индекси crate](../../stack/README.md) ё [дастгирии платформаҳо](../../README.md#platform-support) оғоз кунед. [PLAN](../../PLAN.yaml) ҳадафҳои ҷориро, [TODO](../../TODO.yaml) вазифаҳои мушаххаси кушодаро, [ROADMAP](../../ROADMAP.yaml) бошад ҳадафҳои дарозмуддати платформаҳоро номбар мекунад.
+- **Ҳолат:** барои донистани он чи ҳоло кор мекунад, аз [индекси crate](../../stack/README.md) ё [дастгирии платформаҳо](../STATUS.md#platform-support) оғоз кунед. [PLAN](../../PLAN.yaml) ҳадафҳои ҷориро, [TODO](../../TODO.yaml) вазифаҳои мушаххаси кушодаро, [ROADMAP](../../ROADMAP.yaml) бошад ҳадафҳои дарозмуддати платформаҳоро номбар мекунад.
 
 ## Дар даҳ дақиқа санҷед
 
@@ -1218,7 +1218,7 @@ TPU, Trainium ва Inferentia маҷмӯи дастурҳоро нашр нам�
 | Mac | AnTT дар Apple silicon сохта ва кэш мешавад: [чӣ гуна](../../antt/docs/building-on-macos.md) | Не |
 | Далелҳо ва мисолҳо | Барномаҳои нави санҷидашуда дар [мисолҳо](../../rattle/examples) | Ҳа |
 | Компилятор ва китобхона | Диагностика, функсияҳои китобхона бо шартнома | Ҳа |
-| Тадқиқот | [Саволҳои кушода](../../README.md#open-questions) дар поён | Аввал issue кушоед |
+| Тадқиқот | [Саволҳои кушода](../ABOUT.md#open-questions) дар поён | Аввал issue кушоед |
 
 Дар Mac аз [AnTT](../../antt/docs/building-on-macos.md) оғоз кунед: он дар зери даҳ дақиқа сохта мешавад. Компилятори пурраи Rattle дар x86-64 Linux сохта мешавад ва соатҳо мегирад; дар Mac VM-и x86-64 Linux мешавад. Ҳадаф Linux, macOS, Windows, iOS, Android, веб, ARM64, RISC-V ва GPU аст. [Нақшаи роҳ](../../ROADMAP.yaml) барои ҳар яке tracking issue дорад.
 

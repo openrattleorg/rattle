@@ -1,5 +1,7 @@
 """Tests for tools/check.py: it runs what the required CI jobs run."""
+import contextlib
 import importlib.util
+import io
 import re
 import shlex
 import subprocess
@@ -9,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import pr_box
+from stack_scope import EXTERNAL_INPUTS
 from test_ci_queue import jobs, workflow_texts
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -133,6 +136,25 @@ class SameAsCi(unittest.TestCase):
         for folder in folders:
             self.assertIn((".", ["python3", "-m", "unittest", "discover", "-s", folder]), Ci(["stack/test.sh"]).commands("stack"))
 
+    def test_external_stack_inputs_select_the_same_crates_here_and_in_ci(self):
+        for target, crate in EXTERNAL_INPUTS.items():
+            with self.subTest(target=target):
+                expected = Ci([f"stack/{crate}/src/lib.rt"]).outputs["stack_crates"].split()
+                self.assertIn(crate, expected)
+                command = ["stack/test.sh", *expected]
+                self.assertIn((".", command), Ci([target]).commands("stack-rattle"))
+                steps = C.steps_for([target], "BASE", "UP")
+                self.assertIn(("stack-rattle", command), [(step.job, plain(step.cmd)) for step in steps])
+
+    def test_another_emitted_ptx_does_not_select_stack(self):
+        target = next(path for path, folder in EXTERNAL_INPUTS.items() if folder == "gpu")
+        files = [Path(target).with_name("group.ptx").as_posix()]
+        ci = Ci(files)
+        self.assertEqual(ci.outputs["stack"], "false")
+        self.assertEqual(ci.outputs["stack_crates"], "")
+        self.assertEqual(ci.commands("stack-rattle"), [])
+        self.assertFalse(any(step.job == "stack-rattle" for step in C.steps_for(files, "BASE", "UP")))
+
     def test_stack_node_tests_run_here_and_in_ci(self):
         command = ["node", "--test", "stack/*/test_*.mjs"]
         # With no file to run, node ends green.
@@ -165,13 +187,58 @@ class SameAsCi(unittest.TestCase):
             self.assertEqual([step[-2:] for step in steps], [wanted.split()] if wanted else [])
 
 
+class ShellSyntax(unittest.TestCase):
+    """check_shell_syntax: each tracked script is read by the shell that its first line names."""
+
+    def said(self, **files):
+        """The exit code and the errors for a repository with these files; `__` in a name is a dot."""
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            for file, text in files.items():
+                (root / file.replace("__", ".")).write_text(text, encoding="utf-8")
+            subprocess.run(["git", "add", "--all"], cwd=root, check=True)
+            (root / "untracked").write_text("#!/bin/bash\n)\n", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                return C.check_shell_syntax(root), errors.getvalue()
+
+    def test_good_scripts_pass_and_other_files_are_not_read(self):
+        self.assertEqual(self.said(a__sh="values=(ok)\n", runner="#!/usr/bin/env bash\nvalues=(ok)\n", notes="if (\n"), (0, ""))
+
+    def test_a_broken_script_is_named_with_its_line(self):
+        code, errors = self.said(good="#!/bin/sh\ntrue\n", bad__sh="true\nif true; then\n)\n", runner="#!/bin/bash\n)\n")
+        self.assertEqual(code, 1)
+        self.assertRegex(errors, r"bad\.sh: line 3:")
+        self.assertRegex(errors, r"runner: line 2:")
+        self.assertNotIn("good", errors)
+
+    def test_every_way_to_name_the_shell_counts(self):
+        for first in ("/bin/sh", "/usr/bin/sh", "/usr/bin/bash", " /usr/local/bin/bash -e", "/usr/bin/env -S bash -e", "/usr/bin/env -Sbash"):
+            with self.subTest(first):
+                code, errors = self.said(runner=f"#!{first}\n)\n")
+                self.assertEqual(code, 1)
+                self.assertIn("runner: ", errors)
+        self.assertEqual(self.said(a__sh="true\n", other="#!/usr/bin/env -S python3 -I\n)\n", fish="#!/usr/bin/fish\n)\n"), (0, ""))
+
+    def test_list_names_the_check_and_runs_nothing(self):
+        with mock.patch.object(C, "check_shell_syntax") as check, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(C.main(["--shell-syntax", "--list"]), 0)
+        check.assert_not_called()
+        self.assertEqual(out.getvalue(), "shell syntax\n")
+
+    def test_no_script_at_all_fails(self):
+        self.assertEqual(self.said(notes="text\n")[0], 1)
+
+
 class Scope(unittest.TestCase):
     def names(self, *files, **kw):
         return [s.name for s in C.steps_for(list(files), "BASE", "UP", **kw)]
 
     def test_a_docs_change_runs_only_the_repo_checks(self):
-        self.assertEqual(self.names("docs/a.md"), [s.name for s in C.repo_steps("BASE", "UP", ["docs/a.md"])])
-        self.assertNotIn("planted CI bugs are caught", self.names("docs/a.md"))
+        names = self.names("docs/a.md")
+        self.assertEqual(names, [s.name for s in C.repo_steps("BASE", "UP", ["docs/a.md"])])
+        self.assertIn("shell syntax", names)
+        self.assertNotIn("planted CI bugs are caught", names)
         self.assertIn("planted CI bugs are caught", self.names(".github/scripts/plan.py"))
 
     def test_antt_and_stack_changes_add_their_own(self):

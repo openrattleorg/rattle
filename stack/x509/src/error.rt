@@ -37,7 +37,8 @@ pub enum Error {
     BadString,
     /// A version that is not v1 or v3, or a v1 that was written out.
     BadVersion,
-    /// A serial number that is negative, not minimal or longer than 20 bytes.
+    /// A serial number that is negative, not minimal or longer than 20 bytes. From the
+    /// verifier also zero, in the server's certificate.
     BadSerial,
     /// A Name that is empty where it may not be, or built wrongly.
     BadName,
@@ -80,7 +81,7 @@ impl Error {
             Error::BadTime => "a time that is not in the form of RFC 5280 section 4.1.2.5",
             Error::BadString => "a string that does not fit its type",
             Error::BadVersion => "a version other than v1 or v3, or a written-out v1",
-            Error::BadSerial => "a serial number that is negative, padded or over 20 bytes",
+            Error::BadSerial => "a serial number that is negative, padded or over 20 bytes, or zero in a server certificate",
             Error::BadName => "a Name that is built wrongly",
             Error::BadAlgorithm => "an AlgorithmIdentifier with parameters that its algorithm does not allow",
             Error::AlgorithmMismatch => "the two signature algorithms of the certificate differ",

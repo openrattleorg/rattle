@@ -4,8 +4,9 @@
 """The read-only bot of the package index (step 4 of rfcs/0554-package-index.md).
 
 It runs in the index repository (`openrattleorg/crates-index`), from a workflow that checks this repository out at a
-pinned commit. It reads every open pull request of the index as git data, asks `crate_index.py` (V1 to V3) whether
-the change may merge, and writes the verdict as a comment. It merges nothing: maintainers merge by hand.
+pinned commit. It reads every open pull request of the index as git data, asks `crate_index.py` (V1 to V3, and V4 to V6
+for the archive of a new version) whether the change may merge, and writes the verdict as a comment. It merges nothing:
+maintainers merge by hand.
 
   crate_index_bot.py validate --repo OWNER/NAME --index CHECKOUT [--max-prs N] [--deadline SECONDS] [--now ISO]
       Job 1, with a read-only token. CHECKOUT is a clone of the index at `main`, with its whole history. It reads the
@@ -14,13 +15,16 @@ the change may merge, and writes the verdict as a comment. It merges nothing: ma
       are read by the next run. For each it fetches `refs/pull/N/head`, checks that this is the commit the API named,
       merges it into `main` in memory (`git merge-tree`, so the change is the pull request's own and a branch that fell
       behind does not look like a change of other files), writes both trees as plain folders, and runs the validator
-      on them. It prints the verdicts as one JSON line, `verdicts=...`, and `errors=N` to the file named by
+      on them. If V1 to V3 pass and the change adds a version, the validator downloads its archive and checks it (V4 to
+      V6): once for each commit, and at most MOST_DOWNLOADS times a day for each account. The comments of job 2 hold which
+      archives were read, and with what result. It prints the verdicts as one JSON line, `verdicts=...`, and `errors=N` to the file named by
       $GITHUB_OUTPUT (and to stdout when that is not set). It also runs the validator's `lint` on `main`.
       A pull request is never an error of the run for what it contains: a name that cannot be a file, a file where
       main has a folder, a link or a submodule are verdicts. An error is a failure of the runner or of GitHub.
   crate_index_bot.py comment --repo OWNER/NAME [--dry-run]
       Job 2, with the token that may comment. It reads the verdicts from $CARGO_RATTLE_VERDICTS, checks their shape (they
-      come from a job that read a stranger's files), and posts or updates one comment per pull request.
+      come from a job that read a stranger's files), and posts or updates one comment per pull request. A download is
+      written down even if the pull request got a new commit or was closed meanwhile, so that it counts.
 
 It never checks a pull request out, never runs, builds or imports a file from one, and never gives the validator or git
 the token. Text that came from a pull request is shown only inside a fenced code block, as printable ASCII with the
@@ -28,6 +32,7 @@ backtick and the at sign replaced, so that it cannot close the block, make a lin
 only. Python 3.13 and 3.14.
 """
 import argparse
+import base64
 import datetime
 import errno
 import json
@@ -52,20 +57,24 @@ MOST_DETAIL = 400  # characters of a reason in a comment
 MOST_VERDICTS = 50
 MOST_JSON = 1 << 20  # job outputs may not be larger
 NEW_NAMES_WINDOW = datetime.timedelta(hours=24)
+MOST_DOWNLOADS = 10  # archives that one account may make the bot download in DOWNLOADS_WINDOW (RFC, V4)
+DOWNLOADS_WINDOW = datetime.timedelta(hours=24)
 MOST_PAGES = 5  # pages of 100 that are read when counting the last 24 hours
 GIT_TIMEOUT = 300
 VALIDATOR_TIMEOUT = 300
 STATUS_OF_EXIT = {0: "ok", 1: "refuse", 2: "hold"}
-RULES = {"V1", "V2", "V3", "V4", "bot"}
+RULES = {"V1", "V2", "V3", "V4", "V5", "V6", "bot"}
 MOST_PART = 255  # bytes of one name in a path: what a file system takes
 MOST_PATH = 1000  # bytes of a whole path, with a margin below the 4096 of Linux
 # errors of the file system that a pull request causes by what it contains, not a fault of the runner
 PATH_ERRORS = {errno.ENAMETOOLONG, errno.ENOTDIR, errno.EISDIR, errno.EEXIST, errno.EINVAL, errno.ELOOP,
                errno.ENOTEMPTY}
-# What the bot does not check yet. When V4 to V7 land and the pinned validator runs them, this text goes.
-UNCHECKED = "the download, the hash and the size of the archive, the zip and its manifest (V4 to V7)"
+# What the bot does not check yet. When V7 lands, this text goes.
+UNCHECKED = "whether Bazel accepts the package (V7)"
 
 _SHA = re.compile(r"[0-9a-f]{40}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 _CODE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 _NEW_FILE = re.compile(r"packages/[a-z0-9]{2}/[a-z][a-z0-9]*\.json")
@@ -200,6 +209,75 @@ def approvals(repo, number, head):
         if review.get("commit_id") == head and review.get("user"):
             latest[review["user"]["id"]] = (review.get("state"), review["user"].get("login", ""))
     return sorted((ident, login) for ident, (state, login) in latest.items() if state == "APPROVED")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The archives that were read. The bot keeps no state but its own comments, so the comment on a pull request holds them, in
+# a line that people don't see: a list of `Reading`s as JSON, in base64, whose letters can't end the line's `<!-- -->`. It
+# is the comment's second line, above everything that a stranger may have written.
+
+READINGS = "<!-- crate-index-bot archives v1 "
+_READINGS = re.compile(re.escape(READINGS) + r"([A-Za-z0-9+/=]*) -->")
+READING_KEYS = ["at", "code", "detail", "head", "rule", "sha256", "status"]
+
+
+def reading_of(item):
+    """What the comment keeps of a verdict for which an archive was asked for."""
+    return dict(item["archive"], **{key: item[key] for key in ("head", "status", "code", "rule", "detail")})
+
+
+def is_reading(value):
+    return (type(value) is dict and sorted(value) == READING_KEYS and all(type(value[key]) is str for key in READING_KEYS if key != "sha256")
+            and _is_archive({"at": value["at"], "sha256": value["sha256"]}) and _SHA.fullmatch(value["head"]) is not None
+            and value["status"] in ("ok", "refuse", "hold") and value["rule"] in RULES | {""}
+            and (not value["code"] or _CODE.fullmatch(value["code"]) is not None))
+
+
+def _is_archive(value):
+    """The `archive` of a verdict: when the bot asked for it, and the SHA-256 of what came (None if nothing did)."""
+    return (type(value) is dict and sorted(value) == ["at", "sha256"] and type(value["at"]) is str
+            and _TIME.fullmatch(value["at"]) is not None
+            and (value["sha256"] is None or type(value["sha256"]) is str and _SHA256.fullmatch(value["sha256"]) is not None))
+
+
+def readings_in(comment):
+    """The readings that this bot's comment holds, the oldest first; none if there is no comment or no such line. Only its
+    second line is looked at: the reason further down quotes a stranger. A line that isn't the bot's own form is a
+    PullProblem: a count that can't be read must not be taken for zero."""
+    line = (comment["body"].splitlines()[1:2] or [""])[0] if comment else ""
+    if not line.startswith(READINGS):
+        return []
+    found = _READINGS.fullmatch(line)
+    if found is None:
+        raise PullProblem("the list of archives in the bot's own comment cannot be read")
+    try:
+        readings = json.loads(base64.b64decode(found.group(1), validate=True).decode("ascii"))
+    except ValueError:
+        readings = None
+    if type(readings) is not list or not all(is_reading(it) for it in readings):
+        raise PullProblem("the list of archives in the bot's own comment cannot be read")
+    return readings
+
+
+def readings_line(readings):
+    text = json.dumps(readings, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    return "%s%s -->" % (READINGS, base64.b64encode(text.encode("ascii")).decode("ascii"))
+
+
+def recent_downloads(repo, user_id, now):
+    """How many archives the bot asked for in the 24 hours before `now` for the pull requests of this account. GitHub's
+    `updated_at` need not follow an edit of a comment, so every open one is read, however old. Nothing is asked for once
+    a pull request is closed, and closing updates it: the closed ones are read back for twice the time. A reading has
+    the time at which its run began, so it counts for as much longer as a run may take."""
+    cutoff = now - DOWNLOADS_WINDOW - datetime.timedelta(seconds=DEADLINE)
+    count = 0
+    for state in ("open", "closed"):
+        for pr in pages("repos/%s/pulls" % repo, state=state, sort="updated", direction="desc"):
+            if state == "closed" and parse_time(pr["updated_at"]) < now - 2 * DOWNLOADS_WINDOW:
+                break  # newest first: every later one is older
+            if pr["user"]["id"] == user_id:
+                count += sum(1 for it in readings_in(bot_comment(repo, pr["number"])) if parse_time(it["at"]) >= cutoff)
+    return count
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -415,8 +493,10 @@ def apply_changes(root, changes, blobs):
 # One pull request.
 
 
-def verdict(number, head, status, code, rule, detail):
-    return {"pr": number, "head": head, "status": status, "code": code, "rule": rule, "detail": ascii_text(detail)}
+def verdict(number, head, status, code, rule, detail, archive=None):
+    """`archive` is None unless the bot asked for the archive of this commit, in this run or an earlier one."""
+    return {"pr": number, "head": head, "status": status, "code": code, "rule": rule, "detail": ascii_text(detail),
+            "archive": archive}
 
 
 def scrubbed_env():
@@ -443,7 +523,53 @@ def run_validator(validator, args, timeout=VALIDATOR_TIMEOUT):
     return answer
 
 
-def check_pull(repo_dir, repo, pr, main_oid, main_tree, main_dir, blobs, validator, now, work, open_prs=()):
+def added_version(new_dir, changes):
+    """(name, the record's line) of the version that a change adds, or None if it adds none. The validator has said that
+    the change is good: it is one package file, and a version is always its last line."""
+    [(_, _, _, _, path)] = changes
+    with open(os.path.join(new_dir, *path.split("/")), "rb") as file:
+        last = file.read().splitlines(keepends=True)[-1]
+    if json.loads(last)["t"] != "version":
+        return None
+    return path.rsplit("/", 1)[1].removesuffix(".json"), last
+
+
+def check_archive(repo, pr, name, record, main_dir, validator, now, work, spent):
+    """V4 to V6 for the version that a pull request adds, whose V1 to V3 passed. An archive is asked for once for each
+    commit: a download that failed is the answer for it too, or the bot would ask the same server every ten minutes.
+    `spent` counts this run's downloads by account, which no comment holds yet."""
+    number, head, account = pr["number"], pr["head"]["sha"], pr["user"]["id"]
+    for it in readings_in(bot_comment(repo, number)):
+        if it["head"] == head:
+            return verdict(number, head, it["status"], it["code"], it["rule"], it["detail"], {"at": it["at"], "sha256": it["sha256"]})
+    if recent_downloads(repo, account, now) + spent.get(account, 0) >= MOST_DOWNLOADS:
+        return verdict(number, head, "hold", "download-rate", "V4",
+                       "the bot downloaded %d archives for this account in 24 hours, which is the most; it reads this one "
+                       "by itself when one of them is older than that" % MOST_DOWNLOADS)
+    spent[account] = spent.get(account, 0) + 1
+    archive = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "sha256": None}
+    path = os.path.join(work, "record-%d" % number)
+    with open(path, "wb") as file:
+        file.write(record)
+    try:
+        answer = run_validator(validator, ["archive", name, path, "--download", "--index", main_dir,
+                                           "--number", str(number), "--head", head])
+        code, rule, digest = answer.get("code", ""), answer.get("rule", ""), answer.get("archive_sha256")
+        if (answer.get("number"), answer.get("head")) != (number, head):
+            raise BotError("the validator's answer is about another commit")
+        if digest is not None and not (type(digest) is str and _SHA256.fullmatch(digest)):
+            raise BotError("the validator's answer has a hash of a form that is not known")
+        if answer["status"] == "ok" and digest != json.loads(record)["sha256"]:
+            raise BotError("the validator took an archive that has not the record's hash")
+        if answer["status"] != "ok" and (not _CODE.fullmatch(code) or rule not in RULES):
+            raise BotError("the validator's answer has a code or a rule of a form that is not known")
+    except BotError as error:  # the server was asked, so this counts, and the next run doesn't ask it again
+        log("pull request %d: the archive gave no verdict: %s" % (number, error))
+        return verdict(number, head, "hold", "archive-unread", "bot", "the archive gave no verdict: %s" % error, archive)
+    return verdict(number, head, answer["status"], code, rule, str(answer.get("detail", "")), dict(archive, sha256=digest))
+
+
+def check_pull(repo_dir, repo, pr, main_oid, main_tree, main_dir, blobs, validator, now, work, open_prs=(), spent=None):
     """The verdict (a dictionary) of one pull request, or a BotError."""
     number, head = pr["number"], pr["head"]["sha"]
     ref = "refs/crates/pr-%d" % number
@@ -495,7 +621,13 @@ def check_pull(repo_dir, repo, pr, main_oid, main_tree, main_dir, blobs, validat
     rule = answer.get("rule", "")
     if answer["status"] != "ok" and (not _CODE.fullmatch(code) or rule not in RULES):
         raise BotError("the validator's answer has a code or a rule of a form that is not known")
-    return verdict(number, head, answer["status"], code, rule, str(answer.get("detail", "")))
+    version = added_version(new_dir, changes) if answer["status"] == "ok" else None
+    if version is None:
+        return verdict(number, head, answer["status"], code, rule, str(answer.get("detail", "")))
+    try:
+        return check_archive(repo, pr, *version, main_dir, validator, now, work, {} if spent is None else spent)
+    except TooMany as error:
+        return verdict(number, head, "hold", "too-many-records", "bot", str(error))
 
 
 def cmd_validate(args):
@@ -508,7 +640,7 @@ def cmd_validate(args):
     git(repo_dir, "config", "fetch.fsckObjects", "true")
     main_oid = git(repo_dir, "rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
     main_tree = git(repo_dir, "rev-parse", "--verify", "HEAD^{tree}").stdout.decode().strip()
-    verdicts, errors = [], 0
+    verdicts, errors, spent = [], 0, {}
     work = tempfile.mkdtemp(prefix="crate-bot-")
     try:
         main_dir = os.path.join(work, "main")
@@ -553,7 +685,7 @@ def cmd_validate(args):
                     str(left["number"]) for left in todo[index:]))
                 break
             try:
-                found = check_pull(repo_dir, args.repo, pr, main_oid, main_tree, main_dir, blobs, validator, now, work, listed)
+                found = check_pull(repo_dir, args.repo, pr, main_oid, main_tree, main_dir, blobs, validator, now, work, listed, spent)
                 verdicts.append(found)
                 log("pull request %d (%s): %s %s" % (found["pr"], found["head"][:7], found["status"], found["code"]))
             except Moved as error:
@@ -611,7 +743,7 @@ def parse_verdicts(raw):
         raise BotError("the verdicts are not a short list")
     seen = set()
     for item in items:
-        if type(item) is not dict or sorted(item) != ["code", "detail", "head", "pr", "rule", "status"]:
+        if type(item) is not dict or sorted(item) != ["archive", "code", "detail", "head", "pr", "rule", "status"]:
             raise BotError("a verdict has other keys than it should")
         if type(item["pr"]) is not int or not 1 <= item["pr"] < 10 ** 9 or item["pr"] in seen:
             raise BotError("a verdict has a bad pull request number")
@@ -627,30 +759,36 @@ def parse_verdicts(raw):
             raise BotError("a verdict has a bad rule")
         if type(item["detail"]) is not str or len(item["detail"]) > 2000:
             raise BotError("a verdict has a bad reason")
+        if item["archive"] is not None and not _is_archive(item["archive"]):
+            raise BotError("a verdict has a bad archive")
     return items
 
 
-HEADLINE = {"ok": "passes V1 to V3, and the archive is not checked", "refuse": "is refused", "hold": "waits for a maintainer"}
+HEADLINE = {"ok": "passes V1 to V6, and V7 is not checked", "refuse": "is refused", "hold": "waits for a maintainer"}
+NO_ARCHIVE = "passes V1 to V3, and adds no archive"  # a yank or new owners
 NEXT = {
-    "ok": "The format, name and owner rules (V1 to V3) pass. The bot does not check %s yet, so a maintainer still "
-          "does that by hand before merging; the README says how.",
+    "ok": "The format, name and owner rules (V1 to V3) pass, and so do the download, the zip and its manifest (V4 to V6). "
+          "The bot does not check %s yet, so a maintainer still does that by hand before merging; the README says how.",
     "refuse": "This pull request cannot merge as it is. Push a fix, and the bot reads the new commit within about "
               "ten minutes.",
-    "hold": "A maintainer has to decide this one; the bot cannot. It checks nothing by hand for you: %s are still "
-            "unchecked.",
+    "hold": "A maintainer has to decide this one; the bot cannot. It does not check %s either.",
 }
 
 
-def render(item):
+def render(item, readings=()):
     """The text of the comment. The only words of a stranger in it are `detail`, inside the fenced block, as printable
     ASCII without a backtick or an at sign (ascii_text again here, since the verdict has crossed a job boundary)."""
     status = item["status"]
     reason = ascii_text(item["detail"])
     shown = "ok" if status == "ok" else "%s %s (%s)" % (status, item["code"], item["rule"])
     after = NEXT[status] % UNCHECKED if "%s" in NEXT[status] else NEXT[status]
+    headline = HEADLINE[status]
+    if status == "ok" and item["archive"] is None:
+        headline, after = NO_ARCHIVE, "The format, name and owner rules (V1 to V3) pass. A maintainer merges it by hand."
     return "\n".join([
         "%shead=%s -->" % (MARKER, item["head"]),
-        "**package index check of commit `%s`: %s.**" % (item["head"][:7], HEADLINE[status]),
+        *([readings_line(readings)] if readings else []),
+        "**package index check of commit `%s`: %s.**" % (item["head"][:7], headline),
         "",
         "```",
         "%s: %s" % (shown, reason),
@@ -680,11 +818,16 @@ def cmd_comment(args):
         number = item["pr"]
         try:
             pr = get("repos/%s/pulls/%d" % (args.repo, number))
-            if pr.get("state") != "open" or pr["head"]["sha"] != item["head"]:
+            old = bot_comment(args.repo, number)
+            readings = readings_in(old)
+            is_new = item["archive"] is not None and all(it["head"] != item["head"] for it in readings)
+            if (pr.get("state") != "open" or pr["head"]["sha"] != item["head"]) and not is_new:
                 log("pull request %d changed since it was read: no comment" % number)
                 continue
-            body = render(item)
-            old = bot_comment(args.repo, number)
+            if is_new:  # also when the pull request moved on: the comment names its commit, and the download has to count
+                readings.append(reading_of(item))
+            # The latest ten are enough for the count. A commit that comes back after ten others is read, and counted, again.
+            body = render(item, readings[-MOST_DOWNLOADS:])
             if old is not None and old["body"] == body:
                 log("pull request %d: the comment is up to date" % number)
             elif args.dry_run:

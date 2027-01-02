@@ -9,6 +9,7 @@ io_harness=$(realpath -e "$2")
 [ -s "$3" ] || { echo "there are no tests"; exit 1; }
 
 # A harness exits with 50 after a test returns, with 51 if its result is a failure, or with 52 if it lacks the test.
+# A test with no `io` clause may call `exit`, so $harness also creates a file once it returns.
 # A panic raises SIGILL, and running out of stack or memory raises SIGTRAP.
 reason_for() {
   case $1 in
@@ -37,7 +38,9 @@ has_message() {
 }
 
 errors=$(mktemp)
-trap 'rm "$errors"' EXIT
+# A test may change its folder, and TMPDIR may be relative.
+returned=$(cd "$(dirname "$errors")" && pwd)/$(basename "$errors").returned
+trap 'rm -f "$errors" "$returned"' EXIT
 
 passed=0 failed=0
 # read fails on a last line with no newline, though it fills the names: that test still runs.
@@ -47,17 +50,18 @@ while read -r id name expected text || [ -n "$id" ]; do
     continue
   fi
 
+  rm -f "$returned"
   for executable in "$harness" "$io_harness"; do
     # The outer redirection hides only the shell's own report of a signal.
     status=0
-    { timeout "${4:-60}" "$executable" "$id" < /dev/null 2> "$errors"; } 2> /dev/null || status=$?
+    { timeout "${4:-60}" "$executable" "$id" "$returned" < /dev/null 2> "$errors"; } 2> /dev/null || status=$?
     cat "$errors" >&2
     [ $status = 52 ] || break
   done
 
   reason=
   case $expected:$status in
-    :50) ;;
+    :50) [ "$executable" = "$io_harness" ] || [ -e "$returned" ] || reason="status 50" ;;
     panics:132) has_message "$text" || reason="panicked without the expected message" ;;
     *) reason=$(reason_for $status) ;;
   esac

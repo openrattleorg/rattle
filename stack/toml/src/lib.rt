@@ -119,11 +119,20 @@ impl Value {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document {
     entries: Vec<(String, Value)>,
+    /// Positions in key order, empty for a small root table.
+    order: Vec<usize>,
 }
 
 impl Document {
-    pub(crate) fn new(entries: Vec<(String, Value)>) -> Document {
-        Document { entries }
+    pub(crate) fn new(entries: Vec<(String, Value)>, small: usize) -> Document {
+        // Keep just positions, not another copy of the keys. Sorting
+        // them leaves entries() in the order the user wrote the file.
+        let mut order = Vec::new();
+        if entries.len() > small {
+            order.extend(0..entries.len());
+            order.sort_unstable_by(|&a, &b| entries[a].0.cmp(&entries[b].0));
+        }
+        Document { entries, order }
     }
 
     /// The entries of the root table, in the order they were written.
@@ -140,17 +149,19 @@ impl Document {
     /// `None`. A quote later in a segment is an ordinary character, and
     /// single quotes are not special.
     pub fn get(&self, path: &str) -> Option<&Value> {
-        let mut entries: &[(String, Value)] = &self.entries;
-        let mut rest = path;
-        loop {
-            let (segment, after) = first_key(rest)?;
-            let (_, value) = entries.iter().find(|(k, _)| *k == *segment)?;
-            let Some(after) = after else {
-                return Some(value);
-            };
-            entries = value.as_table()?;
+        let (key, mut rest) = first_key(path)?;
+        let mut value = if self.order.is_empty() {
+            &self.entries.iter().find(|(k, _)| *k == *key)?.1
+        } else {
+            let at = self.order.binary_search_by(|&i| self.entries[i].0.as_str().cmp(&key)).ok()?;
+            &self.entries[self.order[at]].1
+        };
+        while let Some(path) = rest {
+            let (segment, after) = first_key(path)?;
+            value = value.get(&segment)?;
             rest = after;
         }
+        Some(value)
     }
 
     /// The string at `path`, if it is one.

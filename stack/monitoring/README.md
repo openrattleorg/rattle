@@ -23,7 +23,7 @@ OCI Monitoring is not included: its requests are signed with RSA.
 | Module | What it owns |
 |---|---|
 | `point` | `MetricPoint`, `LogEntry`, `Severity`, size limits, CloudWatch `StandardUnit` allowlist (`CLOUDWATCH_UNITS`, `validate_cloudwatch_unit`), endpoint scheme validation (`build_endpoint_url`), and input validation (`validate_name`, `validate_segment`, `validate_point`, `validate_points`, `validate_log`). |
-| `error` | `Error` and `ServerError` with JSON error code/message parsing. |
+| `error` | `Error` and `ServerError`, with the name that the service gives the error (such as `PERMISSION_DENIED`) and its message, read from JSON, or from the XML of `PutMetricData`. |
 | `gcp` | `GcpClient::write_time_series` (`POST /v3/projects/{p}/timeSeries` with `global` monitored resource) and `format_log_line` for Cloud Logging JSON lines. |
 | `aws` | `AwsClient::put_metric_data`, `AwsClient::put_log_events` (signed via `object_store::sigv4::sign`), and `format_emf` (capped at 100 metrics) for CloudWatch Embedded Metric Format. |
 | `azure` | `AzureClient::ingest_logs` (`POST /dataCollectionRules/{dcr}/streams/{stream}?api-version=2023-01-01`), `AzureClient::send_custom_metric` (`POST /{resource_id}/metrics`), and `format_custom_metric`. |

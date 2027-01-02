@@ -1,7 +1,7 @@
 -- Copyright 2026 Open Rattle contributors
 -- SPDX-License-Identifier: Apache-2.0
 
-from PTXEmitted.Emitted use Env, Instr, Thread, action, initial-thread, set, word64
+from PTXEmitted.Emitted use Env, Floats, Instr, Thread, action, initial-thread, set, word64
 from PTXEmitted.Emitted.Act use load, next, store
 from PTXEmitted.Emitted.Instr use
     add32, add64, add64Imm, addF32, braUnless, cvtU64U32, cvtaLocal, ld64, ldF32, ldParam32,
@@ -79,16 +79,18 @@ aligned addr = eqb (addr % 4) 0
 abbrev pub accessible : (ℕ → Bool) → ℕ → Bool
 accessible valid addr = cond (valid addr) (aligned addr) false
 
-abbrev pub tick : {F : Type 0}
-    → (F → F → F)
+-- The executor takes the listing and private byte count from the caller.
+abbrev pub tick-with : {F : Type 0}
+    → Floats F
     → List Instr
+    → ℕ
     → Env
     → (ℕ → Bool)
     → Thread F
     → Mem F
     → Option (Thread F × Mem F × Option Access)
-tick add code env valid t m =
-    cond t.halted (some (t, m, none)) (elim (action add code values-bytes env t) [
+tick-with floats code bytes env valid t m =
+    cond t.halted (some (t, m, none)) (elim (action floats code bytes env t) [
       | some (next s) ↦ some (s, m, none)
       | some (load x k) ↦
           cond (accessible valid x) (some (k (m x), m, some (record { cell = x; write = false })))
@@ -99,33 +101,70 @@ tick add code env valid t m =
       | none ↦ none
     ])
 
-abbrev pub turn : {F : Type 0}
-    → (F → F → F)
+abbrev pub turn-with : {F : Type 0}
+    → Floats F
     → List Instr
-    → Launch
+    → ℕ
+    → (Point → ℕ)
+    → (Point → Env)
     → (ℕ → Bool)
     → Point
     → Config F
     → Option (Config F)
-turn add code l valid q s =
-    let i = index l q in
-    elim (tick add code (environment l q) valid (s.locals i) s.mem) [
+turn-with floats code bytes thread-index env valid q s =
+    let i = thread-index q in
+    elim (tick-with floats code bytes (env q) valid (s.locals i) s.mem) [
       | none ↦ none
       | some r ↦
           some
             (record { locals = set s.locals i r.0; mem = r.1; events = log-access i r.2 s.events })
     ]
 
+abbrev pub run-with : {F : Type 0}
+    → Floats F
+    → List Instr
+    → ℕ
+    → (Point → ℕ)
+    → (Point → Env)
+    → (ℕ → Bool)
+    → List Point
+    → Config F
+    → Option (Config F)
+run-with floats code bytes thread-index env valid [] s = some s
+run-with floats code bytes thread-index env valid (q ∷ rest) s =
+    elim (turn-with floats code bytes thread-index env valid q s) [
+      | none ↦ none
+      | some updated ↦ run-with floats code bytes thread-index env valid rest updated
+    ]
+
+abbrev pub tick : {F : Type 0}
+    → Floats F
+    → List Instr
+    → Env
+    → (ℕ → Bool)
+    → Thread F
+    → Mem F
+    → Option (Thread F × Mem F × Option Access)
+tick floats code env valid t m = tick-with floats code values-bytes env valid t m
+
+abbrev pub turn : {F : Type 0}
+    → Floats F
+    → List Instr
+    → Launch
+    → (ℕ → Bool)
+    → Point
+    → Config F
+    → Option (Config F)
+turn floats code l valid q s =
+    turn-with floats code values-bytes (index l) (environment l) valid q s
+
 abbrev pub run : {F : Type 0}
-    → (F → F → F)
+    → Floats F
     → List Instr
     → Launch
     → (ℕ → Bool)
     → List Point
     → Config F
     → Option (Config F)
-run add code l valid [] s = some s
-run add code l valid (q ∷ rest) s = elim (turn add code l valid q s) [
-  | none ↦ none
-  | some updated ↦ run add code l valid rest updated
-]
+run floats code l valid order s =
+    run-with floats code values-bytes (index l) (environment l) valid order s

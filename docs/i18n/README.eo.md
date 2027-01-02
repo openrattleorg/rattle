@@ -53,7 +53,7 @@ Ne hezitu sendi ajnan problemraporton aŭ tirpeton. Ni neniam blokas iun pro hon
 
 - **Kodo:** la lingvo, kompililo kaj kerna biblioteko estas en [`rattle/`](../../rattle/README.md); la pruvkontrolilo en [`antt/`](../../antt/README.md); la stako por retaj aplikoj en [`stack/`](../../stack/README.md). Ĝia crate-indekso montras, kion faras ĉiu crate kaj de kio ĝi dependas.
 - **Dokumentaro:** la [gvidilo de la lingvo](../../rattle/docs/GUIDE.md) estas en `rattle/docs/`. La radika [`docs/`](../../docs/templates/project-yaml/README.md) havas la YAML-ŝablonojn de la projekto; [`stack/docs/`](../../stack/docs/README.md) estas la ilo, kiu generas API-paĝojn.
-- **Stato:** komencu per la [crate-indekso](../../stack/README.md) aŭ la [platforma subteno](../../README.md#platform-support) por tio, kio funkcias nun. [PLAN](../../PLAN.yaml) listigas la nunajn celojn, [TODO](../../TODO.yaml) la konkretajn malfermajn taskojn, kaj [ROADMAP](../../ROADMAP.yaml) la longdaŭrajn platformajn celojn.
+- **Stato:** komencu per la [crate-indekso](../../stack/README.md) aŭ la [platforma subteno](../STATUS.md#platform-support) por tio, kio funkcias nun. [PLAN](../../PLAN.yaml) listigas la nunajn celojn, [TODO](../../TODO.yaml) la konkretajn malfermajn taskojn, kaj [ROADMAP](../../ROADMAP.yaml) la longdaŭrajn platformajn celojn.
 
 ## Provu ĝin en dek minutoj
 
@@ -1218,7 +1218,7 @@ La kompililo, pelilo kaj ĉipo de la produktanto estas fidataj, ne pruvitaj.
 | Mac | Konstruu kaj kaŝmemoru AnTT sur Apple silicon: [kiel](../../antt/docs/building-on-macos.md) | Ne |
 | Pruvoj kaj ekzemploj | Novaj kontrolitaj programoj en la [ekzemploj](../../rattle/examples) | Jes |
 | Kompililo kaj biblioteko | Erardiagnozoj, bibliotekaj funkcioj kun kontraktoj | Jes |
-| Esplorado | La [malfermaj demandoj](../../README.md#open-questions) sube | Unue malfermu problemraporton |
+| Esplorado | La [malfermaj demandoj](../ABOUT.md#open-questions) sube | Unue malfermu problemraporton |
 
 Sur Mac, komencu per [AnTT](../../antt/docs/building-on-macos.md): ĝi konstruiĝas en malpli ol dek minutoj. La plena kompililo de Rattle konstruiĝas sur x86-64 Linux kaj bezonas horojn; sur Mac, x86-64 Linux en virtuala maŝino funkcias. La celoj estas Linux, macOS, Windows, iOS, Android, la reto, ARM64, RISC-V kaj GPU-oj. La [vojmapo](../../ROADMAP.yaml) havas spurproblemon por ĉiu.
 

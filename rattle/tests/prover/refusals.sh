@@ -31,6 +31,9 @@ echo 'fn main() -> u8 ensures { result ≡ result } { 7 }' > "$work/main.rt"
 step contracts
 refused "no function's name starts with" --only nothing
 
+# A word with a second `=` could be split in two ways, so it could read another file than it shows.
+refused 'with one `=`' --antt "Lib.antt=shown=$work/main.rt"
+
 echo 'fn main() -> u8 ensures { result ≡ 3 } { 7 }' > "$work/main.rt"
 refused "out of date"
 
@@ -194,6 +197,29 @@ told 'fn f(a: u8) -> u8 ensures { a < result } { if a == 0 { return 1; }
   "goal returns-then-a-eq0, line 1" \
   "goal returns, line 2 : ⟦a < result⟧ where a = args.a, result = args.a + 1"
 
+# What has to hold for the next turn is a goal of the loop, and not of the last statement in its body.
+told '#[total] fn f(a: u8) { let mut n = 0;
+  loop {
+    n += 1;
+    if n > a {
+      break;
+    }
+  }
+}' \
+  "goal overflow_add-n, line 3" \
+  "goal loop-n-preserved, line 2" \
+  "goal loop-n-smaller, line 2"
+# A `continue` keeps its own line.
+told '#[total] fn f(a: u8) { let mut n = 0;
+  loop {
+    n += 1;
+    if n > a { break; }
+    continue;
+  }
+}' \
+  "goal loop-n-preserved, line 5" \
+  "goal loop-n-smaller, line 5"
+
 told 'fn f(a: u8) -> u8 { a / 2 + 1 }' "has goals that proofs/" "found 1 error"
 
 echo 'mod Hidden' > "$work/Root.antt"
@@ -278,6 +304,18 @@ told "fn g<'a>(_: fn() -> &'a u8, _: &'a u8) {} fn f(get: fn() -> &'static u8) {
 # A path ends at a `pin` field.
 told 'struct S<T>(pin T); fn g<T>(_: &pin mut T) {} fn f<T>(s: &pin mut S<S<T>>) { g(&pin mut s.0.0) }' \
   "to the field first"
+
+# Overwriting a pinned `Copy` field needs every `pin` field to be `Copy` or `Unpin`. Nothing else moves out of one.
+copy='#[lang = "prelude"] mod prelude {} #[lang = "copy"] trait Copy {}'
+told "$copy struct S<T, U>(pin T, pin U); fn f<T: Copy, U>(s: &pin mut S<T, U>, it: T) { s.0 = it }" \
+  "a use of a pinned place"
+told "$copy struct S<T> { pin a: T } fn f<T: Copy>(s: &pin mut S<T>, it: T) ensures { s.new.a ≡ s.old.a } { s.a = it }" \
+  "has goals that proofs/"
+for body in 's.0' '{ let S(it) = *s; it }'; do
+  echo "struct S<T>(pin T); fn f<T>(s: &pin mut S<T>) -> T { $body } fn main() {}" > "$work/main.rt"
+  fails step theorem
+  grep -qF "can't move out of a pinned place" "$work/errors"
+done
 
 # The arithmetic of a macro from the Rust dialect needs a proof where plain Rattle calls it.
 told 'mod m { #![dialect(Rust)] #[macro_export] macro_rules! next { ($a:expr) => { $a + 1 } } }
@@ -920,6 +958,13 @@ for root in main.rt main.rs; do
 done
 shebang=$'#!/usr/bin/env run\n'
 current_until main.rs main.rs "$mark$shebang$plain" "$shebang$plain" "$mark$plain" "$mark$mark$shebang$plain"
+rm "$work/main.rs"
+
+# As a Windows editor writes a file: the mark first, and CRLF line ends. Losing the mark or the carriage returns is an edit.
+crlf=$'fn main() -> u8 {\r\n    7\r\n}\r\n'
+for root in main.rt main.rs; do
+  current_until $root $root "$mark$crlf" "$crlf" "$mark${crlf//$'\r'/}" "$mark$mark$crlf"
+done
 rm "$work/main.rs"
 
 # A module's file is read in the same way, even if a condition leaves out all of it.

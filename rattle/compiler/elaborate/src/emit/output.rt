@@ -242,12 +242,17 @@ impl Output {
         self.writer.inferred_arguments(lifetime_count, terms)
     }
 
+    /// Records the trait levels that the path of the next callee wrote, against the index that
+    /// the next `callee` will take. Call it just before `callee`; it changes no other state.
     pub fn levels_of_next(&mut self, levels: &[Option<types::Level>])
         ensures { self.new ≡ self.old }
     {
         self.writer.levels_of_next(levels);
     }
 
+    /// Writes `callee` into the body's tables and returns the id to name it in a statement. The
+    /// handles that `callee` names, such as its types, variables and places, must already have
+    /// been written.
     #[inline(always)]
     pub fn callee(&mut self, callee: Callee) -> CalleeId
         requires { WroteCallee self.old callee }
@@ -256,6 +261,9 @@ impl Output {
         self.writer.callee(callee)
     }
 
+    /// Appends a statement with no body inside it at `site`. The handles that the statement
+    /// names, such as its types, variables and places, must already have been written, and it
+    /// may only aim at targets that are already open.
     #[inline(always)]
     pub fn push(&mut self, site: Site, statement: Statement)
         requires {
@@ -268,6 +276,7 @@ impl Output {
         self.writer.push(site, statement);
     }
 
+    /// Opens a scope at `site`. Its variables are handed to `end_scope` when the scope closes.
     #[inline(always)]
     pub fn begin_scope(&mut self, site: Site)
         ensures { Adds self.old self.new (Level.Scope ∷ self.old.opened) × (0 < self.new.points) }
@@ -275,6 +284,8 @@ impl Output {
         self.writer.begin_scope(site);
     }
 
+    /// Opens a branch on `condition` at `site`, also beginning its first arm. Without a later
+    /// `begin_otherwise`, the second arm is empty.
     #[inline(always)]
     pub fn begin_branch(&mut self, site: Site, condition: Operand)
         requires { WroteOperand self.old condition }
@@ -283,6 +294,8 @@ impl Output {
         self.writer.begin_branch(site, condition);
     }
 
+    /// Opens a switch on `place` at `site`, also beginning its first arm, which matches `keys`.
+    /// Empty `keys` makes that first arm the `otherwise` arm.
     #[inline(always)]
     pub fn begin_switch(&mut self, site: Site, place: Place, keys: &[u64])
         requires { WrotePlace self.old place }
@@ -293,6 +306,8 @@ impl Output {
         self.writer.begin_switch(site, place, keys);
     }
 
+    /// Begins the next arm of the open switch, matching non-empty `keys`, without closing the
+    /// switch. Use `begin_otherwise` for a branch's second arm.
     #[inline(always)]
     pub fn begin_arm(&mut self, keys: &[u64])
         requires { CanBeginArm self.old.opened × (0 < length keys.now) }
@@ -301,6 +316,8 @@ impl Output {
         self.writer.begin_arm(keys);
     }
 
+    /// Begins the final arm of the open switch or branch, for any key or condition not matched
+    /// by an earlier arm.
     #[inline(always)]
     pub fn begin_otherwise(&mut self)
         requires { CanBeginOtherwise self.old.opened }
@@ -309,6 +326,8 @@ impl Output {
         self.writer.begin_otherwise();
     }
 
+    /// Opens a block at `site` and counts it as a target, so exits can aim at it. `end` gives
+    /// the target back when the block closes.
     #[inline(always)]
     pub fn begin_block(&mut self, site: Site)
         ensures { Adds self.old self.new (Level.Block ∷ self.old.opened) }
@@ -317,6 +336,8 @@ impl Output {
         self.writer.begin_block(site);
     }
 
+    /// Opens a loop at `site` and counts it as a target, so exits can aim at it. `end` gives
+    /// the target back when the loop closes.
     #[inline(always)]
     pub fn begin_loop(&mut self, site: Site)
         ensures { Adds self.old self.new (Level.Loop ∷ self.old.opened) }

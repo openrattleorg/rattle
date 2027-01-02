@@ -323,12 +323,17 @@ const TENANTS: Issuer = Issuer::PerTenant { before: "https://login.microsoftonli
 /// What a token of tenant `tid` with this `iss` gives, signed by a key that
 /// the set gives to `key_issuer`.
 fn tenant(tid: &str, iss: &str, key_issuer: Option<&str>) -> Result<IdToken, Failure> {
+    signed_by_key_of(TENANTS, tid, iss, key_issuer)
+}
+
+/// The same for an app that expects `issuer`.
+fn signed_by_key_of(issuer: Issuer, tid: &str, iss: &str, key_issuer: Option<&str>) -> Result<IdToken, Failure> {
     let point = signer().public_key();
     let (x, y) = (base64url::encode(&point[1..33]), base64url::encode(&point[33..]));
     let owner = key_issuer.map_or(String::new(), |k| format!(r#","issuer":"{k}""#));
     let keys = KeySet::from_json(&format!(r#"{{"keys":[{{"kty":"EC","crv":"P-256","kid":"k1","x":"{x}","y":"{y}"{owner}}}]}}"#)).unwrap();
     let claims = CLAIMS.replace(ISSUER, iss).replace(r#""sub":"#, &format!(r#"{tid}"sub":"#));
-    verify(&keys, &signed(HEADER, &claims), NOW, &Expected { issuer: TENANTS, ..expected() })
+    verify(&keys, &signed(HEADER, &claims), NOW, &Expected { issuer, ..expected() })
 }
 
 fn issuer_of(tid: &str) -> String {
@@ -358,11 +363,13 @@ fn a_tenant_issuer_has_to_fit_the_tid_claim() {
     let id = tenant(&tid(PERSONAL), &issuer_of(PERSONAL), Some(&any)).unwrap();
     assert_eq!(id.issuer(), issuer_of(PERSONAL));
     assert_eq!(tenant(&tid(OTHER_TENANT), &issuer_of(PERSONAL), Some(&any)), Err(Failure::Issuer));
+    assert_eq!(tenant(&tid(OTHER_TENANT), &issuer_of(PERSONAL), Some(&issuer_of(PERSONAL))), Err(Failure::Issuer));
     assert_eq!(tenant("", &issuer_of(PERSONAL), Some(&any)), Err(Failure::Issuer));
     assert_eq!(tenant(r#""tid":1,"#, &issuer_of(PERSONAL), Some(&any)), Err(Failure::Claims));
     // The text around the tenant is compared too.
     let elsewhere = issuer_of(PERSONAL).replace("login.microsoftonline.com", "login.example.com");
     assert_eq!(tenant(&tid(PERSONAL), &elsewhere, Some(&any)), Err(Failure::Issuer));
+    assert_eq!(tenant(&tid(PERSONAL), &elsewhere, Some(&elsewhere)), Err(Failure::Issuer));
 }
 
 #[test]
@@ -370,6 +377,8 @@ fn a_tenant_that_is_not_a_guid_is_refused() {
     let any = issuer_of("{tenantid}");
     for bad in ["", "common", "{tenantid}", "9188040D-6C67-4C5B-B112-36A304B66DAD", "9188040d-6c67-4c5b-b112-36a304b66da", "9188040d-6c67-4c5b-b112-36a304b66dadd", "9188040d06c67-4c5b-b112-36a304b66dad", "9188040d-6c67-4c5b-b112-36a304b66da/"] {
         assert_eq!(tenant(&format!(r#""tid":"{bad}","#), &issuer_of(bad), Some(&any)), Err(Failure::Issuer), "{bad}");
+        // Not even with a key that the set gives to this very issuer.
+        assert_eq!(tenant(&format!(r#""tid":"{bad}","#), &issuer_of(bad), Some(&issuer_of(bad))), Err(Failure::Issuer), "{bad}");
     }
 }
 
@@ -380,4 +389,24 @@ fn a_key_of_one_tenant_signs_for_that_tenant_only() {
     assert_eq!(tenant(&tid, &issuer_of(PERSONAL), Some(&issuer_of(OTHER_TENANT))), Err(Failure::Issuer));
     // A set that does not say whose key it is settles nothing.
     assert_eq!(tenant(&tid, &issuer_of(PERSONAL), None), Err(Failure::Issuer));
+}
+
+#[test]
+fn a_key_of_another_issuer_is_refused_for_one_issuer_too() {
+    let (mine, other, any) = (issuer_of(PERSONAL), issuer_of(OTHER_TENANT), issuer_of("{tenantid}"));
+    let tid = format!(r#""tid":"{PERSONAL}","#);
+    // An app of one organization names one issuer. Its key set lists the keys of all tenants and of single ones.
+    let one = |tid: &str, owner: Option<&str>| signed_by_key_of(Issuer::One(&mine), tid, &mine, owner);
+    assert!(one(&tid, Some(&mine)).is_ok());
+    assert!(one(&tid, Some(&any)).is_ok());
+    assert_eq!(one(&tid, Some(&other)), Err(Failure::Issuer));
+    assert_eq!(one("", Some(&any)), Err(Failure::Issuer), "no tid says which tenant it is");
+    assert_eq!(one(&format!(r#""tid":"{OTHER_TENANT}","#), Some(&any)), Err(Failure::Issuer));
+    // Most providers say nothing about it, and have one issuer.
+    assert!(one("", None).is_ok());
+    // The names of one provider stand for each other.
+    let names = [ISSUER, "server.example.com"];
+    let several = |owner: &str| signed_by_key_of(Issuer::OneOf(&names), "", ISSUER, Some(owner));
+    assert!(several(ISSUER).is_ok() && several("server.example.com").is_ok());
+    assert_eq!(several("https://other.example.com"), Err(Failure::Issuer));
 }

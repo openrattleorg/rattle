@@ -88,7 +88,12 @@ pub enum Finding in Parse {
     /// A character that no text of antt's may hold.
     ForbiddenCharacter = "forbidden-character" { why: Box<NotYet> },
     /// A closer stands where the innermost open group wants another. The error's place is that closer.
-    GroupClosedByAnotherCloser = "group-closed-by-another-closer" { closer: Token, found: Token },
+    GroupClosedByAnotherCloser = "group-closed-by-another-closer" {
+        closer: Token,
+        opener: Token,
+        opened_at: crate::message::Place,
+        found: Token,
+    },
     /// A bracket group is open where its block, or the file, ends. The error's place is that end.
     GroupNeverClosed = "group-never-closed" {
         opener: Token,
@@ -877,10 +882,19 @@ impl Worded for Finding {
             Finding::ForbiddenCharacter { why } => {
                 to.not_yet(why);
             }
-            Finding::GroupClosedByAnotherCloser { closer, found } => {
+            Finding::GroupClosedByAnotherCloser {
+                closer,
+                opener,
+                opened_at,
+                found,
+            } => {
                 to.words("expected ")
                     .clause(closer)
-                    .words(" here, found ")
+                    .words(" to close the ")
+                    .clause(opener)
+                    .words(" at ")
+                    .place(*opened_at)
+                    .words(", found ")
                     .clause(found);
                 if matches!((closer, found), (Token::RightBrace, Token::HoleClose)) {
                     to.words(" (`!}` closes a hole `{! !}`; put a space between a name ending in `!` and `}`)");

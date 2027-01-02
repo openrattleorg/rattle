@@ -43,6 +43,11 @@
 //!   and SHA-256, and ECDSA with P-384 and SHA-256 or SHA-384. Anything else, RSA-PSS and SHA-1
 //!   included, is [`VerifyError::UnsupportedAlgorithm`] (`other_signature_algorithms_are_refused`,
 //!   `an_rsa_key_below_2048_bits_is_refused`).
+//! - An RSA key of the server or of an intermediate has a public exponent of 65537 or more
+//!   (`an_rsa_exponent_below_65537_is_refused_below_the_anchor`). The key of a trust anchor may have a smaller one,
+//!   as a public root has (`the_exponent_of_a_trust_anchor_is_the_callers_choice`).
+//! - The serial number of the server's certificate is not zero
+//!   (`a_server_certificate_with_serial_zero_is_refused_and_a_ca_with_it_is_not`).
 //! - At most 6 intermediates, 100 signature checks, 64 certificates of the pool tried as an issuer,
 //!   250,000 comparisons of a name with a name constraint, and 256 certificates besides the server's,
 //!   for one call, and `TooMuchWork` when one of them runs out
@@ -299,6 +304,7 @@ struct Work {
 }
 
 impl Work {
+    /// No work done yet, with the limits for this purpose.
     fn new(purpose: Purpose<'_>) -> Work {
         let (most_signatures, most_candidates) = match purpose {
             Purpose::Server(_) => (MAX_SIGNATURE_CHECKS, MAX_CANDIDATES),
@@ -513,8 +519,24 @@ fn check_validity(cert: &Certificate<'_>, now: UnixTime) -> Result<(), VerifyErr
     Ok(())
 }
 
+/// An RSA key has a public exponent of at least 65537. The reader gives it without a leading
+/// zero, in at most 5 bytes.
+fn check_exponent(key: &PublicKey<'_>) -> Result<(), VerifyError> {
+    match key {
+        PublicKey::Rsa { exponent, .. } if exponent.iter().fold(0u64, |e, &b| (e << 8) | u64::from(b)) < 65_537 => {
+            Err(VerifyError::UnsupportedAlgorithm)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// What the server's or the client's own certificate has to allow, if it says anything about it.
 fn check_leaf_usage(cert: &Certificate<'_>, purpose: Purpose<'_>) -> Result<(), VerifyError> {
+    // RFC 5280 4.1.2.2: positive. Roots with serial 0 exist, so the reader takes it.
+    if cert.serial == [0] {
+        return Err(VerifyError::Malformed(Error::BadSerial));
+    }
+    check_exponent(&cert.public_key.key)?;
     let ext = &cert.extensions;
     if ext.key_usage.is_some_and(|ku| !ku.digital_signature()) {
         return Err(VerifyError::WrongUsage);
@@ -546,6 +568,7 @@ fn check_ca(cert: &Certificate<'_>, below: u32, purpose: Purpose<'_>) -> Result<
     if bc.path_len.is_some_and(|limit| below > limit) {
         return Err(VerifyError::PathTooLong);
     }
+    check_exponent(&cert.public_key.key)?;
     if ext.ext_key_usage.as_ref().is_some_and(|eku| !purpose.is_allowed_by(eku)) {
         return Err(VerifyError::WrongUsage);
     }

@@ -396,6 +396,8 @@ impl Items {
         }
     }
 
+    /// Whether a type's `#[dyn_form]` type is known: none is fine, and otherwise it must name
+    /// a data item with one parameter.
     fn has_form(&self, form: Option<ItemId>) -> bool
         ensures { IsTrue result ↔ IfSome form (IsDynForm self.now) }
     {
@@ -405,6 +407,7 @@ impl Items {
         }
     }
 
+    /// Whether every trait named as a condition in these marker rules is a known trait.
     fn knows_markers(&self, rules: &[MarkerRule]) -> bool
         ensures { IsTrue result ↔ All (λ it. NameTraits self.now it.1) rules.now }
     {
@@ -416,6 +419,7 @@ impl Items {
         true
     }
 
+    /// Whether each `(index, id)` pair names a known trait.
     fn has_traits(&self, pairs: &[(u32, ItemId)]) -> bool
         ensures { IsTrue result ↔ All (λ it. sort_at self.now it.1 ≡ Some Sort.Trait) pairs.now }
     {
@@ -427,6 +431,8 @@ impl Items {
         true
     }
 
+    /// Whether every family part of a trait names a known trait. Other kinds of part are not
+    /// checked here.
     fn has_families(&self, parts: &[Part]) -> bool
         ensures { IsTrue result ↔ All (λ it. KnowsHead self.now (head_of_part it)) parts.now }
     {
@@ -440,6 +446,11 @@ impl Items {
         true
     }
 
+    /// Whether every entry in the table satisfies [`Self::knows_node`]: each `Named`, `Bound`,
+    /// `BuiltIn` or `Impl` head names a known item of the right sort, and each `Named`, `Impl`
+    /// or `Bound` head has at least the parameters it references as children. This checks the
+    /// parameters each head references; the separate `has_all_children` check covers the fixed
+    /// minimum number of children each head kind needs.
     pub fn knows_table(&self, table: &Table) -> bool
         ensures { IsTrue result ↔ Knows self.now table.now }
     {
@@ -451,6 +462,7 @@ impl Items {
         true
     }
 
+    /// Whether the table's entry for `ty` is a known node. `ty` must be in the table.
     fn knows_entry(&self, table: &Table, ty: Ty) -> bool
         requires { Has table.now ty }
         ensures { IsTrue result ↔ KnowsEntry self.now table.now ty }
@@ -458,6 +470,14 @@ impl Items {
         self.knows_node(table.head_at(ty), table.children_at(ty).len())
     }
 
+    /// Whether a node with this head and this many children is accepted: for `Named`, `Bound`,
+    /// `BuiltIn` and `Impl` heads the item is looked up and must be known and of the right sort
+    /// (see [`Self::knows_head`]). A `Named` type or `Impl` needs at least all its parameters as
+    /// children, and a `Bound` needs its trait's parameters less its witness and less `Self`
+    /// when it does not bind `Self`. Other heads are accepted without lookup and need no
+    /// children. This checks the parameters each head references; the separate
+    /// `has_all_children` check covers the fixed minimum number of children each head kind
+    /// needs.
     #[inline(always)]
     fn knows_node(&self, head: Head, children: usize) -> bool
         ensures { IsTrue result ↔ KnowsNode self.now head children }
@@ -491,6 +511,10 @@ impl Items {
         Head::Tuple
     }
 
+    /// Whether the item a head names is known and of the sort the head requires: data for
+    /// `Named`, trait for `Bound` and `BuiltIn`, impl for `Impl`. Only these four variants are
+    /// looked up; every other variant returns true. This does not check how many children the
+    /// head needs; see [`Self::knows_node`].
     #[inline]
     pub fn knows_head(&self, head: Head) -> bool
         ensures { IsTrue result ↔ KnowsHead self.now head }
@@ -503,6 +527,9 @@ impl Items {
         }
     }
 
+    /// Whether the item an owner points at is known and of the right sort: a trait for `Trait`
+    /// and `Final`, an impl for `Impl`. `Owner::Module` is always known. This does not check the
+    /// impl's parameter count; see [`Self::knows_owner_of`].
     pub fn knows_owner(&self, owner: Owner) -> bool
         ensures { IsTrue result ↔ KnowsOwner self.now owner }
     {
@@ -525,6 +552,8 @@ impl Items {
         }
     }
 
+    /// Whether every id names a known item of the given sort. [`Self::has_all`] is the same
+    /// without fixing the sort.
     fn are_all(&self, sort: Sort, ids: &[ItemId]) -> bool
         ensures { IsTrue result ↔ All (λ it. sort_at self.now it ≡ Some sort) ids.now }
     {

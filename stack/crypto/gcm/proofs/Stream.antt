@@ -1,0 +1,247 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The keystream of counter mode, block by block, and what `apply_keystream` of src/gcm.rt needs to know about it.
+
+from Prim.Native.Nat use bit_xor, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.gcm.crate.proofs.Finish use block-append, block-last, length-be
+from Rattle.gcm.specs use aes_encrypt, be_bytes, block, counter_block, ecb, gctr_blocks, xor_bytes
+from native.Bool use leb
+from std.Bool use Bool, false, true
+from native.List use drop, drop-drop, drop-eq-get_or-cons, drop_of_length-le, get_elem?, get_or, get_elem?-eq-get_or, length, length-append, length-drop, length-take_of_le, set, take, take-add, take-append-drop, take-nil, take-suc, take_of_length-le
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from RattleGenerated.Prelude use None, Option, Some
+from std.Path use ap, ap₂, refl, sym, transport, ◌∙◌, ◌≡◌
+
+-- The blocks E(nonce || c), E(nonce || c + 1), ... for `n` counters, one after the other.
+abbrev pub ks : (key nonce : List ℕ) (c n : ℕ) → List ℕ
+ks key nonce c zero = []
+ks key nonce c (suc n) = ks key nonce c n ++ aes_encrypt key (counter_block nonce (c + n))
+
+-- Every one of those blocks is 16 bytes long.
+abbrev pub Ok : (key nonce : List ℕ) (c n : ℕ) → Type 0
+Ok key nonce c zero = ◌≡◌ {A = ℕ} 0 0
+Ok key nonce c (suc n) = Ok key nonce c n × (length (aes_encrypt key (counter_block nonce (c + n))) ≡ 16)
+
+pub ks-len : (key nonce : List ℕ) (c n : ℕ) → Ok key nonce c n → length (ks key nonce c n) ≡ 16 * n
+ks-len key nonce c zero ok = refl
+ks-len key nonce c (suc n) ok =
+    length-append (ks key nonce c n) (aes_encrypt key (counter_block nonce (c + n)))
+      ∙ ap₂ ◌+◌ (ks-len key nonce c n ok.0) ok.1 ∙ omega
+
+pub ks-add : (key nonce : List ℕ) (c m n : ℕ) → ks key nonce c (m + n) ≡ ks key nonce c m ++ ks key nonce (c + m) n
+ks-add key nonce c m zero =
+    let e : m + 0 ≡ m = omega in
+    ap (ks key nonce c) e ∙ sym (append-nil (ks key nonce c m))
+ks-add key nonce c m (suc n) =
+    let e : m + suc n ≡ suc (m + n) = omega in
+    let f : c + (m + n) ≡ (c + m) + n = omega in
+    ap (ks key nonce c) e
+      ∙ ap₂ ◌++◌ (ks-add key nonce c m n) (ap (λ t. aes_encrypt key (counter_block nonce t)) f)
+      ∙ append_assoc (ks key nonce c m) (ks key nonce (c + m) n) (aes_encrypt key (counter_block nonce ((c + m) + n)))
+
+-- The XOR of the first parts, when the first of them is as long as the stream before it.
+pub xor-app : (a b c d : List ℕ) → length a ≡ length c → xor_bytes (a ++ b) (c ++ d) ≡ xor_bytes a c ++ xor_bytes b d
+xor-app [] b [] d h = refl
+xor-app [] b (y ∷ c) d h = absurd omega
+xor-app (x ∷ a) b [] d h = absurd omega
+xor-app (x ∷ a) b (y ∷ c) d h = ap (λ r. bit_xor x y ∷ r) (xor-app a b c d omega)
+
+-- A string that is no longer than the first part of the stream is XORed with that part alone.
+pub xor-short : (a c d : List ℕ) → length a ≤ length c → xor_bytes a (c ++ d) ≡ xor_bytes a c
+xor-short [] c d h = refl
+xor-short (x ∷ a) [] d h = absurd omega
+xor-short (x ∷ a) (y ∷ c) d h = ap (λ r. bit_xor x y ∷ r) (xor-short a c d omega)
+
+-- One more block of the stream: the XOR with the first `m + 1` blocks of `x` is that with the first `m`, then the next one.
+pub step : (x S E : List ℕ) (m : ℕ) → length S ≡ 16 * m
+    → xor_bytes (take (16 * suc m) x) (S ++ E) ≡ xor_bytes (take (16 * m) x) S ++ xor_bytes (block x m) E
+step x S E m hS =
+    let q : 16 * suc m ≡ 16 * m + 16 = omega in
+    let t : take (16 * suc m) x ≡ take (16 * m) x ++ block x m =
+      ap (λ k. take k x) q ∙ take-add (16 * m) 16 x in
+    let go : (b : Bool) → leb (16 * m) (length x) ≡ b →
+        xor_bytes (take (16 * suc m) x) (S ++ E) ≡ xor_bytes (take (16 * m) x) S ++ xor_bytes (block x m) E =
+      λ b e. elim b as (λ c. leb (16 * m) (length x) ≡ c →
+          xor_bytes (take (16 * suc m) x) (S ++ E) ≡ xor_bytes (take (16 * m) x) S ++ xor_bytes (block x m) E)
+        [ true ↦ (λ e.
+              let hl : 16 * m ≤ length x = grind in
+              ap (λ u. xor_bytes u (S ++ E)) t
+              ∙ xor-app (take (16 * m) x) (block x m) S E (length-take_of_le (16 * m) x hl ∙ sym hS))
+        | false ↦ (λ e.
+              let d : drop (16 * m) x ≡ [] = drop_of_length-le x {i = 16 * m} grind in
+              let tm : take (16 * m) x ≡ x = take_of_length-le x {i = 16 * m} grind in
+              let ts : take (16 * suc m) x ≡ x = take_of_length-le x {i = 16 * suc m} grind in
+              let bl : block x m ≡ [] = ap (take 16) d ∙ take-nil 16 in
+              let hl : length x < 16 * m = grind in
+              ap (λ u. xor_bytes u (S ++ E)) ts ∙ xor-short x S E (omega (hl, hS))
+                ∙ sym (append-nil (xor_bytes x S))
+                ∙ ap₂ ◌++◌ (ap (λ u. xor_bytes u S) (sym tm)) (sym (ap (λ u. xor_bytes u E) bl))) ] e in
+    go (leb (16 * m) (length x)) refl
+
+-- Counter mode, block by block, is the XOR with the stream, as long as the blocks of the stream are whole.
+pub gctr-ks : (key nonce x : List ℕ) (c m : ℕ) → Ok key nonce c m
+    → gctr_blocks key nonce c x m ≡ xor_bytes (take (16 * m) x) (ks key nonce c m)
+gctr-ks key nonce x c zero ok = refl
+gctr-ks key nonce x c (suc m) ok =
+    ap₂ ◌++◌ (gctr-ks key nonce x c m ok.0) refl
+      ∙ sym (step x (ks key nonce c m) (aes_encrypt key (counter_block nonce (c + m))) m (ks-len key nonce c m ok.0))
+
+-- Blocks past the end of the message add nothing.
+pub gctr-more : (key nonce x : List ℕ) (c m n : ℕ) → length x ≤ 16 * m
+    → gctr_blocks key nonce c x (m + n) ≡ gctr_blocks key nonce c x m
+gctr-more key nonce x c m zero h =
+    let e0 : m + 0 ≡ m = omega in
+    ap (gctr_blocks key nonce c x) e0
+gctr-more key nonce x c m (suc n) h =
+    let e : m + suc n ≡ suc (m + n) = omega in
+    let d : drop (16 * (m + n)) x ≡ [] = drop_of_length-le x {i = 16 * (m + n)} omega in
+    let bl : block x (m + n) ≡ [] = ap (take 16) d ∙ take-nil 16 in
+    ap (gctr_blocks key nonce c x) e
+      ∙ ap (λ u. gctr_blocks key nonce c x (m + n) ++ xor_bytes u (aes_encrypt key (counter_block nonce (c + (m + n))))) bl
+      ∙ append-nil (gctr_blocks key nonce c x (m + n)) ∙ gctr-more key nonce x c m n h
+
+-- The whole of counter mode: the message XORed with a stream that has whole blocks and at least as many bytes.
+pub gctr-xor : (key nonce x : List ℕ) (c m : ℕ) → Ok key nonce c m → length x ≤ 16 * m
+    → gctr_blocks key nonce c x ((length x + 15) / 16) ≡ xor_bytes x (ks key nonce c m)
+gctr-xor key nonce x c m ok h =
+    let q : m ≡ (length x + 15) / 16 + (m - (length x + 15) / 16) = omega in
+    let u : length x ≤ 16 * ((length x + 15) / 16) = omega in
+    sym (gctr-more key nonce x c ((length x + 15) / 16) (m - (length x + 15) / 16) u)
+      ∙ ap (gctr_blocks key nonce c x) (sym q)
+      ∙ gctr-ks key nonce x c m ok
+      ∙ ap (λ t. xor_bytes t (ks key nonce c m)) (take_of_length-le x {i = 16 * m} h)
+
+-- Two counters that are the same modulo 2^32 have the same counter block.
+pub cb-eq : (nonce : List ℕ) (x y : ℕ) → x % 2 ^ 32 ≡ y % 2 ^ 32 → counter_block nonce x ≡ counter_block nonce y
+cb-eq nonce x y h = ap (λ t. nonce ++ be_bytes 4 t) h
+
+-- A counter block of a 12-byte nonce has 16 bytes.
+pub cb-len : (nonce : List ℕ) (x : ℕ) → length nonce ≡ 12 → length (counter_block nonce x) ≡ 16
+cb-len nonce x h = length-append nonce (be_bytes 4 (x % 2 ^ 32)) ∙ ap₂ ◌+◌ h (length-be 4 (x % 2 ^ 32))
+
+-- The four blocks of four blocks side by side.
+pub bl4 : (a b c d : List ℕ) → length a ≡ 16 → length b ≡ 16 → length c ≡ 16 → length d ≡ 16
+    → (block (((a ++ b) ++ c) ++ d) 0 ≡ a) × (block (((a ++ b) ++ c) ++ d) 1 ≡ b)
+      × (block (((a ++ b) ++ c) ++ d) 2 ≡ c) × (block (((a ++ b) ++ c) ++ d) 3 ≡ d)
+bl4 a b c d la lb lc ld =
+    let lab : length (a ++ b) ≡ 32 = omega (length-append a b, la, lb) in
+    let labc : length ((a ++ b) ++ c) ≡ 48 = omega (length-append (a ++ b) c, lab, lc) in
+    ( block-append ((a ++ b) ++ c) d 0 (omega labc) ∙ block-append (a ++ b) c 0 (omega lab)
+        ∙ block-append a b 0 (omega la) ∙ block-last [] a 0 refl la
+    , block-append ((a ++ b) ++ c) d 1 (omega labc) ∙ block-append (a ++ b) c 1 (omega lab) ∙ block-last a b 1 la lb
+    , block-append ((a ++ b) ++ c) d 2 (omega labc) ∙ block-last (a ++ b) c 2 lab lc
+    , block-last ((a ++ b) ++ c) d 3 labc ld )
+
+-- Four blocks side by side, each encrypted by itself, are four blocks of the stream.
+pub ks4 : (key nonce a b c d : List ℕ) (c0 : ℕ) → length a ≡ 16 → length b ≡ 16 → length c ≡ 16 → length d ≡ 16
+    → a ≡ counter_block nonce c0 → b ≡ counter_block nonce (c0 + 1) → c ≡ counter_block nonce (c0 + 2)
+    → d ≡ counter_block nonce (c0 + 3)
+    → ecb key (((a ++ b) ++ c) ++ d) 4 ≡ ks key nonce c0 4
+ks4 key nonce a b c d c0 la lb lc ld ha hb hc hd =
+    let bl = bl4 a b c d la lb lc ld in
+    let z0 : c0 + 0 ≡ c0 = omega in
+    ap₂ ◌++◌ (ap₂ ◌++◌ (ap₂ ◌++◌
+        (ap (aes_encrypt key) (bl.0 ∙ ha ∙ ap (counter_block nonce) (sym z0)))
+        (ap (aes_encrypt key) (bl.1 ∙ hb)))
+      (ap (aes_encrypt key) (bl.2 ∙ hc)))
+      (ap (aes_encrypt key) (bl.3 ∙ hd))
+
+-- ... and each of them is 16 bytes long, when the cipher says so of the blocks that it took.
+pub ok4 : (key nonce a b c d : List ℕ) (c0 : ℕ) → length a ≡ 16 → length b ≡ 16 → length c ≡ 16 → length d ≡ 16
+    → a ≡ counter_block nonce c0 → b ≡ counter_block nonce (c0 + 1) → c ≡ counter_block nonce (c0 + 2)
+    → d ≡ counter_block nonce (c0 + 3)
+    → length (aes_encrypt key (block (((a ++ b) ++ c) ++ d) 0)) ≡ 16
+    → length (aes_encrypt key (block (((a ++ b) ++ c) ++ d) 1)) ≡ 16
+    → length (aes_encrypt key (block (((a ++ b) ++ c) ++ d) 2)) ≡ 16
+    → length (aes_encrypt key (block (((a ++ b) ++ c) ++ d) 3)) ≡ 16
+    → Ok key nonce c0 4
+ok4 key nonce a b c d c0 la lb lc ld ha hb hc hd l0 l1 l2 l3 =
+    let bl = bl4 a b c d la lb lc ld in
+    let z0 : c0 + 0 ≡ c0 = omega in
+    ((((refl, sym (ap (λ t. length (aes_encrypt key t)) (bl.0 ∙ ha ∙ ap (counter_block nonce) (sym z0))) ∙ l0)
+      , sym (ap (λ t. length (aes_encrypt key t)) (bl.1 ∙ hb)) ∙ l1)
+      , sym (ap (λ t. length (aes_encrypt key t)) (bl.2 ∙ hc)) ∙ l2)
+      , sym (ap (λ t. length (aes_encrypt key t)) (bl.3 ∙ hd)) ∙ l3)
+
+-- The value of an item that is there.
+abbrev pub sval : Option ℕ → ℕ
+sval (Some v) = v
+sval None = 0
+
+-- The length of a XOR that is cut by the first string.
+pub xor-len : (a S : List ℕ) → length a ≤ length S → length (xor_bytes a S) ≡ length a
+xor-len [] S h = refl
+xor-len (x ∷ a) [] h = absurd omega
+xor-len (x ∷ a) (y ∷ S) h = ap suc (xor-len a S omega)
+
+-- One more byte on a XOR whose first string has `k` bytes.
+pub xor-extend : (a S : List ℕ) (k z : ℕ) → length a ≡ k → k < length S
+    → xor_bytes (a ++ [ z ]) S ≡ xor_bytes a S ++ [ bit_xor z (get_or S k 0) ]
+xor-extend a S k z ha hk =
+    let la : length a ≡ length (take k S) = ha ∙ sym (length-take_of_le k S omega) in
+    let sp : S ≡ take k S ++ (get_or S k 0 ∷ drop (suc k) S) = sym (take-append-drop k S) ∙ ap (λ u. take k S ++ u) (drop-eq-get_or-cons S k 0 hk) in
+    ap (xor_bytes (a ++ [ z ])) sp
+      ∙ xor-app a [ z ] (take k S) (get_or S k 0 ∷ drop (suc k) S) la
+      ∙ ap (λ u. u ++ [ bit_xor z (get_or S k 0) ]) (sym (xor-short a (take k S) (get_or S k 0 ∷ drop (suc k) S) omega) ∙ ap (xor_bytes a) (sym sp))
+
+-- Setting the item that follows a list.
+pub set-at : (Q T : List ℕ) (z b : ℕ) → set (Q ++ (z ∷ T)) (length Q) b ≡ Q ++ (b ∷ T)
+set-at [] T z b = refl
+set-at (q ∷ Q) T z b = ap (λ r. q ∷ r) (set-at Q T z b)
+
+-- Reading the item that follows a list.
+pub get-at : (Q T : List ℕ) (z : ℕ) → get_or (Q ++ (z ∷ T)) (length Q) 0 ≡ z
+get-at [] T z = refl
+get-at (q ∷ Q) T z = get-at Q T z
+
+-- One more byte of the stream XORed into the data, in place.
+pub xor-set : (d0 S X D : List ℕ) (i k vd vs : ℕ) → length X ≡ i → i + k < length d0 → k < length S
+    → D ≡ (X ++ xor_bytes (take k (drop i d0)) S) ++ drop (i + k) d0
+    → get_elem? D (i + k) ≡ Some vd → get_elem? S k ≡ Some vs
+    → set D (i + k) (bit_xor vd vs) ≡ (X ++ xor_bytes (take (k + 1) (drop i d0)) S) ++ drop (i + (k + 1)) d0
+xor-set d0 S X D i k vd vs hX hi hk hD he hs =
+    let r : List ℕ = drop i d0 in
+    let lr : length r ≡ length d0 - i = length-drop i d0 in
+    let a : List ℕ = take k r in
+    let la : length a ≡ k = length-take_of_le k r (omega lr) in
+    let Y : List ℕ = xor_bytes a S in
+    let lY : length Y ≡ k = xor-len a S (omega la) ∙ la in
+    let Q : List ℕ = X ++ Y in
+    let lQ : length Q ≡ i + k = length-append X Y ∙ ap₂ ◌+◌ hX lY in
+    let z : ℕ = get_or r k 0 in
+    let T : List ℕ = drop (suc k) r in
+    let dz : drop (i + k) d0 ≡ z ∷ T = sym (drop-drop k i d0) ∙ drop-eq-get_or-cons r k 0 (omega lr) in
+    let hD2 : D ≡ Q ++ (z ∷ T) = hD ∙ ap (λ u. Q ++ u) dz in
+    let lD : length D ≡ length Q + length (z ∷ T) = ap length hD2 ∙ length-append Q (z ∷ T) in
+    let gd : Some vd ≡ Some (get_or D (i + k) 0) = sym he ∙ get_elem?-eq-get_or D 0 (omega (lD, lQ)) in
+    let gz : get_or D (i + k) 0 ≡ z =
+      ap (λ D'. get_or D' (i + k) 0) hD2 ∙ ap (λ n. get_or (Q ++ (z ∷ T)) n 0) (sym lQ) ∙ get-at Q T z in
+    let vdz : vd ≡ z = ap sval gd ∙ gz in
+    let vsg : vs ≡ get_or S k 0 = ap sval (sym hs ∙ get_elem?-eq-get_or S 0 hk) in
+    let e1 : k + 1 ≡ suc k = omega in
+    let tk : take (k + 1) r ≡ a ++ [ z ] = ap (λ n. take n r) e1 ∙ take-suc r k 0 (omega lr) in
+    let ext : xor_bytes (a ++ [ z ]) S ≡ Y ++ [ bit_xor z (get_or S k 0) ] = xor-extend a S k z la hk in
+    let rest : drop (i + (k + 1)) d0 ≡ T = ap (λ n. drop (i + n) d0) e1 ∙ sym (drop-drop (suc k) i d0) in
+    let b : ℕ = bit_xor z (get_or S k 0) in
+    ap₂ (λ D' n. set D' n (bit_xor vd vs)) hD2 (sym lQ)
+      ∙ set-at Q T z (bit_xor vd vs)
+      ∙ ap (λ bb. Q ++ (bb ∷ T)) (ap₂ bit_xor vdz vsg)
+      ∙ sym (append_assoc Q [ b ] T)
+      ∙ ap (λ u. u ++ T) (append_assoc X Y [ b ])
+      ∙ ap₂ ◌++◌ (ap (λ u. X ++ u) (sym ext) ∙ ap (λ u. X ++ xor_bytes u S) (sym tk)) (sym rest)
+
+-- Four more whole blocks.
+pub ok-plus4 : (key nonce : List ℕ) (c m : ℕ) → Ok key nonce c m → Ok key nonce (c + m) 4 → Ok key nonce c (m + 4)
+ok-plus4 key nonce c m ok ok4 =
+    let q : m + 4 ≡ suc (suc (suc (suc m))) = omega in
+    let e0 : c + m ≡ (c + m) + 0 = omega in
+    let e1 : c + suc m ≡ (c + m) + 1 = omega in
+    let e2 : c + suc (suc m) ≡ (c + m) + 2 = omega in
+    let e3 : c + suc (suc (suc m)) ≡ (c + m) + 3 = omega in
+    transport (sym (ap (Ok key nonce c) q))
+      ((((ok
+        , ap (λ t. length (aes_encrypt key (counter_block nonce t))) e0 ∙ ok4.0.0.0.1)
+        , ap (λ t. length (aes_encrypt key (counter_block nonce t))) e1 ∙ ok4.0.0.1)
+        , ap (λ t. length (aes_encrypt key (counter_block nonce t))) e2 ∙ ok4.0.1)
+        , ap (λ t. length (aes_encrypt key (counter_block nonce t))) e3 ∙ ok4.1)

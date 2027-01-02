@@ -144,6 +144,8 @@ pub enum Finding in Scope {
         operator: Box<NamedItem>,
         of_type: Box<NamedItem>,
     },
+    /// An operator is written behind a name between its arguments, where in front of them the same name is a path that a host lends.
+    InfixNameIsLentToo = "infix-name-is-lent-too" { written: NamedItem, in_front: NamedItem },
     /// A host lends a name behind a type that has a member of that name.
     LentNameIsAMemberToo = "lent-name-is-a-member-too" { written: NamedItem, owner: NamedItem },
     /// A path goes on behind a definition that is spelled like a child of its module, in a term that a host hands over; or like the next name of a mount's path, behind a row.
@@ -658,6 +660,10 @@ pub enum Finding in Scope {
     /// An `unfolding` line, or an `unfold … in`, names a definition of another module that is not marked `unfoldable`. (The elaborator finds it, in a tree that a front end built: a text
     /// is told so by the scope checker.)
     UnfoldingOfWhatDoesNotUnfoldHere = "unfolding-of-what-does-not-unfold-here" { definition: NamedItem },
+    /// A tactic call appears directly inside an `axiom` statement or the parameters of a `mod _` block that leads one.
+    TacticInAxiomStatement = "tactic-in-axiom-statement" { tactic: NamedItem },
+    /// An `unfold … in` expression appears directly inside an `axiom` statement.
+    UnfoldInAxiomStatement = "unfold-in-axiom-statement",
     // found by the core
     /// A record's pattern takes apart a value of a declared record, and the file may not name some of the record's fields.
     PatternOfARecordWithPrivateFields = "pattern-of-a-record-with-private-fields" {
@@ -3745,6 +3751,12 @@ impl Worded for Finding {
                     .name(operator)
                     .words("` prefix for the member, or bring the module in under another name)");
             }
+            Finding::InfixNameIsLentToo { written, in_front } => {
+                ticked(to, written);
+                to.words(" is ambiguous: in front of its arguments, ");
+                ticked(to, in_front);
+                to.words(" is a name that the host lends, and between them this would be the module's operator; write the module's whole name behind `package.`, or lend under another name");
+            }
             Finding::LentNameIsAMemberToo { written, owner } => {
                 ticked(to, written);
                 to.words(" is ambiguous: ");
@@ -4493,6 +4505,18 @@ impl Worded for Finding {
             }
             Finding::MutualBlockMarkedUnfoldableAndUnfoldsAlready => {
                 to.words("this `mutual` block is marked `unfoldable`, and it unfolds everywhere already: it is not abstract and unfolds nothing itself. Take the mark away, or make it abstract");
+            }
+            Finding::TacticInAxiomStatement { tactic } => {
+                to.words("tactic ");
+                ticked(to, tactic);
+                to.words(" cannot appear directly in an `axiom` statement")
+                    .advice()
+                    .words("write the term out directly");
+            }
+            Finding::UnfoldInAxiomStatement => {
+                to.words("`unfold … in` cannot appear directly in an `axiom` statement")
+                    .advice()
+                    .words("write the term out directly");
             }
             Finding::ModuleCouldNotBeLoaded { module, why } => {
                 to.words("module ");

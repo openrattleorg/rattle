@@ -1017,6 +1017,10 @@ pub(crate) fn resolver_under(
         let (file, why) = (file(), found::said_by_the_loader(&why));
         return Err(NoModule::of(No::ModuleHasTwoFiles { file, why }));
     }
+    if let Some(why) = project.asked_otherwise(&from, path, &mut |at| looked.at(&name, at)) {
+        let (file, why) = (file(), found::said_by_the_loader(&why));
+        return Err(NoModule::of(No::FileIsSpelledOtherwise { file, why }));
+    }
     if let Err(why) = project.usable_module(&from) {
         return Err(NoModule::of(No::UnusableModuleName {
             file: file(),

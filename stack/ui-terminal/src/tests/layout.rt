@@ -236,3 +236,45 @@ fn columns_past_the_page_cost_nothing_for_each_line() {
     assert!(page(&many, 80).rows.iter().all(|row| row.len() <= 80));
     assert!(as_fast_as(&few, &many, 80));
 }
+
+#[test]
+fn a_tab_goes_to_the_next_eighth_column_and_does_not_look_back() {
+    let pre = |text: &str| el("pre", &[], vec![t(text)]);
+    // Counted over elements, from the last line break, in cells.
+    let split = el("pre", &[], vec![t("ab"), el("b", &[], vec![t("\u{4e16}\tc\n")]), t("d\te\t\tf")]);
+    assert_eq!(text(&split, 40), "ab\u{4e16}    c\nd       e               f");
+    let lines = pre(&format!("{}\n", "\t".repeat(20)).repeat(400));
+    assert!(as_fast_as(&lines, &pre(&"\t".repeat(8_000)), 80), "each tab looks at the line before it");
+}
+
+#[test]
+fn a_long_word_is_cut_in_one_go() {
+    let words = p(&"a ".repeat(10_000));
+    assert!(as_fast_as(&words, &p(&"a".repeat(20_000)), 2), "each row copies the rest of the word");
+}
+
+#[test]
+fn columns_are_shrunk_from_the_widest() {
+    let row = |widths: &[usize]| {
+        let item = |width: &usize| el("div", &[("style", &format!("width: {width}ch"))], vec![el("hr", &[], vec![])]);
+        el("div", &[("style", "display: flex")], widths.iter().map(item).collect())
+    };
+    // The rules of the items show what each got: the narrow one all it asked
+    // for, and of the others the last a column more.
+    let shrunk = page(&row(&[9, 2, 7, 8]), 13);
+    let owners: Vec<usize> = (0..13).map(|x| shrunk.at(x, 0).expect("a cell")[0]).collect();
+    assert_eq!(owners, [0, 0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+    assert!(as_fast_as(&row(&[1; 1000]), &row(&[200; 1000]), 80), "one column is taken at a time");
+}
+
+#[test]
+fn a_caption_is_laid_out_once_at_each_level() {
+    let nested = |cell: &dyn Fn(Element) -> Element| {
+        let level = |inner, _| el("div", &[("style", "display: flex")], vec![el("table", &[], vec![cell(inner)])]);
+        (0..16).fold(t("x"), level)
+    };
+    let cells = nested(&|inner| el("tr", &[], vec![el("td", &[], vec![inner])]));
+    let captions = nested(&|inner| el("caption", &[], vec![inner]));
+    assert_eq!(text(&captions, 9), "x");
+    assert!(as_fast_as(&cells, &captions, 9), "each level doubles the work");
+}

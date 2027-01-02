@@ -5,6 +5,7 @@
 //! (such as `NoSuchKey` or `AccessDenied`), which is how S3-compatible
 //! services report why an object operation failed.
 
+use crate::role;
 use std::fmt;
 
 /// What the server said when it refused an operation: the HTTP status and
@@ -55,6 +56,8 @@ pub enum Error {
     /// The connection could not be secured, or was cut: the certificate of
     /// the server was refused, say. The text says why.
     Tls(tls::stream::Error),
+    /// The keys of a role could not be had. Nothing was sent to the store.
+    Keys(role::Error),
 }
 
 impl fmt::Display for Error {
@@ -68,6 +71,7 @@ impl fmt::Display for Error {
             Error::Server(e) => e.fmt(f),
             Error::Client(w) => write!(f, "client error: {w}"),
             Error::Tls(e) => write!(f, "no secure connection to the object store: {e}"),
+            Error::Keys(e) => e.fmt(f),
         }
     }
 }

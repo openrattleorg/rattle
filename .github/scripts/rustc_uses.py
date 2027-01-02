@@ -53,6 +53,7 @@ LEFT = {
     "rattle/compiler/antt-facade/BUILD.bazel": 1,
     "rattle/examples/ptx-host/README.md": 10,
     "site/index.html": 1,
+    "site/install/index.html": 1,
     "stack/cargo-rattle/tests/test_publish.py": 1,
     "tools/check.py": 4,
     "tools/hooks/pre-push": 2,

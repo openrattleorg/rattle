@@ -348,6 +348,7 @@ fn find_body(
     by_id.first(wanted)
 }
 
+/// The first body from `start` on that is neither a closure's nor a method of one.
 fn first_unlisted(roles: &[Role], start: usize) -> Option<usize>
     ensures { IfSome result (λ index. index < length roles.now) }
 {
@@ -380,6 +381,9 @@ pub struct ClosureBounds {
 }
 
 impl ClosureBounds {
+    /// The bounds of one body, with none added yet. It reads the regions of its closure's type into `relations`.
+    /// Without a `closure`, a method (`is_method`) takes the closure type that its receiver is or refers to, if
+    /// there is one. `inherited` counts the lifetimes of the enclosing function.
     pub fn new(
         context: &Context<'_>,
         relations: &mut Relations,
@@ -409,6 +413,7 @@ impl ClosureBounds {
         }
     }
 
+    /// Appends the bounds of another body of the same closure.
     fn add_from(&mut self, other: &ClosureBounds)
         ensures {
             (lifetimes : ℕ)
@@ -496,6 +501,7 @@ fn derived_for(context: &Context<'_>) -> Option<(ItemId, Ty)>
     as_closure(context, receiver)
 }
 
+/// `ty` with its id, if it is the type of a closure in this crate.
 fn as_closure(context: &Context<'_>, ty: Ty) -> Option<(ItemId, Ty)>
     ensures { IfSome result λ it. Has context.now.scope.table.now it.1 }
 {
@@ -598,6 +604,8 @@ fn regions_in_callee(relations: &mut Relations, context: &Context<'_>, closure: 
     regions
 }
 
+/// Makes the first of each pair outlive the second, where `regions` are those of the closure's type at one use. It
+/// also relates the type's copies of the function's lifetimes.
 fn require_shared(relations: &mut Relations, outlives: &[(Shared, Shared)], regions: Regions)
     requires regions { regions.end ≤ relations.old.tables.regions }
     requires origins {
@@ -635,6 +643,8 @@ fn copy_of(relations: &mut Relations, regions: Regions, shared: Shared) -> Optio
     }
 }
 
+/// The origin that `shared` stands for, where `regions` are those of the closure's type. Refuses the program, and
+/// gives `'static`, if that position has none.
 fn origin_of(relations: &mut Relations, mut regions: Regions, shared: Shared) -> OriginId
     requires regions { regions.end ≤ relations.old.tables.regions }
     requires origin { inherited_in shared < relations.old.tables.origins }
@@ -656,6 +666,8 @@ fn origin_of(relations: &mut Relations, mut regions: Regions, shared: Shared) ->
     }
 }
 
+/// The origin in terms that the maker knows too: `'static` or an inherited lifetime, or a position of the closure's
+/// type. `None` if it is neither.
 fn to_shared(
     relations: &Relations,
     regions: Regions,

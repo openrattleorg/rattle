@@ -1,0 +1,248 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{DecodeError, DecodeErrorKind as Kind, Document, EncodeError, MAX_BYTES, MAX_DEPTH, MAX_ELEMENTS, Value, decode, encode};
+
+/// A document with one named value.
+fn field(name: &str, value: Value) -> Document {
+    vec![(name.to_owned(), value)]
+}
+
+#[test]
+fn scalar_fields_match_the_wire_bytes() {
+    // 4-byte length, 7 + 11 + 10 + 4 + 3 element bytes, 1-byte terminator.
+    let bytes = [
+        40, 0, 0, 0,
+        0x10, b'i', 0, 0xfe, 0xff, 0xff, 0xff,
+        0x12, b'l', 0, 8, 7, 6, 5, 4, 3, 2, 1,
+        0x02, b's', 0, 3, 0, 0, 0, b'h', b'i', 0,
+        0x08, b'b', 0, 1,
+        0x0a, b'n', 0,
+        0,
+    ];
+    let doc = vec![
+        ("i".to_owned(), Value::Int32(-2)),
+        ("l".to_owned(), Value::Int64(0x0102_0304_0506_0708)),
+        ("s".to_owned(), Value::String("hi".to_owned())),
+        ("b".to_owned(), Value::Bool(true)),
+        ("n".to_owned(), Value::Null),
+    ];
+    assert_eq!(decode(&bytes), Ok(doc.clone()));
+    assert_eq!(encode(&doc).unwrap().as_slice(), &bytes);
+    assert_eq!(encode(&[]).unwrap().as_slice(), &[5, 0, 0, 0, 0]);
+    assert_eq!(decode(&[5, 0, 0, 0, 0]), Ok(Vec::new()));
+}
+
+#[test]
+fn array_and_document_use_separate_nested_lengths() {
+    // Two 12-byte nested containers, each named by a three-byte type/name prefix.
+    let bytes = [
+        35, 0, 0, 0,
+        0x03, b'd', 0, 12, 0, 0, 0, 0x10, b'x', 0, 9, 0, 0, 0, 0,
+        0x04, b'a', 0, 12, 0, 0, 0, 0x10, b'0', 0, 7, 0, 0, 0, 0,
+        0,
+    ];
+    let doc = vec![
+        ("d".to_owned(), Value::Document(field("x", Value::Int32(9)))),
+        ("a".to_owned(), Value::Array(vec![Value::Int32(7)])),
+    ];
+    assert_eq!(decode(&bytes), Ok(doc.clone()));
+    assert_eq!(encode(&doc).unwrap().as_slice(), &bytes);
+}
+
+#[test]
+fn the_other_supported_scalars_keep_their_bytes() {
+    // A binary value with a zero and a high byte, raw ObjectId, date -1, false,
+    // and binary64 negative zero. Neither widths nor IEEE bits may change.
+    let bytes = [
+        58, 0, 0, 0,
+        0x05, b'b', 0, 2, 0, 0, 0, 0, 0, 0xff,
+        0x07, b'o', 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+        0x09, b't', 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0x08, b'f', 0, 0,
+        0x01, b'z', 0, 0, 0, 0, 0, 0, 0, 0, 0x80,
+        0x0a, 0,
+        0,
+    ];
+    let doc = decode(&bytes).unwrap();
+    assert_eq!(doc[0].1, Value::Binary(vec![0, 0xff]));
+    assert_eq!(doc[1].1, Value::ObjectId([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]));
+    assert_eq!(doc[2].1, Value::DateTime(-1));
+    assert_eq!(doc[3].1, Value::Bool(false));
+    match doc[4].1 {
+        Value::Double(n) => assert_eq!(n.to_bits(), 1u64 << 63),
+        _ => panic!("expected a double"),
+    }
+    assert_eq!(doc[5], ("".to_owned(), Value::Null));
+    assert_eq!(encode(&doc).unwrap().as_slice(), &bytes);
+}
+
+#[test]
+fn ordered_unicode_and_nested_values_round_trip() {
+    let repeated = vec![
+        ("中".to_owned(), Value::String("café\0☀".to_owned())),
+        ("中".to_owned(), Value::Int32(i32::MIN)),
+        ("".to_owned(), Value::Int64(i64::MAX)),
+    ];
+    let mut list = Vec::new();
+    for n in 0..12 {
+        list.push(Value::Int32(n));
+    }
+    list.push(Value::Document(repeated));
+    list.push(Value::Array(Vec::new()));
+    list.push(Value::Binary(Vec::new()));
+    let doc = field("list", Value::Array(list));
+    let bytes = encode(&doc).unwrap();
+    assert_eq!(decode(&bytes), Ok(doc));
+}
+
+#[test]
+fn every_shorter_prefix_is_truncated() {
+    let bytes = [12, 0, 0, 0, 0x10, b'x', 0, 1, 0, 0, 0, 0];
+    for n in 0..bytes.len() {
+        assert_eq!(decode(&bytes[..n]), Err(DecodeError { offset: n, kind: Kind::Truncated }));
+    }
+    assert_eq!(decode(&bytes), Ok(field("x", Value::Int32(1))));
+}
+
+#[test]
+fn child_length_cannot_escape_its_parent() {
+    // The child asks for six bytes, but receives only its own four-byte header
+    // and one byte before the outer document closes.
+    let bytes = [13, 0, 0, 0, 0x03, b'x', 0, 6, 0, 0, 0, 0, 0];
+    assert_eq!(decode(&bytes), Err(DecodeError { offset: 12, kind: Kind::Truncated }));
+}
+
+#[test]
+fn lengths_and_terminators_are_checked() {
+    for bytes in [[4, 0, 0, 0, 0], [0xff, 0xff, 0xff, 0xff, 0]] {
+        assert_eq!(decode(&bytes), Err(DecodeError { offset: 0, kind: Kind::Length }));
+    }
+    assert_eq!(decode(&[5, 0, 0, 0, 1]), Err(DecodeError { offset: 4, kind: Kind::MissingTerminator }));
+    assert_eq!(decode(&[5, 0, 0, 0, 0, 0]), Err(DecodeError { offset: 5, kind: Kind::TrailingBytes }));
+    let no_name_end = [7, 0, 0, 0, 0x0a, b'x', 0];
+    assert_eq!(decode(&no_name_end), Err(DecodeError { offset: 5, kind: Kind::MissingTerminator }));
+    let empty_string_length = [12, 0, 0, 0, 0x02, b'x', 0, 0, 0, 0, 0, 0];
+    assert_eq!(decode(&empty_string_length), Err(DecodeError { offset: 7, kind: Kind::Length }));
+    let negative = [13, 0, 0, 0, 0x05, b'x', 0, 0xff, 0xff, 0xff, 0xff, 0, 0];
+    assert_eq!(decode(&negative), Err(DecodeError { offset: 7, kind: Kind::Length }));
+    let no_string_end = [13, 0, 0, 0, 0x02, b'x', 0, 1, 0, 0, 0, b'x', 0];
+    assert_eq!(decode(&no_string_end), Err(DecodeError { offset: 11, kind: Kind::MissingTerminator }));
+}
+
+#[test]
+fn name_and_string_utf8_errors_point_to_the_bad_byte() {
+    let name = [8, 0, 0, 0, 0x0a, 0xff, 0, 0];
+    assert_eq!(decode(&name), Err(DecodeError { offset: 5, kind: Kind::Utf8 }));
+    let text = [15, 0, 0, 0, 0x02, b'x', 0, 3, 0, 0, 0, b'a', 0xff, 0, 0];
+    assert_eq!(decode(&text), Err(DecodeError { offset: 12, kind: Kind::Utf8 }));
+    assert_eq!(encode(&field("a\0b", Value::Null)), Err(EncodeError::NameContainsZero));
+}
+
+#[test]
+fn arrays_refuse_keys_other_than_their_decimal_positions() {
+    let bytes = [16, 0, 0, 0, 0x04, b'a', 0, 8, 0, 0, 0, 0x0a, b'1', 0, 0, 0];
+    assert_eq!(decode(&bytes), Err(DecodeError { offset: 12, kind: Kind::ArrayIndex }));
+    let padded = [17, 0, 0, 0, 0x04, b'a', 0, 9, 0, 0, 0, 0x0a, b'0', b'0', 0, 0, 0];
+    assert_eq!(decode(&padded), Err(DecodeError { offset: 12, kind: Kind::ArrayIndex }));
+}
+
+#[test]
+fn invalid_boolean_and_unsupported_tags_are_not_coerced() {
+    let bool = [9, 0, 0, 0, 0x08, b'b', 0, 2, 0];
+    assert_eq!(decode(&bool), Err(DecodeError { offset: 7, kind: Kind::Boolean }));
+    let kind = [8, 0, 0, 0, 0x06, b'x', 0, 0];
+    assert_eq!(decode(&kind), Err(DecodeError { offset: 4, kind: Kind::UnsupportedType(0x06) }));
+    let subtype = [13, 0, 0, 0, 0x05, b'x', 0, 0, 0, 0, 0, 2, 0];
+    assert_eq!(decode(&subtype), Err(DecodeError { offset: 11, kind: Kind::UnsupportedBinarySubtype(2) }));
+}
+
+/// Constructs a chain of nested array values of the specified length.
+fn nested(depth: usize) -> Value {
+    let mut value = Value::Array(Vec::new());
+    for _ in 1..depth {
+        value = Value::Array(vec![value]);
+    }
+    value
+}
+
+/// Constructs the independent wire form of a root whose sole value is an array chain.
+fn nested_bytes(depth: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    // Every nonempty container contributes four length bytes, three bytes
+    // for the next element's tag and name, and a closing zero.
+    for index in 0..depth {
+        let length = (5 + 8 * (depth - index)) as i32;
+        bytes.extend_from_slice(&length.to_le_bytes());
+        let name = if index == 0 { b'a' } else { b'0' };
+        bytes.extend_from_slice(&[0x04, name, 0]);
+    }
+    bytes.extend_from_slice(&[5, 0, 0, 0, 0]);
+    for _ in 0..depth {
+        bytes.push(0);
+    }
+    bytes
+}
+
+#[test]
+fn encoder_and_decoder_bound_nesting() {
+    let inside = field("a", nested(MAX_DEPTH - 1));
+    let bytes = nested_bytes(MAX_DEPTH - 1);
+    assert_eq!(decode(&bytes), Ok(inside.clone()));
+    assert_eq!(encode(&inside), Ok(bytes));
+    let too_deep = field("a", nested(MAX_DEPTH));
+    assert_eq!(encode(&too_deep), Err(EncodeError::Depth));
+    assert_eq!(decode(&nested_bytes(MAX_DEPTH)).unwrap_err().kind, Kind::Depth);
+}
+
+/// A root with two subdocuments that together contain `count` null values.
+fn siblings(count: usize) -> Document {
+    let first = vec![("".to_owned(), Value::Null); count / 2];
+    let last = vec![("".to_owned(), Value::Null); count - first.len()];
+    vec![("a".to_owned(), Value::Document(first)), ("b".to_owned(), Value::Document(last))]
+}
+
+/// Builds the wire form of the same two subdocuments without calling the codec.
+fn sibling_bytes(count: usize) -> Vec<u8> {
+    let root_length = (5 + 2 * (3 + 5) + 2 * count) as i32;
+    let mut bytes = root_length.to_le_bytes().to_vec();
+    for (name, n) in [(b'a', count / 2), (b'b', count - count / 2)] {
+        bytes.extend_from_slice(&[0x03, name, 0]);
+        bytes.extend_from_slice(&((5 + 2 * n) as i32).to_le_bytes());
+        for _ in 0..n {
+            bytes.extend_from_slice(&[0x0a, 0]);
+        }
+        bytes.push(0);
+    }
+    bytes.push(0);
+    bytes
+}
+
+#[test]
+fn element_budget_is_shared_between_siblings() {
+    // The two subdocuments themselves also each count as an element.
+    let count = MAX_ELEMENTS - 2;
+    let doc = siblings(count);
+    let bytes = sibling_bytes(count);
+    assert_eq!(decode(&bytes), Ok(doc.clone()));
+    assert_eq!(encode(&doc), Ok(bytes));
+    assert_eq!(encode(&siblings(count + 1)), Err(EncodeError::Elements));
+    assert_eq!(decode(&sibling_bytes(count + 1)).unwrap_err().kind, Kind::Elements);
+}
+
+#[test]
+fn byte_limit_includes_lengths_and_terminators() {
+    // One generic binary value with a one-byte key takes 13 bytes besides its data.
+    let mut doc = field("b", Value::Binary(vec![0; MAX_BYTES - 13]));
+    let bytes = encode(&doc).unwrap();
+    assert_eq!(bytes.len(), MAX_BYTES);
+    assert_eq!(decode(&bytes), Ok(doc.clone()));
+    match &mut doc[0].1 {
+        Value::Binary(bytes) => bytes.push(0),
+        _ => panic!("expected binary"),
+    }
+    assert_eq!(encode(&doc), Err(EncodeError::Bytes));
+    let mut too_big = bytes;
+    too_big.push(0);
+    assert_eq!(decode(&too_big), Err(DecodeError { offset: 0, kind: Kind::Bytes }));
+}

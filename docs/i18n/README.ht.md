@@ -53,7 +53,7 @@ Pa ezite soumèt nenpòt issue oswa pull request. Nou pa janm bloke pèsonn pou 
 
 - **Kòd:** langaj, konpilatè ak bibliyotèk debaz la nan [`rattle/`](../../rattle/README.md); verifikatè prèv la nan [`antt/`](../../antt/README.md); stack aplikasyon wèb la nan [`stack/`](../../stack/README.md). Endèks crate li a montre sa chak crate fè ak sa li depann de li.
 - **Dokiman:** [gid langaj la](../../rattle/docs/GUIDE.md) nan `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) nan rasin nan gen modèl YAML pwojè a; [`stack/docs/`](../../stack/docs/README.md) se zouti ki jenere paj API yo.
-- **Estati:** kòmanse ak [endèks crate la](../../stack/README.md) oswa [sipò platfòm](../../README.md#platform-support) pou sa k ap mache kounye a. [PLAN](../../PLAN.yaml) bay objektif aktyèl yo, [TODO](../../TODO.yaml) travay konkrè ki louvri yo, ak [ROADMAP](../../ROADMAP.yaml) objektif platfòm alontèm yo.
+- **Estati:** kòmanse ak [endèks crate la](../../stack/README.md) oswa [sipò platfòm](../STATUS.md#platform-support) pou sa k ap mache kounye a. [PLAN](../../PLAN.yaml) bay objektif aktyèl yo, [TODO](../../TODO.yaml) travay konkrè ki louvri yo, ak [ROADMAP](../../ROADMAP.yaml) objektif platfòm alontèm yo.
 
 ## Eseye li nan dis minit
 
@@ -1218,7 +1218,7 @@ Nou fè konpilatè, driver ak chip fabrikan an konfyans, yo pa pwouve.
 | Mac | Bati epi mete AnTT nan cache sou Apple silicon: [kijan](../../antt/docs/building-on-macos.md) | Non |
 | Prèv ak egzanp | Nouvo pwogram verifye nan [egzanp yo](../../rattle/examples) | Wi |
 | Konpilatè ak bibliyotèk | Dyagnostik erè, fonksyon bibliyotèk ak kontra | Wi |
-| Rechèch | [Kesyon louvri yo](../../README.md#open-questions) anba a | Louvri yon issue anvan |
+| Rechèch | [Kesyon louvri yo](../ABOUT.md#open-questions) anba a | Louvri yon issue anvan |
 
 Sou yon Mac, kòmanse ak [AnTT](../../antt/docs/building-on-macos.md): li bati nan mwens pase dis minit. Konpilatè Rattle konplè a bati sou x86-64 Linux epi li pran plizyè èdtan; sou yon Mac, yon VM x86-64 Linux mache. Objektif yo se Linux, macOS, Windows, iOS, Android, wèb, ARM64, RISC-V ak GPU. [Fèy wout la](../../ROADMAP.yaml) gen yon issue swivi pou chak.
 

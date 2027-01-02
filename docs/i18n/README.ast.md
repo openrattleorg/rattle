@@ -53,7 +53,7 @@ Unvia cualquier problema o pull request ensin mieu. Nunca bloquiamos a naide por
 
 - **Códigu:** el llinguaxe, el compilador y les biblioteques principales en [`rattle/`](../../rattle/README.md); el comprobador de pruebes en [`antt/`](../../antt/README.md); la pila d'aplicaciones web en [`stack/`](../../stack/README.md). El so índiz de crates amuesa lo que fai cada crate y de qué depende.
 - **Documentación:** la [guía del llinguaxe](../../rattle/docs/GUIDE.md) ta en `rattle/docs/`. El [`docs/`](../../docs/templates/project-yaml/README.md) del raigañu tien los formularios YAML del proyeutu; [`stack/docs/`](../../stack/docs/README.md) ye la ferramienta que construye les páxines de la API.
-- **Estáu:** pa ver lo que funciona agora, entama pol [índiz de crates](../../stack/README.md) o'l [sofitu de plataformes](../../README.md#platform-support). [PLAN](../../PLAN.yaml) son los oxetivos actuales, [TODO](../../TODO.yaml) el trabayu abiertu concretu, y [ROADMAP](../../ROADMAP.yaml) llista los oxetivos de plataforma a llargu plazu.
+- **Estáu:** pa ver lo que funciona agora, entama pol [índiz de crates](../../stack/README.md) o'l [sofitu de plataformes](../STATUS.md#platform-support). [PLAN](../../PLAN.yaml) son los oxetivos actuales, [TODO](../../TODO.yaml) el trabayu abiertu concretu, y [ROADMAP](../../ROADMAP.yaml) llista los oxetivos de plataforma a llargu plazu.
 
 ## Pruébalu en diez minutos
 
@@ -1218,7 +1218,7 @@ Los compiladores, controladores y chips de los vendedores son de confianza, nun 
 | Mac | Compilar y guardar en cache AnTT n'Apple silicon: [cómo](../../antt/docs/building-on-macos.md) | non |
 | Pruebes y exemplos | Programes nuevos comprobaos en [exemplos](../../rattle/examples) | sí |
 | Compilador y biblioteques | Diagnósticos, funciones de biblioteca con contratos | sí |
-| Investigación | Les [entrugues abiertes](../../README.md#open-questions) embaxo | abri primero un asuntu |
+| Investigación | Les [entrugues abiertes](../ABOUT.md#open-questions) embaxo | abri primero un asuntu |
 
 Nun Mac entama por [AnTT](../../antt/docs/building-on-macos.md): compílase en menos de diez minutos. El compilador completu de Rattle compílase en x86-64 Linux y lleva hores; nun Mac funciona x86-64 Linux nuna máquina virtual. Los oxetivos son Linux, macOS, Windows, iOS, Android, la web, ARM64, RISC-V y GPUs. Cada unu tien un asuntu de siguimientu na [fueya de ruta](../../ROADMAP.yaml).
 

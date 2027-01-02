@@ -808,7 +808,10 @@ const NOT_COMPUTED: &str = "what the two";
 /// whatever the reason in its brackets quotes; or the two texts agree as far as they are printed, "the first 4096 bytes of the two types are identical".
 /// (That two types are identical as printed, from end to end, is a finding.)
 pub(crate) fn shows_nothing(clause: &str) -> bool {
-    clause.starts_with(NOT_COMPUTED) || agree_as_far_as_read(clause)
+    clause.starts_with(NOT_COMPUTED)
+        || clause.contains("could not be written out within the step limit")
+        || clause.contains("neither side could be written out within the step limit")
+        || agree_as_far_as_read(clause)
 }
 
 /// Whether `clause` says only that the two texts agree as far as they were read.
@@ -1659,9 +1662,27 @@ fn differ<'s>(
     if one.1.contains('`') || other.1.contains('`') {
         return String::new();
     }
-    // (the words that stand in for a term that was not written out are no print of it)
+    // (a side that stands for a term not written out within the step limit cannot be compared as
+    // printed; say which side it is, with the head of the other side, rather than nothing)
     if [one.1, other.1].contains(&crate::elab::NOT_SHOWN) {
-        return String::new();
+        let head = |text: &str| crate::message::antt_syntax::clipped(text, 80);
+        let (hidden, shown) = match (
+            one.1 == crate::elab::NOT_SHOWN,
+            other.1 == crate::elab::NOT_SHOWN,
+        ) {
+            (true, true) => {
+                return format!(
+                    "{lead} two {what} cannot be compared, neither side could be written out within the step limit: "
+                );
+            }
+            (true, false) => (one.0, (other.0, head(other.1))),
+            (false, true) => (other.0, (one.0, head(one.1))),
+            (false, false) => unreachable!(),
+        };
+        return format!(
+            "{lead} two {what} cannot be compared, the {hidden} side could not be written out within the step limit (moving a repeated part into a top-level definition may make it small enough), and the other side begins `{}` ({}): ",
+            shown.1, shown.0
+        );
     }
     let (a, b) = (Printed::of(one.1, most), Printed::of(other.1, most));
     let mut renamed = Renamed::default();
@@ -9622,6 +9643,35 @@ mod tests {
         assert_eq!(
             where_they_differ("types", ("expected", "A × B"), ("found", "A")),
             ""
+        );
+    }
+
+    /// A side that could not be written out is named as such, with the head of the other side,
+    /// instead of the clause saying nothing.
+    #[test]
+    fn an_unwritten_side_is_named_with_the_others_head() {
+        let shown = crate::elab::NOT_SHOWN;
+        let said = where_they_differ(
+            "types",
+            ("expected", shown),
+            ("found", "shows c.reg whole 0"),
+        );
+        assert!(
+            said.starts_with(
+                "as printed, the two types cannot be compared, the expected side could not be written out"
+            ) && said.contains("the other side begins `shows c.reg whole 0` (found)")
+                && super::shows_nothing(&said),
+            "{said}"
+        );
+        let said = where_they_differ("types", ("expected", "A × B"), ("found", shown));
+        assert!(
+            said.contains("the found side could not be written out"),
+            "{said}"
+        );
+        let said = where_they_differ("types", ("expected", shown), ("found", shown));
+        assert!(
+            said.contains("neither side could be written out") && super::shows_nothing(&said),
+            "{said}"
         );
     }
 

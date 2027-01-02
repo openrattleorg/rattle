@@ -1,0 +1,83 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The challenges that were given out and not answered yet.
+//!
+//! Owns: how long one waits, how many wait, and that each is given back once, to the browser that asked.
+//! Never absorbs: what an answer has to look like.
+//!
+//! In memory: with several servers, send a browser back to the one it started at.
+
+use crypto::ct;
+use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard};
+
+/// How long a person may take, in seconds.
+pub const LIFETIME: u64 = 300;
+/// The most challenges that wait at once.
+pub const MAX_WAITING: usize = 10_000;
+
+/// What a challenge was made for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// A new passkey for the account with this handle.
+    Register(Vec<u8>),
+    SignIn,
+}
+
+/// A challenge that was sent out.
+pub(crate) struct Pending {
+    pub browser: String,
+    pub challenge: [u8; crate::RANDOM],
+    pub purpose: Purpose,
+    pub started: u64,
+}
+
+/// The challenges that wait for their answer.
+pub(crate) struct Waiting {
+    /// The oldest first.
+    list: Mutex<VecDeque<Pending>>,
+    max: usize,
+}
+
+impl Waiting {
+    /// Room for `max` of them.
+    pub fn new(max: usize) -> Waiting {
+        Waiting { list: Mutex::new(VecDeque::new()), max }
+    }
+
+    /// Adds one. When `max` wait already, the oldest makes room.
+    pub fn put(&self, pending: Pending, now: u64) {
+        let mut list = self.lock();
+        list.retain(|p| is_live(p, now));
+        while list.len() >= self.max {
+            list.pop_front();
+        }
+        list.push_back(pending);
+    }
+
+    /// Takes out this challenge, if this browser asked for it and it is not too old.
+    pub fn take(&self, browser: &str, challenge: &[u8], now: u64) -> Option<Pending> {
+        let mut list = self.lock();
+        let at = list.iter().position(|p| ct::eq(&p.challenge, challenge) && ct::eq(p.browser.as_bytes(), browser.as_bytes()))?;
+        list.remove(at).filter(|p| is_live(p, now))
+    }
+
+    /// How many wait.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// The list, also after another thread panicked with it.
+    fn lock(&self) -> MutexGuard<'_, VecDeque<Pending>> {
+        self.list.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Whether it may still be answered.
+fn is_live(pending: &Pending, now: u64) -> bool {
+    now.saturating_sub(pending.started) <= LIFETIME
+}

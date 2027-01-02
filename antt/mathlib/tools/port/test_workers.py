@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""check.py and find.py with their worker processes. Run in this folder: python -m unittest test_workers"""
+"""check.py and find.py with their worker processes, and reach.py. Run in this folder: python -m unittest test_workers"""
 import json
 import os
 import runpy
@@ -90,6 +90,22 @@ class NoAffinity(unittest.TestCase):
                     find.stated([])
                 find.all_simp_lemmas()
         self.assertEqual(pool.call_args_list, [mock.call(min(8, os.cpu_count()))] * 2)
+
+
+class Reach(unittest.TestCase):
+    def test_a_submodule_imported_through_package_mathlib_is_kept(self):
+        library = TOOLS.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            project, out = Path(tmp) / "project", Path(tmp) / "mathlib"
+            project.mkdir()
+            out.mkdir()
+            (project / "Lib.antt").write_text(
+                "from package.mathlib.Core use Prelude.DecidableEq\n", encoding="utf-8"
+            )
+            (out / "antt-project.json").symlink_to(library / "antt-project.json")
+            subprocess.run([sys.executable, TOOLS / "reach.py", out, project], check=True)
+            self.assertTrue((out / "src/Core/Prelude.antt").is_file())
+            self.assertIn("pub mod Prelude\n", (out / "src/Core.antt").read_text("utf-8"))
 
 
 if __name__ == "__main__":

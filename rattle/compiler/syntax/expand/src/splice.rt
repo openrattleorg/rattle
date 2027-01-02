@@ -30,8 +30,8 @@ use limits::EffortConfig;
 use marks::{has_contract, is_partial_call};
 use std::collections::{HashMap, HashSet};
 use syntax::{
-    Bracket, Call, Fragment, Input, Nonterminal, Origin, ParsedFile, Path, TokenBuf, TokenKind,
-    Trace,
+    Bracket, Call, Fragment, Input, Nonterminal, Origin, ParsedFile, Path, SegmentArguments,
+    TokenBuf, TokenKind, Trace,
 };
 
 pub type Macros = HashMap<ItemId, Macro>;
@@ -77,14 +77,20 @@ pub fn names_in(path: Path<'_>) -> Vec<(Name, Origin)> {
 }
 
 /// A rooted name alone is called as if it followed a `$crate`.
-fn called_path(path: Path<'_>) -> Vec<(Name, Origin)> {
+fn called_path(path: Path<'_>) -> Result<Vec<(Name, Origin)>, Error> {
+    for index in 0..path.segments().len() {
+        if !matches!(path.segments().element(index).arguments(), SegmentArguments::None) {
+            return Err(Error::GenericArguments);
+        }
+    }
+
     let mut names = names_in(path);
     if names.len() == 1
         && let Origin::Rooted(_, root) = names[0].1
     {
         names.insert(0, (Name::new("crate"), Origin::Crate(root)));
     }
-    names
+    Ok(names)
 }
 
 /// Where the parts of an expanded item came from. Both sides count from the item's start.
@@ -305,7 +311,7 @@ impl Expander {
             out.append(call.before);
             rest = call.after;
             scope.move_to(call.span);
-            let path = called_path(call.path);
+            let path = at(call.span, called_path(call.path))?;
             let name = path.last().map(|last| last.0.clone());
 
             let span = counted_from(origin, call.span);
@@ -484,6 +490,13 @@ impl Expander {
             itself,
             arguments,
         } = call;
+        let path = match path {
+            Ok(path) => path,
+            Err(error) => {
+                self.latest = setting.trace;
+                return Err(error);
+            }
+        };
         let name = match path.last() {
             Some((name, Origin::Source)) => Some(name.clone()),
             _ => None,

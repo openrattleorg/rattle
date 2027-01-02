@@ -76,13 +76,27 @@ pub(super) fn window_class() -> Class {
     }
 }
 
+/// The method that takes a web view's white background away. WebKit has it but does not document it, so `open` looks
+/// for it first.
+pub(super) fn background() -> Sel {
+    sel(c"_setDrawsBackground:")
+}
+
 impl Offscreen {
     /// Starts `program`, whose first window is the page to draw. The program opens it with this `size`, rounded up.
     /// `App::title`, `App::visible` and most of `Window` mean nothing here, and any other window the program opens
     /// stays off the screen too.
-    pub fn open(app: &App<'_>, size: (f64, f64), program: Box<dyn Program>) -> Result<Self, Error> {
+    ///
+    /// With `clear` the page has no background but its own, so the picture has holes where it draws nothing.
+    pub fn open(app: &App<'_>, size: (f64, f64), clear: bool, program: Box<dyn Program>) -> Result<Self, Error> {
         let (width, height) = whole(size)?;
         begin(app, program, Mode::Hosted)?;
+        // SAFETY: after `begin` the class exists.
+        if clear && !unsafe { send_sel_for_bool(class(c"WKWebView"), sel(c"instancesRespondToSelector:"), background()) } {
+            end();
+            return Err(Error::NoFramework);
+        }
+        CLEAR.set(clear);
         // SAFETY: after `begin` the class exists and the thread is the main one. The pool is popped after the last use
         // of what is autoreleased in it.
         unsafe {
@@ -134,15 +148,35 @@ impl Offscreen {
         if rgba.len() != self.width * self.height * 4 || !self.is_open() {
             return Err(Error::NoPicture);
         }
+        let done = self.shoot();
+        let picture = TAKEN.take().filter(|_| done).ok_or(Error::NoPicture)?;
+        rgba.copy_from_slice(&picture.rgba);
+        Ok(())
+    }
+
+    /// Writes what the page looks like now over the `IOSurface` with this number, one of the host's that is as large as
+    /// the page and has `BGRA` or `RGBA` pixels. On an error it is as it was.
+    pub fn draw_to(&mut self, number: u32) -> Result<(), Error> {
+        if !self.is_open() {
+            return Err(Error::NoPicture);
+        }
+        let surface = Surface::find(number, self.size()).ok_or(Error::NoSurface)?;
+        SURFACE.set(Some(surface));
+        SHOWN.set(false);
+        let done = self.shoot();
+        SURFACE.set(None);
+        if done && SHOWN.get() { Ok(()) } else { Err(Error::NoPicture) }
+    }
+
+    /// Has the page's picture taken and waits for it; `false` when none came.
+    fn shoot(&self) -> bool {
         RUNS.set(RUNS.get() + 1); // an answer that comes after we gave up on it is not the next one's
         WANTED.set(Some((self.width, self.height)));
         TAKEN.set(None);
         take(self.window);
         let done = self.wait(&|| WANTED.get().is_none() || !self.is_open());
         WANTED.set(None);
-        let picture = TAKEN.take().filter(|_| done).ok_or(Error::NoPicture)?;
-        rgba.copy_from_slice(&picture.rgba);
-        Ok(())
+        done
     }
 
     /// The mouse is at this point, from the top left; dragging while the button is down.

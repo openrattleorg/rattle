@@ -109,6 +109,7 @@ class Client {
     message({id, method, params, result, error}) {
         if (method !== undefined) {
             this.onNotice(method, params);
+            if (method === "workspace/inlayHint/refresh" && id != null) this.send({id, result: null});
         } else {
             const done = this.waiting.get(id), fail = this.failures.get(id);
             this.waiting.delete(id);

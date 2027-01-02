@@ -43,6 +43,13 @@ async function session(port) {
     const user = {}, evil = {path: "/no/such/evil", check: ["evil"]};
     const plain = (...names) => class { constructor(...values) { names.forEach((name, at) => { this[name] = values[at]; }); } };
     const vscode = {
+        EventEmitter: class {
+            constructor() { const e = event(); this.event = e.on; this.fire = e.fire; }
+            dispose() {}
+        },
+        Position: plain("line", "character"),
+        InlayHint: plain("position", "label", "kind"),
+        InlayHintKind: {Type: 1},
         window: {
             createOutputChannel: () => ({append: (text) => { seen.log += text; }, appendLine: (text) => { seen.log += text + "\n"; }}),
             showErrorMessage: async (text) => { seen.errors.push(text); },
@@ -59,10 +66,12 @@ async function session(port) {
                 return {dispose() {}};
             },
             registerHoverProvider: record("hover"),
+            registerInlayHintsProvider: record("hints"),
             registerDefinitionProvider: record("definition"),
             registerReferenceProvider: record("references"),
             registerCompletionItemProvider: record("completion"),
             registerRenameProvider: record("rename"),
+            registerSignatureHelpProvider: record("signature"),
         },
         workspace: {
             isTrusted: false,
@@ -90,6 +99,9 @@ async function session(port) {
         MarkdownString: plain("value"),
         CompletionItem: plain("label", "kind"),
         CompletionList: plain("items", "isIncomplete"),
+        SignatureHelp: plain(),
+        SignatureInformation: plain("label", "documentation"),
+        ParameterInformation: plain("label"),
         Diagnostic: plain("range", "message", "severity"),
         DiagnosticRelatedInformation: plain("location", "message"),
         WorkspaceEdit: class {
@@ -195,6 +207,17 @@ async function session(port) {
     type("fn a() {}");
     await until(() => shown()?.length === 0, "the end of the error");
 
+    // The check finishes after the first request. No further edit is needed.
+    const provider = seen.providers.hints;
+    const hints = () => provider.provideInlayHints(document, {start: {line: 0, character: 0}, end: at}, token);
+    let refreshed = false;
+    provider.onDidChangeInlayHints(() => { refreshed = true; });
+    type("fn f() { let x = 1u8 + 1; }");
+    assert.deepEqual(await hints(), []);
+    await until(() => refreshed, "the types from the check");
+    const [hint] = await hints();
+    assert.deepEqual([hint.position.line, hint.position.character, hint.label, hint.kind], [0, 14, ": u8", 1]);
+
     // Outline nests fields and methods, and selects just the name when you jump to it.
     type("struct P { x: u8 }\nimpl P { fn f(&self) {} }");
     const symbols = () => seen.providers.symbols.provideDocumentSymbols(document);
@@ -237,6 +260,16 @@ async function session(port) {
     await seen.commands["rattle-lsp.restart"]();
     assert.deepEqual((await seen.providers.definition.provideDefinition(document, {line: 2, character: 12})).map(plainly),
         [{...place, range: [2, 3, 2, 6]}]);
+
+    // The parameters of a call, and nothing for one that is not known.
+    type("/// Dœc.\nfn go(a: u8, b: u8) {}\nfn f() { go(1, 2); no(1); }");
+    const signature = (character) => seen.providers.signature.provideSignatureHelp(document, {line: 2, character});
+    assert.deepEqual(seen.signature, ["(", ","]);
+    const {signatures: [call], ...active} = await signature(15);
+    assert.deepEqual(active, {activeSignature: 0, activeParameter: 1});
+    assert.deepEqual([call.label, call.documentation.value, call.parameters.map(({label}) => label)],
+        ["fn go(a: u8, b: u8)", "Dœc.", ["a: u8", "b: u8"]]);
+    assert.equal(await signature(22), null);
     assert.deepEqual(seen.errors, []);
 
     // A program that can't start is reported, and nothing waits for it.

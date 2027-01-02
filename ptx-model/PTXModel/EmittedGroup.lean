@@ -21,7 +21,7 @@ public section
 
 namespace PTXModel.EmittedGroup
 
-open PTXModel.Emitted (words register parameter special Special)
+open PTXModel.Emitted (words register parameter special immediate32 Special)
 
 /-- A 64-bit register. PTX has one number for each of these; keeping them apart assumes that the driver's window for
 shared memory holds no buffer. -/
@@ -218,9 +218,7 @@ private def wellNamed (regs : List (String × Nat)) (word : String) : Bool :=
       match register cls w with
       | some n => n < count && w == s!"{cls}{n}"
       | none => false
-  else match w.toNat? with
-    | some n => w == toString n && n < 2 ^ 32
-    | none => true
+  else w.toNat?.isNone || (immediate32 w).isSome
 
 inductive Argument where
   | u64 (value : BitVec 64)

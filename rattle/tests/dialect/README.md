@@ -124,7 +124,7 @@ In either dialect, a call takes the first method that fits, by Rattle's types an
 - **It also passes over a type that lacks `Send`, `Sync` or `Unpin`** only since a field is an associated type, and a pointer to a plain Rattle `dyn` that lacks `Debug` or the like.
 - **`type_id` on a `&str`, a `&[T]`, a `&Path` or a `&dyn` without `Any`,** or on a slice such as `ARRAY[..]`, gives the reference's id.
 - **`<&str>::len` and `<&[T]>::len` name the library's method,** even if your trait has one for the reference.
-- **An impl for `Box<P>`, `Rc<P>`, `&P`, `&mut P` or a guard such as `RefMut<P>` doesn't cover a pointer to a `dyn`, text or a slice,** even with `P: ?Sized`. So another trait's method of the same name can run in its place. One for `P` itself takes the reference as `P`.
+- **An impl for `Box<P>`, `Rc<P>`, `&P`, `&mut P` or a guard such as `RefMut<P>` doesn't cover a pointer to a `dyn`, text or a slice,** even with `P: ?Sized`. A method call that would need such an impl of yours is refused. It is allowed where the impl only passes the call on: it is for `&P`, `&mut P`, `Box<P>`, `Rc<P>` or `Arc<P>`, in the same crate, under `P: ?Sized + A` for its own trait `A`, which has no parameter or associated type, and the method is `(**self).name(..)` with its parameters in order. A method that takes `&mut self` must also have a name that no other trait uses. Elsewhere, write `(**value).name()`. One for `P` itself takes the reference as `P`.
 - **`Cow<'_, P>` at a parameter is a `&P` or a `P`,** so it needs `P: Clone`, where `ToOwned` isn't enough, and it doesn't cover `Cow<'_, str>`.
 - **An impl without `?Sized` still applies** to a `?Sized` parameter, to a trait's `Self`, and to an associated type, such as a `Target`. ([`unsized_lookup`](unsized_lookup/src/main.rt))
 - **On a slice, a method that takes `&mut [T]` comes before the library's trait methods,** such as `cmp`. On text, one that takes `&mut str` is never found. ([`mut_slice_lookup`](mut_slice_lookup/src/main.rt))
@@ -167,7 +167,16 @@ Macros don't record their edition, so what one writes follows its caller's. But 
 
 - **A call to a function with a `requires`,** unless that asks only for a closure's precondition, as `spawn`'s does.
 - **An override of an iterator's `count`, `last`, `nth` or `nth_back`,** which owes its trait's `ensures`. The lemmas `counts_anyhow`, `lasts_anyhow` and `skips_anyhow` in `core` answer that, but the first needs some value of `Item`. Otherwise leave the override out.
+- **A handwritten `PartialEq`, `Eq`, `PartialOrd`, `Ord` or `Hash` of `std::lang::rust::native`,** which owes the trait's laws, as [`earliest`](earliest/proofs/Impls.antt) proves for the comparisons.
+- **An `ensures` of the crate's own,** unless it is simple enough to need no proof.
+- **A function that follows a raw pointer,** which usually needs a whole proof by hand.
 - **A claim that a function ends or never panics.** A proof learns when an integer operator panics, and what it returns.
+
+A crate in the dialect needs no `proofs/` folder until it owes one of these. When it calls a proved library and checks the precondition first, as in `if a <= 10000 { lib::f(a) }`, the default tactic usually proves the call's `requires`. Then `proofs/Lib.antt` can be a single line, and the build says so when it stops at such a goal.
+
+```antt
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+```
 
 ## Why operations are rewritten after type checking
 
@@ -183,7 +192,7 @@ Besides [what both dialects lack](../../docs/REFERENCE.md#what-is-missing), it r
 - **Some moves out of a `Box`.** Moving a field empties the box, so its other fields can then be used only where that move has surely run, and not by a closure. The box itself can't be used until it is assigned, and a loop that uses what it held before can't assign it. The function can't take a raw address from its variable.
 - **Some moves out of an array.** A pattern that moves one element moves them all, so the array can't be used until it is assigned. A guard can't change an array whose `rest @ ..` its arm binds.
 - **`mem::discriminant` of a type parameter,** or of anything else that isn't an enum where it is called.
-- **A `let` that keeps `format_args!` of a temporary.** In `let it = format_args!("{}", f());`, the result of `f` is dropped when the statement ends, so a later use of `it` is refused.
+- **Some `let`s that keep `format_args!` of a temporary.** The macro's temporaries last as long as the variable, as in Rust, in a `.rs` file and in a `.rt` file with `#![conditional]`, but not if it shows an argument or a captured name twice, takes a width or a precision from an argument, or shows three or more in an order such as `{2} {0} {1}`, where captured names count as the last ones: `{} {name} {}` is such an order too. Then the result of `f` in `let it = format_args!("{0} {0}", f());` is dropped when the statement ends, so a later use of `it` is refused. ([`kept_format_args`](kept_format_args/src/main.rt))
 - **An `m[i][j]` whose `j` makes the slice `m` point elsewhere.**
 - **Some uses of a `Box` in an index.** A box on the way is borrowed before the `j` of `m[i][j]` runs, and before the `i` of `f(&mut b.x, b.y[i])`. That index can't assign or mutably borrow a pointer that leads to the box, so give it a `let` of its own.
 - **Some borrows of two fields of a `Box`.** The first has to be mutable, and in the same statement or in a `let` of its own. In separate statements, both have to be mutable. A closure captures the whole box. The function can't take a raw address from the box's variable. `let value = &mut *boxed;` avoids these.

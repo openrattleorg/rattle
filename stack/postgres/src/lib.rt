@@ -15,14 +15,15 @@
 //! certificate when the server offers it (`binding`), and
 //! `Tls::require_channel_binding` insists on it. Without `Config::tls` the connection is
 //! plain: use that on a private network only. Clear-text and MD5 password
-//! requests are refused.
+//! requests are refused. A sign-in token of a managed database
+//! (`Config::token`) answers a clear-text request, inside TLS only.
 //!
 //! Everything it decides is in the pure modules: `message` decodes what the
 //! server sends, `frontend` writes what we send, `scram`, `binding` and `login` sign
 //! in, `exchange` reads one answer, `copy` runs the COPY operations, `row`
 //! and `param` are the values, `notify` quotes channel names and holds the
 //! notifications in a bounded queue, and `value` is the text form of the rest
-//! (`f64`, `bytea`, `date`, `timestamptz`, arrays). What stays here is
+//! (`f64`, `bytea`, `date`, `timestamptz`, arrays); `vector` handles pgvector. What stays here is
 //! trusted I/O: the socket, the deadlines and the system's random bytes (Unix
 //! only for now). `upgrade` decides what the answer to `SSLRequest` allows.
 //!
@@ -34,7 +35,8 @@
 //! server error the connection is read up to `ReadyForQuery` and is usable
 //! again, and after any other failure (a broken read, a timeout, a protocol
 //! error) it is marked unusable and every later call says `Error::Unusable`; a
-//! transaction guard that is dropped rolls back; the connect deadline also
+//! transaction guard that is dropped rolls back; `run_transaction` runs a
+//! transaction again only when the server says that it met another one; the connect deadline also
 //! covers looking up the host; COPY in text format runs in and out with its
 //! limits, its middle errors read to `ReadyForQuery`, and a `CopyFail` abort
 //! that leaves the connection usable; a wait for a notification that runs out
@@ -82,6 +84,7 @@ pub mod migrate;
 pub mod notify;
 pub mod param;
 pub mod pool;
+pub mod retry;
 pub mod reuse;
 pub mod roots;
 pub mod row;
@@ -89,6 +92,7 @@ pub mod scram;
 pub mod statements;
 pub mod upgrade;
 pub mod value;
+mod vector;
 
 pub use copy::{quote_literal, CopyIn, CopyOut, ToLiteral};
 pub use error::{Error, ServerError};
@@ -100,6 +104,7 @@ pub use reuse::PoolOptions;
 pub use row::{Row, Rows};
 pub use x509::trust::Roots;
 pub use value::{Bytea, CivilTime, Date, DateDay, FromText, TimestampTz, Uuid};
+pub use vector::{Vector, VectorDistance};
 
 use exchange::{Exchange, Limits, Outcome, Stage};
 use statements::{Plan, Statements};
@@ -132,18 +137,39 @@ pub fn urandom(buf: &mut [u8]) -> io::Result<()> {
     crypto::random::fill(buf).map_err(io::Error::other)
 }
 
-/// Where and who. The password is kept out of `Debug`.
+/// Makes the sign-in token for one connection, or says why it can't. It runs on the thread that connects, once for each
+/// connection whose server asks for one. The connect deadline doesn't stop it, but the time it takes counts.
+pub type TokenSource = Arc<dyn Fn() -> Result<String, &'static str> + Send + Sync>;
+
+/// Where and who. The password and the token are kept out of `Debug`.
 #[derive(Clone)]
 pub struct Config {
     pub host: String,
     pub port: u16,
     pub user: String,
     pub password: Option<String>,
+    /// A sign-in token in place of the password. See `Config::token`.
+    pub token: Option<TokenSource>,
     /// Defaults to the user name on the server.
     pub database: Option<String>,
     /// TLS, or none (plain text). See `Tls`.
     pub tls: Option<Tls>,
 }
+
+/// What `DISCARD ALL` does, statement by statement as its page in the PostgreSQL docs lists them, without
+/// `DEALLOCATE ALL` and `DISCARD PLANS`: for a connection that keeps prepared statements, which would be lost.
+const RESET_KEEPING: [&str; 7] = [
+    "CLOSE ALL",
+    "SET SESSION AUTHORIZATION DEFAULT",
+    "RESET ALL",
+    "UNLISTEN *",
+    "SELECT pg_catalog.pg_advisory_unlock_all()",
+    "DISCARD TEMP",
+    "DISCARD SEQUENCES",
+];
+
+/// How long a pooled connection may take to answer `DISCARD ALL` when it goes back to the pool.
+pub(crate) const RESET_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What it takes to talk TLS to the server. This is libpq's `sslmode=verify-full`: the chain must lead to one of
 /// `roots` and the certificate must be for `name`, or the connection is refused before the start-up message, a
@@ -173,10 +199,18 @@ impl Tls {
 
 impl Config {
     pub fn new(host: &str, port: u16, user: &str) -> Config {
-        Config { host: host.to_string(), port, user: user.to_string(), password: None, database: None, tls: None }
+        Config { host: host.to_string(), port, user: user.to_string(), password: None, token: None, database: None, tls: None }
     }
     pub fn password(mut self, password: &str) -> Config {
         self.password = Some(password.to_string());
+        self
+    }
+    /// Signs in with a short-lived token in place of a password, as the managed databases of the clouds take one.
+    /// `make` is asked for a new one each time a server wants it, so a pool never signs in with one that has run out.
+    /// The token goes to the server as it is, so this needs TLS: `Connection::connect` refuses a token without it, next to
+    /// a password, or with `Tls::require_channel_binding`, before it connects.
+    pub fn token(mut self, make: impl Fn() -> Result<String, &'static str> + Send + Sync + 'static) -> Config {
+        self.token = Some(Arc::new(make));
         self
     }
     pub fn database(mut self, database: &str) -> Config {
@@ -202,6 +236,7 @@ impl std::fmt::Debug for Config {
             .field("port", &self.port)
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "..."))
+            .field("token", &self.token.as_ref().map(|_| "..."))
             .field("database", &self.database)
             .field("tls", &self.tls)
             .finish()
@@ -240,14 +275,20 @@ pub struct Options {
     /// call ends at `timeout` and the server may go on working. COPY is not
     /// cancelled.
     pub cancel_timeout: Duration,
-    /// The largest single message from the server.
+    /// The largest single message from the server. While signing in it is `login::MAX_MESSAGE` (30,000 bytes), if
+    /// that is less.
     pub max_message: usize,
     /// The most rows in one answer.
     pub max_rows: usize,
-    /// The most bytes of values in one answer.
+    /// The most bytes of values in one answer, each value counted as its bytes and `exchange::CELL_BYTES`
+    /// (24) more, so a row of NULLs is not free.
     pub max_result_bytes: usize,
     /// The most PBKDF2 iterations we do for a server (PostgreSQL's default is 4096).
     pub max_iterations: u32,
+    /// The fewest PBKDF2 iterations we take from a server. The proof we send lets the server, or whoever stands
+    /// in for it, try passwords, and each iteration makes a try dearer. Lower it only for a server that
+    /// stores the password with fewer, and over TLS.
+    pub min_iterations: u32,
     /// The most notifications one connection holds at once. A notification
     /// that arrives when the queue is full is `Error::TooLarge` and makes
     /// the connection unusable.
@@ -274,8 +315,9 @@ impl Default for Options {
             cancel_timeout: Duration::ZERO,
             max_message: 16 * 1024 * 1024,
             max_rows: 1_000_000,
-            max_result_bytes: 64 * 1024 * 1024,
+            max_result_bytes: 256 * 1024 * 1024,
             max_iterations: 600_000,
+            min_iterations: scram::MIN_ITERATIONS,
             max_notifications: 1000,
             max_notification_bytes: 64 * 1024 * 1024,
             max_statements: 0,
@@ -547,6 +589,17 @@ impl Connection {
             Some(tls) => Some((secure_config(config, tls)?, tls.clone())),
             None => None,
         };
+        if config.token.is_some() {
+            let Some((_, tls)) = &secure else {
+                return Err(Error::BadRequest("a sign-in token is sent as it is, so it needs TLS (Config::tls)"));
+            };
+            if tls.require_channel_binding {
+                return Err(Error::BadRequest("a sign-in token can't be bound to the certificate, and channel binding is required"));
+            }
+            if config.password.is_some() {
+                return Err(Error::BadRequest("a sign-in token and a password were both given"));
+            }
+        }
         let deadline = Instant::now().checked_add(options.connect_timeout).ok_or(Error::BadRequest("the timeout is too long"))?;
         let startup = {
             let mut pairs = vec![("user", config.user.as_str()), ("client_encoding", "UTF8")];
@@ -573,7 +626,11 @@ impl Connection {
         let _ = stream.set_nodelay(true);
         // TLS comes first and carries everything else: the start-up message, which names the user, and the
         // password proof only go out once the server's certificate has been checked.
-        let mut login = Login::new(config.password.clone(), options.nonce, options.max_iterations);
+        let mut login = match &config.token {
+            Some(token) => Login::with_token(token.clone(), options.nonce, options.max_iterations),
+            None => Login::new(config.password.clone(), options.nonce, options.max_iterations),
+        };
+        login.min_iterations = options.min_iterations;
         let transport = match &secure {
             Some((client, tls)) => {
                 let stream = start_tls(stream, client.clone(), tls, deadline)?;
@@ -583,7 +640,8 @@ impl Connection {
             }
             None => Transport::Plain(stream),
         };
-        let mut wire = Wire { transport, decoder: Decoder::new(options.max_message) };
+        // Nothing has shown yet who the server is, and signing in needs no long message.
+        let mut wire = Wire { transport, decoder: Decoder::new(options.max_message.min(login::MAX_MESSAGE)) };
         wire.write(&startup, deadline)?;
         let mut notifications = notify::Queue::new(options.max_notifications, options.max_notification_bytes);
         let tx = loop {
@@ -600,6 +658,14 @@ impl Connection {
                 Step::Ready(status) => break status,
             }
         };
+        // A password was given and nothing secures the connection: only SCRAM proves who the server is. A server
+        // (or whoever sits on the path) that says `AuthenticationOk` at once gets every statement and every row
+        // after it, and the password is never asked for. With TLS the certificate has proved the server.
+        if config.password.is_some() && config.tls.is_none() && !login.proved {
+            return Err(Error::Auth("a password was given, but the server did not ask for it and so did not prove that it knows it; without TLS this may not be the server you meant (if the server is meant to trust you, with `trust` in pg_hba.conf, leave the password out of the Config)"));
+        }
+        wire.decoder.set_max_message(options.max_message);
+
         // The names of kept statements carry random bytes of this connection (and a hash of their SQL), so that no
         // two connections share a name. Without a source of random bytes nothing is kept.
         let mut token = [0u8; 8];
@@ -751,6 +817,40 @@ impl Connection {
     /// notification of the one before.
     pub(crate) fn drop_notifications(&mut self) {
         self.notifications.clear();
+    }
+
+    /// For the pool: ends everything that the last caller set up in the session (`SET` and `set_config`, a role,
+    /// temporary tables, advisory locks, prepared statements) so that the next caller starts from a clean one.
+    /// With `Options::max_statements` above 0 the prepared statements stay (`RESET_KEEPING`).
+    /// Only on a connection that is idle: `DISCARD ALL` cannot run inside a transaction.
+    ///
+    /// It runs in the thread of whoever drops the guard, so it has a time of its own, `RESET_TIMEOUT` or the
+    /// statement timeout if that is shorter: a server that has stopped answering costs a moment, not the whole
+    /// statement time, and the connection is closed.
+    pub(crate) fn reset(&mut self) -> Result<(), Error> {
+        // Sent at once and answered in order: one round trip, also for several statements.
+        let statements: &[&str] = if self.statements.is_on() { &RESET_KEEPING } else { &["DISCARD ALL"] };
+        let result = self.run_each(statements, self.options.timeout.min(RESET_TIMEOUT));
+        match &result {
+            // Both forms end with nothing listened to.
+            Ok(()) => self.listen_stale = false,
+            Err(_) => self.make_unusable(),
+        }
+        result
+    }
+
+    /// Writes all of `statements` in one go, each a call of its own, and reads their answers until `timeout`.
+    fn run_each(&mut self, statements: &[&str], timeout: Duration) -> Result<(), Error> {
+        let deadline = Instant::now().checked_add(timeout).ok_or(Error::BadRequest("the timeout is too long"))?;
+        let mut bytes = Vec::new();
+        for sql in statements {
+            bytes.extend(frontend::query(sql, &[])?);
+        }
+        for _ in statements {
+            let mut exchange = Exchange::new_with_format(Limits { max_rows: self.options.max_rows, max_bytes: self.options.max_result_bytes }, Format::Text);
+            self.converse(&std::mem::take(&mut bytes), &mut exchange, deadline, false)?.map_err(Error::Server)?;
+        }
+        Ok(())
     }
 
     /// Records that the session listens on `channel`, once.
@@ -997,14 +1097,67 @@ impl Connection {
     /// Starts a transaction. The guard rolls back when it is dropped without
     /// `commit`.
     pub fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        self.transaction_with("BEGIN")
+    }
+
+    /// `transaction`, begun with the caller's statement: one that names an isolation level.
+    pub(crate) fn transaction_with(&mut self, begin: &str) -> Result<Transaction<'_>, Error> {
         if self.unusable {
             return Err(Error::Unusable);
         }
         if self.tx != TxStatus::Idle {
             return Err(Error::BadRequest("already in a transaction"));
         }
-        self.query("BEGIN", &[])?;
+        self.query(begin, &[])?;
         Ok(Transaction { conn: self, done: false })
+    }
+
+    /// Runs `work` in a transaction and commits it. When the server ends the
+    /// transaction because it met another one (`Error::is_conflict`), in
+    /// `work` or at the commit, everything runs again from `BEGIN` on this
+    /// connection after a short pause, `attempts` times in all.
+    ///
+    /// `work` must give back the error of a statement that failed, and may run
+    /// several times: what it does outside the database happens each time.
+    /// Any other error rolls back and is returned. So is a connection that
+    /// breaks during `COMMIT`: nobody can know then whether the server kept
+    /// the transaction, and running it again could do it twice.
+    pub fn run_transaction<T>(
+        &mut self,
+        attempts: u32,
+        mut work: impl FnMut(&mut Transaction<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if attempts == 0 {
+            return Err(Error::BadRequest("a transaction needs at least one attempt"));
+        }
+        let mut attempt = 1;
+        loop {
+            let error = match self.attempt_transaction(&mut work) {
+                Ok(value) => return Ok(value),
+                Err(e) => e,
+            };
+            // A rollback that failed has left the session in the old transaction, or broken.
+            let clean = !self.unusable && self.tx == TxStatus::Idle;
+            if attempt >= attempts || !error.is_conflict() || !clean {
+                return Err(error);
+            }
+            std::thread::sleep(retry::pause(attempt, self.options.nonce));
+            attempt += 1;
+        }
+    }
+
+    /// One attempt: `work` in a transaction, and its commit.
+    fn attempt_transaction<T>(&mut self, work: &mut impl FnMut(&mut Transaction<'_>) -> Result<T, Error>) -> Result<T, Error> {
+        let mut tx = self.transaction()?;
+        // An error leaves the guard to roll back.
+        let value = work(&mut tx)?;
+        let committed = tx.commit();
+        // PostgreSQL is out of the transaction after a failed `COMMIT`. A
+        // server that is not gets the `ROLLBACK` it waits for.
+        if committed.is_err() && !self.unusable && self.tx != TxStatus::Idle {
+            let _ = self.query("ROLLBACK", &[]);
+        }
+        committed.map(|()| value)
     }
 
     /// Ends the session with `Terminate` and closes the socket.

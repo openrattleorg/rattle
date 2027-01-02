@@ -19,13 +19,22 @@
 //! `assets --srcset PREFIX NAME MANIFEST`: prints the `srcset` of the
 //! picture NAME in the folder of MANIFEST served at PREFIX, for an `<img>`.
 
+use std::io::{self, Write};
 use std::path::Path;
 
 use assets::{Manifest, Options};
 
 fn fail(message: String) -> ! {
-    eprintln!("assets: {message}");
+    let _ = writeln!(io::stderr(), "assets: {message}");
     std::process::exit(1);
+}
+
+/// Prints one line. As in `Manifest::print`, a reader that has gone is no error.
+fn say(line: &str) {
+    match writeln!(io::stdout().lock(), "{line}").and_then(|()| io::stdout().flush()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => fail(format!("the answer can't be written: {e}")),
+        _ => {}
+    }
 }
 
 fn main() {
@@ -34,14 +43,14 @@ fn main() {
         ["--import-map", prefix, manifest] => {
             let manifest = Manifest::read(Path::new(manifest)).unwrap_or_else(|e| fail(format!("{e:?}")));
             let map = manifest.import_map(prefix).unwrap_or_else(|| fail(format!("{prefix:?} is not \"\" or like /assets")));
-            println!("{map}");
+            say(&map);
         }
         ["--srcset", prefix, name, manifest] => {
             let manifest = Manifest::read(Path::new(manifest)).unwrap_or_else(|e| fail(format!("{e:?}")));
             let srcset = manifest
                 .srcset(prefix, name)
                 .unwrap_or_else(|| fail(format!("no widths of {name:?}, or {prefix:?} is not \"\" or like /assets")));
-            println!("{srcset}");
+            say(&srcset);
         }
         [flags @ .., source, output] if !source.starts_with("--") => match options(flags) {
             Some(options) => build(source, output, options),
@@ -52,7 +61,8 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!(
+    let _ = writeln!(
+        io::stderr(),
         "usage: assets [--minify-css] [--minify-js] [--image-widths W,W...] [--jpeg-quality Q] SOURCE OUTPUT\n       \
          assets --import-map PREFIX MANIFEST\n       assets --srcset PREFIX NAME MANIFEST"
     );
@@ -89,8 +99,8 @@ fn options(flags: &[&str]) -> Option<Options> {
 fn build(source: &str, output: &str, options: Options) {
     match assets::build_with(Path::new(source), Path::new(output), options) {
         Ok(manifest) => {
-            for (name, hashed) in manifest.iter() {
-                println!("{name} {hashed}");
+            if let Err(e) = manifest.print(&mut io::stdout().lock()) {
+                fail(format!("the files are written, but their names can't be: {e}"));
             }
         }
         Err(e) => fail(format!("{e:?}")),

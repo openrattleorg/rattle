@@ -100,7 +100,7 @@ check_cells() {
     fails cells 'a Send that leaves out a parameter beside a pointer' 'another thread have a field'
 
     # These rebuild a crate of the library, so they come last, and core's after std's.
-    edit std/src/rc.rt 'unsafe impl<T> Owns for Rc<T>' 'unsafe impl<T: Send + Sync> Send for Rc<T> {} unsafe impl<T> Owns for Rc<T>'
+    edit std/src/rc.rt 'unsafe impl<T, A: Allocator> Owns for Rc<T, A>' 'unsafe impl<T: Send + Sync, A: Allocator + Send> Send for Rc<T, A> {} unsafe impl<T, A: Allocator> Owns for Rc<T, A>'
     refuses_impl std 'an Rc that is Send' src/rc.rt
 
     edit core/src/cell/plain_cell.rt 'unsafe impl<T: Send> Send' 'unsafe impl<T: Send> Sync for Cell<T> {} unsafe impl<T: Send> Send'

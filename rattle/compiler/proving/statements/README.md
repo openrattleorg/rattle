@@ -10,7 +10,7 @@ fn divide(x: u8, y: u8) -> u8
     }
 ```
 
-`partial allows pre run post` says that from `pre`, the function is safe, does only what `allows` says, and returns only with `post`. `total` adds that it ends, and `total_if ends allows pre run post` that it ends if `ends`. Each condition binds `this-call` and then the parameters, and `post` also binds the result. Under `#[track_caller]` there is one more parameter, after the written ones, which a condition binds as `_`. A condition has to be one λ that spells each parameter and the result with its own name or `_`, so reordering parameters can't change what it says. Nothing else in a spec may be called `partial`, `total` or `total_if`. A triple that `specs/` builds or exports isn't checked, and takes them by position. So does a member like `m-total_if`.
+`partial allows pre run post` says that from `pre`, the function is safe, does only what `allows` says, and returns only with `post`. `total` adds that it ends, and `total_if ends allows pre run post` that it ends if `ends`. Each condition binds `this-call` and then the parameters, and `post` also binds the result. Under `#[track_caller]` there is one more parameter, after the written ones, which a condition binds as `_`. A condition has to be one λ that spells each parameter and the result with its own name or `_`, so reordering parameters can't change what it says. Each triple and each `performs_only` is about the call itself: its run is the variable of the text's first `λ`. It can't stand left of a `→`, or under a `let`, a `do`, a `(x : A) ×` or another operator, even beside a fact that has one, unless that is in parentheses. Nor may an import bring one from the logic under another name, or through a module's name. Nothing else in a spec may be called `partial`, `total` or `total_if`. A triple that `specs/` builds or exports isn't checked, and takes them by position. So does a member like `m-total_if`.
 
 A spec is a function's whole contract, so it is refused where a mark would promise more. Under `#![total]` the function says `#[partial]`, which only cancels that. A crate with `#![never_panics]` can't have one. `limited_to` and a spec that names the other clauses, both below, are the exceptions to all three. So is a closure's spec, which replaces its crate's mark.
 
@@ -297,7 +297,7 @@ The function is stated as if its header wrote the real type. So a clause or a ca
 - **`result-Trait`** in an `ensures` is the members of the real impl, for each trait of the first `impl Trait`. It is refused if several have that name, supertraits included.
 - **A closure in the real type** is stated with the headers, and has only its written clauses. Those can't name its function's ghost parameters, and its function pointers have the default contract.
 - **No proof:** a trait's method that returns a generic `async fn`'s future at a type that borrows for the call; and a real type that takes another's associated type, if its lifetime comes only through a binding on an adapter or a closure, as `Map`'s `Item` does.
-- **AnTT refuses two forms of `impl Future`.** One is a generic `async fn`'s future, if that has a bound whose trait has an `async` method. The other is an `async` block that captures the future of an `async fn` or of another block. For both, make that future inside a block, as in `async move { inner(f).await }`.
+- **AnTT refuses an `impl Future`** that is an `async` block which captures the future of an `async fn` or of another block. Make that future inside the block, as in `async move { inner(f).await }`.
 
 ## A method that returns `impl Trait` or is `async`
 
@@ -380,6 +380,8 @@ A trait takes those of the types in its methods' headers in the same way, and th
 ## Derived comparisons and hashes
 
 A derived `PartialEq`, `Eq`, `PartialOrd`, `Ord` or `Hash` gets its ghost members, its laws and its method's proof from its fields' impls. core's `specs/Derive/Shapes.antt` says what a comparison returns.
+
+The `==` of an `Option`, a `Result`, a `Poll` or a `ControlFlow` ends if the payloads that it compares do. So comparing with `None` asks nothing of the payload's `==`. It may still panic wherever a payload's `==` may.
 
 A type with an `impl Model` has its fields read back from the model. By default a struct's model is taken for its one field, for a record with its fields' names, or for a tuple if they have none. A `PhantomData` doesn't count. For any other model, and for an enum, `specs/Lib.antt` has an `abbrev pub NAME-fields`, such as `m-Id-fields` for `m::Id`; see `tests/prover/derives/models`. If either reads the fields wrongly, the derived methods are left with goals. A model that forgets a field can't work, since a comparison's result has to depend only on the two models.
 

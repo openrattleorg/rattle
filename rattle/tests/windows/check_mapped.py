@@ -178,7 +178,7 @@ if rel:
         need(size >= 8 and size % 4 == 0, 'bad relocation block')
         done += size
     need(done == relsize, 'relocation blocks do not fill the directory')
-# The debug directory (`check_image.py` judges images of `pe::write`, which have another layout, and cannot read this one; the
+# The debug directory (`check_image.rt` judges images of `pe::write`, which have another layout, and cannot read this one; the
 # build id is read the same way as there). One entry of type 16 (REPRO) in a section, whose data is a length and a hash of the whole file
 # with the hash's own bytes zero, and that the writer filled in last.
 dbg, dbgsize = dirs[6]

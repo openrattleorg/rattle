@@ -53,7 +53,7 @@ Open Rattle የRattle የክፍት ምንጭ የማህበረሰብ fork ነው�
 
 - **ኮድ፦** [`rattle/`](../../rattle/README.md) ቋንቋውን፣ compiler እና standard library ይይዛል፤ [`antt/`](../../antt/README.md) proof checker ነው፤ [`stack/`](../../stack/README.md) የweb application stack ነው። የcrate ማውጫው እያንዳንዱ crate ምን እንደሚሠራና በምን ላይ እንደሚመሠረት ያሳያል።
 - **ሰነዶች፦** [የቋንቋ መመሪያው](../../rattle/docs/GUIDE.md) በ`rattle/docs/` ስር ነው። በroot ያለው [`docs/`](../../docs/templates/project-yaml/README.md) የፕሮጀክት YAML template ይይዛል፤ [`stack/docs/`](../../stack/docs/README.md) የAPI ገጾችን የሚያመነጭ መሣሪያ ነው።
-- **ሁኔታ፦** አሁን ለሚሠራው ከ[crate ማውጫ](../../stack/README.md) ወይም ከ[platform ድጋፍ](../../README.md#platform-support) ጀምሩ። [PLAN](../../PLAN.yaml) የአሁን ዓላማዎችን፣ [TODO](../../TODO.yaml) የተወሰኑ ክፍት ተግባሮችን ይዘረዝራል፣ [ROADMAP](../../ROADMAP.yaml) ደግሞ የረዥም ጊዜ የplatform ዒላማዎችን ያሳያል።
+- **ሁኔታ፦** አሁን ለሚሠራው ከ[crate ማውጫ](../../stack/README.md) ወይም ከ[platform ድጋፍ](../STATUS.md#platform-support) ጀምሩ። [PLAN](../../PLAN.yaml) የአሁን ዓላማዎችን፣ [TODO](../../TODO.yaml) የተወሰኑ ክፍት ተግባሮችን ይዘረዝራል፣ [ROADMAP](../../ROADMAP.yaml) ደግሞ የረዥም ጊዜ የplatform ዒላማዎችን ያሳያል።
 
 ## በአሥር ደቂቃ ውስጥ ሞክሩት
 
@@ -1218,7 +1218,7 @@ TPU, Trainium እና Inferentia instruction setአቸውን አያትሙም፣ �
 | Mac | AnTT በApple silicon ይገነባል cacheም ያደርጋል፦ [እንዴት](../../antt/docs/building-on-macos.md) | አይ |
 | ማስረጃዎች እና ምሳሌዎች | በ[ምሳሌዎቹ](../../rattle/examples) ውስጥ አዲስ የተረጋገጡ ፕሮግራሞች | አዎ |
 | Compiler እና library | Diagnostic፣ ከcontract ጋር የlibrary function | አዎ |
-| ምርምር | ከታች ያሉ [ክፍት ጥያቄዎች](../../README.md#open-questions) | መጀመሪያ issue ክፈቱ |
+| ምርምር | ከታች ያሉ [ክፍት ጥያቄዎች](../ABOUT.md#open-questions) | መጀመሪያ issue ክፈቱ |
 
 በMac ላይ ከ[AnTT](../../antt/docs/building-on-macos.md) ጀምሩ፦ በአሥር ደቂቃ ገደማ ይገነባል። ሙሉው የRattle compiler በx86-64 Linux ላይ ይገነባል፣ ሰዓታትም ይወስዳል፤ በMac ላይ x86-64 Linux VM ይሠራል። ዓላማው Linux, macOS, Windows, iOS, Android, ድር, ARM64, RISC-V እና GPU ነው። [የመንገድ ካርታው](../../ROADMAP.yaml) ለእያንዳንዱ tracking issue አለው።
 

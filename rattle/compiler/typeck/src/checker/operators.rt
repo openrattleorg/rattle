@@ -474,6 +474,8 @@ impl<'src> Checker<'src> {
         self.right_operand(applied, source)
     }
 
+    /// Builds the assignment of `value` to `place` and gives it type `()`. If `place` is the value of
+    /// a `Moved` field, `value` is wrapped back into a `Moved` and the field is the target.
     pub(super) fn assign_after_value(&mut self, span: Span, place: Expr, value: Expr) -> Expr
         requires { HasExpr self.old.cx place × HasExpr self.old.cx value }
         ensures { Builds self.old.cx self.new.cx result }
@@ -487,6 +489,11 @@ impl<'src> Checker<'src> {
             .add(ExprKind::Assign(None, target, given), self.cx.unit(), span)
     }
 
+    /// Finishes `place op= value` once both operands are checked. An overloaded operator calls its
+    /// trait method with `&mut place`. If `place` is the value of a `Moved` field, a path goes
+    /// through `assign_to_moved` and any other field is rejected with `UnalignedPart`. Otherwise it
+    /// builds the assignment; when the right operand was read through a `&` and evaluating it may
+    /// change which place is found, it re-borrows `place` first.
     fn assign_after_right(&mut self, applied: Applied, operation: Operation, value: Expr) -> Expr
         requires { HasApplied self.old.cx applied × HasExpr self.old.cx value }
         ensures { Builds self.old.cx self.new.cx result }
@@ -549,6 +556,10 @@ impl<'src> Checker<'src> {
         matches!(kind, ExprKind::Variable(_))
     }
 
+    /// Starts checking `source as written`: resolves the target type and checks the operand with
+    /// `Rest::Cast`. A literal operand gets a hint when the target type is known: the target type
+    /// itself, except that a pointer target hints `usize` and a `char` target hints `u8`. A closure
+    /// is checked against the cast's type.
     pub(super) fn cast(
         &mut self,
         span: Span,
@@ -581,6 +592,9 @@ impl<'src> Checker<'src> {
         self.expr(source, is_closure.then_some(to), Rest::Cast(cast))
     }
 
+    /// Finishes a cast once its operand is checked. A literal operand is unified with the cast's
+    /// hint when it fits; the cast is built now or deferred with `cast_later` when a type is still
+    /// open. The result is wrapped so the cast is a value of the target type.
     pub(super) fn cast_after_operand(&mut self, cast: Cast, operand: Expr) -> Expr
         requires { HasCast self.old.cx cast × HasExpr self.old.cx operand }
         ensures { Builds self.old.cx self.new.cx result }
@@ -632,6 +646,11 @@ impl<'src> Checker<'src> {
         operand
     }
 
+    /// Builds the conversion of an already-checked `operand` to `to`. Most cases are a coercion,
+    /// with special cases: scalars and pointers go through `usize` when needed, a castable enum
+    /// with an integer target becomes its discriminant, and a reference to an array cast to a
+    /// pointer to its element goes through a pointer to the array (a pointer to the whole array is
+    /// a coercion).
     fn cast_operand(&mut self, span: Span, operand: Expr, to: Ty) -> Expr
         requires { HasExpr self.old.cx operand × HasTy self.old.cx to }
         ensures { Builds self.old.cx self.new.cx result }
@@ -673,6 +692,8 @@ impl<'src> Checker<'src> {
     }
 }
 
+/// Whether the right operand was used as written (`BuiltIn`) or read through a `&`
+/// (`ThroughReference`), as arithmetic reads a number.
 fn built_in(right: Expr, written: Expr) -> Operation {
     if right == written {
         Operation::BuiltIn
@@ -681,6 +702,8 @@ fn built_in(right: Expr, written: Expr) -> Operation {
     }
 }
 
+/// Whether the expression is a literal, also through unary operators, blocks, `const` blocks and
+/// `unsafe` blocks that end in it.
 fn is_literal(source: syntax::Expr) -> bool {
     let mut inner = source;
     while let Some(part) = cast_part(inner) {
@@ -707,6 +730,8 @@ fn cast_part<'src>(source: Source<'src>) -> Option<Source<'src>> {
     }
 }
 
+/// The borrow that a written access asks for: `&` is shared, a pinned mutable borrow is pinned,
+/// and any other `&mut` is unique.
 pub(super) fn access_of(written: syntax::Access) -> Access {
     if !written.is_mutable() {
         Access::Shared
@@ -717,6 +742,7 @@ pub(super) fn access_of(written: syntax::Access) -> Access {
     }
 }
 
+/// Maps a written arithmetic or bitwise operator to the checker's binary operator.
 fn arithmetic(op: ArithmeticOp) -> BinaryOp {
     match op {
         ArithmeticOp::Add => BinaryOp::Add,
@@ -732,6 +758,7 @@ fn arithmetic(op: ArithmeticOp) -> BinaryOp {
     }
 }
 
+/// Maps a written comparison operator to the checker's binary operator.
 fn comparison(op: CompareOp) -> BinaryOp {
     match op {
         CompareOp::Eq => BinaryOp::Eq,

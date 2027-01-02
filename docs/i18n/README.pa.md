@@ -53,7 +53,7 @@ Open Rattle, Rattle ਦਾ ਓਪਨ ਸੋਰਸ ਭਾਈਚਾਰਕ ਫੋ�
 
 - **ਕੋਡ:** [`rattle/`](../../rattle/README.md) ਵਿੱਚ ਭਾਸ਼ਾ, ਕੰਪਾਈਲਰ ਅਤੇ ਸਟੈਂਡਰਡ ਲਾਇਬ੍ਰੇਰੀ; [`antt/`](../../antt/README.md) ਪਰੂਫ਼ ਚੈੱਕਰ; [`stack/`](../../stack/README.md) ਵੈੱਬ ਐਪਲੀਕੇਸ਼ਨ ਸਟੈਕ। ਉਸ ਦਾ crates ਸੂਚਕ ਦੱਸਦਾ ਹੈ ਕਿ ਹਰ ਇੱਕ ਕੀ ਕਰਦਾ ਅਤੇ ਕਿਸ 'ਤੇ ਨਿਰਭਰ ਹੈ।
 - **ਦਸਤਾਵੇਜ਼:** [ਭਾਸ਼ਾ ਗਾਈਡਾਂ](../../rattle/docs/GUIDE.md) `rattle/docs/` ਵਿੱਚ ਹਨ। ਰੂਟ ਦੇ [`docs/`](../../docs/templates/project-yaml/README.md) ਵਿੱਚ ਪ੍ਰੋਜੈਕਟ ਦੇ YAML ਟੈਂਪਲੇਟ; [`stack/docs/`](../../stack/docs/README.md) API ਪੰਨੇ ਬਣਾਉਣ ਵਾਲਾ ਸੰਦ ਹੈ।
-- **ਹਾਲਤ:** ਅੱਜ ਕੀ ਚੱਲਦਾ ਹੈ, ਇਸ ਲਈ [crates ਸੂਚਕ](../../stack/README.md) ਜਾਂ [ਪਲੇਟਫਾਰਮ ਸਹਿਯੋਗ](../../README.md#platform-support) ਤੋਂ ਸ਼ੁਰੂ ਕਰੋ। [PLAN](../../PLAN.yaml) ਮੌਜੂਦਾ ਟੀਚੇ, [TODO](../../TODO.yaml) ਬਾਕੀ ਖ਼ਾਸ ਕੰਮ ਅਤੇ [ROADMAP](../../ROADMAP.yaml) ਲੰਮੇ ਸਮੇਂ ਦੇ ਪਲੇਟਫਾਰਮ ਟੀਚੇ ਦਰਜ ਕਰਦੇ ਹਨ।
+- **ਹਾਲਤ:** ਅੱਜ ਕੀ ਚੱਲਦਾ ਹੈ, ਇਸ ਲਈ [crates ਸੂਚਕ](../../stack/README.md) ਜਾਂ [ਪਲੇਟਫਾਰਮ ਸਹਿਯੋਗ](../STATUS.md#platform-support) ਤੋਂ ਸ਼ੁਰੂ ਕਰੋ। [PLAN](../../PLAN.yaml) ਮੌਜੂਦਾ ਟੀਚੇ, [TODO](../../TODO.yaml) ਬਾਕੀ ਖ਼ਾਸ ਕੰਮ ਅਤੇ [ROADMAP](../../ROADMAP.yaml) ਲੰਮੇ ਸਮੇਂ ਦੇ ਪਲੇਟਫਾਰਮ ਟੀਚੇ ਦਰਜ ਕਰਦੇ ਹਨ।
 
 ## ਦਸ ਮਿੰਟਾਂ ਵਿੱਚ ਅਜ਼ਮਾਓ
 
@@ -1218,7 +1218,7 @@ TPU, Trainium ਅਤੇ Inferentia ਆਪਣਾ ਇੰਸਟ੍ਰਕਸ਼ਨ �
 | Mac | AnTT Apple silicon 'ਤੇ ਬਿਲਡ ਤੇ ਕੈਸ਼ ਹੁੰਦਾ ਹੈ: [ਕਿਵੇਂ](../../antt/docs/building-on-macos.md) | ਨਹੀਂ |
 | ਸਬੂਤ ਅਤੇ ਮਿਸਾਲਾਂ | [ਮਿਸਾਲਾਂ](../../rattle/examples) ਵਿੱਚ ਨਵੇਂ ਜਾਂਚੇ ਪ੍ਰੋਗਰਾਮ | ਹਾਂ |
 | ਕੰਪਾਈਲਰ ਅਤੇ ਲਾਇਬ੍ਰੇਰੀ | ਡਾਇਗਨੌਸਟਿਕ, ਇਕਰਾਰ ਵਾਲੇ ਲਾਇਬ੍ਰੇਰੀ ਫੰਕਸ਼ਨ | ਹਾਂ |
-| ਖੋਜ | ਹੇਠਲੇ [ਖੁੱਲ੍ਹੇ ਸਵਾਲ](../../README.md#open-questions) | ਪਹਿਲਾਂ issue ਖੋਲ੍ਹੋ |
+| ਖੋਜ | ਹੇਠਲੇ [ਖੁੱਲ੍ਹੇ ਸਵਾਲ](../ABOUT.md#open-questions) | ਪਹਿਲਾਂ issue ਖੋਲ੍ਹੋ |
 
 Mac 'ਤੇ [AnTT](../../antt/docs/building-on-macos.md) ਤੋਂ ਸ਼ੁਰੂ ਕਰੋ: ਉਹ ਲਗਭਗ ਦਸ ਮਿੰਟਾਂ ਵਿੱਚ ਬਿਲਡ ਹੁੰਦਾ ਹੈ। ਪੂਰਾ Rattle ਕੰਪਾਈਲਰ x86-64 Linux 'ਤੇ ਬਿਲਡ ਹੁੰਦਾ ਹੈ ਅਤੇ ਘੰਟੇ ਲੈਂਦਾ ਹੈ; Mac 'ਤੇ x86-64 Linux ਵਰਚੁਅਲ ਮਸ਼ੀਨ ਕੰਮ ਆਉਂਦੀ ਹੈ। ਟਾਰਗੇਟ: Linux, macOS, Windows, iOS, Android, ਵੈੱਬ, ARM64, RISC-V ਅਤੇ GPU। [ਰੋਡਮੈਪ](../../ROADMAP.yaml) 'ਤੇ ਹਰ ਇੱਕ ਦਾ ਟਰੈਕਿੰਗ issue ਹੈ।
 

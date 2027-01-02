@@ -53,7 +53,7 @@ Open Rattle, Rattle को खुला स्रोत सामुदायि
 
 - **कोड:** [`rattle/`](../../rattle/README.md) मा भाषा, कम्पाइलर र मानक लाइब्रेरी छन्; [`antt/`](../../antt/README.md) प्रुफ चेकर हो; [`stack/`](../../stack/README.md) वेब एप्लिकेसन स्ट्याक हो। यसको crate अनुक्रमणिकाले हरेक crate के गर्छ र केमा निर्भर छ देखाउँछ।
 - **कागजात:** [भाषा गाइड](../../rattle/docs/GUIDE.md) `rattle/docs/` मा छ। मूल [`docs/`](../../docs/templates/project-yaml/README.md) मा परियोजनाका YAML टेम्प्लेट छन्; [`stack/docs/`](../../stack/docs/README.md) API पृष्ठ बनाउने औजार हो।
-- **अवस्था:** अहिले के चल्छ भन्नका लागि [crate अनुक्रमणिका](../../stack/README.md) वा [प्लेटफर्म समर्थन](../../README.md#platform-support) बाट सुरु गर्नुहोस्। [PLAN](../../PLAN.yaml) ले हालका लक्ष्य, [TODO](../../TODO.yaml) ले निश्चित खुला काम, र [ROADMAP](../../ROADMAP.yaml) ले दीर्घकालीन प्लेटफर्म लक्ष्य देखाउँछ।
+- **अवस्था:** अहिले के चल्छ भन्नका लागि [crate अनुक्रमणिका](../../stack/README.md) वा [प्लेटफर्म समर्थन](../STATUS.md#platform-support) बाट सुरु गर्नुहोस्। [PLAN](../../PLAN.yaml) ले हालका लक्ष्य, [TODO](../../TODO.yaml) ले निश्चित खुला काम, र [ROADMAP](../../ROADMAP.yaml) ले दीर्घकालीन प्लेटफर्म लक्ष्य देखाउँछ।
 
 ## दस मिनेटमा आजमाउनुहोस्
 
@@ -1218,7 +1218,7 @@ TPU, Trainium र Inferentia ले आफ्ना निर्देशन स
 | Mac | AnTT Apple silicon मा बन्छ र क्यास हुन्छ: [कसरी](../../antt/docs/building-on-macos.md) | चाहिँदैन |
 | प्रमाण र उदाहरण | [उदाहरण](../../rattle/examples) मा नयाँ प्रमाणित प्रोग्राम | चाहिन्छ |
 | कम्पाइलर र लाइब्रेरी | निदान सन्देश, अनुबन्धसहितका लाइब्रेरी फङ्सन | चाहिन्छ |
-| अनुसन्धान | तलका [खुला प्रश्न](../../README.md#open-questions) | पहिले इस्यु खोल्नुहोस् |
+| अनुसन्धान | तलका [खुला प्रश्न](../ABOUT.md#open-questions) | पहिले इस्यु खोल्नुहोस् |
 
 Mac मा [AnTT](../../antt/docs/building-on-macos.md) बाट सुरु गर्नुहोस्: करिब दस मिनेटमा बन्छ। पूरा Rattle कम्पाइलर x86-64 Linux मा बन्छ र घण्टौँ लाग्छ; Mac मा x86-64 Linux VM चल्छ। लक्ष्य Linux, macOS, Windows, iOS, Android, वेब, ARM64, RISC-V र GPU हो। [रोडम्याप](../../ROADMAP.yaml) मा प्रत्येकको ट्र्याकिङ इस्यु छ।
 

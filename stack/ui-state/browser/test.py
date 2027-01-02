@@ -16,6 +16,7 @@ import threading
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 import programs  # noqa: E402
+from chrome import stop  # noqa: E402
 
 
 def build(work, output):
@@ -65,8 +66,7 @@ def run(work):
         except queue.Empty:
             result = "no result within 60 seconds"
         finally:
-            chrome.kill()
-            chrome.wait()
+            stop(chrome)
             server.shutdown()
     if result != "passed":
         raise SystemExit(result)

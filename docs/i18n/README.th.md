@@ -53,7 +53,7 @@ Open Rattle คือฟอร์กแบบเปิดของ Rattle ที
 
 - **โค้ด:** [`rattle/`](../../rattle/README.md) มีภาษา คอมไพเลอร์ และไลบรารีมาตรฐาน [`antt/`](../../antt/README.md) มีตัวตรวจบทพิสูจน์ [`stack/`](../../stack/README.md) มีสแตกสำหรับเว็บแอป ดัชนี crate ของมันบอกว่าแต่ละตัวทำอะไรและพึ่งพาอะไร
 - **เอกสาร:** [คู่มือภาษา](../../rattle/docs/GUIDE.md) อยู่ใน `rattle/docs/` [`docs/`](../../docs/templates/project-yaml/README.md) ที่รากมีแม่แบบ YAML ของโปรเจกต์ [`stack/docs/`](../../stack/docs/README.md) คือตัวสร้างหน้า API
-- **สถานะ:** สิ่งที่ใช้ได้วันนี้ดู [ดัชนี crate](../../stack/README.md) หรือ [การรองรับแพลตฟอร์ม](../../README.md#platform-support) [PLAN](../../PLAN.yaml) มีเป้าหมายปัจจุบัน [TODO](../../TODO.yaml) มีงานค้างพร้อมคำอธิบาย [ROADMAP](../../ROADMAP.yaml) มีเป้าหมายแพลตฟอร์มที่กว้างกว่า
+- **สถานะ:** สิ่งที่ใช้ได้วันนี้ดู [ดัชนี crate](../../stack/README.md) หรือ [การรองรับแพลตฟอร์ม](../STATUS.md#platform-support) [PLAN](../../PLAN.yaml) มีเป้าหมายปัจจุบัน [TODO](../../TODO.yaml) มีงานค้างพร้อมคำอธิบาย [ROADMAP](../../ROADMAP.yaml) มีเป้าหมายแพลตฟอร์มที่กว้างกว่า
 
 ## ลองในสิบนาที
 
@@ -1218,7 +1218,7 @@ TPU, Trainium และ Inferentia ไม่เผยแพร่ชุดคำ
 | Mac | AnTT สร้างและแคชบน Apple silicon: [วิธี](../../antt/docs/building-on-macos.md) | ไม่ |
 | บทพิสูจน์และตัวอย่าง | โปรแกรมทวนสอบใหม่ใน [ตัวอย่าง](../../rattle/examples) | ใช่ |
 | คอมไพเลอร์และไลบรารี | ข้อความวินิจฉัย ฟังก์ชันไลบรารีพร้อมสัญญา | ใช่ |
-| งานวิจัย | [ปัญหาที่ยังเปิด](../../README.md#open-questions) ด้านล่าง | เปิด issue ก่อน |
+| งานวิจัย | [ปัญหาที่ยังเปิด](../ABOUT.md#open-questions) ด้านล่าง | เปิด issue ก่อน |
 
 บน Mac เริ่มที่ [AnTT](../../antt/docs/building-on-macos.md): สร้างในราวสิบนาที คอมไพเลอร์ Rattle ตัวเต็มสร้างบน x86-64 Linux และใช้เวลาหลายชั่วโมง บน Mac เครื่องเสมือน x86-64 Linux ก็พอ เป้าหมายคือ Linux, macOS, Windows, iOS, Android, เว็บ, ARM64, RISC-V และ GPU [โรดแมป](../../ROADMAP.yaml) มี issue ติดตามของแต่ละอย่าง
 

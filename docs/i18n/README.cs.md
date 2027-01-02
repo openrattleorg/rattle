@@ -53,7 +53,7 @@ Posílejte jakékoli issue nebo pull request. Nikdy nezakazujeme lidi za poctivo
 
 - **Kód:** [`rattle/`](../../rattle/README.md) obsahuje jazyk, překladač a standardní knihovnu; [`antt/`](../../antt/README.md) ověřovač důkazů; [`stack/`](../../stack/README.md) stack pro webové aplikace. Jeho index crates říká, co který crate dělá a na čem závisí.
 - **Dokumentace:** [příručka jazyka](../../rattle/docs/GUIDE.md) je v `rattle/docs/`. Kořenový [`docs/`](../../docs/templates/project-yaml/README.md) obsahuje YAML šablony projektu; [`stack/docs/`](../../stack/docs/README.md) je generátor stránek API.
-- **Stav:** co dnes funguje, najdete v [indexu crates](../../stack/README.md) nebo v [podpoře platforem](../../README.md#platform-support). [PLAN](../../PLAN.yaml) má aktuální cíle, [TODO](../../TODO.yaml) vymezenou otevřenou práci, [ROADMAP](../../ROADMAP.yaml) širší cíle platforem.
+- **Stav:** co dnes funguje, najdete v [indexu crates](../../stack/README.md) nebo v [podpoře platforem](../STATUS.md#platform-support). [PLAN](../../PLAN.yaml) má aktuální cíle, [TODO](../../TODO.yaml) vymezenou otevřenou práci, [ROADMAP](../../ROADMAP.yaml) širší cíle platforem.
 
 ## Vyzkoušejte za deset minut
 
@@ -1218,7 +1218,7 @@ Překladač, ovladač a čip výrobce jsou považovány za důvěryhodné, ne do
 | Mac | AnTT se sestavuje a ukládá do cache na Apple siliconu: [jak](../../antt/docs/building-on-macos.md) | Ne |
 | Důkazy, příklady | Nové ověřené programy v [příkladech](../../rattle/examples) | Ano |
 | Překladač, knihovna | Diagnostika, funkce knihovny s kontrakty | Ano |
-| Výzkum | [Otevřené problémy](../../README.md#open-questions) níže | Nejdřív otevřete issue |
+| Výzkum | [Otevřené problémy](../ABOUT.md#open-questions) níže | Nejdřív otevřete issue |
 
 Na Macu začněte s [AnTT](../../antt/docs/building-on-macos.md): sestaví se asi za deset minut. Celý překladač Rattle se sestavuje na x86-64 Linuxu a trvá to hodiny; na Macu stačí virtuální stroj s x86-64 Linuxem. Cílem je Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V a GPU. [Plán vývoje](../../ROADMAP.yaml) má sledovací issue pro každý z nich.
 

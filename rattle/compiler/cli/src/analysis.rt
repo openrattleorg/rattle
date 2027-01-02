@@ -5,12 +5,15 @@
 //! Each line starts with a kind, a file and a half-open range of byte offsets.
 
 use crate::render;
-use body::{Callee, Point, Statement};
+use body::{Callee, Point, Statement, Variable};
 use driver::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
 use syntax::ItemKind;
 
+/// One line for each direct call of a method the session defines: the kind, the call's
+/// file and half-open byte range, and the method's name's file and range. Only spans in
+/// files the editor has are used, never those of an expansion.
 pub fn methods(session: &Session) -> Result<String, String> {
     // Only use spans in the file the editor has, never those of an expansion.
     let mut methods = HashMap::new();
@@ -45,6 +48,18 @@ pub fn methods(session: &Session) -> Result<String, String> {
         let Some((bodies, None)) = typed else { continue };
         for (_, typed) in bodies.bodies() {
             let body = typed.ranged();
+            for index in body.parameter_count()..body.variable_count() {
+                let local = body.declaration(Variable::from_index(index));
+                if local.site.has_name()
+                    && let types::Head::Scalar(scalar) = body.table().head_at(local.ty)
+                {
+                    let span = local.site.span();
+                    let start = span.start();
+                    let end = start.saturating_add(span.len());
+                    let name = scalar.name();
+                    text.push_str(&format!("binding\t{path}\t{start}\t{end}\t{name}\n"));
+                }
+            }
             for index in body.body().start().index()..body.body().end().index() {
                 let point = Point::from_index(index);
                 if let Statement::Call(_, callee, _) = *body.statement(point)

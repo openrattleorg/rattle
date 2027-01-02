@@ -9,11 +9,15 @@ from pathlib import Path
 import queue
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 
 from build import HERE, build
 from test import browser
+
+sys.path.insert(0, str(HERE.parent))
+from chrome import stop  # noqa: E402
 
 MARKER = b"Settings chunk 5e1d"
 
@@ -52,6 +56,24 @@ try {
     // A fresh instance: the state starts over, but nothing is fetched again.
     if (lazy.shadowRoot.querySelector("button").textContent !== "Light") throw new Error("chunk kept old state");
     if (await requests() !== 1) throw new Error("settings.wasm fetched " + await requests() + " times");
+    // Plain HTML can write any src: all but a relative .wasm path is refused.
+    const bad = [location.origin + "/settings.wasm", "//" + location.host + "/settings.wasm",
+        "data:application/wasm;base64,AGFzbQEAAAA=", "x/../settings.wasm", "settings.wasm?x", ""];
+    const refused = [];
+    for (const src of bad) {
+        const element = document.createElement("ui-lazy");
+        element.setAttribute("src", src);
+        // The element catches its own error and tells it with an event.
+        const answer = new Promise(done => {
+            element.addEventListener("ui-error", event => done(event.detail.message), {once: true});
+            element.addEventListener("ui-ready", () => done("loaded " + src), {once: true});
+            setTimeout(() => done("no answer for " + src), 5000);
+        });
+        document.body.append(element);
+        refused.push(await answer);
+    }
+    const kept = refused.filter(message => message.endsWith("not a relative path to a .wasm file"));
+    if (kept.length !== bad.length) throw new Error("accepted a source: " + kept.length + " refused, " + refused);
     await fetch("result", {method: "POST", body: "passed"});
 } catch (error) {
     await fetch("result", {method: "POST", body: error.stack});
@@ -75,6 +97,11 @@ class Counting(SimpleHTTPRequestHandler):
         if self.path == "/settings.wasm":
             Counting.chunks += 1
         super().do_GET()
+
+    def end_headers(self):
+        # Without this, the browser's own cache can answer the second visit, and the count is 1 whatever lazy.js keeps.
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
 
     def do_POST(self):
         Counting.results.put(self.rfile.read(int(self.headers["Content-Length"])).decode())
@@ -117,8 +144,7 @@ def run(directory):
         except queue.Empty:
             result = "no result within 60 seconds"
         finally:
-            chrome.kill()
-            chrome.wait()
+            stop(chrome)
             server.shutdown()
     if result != "passed":
         raise SystemExit(result)

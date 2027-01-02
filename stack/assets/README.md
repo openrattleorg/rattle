@@ -102,7 +102,7 @@ Nothing is written when any of these holds:
 
 - A sheet names a file of the folder that is not there (`Missing`), or one above the folder (`Outside`), or has a `%` without two hex digits (`BadReference`). A broken link is found at build time, not by a visitor.
 - Sheets that name each other in a circle, a sheet that names itself included (`Circle`): no order of hashing exists.
-- A name that needs escaping in a URL (`BadPath`: anything but letters, digits and `-._~`), and a folder reached through a link (`LinkedFolder`), which could lead in a circle.
+- A name that needs escaping in a URL (`BadPath`: anything but letters, digits and `-._~`), a folder reached through a link (`LinkedFolder`), which could lead in a circle, and a link to a file (`LinkedFile`), which could put a file of yours on the site.
 - An output folder that is the source folder, or inside it, or holds it (`Overlap`).
 - With `image_widths`, a PNG or JPEG that is damaged (`Image`), and a file whose name a copy would take (`Clash`: `photo.480w.jpg` beside `photo.jpg` when 480 is asked for).
 

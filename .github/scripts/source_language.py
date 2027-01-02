@@ -14,13 +14,13 @@ stack-was-rattle-in-name-only). This reads names and a few lines, builds nothing
   stack/rattle.sh, which reads that list, would never build it with Rattle;
 - not-built: a `.rs` file of stack/ outside a crate's src/ and outside WAITING;
 - two-files: NAME.rt beside NAME.rs or NAME/mod.rs in stack/, which Rattle refuses;
-- left-out-list: a crate of stack/ with a line such as `#[cfg(panic = "unwind")]` that the list at the top of
+- left-out-list: a crate of stack/ with a line such as `#[cfg(all(panic = "unwind", panic = "abort"))]` that the list at the top of
   stack/rattle.sh does not name with its reason, or a crate in that list that has no such line;
 and with --base REF, against that commit:
 - no-doc-comment: a function or type of stack/ or rattle/ that comes in with no /// comment (not a test, main or a method of a
   trait impl, and not one of upstream's);
-- hidden-from-rattle: more lines such as `#[cfg(panic = "unwind")]` in a crate than before
-  (what it marks is in no build: Rattle ends a panic with an abort);
+- hidden-from-rattle: more lines such as `#[cfg(all(panic = "unwind", panic = "abort"))]` in a crate than before
+  (what it marks is in no build, since a panic never does both);
 - contracts-lost: NAME.rt gone and NAME.rs there in its place;
 - rust-comes-back: a `.rs` file, or a file that only a Rust tool reads (TOOL_FILES), that the commit does not have,
   wherever it is. Rust only goes: a new file is a `.rt` file. Upstream's own files, with --upstream=REF, and those of
@@ -131,7 +131,7 @@ OPEN_BEFORE_THE_REFUSAL = (
 # Where another language is, for the long term, the better make than Rattle (the owner, 29 Dec 2026): path, or folder ending
 # in "/", and the reason. A pull request that adds a line says what Rattle cannot do there, and why that will stay so.
 KEPT = {
-    "rattle/compiler/backend/pe/check/test_check_image.py": "tests of check_image.py beside it, which reads a Windows executable with no compiler there",
+    "rattle/compiler/backend/pe/check/test_check_image.py": "tests of check_image.rt beside it, which makes small PE images and runs the compiled reader",
     "tools/maintainer/landing_guard.py": "part of land-pr.sh, run on a machine with the owner's login before any compiler is built",
     "tools/maintainer/sandboxed.sh": "starts macOS sandbox-exec around repo scripts, the Rattle compiler's build included",
     "antt/mathlib/tools/port/test_workers.py": "tests of check.py and find.py beside it, which are Python of the original project",
@@ -149,10 +149,11 @@ KEPT = {
     ".github/scripts/test_build_site.py": "tests of the shell script that builds the page",
     "stack/guide/test.py": "builds and starts the guide's programs through the shell, as a reader of the guide does",
 }
-HIDDEN = '#[cfg(panic = "unwind")]'
-# The same mark in each spelling, also with more conditions. stack/controls.py (Waiting.left_out) looks for it too, and
-# test_source_language.py holds the two together.
-HIDES = re.compile(r'#!?\[\s*cfg\s*\((?!not)(?:[^\n]*?|[^\]]*?)panic\s*=\s*"unwind"')
+HIDDEN = '#[cfg(all(panic = "unwind", panic = "abort"))]'
+# The same mark in each spelling, also with more conditions, and a mark for abort alone: no build of stack/ has what it marks,
+# since each is made with --panic unwind. stack/controls.py (Waiting.left_out) looks for them too, and test_source_language.py
+# holds the two together.
+HIDES = re.compile(r'#!?\[\s*cfg\s*\((?:(?!not)(?:[^\n]*?|[^\]]*?)panic\s*=\s*"(?:unwind|abort)"|not\(panic\s*=\s*"unwind")')
 # The list in stack/rattle.sh of what such a mark leaves out: comment lines, up to the first line that is none.
 LEFT_OUT = re.compile(r"^# Left out, and not in the lists below:[^\n]*\n((?:#[^\n]*\n)*)", re.M)
 ROOTS = ("src/lib.rs", "src/main.rs", "src/lib.rt", "src/main.rt")
@@ -241,6 +242,13 @@ def delta_problems(old_files, new_files, old_hidden, new_hidden):
 
 ITEM = re.compile(r'\s*(?:pub(?:\([^)]*\))? )?(?:(?:const|unsafe|async|extern "[^"]*") )*(fn|struct|enum|trait) (\w+)')
 DOCUMENTED = ("///", "/**", "*/", "#[doc")
+# A comment is found first, so that a quote in it opens no string; a character such as '"' opens none either.
+STRING_OR_COMMENT = re.compile(r"""//[^\n]*|/\*.*?\*/|\bb?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^\\'\n])'""", re.S)
+
+
+def strings_emptied(text):
+    """The text without what strings hold, so each takes one line: a program in a string has no items of this file."""
+    return STRING_OR_COMMENT.sub(lambda found: found[0] if found[0].startswith(("//", "/*", "'")) else '""', text)
 
 
 def undocumented(path, text):
@@ -248,7 +256,7 @@ def undocumented(path, text):
     out = collections.Counter()
     if "/tests/" in path or path.endswith("/tests.rt"):
         return out
-    lines = text.split("\n")
+    lines = strings_emptied(text).split("\n")
     for number, line in enumerate(lines):
         found = ITEM.match(line)
         if not found or found[2] == "main":
@@ -335,7 +343,7 @@ def git(*args):
 def tree(ref):
     """The paths of a commit, and the text of each stack/ file that may have the mark."""
     files = [f for f in git("ls-tree", "-rz", "--name-only", ref).split("\0") if f]
-    marked = git("grep", "-lF", '"unwind"', ref, "--", "stack/*.rs", "stack/*.rt").splitlines() if any(
+    marked = git("grep", "-lF", "-e", '"unwind"', "-e", '"abort"', ref, "--", "stack/*.rs", "stack/*.rt").splitlines() if any(
         f.startswith("stack/") for f in files) else []
     texts = {m.split(":", 1)[1]: git("show", m) for m in marked}
     return files, texts

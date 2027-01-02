@@ -97,7 +97,7 @@ Encoding, checking and decoding UTF-8 have contracts, which place an error and s
 
 Of a slice's methods, `as_ptr_range` and `Option::as_mut_slice` have no contracts. `element_offset` says only that an index is in range, and may always panic as far as a proof knows, since a plain clause can't name a type's size. For the same reason, a caller of `as_flattened` has to bound the length. A slice's last value is unknown once a part of it is lent as an array, except by `slice::chunk_at_mut`.
 
-`future::pending` and `poll_fn` have no contracts.
+A `future::pending` never gives `Ready`. The contract of `poll_fn` gives its initial closure, not what each poll will do.
 
 Ranges of integers, the iterators of slices, `Vec`, `Option`, `Result`, `bytes`, `chars` and `char_indices`, and `iter`'s adapters and sources say what they yield. So do an array's `into_iter`, a range of `char`s, and a slice's `split` family and `chunk_by`, in terms of each call of their function. A `dyn Iterator` doesn't. A count or an index is exact if the true one fits in a `usize`. An element that an adapter of `iter_mut` passes over or never reaches isn't known to be unchanged.
 
@@ -164,6 +164,7 @@ A crate's `default_tactic` is `auto` or one of the sets that add to it.
 
 ### Memory and atomics
 
+- A `RefCell` has at most 2^31 - 1 readers at a time, where Rust on a 64-bit target allows 2^63 - 1. A forgotten `Ref` still counts. At the limit, `try_borrow` gives `Err` and `borrow` panics, with the message that it also has for a writer.
 - A `slot::Slot<T>` is room for a `T`, and only contracts know whether it is full. Taking from one is safe code with a `requires`. Overwriting or dropping a full one leaks its value, and no goal rules that out.
 - A plain `#[thread_local]` can be used only in its own crate, and starts as zeros, so it holds only numbers, `bool`s and raw pointers. Naming one is `unsafe`: the borrow checker keeps a borrow of it inside its function, but lets a future that holds one move to another thread, and only the proof refuses that.
 - An invariant on an atomic passes through `load`, `store`, `swap`, `fetch_add` and `compare_exchange`, in a proof by hand. The other methods have no rows. `library/core/tests/threads/claim` is an example, and in `library/core/tests/marked` it names a type parameter. A protocol that needs the order of the writes, or what a thread has seen, takes `history_row`, as `library/core/tests/threads/ring` does by the step `accessing`. That row says nothing more for `SeqCst`.

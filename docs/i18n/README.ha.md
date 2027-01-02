@@ -53,7 +53,7 @@ Kada ka yi jinkirin aika kowane issue ko buƙatar pull. Ba mu toshe kowa saboda 
 
 - **Lamba:** harshen, compiler da ɗakin karatu na yau da kullum suna cikin [`rattle/`](../../rattle/README.md); mai tantance hujja a [`antt/`](../../antt/README.md); tarin manhajojin yanar gizo a [`stack/`](../../stack/README.md). Fihirisar crate ɗinsa tana nuna abin da kowane crate ke yi da abin da ya dogara a kai.
 - **Takardu:** [jagorar harshe](../../rattle/docs/GUIDE.md) tana cikin `rattle/docs/`. Tushen [`docs/`](../../docs/templates/project-yaml/README.md) yana ɗauke da samfuran YAML na aikin; [`stack/docs/`](../../stack/docs/README.md) kayan aiki ne da ke samar da shafukan API.
-- **Matsayi:** fara da [fihirisar crate](../../stack/README.md) ko [tallafin dandali](../../README.md#platform-support) don ganin abin da ke aiki yanzu. [PLAN](../../PLAN.yaml) yana jera manufofin yanzu, [TODO](../../TODO.yaml) takamaiman ayyuka da ke buɗe, da [ROADMAP](../../ROADMAP.yaml) manufofin dandali na dogon lokaci.
+- **Matsayi:** fara da [fihirisar crate](../../stack/README.md) ko [tallafin dandali](../STATUS.md#platform-support) don ganin abin da ke aiki yanzu. [PLAN](../../PLAN.yaml) yana jera manufofin yanzu, [TODO](../../TODO.yaml) takamaiman ayyuka da ke buɗe, da [ROADMAP](../../ROADMAP.yaml) manufofin dandali na dogon lokaci.
 
 ## Gwada shi cikin minti goma
 
@@ -1218,7 +1218,7 @@ Ana amincewa da compiler, driver da chip na mai ƙerawa, ba a tabbatar da su ba.
 | Mac | Gina ka ajiye AnTT a cache a Apple silicon: [yadda](../../antt/docs/building-on-macos.md) | A'a |
 | Hujjoji da misalai | Sababbin shirye-shirye da aka tantance a [misalai](../../rattle/examples) | Eh |
 | Compiler da ɗakin karatu | Bayanan kuskure, ayyukan ɗakin karatu masu kwangiloli | Eh |
-| Bincike | [Tambayoyin da ke buɗe](../../README.md#open-questions) a ƙasa | Fara buɗe issue |
+| Bincike | [Tambayoyin da ke buɗe](../ABOUT.md#open-questions) a ƙasa | Fara buɗe issue |
 
 A Mac, fara da [AnTT](../../antt/docs/building-on-macos.md): yana ginuwa cikin ƙasa da minti goma. Cikakken compiler na Rattle yana ginuwa a x86-64 Linux kuma yana ɗaukar sa'o'i; a Mac, VM na x86-64 Linux yana aiki. Manufar ita ce Linux, macOS, Windows, iOS, Android, yanar gizo, ARM64, RISC-V da GPU. [Taswirar hanya](../../ROADMAP.yaml) tana da issue na bin diddigi ga kowanne.
 

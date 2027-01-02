@@ -53,7 +53,7 @@ Trimite liniștit orice issue sau pull request. Nu interzicem niciodată pe nime
 
 - **Cod:** [`rattle/`](../../rattle/README.md) conține limbajul, compilatorul și biblioteca standard; [`antt/`](../../antt/README.md) este verificatorul de demonstrații; [`stack/`](../../stack/README.md) este stiva pentru aplicații web. Indexul său de crate-uri arată ce face fiecare crate și de ce depinde.
 - **Documentație:** [Ghidul limbajului](../../rattle/docs/GUIDE.md) se află în `rattle/docs/`. Folderul rădăcină [`docs/`](../../docs/templates/project-yaml/README.md) conține șabloanele YAML ale proiectului; [`stack/docs/`](../../stack/docs/README.md) este unealta care generează paginile API.
-- **Stare:** Începe cu [indexul de crate-uri](../../stack/README.md) sau cu [platformele suportate](../../README.md#platform-support) ca să vezi ce merge acum. [PLAN](../../PLAN.yaml) enumeră obiectivele curente, [TODO](../../TODO.yaml) enumeră sarcini deschise concrete, iar [ROADMAP](../../ROADMAP.yaml) trasează țintele de platformă pe termen lung.
+- **Stare:** Începe cu [indexul de crate-uri](../../stack/README.md) sau cu [platformele suportate](../STATUS.md#platform-support) ca să vezi ce merge acum. [PLAN](../../PLAN.yaml) enumeră obiectivele curente, [TODO](../../TODO.yaml) enumeră sarcini deschise concrete, iar [ROADMAP](../../ROADMAP.yaml) trasează țintele de platformă pe termen lung.
 
 ## Încearcă în zece minute
 
@@ -1218,7 +1218,7 @@ Compilatorul, driverul și cipul producătorului sunt de încredere prin presupu
 | Mac | AnTT se compilează și folosește cache pe Apple silicon: [cum](../../antt/docs/building-on-macos.md) | Nu |
 | Demonstrații și exemple | Programe verificate noi printre [exemple](../../rattle/examples) | Da |
 | Compilator și bibliotecă | Diagnostice, funcții de bibliotecă cu contracte | Da |
-| Cercetare | [Întrebările deschise](../../README.md#open-questions) de mai jos | Deschide întâi un issue |
+| Cercetare | [Întrebările deschise](../ABOUT.md#open-questions) de mai jos | Deschide întâi un issue |
 
 Pe un Mac, începe cu [AnTT](../../antt/docs/building-on-macos.md): se compilează în circa zece minute. Compilatorul Rattle complet se compilează pe Linux x86-64 și durează ore; pe un Mac merge o mașină virtuală Linux x86-64. Ținta este Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V și GPU-uri. [Planul de dezvoltare](../../ROADMAP.yaml) are câte un issue de urmărire pentru fiecare.
 

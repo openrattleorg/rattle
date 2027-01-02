@@ -836,3 +836,19 @@ fn a_coefficient_refined_past_what_a_block_may_hold_is_invalid() {
     let file = progressive(8, 8, 0, &[scan(13, new), scan(12, more), scan(13, more), scan(11, more), scan(12, more), scan(13, more)]);
     assert_eq!(decode(&file).map(drop), Err(Error::Invalid("repeated or overlapping progressive scan")));
 }
+
+#[test]
+fn a_small_file_cannot_make_the_reader_pass_over_a_large_picture_again_and_again() {
+    // Runs of 2^15 - 1 empty blocks, 33 of them for the 2^20 blocks of the picture: 66 bytes a scan.
+    let data = [0b0111_1111, 0xFF, 0x00].repeat(33);
+    // Each scan has a coefficient of its own, since a scan that sends one again is refused for that.
+    let scans: Vec<_> = (1..=63).map(|at| (at, at, 0, &data[..])).collect();
+    let file = progressive(8192, 8192, 14, &scans);
+    assert!(file.len() < 12_000, "{}", file.len());
+    assert_eq!(decode(&file).map(drop), Err(Error::Invalid("too many scans")));
+    // Scans that refine look at 63 coefficients of each block, so fewer of them are too many.
+    let mut scans = vec![(1, 63, 9, &data[..])];
+    scans.extend((0..9).rev().map(|shift: u8| (1, 63, (shift + 1) << 4 | shift, &data[..])));
+    let file = progressive(8192, 8192, 14, &scans);
+    assert_eq!(decode(&file).map(drop), Err(Error::Invalid("too many scans")));
+}

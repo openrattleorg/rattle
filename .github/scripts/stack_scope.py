@@ -52,6 +52,8 @@ RUNS_ALL = {".github/workflows/antt.yml", ".github/scripts/stack_scope.py", ".gi
             ".github/scripts/rattle_compiler.py", ".github/rattle-compiler.json", ".github/scripts/subjects.py"}
 # The program that runs each test (rattle.sh): what another one said of a planted bug is no proof either.
 HARNESS = "rattle/bazel/harness/"
+# Inputs outside stack/ used by a crate. Keep antt.yml's stack filter in step.
+EXTERNAL_INPUTS = {"ptx-model/emitted/matmul.ptx": "gpu", "ptx-model/emitted/reductions.ptx": "gpu"}
 # In stack/, but no crate builds or reads them, so no control can notice them.
 # `stack/db-proofs/` is a standalone Bazel crate checked by `crypto-proofs.yml`.
 NO_CONTROL = ("stack/cargo-rattle/", "stack/db-proofs/", "stack/README.md")
@@ -152,6 +154,9 @@ def scope(files, graph, shared=None):
     for f in files:
         if f in RUNS_ALL or f.startswith(HARNESS):
             return None
+        if f in EXTERNAL_INPUTS:
+            changed.add(EXTERNAL_INPUTS[f])
+            continue
         if not f.startswith("stack/") or f.startswith(NO_CONTROL):
             continue
         if shared.get(f) is not None:

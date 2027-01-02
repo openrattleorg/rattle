@@ -29,7 +29,7 @@ use crate::checked::{exchange, put};
 use crate::constants::without_parameters;
 use crate::erasure::Erasure;
 use crate::{Context, Error, Lowered};
-use base::ItemId;
+use base::{ItemId, Name};
 use body::{
     Body, Callee, CalleeId, Home, Operand, Place, Ranged, Rvalue, Statement, Step, Variable,
 };
@@ -50,6 +50,7 @@ impl<'a> Context<'a> {
         id: ItemId,
         initializer: Ranged<'_>,
         writable: bool,
+        used: bool,
         out: &mut Lowered,
     ) -> Result<(), Error>
         requires { AdmitsFunction self.now initializer.function.now }
@@ -84,6 +85,7 @@ impl<'a> Context<'a> {
                 ty,
                 initial,
                 writable,
+                used,
             }),
         );
         Ok(())
@@ -609,6 +611,9 @@ impl<'f, 'e> Evaluator<'f, 'e> {
         self.constructors.ref_dyn == Some(id) || self.constructors.mut_dyn == Some(id)
     }
 
+    /// Builds the constant function-pointer value for a plain function callee.
+    /// Keeps only its non-marker type arguments. Fails with `NotConstant` if the
+    /// callee is not a function.
     fn function_pointer(&self, callee: CalleeId) -> Result<ConstantBuf, Error>
         requires { KnowsCallee self.now.erasure.now (folded self.now) callee }
         ensures short { IfOk result HasAtMostOne }
@@ -638,6 +643,7 @@ impl<'f, 'e> Evaluator<'f, 'e> {
         Ok(pointer)
     }
 
+    /// Appends the constant value of each operand in order to `out`.
     fn add_operands(&mut self, values: &[Operand], out: &mut ConstantBuf) -> Result<(), Error>
         requires folding { IsFolding self.old }
         requires known { All (KnowsOperand self.old.erasure.now (folded self.old)) values.now }
@@ -651,6 +657,8 @@ impl<'f, 'e> Evaluator<'f, 'e> {
         Ok(())
     }
 
+    /// Appends one operand's constant value to `out`, moving or copying a stored
+    /// local or pushing a scalar constant as needed.
     fn add_operand(&mut self, value: Operand, out: &mut ConstantBuf) -> Result<(), Error>
         requires folding { IsFolding self.old }
         requires known { KnowsOperand self.old.erasure.now (folded self.old) value }
@@ -683,6 +691,8 @@ impl<'f, 'e> Evaluator<'f, 'e> {
         Ok(())
     }
 
+    /// Moves a local's stored constant bytes into `out`, leaving that local's slot
+    /// empty. The local must already have a stored value.
     fn move_value(&mut self, variable: Variable, out: &mut ConstantBuf) -> Result<(), Error>
         requires folding { IsFolding self.old }
         requires has { HasVariable (folded self.old) variable }
@@ -696,6 +706,8 @@ impl<'f, 'e> Evaluator<'f, 'e> {
         Ok(())
     }
 
+    /// Reads one operand as a constant without consuming a moved local's stored
+    /// value.
     fn operand(&self, value: Operand) -> Result<Constant<'_>, Error>
         requires folding { IsFolding self.now }
         requires known { KnowsOperand self.now.erasure.now (folded self.now) value }
@@ -712,6 +724,8 @@ impl<'f, 'e> Evaluator<'f, 'e> {
         }
     }
 
+    /// Returns the constant value currently stored for `variable`, or
+    /// `NotConstant` if no value is stored.
     fn value_of(&self, variable: Variable) -> Result<Constant<'_>, Error>
         requires folding { IsFolding self.now }
         requires has { HasVariable (folded self.now) variable }
@@ -724,6 +738,8 @@ impl<'f, 'e> Evaluator<'f, 'e> {
         only(&self.values[variable.index() as usize])
     }
 
+    /// Returns the root variable of `place` when the place has no projection.
+    /// Fails with `NotConstant` for a partial place.
     fn whole(&self, place: Place) -> Result<Variable, Error>
         requires { HasPlace (folded self.now) place }
         ensures has { IfOk result (HasVariable (folded self.now)) }
@@ -742,6 +758,8 @@ impl<'f, 'e> Evaluator<'f, 'e> {
     }
 }
 
+/// Returns the single constant in `buffer`, or `NotConstant` if the buffer is
+/// empty.
 fn only(buffer: &ConstantBuf) -> Result<Constant<'_>, Error>
     ensures value { IfOk result λ it. first_of_ (constants_of buffer.now) ≡ some (constant_of it) }
     ensures empty { OnErr result (first_of_ (constants_of buffer.now) ≡ none) }

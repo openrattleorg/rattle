@@ -53,7 +53,7 @@ Droši sūtiet jebkuru problēmas ziņojumu vai pull request. Par godīgu kļūd
 
 - **Kods:** [`rattle/`](../../rattle/README.md) satur valodu, kompilatoru un standarta bibliotēku; [`antt/`](../../antt/README.md) ir pierādījumu pārbaudītājs; [`stack/`](../../stack/README.md) ir tīmekļa lietotņu steks. Tā crates rādītājs parāda, ko katrs dara un no kā ir atkarīgs.
 - **Dokumentācija:** [Valodas ceļvedis](../../rattle/docs/GUIDE.md) ir mapē `rattle/docs/`. Saknes [`docs/`](../../docs/templates/project-yaml/README.md) satur projekta YAML veidnes; [`stack/docs/`](../../stack/docs/README.md) ir rīks, kas ģenerē API lapas.
-- **Stāvoklis:** sāciet ar [crates rādītāju](../../stack/README.md) vai [platformu atbalstu](../../README.md#platform-support), lai redzētu, kas darbojas tagad. [PLAN](../../PLAN.yaml) uzskaita pašreizējos mērķus, [TODO](../../TODO.yaml) konkrētus atvērtus uzdevumus, bet [ROADMAP](../../ROADMAP.yaml) ilgtermiņa platformu mērķus.
+- **Stāvoklis:** sāciet ar [crates rādītāju](../../stack/README.md) vai [platformu atbalstu](../STATUS.md#platform-support), lai redzētu, kas darbojas tagad. [PLAN](../../PLAN.yaml) uzskaita pašreizējos mērķus, [TODO](../../TODO.yaml) konkrētus atvērtus uzdevumus, bet [ROADMAP](../../ROADMAP.yaml) ilgtermiņa platformu mērķus.
 
 ## Izmēģiniet desmit minūtēs
 
@@ -1218,7 +1218,7 @@ Ražotāja kompilatoram, draiverim un mikroshēmai uzticas, tie nav pierādīti.
 | Mac | AnTT tiek būvēts un kešots uz Apple silicon: [kā](../../antt/docs/building-on-macos.md) | Nē |
 | Pierādījumi un piemēri | Jaunas pārbaudītas programmas starp [piemēriem](../../rattle/examples) | Jā |
 | Kompilators un bibliotēka | Diagnostika, bibliotēkas funkcijas ar līgumiem | Jā |
-| Pētniecība | [Atvērtie jautājumi](../../README.md#open-questions) zemāk | Vispirms atveriet uzdevumu |
+| Pētniecība | [Atvērtie jautājumi](../ABOUT.md#open-questions) zemāk | Vispirms atveriet uzdevumu |
 
 Uz Mac sāciet ar [AnTT](../../antt/docs/building-on-macos.md): tas tiek uzbūvēts apmēram desmit minūtēs. Pilnais Rattle kompilators tiek būvēts uz x86-64 Linux, un tas aizņem stundas; uz Mac palīdz virtuālā mašīna ar x86-64 Linux. Mērķi ir Linux, macOS, Windows, iOS, Android, tīmeklis, ARM64, RISC-V un GPU. [Ceļvedī](../../ROADMAP.yaml) katram ir izsekošanas uzdevums.
 

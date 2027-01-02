@@ -53,7 +53,7 @@ Aja ragu ngirim issue utawa pull request apa waé. Kita ora tau mblokir wong ama
 
 - **Kode:** basa, compiler lan library inti ana ing [`rattle/`](../../rattle/README.md); pamriksa bukti ing [`antt/`](../../antt/README.md); tumpukan aplikasi web ing [`stack/`](../../stack/README.md). Indeks crate-né nuduhaké apa gunané saben crate lan gumantung marang apa.
 - **Dokumèn:** [pandhuan basa](../../rattle/docs/GUIDE.md) ana ing `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ing oyod ngemot cithakan YAML proyèk; [`stack/docs/`](../../stack/docs/README.md) iku alat sing ngasilaké kaca API.
-- **Status:** wiwitana saka [indeks crate](../../stack/README.md) utawa [dhukungan platform](../../README.md#platform-support) kanggo sing wis mlaku saiki. [PLAN](../../PLAN.yaml) ndhaptar tujuan saiki, [TODO](../../TODO.yaml) tugas konkrit sing terbuka, lan [ROADMAP](../../ROADMAP.yaml) targèt platform jangka dawa.
+- **Status:** wiwitana saka [indeks crate](../../stack/README.md) utawa [dhukungan platform](../STATUS.md#platform-support) kanggo sing wis mlaku saiki. [PLAN](../../PLAN.yaml) ndhaptar tujuan saiki, [TODO](../../TODO.yaml) tugas konkrit sing terbuka, lan [ROADMAP](../../ROADMAP.yaml) targèt platform jangka dawa.
 
 ## Cobanen sajroning sepuluh menit
 
@@ -1218,7 +1218,7 @@ Compiler, driver lan chip vendor dipercaya, ora dibuktèkaké.
 | Mac | Bangun lan cache AnTT ing Apple silicon: [carané](../../antt/docs/building-on-macos.md) | Ora |
 | Bukti lan conto | Program anyar sing dipriksa ing [conto](../../rattle/examples) | Ya |
 | Compiler lan library | Diagnosa kesalahan, fungsi library nganggo kontrak | Ya |
-| Riset | [Pitakon terbuka](../../README.md#open-questions) ing ngisor | Bukak issue dhisik |
+| Riset | [Pitakon terbuka](../ABOUT.md#open-questions) ing ngisor | Bukak issue dhisik |
 
 Ing Mac, wiwitana karo [AnTT](../../antt/docs/building-on-macos.md): dibangun kurang saka sepuluh menit. Compiler Rattle lengkap dibangun ing x86-64 Linux lan butuh pirang-pirang jam; ing Mac, x86-64 Linux ing mesin virtual bisa. Targèté Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V lan GPU. [Peta dalan](../../ROADMAP.yaml) duwé issue pelacak kanggo saben targèt.
 

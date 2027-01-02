@@ -498,6 +498,32 @@ fn positions_follow_the_replacement_text() {
     );
 }
 
+#[test]
+fn positions_exclude_the_line_ending() {
+    let line = "λ𝕀"; // three UTF-16 units
+    for ending in ["\n", "\r\n", "\r"] {
+        let text = format!("{line}{ending}");
+        let idx = LineIndex::new(&text);
+        assert_eq!(idx.offset(0, 99), line.len(), "{ending:?}");
+        for byte in line.len()..text.len() {
+            assert_eq!(idx.position(byte), (0, 3), "{ending:?}");
+        }
+        assert_eq!(idx.position(text.len()), (1, 0), "{ending:?}");
+        assert_eq!(idx.offset(1, 0), text.len(), "{ending:?}");
+    }
+}
+
+#[test]
+fn a_diagnostic_on_the_cr_of_crlf_covers_the_line_break() {
+    let idx = LineIndex::new("x\r\ny");
+    assert_eq!(
+        idx.range_json(1, 2),
+        json!({"start": {"line": 0, "character": 1}, "end": {"line": 1, "character": 0}})
+    );
+    // An empty range between CR and LF stays empty.
+    assert_eq!(idx.range_json(2, 2), idx.range_json(1, 1));
+}
+
 /// A name declared in a text that is compiled into the front end: the command line says where in that
 /// text, and the server, which has no file to send an editor to, answers as for a name with no place.
 #[test]
@@ -644,7 +670,11 @@ fn a_panic_while_a_notification_is_handled_is_shown() {
 
 #[test]
 fn a_scripted_session() {
-    let text = "def x\nuse bad\n  use";
+    check_session("def x\nuse bad\n  use");
+    check_session("def x\ruse bad\r\n  use");
+}
+
+fn check_session(text: &str) {
     let (out, clean) = session(&[
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}),
         json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),

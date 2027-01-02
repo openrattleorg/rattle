@@ -71,26 +71,39 @@ pub fn pick<'a>(
             ),
         );
 
-    let mut parts = vec![("the-future", generic(future, opaque.into_record())?)];
+    let mut parts = vec![("the-future", generic(future, opaque.into_record(), is_shown)?)];
     for found in returned.impls() {
         let name = found.implementation.item().name();
-        parts.push((name, members_of(found, summaries)?));
+        parts.push((name, members_for_pick(found, summaries, is_shown)?));
     }
     Ok(parts)
 }
 
 /// As the impl's statement has them.
 pub fn members_of(it: TraitImplRef<'_>, summaries: &Summaries) -> Result<Term, Error> {
+    members_for_pick(it, summaries, false)
+}
+
+/// The members of this impl, and that they are large, over the impl's generics as a pick binds them.
+fn members_for_pick(
+    it: TraitImplRef<'_>,
+    summaries: &Summaries,
+    is_shown: bool,
+) -> Result<Term, Error> {
     let (item, mut members) = (it.implementation.item(), Named::new());
     for name in &member_names(summaries, it.bound.of)? {
         let all = at_slots(item, "members", Selection::Plain, false, summaries)?;
         members.push(name, Term::project(all, name));
     }
-    generic(item, members.with("is-large", logic("large")).into_record())
+    generic(
+        item,
+        members.with("is-large", logic("large")).into_record(),
+        is_shown,
+    )
 }
 
-fn generic(item: ItemRef<'_>, body: Term) -> Result<Term, Error> {
-    over_generics(item, body)
+fn generic(item: ItemRef<'_>, body: Term, is_shown: bool) -> Result<Term, Error> {
+    over_generics(item, body, is_shown)
         .ok()
         .ok_or(Error::Unsupported(Feature::OtherType))
 }
@@ -132,10 +145,10 @@ fn at_slots(
             Sort::Type if selection.has_sources() => word("source_in")
                 .apply(variable("this-context"))
                 .apply(variable(&format!("{name}-type"))),
-            Sort::ByLifetimes if selection.has_sources() && has_definitions(item) => word(
-                "at_declarations",
-            ).apply(variable("this-declarations"))
-                .apply(variable(&format!("{name}-by_declarations"))),
+            Sort::ByLifetimes if selection.has_sources() && (is_shown || has_definitions(item)) =>
+                word("at_declarations")
+                    .apply(variable("this-declarations"))
+                    .apply(variable(&format!("{name}-by_declarations"))),
             Sort::ByLifetimes if selection.has_sources() => variable(
                 &format!("{name}-by_lifetimes"),
             ),
@@ -143,6 +156,9 @@ fn at_slots(
                 "this-context",
             )),
             // A family's table.
+            Sort::Witness if is_shown => variable(&format!("{name}-in_mir")).apply(variable(
+                "this-context",
+            )),
             Sort::Witness => Term::project(variable(name), "witness"),
             Sort::HiddenLifetime if is_shown => shown_life(item, path),
             Sort::HiddenLifetime => variable(&format!("{name}-region")).apply(variable(

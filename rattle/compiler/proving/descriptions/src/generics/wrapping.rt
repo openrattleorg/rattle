@@ -4,10 +4,10 @@
 //! Puts a header, a definition or a clause under the binders.
 
 use crate::Error;
-use crate::futures::{family_paths, has_definitions, is_of_future, taking_lives};
+use crate::futures::{defined_futures, family_paths, has_definitions, is_of_future, taking_lives};
 use crate::generics::binding::{
     asked, binder_for, by_declarations, for_droppable, for_family, for_type_by_lifetimes,
-    ignoring_type, passed_name, taking_wholes, under, whole_name, with_family_values,
+    ignoring_type, in_mir_name, passed_name, taking_first, under, whole_name, with_family_values,
     with_left_open, with_values, with_values_only,
 };
 use crate::generics::{Binder, Generics, lifetime_name, rules};
@@ -186,7 +186,7 @@ impl<'a> Generics<'a> {
         );
         while let Some((name, binder)) = self.binders.pop() {
             if let Binder::ByLifetimes(count) = binder
-                && passed.contains(&passed_name(&name))
+                && passed.contains(&(passed_name(&name), "ByDeclarations"))
             {
                 (ty, body) = by_declarations(&name, count, ty, body);
                 continue;
@@ -198,13 +198,15 @@ impl<'a> Generics<'a> {
                 };
             }
 
+            // A fixed bound is passed its type. Its family was bound on the first route.
             if let Binder::ByLifetimes(count) = binder
                 && is_of_future(self.item)
+                && !self.passed_over.contains(&self.binders.len())
             {
                 let (outer_ty, outer_body) = ignoring_type(&name, count, ty, body);
                 ty = outer_ty;
                 body = outer_body;
-                wholes.push(whole_name(&name));
+                wholes.push((whole_name(&name), "ByLifetimes"));
                 continue;
             }
 
@@ -243,25 +245,33 @@ impl<'a> Generics<'a> {
             };
         }
         let (ty, body) = taking_lives(self.item, &self.values.lives, ty, body);
-        let (ty, body) = taking_wholes(&wholes, "ByLifetimes", ty, body);
-        taking_wholes(&passed, "ByDeclarations", ty, body)
+        let (ty, body) = taking_first(&wholes, ty, body);
+        taking_first(&passed, ty, body)
     }
 
     fn cites_picks(&self) -> bool {
-        !self.values.wholes.is_empty() && !self.item.impl_results().is_empty()
+        !self.values.wholes.is_empty() && !defined_futures(self.item).is_empty()
     }
 
-    /// The variables for what a pick with definitions is passed first, from the last.
-    fn passed_first(&mut self) -> Vec<String> {
-        let mut names = Vec::new();
-        if !has_definitions(self.item) {
-            return names;
+    /// The variables for what a pick with definitions is passed first, from the last, and their types.
+    fn passed_first(&mut self) -> Vec<(String, &'static str)> {
+        let mut found = Vec::new();
+        if self.values.in_shown_pick {
+            for (_, value) in self.first_in_shown() {
+                found.push(Some(value));
+            }
+        } else if has_definitions(self.item) {
+            for path in family_paths(self.item) {
+                found.push(self.values.at_path(&path, &self.own));
+            }
         }
-        for path in family_paths(self.item).iter().rev() {
-            let found = self.values.at_path(path, &self.own);
-            names.push(match found.as_ref().map(|it| it.as_added()) {
-                Some(Node::Type(name)) => passed_name(name),
-                _ => String::from("_"),
+
+        let mut names = Vec::new();
+        for value in found.iter().rev() {
+            names.push(match value.as_ref().map(|it| it.as_added()) {
+                Some(Node::Type(name)) => (passed_name(name), "ByDeclarations"),
+                Some(Node::Bound(name, ..)) => (in_mir_name(name), "Witness"),
+                _ => (String::from("_"), "ByDeclarations"),
             });
         }
         names

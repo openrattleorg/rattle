@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use crate::links::{Links, Place};
@@ -609,4 +610,60 @@ fn variant_and_method_with_the_same_name_remain_distinct() {
     let html = page::render("k", &[], &modules[0].1, &links);
     assert!(html.contains("id=\"fn.Choice.Same\""));
     assert!(html.contains("id=\"variant.Choice.Same\""));
+}
+
+#[test]
+fn a_text_of_a_million_open_brackets_is_not_read_a_million_times() {
+    // Each `[` looked for its `]` to the end of the text: 200,000 of them took minutes.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let links = Links::new("k", &modules());
+        let place = Place { links: &links, krate: "k", module: &[], owner: None };
+        let text = format!("{} and [`Top`]", "[".repeat(200_000));
+        let html = page::doc_html(&text, &place);
+        let _ = sender.send(html);
+    });
+    let html = receiver.recv_timeout(std::time::Duration::from_secs(20)).expect("it went on for twenty seconds");
+    assert!(html.ends_with("and <a href=\"index.html#struct.Top\"><code>Top</code></a></p>\n"), "{}", &html[html.len() - 100..]);
+}
+
+/// A reader that goes, or a disk that is full, once it has `left` more bytes. With `late` it only says so at the flush.
+struct Ends {
+    left: usize,
+    late: bool,
+    kind: ErrorKind,
+}
+
+impl Write for Ends {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let taken = bytes.len().min(self.left);
+        self.left -= taken;
+        if taken > 0 || self.late { Ok(if self.late { bytes.len() } else { taken }) } else { Err(self.kind.into()) }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.late { Err(self.kind.into()) } else { Ok(()) }
+    }
+}
+
+#[test]
+fn only_a_reader_that_has_gone_is_no_error() {
+    let mut out = Vec::new();
+    run::print("two\nlines\n", &mut out).unwrap();
+    assert_eq!(out, b"two\nlines\n");
+    for left in 0..10 {
+        for late in [false, true] {
+            assert_eq!(run::print("two\nlines\n", &mut Ends { left, late, kind: ErrorKind::BrokenPipe }), Ok(()), "gone after {left} bytes");
+            let full = run::print("two\nlines\n", &mut Ends { left, late, kind: ErrorKind::StorageFull }).unwrap_err();
+            assert!(full.starts_with("can't write to standard output: "), "full after {left} bytes: {full}");
+        }
+    }
+}
+
+#[test]
+fn a_raw_string_with_very_many_marks_is_read_at_once() {
+    let text = format!("const A: &str = r{}\"{};\n", "#".repeat(200_000), "\"".repeat(200_000));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(source::parse(&text).items.len()));
+    assert!(receiver.recv_timeout(std::time::Duration::from_secs(20)).is_ok());
 }

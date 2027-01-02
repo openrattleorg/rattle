@@ -55,7 +55,7 @@ Open Rattle، Rattle جو اوپن سورس ڪميونٽي فورڪ آھي، Rus
 
 - **ڪوڊ:** ٻولي، ڪمپائلر ۽ بنيادي لائبريريون [`rattle/`](../../rattle/README.md) ۾؛ ثبوت جانچيندڙ [`antt/`](../../antt/README.md) ۾؛ ويب ايپليڪيشن اسٽيڪ [`stack/`](../../stack/README.md) ۾. ان جو crate انڊيڪس ڏيکاري ٿو ته ھر crate ڇا ڪري ٿو ۽ ڪنھن تي منحصر آھي.
 - **دستاويز:** [ٻوليءَ جو گائيڊ](../../rattle/docs/GUIDE.md) `rattle/docs/` ۾ آھي. مکيه [`docs/`](../../docs/templates/project-yaml/README.md) پروجيڪٽ جا YAML فارم رکي ٿو؛ [`stack/docs/`](../../stack/docs/README.md) API صفحا ٺاھيندڙ اوزار آھي.
-- **حالت:** ھاڻي ڇا ھلي ٿو ڏسڻ لاءِ [crate انڊيڪس](../../stack/README.md) يا [پليٽ فارم سپورٽ](../../README.md#platform-support) کان شروع ڪريو. [PLAN](../../PLAN.yaml) موجوده مقصد، [TODO](../../TODO.yaml) مخصوص کليل ڪم، ۽ [ROADMAP](../../ROADMAP.yaml) ڊگھي مدي جا پليٽ فارم مقصد فھرست ڪري ٿو.
+- **حالت:** ھاڻي ڇا ھلي ٿو ڏسڻ لاءِ [crate انڊيڪس](../../stack/README.md) يا [پليٽ فارم سپورٽ](../STATUS.md#platform-support) کان شروع ڪريو. [PLAN](../../PLAN.yaml) موجوده مقصد، [TODO](../../TODO.yaml) مخصوص کليل ڪم، ۽ [ROADMAP](../../ROADMAP.yaml) ڊگھي مدي جا پليٽ فارم مقصد فھرست ڪري ٿو.
 
 ## ڏھن منٽن ۾ آزمايو
 
@@ -1220,7 +1220,7 @@ TPU، Trainium ۽ Inferentia ھدايتن جو سيٽ شايع نٿا ڪن، ت�
 | Mac | Apple silicon تي AnTT ٺاھيو ۽ cache ڪريو: [ڪيئن](../../antt/docs/building-on-macos.md) | نه |
 | ثبوت ۽ مثال | [مثالن](../../rattle/examples) ۾ نوان جانچيل پروگرام | ھا |
 | ڪمپائلر ۽ لائبريريون | غلطي تشخيص، معاھدن وارا لائبريري فنڪشن | ھا |
-| تحقيق | ھيٺ ڏنل [کليل سوال](../../README.md#open-questions) | پھريان مسئلو کوليو |
+| تحقيق | ھيٺ ڏنل [کليل سوال](../ABOUT.md#open-questions) | پھريان مسئلو کوليو |
 
 Mac تي [AnTT](../../antt/docs/building-on-macos.md) سان شروع ڪريو: ڏھن منٽن کان گھٽ ۾ ٺھي ٿو. مڪمل Rattle ڪمپائلر x86-64 Linux تي ٺھي ٿو ۽ ڪلاڪ لڳائي ٿو؛ Mac تي ورچوئل مشين ۾ x86-64 Linux ڪم ڪري ٿو. مقصد Linux، macOS، Windows، iOS، Android، ويب، ARM64، RISC-V ۽ GPU آھن. ھر ھڪ لاءِ [روڊ ميپ](../../ROADMAP.yaml) ۾ ٽريڪنگ مسئلو آھي.
 

@@ -23,6 +23,7 @@ const MAX_REPORT: u64 = 4 << 20;
 /// The byte after ')' distinguishes even nested calls on the same receiver.
 /// Two different answers for one site leave it undecided.
 type Calls = HashMap<usize, Option<Method>>;
+pub type Bindings = HashMap<Range<usize>, Option<String>>;
 
 #[derive(PartialEq)]
 pub struct Method {
@@ -46,11 +47,7 @@ impl Methods<'_> {
         check.calls.get(path)?.get(&end)?.as_ref()?;
         let folder = workspace.crate_folder(path);
         if !self.current.contains(&folder) {
-            let checked = check.snapshots.get(&folder)?.as_ref()?;
-            if !workspace.unchanged(&folder, checked) {
-                check.change(Instant::now());
-                return None;
-            }
+            check.current(workspace, &folder)?;
             self.current.insert(folder);
         }
         check.calls.get(path)?.get(&end)?.as_ref()
@@ -60,6 +57,8 @@ impl Methods<'_> {
 pub struct Check {
     command: Vec<String>,
     calls: HashMap<PathBuf, Calls>,
+    bindings: HashMap<PathBuf, Bindings>,
+    pub refresh_hints: bool,
     snapshots: HashMap<PathBuf, Option<Snapshot>>,
     /// When the last change was, if no check has started since.
     changed: Option<Instant>,
@@ -92,12 +91,17 @@ pub struct Ended {
 
 impl Check {
     pub fn new(command: Vec<String>) -> Check {
-        Check { command, calls: HashMap::new(), snapshots: HashMap::new(), changed: None, running: None }
+        Check {
+            command, calls: HashMap::new(), bindings: HashMap::new(), refresh_hints: false,
+            snapshots: HashMap::new(), changed: None, running: None,
+        }
     }
 
     /// Asks for a check, and stops the one that runs, since its text is old.
     pub fn change(&mut self, now: Instant) {
         self.calls.clear();
+        self.refresh_hints |= !self.bindings.is_empty();
+        self.bindings.clear();
         if !self.command.is_empty() {
             self.running = None;
             self.changed = Some(now);
@@ -108,6 +112,11 @@ impl Check {
         self.changed.is_none() && self.running.is_none()
     }
 
+    /// Whether the check has a file to write editor answers to.
+    pub fn analyzes(&self) -> bool {
+        self.command.iter().any(|word| word == "{analysis}")
+    }
+
     /// Starts a check when it is time.
     pub fn start(&mut self, now: Instant, workspace: &Workspace, texts: impl FnOnce() -> HashMap<PathBuf, String>) -> io::Result<()> {
         if self.changed.is_some_and(|at| now.duration_since(at) >= PAUSE) {
@@ -115,7 +124,7 @@ impl Check {
             // Closed files are linked into the shadow. They can change even
             // while the command runs, so take their stamps before starting it.
             self.snapshots.clear();
-            if self.command.iter().any(|word| word == "{analysis}") {
+            if self.analyzes() {
                 for path in workspace.open.keys() {
                     if is_source(path) && path.starts_with(&workspace.root) && workspace.holds(path) {
                         let folder = workspace.crate_folder(path);
@@ -126,6 +135,24 @@ impl Check {
             self.running = Some(run(&self.command, &workspace.root, &texts())?);
         }
         Ok(())
+    }
+
+    /// Discard stale answers and schedule another check if a closed file changed.
+    fn current(&mut self, workspace: &mut Workspace, folder: &Path) -> Option<()> {
+        let checked = self.snapshots.get(folder)?.as_ref()?;
+        if !workspace.unchanged(folder, checked) {
+            self.change(Instant::now());
+            return None;
+        }
+        Some(())
+    }
+
+    /// Like a method answer, a type can depend on a closed file in this crate.
+    pub fn bindings(&mut self, workspace: &mut Workspace, path: &Path) -> Option<&Bindings> {
+        self.bindings.get(path)?;
+        let folder = workspace.crate_folder(path);
+        self.current(workspace, &folder)?;
+        self.bindings.get(path)
     }
 
     /// Start looking up methods for one request.
@@ -148,7 +175,7 @@ impl Check {
         let mut report = Vec::new();
         File::open(shadow.file("report"))?.take(MAX_REPORT).read_to_end(&mut report)?;
         let passed = status?.is_some_and(|s| s.success());
-        if passed && self.command.iter().any(|word| word == "{analysis}") {
+        if passed && self.analyzes() {
             self.read_analysis(&shadow, root);
         }
         Ok(Some(Ended { report: String::from_utf8_lossy(&report).into_owned(), passed, shadow }))
@@ -166,6 +193,20 @@ impl Check {
         let original = |name: &str| shadow.original(root, Path::new(name));
         for line in text.lines() {
             let fields: Vec<_> = line.splitn(8, '\t').collect();
+            if let ["binding", file, start, end, ty] = fields.as_slice() {
+                let (Ok(start), Ok(end)) = (start.parse(), end.parse()) else { continue };
+                if start >= end || ty.is_empty() || ty.len() > 128 || ty.chars().any(char::is_control) {
+                    continue;
+                }
+                let bindings = self.bindings.entry(original(file)).or_default();
+                bindings.entry(start..end).and_modify(|old| {
+                    if old.as_deref() != Some(*ty) {
+                        *old = None;
+                    }
+                }).or_insert_with(|| Some((*ty).to_owned()));
+                self.refresh_hints = true;
+                continue;
+            }
             let ["method", file, start, end, target, from, to] = fields.as_slice() else { continue };
             let (Ok(start), Ok(end)) = (start.parse(), end.parse()) else { continue };
             let (Ok(from), Ok(to)) = (from.parse(), to.parse()) else { continue };

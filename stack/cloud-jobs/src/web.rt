@@ -1,0 +1,146 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! What the queues of Google Cloud, Azure and Oracle Cloud share: where a request goes, and how an answer is taken.
+
+use crate::Error;
+use client::request::Request;
+use client::url::Url;
+use client::{Options, Response, Roots};
+use google_storage::Tokens;
+use json::Value;
+use std::sync::Arc;
+use std::thread::sleep;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How long a request may take that the service answers at once.
+pub const SOON: Duration = Duration::from_secs(10);
+
+/// The address of a service, with no path.
+#[derive(Clone, Debug)]
+pub struct Place {
+    origin: String,
+    options: Options,
+}
+
+impl Place {
+    /// Over https, with a certificate that chains to one of `roots`, or on this machine. An answer has at most
+    /// `max_answer` bytes.
+    pub fn at(address: &str, roots: Arc<Roots>, max_answer: usize) -> Result<Place, Error> {
+        Ok(Place { origin: origin(address)?, options: Options { max_body: max_answer, tls: Some(roots), ..Options::default() } })
+    }
+
+    /// The same roots and limits at another address.
+    pub fn moved(self, address: &str) -> Result<Place, Error> {
+        Ok(Place { origin: origin(address)?, ..self })
+    }
+
+    /// A request to `target` at this place.
+    pub fn request(&self, method: &str, target: &str) -> Result<Request, Error> {
+        Request::new(method, &format!("{}{target}", self.origin)).map_err(Error::Connection)
+    }
+
+    /// Sends the request once. `word` finds the service's word for a refusal.
+    pub fn send(&self, request: &Request, limit: Duration, word: fn(&str) -> Option<String>) -> Result<Response, Error> {
+        let options = Options { timeout: limit, ..self.options.clone() };
+        let response = client::send(request, &options).map_err(Error::Connection)?;
+        if (200..300).contains(&response.status) {
+            return Ok(response);
+        }
+        // An error goes into logs, so what is not one word is left out: it may repeat what was sent.
+        let word = std::str::from_utf8(&response.body).ok().and_then(word);
+        let fits = |word: &String| word.len() <= 64 && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        Err(Error::Service(response.status, word.filter(fits).unwrap_or_default()))
+    }
+
+    /// The same with an access token, and once more with a new one if the service refuses the first.
+    pub fn send_with(&self, tokens: &Tokens, request: &Request, limit: Duration, word: fn(&str) -> Option<String>) -> Result<Response, Error> {
+        let send = || {
+            let token = tokens.get().map_err(|error| Error::Token(error.to_string()))?;
+            let request = request.clone().header("Authorization", &token.header()).map_err(Error::Connection)?;
+            let answer = self.send(&request, limit, word);
+            if matches!(answer, Err(Error::Service(401, _))) {
+                tokens.forget(&token);
+            }
+            answer
+        };
+        match send() {
+            Err(Error::Service(401, _)) => send(),
+            answer => answer,
+        }
+    }
+}
+
+/// The address without its last slash, if a token may go there.
+fn origin(address: &str) -> Result<String, Error> {
+    let url = Url::parse(address).map_err(|_| Error::BadQueue("the address is not a URL"))?;
+    if !url.is_private() {
+        return Err(Error::BadQueue("another machine is reached over https only"));
+    }
+    // A fragment is never sent, so `Url` leaves it out. What is asked for would stand behind it.
+    if url.target != "/" || address.contains('#') {
+        return Err(Error::BadQueue("the address has more than a host"));
+    }
+    Ok(address.trim_end_matches('/').to_string())
+}
+
+/// Asks until there is a job or `wait` is over, for a service that says at once that there is none. Once at least, and
+/// every second.
+pub fn until<J>(wait: Duration, ask: impl Fn() -> Result<Option<J>, Error>) -> Result<Option<J>, Error> {
+    let start = Instant::now();
+    until_by(wait, ask, || start.elapsed(), sleep)
+}
+
+/// The same with a clock, which says how long it has been, and a way to rest.
+pub fn until_by<J>(
+    wait: Duration,
+    ask: impl Fn() -> Result<Option<J>, Error>,
+    elapsed: impl Fn() -> Duration,
+    rest: impl Fn(Duration),
+) -> Result<Option<J>, Error> {
+    loop {
+        let job = ask()?;
+        let left = wait.saturating_sub(elapsed());
+        if job.is_some() || left.is_zero() {
+            return Ok(job);
+        }
+        rest(left.min(Duration::from_secs(1)));
+    }
+}
+
+/// The answer as JSON, if it is an object.
+pub fn object(response: &Response) -> Result<Value, Error> {
+    let text = std::str::from_utf8(&response.body).map_err(|_| Error::Unreadable)?;
+    json::decode(text).ok().filter(|value| matches!(value, Value::Object(_))).ok_or(Error::Unreadable)
+}
+
+/// The only member of the list `name`. The outer `None`: there is no such list, or it has more.
+pub fn only<'a>(answer: &'a Value, name: &str) -> Option<Option<&'a Value>> {
+    let Value::Array(list) = answer.get(name)? else { return None };
+    match list.as_slice() {
+        [] => Some(None),
+        [one] => Some(Some(one)),
+        _ => None,
+    }
+}
+
+/// Whether `text` is letters, digits and characters of `also`, as many as `long` allows and a letter or digit first: one
+/// part of a path or a host, with nothing to escape.
+pub fn is_name(text: &str, long: std::ops::RangeInclusive<usize>, also: &str) -> bool {
+    long.contains(&text.len())
+        && text.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || also.contains(c))
+}
+
+/// `text` as one part of a path or a query.
+pub fn escaped(text: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.~".contains(&b);
+    text.bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Seconds since 1970, by the clock of this machine.
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs() as i64)
+}

@@ -6,7 +6,7 @@ You still need to review the contracts and specifications, including any `lemmas
 
 ## What a verified build guarantees
 
-[What "proved" means](WHAT-IS-PROVED.md) goes from this summary to the formal statement. Assuming that the trusted base is correct, every run of a verified executable:
+[What "proved" means](WHAT-IS-PROVED.md) goes from this summary to the formal statement. Assuming that the trusted base is correct, every run of a verified executable without [foreign code](#with-foreign-code):
 
 - Has no undefined behavior, for any input and any thread schedule.
 - Meets `main`'s contract, including never panicking if the contract says so.
@@ -42,7 +42,7 @@ The model is known to miss some rare executions, and our theorems say nothing ab
 
 ## With foreign code
 
-Each foreign function's contract becomes an axiom, and one false axiom voids every guarantee, including memory safety. Verifying a program prints these axioms and writes them to `NAME.verdict.axioms`, which is where to look after an up-to-date rebuild. You should read them carefully since [a clause can assume more than it appears to](THREAT_MODEL_DETAILS.md#with-foreign-code). These programs are only verified down to MIR, so we also trust the backend's handling of them, the linker, libc and everything else in the executable.
+Each foreign function's contract becomes an axiom, and one false axiom voids every guarantee, including memory safety. Verifying a program prints these axioms and writes them to `NAME.verdict.axioms`, which is where to look after an up-to-date rebuild. You should read them carefully since [a clause can assume more than it appears to](THREAT_MODEL_DETAILS.md#with-foreign-code). These programs are only verified down to MIR, so we also trust the backend's handling of them, the linker, libc and everything else in the executable, such as linked code that runs before `main`. A program that links foreign code but names no foreign function gets no verdict.
 
 ## With GPU kernels
 

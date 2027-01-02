@@ -28,8 +28,8 @@
 //! - **Serial.** Not negative, and at most 20 bytes once the sign byte is taken off
 //!   (4.1.2.2). RFC 5280 says "positive", but zero is read: a real root that servers
 //!   send (Go Daddy Root Certificate Authority - G2) has serial 0, and a parser that
-//!   refuses it cannot read the chain. A verifier that wants to refuse a leaf with
-//!   serial 0 can ([`Certificate::serial`] is `[0]` then).
+//!   refuses it cannot read the chain. [`Certificate::serial`] is `[0]` then, and
+//!   `verify` refuses it in the server's certificate.
 //! - **The two algorithm copies.** `signature` inside the TBS must equal the outer
 //!   `signatureAlgorithm` byte for byte (4.1.1.2).
 //! - **Issuer.** Not empty (4.1.2.4).

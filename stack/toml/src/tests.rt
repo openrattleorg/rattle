@@ -524,6 +524,53 @@ fn the_specifications_invalid_examples_are_refused() {
 }
 
 #[test]
+fn a_key_is_found_again_in_a_table_of_any_size() {
+    // Around the size at which a table starts its index of keys.
+    for n in [15, 16, 17, 18, 40] {
+        let text: String = (0..n).map(|i| format!("k{i} = {i}
+")).collect();
+        assert_eq!(ok(&text).entries().len(), n);
+        for i in 0..n {
+            bad_why(&format!("{text}k{i} = 1"), "redefining a key");
+            assert!(parse(&format!("{text}[k{i}]")).is_err(), "[k{i}] after {n} keys");
+        }
+    }
+}
+
+#[test]
+fn lookups_in_a_large_root_keep_written_order_and_quoted_paths() {
+    let mut text = String::from("\"z.α\".port = 5\n");
+    for i in (0..40).rev() {
+        text.push_str(&format!("k{i} = {i}\n"));
+    }
+    let doc = ok(&text);
+    assert_eq!(doc.entries()[0].0, "z.α");
+    assert_eq!(doc.entries()[1].0, "k39");
+    assert_eq!(doc.get_integer("\"z.α\".port"), Some(5));
+    assert_eq!(doc.get_integer("z.α.port"), None);
+    for i in 0..40 {
+        assert_eq!(doc.get_integer(&format!("k{i}")), Some(i));
+    }
+    assert_eq!(doc.get("k4a"), None);
+    assert_eq!(doc.get("k4.port"), None);
+}
+
+#[test]
+fn a_dotted_key_returns_to_its_table_after_the_index_grows() {
+    let mut text = String::new();
+    for i in 0..20 {
+        text.push_str(&format!("t{i}.a = {i}\n"));
+    }
+    for i in (0..20).rev() {
+        text.push_str(&format!("t{i}.b = {i}\n"));
+    }
+    let doc = ok(&text);
+    for i in 0..20 {
+        assert_eq!(doc.get_integer(&format!("t{i}.b")), Some(i));
+    }
+}
+
+#[test]
 fn limits_are_enforced() {
     // Input size.
     let big = "#".repeat(MAX_SIZE + 1);
@@ -648,13 +695,28 @@ fn rfc_3339_allows_lower_case_delimiters_and_a_leap_second() {
     assert!(parse("a = 1990-12-31T23:59:61Z").is_err());
 }
 
+/// How many times longer `work` takes on the large input than on the small one: the quickest of five tries each, taken
+/// in turn, so that a busy moment of the machine doesn't count.
+fn growth<T>(small: &T, large: &T, work: impl Fn(&T)) -> f64 {
+    let mut best = [f64::MAX; 2];
+    for _ in 0..5 {
+        for (best, input) in best.iter_mut().zip([small, large]) {
+            let start = std::time::Instant::now();
+            work(input);
+            *best = best.min(start.elapsed().as_secs_f64());
+        }
+    }
+    best[1] / best[0]
+}
+
 #[test]
 fn many_keys_and_many_tables_are_read_in_linear_time() {
-    let keys: String = (0..50_000).map(|i| format!("k{i}=1\n")).collect();
-    let tables: String = (0..50_000).map(|i| format!("[t{i}]\n")).collect();
-    let start = std::time::Instant::now();
-    assert!(crate::parse(&keys).is_ok());
-    assert!(crate::parse(&tables).is_ok());
-    // Scanning every earlier key for each new one takes far longer.
-    assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+    let text = |line: &dyn Fn(usize) -> String, count: usize| (0..count).map(|i: usize| line(i)).collect::<String>();
+    let key = |i: usize| format!("k{i}=1\n");
+    let table = |i: usize| format!("[t{i}]\n");
+    for (kind, line) in [("keys", &key as &dyn Fn(usize) -> String), ("tables", &table)] {
+        let growth = growth(&text(line, 2_000), &text(line, 32_000), |text: &String| assert!(parse(text).is_ok()));
+        // Measured: 19 to 34 times as long, also on a busy machine, and about 100 with a walk past the earlier keys.
+        assert!(growth < 60.0, "{kind}: 16 times the text took {growth} times as long");
+    }
 }

@@ -53,7 +53,7 @@ Stuur gerust elk issue of elke pull request in. We bannen nooit iemand om een ee
 
 - **Code:** [`rattle/`](../../rattle/README.md) bevat de taal, compiler en standaardbibliotheek; [`antt/`](../../antt/README.md) de bewijscontroleur; [`stack/`](../../stack/README.md) de stack voor webapps. De crate-index daarvan zegt wat elke crate doet en waarvan ze afhangt.
 - **Documentatie:** de [taalhandleiding](../../rattle/docs/GUIDE.md) staat in `rattle/docs/`. De hoofdmap [`docs/`](../../docs/templates/project-yaml/README.md) bevat de YAML-sjablonen van het project; [`stack/docs/`](../../stack/docs/README.md) is de generator van de API-pagina's.
-- **Status:** wat nu werkt, zie je in de [crate-index](../../stack/README.md) of bij [platformondersteuning](../../README.md#platform-support). [PLAN](../../PLAN.yaml) bevat de huidige doelen, [TODO](../../TODO.yaml) het omschreven open werk, [ROADMAP](../../ROADMAP.yaml) de verdere platformdoelen.
+- **Status:** wat nu werkt, zie je in de [crate-index](../../stack/README.md) of bij [platformondersteuning](../STATUS.md#platform-support). [PLAN](../../PLAN.yaml) bevat de huidige doelen, [TODO](../../TODO.yaml) het omschreven open werk, [ROADMAP](../../ROADMAP.yaml) de verdere platformdoelen.
 
 ## Probeer het in tien minuten
 
@@ -1218,7 +1218,7 @@ De compiler, driver en chip van de fabrikant worden vertrouwd, niet bewezen.
 | Mac | AnTT bouwt en cachet op Apple silicon: [hoe](../../antt/docs/building-on-macos.md) | Nee |
 | Bewijzen en voorbeelden | Nieuwe geverifieerde programma's in de [voorbeelden](../../rattle/examples) | Ja |
 | Compiler en bibliotheek | Diagnostiek, bibliotheekfuncties met contracten | Ja |
-| Onderzoek | De [open problemen](../../README.md#open-questions) hieronder | Open eerst een issue |
+| Onderzoek | De [open problemen](../ABOUT.md#open-questions) hieronder | Open eerst een issue |
 
 Begin op een Mac met [AnTT](../../antt/docs/building-on-macos.md): het bouwt in ongeveer tien minuten. De volledige Rattle-compiler bouwt op x86-64 Linux en dat duurt uren; op een Mac volstaat een virtuele x86-64 Linux-machine. Het doel is Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V en GPU's. De [roadmap](../../ROADMAP.yaml) heeft voor elk een tracking-issue.
 

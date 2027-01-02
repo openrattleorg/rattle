@@ -818,7 +818,8 @@ fn read_data(stream: &mut std::net::TcpStream, received: &mut Vec<u8>) {
     }
 }
 
-fn fake_server(greeting: &'static str, replies: Vec<&'static str>) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+fn fake_server<S: AsRef<str> + Send + 'static>(greeting: &'static str, replies: Vec<S>) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+    // Each reply goes out in one write: a client that has had enough of a long one may close before a second.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let thread = std::thread::spawn(move || {
@@ -834,28 +835,24 @@ fn fake_server(greeting: &'static str, replies: Vec<&'static str>) -> (std::net:
             }
             let text = String::from_utf8_lossy(&line).to_uppercase();
             if text.starts_with("DATA") {
-                let reply = replies.get(step).copied().unwrap_or("354 go ahead");
-                stream.write_all(reply.as_bytes()).unwrap();
-                stream.write_all(b"\r\n").unwrap();
+                let reply = replies.get(step).map_or("354 go ahead", |reply| reply.as_ref());
+                stream.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
                 step += 1;
                 // A server that did not say 354 reads no message.
                 if !reply.starts_with("354") {
                     continue;
                 }
                 read_data(&mut stream, &mut received);
-                let reply = replies.get(step).copied().unwrap_or("250 accepted");
-                stream.write_all(reply.as_bytes()).unwrap();
-                stream.write_all(b"\r\n").unwrap();
+                let reply = replies.get(step).map_or("250 accepted", |reply| reply.as_ref());
+                stream.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
                 step += 1;
             } else if text.starts_with("QUIT") {
-                let reply = replies.get(step).copied().unwrap_or("221 bye");
-                stream.write_all(reply.as_bytes()).unwrap();
-                stream.write_all(b"\r\n").unwrap();
+                let reply = replies.get(step).map_or("221 bye", |reply| reply.as_ref());
+                stream.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
                 break;
             } else {
-                let reply = replies.get(step).copied().unwrap_or("250 OK");
-                stream.write_all(reply.as_bytes()).unwrap();
-                stream.write_all(b"\r\n").unwrap();
+                let reply = replies.get(step).map_or("250 OK", |reply| reply.as_ref());
+                stream.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
                 step += 1;
             }
         }
@@ -1057,8 +1054,15 @@ fn the_reason_that_a_server_gave_before_it_closed_is_read_after_the_reset() {
     let mut reply = [0u8; 64];
     let n = transport.read(&mut reply, deadline).unwrap();
     assert_eq!(&reply[..n], b"421 idle for too long\r\n");
-    // A write says that the connection is over, and not that a timeout was refused.
-    let Err(SmtpError::Io(kind)) = transport.write_all(b"M", deadline) else { panic!("the connection is over") };
+    // A write says that the connection is over, and not that a timeout was refused. On a Mac it can take a few.
+    let kind = loop {
+        match transport.write_all(b"M", deadline) {
+            Ok(()) => std::thread::sleep(Duration::from_millis(10)),
+            Err(SmtpError::Io(kind)) => break kind,
+            Err(other) => panic!("{other:?}"),
+        }
+    };
+    assert!(Instant::now() < deadline, "the connection is over");
     assert_ne!(kind, std::io::ErrorKind::InvalidInput);
 }
 
@@ -1089,6 +1093,48 @@ fn a_server_that_closes_with_a_421_has_not_taken_the_message() {
             }
             let sent = client.send("a@b.c", &["d@e.f".to_string()], b"test");
             assert_eq!(sent.map_err(|e| e.code()), Err(Some(421)), "after {commands} commands");
+        }
+    }
+}
+
+#[test]
+fn a_refusal_that_comes_before_the_end_of_the_message_is_read() {
+    if std::env::consts::OS == "windows" {
+        return; // There the reset drops what the client had not read yet.
+    }
+    // Too large for the buffers of the two sockets: the client is still writing when the server closes.
+    let message = b"0123456789\r\n".repeat(1_400_000);
+    for (last, wanted) in [
+        ("552-5.3.4 Too large,\r\n552 5.3.4 the limit is 1 MB\r\n", Some((552, "5.3.4 Too large, 5.3.4 the limit is 1 MB"))),
+        ("421 closing\r\n", Some((421, "closing"))),
+        // None of these says that the message was refused.
+        ("250 accepted\r\n", None),
+        ("354 go on\r\n", None),
+        ("552 5.3.4 Too", None),
+        ("", None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"220 ready\r\n").unwrap();
+            for reply in ["250 hello", "250 OK", "250 OK", "354 go ahead"] {
+                read_line(&mut stream, &mut Vec::new());
+                stream.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
+            }
+            stream.read_exact(&mut [0u8; 65536]).unwrap();
+            stream.write_all(last.as_bytes()).unwrap();
+        });
+        let mut client = Client::connect("127.0.0.1", port, Options::default()).unwrap();
+        let sent = client.send("a@b.c", &["d@e.f".to_string()], &message);
+        server.join().unwrap();
+        match wanted {
+            Some((code, text)) => {
+                assert_eq!(sent, Err(SmtpError::Server(code, text.to_string())));
+                // The rest of the message is missing, so nothing else may go out on this connection.
+                assert!(matches!(client.send("a@b.c", &["d@e.f".to_string()], b"test"), Err(SmtpError::Protocol(_))));
+            }
+            None => assert!(matches!(sent, Err(SmtpError::Io(_))), "{last:?}: {sent:?}"),
         }
     }
 }
@@ -1171,6 +1217,33 @@ fn multiline_replies_are_read_correctly() {
 }
 
 #[test]
+fn a_reply_to_auth_other_than_235_is_not_a_sign_in() {
+    // 334 asks for more, 250 is not an answer to AUTH: neither is "authenticated".
+    for reply in ["334 send more", "250 fine"] {
+        let (addr, _handle) = fake_server("220 ready", vec!["250 hello", reply]);
+        let mut options = Options::default();
+        options.auth = Some(("user".to_string(), "pass".to_string()));
+        let client = Client::connect("127.0.0.1", addr.port(), options);
+        assert!(matches!(client, Err(SmtpError::Protocol(_))), "{reply} was taken for a sign-in");
+    }
+}
+
+#[test]
+fn a_connection_whose_reply_was_not_understood_is_not_used_again() {
+    // The reply to MAIL FROM is a line over 512 bytes: the client stops reading in the middle of it. What is
+    // left of the line would be read as the answer to the next command, so the next send must not go out.
+    let long = format!("250 {}", "x".repeat(600));
+    let (addr, handle) = fake_server("220 ready", vec!["250 hello".to_string(), long]);
+    let mut client = Client::connect("127.0.0.1", addr.port(), Options::default()).unwrap();
+    let to = ["bob@example.com".to_string()];
+    assert!(matches!(client.send("alice@example.com", &to, b"one"), Err(SmtpError::Protocol(_))));
+    assert!(matches!(client.send("alice@example.com", &to, b"two"), Err(SmtpError::Protocol(_))));
+    drop(client);
+    let received = String::from_utf8_lossy(&handle.join().unwrap()).to_string();
+    assert_eq!(received.matches("MAIL FROM").count(), 1, "{received}");
+}
+
+#[test]
 fn bare_reply_codes_are_accepted() {
     // RFC 5321 section 4.2: the client acts on the code alone and must
     // accept a reply with no text after the code.
@@ -1216,8 +1289,58 @@ fn a_server_error_with_non_utf8_text_keeps_its_code() {
     });
     let mut client = Client::connect("127.0.0.1", address.port(), Options::default()).unwrap();
     let error = client.send("a@b.c", &["d@e.f".to_string()], b"x").unwrap_err();
-    assert_eq!(error, crate::smtp::Error::Server(550, "not \u{fffd} allowed".to_string()));
+    assert_eq!(error, crate::smtp::Error::Server(550, "caf\u{fffd} not \u{fffd} allowed".to_string()));
     handle.join().unwrap();
+}
+
+#[test]
+fn a_connection_whose_reset_is_refused_is_not_used_again() {
+    let (addr, handle) = fake_server("220 ready", vec!["250 hello", "250 sender ok", "550 no such user", "421 closing"]);
+    let mut client = Client::connect("127.0.0.1", addr.port(), Options::default()).unwrap();
+    assert_eq!(client.send("a@b.c", &["d@e.f".to_string()], b"x"), Err(SmtpError::Server(550, "no such user".to_string())));
+    assert!(matches!(client.send("a@b.c", &["d@e.f".to_string()], b"x"), Err(SmtpError::Protocol(_))));
+    drop(client);
+    let received = String::from_utf8(handle.join().unwrap()).unwrap();
+    assert_eq!(received.matches("MAIL FROM").count(), 1, "{received}");
+}
+
+#[test]
+fn a_refusal_of_several_lines_keeps_them_all_up_to_a_limit() {
+    let refused = |reply: String| {
+        let (addr, _handle) = fake_server("220 ready", vec!["250-hello\r\n250 SIZE 1000".to_string(), "250 sender ok".to_string(), reply]);
+        let mut client = Client::connect("127.0.0.1", addr.port(), Options::default()).unwrap();
+        let error = client.send("a@b.c", &["d@e.f".to_string()], b"x").unwrap_err();
+        // The whole reply was read: the next answer is the one to the next command.
+        client.send("a@b.c", &["d@e.f".to_string()], b"x").unwrap();
+        error
+    };
+    let error = refused("550-5.7.1 This message looks\r\n550-\r\n550-5.7.1 like spam. See\r\n550 5.7.1 https://example.test/help".to_string());
+    assert_eq!(error, SmtpError::Server(550, "5.7.1 This message looks 5.7.1 like spam. See 5.7.1 https://example.test/help".to_string()));
+    // 100 lines of 100 bytes: 41 of them, with the spaces between, are the first to reach 4096.
+    let line = "x".repeat(100);
+    let error = refused(format!("{}550 the end", format!("550-{line}\r\n").repeat(100)));
+    assert_eq!(error, SmtpError::Server(550, vec![line; 41].join(" ")));
+    // One byte short of the limit there is room for another line, and at the limit there is not.
+    let lines = |last: usize| [vec!["x".repeat(500); 8], vec!["x".repeat(last)]].concat();
+    for (last, more) in [(87, true), (88, false)] {
+        let error = refused(format!("550-{}\r\n550 the end", lines(last).join("\r\n550-")));
+        let kept = lines(last).join(" ");
+        assert_eq!(kept.len(), if more { 4095 } else { 4096 });
+        assert_eq!(error, SmtpError::Server(550, if more { kept + " the end" } else { kept }));
+    }
+}
+
+#[test]
+fn a_multiline_reply_cannot_change_codes() {
+    for reply in ["550-no mailbox\r\n250 ok", "250-hi\r\n450-try again\r\n250 ok"] {
+        let (addr, _handle) = fake_server("220 ready", vec![reply]);
+        let result = Client::connect("127.0.0.1", addr.port(), Options::default());
+        assert!(matches!(result, Err(SmtpError::Protocol(_))), "{reply:?}");
+    }
+    // Postfix's postscreen can begin a greeting and end it with a refusal.
+    let (addr, _handle) = fake_server("220-hi\r\n521 no", Vec::<&str>::new());
+    let result = Client::connect("127.0.0.1", addr.port(), Options::default());
+    assert!(matches!(&result, Err(SmtpError::Server(521, text)) if text == "no"));
 }
 
 #[test]

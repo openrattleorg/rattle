@@ -1,0 +1,142 @@
+#![dialect(Rust)]
+
+//! A loopback MySQL peer with a private test CA and a TLS 1.3 server.
+
+use super::*;
+use crypto::p256::SigningKey;
+use std::io::Write;
+use std::sync::Arc;
+use tls::client_auth::ClientAuth;
+use tls::connection::{EcdsaP256, ServerConfig, ServerConnection, SystemRandom};
+use x509::oid;
+use x509::trust::{ClientRootVerifier, Roots};
+
+fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let value = parts.concat();
+    let n = value.len();
+    let mut bytes = vec![tag];
+    if n < 128 {
+        bytes.push(n as u8);
+    } else if n < 256 {
+        bytes.extend([0x81, n as u8]);
+    } else {
+        bytes.push(0x82);
+        bytes.extend((n as u16).to_be_bytes());
+    }
+    bytes.extend(value);
+    bytes
+}
+
+fn name(label: &[u8]) -> Vec<u8> {
+    let cn = der(0x30, &[&der(6, &[oid::COMMON_NAME]), &der(12, &[label])]);
+    der(0x30, &[&der(0x31, &[&cn])])
+}
+
+// None for the CA, Some(x) for a server at 127.0.0.x.
+fn certificate(key: &SigningKey, issuer: &SigningKey, address: Option<u8>) -> Vec<u8> {
+    let algorithm = der(0x30, &[&der(6, &[oid::ECDSA_WITH_SHA256])]);
+    let curve = der(0x30, &[&der(6, &[oid::EC_PUBLIC_KEY]), &der(6, &[oid::SECP256R1])]);
+    let public = der(0x30, &[&curve, &der(3, &[&[0], &key.public_key()])]);
+    let root = name(b"test CA");
+    let (subject, extension) = match address {
+        Some(last) => {
+            let names = der(0x30, &[&der(0x87, &[&[127, 0, 0, last]])]);
+            (name(b"test server"), der(0x30, &[&der(6, &[oid::SUBJECT_ALT_NAME]), &der(4, &[&names])]))
+        }
+        None => (root.clone(), der(0x30, &[&der(6, &[oid::BASIC_CONSTRAINTS]), &[1, 1, 255, 4, 5, 48, 3, 1, 1, 255]])),
+    };
+    // Cover every date from the Unix epoch through the last year X.509
+    // can encode. Dates from 2050 onward use GeneralizedTime.
+    let validity = der(0x30, &[&der(23, &[b"700101000000Z"]), &der(24, &[b"99991231235959Z"])]);
+    let body = der(0x30, &[
+        &[0xa0, 3, 2, 1, 2], &[2, 1, 1], &algorithm, &root, &validity, &subject,
+        &public, &der(0xa3, &[&der(0x30, &[&extension])]),
+    ]);
+    der(0x30, &[&body, &algorithm, &der(3, &[&[0], &issuer.sign(&body).to_der()])])
+}
+
+// Read one MySQL packet, driving the handshake on the first read. A TLS
+// alert from the client must arrive before any login bytes on rejection.
+fn receive(tcp: &mut TcpStream, tls: &mut ServerConnection, sequence: u8) -> Option<Vec<u8>> {
+    let mut packet = Vec::new();
+    let mut input = [0; 4096];
+    loop {
+        packet.extend(tls.read(1024));
+        if packet.len() >= 4 {
+            assert_eq!(&packet[1..4], &[0, 0, sequence]);
+            if packet.len() == 4 + packet[0] as usize {
+                return Some(packet[4..].to_vec());
+            }
+        }
+        let count = tcp.read(&mut input).unwrap();
+        assert_ne!(count, 0);
+        match tls.receive(&input[..count]) {
+            Ok(used) => assert_eq!(used, count),
+            Err(failure) => {
+                assert!(failure.from_peer);
+                assert!(packet.is_empty() && tls.read(1).is_empty());
+                return None;
+            }
+        }
+        tcp.write_all(&tls.output()).unwrap();
+    }
+}
+
+pub(super) fn tls_config() -> Config {
+    let ca = SigningKey::from_bytes(&[11; 32]).unwrap(); // not-a-secret
+    Config { tls_roots: Some(vec![certificate(&ca, &ca, None)]), ..config() }
+}
+
+fn login(address: u8, trusted: bool, client_auth: ClientAuth) -> Result<u16, Error> {
+    let ca = SigningKey::from_bytes(&[11; 32]).unwrap(); // not-a-secret
+    let signer = SigningKey::from_bytes(&[12; 32]).unwrap(); // not-a-secret
+    let other = SigningKey::from_bytes(&[13; 32]).unwrap(); // not-a-secret
+    let anchor = if trusted { &ca } else { &other };
+    let roots = vec![certificate(anchor, anchor, None)];
+    let leaf = certificate(&signer, &ca, Some(address));
+    let settings = Config { tls_roots: Some(roots), ..config() };
+    exchange(settings, move |mut wire| {
+        let request = wire.read().unwrap();
+        assert_eq!(request.len(), 32);
+        assert_eq!(&request[..9], &[0x0d, 0xaa, 8, 0, 0xfe, 0xff, 0xff, 0, 45]);
+        assert_eq!(&request[9..], &[0; 23]);
+        let mut config = ServerConfig::new(vec![leaf], Box::new(EcdsaP256(signer)));
+        config.client_auth = client_auth;
+        let mut tls = ServerConnection::new(Arc::new(config), Box::new(SystemRandom));
+        let tcp = &mut wire.stream;
+        let reply = receive(tcp, &mut tls, 2);
+        if address != 1 || !trusted {
+            assert!(reply.is_none());
+            return;
+        }
+        let reply = reply.expect("expected a MySQL login after the TLS handshake");
+        assert!(tls.client_certificate().is_none());
+        assert_eq!(&reply[..32], request.as_slice());
+        assert_eq!(&reply[40..72], TOKEN);
+        assert_eq!(tls.write(&[2, 0, 0, 3, 1, 4]).unwrap(), 6);
+        tcp.write_all(&tls.output()).unwrap();
+        assert_eq!(receive(tcp, &mut tls, 4).unwrap(), b"test-pass\0"); // not-a-secret
+        assert_eq!(tls.write(&[7, 0, 0, 5, 0, 0, 0, 3, 0, 0, 0]).unwrap(), 11);
+        tls.close();
+        tcp.write_all(&tls.output()).unwrap();
+    })
+}
+
+#[test]
+fn full_authentication_after_verified_tls_keeps_the_packet_sequence() {
+    assert_eq!(login(1, true, ClientAuth::Off), Ok(3));
+}
+
+#[test]
+fn full_authentication_answers_an_optional_certificate_request_with_an_empty_chain() {
+    // The server asks for a certificate but trusts no client CA. Only an
+    // empty chain can reach the password exchange.
+    let verifier = ClientRootVerifier::new(Arc::new(Roots::new()));
+    assert_eq!(login(1, true, ClientAuth::Optional(Box::new(verifier))), Ok(3));
+}
+
+#[test]
+fn wrong_address_or_untrusted_signer_stops_before_the_login() {
+    assert!(matches!(login(2, true, ClientAuth::Off), Err(Error::Tls(_))));
+    assert!(matches!(login(1, false, ClientAuth::Off), Err(Error::Tls(_))));
+}

@@ -32,6 +32,7 @@ impl fmt::Display for ServerError {
     }
 }
 
+/// Why a call failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The host did not resolve or nothing accepted the connection.
@@ -64,6 +65,9 @@ pub enum Error {
     /// Our own check refused the call before anything was sent: NUL in SQL,
     /// too many parameters, a transaction inside a transaction.
     BadRequest(&'static str),
+    /// A table that this crate would believe, or run the triggers of, is in the hands of another role
+    /// (see `migrate::trusted_table`). The text says which and what to do.
+    Untrusted(String),
     /// A row has no such column.
     NoColumn(usize),
     /// A value cannot be read as the type asked for.
@@ -75,13 +79,23 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether the server ended the transaction only because it met another
+    /// one, so that running it again from the start can work: SQLSTATE `40001`
+    /// (serialization failure) and `40P01` (deadlock). Nothing of it was kept.
+    pub fn is_conflict(&self) -> bool {
+        match self {
+            Error::Server(e) => !e.is_fatal() && (e.sqlstate == "40001" || e.sqlstate == "40P01"),
+            _ => false,
+        }
+    }
+
     /// Whether the connection can carry on after this error. The server
     /// errors that are not fatal leave it at `ReadyForQuery`; our own
     /// refusals send nothing. Everything else leaves it unusable.
     pub fn leaves_connection_usable(&self) -> bool {
         match self {
             Error::Server(e) => !e.is_fatal(),
-            Error::BadRequest(_) | Error::NoColumn(_) | Error::BadValue(_) | Error::RolledBack => true,
+            Error::BadRequest(_) | Error::Untrusted(_) | Error::NoColumn(_) | Error::BadValue(_) | Error::RolledBack => true,
             _ => false,
         }
     }
@@ -101,6 +115,7 @@ impl fmt::Display for Error {
             Error::Auth(w) => write!(f, "sign-in failed: {w}"),
             Error::Server(e) => e.fmt(f),
             Error::BadRequest(w) => write!(f, "bad request: {w}"),
+            Error::Untrusted(w) => f.write_str(w),
             Error::NoColumn(i) => write!(f, "no column {i}"),
             Error::BadValue(w) => write!(f, "bad value: {w}"),
             Error::RolledBack => f.write_str("the transaction had failed, so COMMIT rolled it back"),

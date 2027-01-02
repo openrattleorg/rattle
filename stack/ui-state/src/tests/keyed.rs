@@ -85,7 +85,6 @@ fn duplicate_keys_do_not_partly_update_a_list() {
 }
 
 #[test]
-#[cfg(panic = "unwind")]
 fn a_list_still_matches_its_keys_if_a_constructor_panics() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 

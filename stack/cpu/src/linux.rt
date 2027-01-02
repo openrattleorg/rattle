@@ -1,0 +1,246 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+
+use crate::ffi::{self, ConvolutionApi, Destroy, ExecArg, Handle, Library, Status};
+use crate::{CpuIsa, Error};
+use gpu_core::{Conv2dShape, GemmShape};
+use std::ffi::c_char;
+use std::mem::{align_of, size_of};
+use std::ptr::{null, null_mut};
+
+/// Report oneDNN's dispatch ceiling for this CPU.
+pub fn effective_cpu_isa() -> Result<CpuIsa, Error> {
+    effective_cpu_isa_with(Library::open)
+}
+
+/// `effective_cpu_isa` with a library that the tests can replace.
+pub(super) fn effective_cpu_isa_with(open: fn() -> Result<Library, Error>) -> Result<CpuIsa, Error> {
+    let library = open()?;
+    let effective = library.effective_cpu_isa()?;
+    // SAFETY: the fitting C export is called while the library is live.
+    Ok(CpuIsa(unsafe { effective() }))
+}
+
+/// Check a packed FP32 slice and return its byte length.
+pub(super) fn check_buffer(
+    buffer: &'static str, expected: usize, actual: usize, address: usize,
+) -> Result<usize, Error> {
+    let overflow = Error::ByteSpanOverflow(buffer);
+    let bytes = expected.checked_mul(size_of::<f32>()).ok_or(overflow)?;
+    if bytes > isize::MAX as usize {
+        return Err(overflow);
+    }
+    if actual != expected {
+        return Err(Error::WrongLength { buffer, expected, actual });
+    }
+    if address % align_of::<f32>() != 0 {
+        return Err(Error::Unaligned(buffer));
+    }
+    Ok(bytes)
+}
+
+/// Turns oneDNN's status into an error that names the function.
+fn status(function: &'static str, code: Status) -> Result<(), Error> {
+    if code == ffi::SUCCESS { Ok(()) } else { Err(Error::Status { function, code }) }
+}
+
+/// Overwrite a packed row-major FP32 matrix with the product of two packed matrices.
+pub fn sgemm(shape: &GemmShape, a: &[f32], b: &[f32], output: &mut [f32]) -> Result<(), Error> {
+    sgemm_with(Library::open, shape, a, b, output)
+}
+
+/// `sgemm` with a library that the tests can replace.
+pub(super) fn sgemm_with(
+    open: fn() -> Result<Library, Error>, shape: &GemmShape, a: &[f32], b: &[f32], output: &mut [f32],
+) -> Result<(), Error> {
+    check_buffer("A", shape.a().elements(), a.len(), a.as_ptr() as usize)?;
+    check_buffer("B", shape.b().elements(), b.len(), b.as_ptr() as usize)?;
+    check_buffer("C", shape.c().elements(), output.len(), output.as_mut_ptr() as usize)?;
+
+    // GemmShape already bounds each dimension by i32::MAX.
+    let [m, k] = shape.a().dimensions();
+    let [_, n] = shape.b().dimensions();
+    let transpose = b'N' as c_char;
+    let library = open()?;
+    let gemm = library.sgemm()?;
+    // SAFETY: packed sizes, alignment and byte spans were checked. The mutable
+    // slice is exclusive and oneDNN's host SGEMM completes within the call.
+    let code = unsafe {
+        gemm(transpose, transpose, m as i64, n as i64, k as i64,
+             1.0, a.as_ptr(), k as i64, b.as_ptr(), n as i64, 0.0, output.as_mut_ptr(), n as i64)
+    };
+    status("dnnl_sgemm", code)
+}
+
+/// A oneDNN object of ours and the function that destroys it.
+struct Object {
+    handle: Handle,
+    destroy: Destroy,
+    name: &'static str,
+}
+
+/// Keeps foreign objects and all of the memory they can access alive together.
+struct Convolution {
+    objects: Vec<Object>,
+    input: Vec<f32>,
+    weights: Vec<f32>,
+    output: Vec<f32>,
+    _library: Library,
+}
+
+impl Convolution {
+    /// Creates an object and keeps it until `release`.
+    fn own(
+        &mut self, name: &'static str, release: &'static str, destroy: Destroy,
+        create: impl FnOnce(*mut Handle) -> Status,
+    ) -> Result<Handle, Error> {
+        let mut handle = null_mut();
+        status(name, create(&mut handle))?;
+        if handle.is_null() {
+            return Err(Error::NullHandle(name));
+        }
+        self.objects.push(Object { handle, destroy, name: release });
+        Ok(handle)
+    }
+
+    /// Destroys all objects, the newest first, and gives the first failure.
+    fn release(&mut self) -> Result<(), Error> {
+        let mut first = Ok(());
+        while let Some(object) = self.objects.pop() {
+            // SAFETY: each handle came from its paired constructor and is still
+            // live. Releasing in reverse order drops its dependants first.
+            let code = unsafe { (object.destroy)(object.handle) };
+            if first.is_ok() {
+                first = status(object.name, code);
+            }
+        }
+        first
+    }
+
+    fn descriptor(&mut self, api: &ConvolutionApi, dims: [usize; 4], bytes: usize) -> Result<Handle, Error> {
+        // Conv2dShape already bounds each dimension by i32::MAX.
+        let [n, c, h, w] = dims;
+        let dims = [n as i64, c as i64, h as i64, w as i64];
+        let handle = self.own("dnnl_memory_desc_create_with_tag", "dnnl_memory_desc_destroy",
+            api.memory_desc_destroy, |out| {
+                // SAFETY: out is a writable slot and dims describes a live rank-four array.
+                unsafe { (api.memory_desc_create)(out, 4, dims.as_ptr(), ffi::F32, ffi::PLAIN_4D) }
+            })?;
+        // SAFETY: handle is the live descriptor just created above.
+        let actual = unsafe { (api.memory_desc_size)(handle) };
+        if actual != bytes {
+            return Err(Error::DescriptorSize { expected: bytes, actual });
+        }
+        Ok(handle)
+    }
+
+    /// Wraps a buffer as a memory object. The buffer has to outlive this convolution.
+    fn memory(
+        &mut self, api: &ConvolutionApi, descriptor: Handle, engine: Handle, data: Handle,
+    ) -> Result<Handle, Error> {
+        self.own("dnnl_memory_create", "dnnl_memory_destroy", api.memory_destroy, |out| {
+            // SAFETY: the engine and descriptor are live and data points to
+            // staging storage of the checked size, kept alive with the handle.
+            unsafe { (api.memory_create)(out, descriptor, engine, data) }
+        })
+    }
+}
+
+impl Drop for Convolution {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+/// Overwrite output with a single-group FP32 cross-correlation, with NCHW data and OIHW weights.
+pub fn convolve(
+    shape: &Conv2dShape, input: &[f32], weights: &[f32], output: &mut [f32],
+) -> Result<(), Error> {
+    convolve_with(Library::open, shape, input, weights, output)
+}
+
+/// `convolve` with a library that the tests can replace.
+pub(super) fn convolve_with(
+    open: fn() -> Result<Library, Error>, shape: &Conv2dShape, input: &[f32], weights: &[f32], output: &mut [f32],
+) -> Result<(), Error> {
+    let input_bytes = check_buffer("input", shape.input().elements(), input.len(), input.as_ptr() as usize)?;
+    let weight_bytes = check_buffer("weights", shape.filter().elements(), weights.len(), weights.as_ptr() as usize)?;
+    let output_bytes = check_buffer("output", shape.output().elements(), output.len(), output.as_mut_ptr() as usize)?;
+
+    let library = open()?;
+    let api = ConvolutionApi::load(&library)?;
+    let mut call = Convolution {
+        objects: Vec::with_capacity(11),
+        input: input.to_vec(),
+        weights: weights.to_vec(),
+        output: vec![0.0; output.len()],
+        _library: library,
+    };
+    let engine = call.own("dnnl_engine_create", "dnnl_engine_destroy", api.engine_destroy, |out| {
+        // SAFETY: a writable handle slot is passed to create CPU engine zero.
+        unsafe { (api.engine_create)(out, ffi::CPU, 0) }
+    })?;
+    let stream = call.own("dnnl_stream_create", "dnnl_stream_destroy", api.stream_destroy, |out| {
+        // SAFETY: the engine is live and out is a writable handle slot.
+        unsafe { (api.stream_create)(out, engine, ffi::IN_ORDER) }
+    })?;
+    let src_desc = call.descriptor(&api, shape.input().dimensions(), input_bytes)?;
+    let weights_desc = call.descriptor(&api, shape.filter().dimensions(), weight_bytes)?;
+    let dst_desc = call.descriptor(&api, shape.output().dimensions(), output_bytes)?;
+    let attr = call.own("dnnl_primitive_attr_create", "dnnl_primitive_attr_destroy", api.attr_destroy, |out| {
+        // SAFETY: out points to a writable handle slot.
+        unsafe { (api.attr_create)(out) }
+    })?;
+    // SAFETY: attr is a live oneDNN attributes object.
+    status("dnnl_primitive_attr_set_fpmath_mode", unsafe { (api.attr_set_math_mode)(attr, ffi::STRICT) })?;
+
+    let [sy, sx] = shape.stride();
+    let [dy, dx] = shape.dilation();
+    let [py, px] = shape.padding();
+    let strides = [sy as i64, sx as i64];
+    let dilates = [dy as i64 - 1, dx as i64 - 1];
+    let padding = [py as i64, px as i64];
+    let desc = call.own("dnnl_convolution_forward_primitive_desc_create", "dnnl_primitive_desc_destroy",
+        api.conv_desc_destroy, |out| {
+            // SAFETY: handles are live, out is writable, and the rank-two
+            // spatial arrays match the rank-four descriptors. A null bias disables it.
+            unsafe {
+                (api.conv_desc_create)(out, engine, ffi::FORWARD_INFERENCE, ffi::CONVOLUTION_DIRECT,
+                    src_desc, weights_desc, null(), dst_desc, strides.as_ptr(), dilates.as_ptr(),
+                    padding.as_ptr(), padding.as_ptr(), attr)
+            }
+        })?;
+    let primitive = call.own("dnnl_primitive_create", "dnnl_primitive_destroy", api.primitive_destroy, |out| {
+        // SAFETY: desc is live and out is a writable handle slot.
+        unsafe { (api.primitive_create)(out, desc) }
+    })?;
+
+    let src_data = call.input.as_mut_ptr().cast();
+    let weight_data = call.weights.as_mut_ptr().cast();
+    let dst_data = call.output.as_mut_ptr().cast();
+    let src = call.memory(&api, src_desc, engine, src_data)?;
+    let weights = call.memory(&api, weights_desc, engine, weight_data)?;
+    let dst = call.memory(&api, dst_desc, engine, dst_data)?;
+    let args = [
+        ExecArg { arg: ffi::SRC, memory: src },
+        ExecArg { arg: ffi::WEIGHTS, memory: weights },
+        ExecArg { arg: ffi::DST, memory: dst },
+    ];
+    // SAFETY: the packed argument memories, primitive and stream stay live
+    // through the wait. The temporary ABI argument array is read during execute.
+    let execute = unsafe { (api.execute)(primitive, stream, 3, args.as_ptr()) };
+    // SAFETY: the same stream is live even if execution returned an error.
+    let wait = unsafe { (api.stream_wait)(stream) };
+    if wait != ffi::SUCCESS {
+        // Completion is unknown. Preserve every pointer the library may still use.
+        std::mem::forget(call);
+        return Err(Error::WaitFailed { execute, wait });
+    }
+    status("dnnl_primitive_execute", execute)?;
+    call.release()?;
+    output.copy_from_slice(&call.output);
+    Ok(())
+}

@@ -1,7 +1,8 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! That a type has no pinned state, which is what the bound `T: Unpin` says.
+//! That a type has no pinned state, which is what the bound `T: Unpin` says, or that pinning one of its
+//! values changes nothing.
 
 use crate::Unsupported;
 use crate::builder::Builder;
@@ -182,6 +183,74 @@ impl<'a> Builder<'a> {
                 x.nested(&each, x.unit()),
             ],
         ))
+    }
+
+    /// The logic's `Unpin`, which is weaker, for a type with `pin` fields. Each of them may also be `Copy`.
+    pub(crate) fn unpin_by_fields(&mut self, ty: &Type<'a>) -> Proof<'a> {
+        let (x, pins) = (self.exprs, self.pin_fields(ty));
+        if pins.is_empty()
+            || self.may_have_own_pinned_state(ty)
+            || self.has_hidden_fields(ty.named)
+        {
+            return None;
+        }
+
+        let not_a_pin = x.call("unpin_law", &[x.call("not_a_pin", &[x.the("is_pin")])]);
+        let mut each = Vec::new();
+        for variant in self.definition(ty.named)?.variants() {
+            let (number, mut fields) = (count(each.len()), Vec::new());
+            for index in 0..count(variant.fields().len()) {
+                fields.push(if pins.contains(&(number, index)) {
+                    let field = self.field_type(ty, number, index);
+                    x.constantly(self.unpin_pin_field(&field)?)
+                } else {
+                    x.function(&["is_pin"], not_a_pin)
+                });
+            }
+            each.push(x.nested(&fields, x.unit()));
+        }
+
+        let (givens, description, name) = (
+            self.givens_about(ty),
+            self.description(ty),
+            self.type_name(ty),
+        );
+        let arguments = self.logic("RattleTyping.Items", "arguments_of", &[name]);
+        let fields_use = self.logic("RattleDescriptions.DataType", "fields_use", &[description]);
+        let known = self.logic("RattleTyping.Givens", "known_items", &[givens]);
+        let agrees = self.mir_agrees(givens, ty);
+        Some(self.logic(
+            "RattleStatements.Proofs.PinFields",
+            "unpin_by_fields",
+            &[
+                description,
+                self.logic(
+                    "RattleTyping.Givens",
+                    "by_use_about",
+                    &[givens, name, fields_use, x.refl()],
+                ),
+                arguments,
+                self.logic(
+                    "RattleStatements.Proofs.DataType",
+                    "mir_variants",
+                    &[description, known, arguments, agrees],
+                ),
+                x.nested(&each, x.unit()),
+            ],
+        ))
+    }
+
+    /// That one `pin` field may be moved: it is never pinned, or it is `Copy`.
+    fn unpin_pin_field(&mut self, ty: &Type<'a>) -> Proof<'a> {
+        if let Ok(never) = self.never_pinned(ty) {
+            return Some(self.exprs.call("unpin_law", &[never]));
+        }
+        self.unpin_by_copies(ty)
+    }
+
+    /// A type that is `Copy` can be read and written anywhere, so pinning it changes nothing.
+    pub(crate) fn unpin_by_copies(&mut self, ty: &Type<'a>) -> Proof<'a> {
+        Some(self.exprs.field(self.copies(ty).ok()?, "is_unpin"))
     }
 
     fn unpinned_by_arguments(

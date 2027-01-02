@@ -35,7 +35,8 @@
 
 use crate::request::Request;
 use crate::response::Framing;
-use crate::{converse, dial, secure_config, Answered, Conn, Error, Explain, Link, Options, Response, Roots};
+use crate::proxy::Proxy;
+use crate::{converse, dial_via, forwarding, secure_config, Answered, Conn, Error, Explain, Link, Options, Response, Roots};
 use std::io::{self, Read, Write};
 use std::net::{Ipv6Addr, TcpStream};
 use std::sync::Arc;
@@ -85,12 +86,14 @@ pub(crate) struct Key {
     host: String,
     port: u16,
     roots: Option<Arc<Roots>>,
+    /// The proxy the connection goes through: a tunnel or a forwarding connection is for that proxy alone.
+    proxy: Option<Proxy>,
 }
 
 impl Key {
     /// The key of `request` under `options`. A secure URL without roots is refused here as `dial` does, so
     /// that nothing in the pool can serve it.
-    pub(crate) fn of(request: &Request, options: &Options) -> Result<Key, Error> {
+    pub(crate) fn of(request: &Request, proxy: Option<&Proxy>, options: &Options) -> Result<Key, Error> {
         let url = request.url();
         let roots = if url.secure {
             secure_config(url, options)?;
@@ -98,7 +101,7 @@ impl Key {
         } else {
             None
         };
-        Ok(Key { secure: url.secure, host: normalize_host(&url.host), port: url.port, roots })
+        Ok(Key { secure: url.secure, host: normalize_host(&url.host), port: url.port, roots, proxy: proxy.cloned() })
     }
 
     /// The same place, whoever vouched for it: what the `per_host` limit counts.
@@ -186,15 +189,22 @@ impl<C: Clock> Pool<C> {
     /// still open — the head over `max_head` say — is not retried: the
     /// request was delivered, and retrying would send it twice.
     pub fn send(&self, request: &Request, options: &Options) -> Result<Response, Error> {
+        self.send_via(request, None, options)
+    }
+
+    /// `send` through `proxy`, when there is one, as the function `send_via` does. An idle connection is only
+    /// reused for the same target through the same proxy.
+    pub fn send_via(&self, request: &Request, proxy: Option<&Proxy>, options: &Options) -> Result<Response, Error> {
         let deadline = Instant::now().checked_add(options.timeout).ok_or(Error::BadRequest("the timeout is too long"))?;
         let now = self.clock.now();
         self.reap(now);
-        let key = Key::of(request, options)?;
+        let key = Key::of(request, proxy, options)?;
+        let forward = forwarding(request.url(), proxy);
         let (conn, reused) = match self.take(&key, now) {
             Some(conn) => (conn, true),
-            None => (dial(request.url(), options, deadline)?, false),
+            None => (dial_via(request.url(), proxy, options, deadline)?, false),
         };
-        match exchange(request, options, conn, deadline) {
+        match exchange(request, forward, options, conn, deadline) {
             Exchange::Done { response, reusable, conn } => {
                 if reusable {
                     self.put(conn, key);
@@ -206,8 +216,8 @@ impl<C: Clock> Pool<C> {
                     // RFC 9112 section 9.3: a connection the server closed
                     // while idle is retried once, on a fresh connection,
                     // and only for an idempotent method (RFC 9110 9.2.2).
-                    let conn = dial(request.url(), options, deadline)?;
-                    match exchange(request, options, conn, deadline) {
+                    let conn = dial_via(request.url(), proxy, options, deadline)?;
+                    match exchange(request, forward, options, conn, deadline) {
                         Exchange::Done { response, reusable, conn } => {
                             if reusable {
                                 self.put(conn, key);
@@ -361,7 +371,7 @@ enum Exchange {
 /// A pooled connection stays open, so the request does not say
 /// `Connection: close` (RFC 9112 section 9.3: HTTP/1.1 defaults to
 /// persistent).
-fn exchange(request: &Request, options: &Options, conn: Conn, deadline: Instant) -> Exchange {
+fn exchange(request: &Request, forward: Option<&Proxy>, options: &Options, conn: Conn, deadline: Instant) -> Exchange {
     // A connection that was idle has the deadline of its last use (or of the check that took it): this
     // request has its own, for a secure connection as for a plain one.
     let mut counting = Counting { inner: conn, read: 0, closed: false };
@@ -370,7 +380,7 @@ fn exchange(request: &Request, options: &Options, conn: Conn, deadline: Instant)
     // before it has read the whole body. The write fails then, but the
     // answer is there to read, so we read it either way. A request that
     // opted into `Expect: 100-continue` waits for it as `send` does.
-    let (written, answer, withheld) = converse(&mut counting, request, options, deadline, true);
+    let (written, answer, withheld) = converse(&mut counting, request, forward, options, deadline, true);
     match answer {
         Ok(Answered { response, framing, version, surplus }) => {
             let conn = counting.inner;

@@ -20,41 +20,85 @@ use core::marker::Owns;
 use core::ops::Deref;
 use core::option::ToTarget;
 use core::ptr::NonNull;
-use crate::alloc::out_of_memory;
+use crate::alloc::{Allocator, Global, out_of_memory, try_allocate_one_in};
 use crate::boxed::Box;
 use crate::intrinsics;
 use crate::sync::{ArcInner, with_one_owner};
-use counts::Observer;
+use counts::{Observer, release};
 
-/// A contract sees just the value. Its block is like an `Arc`'s, but the counts aren't atomic.
+/// A contract sees just the value. Its block is like an `Arc`'s, but the counts aren't atomic. The block is
+/// `A`'s, and each pointer has its own handle, so a second one asks for `A: Copy`: copies are the same handle.
+/// The pointers to a `str`, a slice or a `dyn` have their blocks in `Global`.
 #[str_form(RcStr)]
 #[slice_form(RcSlice)]
 #[dyn_form(RcDyn)]
 #[tail_form(RcTail)]
-pub struct Rc<T>(NonNull<ArcInner<T>>);
+pub struct Rc<T, A: Allocator = Global>(NonNull<ArcInner<T>>, A);
 
-unsafe impl<T> Owns for Rc<T> {
+unsafe impl<T, A: Allocator> Owns for Rc<T, A> {
     ghost Value = { T };
     ghost decode = { T-decode };
     ghost agrees = { true };
-    ghost definition = { specs.rc.definition Self-mir T-name };
+    ghost definition = { specs.rc.definition Self-mir A-Allocator.heap A-Allocator.Extra T-name A-name };
 }
 
 impl<T> Rc<T> {
     pub fn new(value: T) -> Rc<T>
         ensures { result ≡ value }
     {
-        Rc(with_one_owner(value))
+        Rc(with_one_owner(value), Global)
+    }
+}
+
+impl<T, A: Allocator> Rc<T, A> {
+    /// It aborts if the allocator has no room.
+    pub fn new_in(value: T, alloc: A) -> Rc<T, A>
+    where
+        A: Drop,
+        ensures { result ≡ value }
+    {
+        match Rc::try_new_in(value, alloc) {
+            Ok(shared) => shared,
+            Err(_) => out_of_memory(),
+        }
     }
 
-    pub fn as_ref(&self) -> &T
+    /// The value comes back if the allocator has no room.
+    pub fn try_new_in(value: T, alloc: A) -> Result<Rc<T, A>, T>
+    where
+        A: Drop,
+        ensures { (result ≡ Ok value) ⊎ (result ≡ Err value) }
+    {
+        let Ok(inner) = try_allocate_one_in::<ArcInner<T>, A>(&alloc) else {
+            return Err(value);
+        };
+        unsafe { intrinsics::store(intrinsics::retype(inner), ArcInner { owners: 1, observers: 1, value }) };
+        Ok(Rc(inner, alloc))
+    }
+
+    /// The handle that this pointer holds of the allocator that lent the block. It is an associated
+    /// function, so that a method of `T` with this name stays in reach.
+    pub fn allocator(this: &Rc<T, A>) -> &A
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        &this.1
+    }
+
+    pub fn as_ref<'a>(&'a self) -> &'a T
+    where
+        A: 'a,
         ensures { result.now ≡ self.now }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
         &**self
     }
 
     /// The value, if this was its last owner.
-    pub fn into_inner(this: Rc<T>) -> Option<T>
+    pub fn into_inner(this: Rc<T, A>) -> Option<T>
+    where
+        A: Drop,
         ensures { elim result [ Some value ↦ value ≡ this | None ↦ ⊤ ] }
     {
         match Rc::try_unwrap(this) {
@@ -67,30 +111,37 @@ impl<T> Rc<T> {
     }
 
     /// The value, if this is its only owner.
-    pub fn try_unwrap(this: Rc<T>) -> Result<T, Rc<T>>
+    pub fn try_unwrap(this: Rc<T, A>) -> Result<T, Rc<T, A>>
+    where
+        A: Drop,
         ensures { (result ≡ Ok this) ⊎ (result ≡ Err this) }
     {
         let inner = this.0;
+        let alloc = unsafe { intrinsics::load(&raw const this.1) };
         intrinsics::forget(this);
         let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
         if unsafe { (*place).owners } > 1 {
-            return Err(Rc(inner));
+            return Err(Rc(inner, alloc));
         }
 
         unsafe { (*place).owners = 0 };
         let value = unsafe { intrinsics::load::<T>(&raw const (*place).value) };
-        Observer(inner).release();
+        unsafe { release(inner, &alloc) };
         Ok(value)
     }
 
     /// The value, to write to, if it has no other owner and no weak pointer.
-    pub fn get_mut(this: &mut Rc<T>) -> Option<&mut T>
+    pub fn get_mut<'a>(this: &'a mut Rc<T, A>) -> Option<&'a mut T>
+    where
+        A: 'a,
         ensures {
             elim result [
                 | Some value ↦ (value.old ≡ this.old) × (this.new ≡ value.new)
                 | None ↦ this.new ≡ this.old
             ]
         }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
         let inner: *mut ArcInner<T> = unsafe { intrinsics::retype(this.0) };
         if unsafe { ((*inner).owners != 1) | ((*inner).observers != 1) } {
@@ -101,8 +152,9 @@ impl<T> Rc<T> {
 }
 
 /// Gives up an owner that isn't the last.
-fn abandon<T>(this: Rc<T>) {
+fn abandon<T, A: Allocator + Drop>(this: Rc<T, A>) {
     let inner = this.0;
+    let _alloc = unsafe { intrinsics::load(&raw const this.1) };
     intrinsics::forget(this);
     let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
 
@@ -112,19 +164,26 @@ fn abandon<T>(this: Rc<T>) {
     }
 }
 
-impl<T: Clone + Drop> Rc<T> {
+impl<T: Clone + Drop, A: Allocator> Rc<T, A> {
     /// The value, to write to. If it has other owners, this one gets a clone of it first.
     /// Otherwise its weak pointers lose it.
     #[inline]
-    pub fn make_mut(this: &mut Rc<T>) -> &mut T
+    pub fn make_mut<'a>(this: &'a mut Rc<T, A>) -> &'a mut T
+    where
+        A: Copy + 'a,
         ensures { specs.clone.or_itself T-Clone.is_clone this.old result.old }
         ensures { this.new ≡ result.new }
         total_if {
-            T-Clone.clone-total_if this-call (record { now = this.old }) × T-Drop.drop-total_if this-call this.old
+            (T-Clone.clone-total_if this-call (record { now = this.old }) × T-Drop.drop-total_if this-call this.old)
+            × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+                (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
         }
         panics_only_if {
-            T-Clone.clone-allows this-call (record { now = this.old }) panic
-            ⊎ T-Drop.drop-allows this-call this.old panic
+            (T-Clone.clone-allows this-call (record { now = this.old }) panic
+                ⊎ T-Drop.drop-allows this-call this.old panic)
+            ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+                (A-Allocator.deallocate-allows this-call)
+                (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
         }
     {
         if let Some(value) = Rc::get_mut(this) {
@@ -133,7 +192,9 @@ impl<T: Clone + Drop> Rc<T> {
         unshared(this)
     }
 
-    pub fn unwrap_or_clone(this: Rc<T>) -> T
+    pub fn unwrap_or_clone(this: Rc<T, A>) -> T
+    where
+        A: Drop,
         ensures { specs.clone.or_itself T-Clone.is_clone this result }
     {
         match Rc::try_unwrap(this) {
@@ -145,15 +206,20 @@ impl<T: Clone + Drop> Rc<T> {
 
 /// As `make_mut`, for a value that has other owners or weak pointers.
 #[inline(never)]
-fn unshared<T: Clone + Drop>(this: &mut Rc<T>) -> &mut T
+fn unshared<'a, T: Clone + Drop, A: Allocator + Copy + 'a>(this: &'a mut Rc<T, A>) -> &'a mut T
     ensures { specs.clone.or_itself T-Clone.is_clone this.old result.old }
     ensures { this.new ≡ result.new }
     total_if {
-        T-Clone.clone-total_if this-call (record { now = this.old }) × T-Drop.drop-total_if this-call this.old
+        (T-Clone.clone-total_if this-call (record { now = this.old }) × T-Drop.drop-total_if this-call this.old)
+        × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+            (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
     }
     panics_only_if {
-        T-Clone.clone-allows this-call (record { now = this.old }) panic
-        ⊎ T-Drop.drop-allows this-call this.old panic
+        (T-Clone.clone-allows this-call (record { now = this.old }) panic
+            ⊎ T-Drop.drop-allows this-call this.old panic)
+        ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+            (A-Allocator.deallocate-allows this-call)
+            (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
     }
 {
     if Rc::weak_count(this) > 0 {
@@ -167,51 +233,84 @@ fn unshared<T: Clone + Drop>(this: &mut Rc<T>) -> &mut T
 }
 
 /// Moves an only owner's value to a new block.
-fn detach<T>(this: &mut Rc<T>)
+fn detach<T, A: Allocator + Copy>(this: &mut Rc<T, A>)
     ensures { this.new ≡ this.old }
 {
-    let place: *mut Rc<T> = unsafe { intrinsics::retype(this) };
+    // `try_unwrap` empties the block, and `this` points there until the allocator has lent another.
+    core::unfinished!();
+    let place: *mut Rc<T, A> = unsafe { intrinsics::retype(this) };
     let moved = detached(unsafe { intrinsics::load(place) });
     unsafe { intrinsics::store(place, moved) };
 }
 
-fn detached<T>(this: Rc<T>) -> Rc<T>
+fn detached<T, A: Allocator + Copy>(this: Rc<T, A>) -> Rc<T, A>
     ensures { result ≡ this }
 {
+    let alloc = *Rc::allocator(&this);
     match Rc::try_unwrap(this) {
-        Ok(value) => Rc::new(value),
+        Ok(value) => Rc::new_in(value, alloc),
         Err(shared) => shared,
     }
 }
 
 /// Points an owner to a new value, and lends that.
-fn reset<T: Drop>(this: &mut Rc<T>, value: T) -> &mut T
+fn reset<'a, T: Drop, A: Allocator + Copy + 'a>(this: &'a mut Rc<T, A>, value: T) -> &'a mut T
     ensures { result.old ≡ value }
     ensures { this.new ≡ result.new }
-    total_if { T-Drop.drop-total_if this-call this.old }
-    panics_only_if { T-Drop.drop-allows this-call this.old panic }
+    total_if {
+        T-Drop.drop-total_if this-call this.old
+        × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+            (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
+    }
+    panics_only_if {
+        T-Drop.drop-allows this-call this.old panic
+        ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+            (A-Allocator.deallocate-allows this-call)
+            (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
+    }
 {
-    let fresh = with_one_owner(value);
-    *this = Rc(fresh);
-    let inner: *mut ArcInner<T> = unsafe { intrinsics::retype(fresh) };
-    unsafe { &mut (*inner).value }
+    let (old, lent) = renewed(this, value);
+    drop(old);
+    lent
 }
 
-impl<T> Deref for Rc<T> {
+/// Points an owner to a block of its own with a new value, and lends that. The owner that it was comes back.
+fn renewed<'a, T, A: Allocator + Copy + 'a>(this: &'a mut Rc<T, A>, value: T) -> (Rc<T, A>, &'a mut T)
+    ensures { ((result.0 ≡ this.old) × (result.1.old ≡ value)) × (this.new ≡ result.1.new) }
+{
+    let alloc = this.1;
+    let Ok(fresh) = try_allocate_one_in::<ArcInner<T>, A>(&alloc) else {
+        out_of_memory();
+    };
+    let inner: *mut ArcInner<T> = unsafe { intrinsics::retype(fresh) };
+    unsafe { intrinsics::store(inner, ArcInner { owners: 1, observers: 1, value }) };
+    let place: *mut Rc<T, A> = unsafe { intrinsics::retype(this) };
+    let old = unsafe { intrinsics::load(place) };
+    unsafe { intrinsics::store(place, Rc(fresh, alloc)) };
+    (old, unsafe { &mut (*inner).value })
+}
+
+impl<T, A: Allocator> Deref for Rc<T, A> {
     type Target = T;
 
     ghost deref_gives = { λ it target. target ≡ it };
 
-    fn deref(&self) -> &T {
+    fn deref(&self) -> &T
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         let inner: *const ArcInner<T> = unsafe { intrinsics::retype(self.0) };
         unsafe { &(*inner).value }
     }
 }
 
-impl<T> AsRef<T> for Rc<T> {
+impl<T, A: Allocator> AsRef<T> for Rc<T, A> {
     ghost as_ref_gives = { λ it target. target ≡ it };
 
-    fn as_ref(&self) -> &T {
+    fn as_ref(&self) -> &T
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         &**self
     }
 }
@@ -226,12 +325,15 @@ impl<'a, T> ToTarget for &'a Rc<T> {
     }
 }
 
-impl<T> Clone for Rc<T> {
+impl<T, A: Allocator + Copy> Clone for Rc<T, A> {
     ghost is_clone = { specs.clone.Equal };
     ghost exact = { specs.clone.always };
 
     /// A full count is like a full heap.
-    fn clone(&self) -> Rc<T> {
+    fn clone(&self) -> Rc<T, A>
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         let shared = self.0;
         let inner: *mut ArcInner<T> = unsafe { intrinsics::retype(shared) };
 
@@ -240,15 +342,31 @@ impl<T> Clone for Rc<T> {
             out_of_memory();
         }
         unsafe { (*inner).owners = owners + 1 };
-        Rc(shared)
+        Rc(shared, self.1)
     }
 }
 
-unsafe impl<#[may_dangle] T: Drop> Drop for Rc<T> {
+unsafe impl<#[may_dangle] T: Drop, A: Allocator + Drop> Drop for Rc<T, A> {
     fn drop(&mut self)
-        total_if { T-Drop.drop-total_if this-call self }
-        panics_only_if { T-Drop.drop-allows this-call self panic }
-        spec defaults { record { ends = λ bounds. (bounds.0).0 self; panics = λ cause. inl (inl (self, cause)) } }
+        total_if {
+            T-Drop.drop-total_if this-call self
+            × specs.boxed.FreeingEnds (A-Allocator.deallocate-total_if this-call) (A-Drop.drop-total_if this-call)
+        }
+        panics_only_if {
+            T-Drop.drop-allows this-call self panic
+            ⊎ specs.boxed.FreeingPanics (A-Allocator.deallocate-allows this-call)
+                (A-Drop.drop-allows this-call)
+        }
+        spec defaults {
+            record {
+                ends = λ bounds. ((bounds.0).0 self, ((bounds.1.0).1.0, (bounds.1.1.0).0));
+                panics = elim [
+                    | inl cause ↦ inl (inl (self, cause))
+                    | inr (inl cause) ↦ inr (inl (inr (inl cause)))
+                    | inr (inr cause) ↦ inr (inr (inl (inl cause)))
+                ];
+            }
+        }
     {
         let inner = self.0;
         let place: *mut ArcInner<T> = unsafe { intrinsics::retype(inner) };
@@ -260,7 +378,7 @@ unsafe impl<#[may_dangle] T: Drop> Drop for Rc<T> {
         }
         unsafe { (*place).owners = 0 };
         unsafe { intrinsics::drop_in_place(&raw mut (*place).value) };
-        Observer(inner).release();
+        unsafe { release(inner, &self.1) };
     }
 }
 
@@ -290,7 +408,7 @@ impl<T> From<Box<T>> for Rc<T> {
     }
 }
 
-impl<T: PartialEq> PartialEq for Rc<T> {
+impl<T: PartialEq, A: Allocator> PartialEq for Rc<T, A> {
     ghost eq = { T-PartialEq.eq };
 
     fn eq(&self, other: &Self) -> bool {
@@ -298,9 +416,9 @@ impl<T: PartialEq> PartialEq for Rc<T> {
     }
 }
 
-impl<T: Eq> Eq for Rc<T> {}
+impl<T: Eq, A: Allocator> Eq for Rc<T, A> {}
 
-impl<T: PartialOrd> PartialOrd for Rc<T> {
+impl<T: PartialOrd, A: Allocator> PartialOrd for Rc<T, A> {
     ghost partial_cmp = { T-PartialOrd.partial_cmp };
 
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -308,7 +426,7 @@ impl<T: PartialOrd> PartialOrd for Rc<T> {
     }
 }
 
-impl<T: Ord> Ord for Rc<T> {
+impl<T: Ord, A: Allocator> Ord for Rc<T, A> {
     ghost cmp = { T-Ord.cmp };
 
     fn cmp(&self, other: &Self) -> Ordering {
@@ -316,7 +434,7 @@ impl<T: Ord> Ord for Rc<T> {
     }
 }
 
-impl<T: Hash> Hash for Rc<T> {
+impl<T: Hash, A: Allocator> Hash for Rc<T, A> {
     ghost hash = { T-Hash.hash };
 
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -324,4 +442,4 @@ impl<T: Hash> Hash for Rc<T> {
     }
 }
 
-core::lang::rust::loose_like!([] Rc<T>, |it| &**it);
+core::lang::rust::loose_like!([, A: Allocator] Rc<T, A>, |it| &**it);

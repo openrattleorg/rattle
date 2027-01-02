@@ -15,15 +15,6 @@ namespace Elementwise
 
 variable (K : Elementwise)
 
-private theorem shared_byte_eq (x y : GlobalAccess) (hx : isAligned x.address = true)
-    (hy : isAligned y.address = true) (overlap : ∃ byte, x.touches byte ∧ y.touches byte) :
-    x.address = y.address := by
-  obtain ⟨byte, hxbyte, hybyte⟩ := overlap
-  unfold GlobalAccess.touches at hxbyte hybyte
-  simp only [isAligned, beq_iff_eq] at hx hy
-  apply BitVec.eq_of_toNat_eq
-  omega
-
 private theorem access_aligned {valid : BitVec 64 → Bool} (fits : K.Fits valid)
     {e : GlobalAccess} (h : K.AccessIn e) : isAligned e.address = true := by
   obtain ⟨_, _, hx⟩ := h
@@ -63,7 +54,7 @@ theorem noConflicts {valid : BitVec 64 → Bool} (fits : K.Fits valid)
   intro x hx y hy ⟨different, overlap, writes⟩
   have xin := within x hx
   have yin := within y hy
-  have same := shared_byte_eq x y (K.access_aligned fits xin) (K.access_aligned fits yin) overlap
+  have same := GlobalAccess.address_eq_of_overlap x y (K.access_aligned fits xin) (K.access_aligned fits yin) overlap
   rcases writes with w | w
   · exact K.write_address_ne fits xin yin different w same
   · exact K.write_address_ne fits yin xin (Ne.symm different) w same.symm

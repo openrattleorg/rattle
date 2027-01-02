@@ -53,7 +53,7 @@ Tong asa-asa ngirim issue atanapi pull request naon waé. Kami henteu pernah meu
 
 - **Kode:** basa, compiler sareng perpustakaan inti aya dina [`rattle/`](../../rattle/README.md); pamariksa bukti dina [`antt/`](../../antt/README.md); tumpukan aplikasi wéb dina [`stack/`](../../stack/README.md). Indéks crate-na nunjukkeun fungsi unggal crate sareng gumantung kana naon.
 - **Dokuméntasi:** [pituduh basa](../../rattle/docs/GUIDE.md) aya dina `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) di akar ngagaduhan témplat YAML proyék; [`stack/docs/`](../../stack/docs/README.md) mangrupa alat anu ngahasilkeun kaca API.
-- **Status:** mimitian ti [indéks crate](../../stack/README.md) atanapi [dukungan platform](../../README.md#platform-support) pikeun anu parantos jalan ayeuna. [PLAN](../../PLAN.yaml) ngadaptar tujuan ayeuna, [TODO](../../TODO.yaml) tugas konkrit anu kabuka, sareng [ROADMAP](../../ROADMAP.yaml) target platform jangka panjang.
+- **Status:** mimitian ti [indéks crate](../../stack/README.md) atanapi [dukungan platform](../STATUS.md#platform-support) pikeun anu parantos jalan ayeuna. [PLAN](../../PLAN.yaml) ngadaptar tujuan ayeuna, [TODO](../../TODO.yaml) tugas konkrit anu kabuka, sareng [ROADMAP](../../ROADMAP.yaml) target platform jangka panjang.
 
 ## Cobian dina sapuluh menit
 
@@ -1218,7 +1218,7 @@ Compiler, driver sareng chip vendor dipercaya, teu dibuktikeun.
 | Mac | Wangun sareng cache AnTT dina Apple silicon: [kumaha](../../antt/docs/building-on-macos.md) | Henteu |
 | Bukti sareng conto | Program anyar anu dipariksa dina [conto](../../rattle/examples) | Muhun |
 | Compiler sareng perpustakaan | Diagnostik kasalahan, fungsi perpustakaan nganggo kontrak | Muhun |
-| Panalungtikan | [Patarosan kabuka](../../README.md#open-questions) di handap | Buka issue heula |
+| Panalungtikan | [Patarosan kabuka](../ABOUT.md#open-questions) di handap | Buka issue heula |
 
 Dina Mac, mimitian ku [AnTT](../../antt/docs/building-on-macos.md): diwangun kirang ti sapuluh menit. Compiler Rattle lengkep diwangun dina x86-64 Linux sareng peryogi sababaraha jam; dina Mac, x86-64 Linux dina mesin virtual tiasa. Targetna Linux, macOS, Windows, iOS, Android, wéb, ARM64, RISC-V sareng GPU. [Peta jalan](../../ROADMAP.yaml) gaduh issue palacak pikeun unggalna.
 

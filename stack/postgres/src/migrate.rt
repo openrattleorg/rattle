@@ -1,9 +1,10 @@
 //! Schema migrations for `stack/postgres`.
 //!
 //! Owns: the migration list, the `schema_migrations` bookkeeping table, the
-//! advisory lock that keeps two processes from migrating at once, and the
-//! checks that refuse a changed or unknown migration. Its tests are in
-//! `migrate_tests.rt`.
+//! advisory lock that keeps two processes from migrating at once, the
+//! checks that refuse a changed or unknown migration, and the one that
+//! refuses a bookkeeping table of another role. Its tests are in
+//! `migrate_tests.rt`, and `stack/migrate` has one against a real server.
 
 use crate::error::Error;
 use crate::message::TxStatus;
@@ -61,18 +62,116 @@ fn check_list(migrations: &[Migration]) -> Result<(), Error> {
     Ok(())
 }
 
+/// The table that a name stands for on a connection: its full name, and what is wrong with it.
+///
+/// Every function, operator and type is named with its schema, so that nothing which another role made in a
+/// schema of the `search_path` is taken for it, not even one with exactly the same argument types (`IN` and
+/// `NOT IN` would look `=` up there too, hence `OPERATOR(...) ANY`).
+const TABLE_AND_FAULT: &str = "WITH trusted AS (
+  SELECT r.oid FROM pg_catalog.pg_roles r
+  WHERE r.rolsuper OR r.rolname OPERATOR(pg_catalog.=) current_user
+     OR r.oid OPERATOR(pg_catalog.=)
+        (SELECT d.datdba FROM pg_catalog.pg_database d WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
+)
+SELECT pg_catalog.format('%I.%I', n.nspname, c.relname),
+  CASE
+    WHEN c.relkind OPERATOR(pg_catalog.<>) 'r' THEN 'is not a plain table'
+    WHEN NOT (c.relowner OPERATOR(pg_catalog.=) ANY (SELECT oid FROM trusted))
+      THEN pg_catalog.format('belongs to the role %I', pg_catalog.pg_get_userbyid(c.relowner))
+    WHEN EXISTS (
+      SELECT 1 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) t.tgfoid
+      WHERE t.tgrelid OPERATOR(pg_catalog.=) c.oid AND NOT t.tgisinternal
+        AND (t.tgqual IS NOT NULL OR NOT (p.proowner OPERATOR(pg_catalog.=) ANY (SELECT oid FROM trusted)))
+    ) THEN 'has a trigger that can run the code of another role'
+  END
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)::pg_catalog.oid";
+
+/// The full name (`public.jobs`) of the table that `name` stands for on this connection, or `None` if there is
+/// none. For a table whose rows the caller will believe, or that it writes with the rights of an administrator.
+///
+/// Refused with `Error::Untrusted`, since a role that may create tables in a schema of the `search_path` can make
+/// the table before its rightful owner does (`CREATE TABLE IF NOT EXISTS` then takes it as it is), and could fill
+/// it, or have its own code run by whoever writes to it:
+///
+/// - a table whose owner is not the role of this connection, the owner of the database or a superuser;
+/// - a table with a trigger that calls the function of any other role, or that has a `WHEN` (it may call one);
+/// - what is not a plain table: a view, for one, calls functions when it is read.
+///
+/// To be a member of the owner is not enough. The other members can act as the owner too, a superuser counts as a
+/// member of every role, and since PostgreSQL 16 whoever creates a role is made a member of it: their code would run
+/// with the rights of this connection. `SET ROLE` to the owner does not confine it: a trigger function of the owner runs
+/// as the owner then, and a `SET ROLE NONE` in it gives it the rights of the role that logged in. So log in as the owner.
+///
+/// The schema's owner is believed not to race: every statement finds the table by its name, and a schema can be
+/// renamed while a table in it is locked. A role that owns the schema and may also create schemas could put another
+/// one in its place between the look and the statement. Keep the table in a schema whose owner you trust.
+///
+/// Rules, defaults and policies are the owner's alone to make. Rows are not looked at: a role that was granted
+/// `INSERT` can write them.
+pub fn trusted_table(conn: &mut Connection, name: &str) -> Result<Option<String>, Error> {
+    let rows = conn.query(TABLE_AND_FAULT, &[&name])?;
+    let Some(row) = rows.get(0) else { return Ok(None) };
+    let table = row.get_text(0)?.ok_or(Error::BadValue("a table without a name"))?;
+    match row.get_text(1)? {
+        None => Ok(Some(table.to_string())),
+        Some(fault) => Err(Error::Untrusted(format!(
+            "the table {table} {fault}, and only one of this role, the owner of the database or a superuser is \
+             trusted. Look at what it holds, then log in as its owner to migrate, make it yours \
+             (ALTER TABLE ... OWNER TO), or drop it"
+        ))),
+    }
+}
+
+/// `trusted_table` for one that is about to be written, inside a transaction: from here to the end of the
+/// transaction nobody can give it a trigger. An error if there is no such table.
+///
+/// The transaction must be `READ COMMITTED` (`BEGIN_READ_COMMITTED`): under `REPEATABLE READ` or `SERIALIZABLE`
+/// the look after the lock would still see the catalog of the transaction's first statement, and not a trigger that
+/// was made since. Any other level is refused.
+pub fn lock_trusted_table(conn: &mut Connection, name: &str) -> Result<String, Error> {
+    // (`CREATE TRIGGER` waits for this lock, and an `INSERT` takes the same.)
+    locked(conn, name, "ROW EXCLUSIVE")?.ok_or(GONE)
+}
+
+/// `trusted_table` for one whose rows are about to be read, inside a transaction, which must be `READ COMMITTED`
+/// as for `lock_trusted_table`. The owner of the schema can drop the table and put another in its place: before this
+/// that one is refused, and after it the drop waits for the end of the transaction. `None` if there is no such table.
+pub fn lock_trusted_table_to_read(conn: &mut Connection, name: &str) -> Result<Option<String>, Error> {
+    // (Any `SELECT` takes this lock, and `DROP TABLE` and `ALTER TABLE ... RENAME` wait for it.)
+    locked(conn, name, "ACCESS SHARE")
+}
+
+const GONE: Error = Error::BadRequest("the table is gone");
+
+/// Looks at the table, locks it, and looks again.
+fn locked(conn: &mut Connection, name: &str, mode: &str) -> Result<Option<String>, Error> {
+    let level = conn.query("SELECT pg_catalog.current_setting('transaction_isolation')", &[])?;
+    let level = level.get(0).map(|row| row.get_text(0)).transpose()?.flatten();
+    if !matches!(level, Some("read committed" | "read uncommitted")) {
+        return Err(Error::BadRequest("the table can only be locked in a READ COMMITTED transaction: run SET TRANSACTION ISOLATION LEVEL READ COMMITTED as its first statement"));
+    }
+    let Some(table) = trusted_table(conn, name)? else { return Ok(None) };
+    conn.execute(&format!("LOCK TABLE {table} IN {mode} MODE"), &[])?;
+    trusted_table(conn, &table)?.map(Some).ok_or(GONE)
+}
+
+/// How a transaction that locks the table begins: not left to the database's or the role's default.
+const BEGIN_READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
 /// Applies the migrations that are not yet applied.
 ///
 /// The list must have strictly increasing versions. Each migration and its
-/// record in the `schema_migrations` table run in one transaction. An
+/// record in the `schema_migrations` table run in one `READ COMMITTED` transaction. An
 /// advisory lock keeps two processes from migrating at once and is always
 /// released: explicitly when the connection is usable, and by the session
 /// ending otherwise.
 ///
 /// Refuses to run when the connection is already inside a transaction, when
 /// the list is not well formed, when an applied migration's SQL text
-/// changed, when the database has a version the list lacks, or when a
-/// version that was not applied is older than one that was.
+/// changed, when the database has a version the list lacks, when a
+/// version that was not applied is older than one that was, or when the
+/// `schema_migrations` table is not to be trusted (`trusted_table`).
 ///
 /// Returns the versions that were applied, in order.
 pub fn migrate(conn: &mut Connection, migrations: &[Migration]) -> Result<Vec<i64>, Error> {
@@ -81,20 +180,26 @@ pub fn migrate(conn: &mut Connection, migrations: &[Migration]) -> Result<Vec<i6
     }
     check_list(migrations)?;
     let lock_key: i64 = LOCK_KEY;
-    conn.execute("SELECT pg_advisory_lock($1)", &[&lock_key])?;
+    conn.execute("SELECT pg_catalog.pg_advisory_lock($1::pg_catalog.int8)", &[&lock_key])?;
     let result = migrate_locked(conn, migrations);
     if conn.is_usable() {
-        let _ = conn.execute("SELECT pg_advisory_unlock($1)", &[&lock_key]);
+        let _ = conn.execute("SELECT pg_catalog.pg_advisory_unlock($1::pg_catalog.int8)", &[&lock_key]);
     }
     result
 }
 
 fn migrate_locked(conn: &mut Connection, migrations: &[Migration]) -> Result<Vec<i64>, Error> {
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, sql_sha256 TEXT NOT NULL)",
+        // (`text` with its schema: a domain of that name in the `search_path` could run code at every record.)
+        "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name pg_catalog.text NOT NULL, sql_sha256 pg_catalog.text NOT NULL)",
         &[],
     )?;
-    let rows = conn.query("SELECT version, name, sql_sha256 FROM schema_migrations ORDER BY version", &[])?;
+    // Before a row is read. By its full name from here on, whatever a migration does to the `search_path`.
+    let mut tx = conn.transaction_with(BEGIN_READ_COMMITTED)?;
+    let table = lock_trusted_table_to_read(tx.conn, "schema_migrations")?
+        .ok_or(Error::BadRequest("the table schema_migrations is not on the search_path"))?;
+    let rows = tx.query(&format!("SELECT version, name, sql_sha256 FROM {table} ORDER BY version"), &[])?;
+    tx.commit()?;
     let mut applied: Vec<i64> = Vec::new();
     for row in &rows {
         let version = row.get_i64(0)?.ok_or(Error::BadValue("a migration version is NULL"))?;
@@ -118,10 +223,15 @@ fn migrate_locked(conn: &mut Connection, migrations: &[Migration]) -> Result<Vec
         if applied.contains(&m.version) {
             continue;
         }
-        let mut tx = conn.transaction()?;
+        let mut tx = conn.transaction_with(BEGIN_READ_COMMITTED)?;
         tx.execute(m.sql, &[])?;
+        // `PREPARE TRANSACTION`, `COMMIT` and their like end it: nothing more may run outside it.
+        if tx.conn.tx_status() != TxStatus::InTransaction {
+            return Err(Error::BadRequest("a migration ended or broke the transaction it runs in"));
+        }
+        lock_trusted_table(tx.conn, &table)?;
         tx.execute(
-            "INSERT INTO schema_migrations (version, name, sql_sha256) VALUES ($1, $2, $3)",
+            &format!("INSERT INTO {table} (version, name, sql_sha256) VALUES ($1, $2, $3)"),
             &[&m.version, &m.name, &sql_hash(m.sql)],
         )?;
         tx.commit()?;

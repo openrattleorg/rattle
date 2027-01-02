@@ -53,7 +53,7 @@ Open Rattle 是 Rattle 的开源社区分支。Rattle 是一种类似 Rust 的�
 
 - **代码：**[`rattle/`](../../rattle/README.md) 包含语言、编译器和标准库；[`antt/`](../../antt/README.md) 是证明检查器；[`stack/`](../../stack/README.md) 是 Web 应用技术栈。其 crate 索引说明了每个 crate 的功能和依赖。
 - **文档：**[语言指南](../../rattle/docs/GUIDE.md)位于 `rattle/docs/`。根目录的 [`docs/`](../../docs/templates/project-yaml/README.md) 存放项目 YAML 模板；[`stack/docs/`](../../stack/docs/README.md) 是生成 API 页面的工具。
-- **状态：**先看 [crate 索引](../../stack/README.md)或[平台支持](../../README.md#platform-support)了解现在可用的部分。[PLAN](../../PLAN.yaml) 列出当前目标，[TODO](../../TODO.yaml) 列出具体的待办任务，[ROADMAP](../../ROADMAP.yaml) 规划长期的平台目标。
+- **状态：**先看 [crate 索引](../../stack/README.md)或[平台支持](../STATUS.md#platform-support)了解现在可用的部分。[PLAN](../../PLAN.yaml) 列出当前目标，[TODO](../../TODO.yaml) 列出具体的待办任务，[ROADMAP](../../ROADMAP.yaml) 规划长期的平台目标。
 
 ## 十分钟上手
 
@@ -1218,7 +1218,7 @@ TPU、Trainium 和 Inferentia 不公开指令集，因此 Rattle 通过 StableHL
 | Mac | AnTT 可在 Apple 芯片上构建和缓存：[方法](../../antt/docs/building-on-macos.md) | 否 |
 | 证明和示例 | 在[示例](../../rattle/examples)中添加新的已验证程序 | 是 |
 | 编译器和库 | 诊断信息、带契约的库函数 | 是 |
-| 研究 | 下面的[开放问题](../../README.md#open-questions) | 请先提交问题讨论 |
+| 研究 | 下面的[开放问题](../ABOUT.md#open-questions) | 请先提交问题讨论 |
 
 在 Mac 上请从 [AnTT](../../antt/docs/building-on-macos.md) 开始：约十分钟即可构建。完整的 Rattle 编译器在 x86-64 Linux 上构建，需要数小时；在 Mac 上可使用 x86-64 Linux 虚拟机。目标是 Linux、macOS、Windows、iOS、Android、Web、ARM64、RISC-V 和 GPU。[路线图](../../ROADMAP.yaml)为每一项设有跟踪问题。
 

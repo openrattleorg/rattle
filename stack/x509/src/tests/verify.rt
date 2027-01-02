@@ -322,6 +322,78 @@ fn an_rsa_key_below_2048_bits_is_refused() {
     assert_eq!(signed_by(&small), VerifyError::UnsupportedAlgorithm);
 }
 
+#[test]
+fn an_rsa_exponent_below_65537_is_refused_below_the_anchor() {
+    let small: [&[u8]; 4] = [&[3], &[17], &[0x01, 0x01], &[0xFF, 0xFF]];
+    let good: [&[u8]; 2] = [&[1, 0, 1], &[1, 0, 3]];
+    // The server's own key, in a certificate that a trusted CA signed.
+    let root = ca("Root", "Root", &key(1), &key(1), ca_exts(None));
+    let leaf_with = |exponent: &[u8]| {
+        let mut parts = Parts::new();
+        parts.issuer = name("Root");
+        parts.spki = rsa_spki(&modulus_2048(), exponent);
+        parts.exts = Some(good_server_exts());
+        run(&root, &[sign(&mut parts, &key(1))], "example.com", NOW).err()
+    };
+    // The key of an intermediate, whose signature on the server's certificate is made up.
+    let issuer_with = |exponent: &[u8]| {
+        let mut inter = Parts::new();
+        inter.subject = name("Inter");
+        inter.issuer = name("Root");
+        inter.spki = rsa_spki(&modulus_2048(), exponent);
+        inter.exts = Some(ca_exts(None));
+        let mut leaf = Parts::new();
+        leaf.issuer = name("Inter");
+        leaf.inner_alg = rsa_sha256();
+        leaf.outer_alg = rsa_sha256();
+        leaf.signature = bits(0, &[7u8; 256]);
+        run(&root, &[leaf.build(), sign(&mut inter, &key(1))], "example.com", NOW).err()
+    };
+    for exponent in good {
+        assert_eq!(leaf_with(exponent), None, "{exponent:?}");
+        assert_eq!(issuer_with(exponent), Some(VerifyError::BadSignature), "{exponent:?}");
+    }
+    for exponent in small {
+        assert_eq!(leaf_with(exponent), Some(VerifyError::UnsupportedAlgorithm), "the server's {exponent:?}");
+        assert_eq!(issuer_with(exponent), Some(VerifyError::UnsupportedAlgorithm), "the issuer's {exponent:?}");
+    }
+}
+
+#[test]
+fn the_exponent_of_a_trust_anchor_is_the_callers_choice() {
+    // A root in the public lists has 43147. The made-up signature is all that is wrong here.
+    let mut root = Parts::new();
+    root.subject = name("Rsa Root");
+    root.issuer = name("Rsa Root");
+    root.spki = rsa_spki(&modulus_2048(), &[0xA8, 0x8B]);
+    root.exts = Some(ca_exts(None));
+    let mut leaf = Parts::new();
+    leaf.issuer = name("Rsa Root");
+    leaf.inner_alg = rsa_sha256();
+    leaf.outer_alg = rsa_sha256();
+    leaf.signature = bits(0, &[7u8; 256]);
+    assert_eq!(run(&root.build(), &[leaf.build()], "example.com", NOW).err(), Some(VerifyError::BadSignature));
+}
+
+#[test]
+fn a_server_certificate_with_serial_zero_is_refused_and_a_ca_with_it_is_not() {
+    let with_serial = |digits: &[u8], subject: &str, issuer: &str, of: u8, by: u8, exts: Vec<Vec<u8>>| {
+        let mut parts = Parts::new();
+        parts.serial = int(digits);
+        parts.subject = name(subject);
+        parts.issuer = name(issuer);
+        parts.spki = spki(&key(of));
+        parts.exts = Some(exts);
+        sign(&mut parts, &key(by))
+    };
+    // Real roots have serial 0.
+    let root = with_serial(&[0], "Root", "Root", 1, 1, ca_exts(None));
+    let inter = with_serial(&[0], "Inter", "Root", 2, 1, ca_exts(None));
+    let leaf = |digits: &[u8]| with_serial(digits, "example.com", "Inter", 9, 2, good_server_exts());
+    assert!(run(&root, &[leaf(&[1]), inter.clone()], "example.com", NOW).is_ok());
+    assert_eq!(run(&root, &[leaf(&[0]), inter], "example.com", NOW), Err(VerifyError::Malformed(Error::BadSerial)));
+}
+
 /// root - i1 - ... - in - server, all with the one key 2 below the root.
 pub(super) fn long_pki(n: usize) -> Pki {
     let root = ca("Root", "Root", &key(1), &key(1), ca_exts(None));

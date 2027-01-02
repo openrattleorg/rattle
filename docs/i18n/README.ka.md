@@ -53,7 +53,7 @@ Open Rattle არის Rattle-ის ღია კოდის საზოგ
 
 - **კოდი:** [`rattle/`](../../rattle/README.md) შეიცავს ენას, კომპილატორსა და standard library-ს; [`antt/`](../../antt/README.md) არის proof checker; [`stack/`](../../stack/README.md) არის ვებ აპლიკაციის stack. მისი crate-ების ინდექსი აჩვენებს, რას აკეთებს თითოეული crate და რაზეა დამოკიდებული.
 - **დოკუმენტაცია:** [ენის სახელმძღვანელო](../../rattle/docs/GUIDE.md) მდებარეობს `rattle/docs/`-ში. ძირეული [`docs/`](../../docs/templates/project-yaml/README.md) შეიცავს პროექტის YAML შაბლონებს; [`stack/docs/`](../../stack/docs/README.md) არის ხელსაწყო, რომელიც API გვერდებს აგენერირებს.
-- **სტატუსი:** დაიწყეთ [crate-ების ინდექსით](../../stack/README.md) ან [პლატფორმების მხარდაჭერით](../../README.md#platform-support), რომ ნახოთ, რა მუშაობს ახლა. [PLAN](../../PLAN.yaml) ჩამოთვლის მიმდინარე მიზნებს, [TODO](../../TODO.yaml) კონკრეტულ ღია ამოცანებს, ხოლო [ROADMAP](../../ROADMAP.yaml) ასახავს გრძელვადიან პლატფორმულ სამიზნეებს.
+- **სტატუსი:** დაიწყეთ [crate-ების ინდექსით](../../stack/README.md) ან [პლატფორმების მხარდაჭერით](../STATUS.md#platform-support), რომ ნახოთ, რა მუშაობს ახლა. [PLAN](../../PLAN.yaml) ჩამოთვლის მიმდინარე მიზნებს, [TODO](../../TODO.yaml) კონკრეტულ ღია ამოცანებს, ხოლო [ROADMAP](../../ROADMAP.yaml) ასახავს გრძელვადიან პლატფორმულ სამიზნეებს.
 
 ## სცადეთ ათ წუთში
 
@@ -1218,7 +1218,7 @@ TPU, Trainium და Inferentia ინსტრუქციების ნა�
 | Mac | AnTT იგება და ქეშირდება Apple silicon-ზე: [როგორ](../../antt/docs/building-on-macos.md) | არა |
 | დამტკიცებები და მაგალითები | ახალი დამოწმებული პროგრამები [მაგალითებში](../../rattle/examples) | დიახ |
 | კომპილატორი და ბიბლიოთეკა | დიაგნოსტიკა, ბიბლიოთეკის ფუნქციები კონტრაქტებით | დიახ |
-| კვლევა | ქვემოთ მოცემული [ღია კითხვები](../../README.md#open-questions) | ჯერ გახსენით issue |
+| კვლევა | ქვემოთ მოცემული [ღია კითხვები](../ABOUT.md#open-questions) | ჯერ გახსენით issue |
 
 Mac-ზე დაიწყეთ [AnTT](../../antt/docs/building-on-macos.md)-ით: ის დაახლოებით ათ წუთში იგება. სრული Rattle კომპილატორი x86-64 Linux-ზე იგება და საათები სჭირდება; Mac-ზე x86-64 Linux VM მუშაობს. მიზანია Linux, macOS, Windows, iOS, Android, ვები, ARM64, RISC-V და GPU. [საგზაო რუკას](../../ROADMAP.yaml) თითოეულისთვის tracking issue აქვს.
 

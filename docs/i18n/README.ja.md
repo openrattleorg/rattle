@@ -53,7 +53,7 @@ Open Rattle は Rattle のオープンソースコミュニティフォークで
 
 - **コード：**[`rattle/`](../../rattle/README.md) に言語、コンパイラ、標準ライブラリがあり、[`antt/`](../../antt/README.md) は証明検査器、[`stack/`](../../stack/README.md) は Web アプリケーションスタックです。crate の索引に各 crate の役割と依存先が載っています。
 - **ドキュメント：**[言語ガイド](../../rattle/docs/GUIDE.md)は `rattle/docs/` にあります。ルートの [`docs/`](../../docs/templates/project-yaml/README.md) はプロジェクトの YAML テンプレート、[`stack/docs/`](../../stack/docs/README.md) は API ページを生成するツールです。
-- **現状：**今動くものは [crate の索引](../../stack/README.md)か[プラットフォーム対応](../../README.md#platform-support)をご覧ください。[PLAN](../../PLAN.yaml) は現在の目標、[TODO](../../TODO.yaml) は個別の未完了タスク、[ROADMAP](../../ROADMAP.yaml) は長期のプラットフォーム目標です。
+- **現状：**今動くものは [crate の索引](../../stack/README.md)か[プラットフォーム対応](../STATUS.md#platform-support)をご覧ください。[PLAN](../../PLAN.yaml) は現在の目標、[TODO](../../TODO.yaml) は個別の未完了タスク、[ROADMAP](../../ROADMAP.yaml) は長期のプラットフォーム目標です。
 
 ## 10分で試す
 
@@ -1218,7 +1218,7 @@ TPU、Trainium、Inferentia は命令セットを公開していないため、R
 | Mac | AnTT は Apple シリコンでビルドとキャッシュが可能：[方法](../../antt/docs/building-on-macos.md) | 不要 |
 | 証明と例 | [例](../../rattle/examples)への新しい検証済みプログラム | 必要 |
 | コンパイラとライブラリ | 診断、契約付きライブラリ関数 | 必要 |
-| 研究 | 下の[未解決の問い](../../README.md#open-questions) | まずイシューを立てる |
+| 研究 | 下の[未解決の問い](../ABOUT.md#open-questions) | まずイシューを立てる |
 
 Mac では [AnTT](../../antt/docs/building-on-macos.md) から始めましょう。約10分でビルドできます。Rattle コンパイラ全体は x86-64 Linux でビルドし、数時間かかります。Mac では x86-64 Linux の VM が使えます。目標は Linux、macOS、Windows、iOS、Android、Web、ARM64、RISC-V、GPU です。[ロードマップ](../../ROADMAP.yaml)にそれぞれの追跡イシューがあります。
 

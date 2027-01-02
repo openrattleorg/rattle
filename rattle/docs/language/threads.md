@@ -93,7 +93,7 @@ What is declared inside the scope's own closure can't be borrowed by its threads
 ## What may go to another thread
 
 r[send.capture]
-All that a thread captures or returns has to be `Send`, and an `Rc` isn't: ``error: this closure captures `shared`, but `Rc<i32>` doesn't implement `Send` ``.
+All that a thread captures or returns has to be `Send`, and an `Rc` isn't: ``error: this closure captures `shared`, but `Rc<i32, Global>` doesn't implement `Send` ``.
 
 r[send.sync]
 A `&T` is `Send` if `T` is `Sync`. A `Cell` isn't, so threads can't share one, except in a `Mutex`. A static has to be `Sync` too: ``error: `Cell<u32>` doesn't implement `Sync` ``.

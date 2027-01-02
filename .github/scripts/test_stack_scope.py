@@ -1,6 +1,7 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 """stack_scope.py: a pull request runs the stack controls its change can break, and no fewer."""
+import os
 import re
 import subprocess
 import sys
@@ -38,6 +39,19 @@ class Graph(unittest.TestCase):
             self.assertLessEqual(deps, set(graph), folder)
         self.assertLessEqual(set(S.counts(S.load_controls(ROOT / "stack/controls.py"))), set(graph))
 
+    def test_the_links_out_of_stack_are_the_external_inputs(self):
+        # Read from the folder, since the copy in which bugs are planted is no Git checkout. Build output may be in a
+        # hidden folder and has links of its own.
+        targets = set()
+        for folder, folders, files in os.walk(ROOT / "stack"):
+            folders[:] = [name for name in folders if not name.startswith(".")]
+            for link in (Path(folder, name) for name in folders + files):
+                if link.is_symlink():
+                    target = os.path.relpath(os.path.normpath(link.parent / os.readlink(link)), ROOT).replace(os.sep, "/")
+                    if target.split("/")[0] != "stack":
+                        targets.add(target)
+        self.assertEqual(targets, set(S.EXTERNAL_INPUTS))
+
 
 class Scope(unittest.TestCase):
     def test_a_crate_change_reaches_every_crate_built_on_it(self):
@@ -55,6 +69,12 @@ class Scope(unittest.TestCase):
 
     def test_files_outside_stack_reach_nothing(self):
         self.assertEqual(S.scope(["antt/src/lib.rs", "README.md"], GRAPH), set())
+
+    def test_embedded_ptx_reaches_gpu_and_every_crate_built_on_it(self):
+        target = next(path for path, folder in S.EXTERNAL_INPUTS.items() if folder == "gpu")
+        graph = {"gpu-core": set(), "gpu": {"gpu-core"}, "app": {"gpu"}, "shell": {"app"}}
+        self.assertEqual(S.scope([target], graph), {"gpu", "app", "shell"})
+        self.assertEqual(S.scope([Path(target).with_name("group.ptx").as_posix()], graph), set())
 
     def test_shared_files_and_the_runner_run_everything(self):
         for f in ("stack/test.sh", "stack/controls.py", "stack/rattle.sh", "stack/assets/x.css",

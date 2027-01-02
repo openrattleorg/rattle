@@ -11,12 +11,14 @@ with it over standard input and output. AnTT files have
 |---|---|
 | Errors and warnings as you type | A command that you give, such as a step of the `rattle` compiler |
 | Go to definition | Names and scopes, with the compiler's choice of method when available |
+| Inlay hints for inferred scalar types | A successful `rattle analysis` check |
 | Hover: the declaration and its doc comment | The same |
 | Completion: variables, items, fields, methods, variants, keywords | Names and scopes |
 | Find references | Names and scopes, over the workspace if the name is public, with the compiler's choice of method when available |
 | Document symbols: fields in their type, methods in their `impl` | The text of the file |
 | Workspace symbols: search for a declaration by name | The outlines of the files in the workspace |
 | Rename | Names and scopes, and only where no place is in doubt |
+| Signature help: the parameters of the call that you type | The text of the crate, and only where one function is certain |
 
 ## Errors
 
@@ -39,11 +41,11 @@ lsp -- rattle mir src/lib.rt --crate-name hello --output {out} --interface /path
 
 Without a command, navigation uses names and scopes alone.
 
-## Go to a method
+## Go to a method and see inferred types
 
 When two types have a method called `len`, the compiler can tell which one
 `x.len()` calls. To use its answer for go to definition, hover and find
-references, run `analysis` as the check command.
+references, and to see inferred types, run `analysis` as the check command.
 
 ```
 lsp -- rattle analysis src/lib.rt --crate-name hello --output {analysis} --interface /path/to/core.interface
@@ -55,10 +57,17 @@ Each line starts with a kind, a file, a start and an end, separated by tabs.
 Offsets count bytes from zero after any leading UTF-8 byte order mark
 and exclude the end. A `method` line gives
 the span of the call, then the file, start and end of the method's name.
+A `binding` line gives the span of a local name followed by its scalar type.
 The server skips unknown kinds and ignores reports larger than 4 MiB.
 
-After a successful check, the server uses these answers to choose among
-the declarations it found itself. An edit in the editor discards them.
+In `let x = 1u8 + 1`, the editor can show `: u8` just after `x` without
+changing the file. This works for simple `let` and `let mut` bindings.
+Patterns, explicit type annotations and types such as references and structs
+get no hints. Editors that support inlay hint refresh can show the new
+types as soon as the check finishes.
+
+After a successful check, the server uses these answers for hints and to
+choose among the declarations it found itself. An edit discards them.
 Before using an answer, the server also compares the names and file
 metadata of closed source files under the crate folder with those at the
 start of the check. It cannot detect edits to files outside that folder,
@@ -137,6 +146,24 @@ you have typed since. An editor that can't take versions gets the changes alone.
 Expect a refusal for most fields and for many methods. A name that only a macro's output has is not seen, so build the
 crate after a rename.
 
+## Signature help
+
+A wrong list of parameters is worse than none, so there is an answer only if
+the text of the crate says which one function is called:
+
+- a function, by the rules of scope: blocks, modules, `use` with `as`, `{}` and
+  `*`, `crate::`, `self::` and `super::`;
+- `Type::name`, `Trait::name` and `Self::name`;
+- a method of `self`, or of a variable whose type is written out, as in
+  `x: &Point`.
+
+There is none for a function of another crate, a method of any other value,
+such as `a().b` or `let x = Point::new()`, a type alias or a generic parameter,
+two declarations that differ (one for each system, say), a tuple struct or
+variant, or a call in a macro other than the likes of `println!` and
+`assert_eq!`. Items that a macro writes are not seen, so a method that a macro
+adds to a type is not either.
+
 ## What it does not know
 
 Without a compiler answer, `x.len` leads to every field and method `len` of the
@@ -192,8 +219,8 @@ program, so they belong in your own settings and not in a project's.
 
 [editor/](editor) is an extension without dependencies. It gives `.rt` files
 highlighting, and starts the program for errors, hover, go to definition,
-find references, completion, rename and workspace symbol search (Go to Symbol
-in Workspace). Open a folder containing a `.rt` file to search before opening
+find references, completion, signature help, rename and workspace symbol
+search (Go to Symbol in Workspace). Open a folder containing a `.rt` file to search before opening
 the file itself. To try the unpublished extension, run:
 
 ```
@@ -206,6 +233,9 @@ In your user settings:
 "rattle-lsp.path": "/path/to/DIR/lsp",
 "rattle-lsp.check": ["rattle", "mir", "src/lib.rt", "--crate-name", "hello", "--output", "{out}", "--interface", "/path/to/core.interface"]
 ```
+
+For type hints, use `"analysis"` in place of `"mir"` and `"{analysis}"` in
+place of `"{out}"` in the check above. Enable **Editor: Inlay Hints** in VS Code.
 
 A workspace's settings can't change these two, and the program doesn't start in
 a workspace that you have not trusted. Without a path there is only
@@ -255,6 +285,10 @@ Emacs, with Eglot:
 
 Any other editor needs the same three things: the path, the ending `.rt` and the
 folder.
+
+A file is read with a budget of looking ahead (100 steps for each token, and 100,000 more), so that text
+that is nothing but `let let let ...` costs a pass and not a minute; past the budget, the rest of the file has
+no variables.
 
 Nothing here is proved. Tests: `stack/test.sh lsp`. Negative controls:
 `stack/controls.py lsp`.

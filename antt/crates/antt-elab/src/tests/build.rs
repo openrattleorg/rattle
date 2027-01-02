@@ -739,11 +739,23 @@ pub(super) fn rebuild(
         let mut h = if *id == ModuleId::OF_THE_LINE {
             b.module_line(&own)
         } else {
-            let mut counted = blocks.sorted().filter(|it| *it.0 != ModuleId::OF_THE_LINE);
-            for _ in counted.next_back().map_or(0, |(k, _)| k.0 + 1)..id.0 {
+            // Named and anonymous blocks share one counter. The high bit marks a named
+            // block, so strip it before comparing numbers or counting missing headers.
+            let number = |id: ModuleId| id.0 & !antt_tree::rows::Block::NAMED;
+            let next = blocks
+                .sorted()
+                .filter(|it| *it.0 != ModuleId::OF_THE_LINE)
+                .map(|(k, _)| number(*k) + 1)
+                .max()
+                .unwrap_or(0);
+            for _ in next..number(*id) {
                 drop(b.module_group(&[]));
             }
-            b.module_group(&own)
+            if id.is_named() {
+                b.named_group(&own)
+            } else {
+                b.module_group(&own)
+            }
         };
         bounds(&mut h, lev - *nlev as usize..lev);
         let params = re.binders(&mut h, binders);
@@ -888,7 +900,7 @@ fn close(
     if g.sealing.pattern {
         gr.set_pattern();
     }
-    if g.sealing.instance {
+    if g.sealing.instance && !matches!(g.kind, ScopedKind::Ruleset { .. }) {
         gr.set_instance();
     }
     match &g.kind {
@@ -939,7 +951,16 @@ fn close(
         }
         ScopedKind::Ruleset { name, list } => {
             let list = re.tm(&mut gr, *list);
-            gr.ruleset(names.of_token(*name), list)
+            let built = gr.ruleset(names.of_token(*name), list)?;
+            if !g.sealing.instance {
+                return Ok(built);
+            }
+            // `set_instance` is for functions. Like the scope checker in scope/blocks.rs,
+            // mark an `instances` set only after closing the list as a ruleset.
+            let entry = built.entry().cloned();
+            let mut set = built.into_scoped();
+            set.sealing.instance = true;
+            Ok(Built::from_builder(set, entry))
         }
         ScopedKind::Mutual(_) => unreachable!("taken apart above"),
     }
@@ -3133,6 +3154,33 @@ fn a_front_ends_reserved_words_and_operator_spellings_are_plain_names() {
     let said = said.join("\n");
     assert!(said.contains("f (count_plus "), "{said}");
     assert!(!said.contains(" plus"), "{said}");
+}
+
+/// A named block takes the first number and a refused header still takes the second.
+/// Replay must leave that gap for `kept`, then compare both block numbers without
+/// the name bit to give `Tail` the fourth.
+#[test]
+fn a_refused_header_after_a_named_block_leaves_a_gap() {
+    let src = "data ℕ : Type 0 where
+  zero : ℕ
+
+mod Plain where
+  abbrev shown : ℕ
+  shown = zero
+
+mod _ (x : Missing) where
+  abbrev skipped : ℕ
+  skipped = zero
+
+mod _ (n : ℕ) where
+  abbrev kept : ℕ
+  kept = n
+
+mod Tail where
+  abbrev finalValue : ℕ
+  finalValue = zero
+";
+    assert_eq!(super::entry::replayed_text(src), 4);
 }
 
 /// What no fixture or library module writes, replayed from a text of its own: a `∀` in a

@@ -53,7 +53,7 @@ Open Rattle은 커뮤니티가 운영하는 Rattle의 열린 포크입니다. Ra
 
 - **코드:** [`rattle/`](../../rattle/README.md)에 언어, 컴파일러, 표준 라이브러리, [`antt/`](../../antt/README.md)에 증명 검사기, [`stack/`](../../stack/README.md)에 웹 애플리케이션 스택이 있습니다. 스택의 crate 색인이 각 crate가 하는 일과 의존 관계를 보여 줍니다.
 - **문서:** [언어 안내서](../../rattle/docs/GUIDE.md)는 `rattle/docs/`에 있습니다. 루트의 [`docs/`](../../docs/templates/project-yaml/README.md)에는 프로젝트의 YAML 템플릿이, [`stack/docs/`](../../stack/docs/README.md)에는 API 페이지를 만드는 도구가 있습니다.
-- **상태:** 지금 무엇이 동작하는지는 [crate 색인](../../stack/README.md)이나 [플랫폼 지원](../../README.md#platform-support)에서 보세요. [PLAN](../../PLAN.yaml)에는 현재 목표, [TODO](../../TODO.yaml)에는 구체적인 열린 작업, [ROADMAP](../../ROADMAP.yaml)에는 장기 플랫폼 목표가 있습니다.
+- **상태:** 지금 무엇이 동작하는지는 [crate 색인](../../stack/README.md)이나 [플랫폼 지원](../STATUS.md#platform-support)에서 보세요. [PLAN](../../PLAN.yaml)에는 현재 목표, [TODO](../../TODO.yaml)에는 구체적인 열린 작업, [ROADMAP](../../ROADMAP.yaml)에는 장기 플랫폼 목표가 있습니다.
 
 ## 10분 만에 해 보기
 
@@ -1218,7 +1218,7 @@ TPU, Trainium, Inferentia는 명령어 집합을 공개하지 않으므로 Rattl
 | Mac | AnTT는 Apple silicon에서 빌드·캐시됨: [방법](../../antt/docs/building-on-macos.md) | 아니요 |
 | 증명과 예제 | [예제](../../rattle/examples) 가운데 새로운 검증된 프로그램 | 예 |
 | 컴파일러와 라이브러리 | 진단, 계약이 있는 라이브러리 함수 | 예 |
-| 연구 | 아래의 [열린 문제](../../README.md#open-questions) | 먼저 issue를 여세요 |
+| 연구 | 아래의 [열린 문제](../ABOUT.md#open-questions) | 먼저 issue를 여세요 |
 
 Mac에서는 [AnTT](../../antt/docs/building-on-macos.md)부터 시작하세요. 약 10분이면 빌드됩니다. 전체 Rattle 컴파일러는 x86-64 Linux에서 빌드하며 몇 시간이 걸립니다. Mac에서는 x86-64 Linux 가상 머신을 쓰면 됩니다. 목표는 Linux, macOS, Windows, iOS, Android, 웹, ARM64, RISC-V, GPU입니다. [로드맵](../../ROADMAP.yaml)에 각각의 추적 issue가 있습니다.
 

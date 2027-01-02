@@ -13,6 +13,7 @@ pub(crate) mod interfaces;
 mod loaded;
 mod markers;
 mod outlines;
+pub(crate) mod passing_on;
 mod privacy;
 mod rings;
 mod stages;
@@ -436,6 +437,7 @@ impl<'s> Resolver<'s> {
         }
         self.derive_future_drops(pool);
         if self.errors.is_empty() && self.close(pool) {
+            self.note_passing_on(declared);
             // This reads the whole crate, which one file's update doesn't repay.
             if self.rounds.is_some() {
                 self.definitions.index_members();
@@ -537,6 +539,7 @@ impl<'s> Resolver<'s> {
         }
     }
 
+    /// Record `error` in the resolver's diagnostics at `place`, or at the top of the first file when `place` is `None`.
     pub(crate) fn report_at(&mut self, place: Option<(FileId, Span)>, error: Error)
         ensures keeps { KeepsItems self.old self.new }
         ensures errors { length self.old.errors < length self.new.errors }
@@ -544,12 +547,14 @@ impl<'s> Resolver<'s> {
         self.errors.push(Diagnostic::at(place, error));
     }
 
+    /// Add each of `errors` to the resolver's diagnostics, keeping their order.
     pub(crate) fn report_all(&mut self, errors: &[Diagnostic])
         ensures { KeepsItems self.old self.new }
     {
         self.errors.extend_from_slice(errors);
     }
 
+    /// Check every negative impl recorded so far and report each failure; this empties the queue, so a later pass does not check them again.
     fn check_negative_impls(&mut self)
         ensures { KeepsItems self.old self.new }
     {
@@ -575,6 +580,7 @@ impl<'s> Resolver<'s> {
     }
 }
 
+/// Look up the current item of each declared entry in `items`, giving `None` for one that is no longer there.
 fn copies_of(items: &Items, entries: &[&Declared<'_>]) -> Vec<Option<Item>> {
     let mut copies = Vec::with_capacity(entries.len());
     for &entry in entries {
@@ -583,6 +589,7 @@ fn copies_of(items: &Items, entries: &[&Declared<'_>]) -> Vec<Option<Item>> {
     copies
 }
 
+/// Refuse, with `Error::OnlyInLibrary` at the written span, any item only the library may define: a `lang` item, one with `default_in_dyn` or `never_zero`, or a `DerefMove` impl.
 fn check_allowed(definitions: &Definitions, item: &Item, written: syntax::Item<'_>) -> Outcome<()> {
     let is_special = item.lang().is_some()
         || crate::attributes::find(written.attributes(), "default_in_dyn").is_some()
@@ -595,6 +602,7 @@ fn check_allowed(definitions: &Definitions, item: &Item, written: syntax::Item<'
     Ok(())
 }
 
+/// Close the definitions so their items are complete, giving a failing item's id and its error.
 fn close_items(definitions: &mut Definitions, pool: &Pool) -> Result<(), (ItemId, Error)>
     ensures closed { OnOk result (IsClosed definitions.new.items) }
     ensures extends { KeepsSorts definitions.old.items definitions.new.items }
@@ -603,12 +611,14 @@ fn close_items(definitions: &mut Definitions, pool: &Pool) -> Result<(), (ItemId
     definitions.close(pool)
 }
 
+/// Split `len` items into the cuts that parallel tasks of `pool` work on.
 fn in_cuts(pool: &Pool, len: usize) -> Vec<Cut>
     ensures { All (λ cut. cut.end ≤ len) result }
 {
     parallel::cuts(len, parallel::task_size(pool, len, HEADERS_PER_TASK))
 }
 
+/// Return the declared entries of the `wanted` kind, in declared order.
 fn of_kind<'d, 's>(declared: &[(Kind, &'d Declared<'s>)], wanted: Kind) -> Vec<&'d Declared<'s>>
     requires { IsTrue (has_outline wanted) }
     ensures { (items : _) → AreDefined items declared.now → HaveItems items result }
@@ -622,6 +632,7 @@ fn of_kind<'d, 's>(declared: &[(Kind, &'d Declared<'s>)], wanted: Kind) -> Vec<&
     chosen
 }
 
+/// Return the declared traits that may need derived impls — derivable `lang` traits and twins — when `is_derivable` is true, and the rest when false, in declared order.
 fn traits_where<'d, 's>(
     declared: &[(Kind, &'d Declared<'s>)],
     is_derivable: bool,

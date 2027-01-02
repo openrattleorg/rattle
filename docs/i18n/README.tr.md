@@ -53,7 +53,7 @@ Her türlü issue ve pull request'i gönderebilirsiniz. Dürüst hata yüzünden
 
 - **Kod:** [`rattle/`](../../rattle/README.md) dil, derleyici ve standart kitaplığı; [`antt/`](../../antt/README.md) kanıt denetleyicisini; [`stack/`](../../stack/README.md) web uygulama yığınını içerir. Crate dizini her crate'in ne yaptığını ve neye bağlı olduğunu gösterir.
 - **Belgeler:** [dil kılavuzu](../../rattle/docs/GUIDE.md) `rattle/docs/` içindedir. Kökteki [`docs/`](../../docs/templates/project-yaml/README.md) projenin YAML şablonlarını, [`stack/docs/`](../../stack/docs/README.md) ise API sayfalarını üreten aracı içerir.
-- **Durum:** bugün neyin çalıştığı için [crate dizinine](../../stack/README.md) veya [platform desteğine](../../README.md#platform-support) bakın. [PLAN](../../PLAN.yaml) güncel hedefleri, [TODO](../../TODO.yaml) somut açık işleri, [ROADMAP](../../ROADMAP.yaml) uzun vadeli platform hedeflerini içerir.
+- **Durum:** bugün neyin çalıştığı için [crate dizinine](../../stack/README.md) veya [platform desteğine](../STATUS.md#platform-support) bakın. [PLAN](../../PLAN.yaml) güncel hedefleri, [TODO](../../TODO.yaml) somut açık işleri, [ROADMAP](../../ROADMAP.yaml) uzun vadeli platform hedeflerini içerir.
 
 ## On dakikada deneyin
 
@@ -1218,7 +1218,7 @@ TPU, Trainium ve Inferentia komut kümelerini yayımlamaz; Rattle onlara StableH
 | Mac | AnTT Apple silicon'da derlenir ve önbelleklenir: [nasıl](../../antt/docs/building-on-macos.md) | Hayır |
 | Kanıtlar ve örnekler | [Örnekler](../../rattle/examples) arasında yeni doğrulanmış programlar | Evet |
 | Derleyici ve kitaplık | Tanılar, sözleşmeli kitaplık fonksiyonları | Evet |
-| Araştırma | Aşağıdaki [açık sorunlar](../../README.md#open-questions) | Önce issue açın |
+| Araştırma | Aşağıdaki [açık sorunlar](../ABOUT.md#open-questions) | Önce issue açın |
 
 Mac'te [AnTT](../../antt/docs/building-on-macos.md) ile başlayın: yaklaşık on dakikada derlenir. Tam Rattle derleyicisi x86-64 Linux'ta derlenir ve saatler sürer; Mac'te x86-64 Linux sanal makinesi olur. Hedef Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V ve GPU'lardır. [Yol haritasında](../../ROADMAP.yaml) her biri için izleme issue'su vardır.
 

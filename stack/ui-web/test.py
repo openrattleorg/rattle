@@ -7,6 +7,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -56,7 +57,23 @@ def server_only(directory):
     return subprocess.check_output([server], text=True, encoding="utf-8"), wasm[0]
 
 
+def check_hydrate_names():
+    """hydrate.js is a module of its own: a function of ui.js that it calls and is not handed stops the app at the first
+    repair. The page below joins all scripts and cannot see that, so compare the two lists here."""
+    ui = (HERE / "src/ui.js").read_text(encoding="utf-8")
+    text = (HERE / "hydrate.js").read_text(encoding="utf-8")
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+    lists = []
+    for source, call in [(code, "hydrate(host, app, {"), (ui, "hydrate?.(host, app, {")]:
+        lists.append({name.split("=")[0].strip() for name in source.split(call, 1)[1].split("}", 1)[0].split(",")})
+    called = {name for name in re.findall(r"function (\w+)\(", ui)
+              if f"function {name}(" not in code and re.search(rf"(?<![\w$.]){name}\(", code)}
+    if len(called) < 4 or not called <= lists[0] & lists[1]:
+        raise SystemExit(f"hydrate.js calls {sorted(called)}, takes {sorted(lists[0])} and is given {sorted(lists[1])}")
+
+
 def run(directory):
+    check_hydrate_names()
     counter(directory)
     counter_wasm = (directory / "counter.wasm").read_bytes()
     if os.fsencode(HERE.parent) in counter_wasm:
@@ -249,6 +266,20 @@ def run_native_boxes(directory):
             "sheet-unclosed-media", "sheet-at-rule-in-style",
             "sheet-long-fraction", "font-default-small", "font-default-code", "font-author-size",
         ))
+        cases.extend((400, [mode]) for mode in (
+            "flex-padded-shrink", "flex-hidden", "flex-cascade", "flex-indefinite-cross-maximum",
+            "flex-minimum", "flex-binary32", "flex-fractional-limit", "flex-order", "flex-wrap",
+        ))
+        cases.extend((400, [mode]) for mode in (
+            "defaults-headings", "defaults-lists", "defaults-rule", "defaults-sheet",
+        ))
+        cases.extend((400, ["flex", str(case)]) for case in range(104))
+        cases.extend((400, ["flex-margins", str(case)]) for case in range(32))
+        cases.extend((400, ["flex-lines", str(case)]) for case in range(32))
+        cases.extend((400, ["flex-reverse", str(case)]) for case in range(112))
+        cases.extend((400, ["grid", str(case)]) for case in range(1700))
+        cases.extend((400, ["grid-sums", str(case)]) for case in range(8))
+        cases.extend((400, ["grid-content", str(case)]) for case in range(8))
         for width, args in cases:
             output = subprocess.check_output([programs["boxes"], *args], text=True, encoding="utf-8")
             page, rows = output.split("\n\x1e\n", 1)

@@ -53,7 +53,7 @@ Slobodno pošaljite bilo koju prijavu ili pull request. Nikoga ne zabranjujemo z
 
 - **Kod:** [`rattle/`](../../rattle/README.md) sadrži jezik, prevoditelj i standardnu biblioteku; [`antt/`](../../antt/README.md) je provjeravač dokaza; [`stack/`](../../stack/README.md) je stog za web aplikacije. Njegov indeks crateova pokazuje što svaki radi i o čemu ovisi.
 - **Dokumentacija:** [Vodič za jezik](../../rattle/docs/GUIDE.md) nalazi se u `rattle/docs/`. Korijenski [`docs/`](../../docs/templates/project-yaml/README.md) sadrži YAML predloške projekta; [`stack/docs/`](../../stack/docs/README.md) je alat koji generira API stranice.
-- **Stanje:** Počnite s [indeksom crateova](../../stack/README.md) ili [podrškom za platforme](../../README.md#platform-support) za ono što sada radi. [PLAN](../../PLAN.yaml) navodi trenutačne ciljeve, [TODO](../../TODO.yaml) konkretne otvorene zadatke, a [ROADMAP](../../ROADMAP.yaml) dugoročne platformske ciljeve.
+- **Stanje:** Počnite s [indeksom crateova](../../stack/README.md) ili [podrškom za platforme](../STATUS.md#platform-support) za ono što sada radi. [PLAN](../../PLAN.yaml) navodi trenutačne ciljeve, [TODO](../../TODO.yaml) konkretne otvorene zadatke, a [ROADMAP](../../ROADMAP.yaml) dugoročne platformske ciljeve.
 
 ## Isprobajte za deset minuta
 
@@ -1218,7 +1218,7 @@ Proizvođačevu prevoditelju, upravljačkom programu i čipu vjeruje se, nisu do
 | Mac | AnTT se gradi i predmemorira na Apple siliconu: [kako](../../antt/docs/building-on-macos.md) | Ne |
 | Dokazi i primjeri | Novi verificirani programi među [primjerima](../../rattle/examples) | Da |
 | Prevoditelj i biblioteka | Dijagnostika, bibliotečne funkcije s ugovorima | Da |
-| Istraživanje | [Otvorena pitanja](../../README.md#open-questions) niže | Najprije otvorite prijavu |
+| Istraživanje | [Otvorena pitanja](../ABOUT.md#open-questions) niže | Najprije otvorite prijavu |
 
 Na Macu počnite s [AnTT-om](../../antt/docs/building-on-macos.md): gradi se za desetak minuta. Puni Rattle prevoditelj gradi se na x86-64 Linuxu i traje satima; na Macu pomaže x86-64 Linux virtualni stroj. Cilj su Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V i GPU. [Plan razvoja](../../ROADMAP.yaml) ima zadatak za praćenje za svaki.
 

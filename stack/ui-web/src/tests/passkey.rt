@@ -1,0 +1,57 @@
+#![dialect(Rust)]
+
+use crate::passkey::{Outcome, register, sign_in, snippet};
+use crate::script::{ScriptError, in_page_event, take};
+
+#[test]
+fn no_address_can_add_code() {
+    let hostile = "/\"}; alert(1); ({\"\n</script>\u{2028}`${x}`\\";
+    let code = snippet(hostile, "/finish", "ASK", "[]");
+    let line = code.lines().find_map(|line| line.strip_prefix("const start = ")).unwrap().strip_suffix(';').unwrap();
+    assert_eq!(json::decode(line), Ok(json::Value::String(hostile.into())), "{line}");
+    let code = snippet("/start", hostile, "ASK", "[]");
+    let line = code.lines().find_map(|line| line.strip_prefix("const finish = ")).unwrap().strip_suffix(';').unwrap();
+    assert_eq!(json::decode(line), Ok(json::Value::String(hostile.into())), "{line}");
+}
+
+#[test]
+fn each_answer_reads_as_one_outcome() {
+    for (detail, outcome) in [
+        (r#"{"result":{"done":"hello"}}"#, Outcome::Done("hello".into())),
+        (r#"{"result":{"done":""}}"#, Outcome::Done(String::new())),
+        (r#"{"result":{"refused":403}}"#, Outcome::Refused(403)),
+        (r#"{"result":"dismissed"}"#, Outcome::Dismissed),
+        (r#"{"result":"exists"}"#, Outcome::Exists),
+        (r#"{"result":"unsupported"}"#, Outcome::Unsupported),
+        (r#"{"error":"why"}"#, Outcome::Failed("why".into())),
+    ] {
+        assert_eq!(Outcome::read(detail), Some(outcome), "{detail}");
+    }
+    for other in [
+        "",
+        r#"{"message":"exists"}"#,
+        r#"{"result":"done"}"#,
+        r#"{"result":{"done":1}}"#,
+        r#"{"result":{"refused":"403"}}"#,
+        r#"{"result":{"refused":403.5}}"#,
+        r#"{"result":{"refused":70000}}"#,
+        r#"{"result":null}"#,
+    ] {
+        assert_eq!(Outcome::read(other), None, "{other:?}");
+    }
+}
+
+#[test]
+fn only_a_browser_has_passkeys() {
+    assert_eq!(register("passkey", "/start", "/finish"), Err(ScriptError::NoPage));
+    assert_eq!(sign_in("passkey", "/start", "/finish"), Err(ScriptError::NoPage));
+}
+
+#[test]
+fn each_of_the_two_calls_its_own_browser_function() {
+    for (ask, ours, other) in [(register as fn(&str, &str, &str) -> _, "credentials.create(", "credentials.get("), (sign_in, "credentials.get(", "credentials.create(")] {
+        assert_eq!(in_page_event(|| ask("passkey", "/start", "/finish")), Ok(()));
+        let queued = take().concat();
+        assert!(queued.contains(ours) && !queued.contains(other), "{queued}");
+    }
+}

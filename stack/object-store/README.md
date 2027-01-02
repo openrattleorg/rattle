@@ -44,7 +44,7 @@ store.put("notes/1.txt", b"hello", &now)?;
 
 | Service | `endpoint` | `region` | `credentials` |
 |---|---|---|---|
-| AWS S3 | `s3.{region}.amazonaws.com` | the bucket's, e.g. `eu-central-1` | an access key of an IAM user |
+| AWS S3 | `s3.{region}.amazonaws.com` | the bucket's, e.g. `eu-central-1` | an access key of an IAM user, or [the role of a container](#the-role-of-a-container-on-aws) |
 | Oracle Cloud | `{namespace}.compat.objectstorage.{region}.oraclecloud.com` | the bucket's, e.g. `eu-frankfurt-1` | a "customer secret key" of a user |
 | Backblaze B2 | `s3.{region}.backblazeb2.com` | the bucket's, e.g. `us-west-004` | an application key: its id and the key |
 | Cloudflare R2 | `{account id}.r2.cloudflarestorage.com` | `auto` | an R2 API token's access key id and secret |
@@ -53,11 +53,50 @@ These are the addresses that the services document. Nobody has yet run this
 crate against them with an account; if you do, please say in
 [#1416](https://github.com/openrattleorg/rattle/issues/1416) what happened.
 
+## The role of a container on AWS
+
+A task on ECS that has a task role needs no key in its settings. AWS gives it
+keys that last some hours, and this finds and renews them:
+
+```rust
+let credentials = Credentials::of_task_role(None)?; // once, at the start
+```
+
+Give it, or clones of it, to the clients that take `Credentials`: `Store` here,
+`secret_store::aws`, `monitoring::aws` and `db_token`. All of them share one set of keys. A client of your own
+calls `credentials.current()?` for each request, signs with what it gets, and
+sends its `session_token` as the header `x-amz-security-token`, which `sign` has
+signed.
+
+| Variable | What it does |
+|---|---|
+| `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` | A path at `http://169.254.170.2`. ECS sets it, and it wins over the next one |
+| `AWS_CONTAINER_CREDENTIALS_FULL_URI` | A whole address, as EKS Pod Identity sets it. Plain http only to this machine, `169.254.170.2`, `169.254.170.23` and `[fd00:ec2::23]`; https to any host, with the roots you give in place of `None` |
+| `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` | An absolute path. What the file holds is sent as `Authorization`, and read again for each question |
+| `AWS_CONTAINER_AUTHORIZATION_TOKEN` | The same as a value. The file wins |
+
+The names and the order are those of the
+[AWS SDKs and Tools Reference Guide](https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html).
+
+- **Renewal**: keys with five minutes left or less are replaced when a request
+  needs them. One thread asks and the others go on with the old ones. If the
+  answer is an error, the old ones are used until they end, and the next
+  question waits five seconds. There is no thread in the background.
+- **Errors**: `role::Error` says whether no address is set, the address may not
+  be asked, it refused (with the status) or its answer has no usable keys. No
+  key, token or text of an answer is in it.
+- **A presigned URL ends with the keys** that signed it, even if `expires` is
+  longer. It carries their token, as AWS wants it: whoever has the URL can read
+  the token, but not sign with it.
+
+It has never run on ECS or EKS: the tests ask a server on the same machine.
+
 ## What is here
 
 | Module | What it owns |
 |---|---|
-| `sigv4` | AWS Signature Version 4: `sign` (header signing) and `presign` (presigned URLs). Pure: the date is given by the caller, never read from the clock. The `Debug` of `Credentials` hides the secret key. |
+| `sigv4` | AWS Signature Version 4: `sign` (header signing) `presign` (presigned URLs) and `presign_payload` (the same with another payload hash, for the sign-in tokens of databases). Pure: the date is given by the caller, never read from the clock. The `Debug` of `Credentials` hides the secret key. |
+| `role` | `Credentials::of_task_role` and `Credentials::current`: the keys of a container's role on AWS, found, shared and renewed. |
 | `encode` | Percent-encoding of object keys (each `/`-separated segment encoded on its own) and query parameters (sorted by encoded key then value), as SigV4 requires. |
 | `error` | `Error` and `ServerError`: errors carry the HTTP status and the XML `Code` element (such as `NoSuchKey` or `AccessDenied`). |
 | `store` | `Store`: GET, PUT, HEAD, DELETE of an object. Path-style addressing (`https://endpoint/bucket/key`), over TLS unless it was made with `plain_http`. An empty key, a control character or a `.` or `..` segment is refused before anything is sent. Size limits on keys and bodies. |
@@ -83,9 +122,11 @@ checks each signature:
   change the request is refused before anything is sent;
 - errors are read from the HTTP status and the XML `Code` element;
 - keys (1024 bytes) and bodies (10 MiB) have size limits;
-- secrets never appear in `Debug` output or in any error.
+- secrets never appear in `Debug` output or in any error;
+- the keys of a role are asked for over plain http only on this machine and at
+  the addresses of ECS and EKS, by one thread at a time (`src/tests/role.rt`).
 
 ## Status
 
 Not here yet: listing a bucket, uploads in parts (a body is at most 10 MiB),
-the system's own roots.
+the system's own roots, the keys of an EC2 machine without containers.

@@ -92,10 +92,13 @@ class Builder:
             if not generated.exists():
                 raise Failure(f"its source {crate.root} is not there: `generate_sources` of bootstrap/steps.sh writes it")
             root = generated
-        digest = hashlib.sha256(f"{self.identity} {crate.label} {is_tested} {sorted(crate.attributes.items(), key=str)} {crate_words(crate, [])}".encode())
+        # From the root of the tree, as Bazel names it: a panic of the program prints this path.
+        if root.is_relative_to(self.graph.rattle):
+            root = root.relative_to(self.graph.rattle)
+        digest = hashlib.sha256(f"{self.identity} {root} {crate.label} {is_tested} {sorted(crate.attributes.items(), key=str)} {crate_words(crate, [])}".encode())
         for dep in deps:
             digest.update(dep.key.encode())
-        folder = root.parent
+        folder = (self.graph.rattle / root).parent
         for file in sorted(it for it in folder.rglob("*") if it.is_file()):
             digest.update(str(file.relative_to(folder)).encode() + b"\0" + hashlib.sha256(file.read_bytes()).digest())
         return root, digest.hexdigest()

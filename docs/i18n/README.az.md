@@ -53,7 +53,7 @@ Open Rattle — proqramlarında maşınla yoxlanan sübutlar olan Rust-a bənzə
 
 - **Kod:** [`rattle/`](../../rattle/README.md) dil, kompilyator və standard library-ni; [`antt/`](../../antt/README.md) proof checker-i; [`stack/`](../../stack/README.md) veb proqram stack-ini saxlayır. Onun crate indeksi hər crate-in nə etdiyini və nədən asılı olduğunu göstərir.
 - **Sənədlər:** [dil bələdçisi](../../rattle/docs/GUIDE.md) `rattle/docs/` içindədir. Kök [`docs/`](../../docs/templates/project-yaml/README.md) layihənin YAML şablonlarını saxlayır; [`stack/docs/`](../../stack/docs/README.md) API səhifələrini yaradan alətdir.
-- **Vəziyyət:** hazırda nəyin işlədiyini bilmək üçün [crate indeksi](../../stack/README.md) və ya [platforma dəstəyi](../../README.md#platform-support) ilə başlayın. [PLAN](../../PLAN.yaml) cari hədəfləri, [TODO](../../TODO.yaml) konkret açıq tapşırıqları, [ROADMAP](../../ROADMAP.yaml) isə uzunmüddətli platforma hədəflərini sadalayır.
+- **Vəziyyət:** hazırda nəyin işlədiyini bilmək üçün [crate indeksi](../../stack/README.md) və ya [platforma dəstəyi](../STATUS.md#platform-support) ilə başlayın. [PLAN](../../PLAN.yaml) cari hədəfləri, [TODO](../../TODO.yaml) konkret açıq tapşırıqları, [ROADMAP](../../ROADMAP.yaml) isə uzunmüddətli platforma hədəflərini sadalayır.
 
 ## On dəqiqəyə sınayın
 
@@ -1218,7 +1218,7 @@ TPU, Trainium və Inferentia təlimat dəsti dərc etmir, ona görə Rattle onla
 | Mac | AnTT Apple silicon-da qurulur və keşlənir: [necə](../../antt/docs/building-on-macos.md) | Xeyr |
 | Sübutlar və nümunələr | [Nümunələr](../../rattle/examples) içində yeni yoxlanmış proqramlar | Bəli |
 | Kompilyator və kitabxana | Diaqnostika, müqaviləli kitabxana funksiyaları | Bəli |
-| Tədqiqat | Aşağıdakı [açıq suallar](../../README.md#open-questions) | Əvvəlcə issue açın |
+| Tədqiqat | Aşağıdakı [açıq suallar](../ABOUT.md#open-questions) | Əvvəlcə issue açın |
 
 Mac-da [AnTT](../../antt/docs/building-on-macos.md) ilə başlayın: o, on dəqiqədən az müddətdə qurulur. Tam Rattle kompilyatoru x86-64 Linux-da qurulur və saatlar çəkir; Mac-da x86-64 Linux VM yarayar. Hədəf Linux, macOS, Windows, iOS, Android, veb, ARM64, RISC-V və GPU-dur. [Yol xəritəsində](../../ROADMAP.yaml) hər biri üçün tracking issue var.
 

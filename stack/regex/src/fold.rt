@@ -1,0 +1,73 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Which characters are the same apart from their case.
+
+use std::sync::OnceLock;
+
+/// No character behind this one has an upper or lower case.
+pub(crate) const LAST: char = '\u{1ffff}';
+
+/// The character that stands for all that differ from this one only in case: the lowercase of its uppercase. A case
+/// that takes several characters, such as the uppercase `SS` of `ß`, doesn't count.
+pub(crate) fn fold(character: char) -> char {
+    // Its uppercase is `I`, but it is another letter than `i`.
+    if character == 'ı' {
+        return character;
+    }
+    let upper = single(character.to_uppercase(), character);
+    single(upper.to_lowercase(), upper)
+}
+
+/// The only character of a mapping, or else `otherwise`.
+fn single(mut mapping: impl Iterator<Item = char>, otherwise: char) -> char {
+    match (mapping.next(), mapping.next()) {
+        (Some(only), None) => only,
+        _ => otherwise,
+    }
+}
+
+/// All characters that have another case, each behind the one that stands for it, in order.
+fn cases() -> &'static [(char, char)] {
+    static CASES: OnceLock<Vec<(char, char)>> = OnceLock::new();
+    CASES.get_or_init(|| {
+        let mut cases = Vec::new();
+        for character in '\0'..=LAST {
+            let folded = fold(character);
+            if folded != character {
+                cases.extend([(folded, folded), (folded, character)]);
+            }
+        }
+        cases.sort();
+        cases.dedup();
+        cases
+    })
+}
+
+/// Adds the other cases of all characters in these ranges.
+pub(crate) fn add_cases(ranges: &mut Vec<(char, char)>) {
+    let cases = cases();
+    let mut more = Vec::new();
+    let mut add = |character: char| {
+        let folded = fold(character);
+        let from = cases.partition_point(|case: &(char, char)| case.0 < folded);
+        for &(_, other) in cases[from..].iter().take_while(|case: &&(char, char)| case.0 == folded) {
+            more.push((other, other));
+        }
+    };
+    for &(from, to) in ranges.iter() {
+        // One character is common, so it doesn't have to go through all cases.
+        if from == to {
+            add(from);
+            continue;
+        }
+        for &(_, character) in cases {
+            if from <= character && character <= to {
+                add(character);
+            }
+        }
+    }
+    ranges.append(&mut more);
+}

@@ -583,30 +583,40 @@ fn a_port_with_nothing_behind_it_is_refused() {
     only(&run(c).unwrap(), Failure::Refused, 2);
 }
 
-/// A server that answers one request on a connection and closes it without saying so.
-fn forgetful() -> SocketAddr {
-    peer(|mut s| {
+/// A server that answers one request on a connection and closes it at the next one. What it then hasn't read
+/// decides what the client sees: nothing left is the end of the stream, and something left is a reset.
+fn forgetful(resets: bool) -> SocketAddr {
+    peer(move |mut s| {
         read_request(&mut s);
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        if resets {
+            let _ = s.read(&mut [0u8; 1]);
+        } else {
+            read_request(&mut s);
+        }
     })
 }
 
 #[test]
 fn a_kept_connection_that_the_server_closed_is_sent_again_if_the_request_may_be_repeated() {
-    let report = run(config(forgetful(), "GET", "/", 1, requests(6))).unwrap();
-    assert_eq!((report.sent, report.answered, report.failed()), (6, 6, 0), "{report:?}");
-    assert_eq!(report.retries, 5, "each reuse found the connection closed");
-    assert_eq!(report.connects, 6, "one new connection for the first and one for each retry");
+    for resets in [false, true] {
+        let report = run(config(forgetful(resets), "GET", "/", 1, requests(6))).unwrap();
+        assert_eq!((report.sent, report.answered, report.failed()), (6, 6, 0), "{report:?}");
+        assert_eq!(report.retries, 5, "each reuse found the connection closed");
+        assert_eq!(report.connects, 6, "one new connection for the first and one for each retry");
+    }
 }
 
 #[test]
 fn a_request_that_may_not_be_repeated_is_not_sent_again() {
-    let mut c = config(forgetful(), "POST", "/", 1, requests(6));
-    c.spec = c.spec.body(b"data".to_vec());
-    let report = run(c).unwrap();
-    // The first of each pair is sent on a new connection and answered; the second finds it closed.
-    assert_eq!((report.sent, report.answered, report.failed(), report.retries), (6, 3, 3, 0), "{report:?}");
-    assert!(report.failures.keys().all(|f| matches!(f, Failure::Reset | Failure::Closed)), "{:?}", report.failures);
+    for (resets, failure) in [(false, Failure::Closed), (true, Failure::Reset)] {
+        let mut c = config(forgetful(resets), "POST", "/", 1, requests(6));
+        c.spec = c.spec.body(b"data".to_vec());
+        let report = run(c).unwrap();
+        // The first of each pair is sent on a new connection and answered; the second finds it closed.
+        assert_eq!((report.sent, report.answered, report.failed(), report.retries), (6, 3, 3, 0), "{report:?}");
+        assert!(report.failures.keys().all(|f| *f == failure), "{:?}", report.failures);
+    }
 }
 
 #[test]

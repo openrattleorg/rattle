@@ -63,9 +63,15 @@ pub fn start(channel: &str, work: Work, input: &str) -> Result<(), ScriptError> 
     run(channel, &snippet(index, input))
 }
 
-/// Stops the work on `channel`, which answers `Cancelled`.
+/// Answers on the next task. By then the page has ended this snippet if the same event
+/// started other work, and the answer of a snippet that has ended goes nowhere: it
+/// would be taken for that of the new work.
+pub(crate) const CANCEL: &str = "return new Promise(done => setTimeout(done, 0, null));";
+
+/// Stops the work on `channel`, which answers `Cancelled`, unless the same
+/// event puts something else there.
 pub fn cancel(channel: &str) -> Result<(), ScriptError> {
-    run(channel, "return null;")
+    run(channel, CANCEL)
 }
 
 thread_local! {

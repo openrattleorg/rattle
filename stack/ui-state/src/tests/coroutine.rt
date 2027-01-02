@@ -159,3 +159,56 @@ fn a_message_wakes_the_task_and_its_writes_wait_for_apply() {
     assert!(task.poll(&mut cx));
     assert_eq!(*seen.borrow(), [1, 2]);
 }
+
+#[test]
+fn a_burst_of_writes_is_applied_in_about_the_time_of_setting_them() {
+    const WRITES: u64 = 30_000;
+    // Large values, so that moving all those behind each one shows.
+    type Value = [u64; 32];
+    let mut graph = Reactive::<Value>::new();
+    let signal = graph.signal([0; 32]);
+    let mut task: Coroutine<(), Value> = Coroutine::start(move |_inbox, writer| async move {
+        for at in 1..=WRITES {
+            writer.set(signal, [at; 32]);
+        }
+    });
+    assert!(task.poll(&mut Context::from_waker(Waker::noop())));
+    let started = std::time::Instant::now();
+    for at in 1..=WRITES {
+        graph.set(signal, [at; 32]).unwrap();
+    }
+    let alone = started.elapsed();
+    let started = std::time::Instant::now();
+    assert!(task.apply(&mut graph).is_ok());
+    let took = started.elapsed();
+    // The second is for a machine with other work.
+    assert!(took < 20 * alone + std::time::Duration::from_secs(1), "{took:?} instead of {alone:?}");
+    assert_eq!(graph.peek(signal), Some(&[WRITES; 32]));
+}
+
+#[test]
+fn a_message_that_no_one_can_read_is_not_kept() {
+    // Its messages count how many of them there are, and one sends another as
+    // it is dropped, when the channel has to be free.
+    struct Sends(Option<Handle<Sends>>, #[allow(dead_code)] Rc<()>);
+    impl Drop for Sends {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                assert!(handle.send(Sends(None, Rc::clone(&self.1))).is_ok());
+            }
+        }
+    }
+    let alive = Rc::new(());
+    let mut task: Coroutine<Sends, ()> = Coroutine::start(|mut inbox, _writer| async move {
+        inbox.next().await;
+    });
+    let handle = task.handle();
+    for _ in 0..3 {
+        assert!(handle.send(Sends(Some(handle.clone()), Rc::clone(&alive))).is_ok());
+    }
+    assert_eq!(Rc::strong_count(&alive), 4);
+    assert!(task.poll(&mut Context::from_waker(Waker::noop())));
+    assert_eq!(Rc::strong_count(&alive), 1, "those queued when the task ended are gone");
+    assert!(handle.is_open() && handle.send(Sends(None, Rc::clone(&alive))).is_ok());
+    assert_eq!(Rc::strong_count(&alive), 1, "and so is one sent later");
+}

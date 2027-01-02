@@ -18,7 +18,7 @@ rattle=$(cd "$here/../../../.." && pwd)
 [ $# -ge 1 ] && [ -x "$1" ] || { echo "usage: check.sh COMPILER [OUT]" >&2; exit 2; }
 compiler=$(realpath "$1")
 out=$(realpath -m "${2:-$(mktemp -d)}")
-mkdir -p "$out/std" "$out/pe" "$out/sample" "$out/tests" "$out/spec_sample"
+mkdir -p "$out/std" "$out/pe" "$out/sample" "$out/tests" "$out/spec_sample" "$out/check_image"
 failed=0
 
 pass() { printf 'ok    %s\n' "$1"; }
@@ -64,7 +64,7 @@ for module in "$crate"/specs/*.antt; do
 done
 # hello.exe: .text 102 bytes, .rdata 45 (and then its debug directory), .idata 159, .data 8, no zeros after it, a
 # relocation table of 24 bytes. The spec's debug directory has a hash of zeros: the file's build id is checked by the
-# reader (check_image.py), so it is zeroed here.
+# reader (check_image.rt), so it is zeroed here.
 # The import directory table is 40 bytes, the address tables begin 72 bytes into .idata and are 32 bytes long,
 # and the two places are at 0x2018 and 0x4000.
 # The other samples have the inputs of sample/src/main.rt.
@@ -200,14 +200,16 @@ else
   fail "standard library did not build ($out/std.log)"; tail -5 "$out/std.log" >&2; exit 1
 fi
 
-# 2. The crate with the one below it (the hash), and the program that writes hello.exe.
+# 2. The crate with the one below it (the hash), the program that writes hello.exe, and the reader.
 if build "$out/pe" pe_hash "$crate/pe_hash/src/lib.rt" > "$out/pe.log" 2>&1 &&
    build "$out/pe" pe "$crate/src/lib.rt" "$out/pe/pe_hash" >> "$out/pe.log" 2>&1 &&
    build "$out/pe" pe_hello "$crate/hello/src/main.rt" "$out/pe/pe" >> "$out/pe.log" 2>&1 &&
    build "$out/sample" pe_sample "$crate/sample/src/main.rt" "$out/pe/pe" >> "$out/pe.log" 2>&1 &&
+   build "$out/check_image" check_image "$here/check_image.rt" >> "$out/pe.log" 2>&1 &&
    # Each crate's object, and the standard library's.
    "$compiler" link --unproved --library-crates "$libs" --crate-name pe_hello --output "$out/write_hello" "$out"/pe/*.object "$out"/std/*.object >> "$out/pe.log" 2>&1 &&
-   "$compiler" link --unproved --library-crates "$libs" --crate-name pe_sample --output "$out/write_sample" "$out/pe/pe.object" "$out/pe/pe_hash.object" "$out"/sample/*.object "$out"/std/*.object >> "$out/pe.log" 2>&1; then
+   "$compiler" link --unproved --library-crates "$libs" --crate-name pe_sample --output "$out/write_sample" "$out/pe/pe.object" "$out/pe/pe_hash.object" "$out"/sample/*.object "$out"/std/*.object >> "$out/pe.log" 2>&1 &&
+   "$compiler" link --unproved --library-crates "$libs" --crate-name check_image --output "$out/check_image/check_image" "$out/check_image/check_image.object" "$out"/std/*.object >> "$out/pe.log" 2>&1; then
   pass "pe, the hello writer and the sample writer built"
 else
   fail "pe or a writer did not build ($out/pe.log)"; tail -5 "$out/pe.log" >&2; exit 1
@@ -234,7 +236,7 @@ fi
 # 4. hello.exe, and a second reader of it.
 if "$out/write_hello" "$out/hello.exe" > "$out/hello.log" 2>&1; then
   pass "hello.exe written ($(stat -c %s "$out/hello.exe") bytes, sha256 $(sha256sum "$out/hello.exe" | cut -c1-16))"
-  if verdict=$(python3 -I "$here/check_image.py" "$out/hello.exe" 2>&1); then pass "reader: ${verdict%% sections*}"; else fail "reader: ${verdict#FAIL: }"; fi
+  if verdict=$("$out/check_image/check_image" "$out/hello.exe" 2>&1); then pass "reader: ${verdict%% sections*}"; else fail "reader: ${verdict#FAIL: }"; fi
 else
   fail "write_hello did not run ($out/hello.log)"; exit 1
 fi

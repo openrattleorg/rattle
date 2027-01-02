@@ -344,6 +344,10 @@ fn without_counts(path: &str) -> String {
     plain
 }
 
+/// Returns one path segment without its trailing numeric impl count.
+///
+/// Only a segment that starts with `impl-` and ends with `-<number>` is shortened;
+/// other segments are returned unchanged.
 fn without_count(part: &str) -> &str {
     match part.rsplit_once("-") {
         Some((name, count)) if part.starts_with("impl-") && count.parse::<u32>().is_ok() => name,
@@ -351,6 +355,9 @@ fn without_count(part: &str) -> &str {
     }
 }
 
+/// Returns `path` when that exact path has a restricting allowance in `table`.
+///
+/// Returns `None` when there is no wording for `path` or the named allowance does not restrict.
 fn limit_on<'t>(table: &'t Summary, path: &str) -> Option<&'t str> {
     for line in &table.wordings {
         if line.part.as_str() == path && Allowance::named(line.text.as_str())?.restricts() {
@@ -360,6 +367,10 @@ fn limit_on<'t>(table: &'t Summary, path: &str) -> Option<&'t str> {
     None
 }
 
+/// Reports whether `path` is the same as `listed` or is nested under it.
+///
+/// A non-empty `listed` matches only at a `::` boundary (or an exact match), so sibling names with a shared prefix do not match.
+/// An empty `listed` matches every path.
 fn is_within(path: &str, listed: &str) -> bool {
     match path.strip_prefix(listed) {
         Some(rest) => listed.is_empty() || rest.is_empty() || rest.starts_with("::"),
@@ -380,6 +391,10 @@ pub fn listed_text<'s>(summaries: &'s Summaries, function: FunctionRef<'_>) -> &
     }
 }
 
+/// Finds the most specific wording in `table` that applies to `path`.
+///
+/// Among wordings whose part contains `path` (see [`is_within`]), this returns the one with the longest part,
+/// preferring a later entry when lengths tie.
 fn deciding<'t>(table: &'t Summary, path: &str) -> Option<&'t Wording> {
     let (mut found, mut longest) = (None, 0);
     for line in &table.wordings {
@@ -391,6 +406,9 @@ fn deciding<'t>(table: &'t Summary, path: &str) -> Option<&'t Wording> {
     found
 }
 
+/// Returns the allowance that applies to `function`, as resolved from its summaries.
+///
+/// This is the parsed form of [`listed_text`] for the same function.
 pub(crate) fn listed_for(summaries: &Summaries, function: FunctionRef<'_>) -> Allowance {
     in_text(listed_text(summaries, function))
 }
@@ -467,6 +485,13 @@ pub(crate) fn define_effects<'a>(
     Ok(())
 }
 
+/// Builds the effect terms for methods of `declared` that are not in `left_out`.
+///
+/// For each included plain method, this projects its `<name>-allows` field from the local before `this_call`
+/// and applies it to `this_call`, then wraps it as `these_effects` or `ignoring_effects` (depending on
+/// [`has_traits_spec`]), with one `at_any_argument` layer per parameter. For each included counted method,
+/// it emits an `effects_with` term for that field.
+/// Returns an error if a trait-spec lookup fails.
 fn effects_of_methods<'a>(
     summaries: &Summaries,
     declared: TraitRef<'a>,

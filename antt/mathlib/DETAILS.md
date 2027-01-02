@@ -30,7 +30,7 @@ The script fetches nothing. It runs Lean on the checkout's compiled files, with 
 | `mathlib` | all of Mathlib but its tactics; what fails is left out with all that uses it, and counted |
 | `small` | a few modules, as a test |
 | `base` | checks the base's constants against the types that Lean gives them |
-| `library` | checks the library, its examples and `p256`; it needs no Lean, so give `-` for the checkout |
+| `library` | checks the library, its examples, `p256` and `x25519`; it needs no Lean, so give `-` for the checkout |
 | `client` | as `grh`, but over the library: only what it lacks is translated |
 | `held` | compares the library's types and bodies with Lean's; `tools/port/README.md` says how far |
 

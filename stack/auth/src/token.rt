@@ -57,11 +57,12 @@ pub struct Policy<'a> {
     /// `nbf` (RFC 7519, sections 4.1.4 and 4.1.5: "some small leeway").
     pub leeway: u64,
     /// When set, the token's `aud` must be this or an array holding it.
+    /// When not set, a token that has an `aud` at all is refused.
     pub audience: Option<&'a str>,
 }
 
 impl Policy<'_> {
-    /// Thirty seconds of leeway and no audience.
+    /// Thirty seconds of leeway and no audience: only tokens without `aud`.
     pub fn new() -> Policy<'static> {
         Policy { leeway: 30, audience: None }
     }
@@ -83,7 +84,8 @@ pub enum Failure {
     /// The signature is good but `exp` has passed: "log in again".
     Expired,
     /// Anything else: malformed, signed by no key here, another algorithm,
-    /// not yet valid, for another audience. Answer `invalid_token`.
+    /// not yet valid, for another audience, with no `exp`. Answer
+    /// `invalid_token`.
     Invalid,
 }
 
@@ -117,8 +119,32 @@ pub fn issue(keys: &Keys, claims: &[(&str, Value)], now: u64, lifetime: u64) -> 
 }
 
 /// The claims of `token`, an object, when a key here signed it with HS256
-/// and it is good at `now` under `policy`.
+/// and it is good at `now` under `policy`. A token has to say when it ends:
+/// `issue` writes an `exp` into each one, and one without (RFC 7519 leaves
+/// that open) comes from elsewhere and would be good for ever.
+///
+/// A token that has an `aud` is taken only when `policy.audience` is in it
+/// (RFC 7519, section 4.1.3).
 pub fn verify(keys: &Keys, token: &str, now: u64, policy: &Policy) -> Result<Value, Failure> {
+    check(keys, token, now, policy.leeway, Audience::Is(policy.audience))
+}
+
+/// `verify` without the check of `aud`: a token made for any reader is
+/// taken. Use it only when something else makes sure the token was meant
+/// for this service, for instance keys that no other service holds, or
+/// when you check `aud` in the claims yourself.
+pub fn verify_accepting_any_audience(keys: &Keys, token: &str, now: u64, leeway: u64) -> Result<Value, Failure> {
+    check(keys, token, now, leeway, Audience::Any)
+}
+
+/// What the reader wants of a token's `aud`.
+enum Audience<'a> {
+    /// The reader's own name, if it has one.
+    Is(Option<&'a str>),
+    Any,
+}
+
+fn check(keys: &Keys, token: &str, now: u64, leeway: u64, audience: Audience) -> Result<Value, Failure> {
     if token.len() > MAX_TOKEN {
         return Err(Failure::Invalid);
     }
@@ -137,26 +163,25 @@ pub fn verify(keys: &Keys, token: &str, now: u64, policy: &Policy) -> Result<Val
         return Err(Failure::Invalid);
     }
     let claims = object(claims)?;
-    let leeway = policy.leeway;
     if let Some(nbf) = time(&claims, "nbf")? {
         if now.saturating_add(leeway) < nbf {
             return Err(Failure::Invalid);
         }
     }
-    if let Some(audience) = policy.audience {
-        let ok = match claims.get("aud") {
-            Some(Value::String(aud)) => aud == audience,
-            Some(Value::Array(auds)) => auds.iter().any(|aud| aud.as_str() == Some(audience)),
+    if let Audience::Is(named) = audience {
+        let ok = match (named, claims.get("aud")) {
+            (None, None) => true,
+            (Some(name), Some(Value::String(aud))) => aud == name,
+            (Some(name), Some(Value::Array(auds))) => auds.iter().any(|aud| aud.as_str() == Some(name)),
             _ => false,
         };
         if !ok {
             return Err(Failure::Invalid);
         }
     }
-    if let Some(exp) = time(&claims, "exp")? {
-        if now >= exp.saturating_add(leeway) {
-            return Err(Failure::Expired);
-        }
+    let exp = time(&claims, "exp")?.ok_or(Failure::Invalid)?;
+    if now >= exp.saturating_add(leeway) {
+        return Err(Failure::Expired);
     }
     Ok(claims)
 }

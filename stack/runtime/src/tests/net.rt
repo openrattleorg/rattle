@@ -2,6 +2,7 @@
 
 use crate::net::{self, TcpListener, TcpStream};
 use crate::{block_on, spawn, timeout, Elapsed};
+use std::cell::Cell;
 use std::net::Shutdown;
 use std::rc::Rc;
 use std::time::Duration;
@@ -84,6 +85,101 @@ fn connecting_to_a_closed_port_fails() {
 /// wake is lost.
 async fn connect(address: std::net::SocketAddr) -> std::io::Result<TcpStream> {
     timeout(Duration::from_secs(5), TcpStream::connect(address)).await.expect("the connect's wake never arrived")
+}
+
+/// Two ends of a connection. All of `sent` has arrived at the first and waits there to be read.
+fn filled(sent: &[u8]) -> (std::net::TcpStream, std::net::TcpStream) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    accepted.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    peer.write_all(sent).unwrap();
+    let mut seen = vec![0; sent.len()];
+    while accepted.peek(&mut seen).unwrap() < sent.len() {
+        std::thread::yield_now();
+    }
+    (accepted, peer)
+}
+
+#[test]
+fn a_timeout_ends_a_future_whose_socket_is_always_ready() {
+    let sent: Vec<u8> = (0..10_000_u32).map(|i| (i % 251) as u8).collect();
+    let (accepted, _peer) = filled(&sent);
+    block_on(async {
+        let stream = TcpStream::from_std(accepted).unwrap();
+        let done = Cell::new(0);
+        let mut byte = [0; 1];
+        let reading = async {
+            while done.get() < sent.len() {
+                stream.read_exact(&mut byte).await.unwrap();
+                assert_eq!(byte[0], sent[done.get()]);
+                done.set(done.get() + 1);
+            }
+        };
+        // Every read finds its byte, so the future never waits for the socket.
+        assert_eq!(timeout(Duration::ZERO, reading).await, Err(Elapsed), "{} bytes were read first", done.get());
+        assert!(done.get() < sent.len() / 2, "{} bytes were read first", done.get());
+        // The timeout took no byte away: the next read has the next one.
+        stream.read_exact(&mut byte).await.unwrap();
+        assert_eq!(byte[0], sent[done.get()]);
+
+        // The same for writes, all of which the socket takes at once.
+        let done = Cell::new(0);
+        let writing = async {
+            while done.get() < sent.len() {
+                stream.write_all(&[1]).await.unwrap();
+                done.set(done.get() + 1);
+            }
+        };
+        assert_eq!(timeout(Duration::ZERO, writing).await, Err(Elapsed), "{} bytes were written first", done.get());
+        assert!(done.get() < sent.len() / 2, "{} bytes were written first", done.get());
+    });
+}
+
+#[test]
+fn a_task_whose_socket_is_always_ready_lets_other_tasks_and_timers_go_on() {
+    let sent = [7; 10_000];
+    let (accepted, _peer) = filled(&sent);
+    block_on(async {
+        let stream = TcpStream::from_std(accepted).unwrap();
+        let done = Rc::new(Cell::new(0));
+        let count = Rc::clone(&done);
+        let reading = spawn(async move {
+            let mut byte = [0; 1];
+            while count.get() < 10_000 {
+                stream.read_exact(&mut byte).await.unwrap();
+                count.set(count.get() + 1);
+            }
+        });
+        let count = Rc::clone(&done);
+        let other = spawn(async move { count.get() });
+        let count = Rc::clone(&done);
+        let timer = spawn(async move {
+            crate::sleep(Duration::from_nanos(1)).await;
+            count.get()
+        });
+        let (other, timer) = (other.await.unwrap(), timer.await.unwrap());
+        assert!(other < 5_000, "{other} bytes were read before another task ran");
+        assert!(timer < 5_000, "{timer} bytes were read before a timer that was due ended");
+        reading.await.unwrap();
+        assert_eq!(done.get(), 10_000);
+    });
+}
+
+#[test]
+fn reads_that_need_no_wait_share_a_poll() {
+    let sent = [7; 1_000];
+    let (accepted, _peer) = filled(&sent);
+    block_on(async {
+        let stream = TcpStream::from_std(accepted).unwrap();
+        let before = crate::executor::polls();
+        for _ in 0..1_000 {
+            stream.read_exact(&mut [0; 1]).await.unwrap();
+        }
+        let polls = crate::executor::polls() - before;
+        assert!(polls < 100, "1000 reads of a socket that was ready took {polls} polls");
+    });
 }
 
 #[test]

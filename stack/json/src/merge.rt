@@ -1,0 +1,88 @@
+//! JSON Merge Patch (RFC 7396): a document that says what another document
+//! should look like after the change.
+//!
+//! Owns: applying a merge patch.
+//! Never absorbs: JSON Patch, the list of operations, which is `patch.rt`.
+//!
+//! A patch that is an object changes the members that it names: `null`
+//! removes one, any other value is merged into the one that is there, and the
+//! members that it does not name stay. A patch that is not an object replaces
+//! the whole document. So an array is replaced and never merged, and a merge
+//! patch can't set a member of an object to `null`.
+//!
+//! The document, the patch and the result must each be within the bounds of
+//! `patch::apply`: `MAX_SIZE` values, `MAX_BYTES` bytes of strings and keys,
+//! and `MAX_DEPTH` arrays and objects deep. The depth is checked before
+//! anything walks a value by recursion.
+
+use crate::patch::{measure, MAX_BYTES, MAX_SIZE};
+use crate::Object;
+use crate::Value;
+use crate::MAX_DEPTH;
+use std::collections::BTreeMap;
+
+/// Why a merge patch was not applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergeError {
+    /// What was wrong, in a few words.
+    pub why: &'static str,
+}
+
+/// Apply the merge patch `patch` to `document`, returning the new document.
+///
+/// Members that stay keep their order, and new members follow them in the
+/// order of the patch.
+pub fn apply(document: &Value, patch: &Value) -> Result<Value, MergeError> {
+    within_bounds(document, "document is too large", "document is too deep")?;
+    within_bounds(patch, "patch is too large", "patch is too deep")?;
+    let result = merged(document.clone(), patch);
+    // Each of the two was within the bounds, but both together may not be.
+    within_bounds(&result, "result is too large", "result is too deep")?;
+    Ok(result)
+}
+
+/// Refuses a value that is over one of the bounds.
+fn within_bounds(value: &Value, too_large: &'static str, too_deep: &'static str) -> Result<(), MergeError> {
+    let (size, bytes, depth) = measure(value);
+    if size > MAX_SIZE || bytes > MAX_BYTES {
+        return Err(MergeError { why: too_large });
+    }
+    if depth > MAX_DEPTH {
+        return Err(MergeError { why: too_deep });
+    }
+    Ok(())
+}
+
+/// `MergePatch` of RFC 7396 section 2. It calls itself once for each level of
+/// objects in `patch`, which `apply` has bounded.
+fn merged(target: Value, patch: &Value) -> Value {
+    let Value::Object(members) = patch else {
+        return patch.clone();
+    };
+    let entries = match target {
+        Value::Object(entries) => entries,
+        _ => Object::new(),
+    };
+    // The changes not made yet, by key. A map and not a search of the patch
+    // for each key: that would take the square of a large object's size.
+    let mut changes: BTreeMap<&str, &Value> = members.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let mut out = Object::new();
+    for (key, value) in entries {
+        match changes.remove(key.as_str()) {
+            Some(Value::Null) => {}
+            Some(change) => out.push((key, merged(value, change))),
+            None => out.push((key, value)),
+        }
+    }
+    // What is left names no member of the document.
+    for (key, _) in members {
+        match changes.remove(key.as_str()) {
+            Some(Value::Null) | None => {}
+            Some(change) => out.push((key.clone(), merged(Value::Null, change))),
+        }
+    }
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests;

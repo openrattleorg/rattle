@@ -1,10 +1,12 @@
 #![dialect(Rust)]
 
-use crate::mounted::{Align, Answer, Bridge, ElementId, ElementRef, Failure, Op, Rect, Request, Scroll};
+use crate::mounted::{Align, Answer, Bridge, ElementId, ElementRef, Failure, Mounted, Op, Pending, Rect, Request, Scroll};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 
 /// A renderer that lays out a page of fixed boxes in a scrolling viewport.
 struct Fake {
@@ -163,4 +165,41 @@ fn a_removed_element_fails_its_calls_instead_of_leaving_them_waiting() {
     }
     assert_eq!(poll(&mut resident_call), Poll::Ready(Ok(())));
     assert_eq!(poll(&mut moved_call), Poll::Ready(Ok(())));
+}
+
+#[test]
+fn a_waker_can_poll_and_ask_again_before_it_returns() {
+    thread_local! {
+        static ASKED: RefCell<Option<(Mounted, Pending<()>)>> = const { RefCell::new(None) };
+        static TOLD: RefCell<Vec<Poll<Result<(), Failure>>>> = const { RefCell::new(Vec::new()) };
+    }
+    struct Again;
+    impl Wake for Again {
+        fn wake(self: Arc<Self>) {
+            let (handle, mut first) = ASKED.with(|asked| asked.borrow_mut().take()).expect("woken once");
+            let told = [poll(&mut first), poll(&mut handle.focus())];
+            TOLD.with(|all| all.borrow_mut().extend(told));
+        }
+    }
+    let ask = |handle: Mounted| {
+        let mut asked = handle.focus();
+        assert!(Pin::new(&mut asked).poll(&mut Context::from_waker(&Waker::from(Arc::new(Again)))).is_pending());
+        ASKED.with(|slot| *slot.borrow_mut() = Some((handle, asked)));
+    };
+    let told = || TOLD.with(|all| all.borrow_mut().drain(..).collect::<Vec<_>>());
+    let bridge = Bridge::new();
+    let input = ElementRef::new();
+    let failed = |failure| Poll::Ready(Err(failure));
+    ask(bridge.attach(&input, ElementId(1)));
+    for request in bridge.take() {
+        request.answer(Ok(Answer::Done));
+    }
+    assert_eq!(told(), [Poll::Ready(Ok(())), Poll::Pending]);
+    ask(bridge.attach(&input, ElementId(2)));
+    bridge.detach(&input);
+    assert_eq!(told(), [failed(Failure::Unmounted), failed(Failure::Unmounted)]);
+    ask(bridge.attach(&input, ElementId(3)));
+    drop(bridge);
+    // Refused at once: no one is left to answer it.
+    assert_eq!(told(), [failed(Failure::Dropped), failed(Failure::Dropped)]);
 }

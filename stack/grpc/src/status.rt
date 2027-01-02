@@ -1,0 +1,166 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::fmt;
+
+use http2::frame::ErrorCode;
+
+/// How a call ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    Ok,
+    Cancelled,
+    Unknown,
+    InvalidArgument,
+    DeadlineExceeded,
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    ResourceExhausted,
+    FailedPrecondition,
+    Aborted,
+    OutOfRange,
+    Unimplemented,
+    Internal,
+    Unavailable,
+    DataLoss,
+    Unauthenticated,
+}
+
+/// In the order of their numbers, from 0.
+const CODES: [Code; 17] = [
+    Code::Ok,
+    Code::Cancelled,
+    Code::Unknown,
+    Code::InvalidArgument,
+    Code::DeadlineExceeded,
+    Code::NotFound,
+    Code::AlreadyExists,
+    Code::PermissionDenied,
+    Code::ResourceExhausted,
+    Code::FailedPrecondition,
+    Code::Aborted,
+    Code::OutOfRange,
+    Code::Unimplemented,
+    Code::Internal,
+    Code::Unavailable,
+    Code::DataLoss,
+    Code::Unauthenticated,
+];
+
+impl Code {
+    /// The number that `grpc-status` carries.
+    pub fn number(self) -> u8 {
+        self as u8
+    }
+
+    /// The code with this number. A number that gRPC doesn't know is `Unknown`.
+    pub fn from_number(number: u32) -> Code {
+        CODES.get(number as usize).copied().unwrap_or(Code::Unknown)
+    }
+}
+
+/// A code, and a text for people.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub code: Code,
+    pub message: String,
+}
+
+impl Status {
+    /// A status with this text, which may be empty.
+    pub fn new(code: Code, message: &str) -> Status {
+        Status { code, message: message.to_string() }
+    }
+
+    /// Success.
+    pub fn ok() -> Status {
+        Status::new(Code::Ok, "")
+    }
+
+    /// Whether the call succeeded.
+    pub fn is_ok(&self) -> bool {
+        self.code == Code::Ok
+    }
+
+    /// For an answer without `grpc-status`, as from a proxy that knows no gRPC.
+    pub fn from_http(status: u16) -> Status {
+        let code = match status {
+            400 => Code::Internal,
+            401 => Code::Unauthenticated,
+            403 => Code::PermissionDenied,
+            404 => Code::Unimplemented,
+            429 | 502 | 503 | 504 => Code::Unavailable,
+            _ => Code::Unknown,
+        };
+        Status { code, message: format!("HTTP status {status} without grpc-status") }
+    }
+
+    /// For a stream that ended with RST_STREAM. Only `Unavailable` says that the server did nothing with the call.
+    pub fn from_reset(code: ErrorCode) -> Status {
+        let of = match code {
+            ErrorCode::REFUSED_STREAM => Code::Unavailable,
+            ErrorCode::CANCEL => Code::Cancelled,
+            ErrorCode::ENHANCE_YOUR_CALM => Code::ResourceExhausted,
+            ErrorCode::INADEQUATE_SECURITY => Code::PermissionDenied,
+            ErrorCode::STREAM_CLOSED | ErrorCode::HTTP_1_1_REQUIRED => Code::Unknown,
+            ErrorCode(number) if number > ErrorCode::HTTP_1_1_REQUIRED.0 => Code::Unknown,
+            _ => Code::Internal,
+        };
+        Status { code: of, message: format!("the stream was reset with HTTP/2 error {}", code.0) }
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.message.is_empty() {
+            write!(f, "{:?}", self.code)
+        } else {
+            write!(f, "{:?}: {}", self.code, self.message)
+        }
+    }
+}
+
+impl std::error::Error for Status {}
+
+/// `grpc-message` as it is sent: UTF-8 with everything outside printable ASCII, and `%`, as `%XX`.
+pub(crate) fn encode_text(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &byte in text.as_bytes() {
+        if (b' '..=b'~').contains(&byte) && byte != b'%' {
+            out.push(byte);
+        } else {
+            out.extend_from_slice(&[b'%', HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]);
+        }
+    }
+    out
+}
+
+const HEX: [u8; 16] = *b"0123456789ABCDEF";
+
+/// Reads `grpc-message`. It never fails: a `%` without two digits stays as it is, and what isn't UTF-8 becomes U+FFFD.
+pub(crate) fn decode_text(bytes: &[u8]) -> String {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let digits = (bytes.get(at + 1).copied().and_then(digit), bytes.get(at + 2).copied().and_then(digit));
+        if let (b'%', (Some(high), Some(low))) = (bytes[at], digits) {
+            out.push(high << 4 | low);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The value of a hexadecimal digit.
+fn digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}

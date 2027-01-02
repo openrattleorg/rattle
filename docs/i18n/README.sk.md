@@ -53,7 +53,7 @@ Pokojne pošlite akýkoľvek issue alebo pull request. Za poctivú chybu nikdy n
 
 - **Kód:** [`rattle/`](../../rattle/README.md) obsahuje jazyk, kompilátor a štandardnú knižnicu; [`antt/`](../../antt/README.md) je kontrolór dôkazov; [`stack/`](../../stack/README.md) je stack pre webové aplikácie. Jeho index crates ukazuje, čo ktorý robí a od čoho závisí.
 - **Dokumentácia:** [Príručka jazyka](../../rattle/docs/GUIDE.md) je v `rattle/docs/`. Koreňový [`docs/`](../../docs/templates/project-yaml/README.md) obsahuje YAML šablóny projektu; [`stack/docs/`](../../stack/docs/README.md) je nástroj, ktorý generuje stránky API.
-- **Stav:** Začnite [indexom crates](../../stack/README.md) alebo [podporou platforiem](../../README.md#platform-support), kde nájdete, čo funguje teraz. [PLAN](../../PLAN.yaml) uvádza aktuálne ciele, [TODO](../../TODO.yaml) konkrétne otvorené úlohy a [ROADMAP](../../ROADMAP.yaml) dlhodobé platformové ciele.
+- **Stav:** Začnite [indexom crates](../../stack/README.md) alebo [podporou platforiem](../STATUS.md#platform-support), kde nájdete, čo funguje teraz. [PLAN](../../PLAN.yaml) uvádza aktuálne ciele, [TODO](../../TODO.yaml) konkrétne otvorené úlohy a [ROADMAP](../../ROADMAP.yaml) dlhodobé platformové ciele.
 
 ## Vyskúšajte za desať minút
 
@@ -1218,7 +1218,7 @@ Kompilátoru, ovládaču a čipu výrobcu sa dôveruje, nie sú dokázané.
 | Mac | AnTT sa zostavuje a cachuje na Apple silicon: [ako](../../antt/docs/building-on-macos.md) | Nie |
 | Dôkazy a príklady | Nové overené programy medzi [príkladmi](../../rattle/examples) | Áno |
 | Kompilátor a knižnica | Diagnostika, knižničné funkcie s kontraktmi | Áno |
-| Výskum | [Otvorené otázky](../../README.md#open-questions) nižšie | Najprv otvorte issue |
+| Výskum | [Otvorené otázky](../ABOUT.md#open-questions) nižšie | Najprv otvorte issue |
 
 Na Macu začnite s [AnTT](../../antt/docs/building-on-macos.md): zostaví sa asi za desať minút. Úplný kompilátor Rattle sa zostavuje na x86-64 Linuxe a trvá to hodiny; na Macu poslúži virtuálny stroj s x86-64 Linuxom. Cieľom sú Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V a GPU. [Plán vývoja](../../ROADMAP.yaml) má pre každý sledovací issue.
 

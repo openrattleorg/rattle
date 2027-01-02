@@ -1,0 +1,187 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Google Cloud Pub/Sub: `publish` to a topic, and `pull`, `acknowledge` and `modifyAckDeadline` on one subscription to it.
+//! <https://docs.cloud.google.com/pubsub/docs/reference/rest>
+//!
+//! It differs from the queues of the other clouds in this: a job cannot be sent with a delay, one is hidden for ten
+//! minutes at most, and how often it was delivered is known only if the subscription has a dead-letter topic.
+
+use crate::web::{is_name, object, only, until, Place, SOON};
+use crate::{field, finish, seconds, text, Held, Job, Once, Outcome};
+use aws::base64;
+use client::Roots;
+use google_storage::Tokens;
+use json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use crate::Error;
+
+/// The longest job, in bytes. The service takes 10 MB, and a job travels in base64.
+pub const MAX_BODY: usize = 7_000_000;
+
+/// One job in base64, and what stands around it.
+const MAX_ANSWER: usize = 10 * 1024 * 1024;
+
+/// By the service's reference: the longest that a job can be hidden.
+const MAX_HIDDEN: Duration = Duration::from_secs(600);
+
+/// The service waits for a job for a time that its reference does not say.
+const PULL: Duration = Duration::from_secs(120);
+
+/// A topic to send to, and a subscription to it to receive from.
+#[derive(Clone, Debug)]
+pub struct Queue {
+    place: Place,
+    topic: String,
+    subscription: String,
+    tokens: Arc<Tokens>,
+    hold: Duration,
+    retry: Duration,
+}
+
+impl Queue {
+    /// `tokens` are those of a service account that may publish to the topic and consume the subscription. The
+    /// certificate of the service has to chain to one of `roots`.
+    pub fn new(project: &str, topic: &str, subscription: &str, tokens: Arc<Tokens>, roots: Arc<Roots>) -> Result<Queue, Error> {
+        // Each becomes a part of the path.
+        if !is_name(project, 1..=128, "-.:") {
+            return Err(Error::BadQueue("not the id of a project"));
+        }
+        if ![topic, subscription].iter().all(|name| is_name(name, 3..=255, "-_.~+")) {
+            return Err(Error::BadQueue("a topic or a subscription is 3 to 255 letters, digits and -_.~+"));
+        }
+        Ok(Queue {
+            place: Place::at("https://pubsub.googleapis.com", roots, MAX_ANSWER)?,
+            topic: format!("/v1/projects/{project}/topics/{topic}"),
+            subscription: format!("/v1/projects/{project}/subscriptions/{subscription}"),
+            tokens,
+            hold: Duration::from_secs(300),
+            retry: Duration::from_secs(10),
+        })
+    }
+
+    /// The same at another address: that of a region, or an emulator on this machine. A plain `http` address of another
+    /// machine is refused.
+    pub fn at(self, address: &str) -> Result<Queue, Error> {
+        Ok(Queue { place: self.place.moved(address)?, ..self })
+    }
+
+    /// How long a job may run before the service gives it to another machine too: five minutes without this, at least a
+    /// second, at most ten minutes. `keep` gives a running job more.
+    pub fn hold(mut self, hold: Duration) -> Queue {
+        // `keep` sees to the longest.
+        self.hold = hold.max(Duration::from_secs(1));
+        self
+    }
+
+    /// How long a job waits after it failed for the first time: ten seconds without this. Each time it fails again the
+    /// wait doubles, up to ten minutes, if the subscription has a dead-letter topic. Without one the service does not
+    /// say how often a job was delivered, and each wait is the first.
+    pub fn retry(mut self, retry: Duration) -> Queue {
+        self.retry = retry;
+        self
+    }
+
+    /// Sends a job. Gives the service's name for it. `delay` has to be zero: this service cannot wait. After
+    /// `Error::Connection` the job may be sent all the same, and sent again it is another job.
+    pub fn send(&self, body: &str, delay: Duration) -> Result<String, Error> {
+        if body.is_empty() || body.len() > MAX_BODY {
+            return Err(Error::BadJob("a job has 1 byte to 7 MB"));
+        }
+        if !delay.is_zero() {
+            return Err(Error::BadJob("this service cannot send a job with a delay"));
+        }
+        let message = Value::Object(vec![field("data", text(&base64::encode(body.as_bytes())))].into());
+        let answer = self.ask(&self.topic, "publish", field("messages", Value::Array(vec![message])), SOON)?;
+        let id = only(&answer, "messageIds").flatten().and_then(|id| id.as_str());
+        id.map(str::to_string).ok_or(Error::Unreadable)
+    }
+
+    /// Waits for a job, and hides it from others for the time of `hold`. The service waits by itself for a while, so this
+    /// can take longer than `wait`. The caller then has to `delete` the job or `give_back`; `work` does it all.
+    pub fn receive(&self, wait: Duration) -> Result<Option<Job>, Error> {
+        let job = until(wait, || {
+            // One, since the others would wait hidden until this one is done, and come back meanwhile.
+            let answer = self.ask(&self.subscription, "pull", field("maxMessages", Value::Number(1.0)), PULL)?;
+            read(&answer).ok_or(Error::Unreadable)
+        })?;
+        // Until here it is hidden for the time that is set for the subscription.
+        if let Some(job) = &job {
+            self.keep(job, self.hold)?;
+        }
+        Ok(job)
+    }
+
+    /// Takes the job out of the subscription for good. The service says that it did also when the job was no longer
+    /// hidden, and then may deliver it again.
+    pub fn delete(&self, job: &Job) -> Result<(), Error> {
+        self.ask_for(job, "acknowledge", None)
+    }
+
+    /// Lets a job that still runs stay hidden for `time` from now on, at most ten minutes. It can be asked again.
+    pub fn keep(&self, job: &Job, time: Duration) -> Result<(), Error> {
+        self.ask_for(job, "modifyAckDeadline", Some(field("ackDeadlineSeconds", seconds(time.min(MAX_HIDDEN)))))
+    }
+
+    /// Lets the job come back after `time`, at most ten minutes.
+    pub fn give_back(&self, job: &Job, time: Duration) -> Result<(), Error> {
+        self.keep(job, time)
+    }
+
+    /// Waits for one job, runs it, and deletes it if it succeeded: see `sqs::Queue::work`.
+    pub fn work(&self, wait: Duration, once: &dyn Once, run: impl FnOnce(&Job) -> Result<(), String>) -> Result<Option<Outcome>, Error> {
+        let Some(job) = self.receive(wait)? else { return Ok(None) };
+        finish(self, &job, (self.retry, MAX_HIDDEN), once, run).map(Some)
+    }
+
+    /// Posts the job's receipt with `more`.
+    fn ask_for(&self, job: &Job, verb: &str, more: Option<(String, Value)>) -> Result<(), Error> {
+        let mut fields = vec![field("ackIds", Value::Array(vec![text(&job.receipt.lock())]))];
+        fields.extend(more);
+        self.post(&self.subscription, verb, &Value::Object(fields.into()), SOON).map(|_| ())
+    }
+
+    /// Posts one member and reads the object that comes back.
+    fn ask(&self, path: &str, verb: &str, asked: (String, Value), limit: Duration) -> Result<Value, Error> {
+        object(&self.post(path, verb, &Value::Object(vec![asked].into()), limit)?)
+    }
+
+    /// Posts `asked` to the topic or subscription at `path`.
+    fn post(&self, path: &str, verb: &str, asked: &Value, limit: Duration) -> Result<client::Response, Error> {
+        let request = self.place.request("POST", &format!("{path}:{verb}"))?;
+        let request = request.header("Content-Type", "application/json").map_err(Error::Connection)?.body(json::encode(asked).as_bytes());
+        self.place.send_with(&self.tokens, &request, limit, word)
+    }
+}
+
+impl Held for Queue {
+    fn delete(&self, job: &Job) -> Result<(), Error> {
+        Queue::delete(self, job)
+    }
+
+    fn give_back(&self, job: &Job, time: Duration) -> Result<Duration, Error> {
+        Queue::give_back(self, job, time).map(|()| time)
+    }
+}
+
+/// The one job in the answer, which has no list when there is none. The outer `None`: it cannot be read.
+fn read(answer: &Value) -> Option<Option<Job>> {
+    if answer.get("receivedMessages").is_none() {
+        return Some(None);
+    }
+    let Some(received) = only(answer, "receivedMessages")? else { return Some(None) };
+    let message = received.get("message")?;
+    let body = String::from_utf8(base64::decode(message.get("data")?.as_str()?)?).ok()?;
+    // Absent or 0 when the subscription does not count.
+    let tries = received.get("deliveryAttempt").and_then(|n| n.as_f64()).map_or(1, |n| (n as u32).max(1));
+    Some(Some(Job { id: message.get("messageId")?.as_str()?.to_string(), body, tries, receipt: received.get("ackId")?.as_str()?.into(), ends: None }))
+}
+
+/// `{"error": {"code": 404, "message": .., "status": "NOT_FOUND"}}`
+fn word(body: &str) -> Option<String> {
+    json::decode(body).ok()?.get("error")?.get("status")?.as_str().map(str::to_string)
+}

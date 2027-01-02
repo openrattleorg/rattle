@@ -53,7 +53,7 @@ Schéckt ouni Angscht all Problem oder Pull Request. Mir spären ni ee wéinst e
 
 - **Code:** d'Sprooch, de Compiler an d'Kärbibliothéiken an [`rattle/`](../../rattle/README.md); de Beweispréifer an [`antt/`](../../antt/README.md); de Stack fir Webapplikatiounen an [`stack/`](../../stack/README.md). Säin Crate-Verzeechnes weist, wat all Crate mécht a vu wat en ofhänkt.
 - **Dokumentatioun:** de [Guide vun der Sprooch](../../rattle/docs/GUIDE.md) läit an `rattle/docs/`. D'Wuerzel [`docs/`](../../docs/templates/project-yaml/README.md) enthält d'YAML-Formulairë vum Projet; [`stack/docs/`](../../stack/docs/README.md) ass d'Tool, dat d'API-Säiten erstellt.
-- **Stand:** fir ze gesinn, wat elo geet, fänkt mam [Crate-Verzeechnes](../../stack/README.md) oder der [Plattform-Ënnerstëtzung](../../README.md#platform-support) un. [PLAN](../../PLAN.yaml) sinn déi aktuell Ziler, [TODO](../../TODO.yaml) déi konkret oppen Aarbecht, an [ROADMAP](../../ROADMAP.yaml) lëscht d'Plattformziler op laang Siicht op.
+- **Stand:** fir ze gesinn, wat elo geet, fänkt mam [Crate-Verzeechnes](../../stack/README.md) oder der [Plattform-Ënnerstëtzung](../STATUS.md#platform-support) un. [PLAN](../../PLAN.yaml) sinn déi aktuell Ziler, [TODO](../../TODO.yaml) déi konkret oppen Aarbecht, an [ROADMAP](../../ROADMAP.yaml) lëscht d'Plattformziler op laang Siicht op.
 
 ## Probéiert et an zéng Minutten
 
@@ -1218,7 +1218,7 @@ Compiler, Driveren a Chips vum Hiersteller gi vertraut, net bewisen.
 | Mac | AnTT op Apple silicon bauen a cachen: [wéi](../../antt/docs/building-on-macos.md) | neen |
 | Beweiser a Beispiller | Nei gepréift Programmer an [Beispiller](../../rattle/examples) | jo |
 | Compiler a Bibliothéiken | Diagnostiken, Bibliothéiksfunktioune mat Kontrakter | jo |
-| Fuerschung | Déi [oppe Froen](../../README.md#open-questions) hei drënner | maacht fir d'éischt e Problem op |
+| Fuerschung | Déi [oppe Froen](../ABOUT.md#open-questions) hei drënner | maacht fir d'éischt e Problem op |
 
 Fänkt um Mac mat [AnTT](../../antt/docs/building-on-macos.md) un: et gëtt a manner wéi zéng Minutte gebaut. De ganze Rattle-Compiler gëtt op x86-64 Linux gebaut an dauert Stonnen; op engem Mac geet x86-64 Linux an enger virtueller Maschinn. D'Ziler si Linux, macOS, Windows, iOS, Android, de Web, ARM64, RISC-V a GPUs. Jiddferee vun hinnen huet e Suivi-Problem an der [Roadmap](../../ROADMAP.yaml).
 

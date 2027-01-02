@@ -1,0 +1,275 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use super::*;
+use crate::driver::Address;
+use crate::tests::first;
+use gpu_core::{Dim3, MatmulShape, MAX_BLOCK_THREADS};
+use std::sync::Mutex;
+
+/// Handle for the fake CUDA context.
+const CONTEXT: usize = 1;
+/// Handle returned by the fake module loader.
+const MODULE: usize = 2;
+/// Handle returned by the fake kernel lookup.
+const FUNCTION: usize = 3;
+/// Base address of the left input.
+const LEFT: Address = 0x1000;
+/// Base address of the right input.
+const RIGHT: Address = 0x2000;
+/// Base address of the output.
+const OUTPUT: Address = 0x3000;
+/// An unused fault slot with no matching call index.
+const NO_FAILURE: (usize, c_int) = (usize::MAX, 0);
+
+/// A driver call and its launch data, if any.
+#[derive(Debug, PartialEq, Eq)]
+enum Call {
+    Enter(usize),
+    Load,
+    Find(usize, String),
+    Launch(usize, Launch, usize, [u64; 5], usize),
+    Wait,
+}
+
+/// Holds the calls and injected errors for the single recording test.
+struct Trace {
+    calls: Vec<Call>,
+    failures: [(usize, c_int); 2],
+}
+
+/// Driver trace owned by the matrix launch test.
+static TRACE: Mutex<Trace> = Mutex::new(Trace { calls: Vec::new(), failures: [NO_FAILURE; 2] });
+
+/// Records a call and returns the configured status for its position.
+fn record(call: Call) -> c_int {
+    let mut trace = TRACE.lock().unwrap();
+    let index = trace.calls.len();
+    trace.calls.push(call);
+    trace.failures.iter().find(|&&(at, _)| at == index).map_or(0, |&(_, code)| code)
+}
+
+/// Checks and drains the driver trace.
+fn check_trace(expected: &[Call]) {
+    let calls = std::mem::take(&mut TRACE.lock().unwrap().calls);
+    assert_eq!(calls.as_slice(), expected);
+}
+
+/// Records which context the wrapper makes current.
+unsafe extern "system" fn enter(context: Handle) -> c_int {
+    record(Call::Enter(context as usize))
+}
+
+/// Checks that the wrapper loads the built-in matrix module and returns its handle.
+unsafe extern "system" fn load(
+    out: *mut Handle, ptx: *const c_void, _: u32, _: *mut c_int, _: *mut *mut c_void,
+) -> c_int {
+    // SAFETY: the load passes a C string and a writable module handle slot.
+    unsafe {
+        if !CStr::from_ptr(ptx.cast()).to_string_lossy().contains(".entry matmul(") {
+            return 218;
+        }
+        *out = MODULE as Handle;
+    }
+    record(Call::Load)
+}
+
+/// Records the requested entry and supplies its function handle.
+unsafe extern "system" fn find(out: *mut Handle, module: Handle, name: *const c_char) -> c_int {
+    // SAFETY: the lookup passes a C string and a writable function handle slot.
+    unsafe { *out = FUNCTION as Handle };
+    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+    record(Call::Find(module as usize, name))
+}
+
+/// Records the exact launch dimensions, pointers and scalar arguments.
+unsafe extern "system" fn launch(
+    function: Handle, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, shared_bytes: u32,
+    stream: Handle, parameters: *mut *mut c_void, extra: *mut *mut c_void,
+) -> c_int {
+    // SAFETY: Module::start checks the three u64 and two u32 slots against the PTX.
+    let arguments = unsafe {
+        let address = |at| u64::from_le((*parameters.add(at)).cast::<u64>().read_unaligned());
+        let extent = |at| u64::from(u32::from_le((*parameters.add(at)).cast::<u32>().read_unaligned()));
+        [address(0), address(1), address(2), extent(3), extent(4)]
+    };
+    let shape = Launch { grid: Dim3 { x: gx, y: gy, z: gz }, block: Dim3 { x: bx, y: by, z: bz }, shared_bytes };
+    record(Call::Launch(function as usize, shape, stream as usize, arguments, extra as usize))
+}
+
+/// Records the wait after a launch attempt.
+unsafe extern "system" fn wait() -> c_int {
+    record(Call::Wait)
+}
+
+/// Prepares a typed device buffer whose address is used only in recorded calls.
+fn fake_buffer(gpu: &Gpu, length: usize, address: Address) -> Buffer<'_, f32> {
+    let mut buffer = gpu.buffer(length).unwrap();
+    buffer.address = address;
+    buffer
+}
+
+/// Exercises the checked call without a GPU.
+#[test]
+fn matrix_product_checks_launch_and_wait() {
+    let mut api = Api::stub();
+    api.context_set_current = enter;
+    api.module_load = load;
+    api.module_get_function = find;
+    api.launch = launch;
+    api.context_synchronize = wait;
+    let gpu = Gpu { api, device: 0, context: CONTEXT as Handle };
+    let source = Gpu { api: Api::stub(), device: 0, context: gpu.context };
+    let other = Gpu { api: Api::stub(), device: 1, context: 4usize as Handle };
+
+    let matmul = gpu.matmul3().unwrap();
+    check_trace(&[Call::Enter(CONTEXT), Call::Load]);
+
+    let shape = MatmulShape::new(2, 4).unwrap();
+    let mut left = fake_buffer(&source, 6, LEFT);
+    let mut right = fake_buffer(&source, 12, RIGHT);
+    let mut output = fake_buffer(&source, 8, OUTPUT);
+    let foreign_left = fake_buffer(&other, 6, LEFT);
+    let foreign_right = fake_buffer(&other, 12, RIGHT);
+    let mut foreign_output = fake_buffer(&other, 8, OUTPUT);
+    for result in [
+        matmul.multiply(&shape, &foreign_left, &right, &mut output),
+        matmul.multiply(&shape, &left, &foreign_right, &mut output),
+        matmul.multiply(&shape, &left, &right, &mut foreign_output),
+    ] {
+        assert!(matches!(result, Err(Error::WrongContext)));
+    }
+
+    let empty = source.buffer::<f32>(0).unwrap();
+    let mut empty_output = source.buffer::<f32>(0).unwrap();
+    for (rows, columns, a, b) in [(0, 0, &empty, &empty), (0, 4, &empty, &right), (2, 0, &left, &empty)] {
+        matmul.multiply(&MatmulShape::new(rows, columns).unwrap(), a, b, &mut empty_output).unwrap();
+    }
+    let empty_shape = MatmulShape::new(0, 4).unwrap();
+    let foreign_empty = other.buffer::<f32>(0).unwrap();
+    assert!(matches!(
+        matmul.multiply(&empty_shape, &foreign_empty, &right, &mut empty_output), Err(Error::WrongContext),
+    ));
+    assert!(matches!(
+        matmul.multiply(&empty_shape, &empty, &empty, &mut empty_output),
+        Err(Error::Lengths { buffer: 0, slice: 12 }),
+    ));
+
+    for (result, expected) in [
+        (matmul.multiply(&shape, &empty, &right, &mut output), 6),
+        (matmul.multiply(&shape, &left, &empty, &mut output), 12),
+        (matmul.multiply(&shape, &left, &right, &mut empty_output), 8),
+    ] {
+        assert!(matches!(result, Err(Error::Lengths { buffer: 0, slice }) if slice == expected));
+    }
+
+    if usize::BITS >= 64 {
+        let large = u32::MAX as usize / 3 + 1;
+        for (rows, columns) in [(large, 1), (1, large), (1 << 22, 1024)] {
+            let shape = MatmulShape::new(rows, columns).unwrap();
+            assert!(matches!(matmul.multiply(&shape, &left, &right, &mut output), Err(Error::TooLarge)));
+        }
+    }
+
+    let wide = MAX_BLOCK_THREADS as usize + 1;
+    let wide_shape = MatmulShape::new(2, wide).unwrap();
+    let wide_right = fake_buffer(&source, 3 * wide, RIGHT);
+    let mut wide_output = fake_buffer(&source, 2 * wide, OUTPUT);
+    assert!(matches!(
+        matmul.multiply(&wide_shape, &left, &wide_right, &mut wide_output),
+        Err(Error::Launch(LaunchError::BlockTooLarge)),
+    ));
+
+    for address in [LEFT + 4, RIGHT - 4] {
+        output.address = address;
+        assert!(matches!(matmul.multiply(&shape, &left, &right, &mut output), Err(Error::OverlappingBuffers)));
+    }
+    output.address = OUTPUT;
+    for (a, b, c) in [(LEFT + 1, RIGHT, OUTPUT), (LEFT, RIGHT + 2, OUTPUT), (LEFT, RIGHT, OUTPUT + 3)] {
+        left.address = a;
+        right.address = b;
+        output.address = c;
+        assert!(matches!(matmul.multiply(&shape, &left, &right, &mut output), Err(Error::MisalignedBuffer)));
+    }
+    let near_end = u64::MAX - 3;
+    for (a, b, c) in [(near_end, RIGHT, OUTPUT), (LEFT, near_end, OUTPUT), (LEFT, RIGHT, near_end)] {
+        left.address = a;
+        right.address = b;
+        output.address = c;
+        assert!(matches!(matmul.multiply(&shape, &left, &right, &mut output), Err(Error::TooLarge)));
+    }
+    check_trace(&[]);
+
+    left.address = LEFT;
+    let square = MatmulShape::new(2, 2).unwrap();
+    let mut square_output = fake_buffer(&source, 4, LEFT + 24);
+    matmul.multiply(&square, &left, &left, &mut square_output).unwrap();
+    check_trace(&[
+        Call::Enter(CONTEXT), Call::Find(MODULE, String::from("matmul")),
+        Call::Launch(
+            FUNCTION, Launch { grid: Dim3::line(2), block: Dim3::line(2), shared_bytes: 0 },
+            0, [LEFT, LEFT, LEFT + 24, 2, 2], 0,
+        ),
+        Call::Enter(CONTEXT), Call::Wait,
+    ]);
+
+    right.address = RIGHT;
+    output.address = OUTPUT;
+    let calls = [
+        Call::Enter(CONTEXT), Call::Find(MODULE, String::from("matmul")),
+        Call::Launch(
+            FUNCTION, Launch { grid: Dim3::line(2), block: Dim3::line(4), shared_bytes: 0 },
+            0, [LEFT, RIGHT, OUTPUT, 2, 4], 0,
+        ),
+        Call::Enter(CONTEXT), Call::Wait,
+    ];
+    matmul.multiply(&shape, &left, &right, &mut output).unwrap();
+    check_trace(&calls);
+
+    for (at, expected_call) in [(0, "cuCtxSetCurrent"), (1, "cuModuleGetFunction"), (2, "cuLaunchKernel")] {
+        TRACE.lock().unwrap().failures = [(at, 701), (at + 2, 719)];
+        let failed = matmul.multiply(&shape, &left, &right, &mut output);
+        assert!(matches!(failed, Err(Error::Driver { call, code: 701 }) if call == expected_call));
+        let recorded = std::mem::take(&mut TRACE.lock().unwrap().calls);
+        assert_eq!(&recorded[..=at], &calls[..=at]);
+        assert_eq!(&recorded[at + 1..], &calls[3..]);
+    }
+    TRACE.lock().unwrap().failures = [(4, 719), NO_FAILURE];
+    let failed = matmul.multiply(&shape, &left, &right, &mut output);
+    assert!(matches!(failed, Err(Error::Driver { call: "cuCtxSynchronize", code: 719 })));
+    check_trace(&calls);
+
+    TRACE.lock().unwrap().failures = [(3, 201), NO_FAILURE];
+    let failed = matmul.multiply(&shape, &left, &right, &mut output);
+    assert!(matches!(failed, Err(Error::Driver { call: "cuCtxSetCurrent", code: 201 })));
+    check_trace(&calls[..4]);
+}
+
+/// Compares every output against a CPU dot product in the kernel's FP32 order.
+#[test]
+fn matrix_product_matches_the_cpu() {
+    let Some(gpu) = first() else { return };
+    let matmul = gpu.matmul3().unwrap();
+    for (rows, columns) in [(2, 4), (4, 2), (2, MAX_BLOCK_THREADS as usize)] {
+        let shape = MatmulShape::new(rows, columns).unwrap();
+        let left: Vec<f32> = (0..3 * rows).map(|i| (i % 11) as f32 - 4.0).collect();
+        let right: Vec<f32> = (0..3 * columns).map(|i| (i % 13) as f32 - 3.0).collect();
+        let a = gpu.buffer_from(&left).unwrap();
+        let b = gpu.buffer_from(&right).unwrap();
+        let mut c = gpu.buffer_from(&vec![999.0f32; rows * columns]).unwrap();
+        matmul.multiply(&shape, &a, &b, &mut c).unwrap();
+
+        let mut output = vec![0.0f32; rows * columns];
+        c.read(&mut output).unwrap();
+        for row in 0..rows {
+            for column in 0..columns {
+                let first = left[3 * row] * right[column];
+                let second = left[3 * row + 1] * right[columns + column];
+                let third = left[3 * row + 2] * right[2 * columns + column];
+                assert_eq!(output[row * columns + column], (first + second) + third, "cell ({row}, {column})");
+            }
+        }
+    }
+}

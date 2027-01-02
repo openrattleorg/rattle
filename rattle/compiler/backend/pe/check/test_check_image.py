@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Gives check_image.py small images, made here: the reader takes a sound one, and its work is bounded by the file's size."""
+"""Gives the compiled check_image binary (check_image.rt) small images, made here: the reader takes a sound one, and its work is bounded by the file's size.
+
+Set CHECK_IMAGE to the compiled binary (from `bazel build //compiler/backend/pe/check:check_image` or `check.sh`)."""
 
 import hashlib
+import os
 import struct
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-READER = Path(__file__).resolve().parent / "check_image.py"
+def reader_path():
+    binary = os.environ.get("CHECK_IMAGE")
+    if not binary:
+        raise RuntimeError(
+            "set CHECK_IMAGE to the compiled check_image binary "
+            "(built from check_image.rt via check.sh or //compiler/backend/pe/check:check_image)"
+        )
+    return binary
 
 
 def image(names=("one",), dlls=1, pointers=0, directory=None):
@@ -86,7 +95,7 @@ class CheckImage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "image.exe"
             path.write_bytes(data)
-            return subprocess.run([sys.executable, "-I", str(READER), str(path)], capture_output=True, text=True, timeout=60)
+            return subprocess.run([reader_path(), str(path)], capture_output=True, text=True, timeout=60)
 
     def test_a_sound_image_is_taken(self):
         done = self.read(image(names=("one", "two"), dlls=1, pointers=600))

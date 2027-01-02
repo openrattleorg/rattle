@@ -70,3 +70,112 @@ fn beside<A: ?Sized, B>(_first: &A, _value: B, _borrowed: &B) {}
 fn no_stand_in_for_a_size(text: &str) { beside(text, text, text) }
 
 fn a_unique_slice_lends(bytes: &mut [u8]) -> usize { around(bytes, 0u8, bytes) + bytes.len() }
+
+trait Own { fn own(&self) -> u8; }
+
+impl Own for str { fn own(&self) -> u8 { 1 } }
+
+impl Own for [u8] { fn own(&self) -> u8 { 1 } }
+
+impl<T: ?Sized + Own> Own for &T { fn own(&self) -> u8 { 2 } }
+
+impl<T: ?Sized + Own> Own for alloc::boxed::Box<T> { fn own(&self) -> u8 { 3 } }
+
+fn reaches_the_str(text: &str) -> u8 { text.own() }
+
+fn reaches_the_slice(bytes: &[u8]) -> u8 { bytes.own() }
+
+// Unresolved
+fn passes_the_impl_for_a_reference(text: &&str) -> u8 { text.own() }
+
+// Unresolved
+fn passes_the_impl_for_a_boxed_str(text: alloc::boxed::Box<str>) -> u8 { text.own() }
+
+// Unresolved
+fn passes_the_impl_for_a_boxed_slice(bytes: &alloc::boxed::Box<[u8]>) -> u8 { bytes.own() }
+
+// Unresolved
+fn passes_the_impl_for_a_boxed_dyn(own: alloc::boxed::Box<dyn Own>) -> u8 { own.own() }
+
+fn reaches_the_dyn(own: &dyn Own) -> u8 { own.own() }
+
+trait Held { fn held(&self) -> u8; }
+
+impl Held for u8 { fn held(&self) -> u8 { 1 } }
+
+trait Holder { fn held(&self) -> u8; }
+
+impl<T: ?Sized + Held> Holder for alloc::boxed::Box<T> { fn held(&self) -> u8 { 2 } }
+
+// Unresolved
+fn passes_another_traits_impl_for_a_box(held: alloc::boxed::Box<dyn Held>) -> u8 { held.held() }
+
+// These impls only pass the call on, so it may go past them.
+trait Passed {
+    fn passed(&self, first: u8, second: u8) -> u8;
+}
+
+impl Passed for str {
+    fn passed(&self, first: u8, _second: u8) -> u8 { first }
+}
+
+impl Passed for u8 {
+    fn passed(&self, first: u8, _second: u8) -> u8 { first }
+}
+
+impl<T: ?Sized + Passed> Passed for &T {
+    fn passed(&self, first: u8, second: u8) -> u8 { (**self).passed(first, second) }
+}
+
+impl<T: ?Sized + Passed> Passed for alloc::boxed::Box<T> {
+    fn passed(&self, first: u8, second: u8) -> u8 { (**self).passed(first, second) }
+}
+
+fn goes_past_to_the_str(text: &&str) -> u8 { text.passed(1, 2) }
+
+fn goes_past_a_box_of_str(text: alloc::boxed::Box<str>) -> u8 { text.passed(1, 2) }
+
+fn goes_past_a_borrowed_box(text: &alloc::boxed::Box<str>) -> u8 { text.passed(1, 2) }
+
+fn goes_past_a_boxed_dyn(it: alloc::boxed::Box<dyn Passed>) -> u8 { it.passed(1, 2) }
+
+trait Reset { fn put_back(&mut self); }
+
+impl Reset for u8 { fn put_back(&mut self) { *self = 0; } }
+
+impl<T: ?Sized + Reset> Reset for alloc::boxed::Box<T> { fn put_back(&mut self) { (**self).put_back(); } }
+
+fn goes_past_with_a_unique_receiver(mut it: alloc::boxed::Box<dyn Reset>) { it.put_back() }
+
+trait Changed {
+    fn swapped(&self, first: u8, second: u8) -> u8;
+    fn added(&self) -> u8;
+    fn defaulted(&self) -> u8 { 2 }
+    fn len(&self) -> usize;
+}
+
+impl Changed for str {
+    fn swapped(&self, first: u8, _second: u8) -> u8 { first }
+    fn added(&self) -> u8 { 1 }
+    fn defaulted(&self) -> u8 { 1 }
+    fn len(&self) -> usize { 1 }
+}
+
+impl<T: ?Sized + Changed> Changed for alloc::boxed::Box<T> {
+    fn swapped(&self, first: u8, second: u8) -> u8 { (**self).swapped(second, first) }
+    fn added(&self) -> u8 { (**self).added() + 1 }
+    fn len(&self) -> usize { (**self).len() }
+}
+
+// Unresolved
+fn passes_an_impl_that_swaps(text: alloc::boxed::Box<str>) -> u8 { text.swapped(1, 2) }
+
+// Unresolved
+fn passes_an_impl_that_adds(text: alloc::boxed::Box<str>) -> u8 { text.added() }
+
+// Unresolved
+fn passes_a_default_method(text: alloc::boxed::Box<str>) -> u8 { text.defaulted() }
+
+// The impl passes it on to the trait's method, and going past it finds the str's own.
+// Unresolved
+fn passes_to_another_method(text: alloc::boxed::Box<str>) -> usize { text.len() }

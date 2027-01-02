@@ -44,9 +44,9 @@ fn no_name_can_run_argument_text_as_code() {
 #[test]
 fn a_call_runs_on_its_owner_with_json_arguments() {
     let snippet = call_snippet("document.getElementById", &[Value::String("x".into())]).unwrap();
-    assert_eq!(snippet, "const owner = globalThis.document;\nreturn await owner[\"getElementById\"](...[\"x\"]);");
+    assert_eq!(snippet, "const owner = globalThis.document;\nreturn await owner[\"getElementById\"](...JSON.parse(\"[\\\"x\\\"]\"));");
     let snippet = call_snippet("fetch", &[]).unwrap();
-    assert_eq!(snippet, "const owner = globalThis;\nreturn await owner[\"fetch\"](...[]);");
+    assert_eq!(snippet, "const owner = globalThis;\nreturn await owner[\"fetch\"](...JSON.parse(\"[]\"));");
 }
 
 #[test]
@@ -55,9 +55,11 @@ fn no_argument_can_add_code_to_a_snippet() {
     let args = [Value::String(hostile.into())];
     let snippet = call_snippet("page.f", &args).unwrap();
     // Everything after the spread is exactly the JSON of the arguments, and
-    // that JSON decodes back to the same text: JavaScript reads it as data.
-    let json = snippet.strip_prefix("const owner = globalThis.page;\nreturn await owner[\"f\"](...").unwrap().strip_suffix(");").unwrap();
-    assert_eq!(json::decode(json).unwrap(), Value::Array(args.to_vec()));
+    // that JSON decodes back to the same text: JavaScript reads it as data,
+    // a `__proto__` key too, since `JSON.parse` reads it and not the source.
+    let json = snippet.strip_prefix("const owner = globalThis.page;\nreturn await owner[\"f\"](...JSON.parse(").unwrap().strip_suffix("));").unwrap();
+    let text = json::decode(json).unwrap();
+    assert_eq!(json::decode(text.as_str().unwrap()).unwrap(), Value::Array(args.to_vec()));
     assert!(!json.contains('\n'), "{json}");
     let snippet = fetch_snippet(hostile, hostile, Some(hostile));
     let first = snippet.split('\n').next().unwrap();

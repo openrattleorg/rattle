@@ -43,7 +43,7 @@ pub mod resp;
 pub mod reuse;
 pub mod subscribe;
 
-pub use collections::Scan;
+pub use collections::{Scan, Ttl};
 pub use error::Error;
 pub use pool::{Pool, PoolError, PooledConnection, Stats};
 pub use resp::{Limits, Parser, Value};

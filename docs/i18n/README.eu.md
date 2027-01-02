@@ -53,7 +53,7 @@ Ez izan zalantzarik edozein issue edo pull request bidaltzeko. Ez dugu inor blok
 
 - **Kodea:** lengoaia, konpiladorea eta liburutegi estandarra [`rattle/`](../../rattle/README.md)-n daude; froga-egiaztatzailea [`antt/`](../../antt/README.md)-n; web aplikazioen pila [`stack/`](../../stack/README.md)-n. Haren crate-indizeak erakusten du crate bakoitzak zer egiten duen eta zeren mende dagoen.
 - **Dokumentuak:** [lengoaiaren gida](../../rattle/docs/GUIDE.md) `rattle/docs/`-n dago. Erroko [`docs/`](../../docs/templates/project-yaml/README.md)-k proiektuaren YAML txantiloiak gordetzen ditu; [`stack/docs/`](../../stack/docs/README.md) API orriak sortzen dituen tresna da.
-- **Egoera:** hasi [crate-indizetik](../../stack/README.md) edo [plataforma-euskarritik](../../README.md#platform-support) orain zer dabilen ikusteko. [PLAN](../../PLAN.yaml)-ek uneko helburuak zerrendatzen ditu, [TODO](../../TODO.yaml)-k zeregin ireki zehatzak, eta [ROADMAP](../../ROADMAP.yaml)-ek epe luzeko plataforma-helburuak.
+- **Egoera:** hasi [crate-indizetik](../../stack/README.md) edo [plataforma-euskarritik](../STATUS.md#platform-support) orain zer dabilen ikusteko. [PLAN](../../PLAN.yaml)-ek uneko helburuak zerrendatzen ditu, [TODO](../../TODO.yaml)-k zeregin ireki zehatzak, eta [ROADMAP](../../ROADMAP.yaml)-ek epe luzeko plataforma-helburuak.
 
 ## Probatu hamar minututan
 
@@ -1218,7 +1218,7 @@ Egilearen konpiladorea, kontrolatzailea eta txipa fidagarritzat jotzen dira, ez 
 | Mac | AnTT eraiki eta cachean gorde Apple silicon-en: [nola](../../antt/docs/building-on-macos.md) | Ez |
 | Frogak eta adibideak | Egiaztatutako programa berriak [adibideetan](../../rattle/examples) | Bai |
 | Konpiladorea eta liburutegia | Diagnostikoak, kontratudun liburutegi-funtzioak | Bai |
-| Ikerketa | Beheko [galdera irekiak](../../README.md#open-questions) | Lehenik ireki issue bat |
+| Ikerketa | Beheko [galdera irekiak](../ABOUT.md#open-questions) | Lehenik ireki issue bat |
 
 Mac batean, hasi [AnTT](../../antt/docs/building-on-macos.md)-rekin: hamar minutu baino gutxiagoan eraikitzen da. Rattle konpiladore osoa x86-64 Linux-en eraikitzen da eta orduak behar ditu; Mac batean x86-64 Linux VM bat nahikoa da. Helburua Linux, macOS, Windows, iOS, Android, weba, ARM64, RISC-V eta GPU da. [Bide-orriak](../../ROADMAP.yaml) jarraipen-issue bat du bakoitzerako.
 

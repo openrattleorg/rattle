@@ -53,7 +53,7 @@ Open Rattle ແມ່ນ community fork ໂອເພນຊອດຂອງ Rattle
 
 - **ໂຄ້ດ:** [`rattle/`](../../rattle/README.md) ມີພາສາ, compiler ແລະ standard library; [`antt/`](../../antt/README.md) ແມ່ນ proof checker; [`stack/`](../../stack/README.md) ແມ່ນ web application stack. crate index ຂອງມັນສະແດງວ່າແຕ່ລະ crate ເຮັດຫຍັງ ແລະ ຂຶ້ນກັບຫຍັງ.
 - **ເອກະສານ:** [ຄູ່ມືພາສາ](../../rattle/docs/GUIDE.md) ຢູ່ພາຍໃຕ້ `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ຢູ່ root ມີ template YAML ຂອງໂຄງການ; [`stack/docs/`](../../stack/docs/README.md) ແມ່ນເຄື່ອງມືສ້າງໜ້າ API.
-- **ສະຖານະ:** ເລີ່ມຈາກ [crate index](../../stack/README.md) ຫຼື [ການຮອງຮັບ platform](../../README.md#platform-support) ສຳລັບສິ່ງທີ່ໃຊ້ໄດ້ດຽວນີ້. [PLAN](../../PLAN.yaml) ລາຍເປົ້າໝາຍປັດຈຸບັນ, [TODO](../../TODO.yaml) ລາຍວຽກສະເພາະທີ່ເປີດຢູ່, ແລະ [ROADMAP](../../ROADMAP.yaml) ວາງເປົ້າໝາຍ platform ໄລຍະຍາວ.
+- **ສະຖານະ:** ເລີ່ມຈາກ [crate index](../../stack/README.md) ຫຼື [ການຮອງຮັບ platform](../STATUS.md#platform-support) ສຳລັບສິ່ງທີ່ໃຊ້ໄດ້ດຽວນີ້. [PLAN](../../PLAN.yaml) ລາຍເປົ້າໝາຍປັດຈຸບັນ, [TODO](../../TODO.yaml) ລາຍວຽກສະເພາະທີ່ເປີດຢູ່, ແລະ [ROADMAP](../../ROADMAP.yaml) ວາງເປົ້າໝາຍ platform ໄລຍະຍາວ.
 
 ## ລອງໃນສິບນາທີ
 
@@ -1218,7 +1218,7 @@ compiler, driver ແລະ chip ຂອງຜູ້ຜະລິດຖືກເຊ
 | Mac | AnTT build ແລະ cache ໃນ Apple silicon: [ວິທີ](../../antt/docs/building-on-macos.md) | ບໍ່ |
 | ຂໍ້ພິສູດ ແລະ ຕົວຢ່າງ | ໂປຣແກຣມໃໝ່ທີ່ຢືນຢັນແລ້ວໃນ [ຕົວຢ່າງ](../../rattle/examples) | ແມ່ນ |
 | Compiler ແລະ library | Diagnostic, function library ທີ່ມີ contract | ແມ່ນ |
-| ວິໄຈ | [ຄຳຖາມທີ່ເປີດຢູ່](../../README.md#open-questions) ຂ້າງລຸ່ມ | ເປີດ issue ກ່ອນ |
+| ວິໄຈ | [ຄຳຖາມທີ່ເປີດຢູ່](../ABOUT.md#open-questions) ຂ້າງລຸ່ມ | ເປີດ issue ກ່ອນ |
 
 ໃນ Mac, ເລີ່ມຈາກ [AnTT](../../antt/docs/building-on-macos.md): ມັນ build ໃນປະມານສິບນາທີ. compiler Rattle ເຕັມ build ໃນ x86-64 Linux ແລະ ໃຊ້ເວລາຫຼາຍຊົ່ວໂມງ; ໃນ Mac VM x86-64 Linux ໃຊ້ໄດ້. ເປົ້າໝາຍແມ່ນ Linux, macOS, Windows, iOS, Android, ເວັບ, ARM64, RISC-V ແລະ GPU. [ແຜນທີ່ທາງ](../../ROADMAP.yaml) ມີ tracking issue ສຳລັບແຕ່ລະອັນ.
 

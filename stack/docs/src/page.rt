@@ -45,12 +45,18 @@ fn code_span(here: &str) -> Option<(String, usize)> {
     Some((format!("<code>{}</code>", escape(&inside[..end])), end + 2))
 }
 
-/// Where the bracket that opens `here` closes. Brackets in a code span do
+/// How many characters of a link's label, and of its target, are looked through for the bracket that
+/// closes it. Without an end to the search, a text of a million `[` would be read a million times to its
+/// end.
+const MAX_LABEL: usize = 300;
+const MAX_TARGET: usize = 1000;
+
+/// Where the bracket that opens `here` closes, within `most` characters. Brackets in a code span do
 /// not count.
-fn closing(here: &str, open: char, close: char) -> Option<usize> {
+fn closing(here: &str, open: char, close: char, most: usize) -> Option<usize> {
     let mut depth = 0;
     let mut in_code = false;
-    for (i, c) in here.char_indices() {
+    for (i, c) in here.char_indices().take(most) {
         match c {
             '`' => in_code = !in_code,
             _ if in_code => {}
@@ -74,14 +80,14 @@ fn web(target: &str) -> Option<&str> {
 /// `[text](path)`, `[text][path]` or `[text](https://...)`. `None` when it
 /// leads nowhere.
 fn link(here: &str, place: &Place) -> Option<(String, usize)> {
-    let end = closing(here, '[', ']')?;
+    let end = closing(here, '[', ']', MAX_LABEL)?;
     let label = &here[1..end];
     let after = &here[end + 1..];
     let (shown, target, length) = if after.starts_with('(') {
-        let close = closing(after, '(', ')')?;
+        let close = closing(after, '(', ')', MAX_TARGET)?;
         (label, &after[1..close], end + 1 + close + 1)
     } else if after.starts_with('[') {
-        let close = closing(after, '[', ']')?;
+        let close = closing(after, '[', ']', MAX_LABEL)?;
         (label, &after[1..close], end + 1 + close + 1)
     } else {
         (label, label, end + 1)

@@ -1,0 +1,71 @@
+#![dialect(Rust)]
+
+//! Run only against a disposable loopback server. The fixture directory
+//! contains the port and password (no trailing newlines), the server's
+//! CA in ca.der and an unrelated CA in other.der. The rattle_test user
+//! needs only CREATE TEMPORARY TABLES on the rattle_test database.
+
+use crate::{Config, Connection, Error, Value};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[test]
+#[ignore = "requires an isolated MySQL 8 instance and RATTLE_MYSQL_TEST_DIR"]
+fn real_mysql_over_verified_tls() {
+    let dir = PathBuf::from(std::env::var("RATTLE_MYSQL_TEST_DIR").unwrap());
+    let mut config = Config {
+        host: "127.0.0.1".into(),
+        port: fs::read_to_string(dir.join("port")).unwrap().parse().unwrap(),
+        user: "rattle_test".into(),
+        password: fs::read_to_string(dir.join("password")).unwrap(),
+        database: Some("rattle_test".into()),
+        tls_roots: Some(vec![fs::read(dir.join("ca.der")).unwrap()]),
+        timeout: Duration::from_secs(10),
+    };
+    let mut db = Connection::connect(&config).unwrap();
+    let tls = db.query("SHOW SESSION STATUS LIKE 'Ssl_cipher'").unwrap();
+    assert!(matches!(&tls.rows[0][1], Value::Text(cipher) if !cipher.is_empty()));
+
+    db.query("CREATE TEMPORARY TABLE rattle_rows (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        n BIGINT, u BIGINT UNSIGNED, f DOUBLE, s VARCHAR(80), b VARBINARY(80), z INT
+    ) ENGINE=InnoDB").unwrap();
+    let values = vec![
+        Value::Int(-17), Value::UInt(u64::MAX), Value::Float(1.25),
+        Value::Text("雪'?\0".into()), Value::Bytes(vec![0, 255, 42]), Value::Null,
+    ];
+    let insert = "INSERT INTO rattle_rows (n,u,f,s,b,z) VALUES (?,?,?,?,?,?)";
+    db.begin().unwrap();
+    let result = db.execute(insert, &values).unwrap();
+    assert_eq!(result.affected_rows, 1);
+    assert_eq!(result.last_insert_id, 1);
+    db.commit().unwrap();
+    assert!(!db.in_transaction());
+
+    db.begin().unwrap();
+    db.execute(insert, &values).unwrap();
+    db.rollback().unwrap();
+    assert!(!db.in_transaction());
+    assert!(matches!(db.query("SELECT missing"), Err(Error::Server { code: 1054, .. })));
+    let text = db.query("SELECT n,u,f,s,b,z FROM rattle_rows").unwrap();
+    assert_eq!(text.rows, vec![values]);
+    let binary = db.execute("SELECT n,u,f,s,b,z FROM rattle_rows WHERE id = ?", &[Value::UInt(1)]).unwrap();
+    assert_eq!(binary.rows, text.rows);
+    // The failed statement can start a transaction without returning status.
+    db.query("SET autocommit=0").unwrap();
+    assert!(matches!(db.query("INSERT INTO rattle_rows(id) VALUES(1)"), Err(Error::Server { code: 1062, .. })));
+    db.rollback().unwrap();
+    db.query("SET autocommit=1").unwrap();
+    db.query("DROP TEMPORARY TABLE rattle_rows").unwrap();
+    db.close().unwrap();
+
+    config.tls_roots = Some(vec![fs::read(dir.join("other.der")).unwrap()]);
+    match Connection::connect(&config) {
+        Err(Error::Tls(tls::stream::Error::Failed(failure))) => {
+            assert_eq!(failure.alert.description, tls::AlertDescription::UnknownCa);
+            assert!(!failure.from_peer);
+        }
+        _ => panic!("expected the client to reject the untrusted server certificate"),
+    }
+}

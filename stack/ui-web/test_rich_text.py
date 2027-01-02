@@ -284,6 +284,49 @@ def integration(chrome, url):
     print("rich text: app event forwarding, cancellation and caret scrolling passed")
 
 
+PASTE_HTML = """window.pasteHtml = (html, plain) => {
+    const data = new DataTransfer();
+    data.setData('text/html', html);
+    data.setData('text/plain', plain);
+    const event = new ClipboardEvent('paste', {clipboardData:data, cancelable:true});
+    // Firefox can drop the entries from a synthetic event's clipboardData.
+    if (event.clipboardData?.getData('text/html') !== html || event.clipboardData?.getData('text/plain') !== plain) {
+        Object.defineProperty(event, 'clipboardData', {value: data});
+    }
+    target.dispatchEvent(event);
+    return target.textContent;
+};
+"""
+
+
+def hostile_paste(chrome, before, paint=lambda: None):
+    """No script, handler or address that runs code gets from pasted HTML into the editor, which holds `before`."""
+    chrome.evaluate("""window.hostile = [];
+        pasteHtml(`<b onclick="hostile.push('click')">Bold</b><script>hostile.push('script')</script>`
+            + `<img src="data:image/png,no" onerror="hostile.push('image')">`
+            + `<svg onload="hostile.push('svg')"></svg><iframe srcdoc="<script>parent.hostile.push('frame')</script>"></iframe>`
+            + `<a href="java&#115;cript:hostile.push('link')">Script</a>`
+            + `<a href="https://example.org/" onmouseover="hostile.push('hover')">Web</a>`, 'Fallback')""")
+    paint()
+    check(chrome, """(async () => {
+        // An image that the page makes itself has failed by now, so a pasted one would have too.
+        await new Promise(resolve => {
+            const image = new Image();
+            image.onerror = resolve;
+            image.src = 'data:image/png,no';
+        });
+        target.querySelector('strong').click();
+        const all = Array.from(target.querySelectorAll('*'));
+        return [target.textContent, target.querySelector('strong').textContent,
+            all.filter(node => ['script', 'img', 'svg', 'iframe'].includes(node.localName)).length,
+            all.flatMap(node => node.getAttributeNames()).filter(name => name.startsWith('on')),
+            Array.from(target.querySelectorAll('a'), link => [link.textContent, link.getAttribute('href')]), hostile];
+    })()""", ["BoldScriptWeb" + before, "Bold", 0, [], [["Web", "https://example.org/"]], []])
+    key(chrome, "z", "KeyZ", modifiers=2, command="Undo")
+    paint()
+    check(chrome, "target.textContent", before)
+
+
 def transfers(chrome, url):
     chrome.page("Page.navigate", {"url": url})
     chrome.wait("document.querySelector('#second > div')?.textContent", "Other editor", "transfer editor ready")
@@ -303,18 +346,7 @@ def transfers(chrome, url):
     check(chrome, "[target.textContent, target.querySelector('strong')?.textContent]", ["RichOther editor", "Rich"])
     key(chrome, "z", "KeyZ", modifiers=2, command="Undo")
     check(chrome, "target.textContent", "Other editor")
-    check(chrome, """window.pasteHtml = (html, plain) => {
-        const data = new DataTransfer();
-        data.setData('text/html', html);
-        data.setData('text/plain', plain);
-        const event = new ClipboardEvent('paste', {clipboardData:data, cancelable:true});
-        // Firefox can drop the entries from a synthetic event's clipboardData.
-        if (event.clipboardData?.getData('text/html') !== html || event.clipboardData?.getData('text/plain') !== plain) {
-            Object.defineProperty(event, 'clipboardData', {value: data});
-        }
-        target.dispatchEvent(event);
-        return target.textContent;
-    }; pasteHtml('', 'Fallback')""", "FallbackOther editor")
+    check(chrome, PASTE_HTML + "pasteHtml('', 'Fallback')", "FallbackOther editor")
     key(chrome, "z", "KeyZ", modifiers=2, command="Undo")
 
     check(chrome, "pasteHtml('<svg><text>drawing</text></svg>', 'Drawing')", "DrawingOther editor")
@@ -329,6 +361,8 @@ def transfers(chrome, url):
         }})()""", ["ol", "", ""])
         key(chrome, "z", "KeyZ", modifiers=2, command="Undo")
     check(chrome, "getSelection().collapse(target.firstChild.firstChild, 0); target.textContent", "Other editor")
+
+    hostile_paste(chrome, "Other editor")
 
     # Use the actual Rust limit and a multibyte comment to check UTF-8 bytes.
     check(chrome, """(() => {
@@ -783,6 +817,9 @@ def check_native(chrome, driver, url):
     assert pump_native(chrome, driver, history), "Undo did not paint a native edit"
     check(chrome, "surface.textContent", "")
 
+    chrome.evaluate("window.target = surface;" + PASTE_HTML)
+    hostile_paste(chrome, "", lambda: pump_native(chrome, driver, history))
+
     check(chrome, """(async () => {
         const html = new Blob(['<strong>Rich</strong>'], {type: 'text/html'});
         const plain = new Blob(['Fallback'], {type: 'text/plain'});
@@ -804,7 +841,7 @@ def check_native(chrome, driver, url):
     key(chrome, "x", "KeyX", text="x")
     assert "type" in pump_native(chrome, driver, history), "Typing after composition did not paint a native edit"
     check(chrome, "surface.textContent", "Richéx")
-    print("Native rich text in Chrome: typing, undo, trusted HTML paste and composition passed")
+    print("Native rich text in Chrome: typing, undo, hostile and trusted HTML paste and composition passed")
 
 
 def run_native(work):

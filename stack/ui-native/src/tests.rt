@@ -5,6 +5,8 @@
 
 use super::*;
 
+mod grid;
+
 fn node(tag: &str, css: &str, children: Vec<Element>) -> Element {
     Element::node(Node::new(tag).unwrap().attr("style", css).unwrap().with_children(children).unwrap())
 }
@@ -121,7 +123,7 @@ fn only_known_block_tags_and_explicit_plain_boxes_are_accepted() {
 
 #[test]
 fn diagnostics_distinguish_declarations_tags_text_and_viewports() {
-    let root = node("div", "tag:span", vec![node("span", "", vec![]), Element::text("hello")]);
+    let root = node("div", "tag:span", vec![node("span", "padding-left:1px", vec![]), Element::text("hello")]);
     let error = layout(&page(&root)).unwrap_err();
     assert_eq!(error.diagnostics().iter().map(|d: &Diagnostic| d.kind).collect::<Vec<_>>(),
                vec![Kind::Declaration, Kind::Tag, Kind::Text]);
@@ -379,8 +381,8 @@ fn sheet_errors_preserve_rule_and_declaration_positions() {
     let comment = Sheet::parse("div/**/.card {width: 11px}").err().unwrap();
     assert_eq!(comment.diagnostics()[0].at, At::Sheet { sheet: 0, offset: 3 });
     let root = node("div", "", vec![]);
-    let clean = Sheet::parse("/* separated */ .absent { display: grid }").unwrap();
-    let matched = Sheet::parse("div { width: 11px; display: grid }").unwrap();
+    let clean = Sheet::parse("/* separated */ .absent { display: inline-grid }").unwrap();
+    let matched = Sheet::parse("div { width: 11px; display: inline-grid }").unwrap();
     assert!(layout(&page(&root).sheet(&clean)).is_ok());
     let error = layout(&page(&root).sheet(&clean).sheet(&matched)).unwrap_err();
     assert_eq!(error.diagnostics()[0].kind, Kind::Declaration);
@@ -406,17 +408,26 @@ fn ambiguous_sheet_delimiters_report_their_byte_offsets() {
         ("main{color:rgb(1,2,3}", "}"),
         ("main{color:rgb(1,2,3", "EOF"),
         ("main{cursor:url(a{b);height:40px}", "{b"),
-        ("main{cursor:url(a[b);height:40px}", "["),
+        ("main{cursor:url(a[b);height:40px}", ")"),
         ("main{color:rgb(\");height:40px\");width:80px}", "\""),
         (r"main{he\69 ght:40px}", "\\"),
         ("main{@media (min-width:0px){height:40px}}", "@"),
+        ("main{color:[a;height:40px}", ";"),
+        ("main{color:[a} p{height:40px}", "}"),
+        ("main{color:[a [b]]}", "[b"),
+        ("main{color:[(a)]}", "("),
+        ("main{color:a];height:40px}", "]"),
+        ("main{color:[a", "EOF"),
+        ("main{color:\"a", "EOF"),
+        ("main{color:\"a\\\"b\";height:40px}", "\\"),
+        ("main{color:\"a\nb\";height:40px}", "\n"),
     ] {
         let error = Sheet::parse(css).err().unwrap();
         assert_eq!(error.diagnostics()[0].kind, Kind::Declaration, "{css}");
         assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: css.find(token).unwrap_or(css.len()) });
     }
     let root = node("main", "", vec![]);
-    let sheet = Sheet::parse("main{color:rgb(1,2,3);width:5px}").unwrap();
+    let sheet = Sheet::parse("p{content:\";}'\";left:[a b]} main{color:rgb(1,2,3);width:5px}").unwrap();
     let boxes = layout(&page(&root).sheet(&sheet)).unwrap();
     assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).width, Px::whole(5));
 }
@@ -630,12 +641,1042 @@ fn explicit_auto_clears_earlier_sizes_and_units_ignore_case() {
 }
 
 #[test]
-fn hidden_modes_and_display_overrides_are_diagnosed() {
-    let root = Element::node(Node::new("div").unwrap().attr("hidden", "until-found").unwrap());
-    assert_eq!(layout(&page(&root)).unwrap_err().diagnostics()[0].kind, Kind::Attribute);
-    let root = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap()
-        .attr("style", "display:block").unwrap());
-    assert_eq!(layout(&page(&root)).unwrap_err().diagnostics()[0].kind, Kind::Declaration);
+fn hidden_until_found_is_diagnosed() {
+    let root = Element::node(Node::new("div").unwrap().attr("hidden", "UnTiL-FoUnD").unwrap());
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].kind, Kind::Attribute);
+    assert_eq!(error.diagnostics()[0].name, "hidden");
+}
+
+#[test]
+fn hidden_display_is_below_author_declarations() {
+    let concealed = Element::node(Node::new("p").unwrap().attr("hidden", "false").unwrap()
+        .child(Element::text("concealed")).unwrap());
+    assert_eq!(layout(&page(&concealed)).unwrap().len(), 0);
+
+    let revealed = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap());
+    let sheet = Sheet::parse("div {display:block;height:5px}").unwrap();
+    let boxes = layout(&page(&revealed).sheet(&sheet)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 100, 5));
+
+    let inline = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap()
+        .attr("style", "display:block;height:7px").unwrap());
+    let boxes = layout(&page(&inline)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 100, 7));
+}
+
+#[test]
+fn heading_defaults_use_their_own_font_sizes() {
+    for (tag, y, height) in [
+        ("h1", 1372, 2048), ("h2", 1274, 1536), ("h3", 1198, 1198),
+        ("h4", 1361, 1024), ("h5", 1419, 849), ("h6", 1598, 686),
+    ] {
+        let root = node(tag, "height:1em", vec![]);
+        let boxes = layout(&page(&root)).unwrap();
+        let bounds = boxes.border_box(boxes.find(&[]).unwrap());
+        assert_eq!(bounds, Rect { y: Px::from_units(y), height: Px::from_units(height),
+                                 ..rect(0, 0, 100, 0) }, "{tag}");
+    }
+}
+
+#[test]
+fn section_and_article_keep_the_heading_rank() {
+    for tag in ["section", "article"] {
+        let root = node(tag, "font-size:20px;padding:2px", vec![
+            node("h1", "height:1em", vec![]),
+        ]);
+        let boxes = layout(&page(&root)).unwrap();
+        let heading = boxes.find(&[0]).unwrap();
+        assert_eq!(boxes.border_box(heading), Rect { y: Px::from_units(1843), ..rect(2, 0, 96, 40) }, "{tag}");
+    }
+}
+
+#[test]
+fn paragraph_margins_use_the_element_font_and_collapse_between_siblings() {
+    let root = node("main", "padding:2px", vec![
+        node("p", "font-size:10px;height:5px", vec![]),
+        node("p", "font-size:20px;height:7px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(2, 12, 96, 5));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(2, 37, 96, 7));
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 100, 66));
+}
+
+#[test]
+fn list_defaults_indent_and_remove_nested_block_margins() {
+    for tag in ["ul", "ol", "menu"] {
+        let root = node("main", "width:140px;padding:2px", vec![
+            node(tag, "font-size:20px;list-style:none", vec![
+                node("li", "", vec![node("div", "", vec![
+                    node("ol", "list-style-type:none", vec![node("li", "height:7px", vec![])]),
+                ])]),
+            ]),
+        ]);
+        let boxes = layout(&page(&root)).unwrap();
+        let outer = boxes.find(&[0]).unwrap();
+        let inner = boxes.find(&[0, 0, 0, 0]).unwrap();
+        assert_eq!(boxes.border_box(outer), rect(2, 22, 140, 7), "{tag}");
+        assert_eq!(boxes.content_box(outer), rect(42, 22, 100, 7), "{tag}");
+        assert_eq!(boxes.content_box(inner), rect(82, 22, 60, 7), "{tag}");
+        assert_eq!(boxes.border_box(boxes.find(&[0, 0, 0, 0, 0]).unwrap()), rect(82, 22, 60, 7), "{tag}");
+        assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 144, 51), "{tag}");
+    }
+}
+
+#[test]
+fn horizontal_rule_defaults_use_em_margins_pixel_borders_and_auto_centers() {
+    let rule = node("hr", "width:60px", vec![]);
+    let root = node("main", "font-size:20px;width:100px;padding:2px", vec![rule]);
+    let boxes = layout(&page(&root)).unwrap();
+    let rule = boxes.find(&[0]).unwrap();
+    assert_eq!(boxes.border_box(rule), rect(21, 12, 62, 2));
+    assert_eq!(boxes.content_box(rule), rect(22, 13, 60, 0));
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 104, 26));
+}
+
+#[test]
+fn author_declarations_replace_defaults_by_property() {
+    let bordered = Element::node(Node::new("hr").unwrap().attr("data-bordered", "").unwrap()
+        .attr("style", "width:20px;height:5px").unwrap());
+    let root = node("main", "padding:2px", vec![
+        node("h1", "height:1em", vec![]),
+        bordered,
+        node("hr", "width:20px;height:5px", vec![]),
+        node("ul", "", vec![node("li", "height:7px", vec![])]),
+    ]);
+    let sheet = Sheet::parse("h1{font-size:10px;margin:3px 5px;margin-bottom:6px}
+        hr{margin:0;border:none} hr[data-bordered]{border-style:solid;border-width:2px}
+        ul{margin:0;padding-left:initial} li{display:block}").unwrap();
+    let boxes = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(7, 5, 86, 10));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(2, 21, 24, 9));
+    assert_eq!(boxes.content_box(boxes.find(&[1]).unwrap()), rect(4, 23, 20, 5));
+    assert_eq!(boxes.border_box(boxes.find(&[2]).unwrap()), rect(2, 30, 20, 5));
+    assert_eq!(boxes.border_box(boxes.find(&[3, 0]).unwrap()), rect(2, 35, 96, 7));
+}
+
+#[test]
+fn border_widths_snap_and_inherit_the_computed_width() {
+    for (css, border) in [
+        ("border:.125px solid", 1),
+        ("border:.0001em solid", 1),
+        ("border:2.5px solid", 2),
+        ("border-width:inherit;border-style:solid", 0),
+        ("border-width:initial;border-style:solid", 3),
+    ] {
+        let root = node("div", css, vec![]);
+        let boxes = layout(&page(&root)).unwrap();
+        let outer = boxes.find(&[]).unwrap();
+        assert_eq!(boxes.border_box(outer), rect(0, 0, 100, 2 * border), "{css}");
+        assert_eq!(boxes.content_box(outer), rect(border, border, 100 - 2 * border, 0), "{css}");
+    }
+}
+
+#[test]
+fn markers_require_metrics_in_block_flow_and_flex() {
+    for css in ["", "display:flex", "display:flex;flex-direction:column"] {
+        let root = node("ul", css, vec![
+            node("li", "height:5px", vec![node("div", "height:2px", vec![])]),
+        ]);
+        let error = layout(&page(&root)).unwrap_err();
+        assert_eq!(error.diagnostics()[0].kind, Kind::Font);
+        assert_eq!(error.diagnostics()[0].name, "list-marker");
+        assert_eq!(error.diagnostics()[0].at, At::Node(vec![0]));
+    }
+}
+
+#[test]
+fn empty_inline_boxes_are_zero_and_other_inline_lines_are_diagnosed() {
+    let root = node("main", "", vec![
+        node("div", "height:10px", vec![]), node("span", "height:12px", vec![]), node("label", "", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    for slot in [1, 2] {
+        assert_eq!(boxes.border_box(boxes.find(&[slot]).unwrap()), rect(0, 10, 0, 0));
+    }
+    let text = node("label", "", vec![Element::text("label")]);
+    let padded = node("span", "padding-left:1px", vec![]);
+    for root in [text, padded] {
+        let error = layout(&page(&root)).unwrap_err();
+        assert_eq!(error.diagnostics()[0].name, "inline-line");
+    }
+}
+
+#[test]
+fn unsupported_default_margin_placement_is_diagnosed() {
+    for root in [
+        node("main", "", vec![node("p", "height:5px", vec![])]),
+        node("main", "padding-top:2px", vec![node("p", "height:5px", vec![])]),
+        node("main", "padding:2px", vec![
+            node("div", "", vec![]), node("p", "height:5px", vec![]),
+        ]),
+    ] {
+        let error = layout(&page(&root)).unwrap_err();
+        assert_eq!(error.diagnostics()[0].name, "margin-collapse");
+    }
+    let root = node("main", "padding:2px", vec![
+        node("p", "height:5px", vec![]), node("div", "height:7px", vec![]), node("div", "", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[2]).unwrap()), rect(2, 46, 96, 0));
+}
+
+#[test]
+fn default_paragraph_margins_set_a_flex_rows_height() {
+    let root = node("main", "display:flex", vec![node("p", "width:20px;height:5px", vec![])]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 100, 37));
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 16, 20, 5));
+}
+
+#[test]
+fn fixed_flex_margins_reduce_shrink_room_without_changing_weights() {
+    let root = node("main", "display:flex;gap:10px", vec![
+        node("div", "flex:0 1 80px;height:5px;margin:0 5px", vec![]),
+        node("div", "flex:0 1 40px;height:5px;margin:0 10px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(5, 0, 40, 5));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(70, 0, 20, 5));
+
+    let root = node("main", "display:flex", (0..2).map(|_| {
+        node("div", "flex:0 1 40px;height:5px;margin:0 10px", vec![])
+    }).collect());
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(10, 0, 30, 5));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(60, 0, 30, 5));
+}
+
+#[test]
+fn flex_margin_percentages_use_the_containers_content_width() {
+    let root = node("main", "display:flex;flex-direction:column;width:80px;height:100px;padding:5px", vec![
+        node("div", "flex:none;height:30px;font-size:10px;margin:10% .5rem 1em 25%", vec![]),
+        node("div", "flex:none;height:10px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(25, 13, 52, 30));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(5, 53, 80, 10));
+}
+
+#[test]
+fn flex_auto_margins_take_space_before_alignment() {
+    let root = node("main", "display:flex;height:40px;justify-content:flex-end;align-items:flex-end", vec![
+        node("div", "width:10px;height:10px;margin:auto 0 auto auto", vec![]),
+        node("div", "width:20px;height:10px;margin:auto auto 0 0;align-self:center", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(35, 15, 10, 10));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(45, 30, 20, 10));
+}
+
+#[test]
+fn flex_auto_margins_prevent_stretch_and_are_zero_on_overflow() {
+    let root = node("main", "display:flex;width:20px;height:20px;align-items:end", vec![
+        node("div", "flex:none;width:25px;height:30px;margin:auto", vec![]),
+        node("div", "flex:none;width:0;margin:0 auto auto 0;align-self:stretch", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, 25, 30));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(25, 0, 0, 0));
+}
+
+#[test]
+fn flex_item_margins_do_not_collapse_with_siblings_or_children() {
+    let root = node("main", "display:flex;flex-direction:column", vec![
+        node("div", "margin:4px 0 6px", vec![
+            node("div", "height:10px;margin:7px 0 9px", vec![]),
+            node("div", "height:5px;margin:3px 0 2px", vec![]),
+        ]),
+        node("div", "height:5px;margin-top:8px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 100, 56));
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 4, 100, 33));
+    assert_eq!(boxes.border_box(boxes.find(&[0, 0]).unwrap()), rect(0, 11, 100, 10));
+    assert_eq!(boxes.border_box(boxes.find(&[0, 1]).unwrap()), rect(0, 30, 100, 5));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(0, 51, 100, 5));
+}
+
+#[test]
+fn fractional_auto_margins_are_diagnosed_at_the_item() {
+    for (css, name) in [
+        ("margin:0 auto", "fractional main-axis auto margin"),
+        ("margin:auto 0", "fractional cross-axis auto margin"),
+    ] {
+        let root = node("main", "display:flex;width:1.015625px;height:1.015625px", vec![
+            node("div", "display:none", vec![]), node("div", css, vec![]),
+        ]);
+        let error = layout(&page(&root)).unwrap_err();
+        assert_eq!(error.diagnostics()[0].value, name);
+        assert_eq!(error.diagnostics()[0].at, At::Node(vec![1]));
+    }
+}
+
+#[test]
+fn a_negative_flex_margin_keeps_its_declaration_diagnostic() {
+    let root = node("main", "display:flex", vec![node("div", "", vec![])]);
+    let css = "main { height:4px } div { margin-left:-1px }";
+    let sheet = Sheet::parse(css).unwrap();
+    let error = layout(&page(&root).sheet(&sheet)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].name, "margin-left");
+    assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: css.find("margin-left").unwrap() });
+}
+
+#[test]
+fn default_em_with_unknown_size_has_its_own_diagnostic() {
+    let root = node("small", "display:block", vec![node("p", "height:5px", vec![])]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].kind, Kind::Font);
+    assert_eq!(error.diagnostics()[0].name, "default-em");
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![0]));
+}
+
+#[test]
+fn markup_that_html_would_close_is_diagnosed() {
+    for (root, path) in [
+        (node("p", "", vec![node("hr", "", vec![])]), vec![]),
+        (node("h2", "", vec![node("h3", "", vec![])]), vec![0]),
+        (node("li", "list-style:none", vec![node("li", "", vec![])]), vec![0]),
+    ] {
+        let error = layout(&page(&root)).unwrap_err();
+        assert_eq!(error.diagnostics()[0].kind, Kind::Tag);
+        assert_eq!(error.diagnostics()[0].at, At::Node(path));
+    }
+}
+
+/// Checks that flex rows grow from the basis and stretch only auto cross sizes.
+#[test]
+fn flex_rows_grow_from_the_basis_and_stretch_only_auto_cross_sizes() {
+    let root = node("main", "display:flex; gap:5px; height:20px; align-items:stretch", vec![
+        node("span", "flex:1 1 30px; height:10px", vec![]),
+        node("div", "flex:2 1 20px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, 45, 10));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(50, 0, 50, 20));
+}
+
+/// Checks that flex rows shrink in proportion to the inner bases.
+#[test]
+fn flex_rows_shrink_in_proportion_to_the_inner_bases() {
+    let root = node("main", "display:flex; gap:10px", vec![
+        node("div", "width:70px; min-width:0; height:5px", vec![]),
+        node("div", "width:50px; min-width:0; height:5px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    let a = boxes.border_box(boxes.find(&[0]).unwrap());
+    let b = boxes.border_box(boxes.find(&[1]).unwrap());
+    assert_eq!(a.width.units(), 3360);
+    assert_eq!(b.x.units(), 4000);
+    assert_eq!(b.width.units(), 2400);
+}
+
+/// Checks that rounded flex shares keep the line end on its edge.
+#[test]
+fn rounded_flex_shares_keep_the_line_end_on_its_edge() {
+    for (style, widths) in [
+        ("flex:1; height:1px", [533, 534, 533, 534, 533, 534, 533, 534, 533, 533, 533, 533]),
+        ("flex:0 1 20px; height:1px; min-width:0", [534, 533, 534, 533, 534, 533, 534, 533, 533, 533, 533, 533]),
+    ] {
+        let children = (0..12).map(|_| node("div", style, vec![])).collect();
+        let root = node("main", "display:flex; width:100px", children);
+        let boxes = layout(&page(&root)).unwrap();
+        let mut x = 0;
+        for (index, width) in widths.into_iter().enumerate() {
+            let item = boxes.border_box(boxes.find(&[index]).unwrap());
+            assert_eq!((item.x.units(), item.width.units()), (x, width), "{style}, item {index}");
+            x += width;
+        }
+        assert_eq!(x, 6400, "{style}");
+    }
+}
+
+/// Checks that textless descendants set the automatic minimum.
+#[test]
+fn textless_descendants_set_the_automatic_minimum() {
+    let root = node("main", "display:flex; width:80px", vec![
+        node("div", "", vec![node("div", "width:60px; height:10px", vec![])]),
+        node("div", "width:60px; min-width:0", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, 60, 10));
+    assert_eq!(boxes.border_box(boxes.find(&[0, 0]).unwrap()), rect(0, 0, 60, 10));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(60, 0, 20, 10));
+}
+
+/// Checks that columns align across the width and distribute the remaining height.
+#[test]
+fn columns_align_across_the_width_and_distribute_the_remaining_height() {
+    let root = node("main", "display:flex; flex-direction:column; height:120px; gap:10px; align-items:center; justify-content:space-between", vec![
+        node("div", "height:30px; width:30px", vec![]),
+        node("div", "height:20px; width:20px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(35, 0, 30, 30));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(40, 100, 20, 20));
+}
+
+/// Checks that subunit grow factors keep some free space.
+#[test]
+fn subunit_grow_factors_keep_some_free_space() {
+    let root = node("main", "display:flex", vec![
+        node("div", "flex:.25; height:1px", vec![]),
+        node("div", "flex:.25; height:1px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, 25, 1));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(25, 0, 25, 1));
+}
+
+/// Checks that flex min and max constraints refreeze the line.
+#[test]
+fn flex_min_and_max_constraints_refreeze_the_line() {
+    let root = node("main", "display:flex", vec![
+        node("div", "flex:1; max-width:30px; height:1px", vec![]),
+        node("div", "flex:1; height:1px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, 30, 1));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(30, 0, 70, 1));
+}
+
+/// Checks that unresolved intrinsic sizes name the item.
+#[test]
+fn unresolved_intrinsic_flex_sizes_are_diagnosed() {
+    let root = node("main", "display:flex", vec![
+        node("div", "", vec![node("div", "width:50%", vec![])]),
+    ]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![0]));
+    assert_eq!(error.diagnostics()[0].name, "flex");
+}
+
+#[test]
+fn invalid_flex_flow_keeps_its_declaration_location() {
+    let root = node("main", "display:flex", vec![]);
+    for (property, value) in [
+        ("flex-wrap", "reverse"), ("flex-flow", "column wrap wrap-reverse"),
+        ("flex-flow", "row column"), ("flex-flow", "wrap nowrap"),
+        ("align-content", "safe space-around"), ("align-content", "last baseline"),
+    ] {
+        let css = format!("main {{ width:100px; {property}:{value} }}");
+        let sheet = Sheet::parse(&css).unwrap();
+        let error = layout(&page(&root).sheet(&sheet)).unwrap_err();
+        assert_eq!(error.diagnostics()[0].name, property);
+        assert_eq!(error.diagnostics()[0].value, value);
+        assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: css.find(property).unwrap() });
+    }
+}
+
+#[test]
+fn wrapping_uses_outer_hypothetical_sizes_and_keeps_an_exact_fit() {
+    for (min, x, y, height) in [("55px", 2881, 0, 7), ("55.015625px", 0, 10, 15)] {
+        let root = node("main", "display:flex;width:100.015625px;flex-wrap:wrap;row-gap:3px;column-gap:5px", vec![
+            node("div", "flex:0 0 70px;max-width:38px;padding-left:1px;margin-right:1.015625px;height:7px", vec![]),
+            node("div", &format!("flex:0 0 10px;min-width:{min};height:5px"), vec![]),
+        ]);
+        let boxes = layout(&page(&root)).unwrap();
+        let second = boxes.border_box(boxes.find(&[1]).unwrap());
+        assert_eq!([second.x, second.y], [Px::from_units(x), Px::whole(y)]);
+        let container = boxes.border_box(boxes.find(&[]).unwrap());
+        assert_eq!([container.width, container.height], [Px::from_units(6401), Px::whole(height)]);
+    }
+}
+
+#[test]
+fn an_oversized_item_wraps_alone_before_shrinking() {
+    let root = node("main", "display:flex;width:20px;flex-wrap:wrap;row-gap:2px", vec![
+        node("div", "width:35px;height:5px", vec![]),
+        node("div", "width:0;height:4px", vec![]),
+        node("div", "width:20px;height:5px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, 20, 5));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(0, 7, 0, 4));
+    assert_eq!(boxes.border_box(boxes.find(&[2]).unwrap()), rect(0, 7, 20, 5));
+}
+
+#[test]
+fn each_wrapped_line_distributes_its_own_rounded_flex_shares() {
+    let root = node("main", "display:flex;width:65px;flex-wrap:wrap;column-gap:3px", vec![
+        node("div", "flex:1 1 20px;height:3px", vec![]),
+        node("div", "flex:2 1 20px;height:5px", vec![]),
+        node("div", "flex:1 1 45px;height:4px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    let first = boxes.border_box(boxes.find(&[0]).unwrap());
+    let second = boxes.border_box(boxes.find(&[1]).unwrap());
+    assert_eq!([first.width.units(), second.x.units(), second.width.units()], [1749, 1941, 2219]);
+    assert_eq!(boxes.border_box(boxes.find(&[2]).unwrap()), rect(0, 5, 65, 4));
+}
+
+#[test]
+fn align_content_on_a_block_is_diagnosed() {
+    for (css, works) in [
+        ("height:40px;align-content:center", false), ("height:40px;align-content:stretch", false),
+        ("height:40px;align-content:normal", true), ("display:flex;height:40px;align-content:center", true),
+    ] {
+        let root = node("main", css, vec![node("div", "width:10px;height:10px", vec![])]);
+        let result = layout(&page(&root));
+        assert_eq!(result.is_ok(), works, "{css}");
+        if let Err(error) = result { assert_eq!(error.diagnostics()[0].name, "align-content"); }
+    }
+}
+
+#[test]
+fn align_content_distributes_the_cross_space_between_lines() {
+    for (align, first, second) in [
+        ("normal", 0, 34), ("stretch", 0, 34), ("start", 0, 10), ("flex-start", 0, 10),
+        ("end", 24, 34), ("flex-end", 24, 34), ("center", 12, 22),
+        ("space-between", 0, 34), ("space-around", 6, 28), ("space-evenly", 8, 26),
+    ] {
+        let css = format!("display:flex;width:40px;height:46px;flex-wrap:wrap;row-gap:2px;align-content:{align}");
+        let root = node("main", &css, vec![
+            node("div", "width:30px;height:8px", vec![]),
+            node("div", "width:30px;height:12px;align-self:end", vec![]),
+        ]);
+        let boxes = layout(&page(&root)).unwrap();
+        assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, first, 30, 8), "{align}");
+        assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(0, second, 30, 12), "{align}");
+    }
+}
+
+#[test]
+fn a_wrapping_container_with_one_line_uses_its_natural_cross_size() {
+    for (mode, y) in [("nowrap", 30), ("wrap", 0)] {
+        let root = node("main", &format!("display:flex;flex-wrap:{mode};height:40px;align-content:start"), vec![
+            node("div", "width:20px;height:10px;align-self:end", vec![]),
+        ]);
+        let boxes = layout(&page(&root)).unwrap();
+        assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, y, 20, 10));
+        assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 100, 40));
+    }
+    let empty = node("main", "display:flex;flex-wrap:wrap", vec![]);
+    let boxes = layout(&page(&empty)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 100, 0));
+}
+
+#[test]
+fn stretched_lines_subtract_cross_margins_before_stretching_items() {
+    let root = node("main", "display:flex;width:50px;height:40px;flex-wrap:wrap", vec![
+        node("div", "width:30px;margin:2px 0 4px", vec![]),
+        node("div", "width:30px;height:10px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 2, 30, 12));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(0, 18, 30, 10));
+}
+
+#[test]
+fn definite_columns_wrap_with_gaps_in_their_own_axes() {
+    let root = node("main", "display:flex;width:80px;height:60px;flex-flow:wrap column;row-gap:10%;column-gap:10%;align-content:start", vec![
+        node("div", "width:30px;height:25px", vec![]),
+        node("div", "width:20px;height:25px", vec![]),
+        node("div", "width:10px;height:25px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(0, 31, 20, 25));
+    assert_eq!(boxes.border_box(boxes.find(&[2]).unwrap()), rect(38, 0, 10, 25));
+}
+
+#[test]
+fn an_auto_height_column_has_one_line() {
+    let root = node("main", "display:flex;width:80px;max-height:100px;flex-flow:column wrap;row-gap:5px;align-content:start", vec![
+        node("div", "width:30px;height:25px", vec![]),
+        node("div", "width:20px;height:25px", vec![]),
+        node("div", "width:10px;height:25px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 80, 85));
+    assert_eq!(boxes.border_box(boxes.find(&[2]).unwrap()), rect(0, 60, 10, 25));
+}
+
+#[test]
+fn wrapped_rows_use_zero_for_a_cyclic_percentage_gap() {
+    let root = node("main", "display:flex;width:40px;flex-wrap:wrap;row-gap:10%", vec![
+        node("div", "width:30px;height:25px", vec![]), node("div", "width:30px;height:25px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(0, 25, 30, 25));
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()), rect(0, 0, 40, 50));
+}
+
+#[test]
+fn overflowing_wrapped_lines_follow_the_alignment_fallback() {
+    for (align, y) in [
+        ("safe center", 26), ("unsafe center", 20),
+        ("space-around", 26), ("space-evenly", 26), ("space-between", 26),
+    ] {
+        let root = node("main", &format!(
+            "display:flex;width:40px;height:8px;padding-top:16px;flex-wrap:wrap;align-content:{align}"
+        ), vec![
+            node("div", "width:30px;height:10px", vec![]), node("div", "width:30px;height:10px", vec![]),
+        ]);
+        let boxes = layout(&page(&root)).unwrap();
+        assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(0, y, 30, 10), "{align}");
+    }
+}
+
+#[test]
+fn wrapped_lines_resolve_auto_margins_independently_and_keep_input_slots() {
+    let root = node("main", "display:flex;width:40px;flex-wrap:wrap", vec![
+        node("div", "width:30px;height:5px;margin-left:auto", vec![]),
+        node("div", "display:none;width:90px", vec![]),
+        node("div", "width:30px;height:5px;margin-right:auto", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(10, 0, 30, 5));
+    assert!(boxes.find(&[1]).is_none());
+    assert_eq!(boxes.border_box(boxes.find(&[2]).unwrap()), rect(0, 5, 30, 5));
+}
+
+#[test]
+fn flex_flow_inherits_both_longhands_and_resets_omitted_values() {
+    let children = || vec![
+        node("div", "flex:none;width:40px;height:25px", vec![]),
+        node("div", "flex:none;width:40px;height:25px", vec![]),
+    ];
+    for (css, height, expected) in [
+        ("flex-flow:inherit", 80, rect(0, 25, 40, 25)),
+        ("flex-flow:inherit", 40, rect(40, 0, 40, 25)),
+        ("flex-wrap:wrap;flex-flow:column", 40, rect(0, 25, 40, 25)),
+        ("flex-direction:column;flex-flow:wrap", 40, rect(0, 25, 40, 25)),
+        ("flex-flow:inherit;flex-flow:unset", 40, rect(40, 0, 40, 25)),
+    ] {
+        let root = node("main", "flex-flow:column wrap", vec![
+            node("div", &format!("display:flex;width:60px;height:{height}px;align-content:start;{css}"), children()),
+        ]);
+        let boxes = layout(&page(&root)).unwrap();
+        assert_eq!(boxes.border_box(boxes.find(&[0, 1]).unwrap()), expected, "{css}");
+    }
+}
+
+#[test]
+fn line_distribution_fallbacks_apply_to_a_single_wrapped_line() {
+    for (align, y) in [("space-between", 0), ("space-around", 15), ("space-evenly", 15)] {
+        let root = node("main", &format!("display:flex;height:40px;flex-wrap:wrap;align-content:{align}"), vec![
+            node("div", "width:20px;height:10px", vec![]),
+        ]);
+        let boxes = layout(&page(&root)).unwrap();
+        assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, y, 20, 10));
+    }
+}
+
+#[test]
+fn a_nested_wrapping_flex_container_uses_its_own_lines() {
+    let root = node("main", "display:flex;width:60px;flex-wrap:wrap", vec![
+        node("div", "display:flex;width:40px;height:20px;min-width:0;flex-wrap:wrap;align-content:start", vec![
+            node("div", "width:30px;height:5px", vec![]), node("div", "width:30px;height:5px", vec![]),
+        ]),
+        node("div", "width:30px;height:7px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0, 1]).unwrap()), rect(0, 5, 30, 5));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(0, 20, 30, 7));
+}
+
+#[test]
+fn the_flex_item_limit_applies_to_each_wrapped_line() {
+    let children = || (0..257).map(|_| node("div", "width:1px;height:1px", vec![])).collect();
+    let root = node("main", "display:flex;width:1px;flex-wrap:wrap", children());
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[256]).unwrap()), rect(0, 256, 1, 1));
+    let root = node("main", "display:flex;width:400px;flex-wrap:wrap", children());
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].value, "more than 256 items on a flex line");
+}
+
+#[test]
+fn ambiguous_line_alignment_and_column_limits_are_diagnosed() {
+    for (css, issue) in [
+        ("height:20.015625px;align-content:stretch", "fractional align-content stretch"),
+        ("height:20.015625px;align-content:space-around", "fractional align-content offset"),
+        ("min-height:20px", "align-content stretch with an indefinite cross size"),
+        ("max-height:5px;flex-direction:column", "wrapping a column with auto height limited by max-height"),
+    ] {
+        let root = node("main", &format!("display:flex;width:10px;flex-wrap:wrap;{css}"), vec![
+            node("div", "width:10px;height:5px", vec![]), node("div", "width:10px;height:5px", vec![]),
+        ]);
+        let error = layout(&page(&root)).unwrap_err();
+        assert_eq!(error.diagnostics()[0].value, issue);
+        assert_eq!(error.diagnostics()[0].at, At::Node(vec![]));
+    }
+}
+
+/// Checks that overflowing distributed alignment starts at the content edge.
+#[test]
+fn overflowing_distributed_alignment_starts_at_the_content_edge() {
+    for (justify, x) in [("space-around", 60), ("space-evenly", 60), ("center", 40)] {
+        let css = format!("display:flex; width:60px; padding-left:60px; justify-content:{justify}");
+        let root = node("main", &css, vec![node("div", "flex:none; width:100px; height:10px", vec![])]);
+        let boxes = layout(&page(&root)).unwrap();
+        assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(x, 0, 100, 10), "{justify}");
+    }
+}
+
+/// Checks that `justify-content: stretch` starts at the edge and resizes no item.
+#[test]
+fn justify_content_stretch_starts_at_the_edge_and_resizes_no_item() {
+    let root = node("main", "display:flex; justify-content:stretch", vec![
+        node("div", "width:20px; height:10px", vec![]),
+        node("div", "width:30px; height:10px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, 20, 10));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(20, 0, 30, 10));
+}
+
+/// Checks that an indefinite cross percentage does not stretch.
+#[test]
+fn an_indefinite_cross_percentage_does_not_stretch() {
+    let root = node("main", "display:flex", vec![
+        node("div", "width:20px; height:100%", vec![node("div", "height:10px", vec![])]),
+        node("div", "width:20px; height:40px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).height, Px::whole(40));
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, 20, 10));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(20, 0, 20, 40));
+}
+
+/// Checks that an indefinite percentage minimum can shrink past the content.
+#[test]
+fn an_indefinite_percentage_minimum_can_shrink_past_the_content() {
+    let root = node("main", "display:flex; flex-direction:column; max-height:40px", vec![
+        node("div", "flex:0 1 80px; min-height:50%", vec![node("div", "height:80px", vec![])]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[]).unwrap()).height, Px::whole(40));
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, 100, 40));
+    assert_eq!(boxes.border_box(boxes.find(&[0, 0]).unwrap()).height, Px::whole(80));
+}
+
+/// Checks that a content basis uses the descendants width.
+#[test]
+fn a_content_basis_uses_the_descendants_width() {
+    let root = node("main", "display:flex", vec![node("div", "width:10px; flex-basis:content",
+        vec![node("div", "width:30px; height:10px", vec![])])]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, 30, 10));
+}
+
+/// Checks that gap longhands and self alignment follow their axes.
+#[test]
+fn gap_longhands_and_self_alignment_follow_their_axes() {
+    let root = node("main", "display:flex; height:40px; row-gap:17px; column-gap:5px; align-items:flex-start", vec![
+        node("div", "width:20px; height:10px; align-self:flex-end", vec![]),
+        node("div", "width:20px; height:10px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 30, 20, 10));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(25, 0, 20, 10));
+}
+
+/// Checks that space evenly includes the space before the first item.
+#[test]
+fn space_evenly_includes_the_space_before_the_first_item() {
+    let children = (0..4).map(|_| node("div", "width:7px", vec![])).collect();
+    let root = node("main", "display:flex; gap:1px; justify-content:space-evenly", children);
+    let boxes = layout(&page(&root)).unwrap();
+    for (index, x) in [883, 2278, 3673, 5068].into_iter().enumerate() {
+        assert_eq!(boxes.border_box(boxes.find(&[index]).unwrap()).x.units(), x);
+    }
+}
+
+/// Checks that mixed flex violations freeze only the dominant sign.
+#[test]
+fn mixed_flex_violations_freeze_only_the_dominant_sign() {
+    let root = node("main", "display:flex", vec![
+        node("div", "flex:1 1 10px; min-width:38px", vec![]),
+        node("div", "flex:1 1 10px; max-width:20px", vec![]),
+        node("div", "flex:1 1 10px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    for (index, width) in [40, 20, 40].into_iter().enumerate() {
+        assert_eq!(boxes.border_box(boxes.find(&[index]).unwrap()).width, Px::whole(width));
+    }
+}
+
+/// Checks that a flex line accepts at most 256 items.
+#[test]
+fn a_flex_line_accepts_at_most_256_items() {
+    let children = || (0..256).map(|_| node("div", "width:1px", vec![])).collect::<Vec<Element>>();
+    let root = node("main", "display:flex; width:400px", children());
+    assert_eq!(layout(&page(&root)).unwrap().len(), 257);
+    let mut extra = children();
+    extra.push(node("div", "width:1px", vec![]));
+    let root = node("main", "display:flex; width:400px", extra);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![]));
+    assert_eq!(error.diagnostics()[0].value, "more than 256 items on a flex line");
+}
+
+/// Checks that a nested definite flex can use an explicit minimum.
+#[test]
+fn a_nested_definite_flex_can_use_an_explicit_minimum() {
+    let root = |minimum: &str| {
+        let css = format!("display:flex; width:40px; height:40px; align-items:center{minimum}");
+        node("main", "display:flex; height:80px", vec![node("div", &css, vec![
+            node("div", "flex:1; height:8px", vec![]), node("div", "flex:1; height:16px", vec![]),
+        ])])
+    };
+    let unresolved = root("");
+    let error = layout(&page(&unresolved)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].value, "unresolved automatic minimum");
+    let sized = root(";min-width:0");
+    let boxes = layout(&page(&sized)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, 40, 40));
+    assert_eq!(boxes.border_box(boxes.find(&[0, 0]).unwrap()), rect(0, 16, 20, 8));
+    assert_eq!(boxes.border_box(boxes.find(&[0, 1]).unwrap()), rect(20, 12, 20, 16));
+}
+
+/// Pins the binary32 rounding of grow and shrink factors before distribution.
+#[test]
+fn flex_factors_round_before_the_line_shares_out_space() {
+    for (box_css, a_css, b_css, split) in [
+        ("width:1000000px", "flex:1.000001 0 0px", "flex:1 0 0px", 32_000_015),
+        ("width:1000000px", "flex:0 1.000001 1000000px", "flex:0 1 1000000px", 31_999_985),
+    ] {
+        let root = node("main", &format!("display:flex;{box_css}"), vec![
+            node("div", a_css, vec![]), node("div", b_css, vec![]),
+        ]);
+        let boxes = layout(&page(&root)).unwrap();
+        assert_eq!(boxes.content_box(boxes.find(&[0]).unwrap()).width.units(), split);
+        assert_eq!(boxes.content_box(boxes.find(&[1]).unwrap()).x.units(), split);
+    }
+}
+
+/// Refuses a subunit factor cap that lands between layout units.
+#[test]
+fn a_fractional_flex_space_limit_is_diagnosed() {
+    let root = node("main", "display:flex;width:0.015625px", vec![node("div", "flex:.49 0 0px", vec![])]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![]));
+    assert_eq!(error.diagnostics()[0].value, "fractional limit on free flex space");
+}
+
+/// Pins own-node geometry after resolving the cross-axis bounds on the flex line.
+#[test]
+fn a_flex_item_does_not_resolve_its_cross_bounds_twice() {
+    let root = node("main", "display:flex", vec![
+        node("div", "width:20px;height:10px;max-height:1000000%", vec![]),
+        node("div", "width:20px;height:200px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.content_box(boxes.find(&[0]).unwrap()), rect(0, 0, 20, 10));
+    assert_eq!(boxes.content_box(boxes.find(&[]).unwrap()).height, Px::whole(200));
+}
+
+/// Checks that flex resets, shorthands and longhands use the same cascade.
+#[test]
+fn flex_globals_and_longhands_follow_the_winning_declarations() {
+    let root = node("main", "display:flex;flex:0 0 1rem;height:40px;align-self:start;align-items:end;gap:1em;font-size:5px", vec![
+        node("div", "flex:inherit;flex-basis:2em;height:10px;align-self:inherit", vec![]),
+        node("div", "width:10px;flex:inherit;flex-basis:initial;height:10px;align-self:unset", vec![]),
+        node("div", "width:6px;flex:none;flex-grow:1;flex:unset;height:10px;align-self:initial", vec![]),
+    ]);
+    let sheet = Sheet::parse("div:first-child {flex-basis:4em !important}").unwrap();
+    let boxes = layout(&page(&root).sheet(&sheet)).unwrap();
+    for (index, expected) in [rect(0, 0, 20, 10), rect(25, 30, 10, 10), rect(40, 30, 6, 10)].into_iter().enumerate() {
+        assert_eq!(boxes.content_box(boxes.find(&[index]).unwrap()), expected);
+    }
+}
+
+/// Reports the winning CSS source when a new flex length needs an unknown font size.
+#[test]
+fn flex_lengths_with_unknown_fonts_name_the_winning_declaration() {
+    let root = node("main", "display:flex", vec![node("small", "", vec![])]);
+    let css = "small { gap:1em; gap:initial; flex:0 0 1em; flex-basis:3px } small { max-width:30px; max-width:1em }";
+    let sheet = Sheet::parse(css).unwrap();
+    let error = layout(&page(&root).sheet(&sheet)).unwrap_err();
+    assert_eq!(error.diagnostics().len(), 1);
+    let issue = &error.diagnostics()[0];
+    assert_eq!(issue.name, "max-width");
+    assert_eq!(issue.at, At::Sheet { sheet: 0, offset: css.rfind("max-width").unwrap() });
+    let sheet = Sheet::parse("small { gap:1em; gap:initial; flex:0 0 1em; flex-basis:3px }").unwrap();
+    let boxes = layout(&page(&root).sheet(&sheet)).unwrap();
+    assert_eq!(boxes.content_box(boxes.find(&[0]).unwrap()).width, Px::whole(3));
+}
+
+/// Checks that padding consumes room without gaining weight during shrinkage.
+#[test]
+fn flex_shrink_subtracts_padding_without_weighting_it() {
+    let root = node("main", "display:flex;gap:10px", vec![
+        node("div", "flex:0 1 80px;padding:0 5px", vec![]),
+        node("div", "flex:0 1 40px;padding:0 10px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.content_box(boxes.find(&[0]).unwrap()), rect(5, 0, 40, 0));
+    assert_eq!(boxes.content_box(boxes.find(&[1]).unwrap()), rect(70, 0, 20, 0));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(60, 0, 40, 0));
+}
+
+/// Checks that a hidden flex child contributes neither a box nor a gap.
+#[test]
+fn a_hidden_flex_item_leaves_its_input_slot_but_no_gap() {
+    let root = node("main", "display:flex;gap:5px", vec![
+        node("span", "width:10px", vec![]),
+        node("div", "display:none;flex:100 0 90px", vec![Element::text("hidden")]),
+        node("div", "width:20px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.find(&[1]), None);
+    assert_eq!(boxes.border_box(boxes.find(&[2]).unwrap()), rect(15, 0, 20, 0));
+}
+
+/// Checks that the largest `max-height` is a limit like every other one.
+#[test]
+fn a_column_over_the_largest_limit_is_diagnosed() {
+    let item = || node("div", "width:10px;height:600000px", vec![]);
+    let root = node("main", "display:flex;flex-flow:column wrap;max-height:1000000px", vec![item(), item()]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].value, "wrapping a column with auto height limited by max-height");
+}
+
+/// Checks the sequence by `order`, equal numbers by the document, and that the boxes keep their paths.
+#[test]
+fn order_changes_the_sequence_and_keeps_the_paths() {
+    let root = node("main", "display:flex;gap:1px", vec![
+        node("div", "width:10px;height:5px;order:2", vec![]),
+        node("div", "width:20px;height:5px", vec![]),
+        node("div", "display:none;order:-5", vec![]),
+        node("div", "width:30px;height:5px;order:-1", vec![]),
+        node("div", "width:15px;height:5px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    for (at, x, width) in [(0, 68, 10), (1, 31, 20), (3, 0, 30), (4, 52, 15)] {
+        assert_eq!(boxes.border_box(boxes.find(&[at]).unwrap()), rect(x, 0, width, 5), "{at}");
+    }
+    // It decides which items share a line, too.
+    let root = node("main", "display:flex;width:50px;flex-wrap:wrap", vec![
+        node("div", "width:40px;height:5px;order:1", vec![]),
+        node("div", "width:30px;height:5px", vec![]),
+        node("div", "width:20px;height:5px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 5, 40, 5));
+    assert_eq!(boxes.border_box(boxes.find(&[2]).unwrap()), rect(30, 0, 20, 5));
+
+    let root = node("main", "display:flex", vec![node("div", "", vec![])]);
+    for value in ["1.5", "first", "2147483648"] {
+        let css = format!("div {{ order:{value} }}");
+        let sheet = Sheet::parse(&css).unwrap();
+        let error = layout(&page(&root).sheet(&sheet)).unwrap_err();
+        assert_eq!(error.diagnostics()[0].name, "order");
+        assert_eq!(error.diagnostics()[0].at, At::Sheet { sheet: 0, offset: css.find("order").unwrap() });
+    }
+}
+
+/// Checks both reversed directions. `start` stays at the left or upper edge and `flex-start` doesn't.
+#[test]
+fn reversed_directions_begin_at_the_other_edge() {
+    for (justify, first, second) in [
+        ("normal", 89, 66), ("flex-start", 89, 66), ("end", 89, 66), ("start", 23, 0), ("flex-end", 23, 0),
+        ("space-between", 89, 0), ("center", 56, 33),
+    ] {
+        for (direction, flip) in [("row-reverse", false), ("column-reverse", true)] {
+            let root = node("main", &format!(
+                "display:flex;width:100px;height:100px;flex-direction:{direction};gap:3px;justify-content:{justify}"
+            ), vec![
+                node("div", "width:10px;height:10px;margin:0 1px 1px 0", vec![]),
+                node("div", "width:20px;height:20px", vec![]),
+            ]);
+            let boxes = layout(&page(&root)).unwrap();
+            for (at, place, size) in [(0, first, 10), (1, second, 20)] {
+                let expected = if flip { rect(0, place, size, size) } else { rect(place, 0, size, size) };
+                assert_eq!(boxes.border_box(boxes.find(&[at]).unwrap()), expected, "{direction} {justify} {at}");
+            }
+        }
+    }
+    // Without a height of its own a column ends with its first item.
+    let root = node("main", "display:flex;flex-direction:column-reverse", vec![
+        node("div", "height:10px", vec![]), node("div", "height:20px;padding:3px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 26, 100, 10));
+    assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(0, 0, 100, 26));
+}
+
+/// Checks where items begin if there is no space to distribute and the axis is reversed.
+#[test]
+fn an_overflowing_distribution_begins_at_the_edge_that_chrome_uses() {
+    for (value, first, second) in [("space-between", 25, 5), ("space-around", 30, 10), ("space-evenly", 30, 10)] {
+        for (style, down) in [
+            (format!("flex-direction:row-reverse;justify-content:{value}"), false),
+            (format!("flex-wrap:wrap-reverse;align-content:{value}"), true),
+        ] {
+            let root = node("main", &format!("display:flex;width:30px;height:30px;padding:10px;{style}"), vec![
+                node("div", "flex:none;width:15px;height:15px", vec![]),
+                node("div", "flex:none;width:20px;height:20px", vec![]),
+            ]);
+            let boxes = layout(&page(&root)).unwrap();
+            for (at, place, side) in [(0, first, 15), (1, second, 20)] {
+                let found = boxes.border_box(boxes.find(&[at]).unwrap());
+                let start = if down { found.y } else { found.x };
+                assert_eq!((start, found.width), (Px::whole(place), Px::whole(side)), "{style} {at}");
+            }
+        }
+    }
+}
+
+/// Checks the lines and the items in them when lines follow each other upwards.
+#[test]
+fn reversed_lines_begin_at_the_lower_edge() {
+    for (content, item, first, second) in [
+        ("flex-start", "flex-start", 45, 25), ("flex-start", "start", 40, 25), ("start", "flex-start", 20, 0),
+        ("end", "end", 45, 25), ("flex-end", "flex-end", 15, 0), ("space-between", "flex-start", 45, 0),
+    ] {
+        let root = node("main", &format!(
+            "display:flex;width:50px;height:50px;flex-wrap:wrap-reverse;align-content:{content};align-items:{item}"
+        ), vec![
+            node("div", "width:20px;height:5px", vec![]),
+            node("div", "width:30px;height:10px", vec![]),
+            node("div", "width:40px;height:15px", vec![]),
+        ]);
+        let boxes = layout(&page(&root)).unwrap();
+        assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, first, 20, 5), "{content} {item}");
+        assert_eq!(boxes.border_box(boxes.find(&[2]).unwrap()), rect(0, second, 40, 15), "{content} {item}");
+    }
+}
+
+/// Checks that the minimum wins a max-size conflict after a definite flex basis.
+#[test]
+fn a_flex_item_keeps_its_minimum_when_the_maximum_is_smaller() {
+    let root = node("main", "display:flex", vec![
+        node("div", "width:5px;flex:0 0 20px;min-width:30px;max-width:10px", vec![]),
+        node("div", "width:5px;flex:0 0 20px", vec![]),
+    ]);
+    let boxes = layout(&page(&root)).unwrap();
+    assert_eq!(boxes.content_box(boxes.find(&[0]).unwrap()), rect(0, 0, 30, 0));
+    assert_eq!(boxes.content_box(boxes.find(&[1]).unwrap()), rect(30, 0, 20, 0));
+}
+
+/// Refuses an intrinsic basis outside the line solver's size range.
+#[test]
+fn an_oversized_intrinsic_flex_basis_is_diagnosed_at_the_item() {
+    let root = node("main", "display:flex;flex-direction:column;height:50px", vec![
+        node("div", "min-height:0", vec![
+            node("div", "height:500001px", vec![]), node("div", "height:500001px", vec![]),
+        ]),
+    ]);
+    let error = layout(&page(&root)).unwrap_err();
+    assert_eq!(error.diagnostics()[0].at, At::Node(vec![0]));
+    assert_eq!(error.diagnostics()[0].value, "intrinsic flex basis outside the layout range");
+}
+
+/// Checks that content can't push an item past its own maximum, and that a declared minimum still can.
+#[test]
+fn an_automatic_minimum_stops_at_the_maximum() {
+    for (css, size) in [("max-width:10px", 10), ("max-width:60px", 50), ("max-width:10px;min-width:30px", 30)] {
+        let root = node("main", "display:flex", vec![
+            node("div", css, vec![node("div", "width:50px;height:4px", vec![])]),
+            node("div", "width:20px", vec![]),
+        ]);
+        let boxes = layout(&page(&root)).unwrap();
+        assert_eq!(boxes.border_box(boxes.find(&[0]).unwrap()), rect(0, 0, size, 4), "{css}");
+        assert_eq!(boxes.border_box(boxes.find(&[1]).unwrap()), rect(size, 0, 20, 4), "{css}");
+    }
 }
 
 /// Checks that a long attribute value costs more of the matching budget than a short one.

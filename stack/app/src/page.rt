@@ -14,6 +14,24 @@ use assets::Target;
 /// The folder under an app's folder that `bundle` hashes.
 pub const ASSETS: &str = "assets";
 
+/// Whether the `Host` of a request names this machine: `localhost`, a name
+/// under it, or a loopback address, each with any port.
+///
+/// `serve` listens on 127.0.0.1, but a web page can reach that too: its owner
+/// lets a name of their own point at 127.0.0.1, and then the browser lets the
+/// page read what answers there (DNS rebinding). The browser still sends that
+/// name as the `Host`.
+pub fn is_local(host: &str) -> bool {
+    let name = match host.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((address, port)) if port.is_empty() || port.starts_with(':') => {
+            return address.parse::<std::net::Ipv6Addr>().is_ok_and(|a| a.is_loopback());
+        }
+        Some(_) => return false,
+        None => host.split_once(':').map_or(host, |(name, _)| name).to_ascii_lowercase(),
+    };
+    name == "localhost" || name.ends_with(".localhost") || name.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback())
+}
+
 /// The path to serve for a request of `path` when it names a folder: its
 /// `index.html`. `None` for a path that names a file.
 pub fn with_index(path: &str) -> Option<String> {

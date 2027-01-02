@@ -5,7 +5,7 @@
 //! raw is handed over by a `101` as it is, and gets no answer in HTTP when it is turned away. The transport here is a small greeting (the
 //! client sends `HELLO`, the server answers `WELCOME`), so that a connection can be left half set up.
 
-use super::{read_answer, router, heavy};
+use super::{read_answer, router, heavy, undated};
 use crate::{Call, Handler, Handshakes, Plain, PlainStream, Report, Server, Stopper, Transport, HANDSHAKE_TIMEOUT, MAX_CONNECTIONS, MAX_HANDSHAKES, TIMEOUT};
 use http::response::{Response, Wire};
 use http::router::Router;
@@ -236,7 +236,7 @@ fn a_connection_that_fails_to_set_up_is_closed_unanswered_counted_and_leaves_its
     // the server serves on, and nothing is left counted as being set up
     let mut stream = welcomed(running.address);
     stream.write_all(b"GET /hi HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();
-    assert!(String::from_utf8(until_closed(&mut stream)).unwrap().ends_with("\r\n\r\nhi"));
+    assert!(undated(&String::from_utf8(until_closed(&mut stream)).unwrap()).ends_with("\r\n\r\nhi"));
     assert_eq!(running.stopper.handshakes(), Handshakes { failed: 3, refused: 0 });
     drop(stream);
     assert_eq!(stop(running), Report { cut_off: 0, woken: true });
@@ -343,7 +343,7 @@ fn a_stop_lets_a_connection_that_was_set_up_finish_its_request() {
         std::thread::yield_now();
     }
     release.send(()).unwrap();
-    let answer = String::from_utf8(until_closed(&mut stream)).unwrap();
+    let answer = undated(&String::from_utf8(until_closed(&mut stream)).unwrap());
     assert!(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with("slow"), "{answer}");
     assert_eq!(stopped.join().unwrap(), Report { cut_off: 0, woken: true });
     served.join().unwrap().unwrap();

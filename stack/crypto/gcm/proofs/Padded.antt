@@ -1,0 +1,81 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `GHash::update_padded` of src/ghash.rt needs: the blocks of data that is followed by the zeros of SP 800-38D section 7.1.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.gcm.specs use be_num, ghash_run, ghash_step, block, zero_pad, zeros
+from native.List use drop, drop-append_of_le, drop-replicate, drop-take, length, length-append, length-drop, length-replicate,
+    replicate, take, take-append, take-append_of_le, take_of_length-le
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub zeros-rep : (n : ℕ) → zeros n ≡ replicate n 0
+unfolding replicate
+zeros-rep zero = refl
+zeros-rep (suc n) = ap (λ t. 0 ∷ t) (zeros-rep n)
+
+-- A whole block of the data is a block of the padded data.
+pub step-block : (d : List ℕ) (i : ℕ) → i % 16 ≡ 0 → i + 16 ≤ length d → block (d ++ zero_pad d) (i / 16) ≡ between d i (i + 16)
+step-block d i h1 h2 =
+    let e : 16 * (i / 16) ≡ i = omega in
+    let l : length (drop i d) ≡ length d - i = length-drop i d in
+    let t : i + 16 - i ≡ 16 = omega in
+    ap (λ k. take 16 (drop k (d ++ zero_pad d))) e
+      ∙ ap (take 16) (drop-append_of_le i d (zero_pad d) omega)
+      ∙ take-append_of_le 16 (drop i d) (zero_pad d) omega
+      ∙ sym (drop-take i (i + 16) d ∙ ap (λ k. take k (drop i d)) t)
+
+-- The short block at the end of the data is the rest of the data and zeros.
+pub length-zeros : (n : ℕ) → length (zeros n) ≡ n
+length-zeros zero = refl
+length-zeros (suc n) = ap suc (length-zeros n)
+
+pub lp : (d : List ℕ) (i : ℕ) → i % 16 ≡ 0 → i < length d → length d - i < 16 → length (zero_pad d) ≡ 16 - (length d - i)
+lp d i h1 h2 h3 = length-zeros _ ∙ omega
+
+pub tail-block : (d : List ℕ) (i : ℕ) → i % 16 ≡ 0 → i < length d → length d - i < 16
+    → block (d ++ zero_pad d) (i / 16) ≡ drop i d ++ replicate (16 - (length d - i)) 0
+tail-block d i h1 h2 h3 =
+    let e : 16 * (i / 16) ≡ i = omega in
+    let l : length (drop i d) ≡ length d - i = length-drop i d in
+    let p : length (zero_pad d) ≡ 16 - (length d - i) = lp d i h1 h2 h3 in
+    let m : (16 - length d % 16) % 16 ≡ 16 - (length d - i) = omega in
+    ap (λ k. take 16 (drop k (d ++ zero_pad d))) e
+      ∙ ap (take 16) (drop-append_of_le i d (zero_pad d) omega)
+      ∙ take-append 16 (drop i d) (zero_pad d)
+      ∙ ap₂ ◌++◌ (take_of_length-le (drop i d) {i = 16} omega) (take_of_length-le (zero_pad d) {i = 16 - length (drop i d)} omega ∙ zeros-rep _ ∙ ap (λ k. replicate k 0) m)
+
+-- One whole block more.
+pub run-step : (h y : ℕ) (d : List ℕ) (i r : ℕ) (cur next : ℕ × ℕ) (b : List ℕ)
+    → i % 16 ≡ 0 → i + 16 ≤ length d → r ≡ i + 16
+    → cur ≡ (h, ghash_run h y (d ++ zero_pad d) (i / 16))
+    → next ≡ (cur.0, ghash_step cur.0 cur.1 (be_num b))
+    → b ≡ between d i (i + 16)
+    → next ≡ (h, ghash_run h y (d ++ zero_pad d) (r / 16))
+run-step h y d i r cur next b h1 h2 hr hc hn hb =
+    let e : r / 16 ≡ suc (i / 16) = omega in
+    hn ∙ ap₂ (λ u v. (u, ghash_step u v (be_num b))) (ap (λ s. s.0) hc) (ap (λ s. s.1) hc)
+      ∙ ap (λ t. (h, ghash_step h (ghash_run h y (d ++ zero_pad d) (i / 16)) (be_num t))) (hb ∙ sym (step-block d i h1 h2))
+      ∙ ap (λ k. (h, ghash_run h y (d ++ zero_pad d) k)) (sym e)
+
+-- The end when the data is whole blocks.
+pub run-end-full : (h y : ℕ) (d : List ℕ) (i : ℕ) (cur : ℕ × ℕ)
+    → i % 16 ≡ 0 → i ≤ length d → length d ≤ i
+    → cur ≡ (h, ghash_run h y (d ++ zero_pad d) (i / 16))
+    → cur ≡ (h, ghash_run h y (d ++ zero_pad d) ((length d + 15) / 16))
+run-end-full h y d i cur h1 h2 h3 hc = hc ∙ ap (λ k. (h, ghash_run h y (d ++ zero_pad d) k)) omega
+
+-- The end when the last block is short.
+pub run-end-tail : (h y : ℕ) (d : List ℕ) (i : ℕ) (cur next : ℕ × ℕ) (b : List ℕ)
+    → i % 16 ≡ 0 → i < length d → length d - i < 16
+    → cur ≡ (h, ghash_run h y (d ++ zero_pad d) (i / 16))
+    → next ≡ (cur.0, ghash_step cur.0 cur.1 (be_num b))
+    → b ≡ drop i d ++ replicate (16 - (length d - i)) 0
+    → next ≡ (h, ghash_run h y (d ++ zero_pad d) ((length d + 15) / 16))
+run-end-tail h y d i cur next b h1 h2 h3 hc hn hb =
+    let e : (length d + 15) / 16 ≡ suc (i / 16) = omega in
+    hn ∙ ap₂ (λ u v. (u, ghash_step u v (be_num b))) (ap (λ s. s.0) hc) (ap (λ s. s.1) hc)
+      ∙ ap (λ t. (h, ghash_step h (ghash_run h y (d ++ zero_pad d) (i / 16)) (be_num t))) (hb ∙ sym (tail-block d i h1 h2 h3))
+      ∙ ap (λ k. (h, ghash_run h y (d ++ zero_pad d) k)) (sym e)

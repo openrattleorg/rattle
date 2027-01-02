@@ -15,7 +15,7 @@ The outputs below are real, with long paths and hashes shortened. They come from
 | See the dependencies | `metadata`, `tree` | Python |
 | Pin and copy them | `lock`, `vendor` | Python |
 | Check a package against the index's rules | `publish`, `yank`, `unyank` | Python; `gh` only for `--submit` |
-| Find and update packages | `search`, `update` | Python and a [filled index](#what-is-not-there-yet) |
+| Find and update packages | `search`, `update` | Python and the network, or a checkout of the index |
 | Use your own index, or short names for commands | [`.rattle/config.toml`](README.md#settings) | Python |
 | See what a build needs and what is missing | `doctor` | Python |
 | Check again after each change | `watch` | What the command needs that it runs |
@@ -267,12 +267,13 @@ To bump a version, change `version` in `Rattle.json`, pack again and publish the
 ## Find and update packages
 
 ```console
-$ cargo rattle search --index /path/to/crates-index parser
+$ cargo rattle search json
+$ cargo rattle search --index /path/to/crates-index json   # a checkout, without the network
 $ cargo rattle update --dry-run
 $ cargo rattle update              # moves each package to its newest compatible version
 ```
 
-Search a checkout with `--index FOLDER` until the public site serves its generated `search.json`. `update` moves each entry of `Rattle.json` to the newest version that is not yanked and compatible with the one you have: the same first number, or the same first two while the first is 0. It writes `Rattle.json` and `Rattle.lock.json`. `--precise VERSION` sets one package, and `--dry-run` writes nothing. It never removes an entry.
+`search` reads the public index's list, `https://crates.openrattle.org/search.json`, or with `--index FOLDER` a checkout. `update` moves each entry of `Rattle.json` to the newest version that is not yanked and compatible with the one you have: the same first number, or the same first two while the first is 0. It writes `Rattle.json` and `Rattle.lock.json`. `--precise VERSION` sets one package, and `--dry-run` writes nothing. It never removes an entry.
 
 ## Install a program
 
@@ -290,7 +291,6 @@ $ cargo rattle uninstall NAME
 |---|---|
 | `doc` | Not a command |
 | Installing a package by name | `cargo rattle install tiny` is refused: `cannot install tiny from the index yet: a package archive holds crates and no build file ...`. Only `--path DIR` works. `--git` and `--registry` are not there |
-| A filled index and generated search listing | On 27 December 2026 `openrattleorg/crates-index` served `config.json`, `hosts.txt` and `reserved.txt` from GitHub and contained no package files. The public site returned 404 for `search.json`. The default search reports `search-missing` until that file is served. Use `--index FOLDER` to search a checkout. |
 | `audit`, `review`, `owners` | Planned in the RFCs, not commands |
 | Lock file in the build | A build never reads `Rattle.lock.json` |
 | Test of one test | The unit is a Bazel target |

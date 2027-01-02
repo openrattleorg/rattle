@@ -6,32 +6,62 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Tag {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
 use Rattle.hmac.crate.needs {𝓁} as needs
 from Rattle.hmac.specs use Holds, K0, ipad, opad, xor_pad
+from Rattle.hmac.specs.Sizes use holds-sizes
 from Rattle.sha256.specs use Holds as Sha256Holds, sha256
+from Rattle.sha256.specs.Sizes use holds-sizes as sha256-holds-sizes
+from native.List use length, length-append
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- The inner hash reads the data after what it has read, and the outer pad stays.
+-- The inner hash reads the data after what it has read, and the outer hash stays.
 pub impl-HmacSha256-update-returns : needs.impl-HmacSha256-update-returns-goal
 impl-HmacSha256-update-returns known key m holds =
     let D = known.args.data.now in
     let I = xor_pad ipad (K0 key) in
     let S = known.borrow-update.new in
     let read = known.update.ensures.value (I ++ m) holds.0 in
-    subst (λ s. Holds s.inner.state s.inner.buf s.inner.len s.outer_pad key (m ++ D)) (sym known.end-self)
+    subst
+      (λ s. Holds s.inner.state s.inner.buf s.inner.len s.outer.state s.outer.buf s.outer.len key (m ++ D))
+      (sym known.end-self)
       (subst (λ x. Sha256Holds S.state S.buf S.len x) (append_assoc I m D) read, holds.1)
 
--- Steps 6 to 9 of FIPS 198-1: the inner hash ends, and the outer hash reads K0 ⊕ opad and then it.
+-- Steps 6 to 9 of FIPS 198-1: the inner hash ends, and the outer hash, which has read K0 ⊕ opad, reads it.
 pub impl-HmacSha256-finish-returns : needs.impl-HmacSha256-finish-returns-goal
 impl-HmacSha256-finish-returns known key m holds =
-    let self = known.args.self in
     let inner = known.finish-inner_hash.result in
     let inner-is : inner ≡ sha256 (xor_pad ipad (K0 key) ++ m) =
       known.finish-inner_hash.ensures.value (xor_pad ipad (K0 key) ++ m) holds.0 in
-    let padded = known.update.ensures.value [] known.new-outer.ensures.value in
-    let both = known.update-2.ensures.value self.outer_pad padded in
-    known.finish.ensures.value (self.outer_pad ++ inner) both
-    ∙ ap (λ p. sha256 (p ++ inner)) holds.1
+    let both = known.update.ensures.value (xor_pad opad (K0 key)) holds.1 in
+    known.finish.ensures.value (xor_pad opad (K0 key) ++ inner) both
     ∙ ap (λ h. sha256 (xor_pad opad (K0 key) ++ h)) inner-is
+
+-- The outer hash has read 64 bytes and then reads 32, so neither its buffer nor its count is near its limit.
+pub impl-HmacSha256-finish-update-allowed : needs.impl-HmacSha256-finish-update-allowed-goal
+impl-HmacSha256-finish-update-allowed known bad =
+    let block = known.ranges.self-invariant.outer_block in
+    let sizes = sha256-holds-sizes block.0 block.1 in
+    absurd (elim bad [
+      | inl full ↦ omega (full, sizes.0)
+      | inr long ↦ omega (long, sizes.1, block.2, known.finish-inner_hash.range-length)
+    ])
+
+pub impl-HmacSha256-finish-finish-allowed : needs.impl-HmacSha256-finish-finish-allowed-goal
+impl-HmacSha256-finish-finish-allowed known long =
+    let block = known.ranges.self-invariant.outer_block in
+    let inner = known.finish-inner_hash.result in
+    let read = known.update.ensures.value block.0 block.1 in
+    let sizes = sha256-holds-sizes (block.0 ++ inner) read in
+    absurd (omega (long, sizes.1, length-append block.0 inner, block.2, known.finish-inner_hash.range-length))
+
+-- `hmac_sha256` gives `update` a message below the address space, to a hasher that has read one block.
+pub hmac_sha256-update-allowed : needs.hmac_sha256-update-allowed-goal
+hmac_sha256-update-allowed known bad =
+    let sizes = holds-sizes known.args.key.now [] known.new-mac.ensures.value in
+    absurd (elim bad [
+      | inl full ↦ omega (full, sizes.0)
+      | inr long ↦ omega (long, sizes.1, known.ranges.msg-length, known.wide_words.address_space)
+    ])

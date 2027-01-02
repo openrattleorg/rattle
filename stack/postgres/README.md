@@ -1,8 +1,8 @@
 # postgres
 
-A blocking PostgreSQL client for the Rattle back end, on `std::net`. It connects, signs in with SCRAM-SHA-256, runs statements through the extended query protocol, copies data in and out in text format, listens on channels and delivers their notifications (`LISTEN`/`NOTIFY`), and ends the session in order. Every decision lives in pure modules with no I/O (`message`, `frontend`, `scram`, `binding`, `login`, `exchange`, `copy`, `row`, `param`, `value`, `reuse`, `upgrade`, `notify`, `statements`), so they can be proved; what remains in `lib.rt` is a small amount of trusted I/O (the socket, the deadlines, the system's random bytes on Unix). Issue: [#282](https://github.com/openrattleorg/rattle/issues/282).
+A blocking PostgreSQL client for the Rattle back end, on `std::net`. It connects, signs in with SCRAM-SHA-256, runs statements through the extended query protocol, copies data in and out in text format, listens on channels and delivers their notifications (`LISTEN`/`NOTIFY`), and ends the session in order. Every decision lives in pure modules with no I/O (`message`, `frontend`, `scram`, `binding`, `login`, `exchange`, `copy`, `row`, `param`, `value`, `vector`, `reuse`, `upgrade`, `notify`, `statements`), so they can be proved; what remains in `lib.rt` is a small amount of trusted I/O (the socket, the deadlines, the system's random bytes on Unix). Issue: [#282](https://github.com/openrattleorg/rattle/issues/282).
 
-**TLS is on only when you ask for it** (`Config::tls`, below). Without it everything, the password proof included, crosses the network readable, so use that on a private network, never across the internet. A server that asks for a clear-text or an MD5 password is refused with an error that says why, and the password is never sent.
+**TLS is on only when you ask for it** (`Config::tls`, below). Without it everything, the password proof included, crosses the network readable, so use that on a private network, never across the internet. A server that asks for a clear-text or an MD5 password is refused with an error that says why, and the password is never sent. The one thing sent as it is is a short-lived [sign-in token](#sign-in-tokens) of a managed database, inside TLS.
 
 ```rust
 use postgres::{Config, Connection, Options};
@@ -27,12 +27,14 @@ db.close()?;
 |---|---|
 | `Connection::connect` | Start-up (protocol 3.0, `client_encoding=UTF8`), then sign in. One deadline, `connect_timeout`, covers connecting and signing in |
 | `query`, `execute` | `Parse`, `Bind`, `Describe`, `Execute`, `Sync` in one write. The SQL is one statement with `$1`, `$2`, ...; the values are sent in `Bind`, each with its own length, in text format. A raw `LISTEN` or `UNLISTEN` at the start is refused here — use `listen` and `unlisten`; a listener started from nested SQL is found by the pool's server check. There is no function that builds SQL from values, and a NUL byte in the SQL is refused. `execute` returns the count from the command tag |
-| `ToParam` | Strings, `bool`, the integer types, `f64`, `Bytea`, `Date`, `TimestampTz`, `Vec<T>` (a one-dimensional array), `&T` and `Option<T>` (`None` is NULL). A bare NULL has no type for the server to guess: write `$1::int` |
-| `Rows`, `Row` | Columns (name and type OID), rows, the command tag. `Row::get` gives `Option<&[u8]>` (`None` is NULL); `get_i32`, `get_i64` and `get_bool` read it in text or binary form and say `BadValue` when it does not fit; `get_text` reads text-typed columns in either form; `get_date` and `get_array` are text-only; `value` adds `get_f64`, `get_bytea`, `get_timestamptz` and `get_uuid` (also in text or binary form) |
+| `ToParam` | Strings, `bool`, the integer types, `f64`, `Bytea`, `Date`, `TimestampTz`, `Vec<T>` (a one-dimensional array), pgvector `Vector`, `&T` and `Option<T>` (`None` is NULL). A bare NULL has no type for the server to guess: write `$1::int` |
+| `Rows`, `Row` | Columns (name and type OID), rows, the command tag. `Row::get` gives `Option<&[u8]>` (`None` is NULL); `get_i32`, `get_i64` and `get_bool` read it in text or binary form and say `BadValue` when it does not fit; `get_text` reads text-typed columns in either form; `get_date`, `get_array` and `get_vector` are text-only; `value` adds `get_f64`, `get_bytea`, `get_timestamptz` and `get_uuid` (also in text or binary form) |
 | `transaction` | `BEGIN`, and a guard that `ROLLBACK`s when dropped. `commit` says `RolledBack` when the transaction had failed and the server rolled it back instead. One inside another is refused |
 | `Options::max_statements` | Off at 0, the default. Above 0, a connection keeps that many statements prepared on the server, so the SQL of a repeated call is parsed once. See [Statements kept between calls](#statements-kept-between-calls) |
 | `Options::cancel_timeout` | Off at 0, the default. Above 0, a statement that is still running at its deadline is cancelled on the server. See [Cancelling at the deadline](#cancelling-at-the-deadline) |
+| `run_transaction` | Runs a function in a transaction and commits, and runs it again when the server ended the transaction because it met another one. See [below](#transactions-that-run-again) |
 | `Config::tls`, `Tls` | TLS 1.3 with the certificate checked. See "TLS" below |
+| `Config::token` | A function that makes a [sign-in token](#sign-in-tokens), in place of a password |
 | `copy_from_stdin`, `copy_to_stdout` | `COPY ... FROM STDIN` and `COPY ... TO STDOUT` in text format (chapter 55 of the protocol docs; see [COPY](#copy)) |
 | `CopyIn` | The guard of a `COPY FROM STDIN`: `write` sends `CopyData`, `finish` sends `CopyDone` and gives the count from the `COPY n` tag, `fail` aborts with `CopyFail`. Dropping it without either aborts it too |
 | `CopyOut` | The data of a `COPY TO STDOUT` and its command tag; `rows_affected` reads the count |
@@ -141,6 +143,41 @@ getters (`year()`, `month()`, `day()`, and for `TimestampTz` also `hour()`,
 `minute()`, `second()`, `microsecond()`, `offset_seconds()`), so a day that
 does not exist or a year the server refuses cannot be constructed.
 
+## Vector search
+
+In a database with the [pgvector extension](https://github.com/pgvector/pgvector#vector-type)
+installed, use `Vector` for the text-format `vector` type. The constructor checks
+the application's expected column dimension, a count of 1 to 16,000 elements,
+and that every `f32` element is finite. Results are read by `Row::get_vector`;
+`None` is SQL NULL. The type OID is assigned by each database installation,
+so the getter checks the text rather than requiring a fixed OID.
+
+For a table `items` with an `embedding vector(3)` column:
+
+```rust
+use postgres::{Vector, VectorDistance};
+
+let target = Vector::new(3, vec![1.0, 0.0, 0.5])?;
+let limit = 5i64;
+let distance = VectorDistance::Euclidean;
+let sql = format!(
+    "SELECT id, embedding FROM items ORDER BY embedding {} $1::vector LIMIT $2::bigint",
+    distance.operator(),
+);
+let rows = db.query(&sql, &[&target, &limit])?;
+for row in &rows {
+    println!("{:?} {:?}", row.get_i64(0)?, row.get_vector(1)?);
+}
+```
+
+Only the fixed enum operator goes into the statement: `Euclidean` uses `<->`,
+`NegativeInnerProduct` uses `<#>`, and `Cosine` uses `<=>`. The vector, the
+limit and any additional filter values go in Bind parameters. The application
+supplies the SQL and the expected dimension; the client does not inspect the
+table schema. The extension ranks the results. This does not add binary
+vectors, index management, ORM helpers, or a proof of the server's ranking.
+Tests use scripted protocol answers rather than a live pgvector server.
+
 ## A pool of connections
 
 Each `Connection::connect` is a TCP connect and a SCRAM sign-in (PBKDF2, 4,096 rounds by default), so a server that opens one per request wastes most of its time there. `Pool` keeps connections and lends them out.
@@ -169,6 +206,7 @@ What it promises:
 
 - A connection that saw an I/O error, a timeout, a protocol error or a fatal server error is closed when it is returned, never handed out again.
 - A connection returned while it listens (`listen` without a matching `unlisten`; a raw `LISTEN` in `query` is refused, and `listen`/`unlisten` inside a transaction are refused too, so a rollback cannot make that record wrong) is closed, never handed to the next caller. A `LISTEN` or `UNLISTEN` run from inside a `DO` block, a function or a trigger is not recorded by `listen`, so when a query or COPY has run on a connection the pool asks the server for its channels with `SELECT pg_catalog.pg_listening_channels()` before keeping it (with a short time limit of its own, capped by `timeout`; on timeout or error the connection is closed), and closes it if it listens. Set `check_listening` to `false` for a server without that function. The pool drops the queued notifications of a connection it takes back.
+- A connection that goes back to the pool is reset with `DISCARD ALL` first (one more round trip, with a time limit of two seconds or `timeout` if that is shorter), so a setting, a role, a temporary table or an advisory lock of one caller is not there for the next; a connection that cannot be reset is closed.
 - A connection returned inside a transaction, open or failed, is closed too. It is not repaired: ending the session makes the server roll the transaction back, and nothing is sent on a connection in an unknown state. Commit or roll back before you drop the guard.
 - Old and long-idle connections are closed lazily, at the next `get` and at a return: there is no thread of its own, as in Go's `database/sql`. A quiet pool keeps its idle connections until the next `get` or `close`. A server that restarts leaves dead idle connections; the first statement on one fails with an error, the guard is dropped, and the next `get` opens a fresh one.
 - `close` ends the idle sessions, wakes every waiting `get` with `PoolError::Closed`, and closes the connections in use as they are returned.
@@ -193,8 +231,9 @@ let applied = migrate(&mut db, &migrations)?;   // the versions it applied, in o
 ```
 
 - The list is a version, a name and one statement of SQL each. Versions must be strictly increasing; an empty name or SQL, or a duplicated or out-of-order version, is refused before anything is sent.
-- Each applied migration is recorded in a `schema_migrations` table (created if needed) together with the SHA-256 of its SQL text (`crypto::sha256`, as lower-case hex, with `\r\n` read as `\n`). The migration and its record run in one transaction: if either fails, both are rolled back.
+- Each applied migration is recorded in a `schema_migrations` table (created if needed) together with the SHA-256 of its SQL text (`crypto::sha256`, as lower-case hex, with `\r\n` read as `\n`). The migration and its record run in one `READ COMMITTED` transaction, whatever the database's default: if either fails, both are rolled back.
 - An advisory lock (`pg_advisory_lock`) keeps two processes from migrating at once. It is released explicitly when the connection is usable, and by the session ending otherwise.
+- The `schema_migrations` table counts only if it is a plain table of this connection's role, of the owner of the database or of a superuser, with no trigger that can run another role's function. It is looked at and locked before it is read, and again before a record is written, so nobody can put another in its place in between. A role that may create tables in the schema could otherwise make the table first, and so say what has run or have its own code run by whoever migrates. A table of any other role is refused, also when the connection's role is a member of that one, since its other members could do the same. The way out, after a look at what the table holds: log in as the owner to migrate, or, after a look at its triggers too, give the table to the role that migrates (`ALTER TABLE schema_migrations OWNER TO deployer`). `SET ROLE app_owner` is no way out: a trigger function of the owner can run `SET ROLE NONE` and has the rights of the role that logged in. Rows are not judged, so grant nobody else `INSERT` on it. The two functions are public for a program with a table of the same kind: `trusted_table` and `lock_trusted_table` (the latter only inside a `READ COMMITTED` transaction: under a stricter level it would not see a trigger made since the transaction began, and is refused; where the server's default is stricter, run `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` as the transaction's first statement).
 - It refuses to run when the connection is already inside a transaction, when an applied migration's SQL text changed (the stored hash no longer matches), when the database has a version the list lacks, or when a version that was not applied is older than one that was. Migrations already applied with an unchanged text are skipped.
 - The migration SQL runs as written, with no values bound to it; the record's values travel in `Bind`, never inside the SQL.
 
@@ -204,7 +243,9 @@ SCRAM-SHA-256 as in RFC 5802 with the details of RFC 7677 and the PostgreSQL doc
 
 - the server's nonce begins with ours and adds to it;
 - the iteration count is at most `Options::max_iterations` (default 600,000; PostgreSQL uses 4,096), before any hashing is done, so a server cannot keep us busy;
+- and at least `Options::min_iterations` (default 4,096): the server chooses the salt and the count, and the proof it gets lets it try passwords, so a small count would make each try cheap. A server that stores its passwords with fewer iterations (`scram_iterations`) is refused until the option is lowered;
 - the server's signature is right, compared in constant time. After SCRAM has started, `AuthenticationOk` counts only once that has happened: a server that says "ok" without proving it knows the password is an error.
+- when a password was given and there is no TLS, a server that says `AuthenticationOk` at once and never starts SCRAM is an error too (`Error::Auth`): nothing else shows that it is the server that was meant. With TLS the certificate has shown it, and with no password given a server that trusts the connection is as good as before.
 
 Not done: SASLprep (RFC 4013/7613). The password is used as its UTF-8 bytes. For an ASCII password that is identical. For one with characters that SASLprep would change (such as a no-break space or a compatibility form), the proof differs from the server's and sign-in fails with `28P01`; it never succeeds wrongly. The user name is sent empty in the SCRAM message, as libpq does: PostgreSQL takes it from the start-up message.
 
@@ -238,6 +279,71 @@ What binding doesn't do: it doesn't help when the server's own private key is st
 - **A certificate with any other signature algorithm** ends the sign-in when the server offers binding. The client doesn't go on without it, because whoever chose the certificate could then turn the binding off. You won't meet this today: `x509` verifies no Ed25519, RSASSA-PSS, MD5 or SHA-1 signature, so the certificate check has already refused such a certificate. Compared with libpq: it fails for Ed25519 too (RFC 5929 leaves the binding undefined there), it can do RSASSA-PSS, and it follows the RFC's rule that SHA-256 replaces MD5 and SHA-1, which is left out here.
 - **Behind a proxy that ends TLS itself** and opens its own TLS connection to PostgreSQL, the certificates differ and the sign-in fails, as it should: the proxy is in the middle. (One that goes on without TLS is the first case above: the sign-in works unless binding is required.) There is no setting to turn binding off (libpq has `channel_binding=disable`).
 - **Without TLS** there is nothing to bind to: the client sends `n,,` and does not take an offer of `SCRAM-SHA-256-PLUS`. (libpq ends the sign-in when it sees that offer without TLS.)
+
+### Sign-in tokens
+
+Managed databases also take a short-lived token in place of a password, and ask for it in clear text. `Config::token` takes the function that makes one:
+
+```rust
+let config = Config::new(host, 5432, "app").tls(roots).token(move || fresh_token().map_err(|_| "no token"));
+```
+
+- A token needs TLS, and can't be bound to a certificate. `connect` refuses one without `Config::tls`, with `Tls::require_channel_binding` or next to a password, before it connects.
+- It is made after the certificate has been checked and only when the server asks for clear text. A server that asks for SCRAM or MD5 doesn't get it.
+- Every new connection asks for a new one, those of a `Pool` too, so a token that has run out is never used again. The function runs on the thread that connects: the connect deadline can't stop it, but the time it takes counts.
+- A password is still never sent in clear text, inside TLS either.
+
+[`db-token`](../db-token/README.md) makes the tokens of AWS.
+
+## Managed databases
+
+What each cloud's documents say about reaching its PostgreSQL with `Config::tls`, read on 23 December 2026. **Nobody has run this client against any of them with an account yet.** If you do, please say in [#1422](https://github.com/openrattleorg/rattle/issues/1422) which version it was and what happened. The client speaks TLS 1.3 only, so a server that stops at TLS 1.2 can't be reached.
+
+The roots are PEM or DER files. `Roots::add_der` takes DER, and `tls::pem::certificates` reads every certificate of a PEM file:
+
+```rust
+let mut roots = Roots::new();
+for der in tls::pem::certificates(&std::fs::read_to_string("global-bundle.pem")?)? {
+    roots.add_der(&der)?;
+}
+```
+
+| Database | Roots to trust | Host and sign-in |
+|---|---|---|
+| Amazon RDS and Aurora | [The bundle of all regions](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem), or `REGION/REGION-bundle.pem` beside it. GovCloud has its own | The endpoint's name, port 5432. A password, or a token of `db-token` |
+| Aurora DSQL | [Amazon Root CA 1](https://www.amazontrust.com/repository/AmazonRootCA1.pem) | The cluster's endpoint, port 5432, database `postgres`, a token of `db-token` |
+| Azure Database for PostgreSQL | [DigiCert Global Root G2](https://cacerts.digicert.com/DigiCertGlobalRootG2.crt) and [Microsoft RSA Root CA 2017](https://www.microsoft.com/pkiops/certs/Microsoft%20RSA%20Root%20Certificate%20Authority%202017.crt), both | The server's full name. A password, or an Entra access token for `https://ossrdbms-aad.database.windows.net` through `Config::token` |
+| Google Cloud SQL | The instance's own server CA: `gcloud sql ssl server-ca-certs list --format="value(cert)" --instance=NAME` | Needs a DNS name in the certificate, see below. A password, or an OAuth access token through `Config::token` |
+| OCI Database with PostgreSQL | The CA certificate under "Connection details" of the database system | The full name shown there, port 5432, a password |
+
+- **Cloud SQL.** By default each instance has a CA of its own, and its certificate has a DNS name only with Private Service Connect. This client always checks the name, so it can't reach the other instances in that mode. Choose the shared CA (`GOOGLE_MANAGED_CAS_CA`) or your own (`CUSTOMER_MANAGED_CAS_CA`): their certificates carry the instance's DNS name. Connect to that name, or keep the address in `Config::host` and put the name in `Tls::server_name`. For the shared CA the roots come from `gcloud sql ssl server-certs list --format="value(ca_cert.cert)" --instance=NAME`. A service account's user name is its e-mail address without `.gserviceaccount.com`.
+- **Through a tunnel**, such as a bastion of Oracle Cloud: connect to `127.0.0.1` and put the database's full name in `Tls::server_name`.
+- **Aurora DSQL** isn't all of PostgreSQL. A transaction that meets another one fails, at `commit` at the latest, with SQLSTATE `40001`: use [`run_transaction`](#transactions-that-run-again). A transaction changes at most 3,000 rows. It holds one statement that changes the schema, or statements that change rows, not both, so `postgres::migrate` and [`migrate`](../migrate/README.md) don't work there. The server ends a connection after an hour, which the pool's `max_lifetime` of 30 minutes stays under.
+
+### Google Cloud Spanner
+
+Spanner speaks its own protocol. For a database with the PostgreSQL dialect Google has [PGAdapter](https://github.com/GoogleCloudPlatform/pgadapter), a proxy that takes PostgreSQL connections and passes them on to Spanner. This client works through that proxy; it has no Spanner protocol of its own. What follows is from the proxy's documents, read on 23 December 2026. **Nobody has run this client against PGAdapter or Spanner yet**: the tests use a made-up server that gives a transaction the answers those documents name.
+
+Run the proxy beside your app, on the same machine or in the same pod:
+
+```sh
+java -jar pgadapter.jar -p PROJECT -i INSTANCE -d DATABASE
+```
+
+```rust
+let config = Config::new("127.0.0.1", 5432, "app").database("DATABASE");
+let mut db = Connection::connect(&config, &Options::default())?;
+let left = db.run_transaction(5, |tx| {
+    let rows = tx.query("SELECT balance FROM accounts WHERE id = $1", &[&1])?;
+    let balance = rows.get(0).ok_or(Error::BadValue("no such account"))?.get_i64(0)?.unwrap_or(0);
+    tx.execute("UPDATE accounts SET balance = $1 WHERE id = $2", &[&(balance - 50), &1])?;
+    Ok(balance - 50)
+})?;
+```
+
+- The proxy signs in to Google Cloud, with the credentials of the machine or a file named with `-c`. By default it asks its own clients for nothing and speaks plain text, so whoever reaches its port has its rights: keep the port on the loopback address. With `-a` it asks for a password in clear text, which this client refuses.
+- Spanner aborts read-write transactions as part of normal work. The proxy runs one again by itself where it can. When what the transaction had read has changed since, it says `40001`, and `run_transaction` runs yours again.
+- A statement that changes the schema can't run inside a transaction, so `postgres::migrate` and [`migrate`](../migrate/README.md) don't work there.
 
 ## Base64 for SCRAM
 
@@ -280,9 +386,18 @@ db.query("SELECT name FROM users WHERE id = $1", &[&2])?;   // Describe (stateme
 - **Parameter types** are not sent (`Parse` gives none), so the server infers them when it parses and they stay for as long as the statement is kept. **A kept statement is therefore not always the same as sending the SQL again**, as PostgreSQL says of `PREPARE` ("semantically almost equivalent", in its Notes). If the type of a column changes while a statement that writes to it is kept (`ALTER TABLE ... ALTER COLUMN ... TYPE`), the statement keeps the old type of its parameter: the server may refuse a value at `Bind` that it would now take (the caller gets that error once, and the next call parses anew), or take the value as the old type and convert it, with no error. The same holds for what the server reads when it parses, such as a date written in the SQL text under another `DateStyle`. After such a change, use a new connection, or run `DEALLOCATE ALL` on this one: the client then parses each statement anew. None of this was tried on a server; it is from PostgreSQL's documentation and source.
 - **Which table a name means** is settled when the statement is parsed, too. PostgreSQL parses a kept statement again when `search_path` changes or when a table that the statement uses is changed. It does not when a new table of the same name appears in a schema that comes earlier in an unchanged `search_path` (the same Notes of `PREPARE`). A kept statement that names the table without its schema then goes on reading and writing the old table, with no error, while a new connection uses the new one. A pool hands that connection on as it is. If you switch tables that way, write the schema in the SQL, or replace the connections that were open before the switch.
 - **One deadline** (`Options::timeout`) covers the call, a second sending included.
-- **A pool** hands a connection on with its statements: they belong to the session. The pool sends no `DISCARD ALL`. A new connection starts with none.
+- **A pool** hands a connection on with its statements: they belong to the session. So the pool resets such a connection with the statements that `DISCARD ALL` stands for, without `DEALLOCATE ALL` and `DISCARD PLANS`, all in one write. A statement that a caller prepared with `PREPARE` stays as well. A new connection starts with none.
 - **Behind a pooler in transaction or statement mode** (PgBouncer's `pool_mode`), a name belongs to whichever server connection the call happened to use. **Leave this off there.** With it on: a name can only meet a statement with the same SQL text (see Names), each miss outside a transaction costs a second sending, each miss inside one fails the transaction, and the statements pile up on the server's connections, because a `Close` reaches whichever connection is next. A pooler that tracks prepared statements itself (PgBouncer's `max_prepared_statements`) was not tried with this client, and nothing here says that the second sending works through one.
 - **What it costs when on:** a call can fail that would not fail with this off. Inside a transaction: once, after `DEALLOCATE`/`DISCARD` in the same session or a change of a table by anyone, and the transaction has failed with it. Outside one: once, when the error comes at `Bind` (see Parameter types). A cancel or a timeout while the server describes a kept statement costs that statement its place, and the next call parses it again. And the server plans a named statement differently: after some runs it may settle on one plan for all values (`plan_cache_mode` in the PostgreSQL docs), which for unevenly spread data can be slower than a plan for each call.
+
+## Transactions that run again
+
+A database may end a transaction because it met another one: SQLSTATE `40001` (at the isolation levels `REPEATABLE READ` and `SERIALIZABLE`, and always possible with Aurora DSQL and Spanner) or `40P01` (a deadlock). Nothing of it was kept, and the answer is to run it again from the start. `run_transaction(attempts, work)` does that:
+
+- It sends `BEGIN`, calls `work`, and sends `COMMIT`. If a statement that `work` gives back the error of, or the `COMMIT`, fails with one of those two codes, it rolls back, waits, and starts over on the same connection, `attempts` times in all. Then it returns the server's error.
+- The wait is up to 10 ms after the first attempt and doubles up to 1 s. Half of it is random, so that two transactions don't keep meeting.
+- Any other error rolls back and is returned at once. So is a connection that breaks or runs out of time during `COMMIT`: the server may have kept the transaction, and running it again could do it twice.
+- `work` may run several times. Keep out of it what must happen once, such as sending an e-mail, and read again inside it whatever it decides on.
 
 ## After an error
 
@@ -292,7 +407,7 @@ db.query("SELECT name FROM users WHERE id = $1", &[&2])?;   // Describe (stateme
 
 ## Limits and deadlines
 
-`Options`: `connect_timeout` 10 s; `timeout` 30 s for one statement (writing it and reading the whole answer, one deadline, so a server that sends a byte now and then cannot hold the caller); `max_message` 16 MiB, checked as soon as the five header bytes of a message are in, before anything is buffered; `max_rows` 1,000,000; `max_result_bytes` 64 MiB; `max_iterations` 600,000; `max_notifications` 1,000, the most notifications one connection holds at once, and `max_notification_bytes` 64 MiB, the most bytes of channel and payload text the queue holds at once (counted like `max_result_bytes`); a notification that arrives when the queue is full is `Error::TooLarge` and makes the connection unusable, so on a listening connection a statement that failed this way may still have taken effect. Every count and length inside a message is checked against the bytes that are left before anything is allocated, and the decoder never panics, whatever a server sends. It takes bytes in any split.
+`Options`: `connect_timeout` 10 s; `timeout` 30 s for one statement (writing it and reading the whole answer, one deadline, so a server that sends a byte now and then cannot hold the caller); `max_message` 16 MiB, checked as soon as the five header bytes of a message are in, before anything is buffered, and 30,000 bytes until the sign-in is done (`login::MAX_MESSAGE`, as in libpq), since until then nothing has shown who the server is; the parameters it reports take at most 256 KiB (`login::MAX_PARAMETERS`); `max_rows` 1,000,000; `max_result_bytes` 64 MiB; `max_iterations` 600,000 and `min_iterations` 4,096; `max_notifications` 1,000, the most notifications one connection holds at once, and `max_notification_bytes` 64 MiB, the most bytes of channel and payload text the queue holds at once (counted like `max_result_bytes`); a notification that arrives when the queue is full is `Error::TooLarge` and makes the connection unusable, so on a listening connection a statement that failed this way may still have taken effect. Every count and length inside a message is checked against the bytes that are left before anything is allocated, and the decoder never panics, whatever a server sends. It takes bytes in any split.
 
 ### Cancelling at the deadline
 
@@ -322,4 +437,4 @@ Turning channel binding off (see above), a client certificate (`sslcert`, `sslke
 stack/test.sh postgres
 ```
 
-The tests run a scripted fake server over loopback for the order of messages and for servers that misbehave. They also use the example of RFC 7677. The pool's tests use a fake server that takes many connections. For TLS (`src/tests/secure.rt`) the fake server speaks `SSLRequest` and then TLS with `tls::ServerConnection`, with certificates that the tests build and sign themselves: a good chain, a wrong name, an unknown root, no roots, a forged signature, an expired certificate, `N`, bytes after the `S`, direct negotiation with and without the ALPN name, a cut without `close_notify` and a silent server; and for channel binding a certificate that matches, another valid certificate in the middle, a server that doesn't offer it, an offer that was taken out, and both refusals of `require_channel_binding`. Real runs against an official `postgres` image, with and without `ssl=on`, are done by hand for now (see the PR): `a_pool_against_a_real_server_shares_few_sessions_and_drops_bad_ones` is `#[ignore]`d and runs with `PGHOST` (and `PGPORT`) set, a role `alice` with the password `pencil` and a database `shop`, as `postgres-tests --ignored`. `kept::statements_kept_on_a_real_server_run_once_and_follow_the_table` needs the same; it counts with a sequence that each call ran once, also after `DEALLOCATE ALL`, `DISCARD ALL` and `ALTER TABLE`. `cancel::a_real_server_stops_the_statement_and_never_the_next_one` needs the same, and runs over TLS when `PGSSLROOTCERT` is set. `a_real_server_takes_the_bound_password` needs the same with `ssl=on`, and `PGSSLROOTCERT`, the root certificate in DER; `PGHOST` has to be a name or an address in the server's certificate.
+The tests run a scripted fake server over loopback for the order of messages and for servers that misbehave. They also use the example of RFC 7677. The pool's tests use a fake server that takes many connections. For TLS (`src/tests/secure.rt`) the fake server speaks `SSLRequest` and then TLS with `tls::ServerConnection`, with certificates that the tests build and sign themselves: a good chain, a wrong name, an unknown root, no roots, a forged signature, an expired certificate, `N`, bytes after the `S`, direct negotiation with and without the ALPN name, a cut without `close_notify`, a silent server, and a server that asks for a sign-in token; and for channel binding a certificate that matches, another valid certificate in the middle, a server that doesn't offer it, an offer that was taken out, and both refusals of `require_channel_binding`. Real runs against an official `postgres` image, with and without `ssl=on`, are done by hand for now (see the PR): `a_pool_against_a_real_server_shares_few_sessions_and_drops_bad_ones` is `#[ignore]`d and runs with `PGHOST` (and `PGPORT`) set, a role `alice` with the password `pencil` and a database `shop`, as `postgres-tests --ignored`. `kept::statements_kept_on_a_real_server_run_once_and_follow_the_table` needs the same; it counts with a sequence that each call ran once, also after `DEALLOCATE ALL`, `DISCARD ALL` and `ALTER TABLE`. `cancel::a_real_server_stops_the_statement_and_never_the_next_one` needs the same, and runs over TLS when `PGSSLROOTCERT` is set. `a_real_server_takes_the_bound_password` needs the same with `ssl=on`, and `PGSSLROOTCERT`, the root certificate in DER; `PGHOST` has to be a name or an address in the server's certificate.

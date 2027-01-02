@@ -1,13 +1,13 @@
 # The stats job for openrattle.org
 
-The web page shows numbers from GitHub: stars, contributors, commits ahead of upstream, merged pull requests, and the fork table. This job keeps them current, for free. No count is typed by hand anywhere: not on the page, not in the README, whose tables `support_matrix.py` fills.
+The web page shows numbers from GitHub: stars, contributors, commits ahead of upstream, merged pull requests, and the fork table. This job keeps them current, for free. No count is typed by hand anywhere: not on the page, not in `docs/STATUS.md`, whose tables `support_matrix.py` fills.
 
 | Part | What it does |
 |---|---|
 | `numbers.json` | The one list of numbers: each one's name, words, format, where GitHub's API has it, and where it shows |
 | `src/stats.js` | All the logic: which GitHub calls to make, how to check the answers, what the file looks like |
 | `src/main.mjs` | One run: reads the last `stats.json`, asks GitHub, writes the new file only if the run succeeded |
-| `src/readme.js` | Writes `README.md` of `openrattleorg/stats` from the file: our numbers and the fork table as a text table, which rattle's README holds a copy of |
+| `src/readme.js` | Writes `README.md` of `openrattleorg/stats` from the file: our numbers and the fork table as a text table, which rattle's `docs/STATUS.md` holds a copy of |
 | `src/sponsors.js`, `src/sponsors.mjs` | Ask GitHub who sponsors us in public and make `sponsors.json` for the page, and `sponsors.svg` and `sponsors-dark.svg` for the README: organizations first, then people, each oldest first, with their pictures inside the files. A sponsor who chose to be private is never asked for, and one who stops is gone at the next run |
 | [`support_matrix.py`](../../.github/scripts/support_matrix.py) `--publish` | Makes `tables/` from `FUNCTIONALITY-CHECKLIST.yaml` and `site/support.json`: `tables.json`, the support tables for the page, and `original.json`, the table that compares us with the original Rattle |
 | `publish.sh` | One run and its commit: `src/main.mjs`, the support tables and the sponsor list, then `stats.json`, `README.md`, the three sponsor files and `tables/` are committed and pushed if they changed |
@@ -74,7 +74,7 @@ For Open Rattle, commits ahead is GitHub's `ahead_by` for upstream's default bra
 
 ## The support tables
 
-A pull request that finishes a feature sets its row in `FUNCTIONALITY-CHECKLIST.yaml` to `Yes` and names its test, which CI checks. Nothing else is needed: the next run after the merge makes every support table again, and the page shows the feature as done. The README and its translations hold the counts of their last refresh: `support_matrix.py` fills every marked table anew (`--forks` takes the fork table from the stats repository's `README.md`), and CI fails (`support_matrix.py --check`) on a marked table that nothing fills. If the tables cannot be made, the numbers are still pushed and the run fails. The sponsor list has the same rule.
+A pull request that finishes a feature sets its row in `FUNCTIONALITY-CHECKLIST.yaml` to `Yes` and names its test, which CI checks. Nothing else is needed: the next run after the merge makes every support table again, and the page shows the feature as done. `docs/STATUS.md` and the translated READMEs hold the counts of their last refresh: `support_matrix.py` fills every marked table anew (`--forks` takes the fork table from the stats repository's `README.md`), and CI fails (`support_matrix.py --check`) on a marked table that nothing fills. If the tables cannot be made, the numbers are still pushed and the run fails. The sponsor list has the same rule.
 
 ## Tests
 

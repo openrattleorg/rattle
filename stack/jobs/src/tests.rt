@@ -8,6 +8,17 @@ use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Lets a job go that waits for `release`, once `queue` shuts down: only then does it give a job back.
+fn release_at_shutdown(queue: &Arc<Queue>, release: Arc<AtomicU32>) -> std::thread::JoinHandle<()> {
+    let queue = Arc::clone(queue);
+    std::thread::spawn(move || {
+        while queue.push(Job::new("probe", |_| Ok(()))).is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        release.store(1, Ordering::SeqCst);
+    })
+}
+
 fn utc() -> Zone {
     Zone::fixed("UTC", Offset::UTC)
 }
@@ -189,7 +200,7 @@ fn a_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully() {
     // Shutting down: the running job finishes, the waiting ones come back
     // in order, the retry waiting for its next try too, and new ones are
     // refused.
-    let queue = Queue::new(1);
+    let queue = Arc::new(Queue::new(1));
     let (started, release) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
     let (s, r) = (Arc::clone(&started), Arc::clone(&release));
     queue.push(Job::new("slow", move |_| {
@@ -207,11 +218,10 @@ fn a_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully() {
     for name in ["second", "third"] {
         queue.push(Job::new(name, |_| Ok(()))).map_err(|_| ()).unwrap();
     }
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        release.store(1, Ordering::SeqCst);
-    });
-    assert_eq!(queue.shutdown(), ["second", "third"]);
+    let releaser = release_at_shutdown(&queue, release);
+    let mut left = queue.shutdown();
+    left.retain(|name| name != "probe");
+    assert_eq!(left, ["second", "third"]);
     releaser.join().unwrap();
     assert_eq!(queue.done(), 1);
     assert!(queue.push(Job::new("late", |_| Ok(()))).is_err());
@@ -487,7 +497,7 @@ fn an_async_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully
     assert!(times[2].1 - times[1].1 >= Duration::from_millis(40));
     assert!(times[3].1 - times[2].1 >= Duration::from_millis(80));
 
-    let queue = Queue::new(1);
+    let queue = Arc::new(Queue::new(1));
     let (started, release) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
     let (s, r) = (Arc::clone(&started), Arc::clone(&release));
     queue.push(Job::new_async("slow", move |_| {
@@ -509,13 +519,10 @@ fn an_async_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully
     for name in ["second", "third"] {
         queue.push(Job::new(name, |_| Ok(()))).map_err(|_| ()).unwrap();
     }
-    let releaser = std::thread::spawn(move || {
-        // Release after shutdown has started and set stopping, so the
-        // worker does not pick up queued jobs before shutdown runs.
-        std::thread::sleep(Duration::from_millis(200));
-        release.store(1, Ordering::SeqCst);
-    });
-    assert_eq!(queue.shutdown(), ["second", "third"]);
+    let releaser = release_at_shutdown(&queue, release);
+    let mut left = queue.shutdown();
+    left.retain(|name| name != "probe");
+    assert_eq!(left, ["second", "third"]);
     releaser.join().unwrap();
     assert_eq!(queue.done(), 1);
     assert!(queue.push(Job::new("late", |_| Ok(()))).is_err());

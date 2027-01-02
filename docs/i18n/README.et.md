@@ -53,7 +53,7 @@ Saatke julgelt ükskõik milline probleemiteade või pull request. Ausa vea eest
 
 - **Kood:** [`rattle/`](../../rattle/README.md) sisaldab keelt, kompilaatorit ja standardteeki; [`antt/`](../../antt/README.md) on tõestuste kontrollija; [`stack/`](../../stack/README.md) on veebirakenduste pinu. Selle crates register näitab, mida igaüks teeb ja millest sõltub.
 - **Dokumentatsioon:** [Keele juhend](../../rattle/docs/GUIDE.md) on kaustas `rattle/docs/`. Juurkausta [`docs/`](../../docs/templates/project-yaml/README.md) sisaldab projekti YAML-malle; [`stack/docs/`](../../stack/docs/README.md) on tööriist, mis genereerib API-lehti.
-- **Olek:** alustage [crates registrist](../../stack/README.md) või [platvormide toest](../../README.md#platform-support), et näha, mis praegu töötab. [PLAN](../../PLAN.yaml) loetleb praegused eesmärgid, [TODO](../../TODO.yaml) konkreetsed avatud ülesanded ja [ROADMAP](../../ROADMAP.yaml) pikaajalised platvormieesmärgid.
+- **Olek:** alustage [crates registrist](../../stack/README.md) või [platvormide toest](../STATUS.md#platform-support), et näha, mis praegu töötab. [PLAN](../../PLAN.yaml) loetleb praegused eesmärgid, [TODO](../../TODO.yaml) konkreetsed avatud ülesanded ja [ROADMAP](../../ROADMAP.yaml) pikaajalised platvormieesmärgid.
 
 ## Proovige kümne minutiga
 
@@ -1218,7 +1218,7 @@ Tootja kompilaatorit, draiverit ja kiipi usaldatakse, neid pole tõestatud.
 | Mac | AnTT ehitub ja puhverdab Apple siliconil: [kuidas](../../antt/docs/building-on-macos.md) | Ei |
 | Tõestused ja näited | Uued kontrollitud programmid [näidete](../../rattle/examples) seas | Jah |
 | Kompilaator ja teek | Diagnostika, lepingutega teegifunktsioonid | Jah |
-| Uurimistöö | [Avatud küsimused](../../README.md#open-questions) allpool | Avage esmalt ülesanne |
+| Uurimistöö | [Avatud küsimused](../ABOUT.md#open-questions) allpool | Avage esmalt ülesanne |
 
 Macis alustage [AnTT-st](../../antt/docs/building-on-macos.md): see ehitub umbes kümne minutiga. Täielik Rattle kompilaator ehitatakse x86-64 Linuxis ja see võtab tunde; Macis aitab x86-64 Linuxiga virtuaalmasin. Sihtmärgid on Linux, macOS, Windows, iOS, Android, veeb, ARM64, RISC-V ja GPU. [Teekaardil](../../ROADMAP.yaml) on igaühel jälgimisülesanne.
 

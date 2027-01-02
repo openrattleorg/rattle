@@ -315,6 +315,8 @@ super::matters! {
         InstanceIsNotFilled = "instance-is-not-filled" { binder: Thing, head: Thing, wanted: Shown, why: Box<NotFilled>, forced_to: Option<Shown> },
         /// An `open` line opens a name, or a projection of one, whose instance argument is left out.
         InstanceOfAnOpenedName = "instance-of-an-opened-name" { binder: Thing, head: Thing },
+        /// An instance argument is left out inside an `axiom` statement, where synthesized instance lookups are forbidden.
+        InstanceSearchInAxiomStatement = "instance-search-in-axiom-statement" { binder: Thing, head: Thing },
     }
     Internal {
         /// The kernel refuses a definition that antt derives for a `data` declaration, and not for a limit.
@@ -531,6 +533,10 @@ super::matters! {
         UnfoldingOfNoDefinition = "unfolding-of-no-definition" { item: Thing },
         /// An `unfolding` line, or an `unfold … in`, names a definition of another module that is not marked `unfoldable`.
         UnfoldingOfWhatDoesNotUnfoldHere = "unfolding-of-what-does-not-unfold-here" { definition: Thing },
+        /// A tactic call appears directly inside an `axiom` statement.
+        TacticInAxiomStatement = "tactic-in-axiom-statement" { tactic: Thing },
+        /// An `unfold … in` expression appears directly inside an `axiom` statement.
+        UnfoldInAxiomStatement = "unfold-in-axiom-statement",
     }
     ScrutineeInCase {
         /// A recursive call stands in a case of an `elim` that names a hypothesis, on a variable that is bound outside the function.

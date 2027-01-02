@@ -53,7 +53,7 @@ Open Rattle, Rattle का ओपन सोर्स सामुदायिक
 
 - **कोड:** [`rattle/`](../../rattle/README.md) में भाषा, कंपाइलर और मानक लाइब्रेरी है; [`antt/`](../../antt/README.md) प्रूफ़ चेकर है; [`stack/`](../../stack/README.md) वेब एप्लिकेशन स्टैक है। इसकी crate सूची बताती है कि हर crate क्या करता है और किस पर निर्भर है।
 - **दस्तावेज़:** [भाषा गाइड](../../rattle/docs/GUIDE.md) `rattle/docs/` में है। मूल [`docs/`](../../docs/templates/project-yaml/README.md) में प्रोजेक्ट के YAML टेम्पलेट हैं; [`stack/docs/`](../../stack/docs/README.md) API पेज बनाने वाला टूल है।
-- **स्थिति:** अभी क्या चलता है, इसके लिए [crate सूची](../../stack/README.md) या [प्लेटफ़ॉर्म समर्थन](../../README.md#platform-support) से शुरू करें। [PLAN](../../PLAN.yaml) में मौजूदा लक्ष्य, [TODO](../../TODO.yaml) में खुले काम, और [ROADMAP](../../ROADMAP.yaml) में लंबी अवधि के प्लेटफ़ॉर्म लक्ष्य हैं।
+- **स्थिति:** अभी क्या चलता है, इसके लिए [crate सूची](../../stack/README.md) या [प्लेटफ़ॉर्म समर्थन](../STATUS.md#platform-support) से शुरू करें। [PLAN](../../PLAN.yaml) में मौजूदा लक्ष्य, [TODO](../../TODO.yaml) में खुले काम, और [ROADMAP](../../ROADMAP.yaml) में लंबी अवधि के प्लेटफ़ॉर्म लक्ष्य हैं।
 
 ## दस मिनट में आज़माएँ
 
@@ -1218,7 +1218,7 @@ TPU, Trainium और Inferentia अपने निर्देश सेट प
 | Mac | AnTT Apple silicon पर बनता और कैश करता है: [कैसे](../../antt/docs/building-on-macos.md) | नहीं |
 | प्रमाण और उदाहरण | [उदाहरणों](../../rattle/examples) में नए सत्यापित प्रोग्राम | हाँ |
 | कंपाइलर और लाइब्रेरी | डायग्नोस्टिक्स, अनुबंध वाले लाइब्रेरी फ़ंक्शन | हाँ |
-| शोध | नीचे के [खुले सवाल](../../README.md#open-questions) | पहले इश्यू खोलें |
+| शोध | नीचे के [खुले सवाल](../ABOUT.md#open-questions) | पहले इश्यू खोलें |
 
 Mac पर [AnTT](../../antt/docs/building-on-macos.md) से शुरू करें: यह लगभग दस मिनट में बनता है। पूरा Rattle कंपाइलर x86-64 Linux पर बनता है और घंटे लेता है; Mac पर x86-64 Linux VM काम करती है। लक्ष्य Linux, macOS, Windows, iOS, Android, वेब, ARM64, RISC-V और GPU है। [रोडमैप](../../ROADMAP.yaml) में हर एक का ट्रैकिंग इश्यू है।
 

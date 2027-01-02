@@ -1144,6 +1144,7 @@ mod axioms_passed_on {
 /// program's extension under one of these names is not bound: its module could say that an operation means something else.
 mod native_names {
     use crate::session::{CheckOptions, Checked, MemoryModules, check_with};
+    use antt_terms::Error;
     use antt_terms::native::{
         ExtensionRef, Field, NativeExtension, NativeModule, NativeRegistry, Peeled, Produced,
         ScalarLiterals,
@@ -1210,9 +1211,11 @@ mod native_names {
             Some(Vec::from_iter(Some(n).filter(|&n| n > 0)))
         }
         // (the sum, which the module above does not define)
-        fn reduce(&self, _: usize, args: &[&[u8]]) -> Produced {
+        fn reduce(&self, _: usize, args: &[&[u8]]) -> Result<Produced, Error> {
             let sum = args.iter().map(|a| a.first().copied().unwrap_or(0)).sum();
-            Produced::Lit(Vec::from_iter(Some(sum).filter(|&n: &u8| n > 0)))
+            Ok(Produced::Lit(Vec::from_iter(
+                Some(sum).filter(|&n: &u8| n > 0),
+            )))
         }
     }
 

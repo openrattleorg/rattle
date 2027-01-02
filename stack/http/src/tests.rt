@@ -186,6 +186,34 @@ fn a_path_with_an_empty_segment_is_not_another_path() {
 }
 
 #[test]
+fn a_last_star_segment_takes_the_rest_of_the_path() {
+    let router = Router::new().route("GET", "/docs/index", 1).route("GET", "/docs/*page", 2).route("GET", "/u/:id/*rest", 3);
+    let page = |value: &str| vec![("page".to_string(), value.to_string())];
+    // One segment, many, and a trailing slash.
+    assert_eq!(router.find("GET", "/docs/a"), Found::Route(&2, page("a")));
+    let deep = vec!["d"; 100].join("/");
+    assert_eq!(router.find("GET", &format!("/docs/{deep}")), Found::Route(&2, page(&deep)));
+    assert_eq!(router.find("GET", "/docs/a/b%20c/"), Found::Route(&2, page("a/b c")));
+    // A route added earlier wins.
+    assert_eq!(router.find("GET", "/docs/index"), Found::Route(&1, vec![]));
+    assert_eq!(
+        router.find("GET", "/u/7/x/y"),
+        Found::Route(&3, vec![("id".to_string(), "7".to_string()), ("rest".to_string(), "x/y".to_string())])
+    );
+    // It takes at least one segment, no empty one, and no broken escape.
+    for path in ["/docs", "/docs/", "/docs//a", "/docs/a//b", "/docs/a/%zz", "/u/7", "/other/a"] {
+        assert_eq!(router.find("GET", path), Found::NotFound, "{path}");
+    }
+    assert_eq!(router.find("PUT", "/docs/a/b"), Found::NotAllowed(vec!["GET".into()]));
+    // Before the end, or with no name, a star is an ordinary character.
+    let literal = Router::new().route("GET", "/*a/b", 1).route("GET", "/c/*", 2);
+    assert_eq!(literal.find("GET", "/*a/b"), Found::Route(&1, vec![]));
+    assert_eq!(literal.find("GET", "/c/*"), Found::Route(&2, vec![]));
+    assert_eq!(literal.find("GET", "/x/b"), Found::NotFound);
+    assert_eq!(literal.find("GET", "/c/x"), Found::NotFound);
+}
+
+#[test]
 fn a_path_with_other_methods_lists_them() {
     let router = Router::new()
         .route("GET", "/a/:x", 1)
@@ -805,6 +833,25 @@ fn a_streamed_response_of_known_length_has_that_length_and_no_chunks() {
 }
 
 #[test]
+fn a_redirect_and_a_refusal_say_their_phrase_on_the_first_line() {
+    // A 101 has no `Content-Length`, not even a zero.
+    assert_eq!(Response::new(101).to_bytes(), b"HTTP/1.1 101 Switching Protocols\r\n\r\n");
+    let phrases = [
+        (302, "Found"),
+        (303, "See Other"),
+        (401, "Unauthorized"),
+        (409, "Conflict"),
+        (415, "Unsupported Media Type"),
+        (422, "Unprocessable Content"),
+        (426, "Upgrade Required"),
+    ];
+    for (status, phrase) in phrases {
+        let head = String::from_utf8(Response::new(status).to_bytes()).unwrap();
+        assert_eq!(head, format!("HTTP/1.1 {status} {phrase}\r\nContent-Length: 0\r\n\r\n"));
+    }
+}
+
+#[test]
 fn new_headers_change_the_headers_and_nothing_else() {
     let pieces = || vec![Ok(b"ab".to_vec()), Ok(b"c".to_vec())].into_iter();
     let new = || vec![("B".to_string(), "2".to_string())];
@@ -858,22 +905,5 @@ fn an_origin_is_this_site_by_its_host_and_over_tls_by_its_scheme_too() {
         for origin in ["null", "", "https://", "a.example", "https://b.example", "https://a.example.b", "https://a.example/x", "ws://a.example"] {
             assert!(!is_this_site(origin, "a.example", over_tls), "{origin}");
         }
-    }
-}
-
-#[test]
-fn a_redirect_and_a_refusal_say_their_phrase_on_the_first_line() {
-    let phrases = [
-        (302, "Found"),
-        (303, "See Other"),
-        (401, "Unauthorized"),
-        (409, "Conflict"),
-        (415, "Unsupported Media Type"),
-        (422, "Unprocessable Content"),
-        (426, "Upgrade Required"),
-    ];
-    for (status, phrase) in phrases {
-        let head = String::from_utf8(Response::new(status).to_bytes()).unwrap();
-        assert_eq!(head, format!("HTTP/1.1 {status} {phrase}\r\nContent-Length: 0\r\n\r\n"));
     }
 }

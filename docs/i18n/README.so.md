@@ -53,7 +53,7 @@ Ha ka gabban inaad soo dirto issue ama codsi pull kasta. Cidna kuma xannibno kha
 
 - **Koodhka:** luqadda, compiler-ka iyo maktabadda caadiga ah waxay ku jiraan [`rattle/`](../../rattle/README.md); hubiyaha caddayntu [`antt/`](../../antt/README.md); stack-ga barnaamijyada web-ku [`stack/`](../../stack/README.md). Tusmada crate-kiisu wuxuu muujinayaa waxa crate kasta qabto iyo waxa uu ku tiirsan yahay.
 - **Dukumentiyo:** [hagaha luqadda](../../rattle/docs/GUIDE.md) wuxuu ku jiraa `rattle/docs/`. Xididka [`docs/`](../../docs/templates/project-yaml/README.md) wuxuu hayaa qaababka YAML ee mashruuca; [`stack/docs/`](../../stack/docs/README.md) waa qalabka soo saara bogagga API.
-- **Xaalada:** ka bilow [tusmada crate](../../stack/README.md) ama [taageerada madallada](../../README.md#platform-support) si aad u ogaato waxa hadda shaqeeya. [PLAN](../../PLAN.yaml) wuxuu taxaa hadafyada hadda, [TODO](../../TODO.yaml) hawlaha furan ee gaarka ah, [ROADMAP](../../ROADMAP.yaml) hadafyada madallada ee muddada dheer.
+- **Xaalada:** ka bilow [tusmada crate](../../stack/README.md) ama [taageerada madallada](../STATUS.md#platform-support) si aad u ogaato waxa hadda shaqeeya. [PLAN](../../PLAN.yaml) wuxuu taxaa hadafyada hadda, [TODO](../../TODO.yaml) hawlaha furan ee gaarka ah, [ROADMAP](../../ROADMAP.yaml) hadafyada madallada ee muddada dheer.
 
 ## Ku tijaabi toban daqiiqo
 
@@ -1218,7 +1218,7 @@ Compiler-ka, driver-ka iyo chip-ka samaynta waa la aaminaa, lama caddeeyo.
 | Mac | Ku dhis oo cache-geli AnTT Apple silicon: [sida](../../antt/docs/building-on-macos.md) | Maya |
 | Caddaymo iyo tusaalooyin | Barnaamijyo cusub oo la hubiyay oo ku jira [tusaalooyinka](../../rattle/examples) | Haa |
 | Compiler iyo maktabad | Baadhis, hawlo maktabadeed oo leh heshiisyo | Haa |
-| Cilmi-baaris | [Su'aalaha furan](../../README.md#open-questions) ee hoose | Marka hore fur issue |
+| Cilmi-baaris | [Su'aalaha furan](../ABOUT.md#open-questions) ee hoose | Marka hore fur issue |
 
 Mac, ka bilow [AnTT](../../antt/docs/building-on-macos.md): wuxuu dhismaa wax ka yar toban daqiiqo. Compiler-ka Rattle ee buuxa wuxuu ku dhismaa x86-64 Linux wuxuuna qaataa saacado; Mac, VM x86-64 Linux ah ayaa shaqaysa. Hadafku waa Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V iyo GPU. [Khariidadda jidka](../../ROADMAP.yaml) waxay mid kasta u leedahay issue dabagal ah.
 

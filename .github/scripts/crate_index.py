@@ -10,7 +10,7 @@ follows a symbolic link). `archive` is V4 to V6, for the archive of one record: 
 and never extracts it, and `Download` fetches one, with the network behind two functions that it is given. `bazel query`
 (V7) is not here.
 
-Today nothing calls this program (no workflow does). It will decide what a bot merges, so every refusal has a stable code (`--explain`
+`crate_index_bot.py` runs `check`, `lint` and `archive`. This will decide what a bot merges, so every refusal has a stable code (`--explain`
 prints them all with the rule that gives each) and hostile input is refused with a reason and never ends in a traceback.
 
   crate_index.py check OLD NEW --author ID [--approved ID]... [--approved-login ID=LOGIN]... [--recent-new-names N]

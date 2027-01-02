@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+
+//! Security headers: fields that tell a browser to be stricter with an answer.
+//!
+//! Owns: `Config`, which builds a `Security` layer, and the checks of the
+//! values it is given. Never absorbs: redirecting `http://` to `https://`
+//! (that is the server's or the proxy's job), and writing a content security
+//! policy for the app, which only the app can do.
+//!
+//! The properties it keeps, tested in `security/tests.rt`:
+//! - `Config::new()` adds `X-Content-Type-Options: nosniff` (Fetch standard),
+//!   `X-Frame-Options: DENY` (RFC 7034) and
+//!   `Referrer-Policy: strict-origin-when-cross-origin` (W3C Referrer Policy),
+//!   and nothing else (`the_defaults_are_three_headers`);
+//! - `Strict-Transport-Security` (RFC 6797) is added only when asked for,
+//!   because a browser remembers it: a host that stops serving HTTPS cannot
+//!   be reached by that browser until the time is over
+//!   (`strict_transport_is_only_there_when_asked_for`);
+//! - `Content-Security-Policy` is added only when the app gives one, as it
+//!   gives it (`a_content_security_policy_is_sent_as_given`);
+//! - a header that the handler has set itself, under any case of its name, is
+//!   left as it is and not added a second time, so one route can differ from
+//!   the rest (`what_the_handler_set_is_kept`);
+//! - a value that cannot be sent, or a referrer policy that is not one, is
+//!   refused by `build` (`bad_values_are_refused_when_built`);
+//! - on a whole router the headers are on a 404 and a 405 too
+//!   (`a_whole_router_has_them_on_every_answer`).
+//!
+//! Use it with `Stack::router`, and add it first, so that an answer that
+//! another layer makes (a 403, a 429) has the headers too. The layer does not
+//! see what the server answers by itself: a request that it cannot read, or a
+//! handler that panics.
+
+use crate::headers::with_field;
+use crate::Layer;
+use http::response::Response;
+use server::{Call, Handler};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The referrer policies that the W3C Referrer Policy names.
+const REFERRER_POLICIES: [&str; 8] = [
+    "no-referrer",
+    "no-referrer-when-downgrade",
+    "origin",
+    "origin-when-cross-origin",
+    "same-origin",
+    "strict-origin",
+    "strict-origin-when-cross-origin",
+    "unsafe-url",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Not one of the referrer policies.
+    BadReferrerPolicy(String),
+    /// A content security policy that is empty, starts or ends with a space,
+    /// or has a byte that is not printable ASCII.
+    BadContentSecurityPolicy(String),
+}
+
+/// Which pages may show an answer in a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Frames {
+    /// None.
+    #[default]
+    Deny,
+    /// Pages of the same origin.
+    SameOrigin,
+    /// Any page: no `X-Frame-Options` is added.
+    Any,
+}
+
+/// Which headers are added.
+#[derive(Clone, Debug)]
+pub struct Config {
+    frames: Frames,
+    referrer: String,
+    transport: Option<String>,
+    policy: Option<String>,
+    error: Option<Error>,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            frames: Frames::Deny,
+            referrer: "strict-origin-when-cross-origin".to_string(),
+            transport: None,
+            policy: None,
+            error: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn new() -> Config {
+        Config::default()
+    }
+
+    /// Which pages may show an answer in a frame (none unless set).
+    pub fn frames(mut self, frames: Frames) -> Config {
+        self.frames = frames;
+        self
+    }
+
+    /// What a browser says about this page when it leaves it, such as
+    /// `no-referrer`. With `no-referrer` a browser also sends `Origin: null`
+    /// with a form, which `csrf` refuses from a browser that sends no
+    /// `Sec-Fetch-Site`.
+    pub fn referrer_policy(mut self, policy: &str) -> Config {
+        if !REFERRER_POLICIES.contains(&policy) {
+            self.error.get_or_insert(Error::BadReferrerPolicy(policy.to_string()));
+        }
+        self.referrer = policy.to_string();
+        self
+    }
+
+    /// Tells a browser to use only HTTPS for this host for `max_age`, to the
+    /// second. No time at all tells it to forget. Browsers ignore the field
+    /// on plain HTTP.
+    pub fn strict_transport(mut self, max_age: Duration) -> Config {
+        self.transport = Some(format!("max-age={}", max_age.as_secs()));
+        self
+    }
+
+    /// `strict_transport`, for every subdomain of this host too. Each of them
+    /// must then serve HTTPS.
+    pub fn strict_transport_with_subdomains(mut self, max_age: Duration) -> Config {
+        self.transport = Some(format!("max-age={}; includeSubDomains", max_age.as_secs()));
+        self
+    }
+
+    /// What a page may load and run, such as `default-src 'self'`. It is not
+    /// read here beyond what a header value may hold.
+    pub fn content_security_policy(mut self, policy: &str) -> Config {
+        let printable = policy.bytes().all(|b| (0x20..=0x7e).contains(&b));
+        if policy.is_empty() || !printable || policy.starts_with(' ') || policy.ends_with(' ') {
+            self.error.get_or_insert(Error::BadContentSecurityPolicy(policy.to_string()));
+        }
+        self.policy = Some(policy.to_string());
+        self
+    }
+
+    /// The layer, or the first mistake made while configuring it.
+    pub fn build(self) -> Result<Security, Error> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let mut fields = vec![("X-Content-Type-Options", "nosniff".to_string())];
+        match self.frames {
+            Frames::Deny => fields.push(("X-Frame-Options", "DENY".to_string())),
+            Frames::SameOrigin => fields.push(("X-Frame-Options", "SAMEORIGIN".to_string())),
+            Frames::Any => {}
+        }
+        fields.push(("Referrer-Policy", self.referrer));
+        if let Some(transport) = self.transport {
+            fields.push(("Strict-Transport-Security", transport));
+        }
+        if let Some(policy) = self.policy {
+            fields.push(("Content-Security-Policy", policy));
+        }
+        Ok(Security(Arc::new(fields)))
+    }
+}
+
+/// The layer. Use it with `Stack::router`.
+#[derive(Clone)]
+pub struct Security(Arc<Vec<(&'static str, String)>>);
+
+impl Security {
+    /// `response` with each field that it does not have yet.
+    fn apply(&self, mut response: Response) -> Response {
+        for (name, value) in self.0.iter() {
+            if !response.headers().iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                response = with_field(response, name, value);
+            }
+        }
+        response
+    }
+}
+
+impl Layer for Security {
+    fn wrap(&self, inner: Handler) -> Handler {
+        let me = self.clone();
+        Box::new(move |call: &Call| me.apply(inner(call)))
+    }
+}
+
+#[cfg(test)]
+mod tests;

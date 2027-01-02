@@ -53,7 +53,7 @@ Her pirsgirêk an pull request bê tirs bişîne. Em tu kesî ji ber xeletiyeke 
 
 - **Kod:** ziman, berhevkar û pirtûkxaneya bingehîn di [`rattle/`](../../rattle/README.md) de ne; kontrolkarê delîlan di [`antt/`](../../antt/README.md) de; stack-a sepanên webê di [`stack/`](../../stack/README.md) de. Nîşana crate-ên wê nîşan dide her crate çi dike û pişta xwe bi çi ve girê dide.
 - **Belge:** [rêbera ziman](../../rattle/docs/GUIDE.md) di `rattle/docs/` de ye. [`docs/`](../../docs/templates/project-yaml/README.md) ya kokê qalibên YAML ên projeyê hildigire; [`stack/docs/`](../../stack/docs/README.md) amûra ku rûpelên API ava dike ye.
-- **Rewş:** ji [nîşana crate-an](../../stack/README.md) an [piştgiriya platforman](../../README.md#platform-support) dest pê bike ji bo tiştên ku niha dixebitin. [PLAN](../../PLAN.yaml) armancên niha rêz dike, [TODO](../../TODO.yaml) karên vekirî yên diyar, û [ROADMAP](../../ROADMAP.yaml) armancên platforman ên demdirêj.
+- **Rewş:** ji [nîşana crate-an](../../stack/README.md) an [piştgiriya platforman](../STATUS.md#platform-support) dest pê bike ji bo tiştên ku niha dixebitin. [PLAN](../../PLAN.yaml) armancên niha rêz dike, [TODO](../../TODO.yaml) karên vekirî yên diyar, û [ROADMAP](../../ROADMAP.yaml) armancên platforman ên demdirêj.
 
 ## Di deh deqeyan de biceribîne
 
@@ -1218,7 +1218,7 @@ Berhevkar, driver û çîpa firoşkar bawerpêkirî ne, nehatine delîlkirin.
 | Mac | AnTT li silicon-a Apple ava bike û cache bike: [çawa](../../antt/docs/building-on-macos.md) | Na |
 | Delîl û mînak | Bernameyên nû yên kontrolkirî di [mînakan](../../rattle/examples) de | Erê |
 | Berhevkar û pirtûkxane | Teşhîsa xeletiyan, fonksiyonên pirtûkxaneyê yên bi peyman | Erê |
-| Lêkolîn | [Pirsên vekirî](../../README.md#open-questions) yên li jêr | Pêşî pirsgirêkekê veke |
+| Lêkolîn | [Pirsên vekirî](../ABOUT.md#open-questions) yên li jêr | Pêşî pirsgirêkekê veke |
 
 Li Mac-ê bi [AnTT](../../antt/docs/building-on-macos.md) dest pê bike: di bin deh deqeyan de tê avakirin. Berhevkarê tevahî yê Rattle li Linux-a x86-64 tê avakirin û bi saetan dikişîne; li Mac-ê Linux-a x86-64 di makîneyeke virtual de dixebite. Armanc Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V û GPU ne. Ji bo her yekê [nexşerê](../../ROADMAP.yaml) pirsgirêka şopandinê heye.
 

@@ -4,7 +4,8 @@
 //! of parameters.
 //! Never absorbs: calling the handler, which is the caller's.
 //! The properties it keeps, tested in `tests.rt`: a path matches a pattern
-//! only segment by segment, never by prefix; the first route added wins;
+//! only segment by segment, never by prefix, and only a last segment
+//! `*name` takes more than one; the first route added wins;
 //! a path some route has but not for this method gives `NotAllowed` with
 //! every method it does allow, so the server can answer 405 with `Allow`;
 //! a parameter with broken percent encoding matches nothing; a `fallback`
@@ -26,6 +27,8 @@ struct Route<H> {
 enum Segment {
     Literal(String),
     Param(String),
+    /// Only ever the last segment of a pattern.
+    Rest(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,11 +55,27 @@ impl<H> Router<H> {
     /// itself. One with a space or a letter beyond ASCII also matches what a
     /// browser sends for it: `/café` takes `/caf%C3%A9`. The path of the
     /// request stays as it was sent.
+    ///
+    /// A last segment `*name` matches the rest of the path: one or more
+    /// non-empty segments, each percent decoded, bound to `name` with `/`
+    /// between them. A `%2F` in the path also becomes a `/` there, so do not
+    /// take the value as a safe file path without checking it. Anywhere but
+    /// at the end, or with no name, a `*` is an ordinary character. A route
+    /// added earlier still wins, so add this kind after the narrower ones.
     pub fn route(mut self, method: &str, pattern: &str, handler: H) -> Router<H> {
-        let pattern = split(pattern)
-            .map(|s| match s.strip_prefix(':') {
-                Some(name) => Segment::Param(name.to_string()),
-                None => Segment::Literal(s.to_string()),
+        let parts: Vec<&str> = split(pattern).collect();
+        let last = parts.len().saturating_sub(1);
+        let pattern = parts
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if let Some(name) = s.strip_prefix(':') {
+                    Segment::Param(name.to_string())
+                } else if let Some(name) = s.strip_prefix('*').filter(|name| i == last && !name.is_empty()) {
+                    Segment::Rest(name.to_string())
+                } else {
+                    Segment::Literal(s.to_string())
+                }
             })
             .collect();
         self.routes.push(Route { method: method.to_string(), pattern, handler });
@@ -104,7 +123,15 @@ fn split(path: &str) -> impl Iterator<Item = &str> {
 }
 
 fn matches(pattern: &[Segment], segments: &[&str]) -> Option<Vec<(String, String)>> {
-    if pattern.len() != segments.len() {
+    let (pattern, rest) = match pattern.split_last() {
+        Some((Segment::Rest(name), before)) => (before, Some(name)),
+        _ => (pattern, None),
+    };
+    let long_enough = match rest {
+        Some(_) => segments.len() > pattern.len(),
+        None => segments.len() == pattern.len(),
+    };
+    if !long_enough {
         return None;
     }
     let mut params = Vec::new();
@@ -115,7 +142,19 @@ fn matches(pattern: &[Segment], segments: &[&str]) -> Option<Vec<(String, String
             Segment::Literal(_) => return None,
             Segment::Param(_) if have.is_empty() => return None,
             Segment::Param(name) => params.push((name.clone(), percent_decode(have)?)),
+            // `route` puts it last only, and it was taken off above.
+            Segment::Rest(_) => return None,
         }
+    }
+    if let Some(name) = rest {
+        let mut decoded = Vec::new();
+        for have in segments.get(pattern.len()..)? {
+            if have.is_empty() {
+                return None;
+            }
+            decoded.push(percent_decode(have)?);
+        }
+        params.push((name.clone(), decoded.join("/")));
     }
     Some(params)
 }

@@ -521,8 +521,26 @@ fn expand<'a>(body: &[Token], bodies: &BTreeMap<&'a str, &'a Vec<Token>>, inside
     Some(out)
 }
 
+/// The stack for reading and writing a header. The types are walked by recursion, as deep as a header
+/// links them (a struct that holds a pointer to the next one, a hundred thousand times), and this is
+/// address space that is only used when it is needed.
+const STACK: usize = 1 << 30;
+
 /// The module for what `wanted` files declare, and for each type that it needs.
-pub fn module(source: &Source, wanted: &dyn Fn(&str) -> bool, title: &str) -> Written {
+pub fn module(source: &Source, wanted: &(dyn Fn(&str) -> bool + Sync), title: &str) -> Written {
+    let spawned = std::thread::scope(|scope| {
+        std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, || module_here(source, wanted, title)).map(|thread| thread.join())
+    });
+    match spawned {
+        Ok(Ok(written)) => written,
+        Ok(Err(_)) => panic!("the thread that reads the header panicked"),
+        // No address space for the stack: the thread of the caller will have to do.
+        Err(_) => module_here(source, wanted, title),
+    }
+}
+
+/// The module for `source`, written on the calling thread: `wanted` picks the files whose items are in it.
+fn module_here(source: &Source, wanted: &dyn Fn(&str) -> bool, title: &str) -> Written {
     let header = parse::read(source);
     let files: BTreeSet<usize> = (0..source.files.len()).filter(|index| wanted(&source.files[*index])).collect();
     let (macros, header) = macros(source, header, &files);

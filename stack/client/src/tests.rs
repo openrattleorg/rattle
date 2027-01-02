@@ -65,6 +65,69 @@ fn only_tls_and_this_machine_are_private() {
     }
 }
 
+/// The examples of RFC 3986 section 5.4 that stay `http`, fragments dropped.
+#[test]
+fn a_reference_is_read_at_a_url_as_rfc_3986_says() {
+    let base = url("http://a/b/c/d;p?q");
+    let cases = [
+        ("g", "http://a/b/c/g"),
+        ("./g", "http://a/b/c/g"),
+        ("g/", "http://a/b/c/g/"),
+        ("/g", "http://a/g"),
+        ("//g", "http://g/"),
+        ("?y", "http://a/b/c/d;p?y"),
+        ("g?y", "http://a/b/c/g?y"),
+        ("#s", "http://a/b/c/d;p?q"),
+        ("g?y#s", "http://a/b/c/g?y"),
+        (";x", "http://a/b/c/;x"),
+        ("", "http://a/b/c/d;p?q"),
+        (".", "http://a/b/c/"),
+        ("./", "http://a/b/c/"),
+        ("..", "http://a/b/"),
+        ("../g", "http://a/b/g"),
+        ("../..", "http://a/"),
+        ("../../g", "http://a/g"),
+        ("../../../../g", "http://a/g"),
+        ("/./g", "http://a/g"),
+        ("/../g", "http://a/g"),
+        ("g.", "http://a/b/c/g."),
+        ("..g", "http://a/b/c/..g"),
+        ("./../g", "http://a/b/g"),
+        ("./g/.", "http://a/b/c/g/"),
+        ("g/../h", "http://a/b/c/h"),
+        ("g;x=1/../y", "http://a/b/c/y"),
+        ("g?y/../x", "http://a/b/c/g?y/../x"),
+        ("g#s/../x", "http://a/b/c/g"),
+        ("g//h", "http://a/b/c/g//h"),
+    ];
+    for (reference, text) in cases {
+        let joined = base.join(reference).unwrap_or_else(|e| panic!("{reference:?} gave {e:?}"));
+        assert_eq!(joined.to_string(), text, "{reference:?}");
+        assert_eq!(Url::parse(text), Ok(joined), "{reference:?}");
+    }
+}
+
+#[test]
+fn a_reference_keeps_what_it_does_not_name_and_obeys_the_rules_of_a_url() {
+    let base = url("https://[::1]:8443/a/b");
+    let cases = [
+        ("c", "https://[::1]:8443/a/c"),
+        ("/x:y", "https://[::1]:8443/x:y"),
+        ("./x:y", "https://[::1]:8443/a/x:y"),
+        ("//other:9/p", "https://other:9/p"),
+        ("//other", "https://other/"),
+        ("HTTP://other/x/../y", "http://other/y"),
+    ];
+    for (reference, text) in cases {
+        let joined = base.join(reference).unwrap_or_else(|e| panic!("{reference:?} gave {e:?}"));
+        assert_eq!(joined.to_string(), text, "{reference:?}");
+    }
+    let refused = ["ftp://other/", "mailto:a@b", "http:g", "//user@other/", "///p", "a b", "/a\r\nb", "?\u{e9}", "//ho st/"];
+    for reference in refused {
+        assert!(matches!(base.join(reference), Err(Error::BadUrl(_))), "{reference:?} gave {:?}", base.join(reference));
+    }
+}
+
 #[test]
 fn urls_that_are_not_http_or_https_are_refused() {
     let bad = [
@@ -985,15 +1048,16 @@ fn looking_up_a_host_has_the_deadline_too() {
     assert_eq!(refused, Err(Error::Connect(std::io::ErrorKind::NotFound)));
 }
 mod secure;
-// The live tests start `openssl`, and Rattle's std has no `process::Child`: they are built where a panic unwinds.
+// The live tests start `openssl`, and Rattle's std has no `process::Child`: they are in no build until it does.
 // Their server listens on a Unix socket.
-#[cfg(all(unix, panic = "unwind"))]
+#[cfg(all(unix, panic = "unwind", panic = "abort"))]
 mod tls;
-#[cfg(all(unix, panic = "unwind"))]
+#[cfg(all(unix, panic = "unwind", panic = "abort"))]
 mod client_auth;
 mod expect100;
 mod cookie;
 mod public_suffix;
 mod websocket;
 mod pool;
+mod proxy;
 mod pooled_tls;

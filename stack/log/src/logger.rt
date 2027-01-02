@@ -22,6 +22,7 @@ use crate::sink::Sink;
 use crate::time::rfc3339;
 use crate::Level;
 use json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -80,34 +81,64 @@ impl Logger {
             return;
         }
         let extra = fields();
-        let mut entries = Vec::new();
-        put(&mut entries, "time", Value::String(rfc3339((self.shared.clock)())));
-        put(&mut entries, "level", Value::String(level.as_str().to_string()));
-        put(&mut entries, "msg", Value::String(message.to_string()));
+        let mut entries = Entries::default();
+        entries.put("time", Value::String(rfc3339((self.shared.clock)())));
+        entries.put("level", Value::String(level.as_str().to_string()));
+        entries.put("msg", Value::String(message.to_string()));
         for field in self.context.iter().chain(extra.iter()) {
             let hidden = self.shared.hidden.iter().any(|name| name.eq_ignore_ascii_case(&field.key));
             let value = if hidden { Val::Hidden.to_json() } else { field.val.to_json() };
-            put(&mut entries, &field.key, value);
+            entries.put(&field.key, value);
         }
-        self.shared.sink.write_line(&harden(&json::encode(&Value::Object(entries.into()))));
+        self.shared.sink.write_line(&harden(json::encode(&Value::Object(entries.list.into()))));
     }
 }
 
-/// Adds the entry. A key that is taken (a fixed one, or an earlier field)
-/// gets `_` added until it is free, so a line never has a key twice and a
-/// field cannot stand in for `level` or `msg`.
-fn put(entries: &mut Vec<(String, Value)>, key: &str, value: Value) {
-    let mut key = key.to_string();
-    while entries.iter().any(|(taken, _)| *taken == key) {
-        key.push('_');
+/// The most `_` that a taken key gets; after that it gets `_` and a number.
+const MAX_UNDERSCORES: usize = 8;
+
+/// The entries of a line, and what tells a free key without looking through them all.
+#[derive(Default)]
+struct Entries {
+    list: Vec<(String, Value)>,
+    taken: BTreeSet<String>,
+    /// For a key that has used up its underscores, the next number to try.
+    numbers: BTreeMap<String, usize>,
+}
+
+impl Entries {
+    /// Adds the entry. A key that is taken (a fixed one, or an earlier field) gets `_` added until it is
+    /// free, so a line never has a key twice and a field cannot stand in for `level` or `msg`. Past
+    /// `MAX_UNDERSCORES` it gets a number instead: a key given many times must not make the time grow with
+    /// the cube of that number, or the line with its square.
+    fn put(&mut self, key: &str, value: Value) {
+        let mut name = key.to_string();
+        for _ in 0..MAX_UNDERSCORES {
+            if !self.taken.contains(&name) {
+                break;
+            }
+            name.push('_');
+        }
+        if self.taken.contains(&name) {
+            let number = self.numbers.entry(key.to_string()).or_insert(MAX_UNDERSCORES + 1);
+            while self.taken.contains(&name) {
+                name = format!("{key}_{number}");
+                *number += 1;
+            }
+        }
+        self.taken.insert(name.clone());
+        self.list.push((name, value));
     }
-    entries.push((key, value));
 }
 
 /// Escapes, in encoded JSON, each character that a terminal or a line
 /// splitter would act on. In JSON text such a character can only be inside a
 /// string, where `\uXXXX` means the same.
-fn harden(json: &str) -> String {
+fn harden(json: String) -> String {
+    // Most lines are printable ASCII, which has nothing to escape.
+    if json.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
+        return json;
+    }
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         let bidi = matches!(c as u32, 0x061c | 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069);

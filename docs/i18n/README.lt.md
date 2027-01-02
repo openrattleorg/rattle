@@ -53,7 +53,7 @@ Drąsiai siųskite bet kokį pranešimą ar pull request. Už sąžiningą klaid
 
 - **Kodas:** [`rattle/`](../../rattle/README.md) yra kalba, kompiliatorius ir standartinė biblioteka; [`antt/`](../../antt/README.md) yra įrodymų tikrintuvas; [`stack/`](../../stack/README.md) yra žiniatinklio programų rinkinys. Jo crates rodyklė parodo, ką kiekvienas daro ir nuo ko priklauso.
 - **Dokumentacija:** [Kalbos vadovas](../../rattle/docs/GUIDE.md) yra `rattle/docs/`. Šakniniame [`docs/`](../../docs/templates/project-yaml/README.md) yra projekto YAML šablonai; [`stack/docs/`](../../stack/docs/README.md) yra įrankis, generuojantis API puslapius.
-- **Būklė:** pradėkite nuo [crates rodyklės](../../stack/README.md) arba [platformų palaikymo](../../README.md#platform-support), kas veikia dabar. [PLAN](../../PLAN.yaml) pateikia dabartinius tikslus, [TODO](../../TODO.yaml) konkrečias atviras užduotis, o [ROADMAP](../../ROADMAP.yaml) ilgalaikius platformų tikslus.
+- **Būklė:** pradėkite nuo [crates rodyklės](../../stack/README.md) arba [platformų palaikymo](../STATUS.md#platform-support), kas veikia dabar. [PLAN](../../PLAN.yaml) pateikia dabartinius tikslus, [TODO](../../TODO.yaml) konkrečias atviras užduotis, o [ROADMAP](../../ROADMAP.yaml) ilgalaikius platformų tikslus.
 
 ## Išbandykite per dešimt minučių
 
@@ -1218,7 +1218,7 @@ Gamintojo kompiliatoriumi, tvarkykle ir lustu pasitikima, jie neįrodyti.
 | Mac | AnTT kompiliuojamas ir laiko podėlį Apple silicon: [kaip](../../antt/docs/building-on-macos.md) | Ne |
 | Įrodymai ir pavyzdžiai | Naujos patikrintos programos tarp [pavyzdžių](../../rattle/examples) | Taip |
 | Kompiliatorius ir biblioteka | Diagnostika, bibliotekos funkcijos su sutartimis | Taip |
-| Tyrimai | [Atviri klausimai](../../README.md#open-questions) žemiau | Pirmiau atidarykite užduotį |
+| Tyrimai | [Atviri klausimai](../ABOUT.md#open-questions) žemiau | Pirmiau atidarykite užduotį |
 
 Mac kompiuteryje pradėkite nuo [AnTT](../../antt/docs/building-on-macos.md): jis sukompiliuojamas maždaug per dešimt minučių. Visas Rattle kompiliatorius kompiliuojamas x86-64 Linux ir tai trunka valandas; Mac padeda virtuali mašina su x86-64 Linux. Tikslai: Linux, macOS, Windows, iOS, Android, žiniatinklis, ARM64, RISC-V ir GPU. [Plane](../../ROADMAP.yaml) kiekvienam yra stebėjimo užduotis.
 

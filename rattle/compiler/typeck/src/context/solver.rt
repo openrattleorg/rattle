@@ -79,6 +79,14 @@ impl Context<'_> {
         self.solver.has_own_unsized_impl(&self.inference, id, ty)
     }
 
+    /// The program's impls of a trait that fit a type only if a parameter may have no size.
+    #[inline]
+    pub(crate) fn own_unsized_impls(&self, id: ItemId, ty: Ty) -> SmallVec<ItemId>
+        requires { HasTy self.now ty }
+    {
+        self.solver.own_unsized_impls(&self.inference, id, ty)
+    }
+
     #[inline]
     pub(crate) fn settings(&self) -> types::Settings {
         self.scope.settings()
@@ -178,6 +186,8 @@ impl Context<'_> {
         traits::proved::is_from_dyn(&self.inference, witness)
     }
 
+    /// Reports whether `a` and `b` are already the same type once resolved, apart from lifetimes.
+    /// Unknown parts count as equal only when they are the same unknown.
     #[inline]
     pub(crate) fn are_equal(&self, a: Ty, b: Ty) -> bool
         requires { HasTy self.now a × HasTy self.now b }
@@ -185,6 +195,9 @@ impl Context<'_> {
         traits::proved::are_equal(&self.inference, a, b)
     }
 
+    /// If just one impl or assumption could meet `bound`, makes the bound fit it so no other choice
+    /// of types could work, and returns whether that set an unknown. Does nothing when the bound is
+    /// not ready, has no way or several ways, or its self type is still unknown.
     #[inline]
     pub(crate) fn deduce(&mut self, bound: Ty) -> bool
         requires { HasTy self.old bound }
@@ -195,6 +208,9 @@ impl Context<'_> {
 
     // Guesses
 
+    /// Returns the trait that declares `member`, if no other non-plain witness bound on the member
+    /// or non-plain witness part of its trait could set an unknown. Callers use this to follow the
+    /// one bound that decides the member's arguments.
     #[inline]
     pub(crate) fn sole_deciding_trait(&self, member: &Item) -> Option<ItemId>
         requires { HasItem self.now member.now }
@@ -203,6 +219,10 @@ impl Context<'_> {
         self.solver.sole_deciding_trait(member)
     }
 
+    /// If just one assumption fits `bound` and its bound has a parameter (or a closure or async
+    /// block), makes the bound fit it whatever impls exist. That is a guess, so call this only while
+    /// nothing else has heard of the bound's unknowns; it does nothing when the subject contains an
+    /// unknown or a rule or override exists.
     #[inline]
     pub(crate) fn follow_assumption(&mut self, bound: Ty)
         requires { HasTy self.old bound }
@@ -211,6 +231,9 @@ impl Context<'_> {
         self.solver.follow_assumption(&mut self.inference, bound);
     }
 
+    /// Reports whether a goal about `ty` could lead to one that an assumption fits: true when some
+    /// contestable assumption has no parameter, closure or async block, or `ty` contains one
+    /// itself.
     #[inline]
     pub(crate) fn may_reach_assumption(&self, ty: Ty) -> bool
         requires { HasTy self.now ty }
@@ -218,6 +241,9 @@ impl Context<'_> {
         self.solver.may_reach_assumption(&self.inference, ty)
     }
 
+    /// Reports whether an assumption suggests values for the unknown parts of a stuck `bound`, so
+    /// choosing an impl for it could depend on goal order. False when the trait suggests nothing,
+    /// the subject is wholly unknown, or no assumption is in scope.
     #[inline]
     pub(crate) fn invites_guess(&mut self, bound: Ty) -> bool
         requires { HasTy self.old bound }
@@ -226,6 +252,8 @@ impl Context<'_> {
         self.solver.invites_guess(&mut self.inference, bound)
     }
 
+    /// Returns the witness of the only assumption that fits `bound` and gives an associated type,
+    /// which a guess would take before the others. Returns `None` when zero or several exist.
     #[inline]
     pub(crate) fn preferred_assumption(&self, bound: Ty) -> Option<Ty>
         requires { HasTy self.now bound }
@@ -234,17 +262,26 @@ impl Context<'_> {
         self.solver.preferred_assumption(&self.inference, bound)
     }
 
+    /// Reports whether solving trait `id` could reach an assumption that invites a guess. It looks
+    /// at traits alone, so it also covers impls the solver passes over. `counts_itself` makes `id`
+    /// count as reaching a contestable assumption of the same trait.
     #[inline]
     pub(crate) fn leads_to_contest(&self, id: ItemId, counts_itself: bool) -> bool {
         self.solver
             .leads_to_contest(&self.inference, id, counts_itself)
     }
 
+    /// Reports whether `trait_id` has a blanket impl and an assumption other than `IntoIterator`
+    /// gives an associated type binding for a trait part that itself has a bound binding an
+    /// associated type, so that tied type has two readings and can change method lookup.
     pub(crate) fn blanket_meets_two_readings(&self, trait_id: ItemId) -> bool {
         self.solver
             .blanket_meets_two_readings(&self.inference, trait_id)
     }
 
+    /// Reports whether the bounds of inherent impl `id` cannot hold for `ty`, whatever is inferred
+    /// later. Returns `false` for a type too large to survey; trial inference is rewound before it
+    /// returns.
     pub(crate) fn fails_impl(&mut self, id: ItemId, ty: Ty) -> bool
         requires { HasTy self.old ty × HasImpl self.old id }
         ensures { Grows self.old self.new }

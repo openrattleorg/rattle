@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![total]
+
+fn same<T: PartialEq, E: PartialEq>(left: &Result<T, E>, right: &Result<T, E>) -> bool
+    total_if {
+        ((x y : T) → left.now ≡ Ok x → right.now ≡ Ok y →
+            T-PartialEq.eq-total_if this-call (record { now = x }) (record { now = y }))
+        × ((x y : E) → left.now ≡ Err x → right.now ≡ Err y →
+            E-PartialEq.eq-total_if this-call (record { now = x }) (record { now = y }))
+    }
+{
+    *left == *right
+}
+
+// Opposite variants never call either payload's equality method.
+fn mixed<T: PartialEq + Copy, E: PartialEq + Copy>(x: T, y: E) -> bool
+    total_if { ⊤ }
+{
+    let a: Result<T, E> = Ok(x);
+    let b: Result<T, E> = Err(y);
+    !(a == b) && !(b == a)
+}
+
+// Both variants use the same type. The default proof must compose through Option.
+fn nested<T: PartialEq>(a: &Result<Option<T>, Option<T>>, b: &Result<Option<T>, Option<T>>) -> bool {
+    *a == *b
+}
+
+fn nested_pairs() -> bool {
+    let a: Result<Option<u8>, Option<u8>> = Ok(Some(1));
+    let b: Result<Option<u8>, Option<u8>> = Err(Some(1));
+    let ok = nested(&a, &Ok(Some(1))) && !nested(&a, &Ok(None));
+    let err = nested(&b, &Err(Some(1))) && !nested(&b, &Err(Some(2)));
+    ok && err && !nested(&a, &b) && !nested(&b, &a)
+}
+
+fn main() -> u8 {
+    let a: Result<u8, u16> = Ok(1);
+    let b: Result<u8, u16> = Err(2);
+    let ok = same(&a, &Ok(1)) && !same(&a, &Ok(2));
+    let err = same(&b, &Err(2)) && !same(&b, &Err(3));
+    let different = mixed(1u8, 2u16) && !same(&a, &b) && !same(&b, &a);
+    if ok && err && different && nested_pairs() { 0 } else { 1 }
+}

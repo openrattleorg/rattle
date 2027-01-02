@@ -1,8 +1,20 @@
 #![dialect(Rust)]
 
-//! Scanning keys and working with hashes, lists and sets.
+//! Scanning keys, asking about a key, and working with hashes, lists and sets.
 
 use crate::{Connection, Error, Value};
+use std::time::Duration;
+
+/// How long a key has left, as `PTTL` tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ttl {
+    /// The key does not exist.
+    Missing,
+    /// The key exists and never expires.
+    Persistent,
+    /// The key expires after this long, in whole milliseconds.
+    Expires(Duration),
+}
 
 /// The keys of a database, one page at a time. Redis may return a key
 /// more than once. An error is yielded once and ends the scan.
@@ -76,6 +88,21 @@ impl Connection {
         Scan { conn: self, cursor: Some(0), keys: Vec::new().into_iter() }
     }
 
+    /// `EXISTS key`: whether the key exists.
+    pub fn exists(&mut self, key: &str) -> Result<bool, Error> {
+        self.added(&[b"EXISTS", key.as_bytes()], "EXISTS expected 0 or 1")
+    }
+
+    /// `PTTL key`: how long the key has left.
+    pub fn ttl(&mut self, key: &str) -> Result<Ttl, Error> {
+        match self.command(&[b"PTTL", key.as_bytes()])? {
+            Value::Integer(-2) => Ok(Ttl::Missing),
+            Value::Integer(-1) => Ok(Ttl::Persistent),
+            Value::Integer(millis) if millis >= 0 => Ok(Ttl::Expires(Duration::from_millis(millis as u64))),
+            _ => Err(self.protocol_error("PTTL replied with neither a time nor -1 or -2")),
+        }
+    }
+
     /// `HSET key field value`: true if the field was new.
     pub fn hset(&mut self, key: &str, field: &str, value: &[u8]) -> Result<bool, Error> {
         self.added(&[b"HSET", key.as_bytes(), field.as_bytes(), value], "HSET expected 0 or 1")
@@ -86,6 +113,43 @@ impl Connection {
         self.optional_bulk(&[b"HGET", key.as_bytes(), field.as_bytes()], "HGET expected a bulk string or null")
     }
 
+    /// `HDEL key field ...`: how many fields were removed.
+    pub fn hdel(&mut self, key: &str, fields: &[&str]) -> Result<i64, Error> {
+        let mut args: Vec<&[u8]> = vec![b"HDEL", key.as_bytes()];
+        args.extend(fields.iter().map(|f| f.as_bytes()));
+        self.reply_integer(&args, "HDEL replied with an unexpected type")
+    }
+
+    /// `HGETALL key`: every field with its value, in the server's order. A
+    /// key that does not exist gives an empty vector. Fields and values are
+    /// bytes.
+    pub fn hgetall(&mut self, key: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+        const WHAT: &str = "HGETALL replied with an unexpected type";
+        match self.command(&[b"HGETALL", key.as_bytes()])? {
+            // RESP3.
+            Value::Map(entries) => {
+                let mut pairs = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    match entry {
+                        (Value::BulkString(Some(field)), Value::BulkString(Some(value))) => pairs.push((field, value)),
+                        _ => return Err(self.protocol_error(WHAT)),
+                    }
+                }
+                Ok(pairs)
+            }
+            // RESP2: fields and values take turns.
+            Value::Array(Some(items)) if items.len() % 2 == 0 => {
+                let mut items = bulk_strings(items).ok_or_else(|| self.protocol_error(WHAT))?.into_iter();
+                let mut pairs = Vec::with_capacity(items.len() / 2);
+                while let (Some(field), Some(value)) = (items.next(), items.next()) {
+                    pairs.push((field, value));
+                }
+                Ok(pairs)
+            }
+            _ => Err(self.protocol_error(WHAT)),
+        }
+    }
+
     /// `RPUSH key value`: appends one item and returns the new list length.
     pub fn rpush(&mut self, key: &str, value: &[u8]) -> Result<i64, Error> {
         match self.command(&[b"RPUSH", key.as_bytes(), value])? {
@@ -94,14 +158,53 @@ impl Connection {
         }
     }
 
+    /// `LPUSH key value ...`: puts the values at the head of the list, one
+    /// after the other, so the last one ends up first. Gives the length of
+    /// the list.
+    pub fn lpush(&mut self, key: &str, values: &[&[u8]]) -> Result<i64, Error> {
+        let mut args: Vec<&[u8]> = vec![b"LPUSH", key.as_bytes()];
+        args.extend_from_slice(values);
+        self.reply_integer(&args, "LPUSH replied with an unexpected type")
+    }
+
     /// `LPOP key`: removes and returns the first item, or `None` if absent.
     pub fn lpop(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         self.optional_bulk(&[b"LPOP", key.as_bytes()], "LPOP expected a bulk string or null")
     }
 
+    /// `RPOP key`: takes the value at the tail, or `None` when the key does
+    /// not exist.
+    pub fn rpop(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.optional_bulk(&[b"RPOP", key.as_bytes()], "RPOP replied with an unexpected type")
+    }
+
+    /// `LRANGE key start stop`: the values from `start` to `stop`, both
+    /// included. A negative index counts from the tail, so `0, -1` is the
+    /// whole list.
+    pub fn lrange(&mut self, key: &str, start: i64, stop: i64) -> Result<Vec<Vec<u8>>, Error> {
+        const WHAT: &str = "LRANGE replied with an unexpected type";
+        let (start, stop) = (start.to_string(), stop.to_string());
+        match self.command(&[b"LRANGE", key.as_bytes(), start.as_bytes(), stop.as_bytes()])? {
+            Value::Array(Some(items)) => bulk_strings(items).ok_or_else(|| self.protocol_error(WHAT)),
+            _ => Err(self.protocol_error(WHAT)),
+        }
+    }
+
     /// `SADD key member`: true if the member was new.
     pub fn sadd(&mut self, key: &str, member: &[u8]) -> Result<bool, Error> {
         self.added(&[b"SADD", key.as_bytes(), member], "SADD expected 0 or 1")
+    }
+
+    /// `SREM key member ...`: how many members were removed.
+    pub fn srem(&mut self, key: &str, members: &[&[u8]]) -> Result<i64, Error> {
+        let mut args: Vec<&[u8]> = vec![b"SREM", key.as_bytes()];
+        args.extend_from_slice(members);
+        self.reply_integer(&args, "SREM replied with an unexpected type")
+    }
+
+    /// `SISMEMBER key member`: whether the set has the member.
+    pub fn sismember(&mut self, key: &str, member: &[u8]) -> Result<bool, Error> {
+        self.added(&[b"SISMEMBER", key.as_bytes(), member], "SISMEMBER expected 0 or 1")
     }
 
     /// `SMEMBERS key`: all members, in no particular order.
@@ -111,6 +214,14 @@ impl Connection {
             _ => None,
         };
         members.ok_or_else(|| self.protocol_error("SMEMBERS expected a collection of bulk strings"))
+    }
+
+    /// The integer that a command answers with.
+    fn reply_integer(&mut self, args: &[&[u8]], what: &'static str) -> Result<i64, Error> {
+        match self.command(args)? {
+            Value::Integer(n) => Ok(n),
+            _ => Err(self.protocol_error(what)),
+        }
     }
 
     fn added(&mut self, args: &[&[u8]], what: &'static str) -> Result<bool, Error> {

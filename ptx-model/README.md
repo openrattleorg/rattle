@@ -165,6 +165,27 @@ Neither kernel has a data race. `PTXModel/EmittedRaceProof.lean` has a theorem f
 `EmittedAccessTrace.lean` says what counts as a conflict and records the loads and stores of a run without changing the
 run. `EmittedConflictTests.lean` and `EmittedRaceTests.lean` have examples of both.
 
+The proof for `emitted/matmul.ptx` covers launches of at most 2³² blocks of at most 2³² threads, packed row-major
+matrices with inner dimension three, aligned and valid buffers within the 64-bit address space, an output disjoint from
+both inputs, and right-hand and output indices that fit the kernel's 32-bit arithmetic.
+Any covering launch whose schedule gives its threads enough turns returns every thread, writes each dot product in the
+modeled `Float32` operation order, and preserves the inputs and all other memory.
+Every finite instruction order of such a launch is free of conflicting global accesses in the model, whose arithmetic result carries
+no separate rounding claim or GPU hardware guarantee.
+
+`emitted/matmul_any.ptx` multiplies matrices of any inner size, with fewer threads than columns if need be. The theorem
+`matmul_any` of `PTXModel/EmittedMatmulAnyThread.lean` says of it:
+
+> Under `Fits`, every finite schedule runs without a failed turn, preserves all cells outside the output, and has no
+> conflicting accesses to the same byte by different threads. Once every thread has had its required number of turns,
+> every thread has returned and each output cell holds its left-to-right FP32 dot product. An empty dot product yields
+> positive zero.
+
+`Fits` in `EmittedMatmulAnyMemory.lean` requires a covering grid, a positive block width, and 32-bit bounds on
+indices, cell counts and the column stride increment. It also requires aligned, valid buffers within the 64-bit
+address space and an output disjoint from the inputs. `EmittedMatmulAnyTests.lean` covers three rectangular launches,
+including one with an empty inner dimension.
+
 ### Kernels whose threads work together
 
 `emitted/group.ptx` has nine kernels of `rattle/tests/ptx/kernels/lib.rt` as `emit_ptx` wrote them, cut out of the
@@ -188,6 +209,19 @@ next instruction, and a block goes on when all its threads wait at one barrier. 
 race is are those of the runs. `PTXModel/EmittedBlockSums.lean` has the kernel's instructions, with a `#guard` that they
 are what the reader gets from the file. The theorem is about these steps, not about the program that does the runs.
 
+In `exchanges_u32` each thread with a number below `n` adds one to a counter with compare-and-exchange, in a loop until it succeeds, and then
+exchanges its number, from 1, with what `last` holds and keeps that. The theorem `exchanges` of
+`PTXModel/EmittedExchangesProof.lean`:
+
+> For every memory, every launch of at most 2³² threads whose two cells and array start at multiples of 4, end below
+> 4 GiB and are apart, and every order of the threads' instructions: no thread faults, the launch ends after a bounded
+> number of steps, and no two accesses are a data race. Once every thread has returned, the counter is higher by the
+> number of threads that count, wrapping. These threads have an order in which each has kept the number of the one before
+> it, the first what `last` held at the start, and `last` holds the number of the final one. No other cell has changed.
+
+No order has to be a fair one for the loop to end. A thread's first try takes the counter to be 0, so it may fail for
+that alone. A later one fails only if another thread has counted since the last look, and each counts once.
+
 `emitted/reductions.ptx` has eight more from the same place. They bring a whole array to one number: `sum_u32`,
 `sum_f32`, and `least_…` and `greatest_…` for `u32`, `i32` and `f32`. Each works like `block_sums` for an array of any
 length when the block size is a power of two. At other block sizes the halving loop can omit values. A block size of
@@ -199,7 +233,15 @@ Float minimum and maximum use `setp`, whose ordered comparisons are false on NaN
 comparison is true on NaNs. PTX leaves the operand selection to this instruction sequence. These kernels copy the
 right operand when both are NaNs and keep the selected operand's bits, including for signaling NaNs.
 
-The other kernels have runs, not theorems, and the model is stricter than PTX in two places. A thread that ends while
+For the counted integer reductions, `EmittedBlockSumsProof.lean` states that in the interleaving model every
+maximal schedule for a covering grid of power-of-two blocks finishes without a race, reduces each block's slice,
+and preserves the input and other global cells under the stated buffer and index bounds. Repeating with the
+tests' block count and feeding back each completed launch's outputs gives the whole-array reduction, including
+the operation's identity for an empty input. This covers signed and unsigned minimum, maximum, and wrapping
+sum. The stack uses the `sum_u32` entry for both integer sums. Each covered entry has an instruction check
+against `emitted/reductions.ptx`. The float reductions have runs, not theorems.
+
+The model is stricter than PTX in two places. A thread that ends while
 others of its block wait at a barrier is an error, and so is reading shared memory that no thread of the block wrote.
 It is also simpler: memory has one order for all threads, so it can't judge a kernel that uses an atomic operation to
 tell another thread that other cells are ready. An atomic operation without a scope in its name has the scope `.gpu`,
@@ -216,7 +258,8 @@ What the theorems do not say:
   multiplication of `Float32`.
 - Memory is one cell of 4 bytes after another, and one instruction happens at a time. PTX's weaker order of memory is
   not modeled. In `vector_add` and `saxpy` no thread reads a cell that another writes. In `block_sums` a barrier is
-  always between the two, and is taken to make every write before it visible after it.
+  always between the two, and is taken to make every write before it visible after it. In `exchanges_u32` threads share
+  two cells, both used by atomic operations alone, and nothing is concluded from one cell about another.
 - The addresses of a thread's own memory are taken to be apart from every global address.
 - `ptxas`, the driver, the firmware and the GPU are trusted, as above.
 
@@ -301,6 +344,7 @@ STACK_OUT="$PWD/out" STACK_PROGRAMS=$'gpu_matmul_reference\tgpu-core/src/shapes/
 (cd ptx-model && lake build ptx-cosim)
 python3 -B ptx-model/cosim/fresh_emitted.py matmul --reference out/asked/gpu_matmul_reference \
   --rattle /path/to/rattle --emit-ptx /path/to/emit_ptx
+python3 -B ptx-model/cosim/fresh_emitted.py matmul_any --rattle /path/to/rattle --emit-ptx /path/to/emit_ptx
 ```
 
 One block selects an output row and one lane selects a column. Each active
@@ -310,6 +354,10 @@ output word, both input buffers, the output sentinel and the global access
 count. A swapped store index must produce a distinct transpose. An overlapping
 store must identify both writers, and a short output buffer must identify the
 first unmapped address. A physical NVIDIA run is pending.
+
+The `matmul_any` command uses its own FP32 reference fixtures for inner sizes
+zero, one and five, including a 1,025-column product on 256 lanes. It checks
+the same three faults as `matmul`.
 
 ## Limits
 

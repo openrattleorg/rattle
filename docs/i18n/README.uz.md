@@ -53,7 +53,7 @@ Istalgan issue yoki pull request’ni bemalol yuboring. Halol xato uchun hech ki
 
 - **Kod:** [`rattle/`](../../rattle/README.md) til, kompilyator va standard library’ni o‘z ichiga oladi; [`antt/`](../../antt/README.md) — proof checker; [`stack/`](../../stack/README.md) — veb ilova stack’i. Uning crate indeksi har bir crate nima qilishi va nimaga bog‘liqligini ko‘rsatadi.
 - **Hujjatlar:** [til qo‘llanmasi](../../rattle/docs/GUIDE.md) `rattle/docs/` ostida. Ildizdagi [`docs/`](../../docs/templates/project-yaml/README.md) loyihaning YAML shablonlarini saqlaydi; [`stack/docs/`](../../stack/docs/README.md) — API sahifalarini yaratuvchi vosita.
-- **Holat:** hozir nima ishlashini bilish uchun [crate indeksi](../../stack/README.md) yoki [platforma qo‘llovidan](../../README.md#platform-support) boshlang. [PLAN](../../PLAN.yaml) joriy maqsadlarni, [TODO](../../TODO.yaml) aniq ochiq vazifalarni, [ROADMAP](../../ROADMAP.yaml) esa uzoq muddatli platforma nishonlarini sanaydi.
+- **Holat:** hozir nima ishlashini bilish uchun [crate indeksi](../../stack/README.md) yoki [platforma qo‘llovidan](../STATUS.md#platform-support) boshlang. [PLAN](../../PLAN.yaml) joriy maqsadlarni, [TODO](../../TODO.yaml) aniq ochiq vazifalarni, [ROADMAP](../../ROADMAP.yaml) esa uzoq muddatli platforma nishonlarini sanaydi.
 
 ## O‘n daqiqada sinab ko‘ring
 
@@ -1218,7 +1218,7 @@ Ishlab chiqaruvchining kompilyatori, drayveri va chipiga ishoniladi, ular isbotl
 | Mac | AnTT Apple silicon’da quriladi va keshlanadi: [qanday](../../antt/docs/building-on-macos.md) | Yo‘q |
 | Isbotlar va misollar | [Misollar](../../rattle/examples) ga yangi tekshirilgan dasturlar | Ha |
 | Kompilyator va kutubxona | Diagnostika, shartnomali kutubxona funksiyalari | Ha |
-| Tadqiqot | Quyidagi [ochiq savollar](../../README.md#open-questions) | Avval issue oching |
+| Tadqiqot | Quyidagi [ochiq savollar](../ABOUT.md#open-questions) | Avval issue oching |
 
 Mac’da [AnTT](../../antt/docs/building-on-macos.md) dan boshlang: u o‘n daqiqacha ichida quriladi. To‘liq Rattle kompilyatori x86-64 Linux’da quriladi va soatlab vaqt oladi; Mac’da x86-64 Linux VM yaraydi. Maqsad — Linux, macOS, Windows, iOS, Android, veb, ARM64, RISC-V va GPU. [Yo‘l xaritasida](../../ROADMAP.yaml) har birining tracking issue’si bor.
 

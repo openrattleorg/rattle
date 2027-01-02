@@ -8,7 +8,7 @@
   check.py --library WORK ANTT
 
 WORK/out/draft holds the drafts. ANTT is antt's folder, for its libraries; the programs antt and antt-core come from PATH.
-With --over, the drafts import the library in ../src, which mounts ../coded, and the modules that they need are checked first. --library checks the whole library, ../examples and ../p256, and reads no drafts.
+With --over, the drafts import the library in ../src, which mounts ../coded, and the modules that they need are checked first. --library checks the whole library, ../examples, ../p256 and ../x25519, and reads no drafts.
 With names, only what they need is checked, and each must be proved. With none, all is checked; with --all, all must pass.
 If Final.grh is among them, grh/src is checked too, and its theorem grh is shown. With --over, its Facts and Riemann are those of grh/over, and of the names only Final.grh is shown.
 A declaration that was not translated, or that antt refuses, is left out with all that uses it (WORK/left-out.tsv).
@@ -309,11 +309,11 @@ class Run:
         self.project(folder, "bridge", mounts)
         return folder
 
-    def on_top(self, name):
+    def on_top(self, name, source=None, **more):
         folder = self.work / name
         clear(folder)
-        shutil.copytree(TOP / name / "src", folder / "src")
-        self.project(folder, name, self.mounts)
+        shutil.copytree(TOP / (source or name) / "src", folder / "src")
+        self.project(folder, name, {**self.mounts, **more})
         return folder
 
     def library(self):
@@ -567,6 +567,8 @@ def main(args):
         admitted = run.last(work / "coded") | run.last(work / "library")
         for name in ("examples", "p256"):
             run.last(run.on_top(name))
+        rfc = run.on_top("specs", "x25519/rfc7748")
+        run.last(run.on_top("x25519", p256=str(work / "p256"), specs=str(rfc)))
         counts = [n for m, n in admitted.items() if m.split(".")[0] in (BASE, "coded")]
         passed = f"{sum(counts)} declarations in {len(counts)} modules of the library"
     else:

@@ -31,6 +31,10 @@ app.icons.push(Icon { src: "icon-192.png".into(), sizes: "192x192".into(), kind:
 write(Path::new("site"), &app, "index.html", &["index.html", "app.js", "pwa.js", "icon-192.png"])?;
 ```
 
+Set `app.one_window = true` to have a link that opens the installed app go to its open window, which hears of it through [`ui_web::opened`](../ui-web/README.md#links-that-open-the-app). A browser that does not know the setting opens a window as it likes.
+
+Set `app.schemes = vec!["web+notes".into()]`, or `--scheme web+notes` on the command line, to have links such as `web+notes://blog/42` open the installed app. A site's own scheme is `web+` and then lowercase letters, or browsers ignore it; another one is `BadScheme`, and nothing is written. Such a link opens `/open?link=...` with the link in it, and [`AppLinks`](../ui-state/README.md#links-that-open-the-app) goes to the page it names, so the manifest belongs at the root of the site and the server answers `/open` with the app's HTML.
+
 | The worker | Why |
 |---|---|
 | Caches every listed file and the manifest when it installs, bypassing the HTTP cache | An install never keeps a stale copy |

@@ -291,6 +291,7 @@ impl Exprs {
 
     // Functions
 
+    /// Applies `function` to each argument in order, building a curried application.
     pub(crate) fn apply<'a>(&'a self, function: Expr<'a>, arguments: &[Expr<'a>]) -> Expr<'a> {
         let mut result = function;
         for argument in arguments {
@@ -299,6 +300,7 @@ impl Exprs {
         result
     }
 
+    /// Applies the library item named `name` to `arguments`.
     pub(crate) fn call<'a>(&'a self, name: &str, arguments: &[Expr<'a>]) -> Expr<'a> {
         self.apply(self.library(name), arguments)
     }
@@ -325,6 +327,7 @@ impl Exprs {
         (expr, arguments)
     }
 
+    /// Makes a lambda that binds `binder` in `body`.
     pub(crate) fn lambda<'a>(&'a self, binder: Binder<'a>, body: Expr<'a>) -> Expr<'a> {
         self.add(Node::Lambda(binder, body))
     }
@@ -338,14 +341,17 @@ impl Exprs {
         function
     }
 
+    /// Binds `name` to `value` in `body` as a local definition.
     pub(crate) fn given<'a>(&'a self, name: &str, value: Expr<'a>, body: Expr<'a>) -> Expr<'a> {
         self.add(Node::Given(self.common(name), value, body))
     }
 
+    /// Makes a function that ignores its argument and returns `body`; `body` must not contain a free `the("unused")`.
     pub(crate) fn constantly<'a>(&'a self, body: Expr<'a>) -> Expr<'a> {
         self.lambda(self.common("unused"), body)
     }
 
+    /// Makes a dependent function type from `domain` to `codomain`, binding `binder`.
     pub(crate) fn pi<'a>(
         &'a self,
         binder: Binder<'a>,
@@ -355,6 +361,7 @@ impl Exprs {
         self.add(Node::Pi(binder, domain, codomain))
     }
 
+    /// Makes a non-dependent function type from `domain` to `codomain`; `codomain` must not contain a free `the("unused")`.
     pub(crate) fn arrow<'a>(&'a self, domain: Expr<'a>, codomain: Expr<'a>) -> Expr<'a> {
         self.pi(self.common("unused"), domain, codomain)
     }
@@ -369,28 +376,34 @@ impl Exprs {
         self.lambda(self.common("i"), body)
     }
 
+    /// Applies the path `equation` to the bound index `i`, giving its point at `i`; use inside a body passed to `along` with no other common `i` binding in between.
     pub(crate) fn on<'a>(&'a self, equation: Expr<'a>) -> Expr<'a> {
         self.apply(equation, &[self.the("i")])
     }
 
     // Data
 
+    /// Makes a number literal node for `value`.
     pub(crate) fn number<'a>(&'a self, value: u32) -> Expr<'a> {
         self.add(Node::Number(value as u64))
     }
 
+    /// Returns the library boolean name for `value` (`true` or `false`).
     pub(crate) fn truth<'a>(&'a self, value: bool) -> Expr<'a> {
         self.library(if value { "true" } else { "false" })
     }
 
+    /// The library's `refl`, the reflexivity proof for an equality whose two sides are already the same term.
     pub(crate) fn refl<'a>(&'a self) -> Expr<'a> {
         self.library("refl")
     }
 
+    /// A pair of `first` and `second`. `project` reads `first` as field `"0"` and `second` as any other name.
     pub(crate) fn pair<'a>(&'a self, first: Expr<'a>, second: Expr<'a>) -> Expr<'a> {
         self.add(Node::Pair(first, second))
     }
 
+    /// The empty value record `{}`, used as the unit value.
     pub(crate) fn unit<'a>(&'a self) -> Expr<'a> {
         self.record(Braces::Value, &[])
     }
@@ -404,6 +417,7 @@ impl Exprs {
         result
     }
 
+    /// The list of `items` in order, built from `cons` calls ending in the library's `empty_list`.
     pub(crate) fn list<'a>(&'a self, items: &[Expr<'a>]) -> Expr<'a> {
         let mut result = self.library("empty_list");
         for item in items.iter().rev() {
@@ -419,6 +433,8 @@ impl Exprs {
         stack::run(&mut Halving(self), Items { first, items })
     }
 
+    /// A record with `fields` in order, written with the kind of `braces` (value, product type, telescope or
+    /// declared). Each field's `rest` holds the later fields; an empty `fields` still makes an empty record node.
     pub(crate) fn record<'a>(&'a self, braces: Braces, fields: &[(Binder<'a>, Expr<'a>)]) -> Expr {
         let mut rest = self.add(Node::Record(braces, None));
         for &(binder, value) in fields.iter().rev() {
@@ -434,6 +450,8 @@ impl Exprs {
         rest
     }
 
+    /// A function by cases on the data type whose constructors `constructors` defines; `each` gives one field
+    /// per constructor, named by the binder, with the arm as its value.
     pub(crate) fn cases<'a>(
         &'a self,
         constructors: &ItemPath,
@@ -445,6 +463,8 @@ impl Exprs {
         ))
     }
 
+    /// The first field of `record`, or `None` if it is not a record or has no fields. Fields hidden with
+    /// `leave_out` are skipped.
     pub(crate) fn first_field<'a>(&'a self, record: Expr<'a>) -> Option<Field<'a>> {
         match self.node(record) {
             Node::Record(_, first) => first,
@@ -452,6 +472,7 @@ impl Exprs {
         }
     }
 
+    /// A value record with these named fields in order. Each field uses the common binder for its name.
     pub(crate) fn value<'a>(&'a self, fields: &[(&str, Expr<'a>)]) -> Expr {
         let mut named = Vec::new();
         for (name, value) in fields {
@@ -460,6 +481,9 @@ impl Exprs {
         self.record(Braces::Value, &named)
     }
 
+    /// The field called `name` of `record`. A literal pair, or a value record with a field called `name`, is
+    /// read directly; anything else, including a value record without that field, becomes a `project` node
+    /// that the exporter emits as an antt projection.
     pub(crate) fn field<'a>(&'a self, record: Expr<'a>, name: &str) -> Expr<'a> {
         self.project(record, self.word(name))
     }
@@ -486,6 +510,8 @@ impl Exprs {
 
     // Holes
 
+    /// A fresh hole that has no term yet. Use it with `at` to stand for it, `fill` to set its term and
+    /// `content` to read that term back.
     pub(crate) fn hole(&self) -> Hole {
         let number = self.hole_count.get();
         self.hole_count.set(count(number as usize + 1));

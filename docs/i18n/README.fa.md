@@ -55,7 +55,7 @@ Open Rattle انشعاب باز Rattle است که جامعه اداره‌اش 
 
 - **کد:** [`rattle/`](../../rattle/README.md) زبان، کامپایلر و کتابخانه استاندارد را دارد؛ [`antt/`](../../antt/README.md) بررسی‌کننده اثبات را؛ [`stack/`](../../stack/README.md) پشته برنامه‌های وب را. فهرست crateهای آن می‌گوید هر crate چه می‌کند و به چه وابسته است.
 - **مستندات:** [راهنمای زبان](../../rattle/docs/GUIDE.md) در `rattle/docs/` است. [`docs/`](../../docs/templates/project-yaml/README.md) در ریشه قالب‌های YAML پروژه را دارد؛ [`stack/docs/`](../../stack/docs/README.md) سازنده صفحه‌های API است.
-- **وضعیت:** برای آنچه امروز کار می‌کند [فهرست crateها](../../stack/README.md) یا [پشتیبانی سکوها](../../README.md#platform-support) را ببینید. [PLAN](../../PLAN.yaml) هدف‌های کنونی، [TODO](../../TODO.yaml) کارهای بازِ شرح‌داده‌شده و [ROADMAP](../../ROADMAP.yaml) هدف‌های بزرگ‌تر سکوها را دارد.
+- **وضعیت:** برای آنچه امروز کار می‌کند [فهرست crateها](../../stack/README.md) یا [پشتیبانی سکوها](../STATUS.md#platform-support) را ببینید. [PLAN](../../PLAN.yaml) هدف‌های کنونی، [TODO](../../TODO.yaml) کارهای بازِ شرح‌داده‌شده و [ROADMAP](../../ROADMAP.yaml) هدف‌های بزرگ‌تر سکوها را دارد.
 
 ## در ده دقیقه بیازمایید
 
@@ -1220,7 +1220,7 @@ TPU، Trainium و Inferentia مجموعه دستور خود را منتشر نم
 | Mac | AnTT روی Apple silicon ساخته و نهان می‌شود: [چگونه](../../antt/docs/building-on-macos.md) | خیر |
 | اثبات‌ها و نمونه‌ها | برنامه‌های درستی‌سنجی‌شده تازه در [نمونه‌ها](../../rattle/examples) | بله |
 | کامپایلر و کتابخانه | پیام‌های تشخیصی، تابع‌های کتابخانه با قرارداد | بله |
-| پژوهش | [مسئله‌های باز](../../README.md#open-questions) در پایین | اول issue باز کنید |
+| پژوهش | [مسئله‌های باز](../ABOUT.md#open-questions) در پایین | اول issue باز کنید |
 
 روی Mac با [AnTT](../../antt/docs/building-on-macos.md) آغاز کنید: در حدود ده دقیقه ساخته می‌شود. کامپایلر کامل Rattle روی x86-64 Linux ساخته می‌شود و ساعت‌ها طول می‌کشد؛ روی Mac یک ماشین مجازی x86-64 Linux کافی است. هدف Linux، macOS، Windows، iOS، Android، وب، ARM64، RISC-V و GPU است. [نقشه راه](../../ROADMAP.yaml) برای هر کدام یک issue پیگیری دارد.
 

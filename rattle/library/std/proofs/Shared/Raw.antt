@@ -5,25 +5,29 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Raw {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌+◌, ◌<◌
+from Rattle.alloc.specs.Heap use Rest, the_heap
 from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use naming_pointer, rewriting_latest, starred_result
+from Rattle.core.specs.Lemmas.Unsafe.Slices {𝓁} use from_fields
 from Rattle.core.specs.Lemmas.Written use ghost_of
 from Rattle.core.specs.Unsafe.Addresses use at_address
-use Rattle.std.contracts {𝓁} as contracts
-use Rattle.std.crate.goals {𝓁} as goals
+from Rattle.core.specs.Unsafe.Allocator.Trait use Members
 from Rattle.std.crate.proofs.Rc.Laws {𝓁} use rc_in, rc_out
+from Rattle.std.crate.proofs.Rc.Owners {𝓁} use global_type
 from Rattle.std.crate.proofs.Shared.ArcLaws {𝓁} use arc_in, arc_out
-use Rattle.std.crate.src
 from Rattle.std.specs.Owners.Arc {𝓁} use value_in
 from RattleAssertions.Assertion {𝓁} use Resources
 from RattleContracts.Steps use implementing
 from RattleContracts.Steps {𝓁, 𝓁} use leaving
+from RattleDescriptions.DataType {𝓁} use fields_use
+from RattleDescriptions.Derived {𝓁} use arguments_of
 from RattleIntegers.Integer use pos, ◌-ℤ◌
 from RattleLanguage.Operators use exact
 from RattleLanguage.Target use address_space, unsigned_word
 from RattleLanguage.Types use Concrete, Declarations
-from RattleLanguage.Value use Pointer, ptr
+from RattleLanguage.Value use Pointer, aggregate, ptr, to_values
 from RattleOwnership.Model use left_of
 from RattleOwnership.Name {𝓁} use concrete_of
+from RattleOwnership.References use variant
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
 from RattleOwnership.Values use HasType, a_usize, field_pointer, first_value, raw_pointer_type
@@ -34,7 +38,7 @@ from RattleSep.Statements.Pointers {𝓁} use addressing_raw
 from RattleSep.Statements.Scalars use as_raw, typed_raw, usize_difference
 from RattleSep.Statements.Steps {𝓁} use assigning, computing, returning, rewriting, typing
 from RattleSpecs.Contract {𝓁} use the_logic
-from RattleSpecs.Proofs.SepAssertion {𝓁} use alone, first, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, alone, first, itself, mono, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepQuantifiers use choosing, give
 from RattleSpecs.Proofs.SepScript {𝓁} use have, ◌>>=◌, ◌>>◌
@@ -44,6 +48,10 @@ from RattleTyping.Givens use use_among
 from std.List use [], ◌∷◌
 from std.Option use none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+use Rattle.std.contracts {𝓁} as contracts
+use Rattle.std.crate.goals {𝓁} as goals
+use Rattle.alloc.types {𝓁} as alloc_types
+use Rattle.std.crate.src
 
 mod _ ⦃D : Declarations⦄ (c : Concrete) (p : Pointer) where
   same_block : at_address (value_in c p) p.address ≡ p
@@ -130,26 +138,38 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
         (known_by G B.callees listed uses) refl refl
         λ (a, _) _ _ _ _. do
           let T = x.T.name
+          let A = alloc_types.alloc-Global-name
+          let X : Members {𝓁} = record { heap = λ _. the_heap; Extra = Rest }
           let m = left_of a.models
-          z ← obtain "pre" (first _ ⨾ first _ ⨾ rc_out owners T m (first_value a.values))
-          rewriting 0 refl (sym z.2)
+          z ← obtain "pre" (first _ ⨾ first _ ⨾ rc_out owners _ X T A m (first_value a.values))
+          have [ "pre" ] [ "_", "pre" ] itself
+          is_place ← obtain "pre" itself
+          rewriting 0 refl (sym z.3)
           assigning refl
           past_copies refl
           converting refl as_raw refl
-          addressing refl z.1
+          addressing refl is_place
           past_copies refl
           returning refl
           leaving [ "pre" ] refl (
               starred_result G _ _ _ (ptr (value_in (concrete_of T) z.0)) (λ _. tt)
-                (choosing _ (z.0, z.1, refl) (rc_in owners T m z.0 z.1)))
+                (choosing _ (z.0, is_place, refl) itself))
 
   pub rc-raw-impl-Rc-T-from_raw-by_hand : goals.rc-raw-impl-Rc-T-from_raw
   rc-raw-impl-Rc-T-from_raw-by_hand G B x uses _ _ =
-      let K = known_by G B.callees goals.rc-raw-impl-Rc-T-from_raw-uses uses in
+      let listed = goals.rc-raw-impl-Rc-T-from_raw-uses in
+      let K = known_by G B.callees listed uses in
+      let has = use_among G B.callees listed uses in
       implementing src.rc-raw-impl-Rc-T-from_raw [ concrete_of x.T.name ]
         (goal_contract contracts.rc-raw-impl-Rc-T-from_raw-contract none B x) K refl refl
         λ (a, _) _ _ _ _. do
-          let c = concrete_of x.T.name
+          let T = x.T.name
+          let c = concrete_of T
+          let A = alloc_types.alloc-Global-name
+          let X : Members {𝓁} = record { heap = λ _. the_heap; Extra = Rest }
+          let instance builtins = G.runtime.builtins
+          let handle = aggregate (concrete_of A) 0 (to_values [])
+          let m = (ghost_of a).model
           have [ "pre" ] [ "_", "_", "owner" ] itself
           z ← obtain "owner" itself
           naming_pointer 0 refl λ h. h
@@ -166,7 +186,15 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           rewriting_latest refl λ i. ptr (same_block c z.0 i)
           converting refl (λ _. place_non_null z.1) refl
           assigning refl
+          assigning refl
           returning refl
+          have [ "owner" ] [ "owner" ] (
+              add_emp
+              ⨾ mono
+                  (from_fields global_type (has (fields_use global_type) refl) (arguments_of A) 0 [] [] refl
+                    λ _. tt)
+                  itself
+              ⨾ rc_in (has contracts.rc-Rc-ownership refl) _ X T A m (variant 0 []) z.0 handle z.1)
           leaving [ "owner" ] refl (
               choosing _ ((ghost_of a).model, _)
                 (alone ⨾ mono (give refl) (alone ⨾ mono (observed_always λ _. tt) (give refl))))

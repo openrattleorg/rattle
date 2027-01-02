@@ -1,0 +1,172 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Ordered parallel operations on a borrowed slice.
+
+use std::cmp::Ordering;
+use std::lang::rust::native::sync::Mutex;
+use std::ops::Range;
+use std::thread;
+
+/// The most workers to start and the number of input items to take at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parallel {
+    workers: usize,
+    chunk_size: usize,
+}
+
+impl Parallel {
+    /// Both sizes must be nonzero. A call never starts more workers than it has chunks.
+    pub fn new(workers: usize, chunk_size: usize) -> Option<Parallel> {
+        if workers == 0 || chunk_size == 0 {
+            return None;
+        }
+        Some(Parallel { workers, chunk_size })
+    }
+
+    /// Apply `f` to the items and return the results in input order. Calls to `f` may overlap.
+    pub fn map<T: Sync, U: Send, F: Fn(&T) -> U + Sync>(&self, items: &[T], f: F) -> Vec<U> {
+        self.collect(items, &|chunk: &[T]| chunk.iter().map(&f).collect())
+    }
+
+    /// Keep a copy of each item that `keep` accepts, in input order.
+    pub fn filter<T: Clone + Send + Sync, F: Fn(&T) -> bool + Sync>(&self, items: &[T], keep: F) -> Vec<T> {
+        self.collect(items, &|chunk: &[T]| chunk.iter().filter(|item: &&T| keep(*item)).cloned().collect())
+    }
+
+    /// Return a stably sorted copy, leaving the input slice unchanged.
+    pub fn sort<T: Clone + Ord + Send + Sync>(&self, items: &[T]) -> Vec<T> {
+        self.sort_by(items, |left, right| left.cmp(right))
+    }
+
+    /// Return a sorted copy using a total ordering. Equal items keep their input order.
+    /// Comparisons within chunks may overlap; the caller merges the sorted chunks.
+    pub fn sort_by<T, F>(&self, items: &[T], compare: F) -> Vec<T>
+    where
+        T: Clone + Send + Sync,
+        F: Fn(&T, &T) -> Ordering + Sync,
+    {
+        self.collect_with(items, &|chunk: &[T]| {
+            let mut sorted = chunk.to_vec();
+            sorted.sort_by(&compare);
+            sorted
+        }, |parts| merge_parts(parts, &compare))
+    }
+
+    /// Run `work` on the chunks and collect its results in slice order.
+    fn collect<T: Sync, U: Send, F: Fn(&[T]) -> Vec<U> + Sync>(&self, items: &[T], work: &F) -> Vec<U> {
+        self.collect_with(items, work, |ordered| {
+            let mut output = Vec::new();
+            for part in ordered {
+                output.extend(part);
+            }
+            output
+        })
+    }
+
+    /// Combine the worker results in slice order. The single-worker case needs no join.
+    fn collect_with<T, U, F, G>(&self, items: &[T], work: &F, combine: G) -> Vec<U>
+    where
+        T: Sync,
+        U: Send,
+        F: Fn(&[T]) -> Vec<U> + Sync,
+        G: FnOnce(Vec<Vec<U>>) -> Vec<U>,
+    {
+        let count = items.len().div_ceil(self.chunk_size);
+        if count == 0 {
+            return Vec::new();
+        }
+        let workers = self.workers.min(count);
+        if workers == 1 {
+            return work(items);
+        }
+
+        // Give each worker a consecutive span, sharing out any extra chunks first.
+        let each = count / workers;
+        let extra = count % workers;
+        let queues: Vec<_> = (0..workers).map(|worker| {
+            let start = worker * each + worker.min(extra);
+            let end = start + each + usize::from(worker < extra);
+            Mutex::new(start..end)
+        }).collect();
+        let chunk_size = self.chunk_size;
+        let ordered = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let queues = &queues;
+            for worker in 0..workers {
+                handles.push(scope.spawn(move || {
+                    let mut parts = Vec::new();
+                    while let Some(index) = take(queues, worker) {
+                        let start = index * chunk_size;
+                        let len = chunk_size.min(items.len() - start);
+                        parts.push((index, work(&items[start..start + len])));
+                    }
+                    parts
+                }));
+            }
+
+            let mut ordered: Vec<Option<Vec<U>>> = (0..count).map(|_| None).collect();
+            for handle in handles {
+                for (index, part) in handle.join().expect("a parallel worker panicked") {
+                    ordered[index] = Some(part);
+                }
+            }
+            ordered.into_iter().map(|part| part.expect("each chunk was taken once")).collect()
+        });
+        combine(ordered)
+    }
+}
+
+/// Merge adjacent runs in rounds so each item moves at most once per round.
+fn merge_parts<T, F: Fn(&T, &T) -> Ordering>(mut parts: Vec<Vec<T>>, compare: &F) -> Vec<T> {
+    while parts.len() > 1 {
+        let mut next = Vec::with_capacity(parts.len().div_ceil(2));
+        let mut pairs = parts.into_iter();
+        while let Some(left) = pairs.next() {
+            if let Some(right) = pairs.next() {
+                next.push(merge_sorted(left, right, compare));
+            } else {
+                next.push(left);
+            }
+        }
+        parts = next;
+    }
+    parts.pop().unwrap_or_default()
+}
+
+/// Move two sorted runs into one, keeping the left run first on equal keys.
+fn merge_sorted<T, F: Fn(&T, &T) -> Ordering>(left: Vec<T>, right: Vec<T>, compare: &F) -> Vec<T> {
+    let mut output = Vec::with_capacity(left.len() + right.len());
+    let mut left = left.into_iter().peekable();
+    let mut right = right.into_iter().peekable();
+    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+        // Equal keys in the left run came from earlier in the input.
+        if compare(a, b) == Ordering::Greater {
+            output.push(right.next().unwrap());
+        } else {
+            output.push(left.next().unwrap());
+        }
+    }
+    output.extend(left);
+    output.extend(right);
+    output
+}
+
+/// Take the next index from this worker's range, or the last from a peer's range.
+/// No two queues are locked at once, and no lock is held while a callback runs.
+fn take(queues: &[Mutex<Range<usize>>], worker: usize) -> Option<usize> {
+    if let Some(index) = queues[worker].lock().next() {
+        return Some(index);
+    }
+    for queue in queues[worker + 1..].iter().chain(queues[..worker].iter()) {
+        if let Some(index) = queue.lock().next_back() {
+            return Some(index);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,79 @@
+#![dialect(Rust)]
+
+//! Window manager controls and typed refusals for the Linux feature report.
+
+use super::node;
+use ui::element::Element;
+use ui_desktop::{Config, native, this};
+use ui_desktop::native::{Access, Badge, Permission, Plugin};
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+
+/// Exercises window manager commands and native calls for the X11 report.
+struct Controls;
+
+/// Lets the fixture check the typed refusal from a camera-dependent native call.
+struct Camera;
+impl Plugin for Camera {
+    type Answer = ();
+    const NEEDS: &'static [Permission] = &[Permission::Camera];
+    fn run(self) { panic!("camera permission was bypassed"); }
+}
+
+impl App for Controls {
+    type State = ();
+    type Msg = ();
+
+    fn update(_: &mut (), _: (), _: &mut Outbox<()>) {}
+    fn message(_: &str) -> Option<()> { None }
+
+    fn on_event(_: &mut (), name: &str, _: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        let window = this().unwrap();
+        match name {
+            "ready" => {
+                assert_eq!(native::access(Permission::Camera), Access::Unsupported);
+                assert_eq!(native::access(Permission::Microphone), Access::Unsupported);
+                assert_eq!(native::call(Camera).unwrap_err().to_string(), "camera: not on this system yet");
+                assert_eq!(native::call(Badge("1".to_owned())), Ok(None));
+                window.set_title("Linux controls ready");
+            }
+            "above" => window.set_on_top(true),
+            "fullscreen" => window.set_full_screen(true),
+            "windowed" => window.set_full_screen(false),
+            "minimize" => window.set_minimized(true),
+            "zoom" => window.set_zoom(2.0),
+            "zoomed" => window.set_title("Linux controls zoomed"),
+            "ask" => window.ask_to_close(),
+            "close" => println!("app asked the window to close"),
+            _ => {}
+        }
+    }
+
+    fn view(_: &()) -> Element {
+        node("main", &[
+            ("data-on-ready", "ready"), ("data-on-above", "above"),
+            ("data-on-fullscreen", "fullscreen"), ("data-on-windowed", "windowed"),
+            ("data-on-minimize", "minimize"), ("data-on-zoom", "zoom"),
+            ("data-on-zoomed", "zoomed"), ("data-on-ask", "ask"), ("data-on-window-close", "close"),
+        ], Vec::new())
+    }
+}
+
+/// Opens the X11 window the driver uses to check window controls.
+pub(crate) fn run() {
+    let config = Config::new("Linux controls loading").size(380.0, 220.0).head(r#"
+      <script>
+        const report = name => globalThis.__app(name, {}, false);
+        addEventListener("DOMContentLoaded", () => report("ready"));
+        addEventListener("keydown", event => {
+            const command = ({a:"above", f:"fullscreen", w:"windowed", m:"minimize", z:"zoom", q:"ask"})[event.key];
+            if (command) report(command);
+        });
+        addEventListener("resize", () => {
+            if (devicePixelRatio >= 2 && innerWidth < 250) report("zoomed");
+        });
+      </script>
+    "#);
+    ui_desktop::run::<Controls>(&config, || ()).unwrap();
+    println!("control run returned");
+}

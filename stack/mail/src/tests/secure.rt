@@ -572,6 +572,31 @@ fn a_refusal_without_starttls_is_the_servers_with_its_text() {
 }
 
 #[test]
+fn a_refusal_that_comes_before_the_end_of_the_message_is_read_over_tls_too() {
+    if std::env::consts::OS == "windows" {
+        return; // There the reset drops what the client had not read yet.
+    }
+    let message = b"0123456789\r\n".repeat(1_400_000);
+    for mode in MODES {
+        let pki = Pki::new();
+        let roots = pki.roots();
+        let fake = Fake::secured(mode, pki, |p| {
+            step(p, EHLO, "250 AUTH PLAIN");
+            step(p, AUTH, "235 signed in");
+            step(p, "MAIL FROM:<a@b.c>", "250 ok");
+            step(p, "RCPT TO:<d@e.f>", "250 ok");
+            step(p, "DATA", "354 go");
+            p.read_exact(&mut [0u8; 65536]).unwrap();
+            say(p, "552 too large");
+        });
+        let mut client = fake.connect(options(tls(mode, roots))).unwrap();
+        let sent = client.send("a@b.c", &["d@e.f".to_string()], &message);
+        assert_eq!(sent, Err(Error::Server(552, "too large".to_string())));
+        fake.finish();
+    }
+}
+
+#[test]
 fn a_server_that_leaves_after_its_220_is_an_error() {
     let fake = Fake::upgrading(LISTED, GO, drop);
     let error = fake.connect(options(Tls::starttls(Pki::new().roots()))).err();
@@ -702,14 +727,11 @@ fn a_connection_cut_without_close_notify_is_an_error_and_not_the_reason_of_later
         assert_eq!(line(p), "MAIL FROM:<a@b.c>");
         // Gone, as an attacker would cut it: no `close_notify`.
     });
-    let started = Instant::now();
-    let timeout = Duration::from_millis(1500);
-    let mut client = fake.connect(Options { timeout, ..options(Tls::starttls(roots)) }).unwrap();
+    let mut client = fake.connect(options(Tls::starttls(roots))).unwrap();
     let mut send = || client.send("a@b.c", &["d@e.f".to_string()], b"x");
     assert_eq!(send(), Err(Error::Io(io::ErrorKind::UnexpectedEof)));
-    // The next call fails for a reason of its own.
-    std::thread::sleep(timeout.saturating_sub(started.elapsed()) + Duration::from_millis(20));
-    assert_eq!(send(), Err(Error::Timeout));
+    // The next call is refused for a reason of its own: the connection is out of step.
+    assert!(matches!(send(), Err(Error::Protocol(_))));
     fake.finish();
 }
 

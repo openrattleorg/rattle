@@ -1,0 +1,457 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Passive X11 grabs on a separate XCB connection, dispatched on GTK's thread.
+
+use super::gtk::{Api, KeymapKey, Library, Ptr};
+use super::{Running, active, callback, native_menu, wake};
+use super::hotkey::{Hotkey, Refusal};
+use std::ffi::{c_char, c_int, c_uint, c_ulong};
+use std::mem::transmute;
+use std::ptr::null_mut;
+use std::slice::from_raw_parts;
+
+const KEY_PRESS: u8 = 2;
+const KEY_RELEASE: u8 = 3;
+const BAD_ACCESS: u8 = 10;
+const CAPS_LOCK: u16 = 2;
+const MODIFIERS: u16 = 0xff;
+const ASYNC: u8 = 1;
+const INPUT: c_int = 1;
+const BROKEN_FD: c_int = 8 | 16 | 32;
+
+/// Carries the sequence number XCB uses to check a request or fetch its reply.
+#[repr(C)]
+struct Cookie { sequence: c_uint }
+
+/// Matches the XCB packet for a press or release of a key on the grabbed root window.
+#[repr(C)]
+struct KeyPress {
+    response: u8,
+    key: u8,
+    sequence: u16,
+    time: u32,
+    root: u32,
+    event: u32,
+    child: u32,
+    root_x: i16,
+    root_y: i16,
+    event_x: i16,
+    event_y: i16,
+    state: u16,
+    same_screen: u8,
+}
+
+// XCB allocates events, replies and errors with malloc.
+unsafe extern "C" { fn free(value: Ptr); }
+
+macro_rules! xcb {
+    ($($name:ident: $symbol:literal ($($arg:ty),*) -> $result:ty;)*) => {
+        /// Keeps the XCB library open with the function pointers needed for shortcut grabs.
+        struct Xcb {
+            $( $name: unsafe extern "C" fn($($arg),*) -> $result, )*
+            _library: Library,
+        }
+        impl Xcb {
+            /// Loads the XCB entry points needed by the shortcut backend.
+            fn open() -> Option<Self> {
+                let library = Library::open(c"libxcb.so.1")?;
+                $(
+                    // SAFETY: the typed signature matches this symbol in the XCB headers.
+                    let $name = unsafe { transmute::<Ptr, unsafe extern "C" fn($($arg),*) -> $result>(library.symbol($symbol)?) };
+                )*
+                Some(Self { $( $name, )* _library: library })
+            }
+        }
+    };
+}
+
+xcb! {
+    connect: c"xcb_connect" (*const c_char, *mut c_int) -> Ptr;
+    disconnect: c"xcb_disconnect" (Ptr) -> ();
+    error: c"xcb_connection_has_error" (Ptr) -> c_int;
+    fd: c"xcb_get_file_descriptor" (Ptr) -> c_int;
+    grab: c"xcb_grab_key_checked" (Ptr, u8, u32, u16, u8, u8, u8) -> Cookie;
+    check: c"xcb_request_check" (Ptr, Cookie) -> Ptr;
+    ungrab: c"xcb_ungrab_key_checked" (Ptr, u8, u32, u16) -> Cookie;
+    event: c"xcb_poll_for_event" (Ptr) -> Ptr;
+    modifiers: c"xcb_get_modifier_mapping" (Ptr) -> Cookie;
+    modifier_reply: c"xcb_get_modifier_mapping_reply" (Ptr, Cookie, *mut Ptr) -> Ptr;
+    modifier_keys: c"xcb_get_modifier_mapping_keycodes" (Ptr) -> *const u8;
+}
+
+/// Associates a grabbed key and modifier masks with its owning window and registration.
+struct Held {
+    window: u64,
+    number: u64,
+    key: u8,
+    masks: Vec<u16>,
+}
+
+impl Held {
+    /// Checks the physical key and keyboard modifiers while ignoring mouse button state.
+    fn matches(&self, key: u8, state: u16) -> bool {
+        self.key == key && self.masks.contains(&(state & MODIFIERS))
+    }
+}
+
+/// The presses that the program has yet to hear of. Each shortcut is named by its window and number.
+#[derive(Default)]
+struct Presses {
+    waiting: Vec<(u64, u64)>,
+    /// The key and time of the last release.
+    released: Option<(u8, u32)>,
+    /// The shortcut that the last new press belonged to, while it is registered.
+    pressed: Option<(u64, u64)>,
+}
+
+impl Presses {
+    /// Queues a press for the shortcut that has this chord now. A key that is held down repeats: X11 sends a release
+    /// before each repeat, both with the same time. Repeats only count for the shortcut that was pressed. Another key,
+    /// such as Caps Lock, changes nothing about that.
+    fn press(&mut self, key: u8, time: u32, shortcut: Option<(u64, u64)>) {
+        if shortcut.is_some() && self.released != Some((key, time)) { self.pressed = shortcut; }
+        if self.pressed == shortcut { self.waiting.extend(shortcut); }
+    }
+
+    /// Forgets the presses of shortcuts that are released.
+    fn forget(&mut self, gone: &dyn Fn(u64, u64) -> bool) {
+        self.waiting.retain(|&(window, number)| !gone(window, number));
+        self.pressed = self.pressed.filter(|&(window, number)| !gone(window, number));
+    }
+
+    /// Takes the number of the next press. The ones after it wait, since the program may release their shortcut.
+    /// A program that is ending hears of none.
+    fn take(&mut self, ending: bool) -> Option<u64> {
+        (!ending && !self.waiting.is_empty()).then(|| self.waiting.remove(0).1)
+    }
+}
+
+/// Owns the XCB connection, GLib watch and shortcut registrations for one run.
+pub(super) struct Shortcuts {
+    api: &'static Api,
+    xcb: Xcb,
+    connection: Ptr,
+    root: u32,
+    display: Ptr,
+    source: c_uint,
+    held: Vec<Held>,
+    presses: Presses,
+}
+
+impl Shortcuts {
+    /// Opens a separate connection to GTK's X server and watches it for shortcut presses.
+    fn new(api: &'static Api) -> Option<Self> {
+        let gdk = Library::open(c"libgdk-3.so.0")?;
+        // SAFETY: this symbol takes a GDK X11 window and returns an XID as unsigned long.
+        let xid = unsafe { transmute::<Ptr, unsafe extern "C" fn(Ptr) -> c_ulong>(gdk.symbol(c"gdk_x11_window_get_xid")?) };
+        let xcb = Xcb::open()?;
+        // SAFETY: GTK is initialized on the X11 main thread. It lends the display, root window
+        // and display-name string for these calls. XCB opens its own connection to the same server.
+        let (display, root, connection) = unsafe {
+            let display = (api.display)();
+            let window = (api.root_window)();
+            if display.is_null() || window.is_null() { return None; }
+            let root = u32::try_from(xid(window)).ok()?;
+            (display, root, (xcb.connect)((api.display_name)(display), null_mut()))
+        };
+        if connection.is_null() { return None; }
+        let mut shortcuts = Self {
+            api, xcb, connection, root, display, source: 0, held: Vec::new(), presses: Presses::default(),
+        };
+        // SAFETY: this object owns the connection; a connection with an error has no usable fd.
+        let fd = unsafe {
+            if (shortcuts.xcb.error)(connection) != 0 { return None; }
+            (shortcuts.xcb.fd)(connection)
+        };
+        if fd < 0 { return None; }
+        // SAFETY: the source uses the default GTK context and carries no borrowed user data.
+        shortcuts.source = unsafe { (api.fd_add)(0, fd, INPUT | BROKEN_FD, ready, null_mut(), None) };
+        if shortcuts.source == 0 { return None; }
+        Some(shortcuts)
+    }
+
+    /// Finds the key's unshifted hardware code in the primary X11 group.
+    fn keycode(&self, keyval: c_uint) -> Option<u8> {
+        let mut entries: *mut KeymapKey = null_mut();
+        let mut count = 0;
+        // SAFETY: the run's live GTK display lends its keymap. GDK initializes the two
+        // output slots and transfers the key array for us to release with g_free.
+        unsafe {
+            let map = (self.api.keymap)(self.display);
+            if map.is_null() { return None; }
+            (self.api.keymap_entries)(map, keyval, &mut entries, &mut count);
+            if entries.is_null() { return None; }
+            let keys = from_raw_parts(entries, count.max(0) as usize);
+            let result = keys.iter().find(|entry| entry.group == 0 && entry.level == 0)
+                .and_then(|entry| u8::try_from(entry.keycode).ok()).filter(|&key| key >= 8);
+            (self.api.free)(entries.cast());
+            result
+        }
+    }
+
+    /// Finds the modifier bit assigned to Num Lock by the X server.
+    fn num_lock(&self) -> u16 {
+        let Some(num) = self.keycode(0xff7f) else { return 0; }; // XK_Num_Lock.
+        // SAFETY: the reply belongs to this connection. Byte 1 of GetModifierMappingReply
+        // gives the number of keycodes in each of its eight modifier groups.
+        unsafe {
+            let cookie = (self.xcb.modifiers)(self.connection);
+            let reply = (self.xcb.modifier_reply)(self.connection, cookie, null_mut());
+            if reply.is_null() { return 0; }
+            let stride = usize::from(*reply.cast::<u8>().add(1));
+            if stride == 0 {
+                free(reply);
+                return 0;
+            }
+            let keys = from_raw_parts((self.xcb.modifier_keys)(reply), 8 * stride);
+            let mut result = 0;
+            for (modifier, keys) in keys.chunks_exact(stride).enumerate() {
+                if keys.contains(&num) {
+                    result |= 1 << modifier;
+                }
+            }
+            free(reply);
+            result
+        }
+    }
+
+    /// Grabs each lock-key variant before recording the shortcut as held.
+    fn register(&mut self, window: u64, hotkey: &Hotkey) -> Result<(), Refusal> {
+        let key = self.keycode(native_menu::keyval(self.api, hotkey.key)).ok_or(Refusal::NoKey)?;
+        let requested = native_menu::mask(hotkey.held) as c_uint;
+        let mut physical = requested;
+        // SAFETY: the initialized display lends a live keymap, and physical is one writable GdkModifierType.
+        let mapped = unsafe {
+            let map = (self.api.keymap)(self.display);
+            !map.is_null() && (self.api.keymap_modifiers)(map, &mut physical) != 0
+        };
+        let base = (physical as u16) & MODIFIERS;
+        if !mapped || hotkey.held.command && base == ((requested as u16) & MODIFIERS) {
+            return Err(Refusal::Failed);
+        }
+        let masks = lock_variants(base, self.num_lock());
+        if self.held.iter().any(|held| held.key == key && held.masks.iter().any(|mask| masks.contains(mask))) {
+            return Err(Refusal::Taken);
+        }
+        for (index, &mask) in masks.iter().enumerate() {
+            // SAFETY: this connection and root are live. The key is a specific mapped key,
+            // and the modifier mask contains only real X11 bits. A checked reply belongs to us.
+            let error = unsafe {
+                let cookie = (self.xcb.grab)(self.connection, 0, self.root, mask, key, ASYNC, ASYNC);
+                let reply = (self.xcb.check)(self.connection, cookie);
+                if reply.is_null() {
+                    ((self.xcb.error)(self.connection) != 0).then_some(Refusal::Failed)
+                } else {
+                    let code = *reply.cast::<u8>().add(1); // error_code.
+                    free(reply);
+                    Some(if code == BAD_ACCESS { Refusal::Taken } else { Refusal::Failed })
+                }
+            };
+            if let Some(error) = error {
+                self.ungrab(key, &masks[..index]);
+                self.collect_pressed();
+                return Err(error);
+            }
+        }
+        self.held.push(Held { window, number: hotkey.number, key, masks });
+        Ok(())
+    }
+
+    /// Waits for X11 to release the exact key and modifier combinations held.
+    fn ungrab(&self, key: u8, masks: &[u16]) {
+        // SAFETY: release only the exact combinations this connection grabbed.
+        // Checking the request also waits for the server to release the combination.
+        unsafe {
+            for &mask in masks {
+                let cookie = (self.xcb.ungrab)(self.connection, key, self.root, mask);
+                let error = (self.xcb.check)(self.connection, cookie);
+                if !error.is_null() { free(error); }
+            }
+        }
+    }
+
+    /// Releases the grabs with such a window and number, and drains queued presses before the chord can be reassigned.
+    fn remove(&mut self, gone: &dyn Fn(u64, u64) -> bool) {
+        self.presses.forget(gone);
+        let before = self.held.len();
+        let mut index = 0;
+        while index < self.held.len() {
+            let held = &self.held[index];
+            if gone(held.window, held.number) {
+                let held = self.held.swap_remove(index);
+                self.ungrab(held.key, &held.masks);
+            } else {
+                index += 1;
+            }
+        }
+        if self.held.len() != before {
+            // Checked ungrabs can leave keypresses in XCB's queue even when the fd is no longer readable.
+            // Match them against the surviving grabs before any replacement can acquire the chord.
+            self.collect_pressed();
+        }
+    }
+
+    /// Records queued presses by the registration that owns each chord.
+    fn collect_pressed(&mut self) {
+        loop {
+            // SAFETY: this live connection gives us an owned packet, or NULL when the queue is empty.
+            let event = unsafe { (self.xcb.event)(self.connection) };
+            if event.is_null() { break; }
+            // SAFETY: every packet starts with response_type. Presses and releases have the same fields. Read them
+            // only for those, and release the packet after using it.
+            unsafe {
+                let kind = *event.cast::<u8>();
+                if kind == KEY_PRESS || kind == KEY_RELEASE {
+                    let input = &*event.cast::<KeyPress>();
+                    if input.event == self.root && kind == KEY_RELEASE {
+                        self.presses.released = Some((input.key, input.time));
+                    } else if input.event == self.root {
+                        let shortcut = self.held.iter().find(|held| held.matches(input.key, input.state))
+                            .map(|held| (held.window, held.number));
+                        self.presses.press(input.key, input.time, shortcut);
+                    }
+                }
+                free(event);
+            }
+        }
+    }
+}
+
+impl Drop for Shortcuts {
+    fn drop(&mut self) {
+        // SAFETY: remove the GLib watch before disconnecting its fd. Disconnect releases
+        // any remaining passive grabs and the XCB handle outlives both calls.
+        unsafe {
+            if self.source != 0 { (self.api.source_remove)(self.source); }
+            (self.xcb.disconnect)(self.connection);
+        }
+    }
+}
+
+/// Lists the distinct modifier masks that differ only in Caps Lock or Num Lock.
+fn lock_variants(base: u16, num: u16) -> Vec<u16> {
+    let mut masks = vec![base, base | CAPS_LOCK, base | num, base | CAPS_LOCK | num];
+    masks.sort_unstable();
+    masks.dedup();
+    masks
+}
+
+/// Starts the shortcut backend on first use and grabs the requested chord.
+pub(super) fn hold(run: &Running, window: u64, hotkey: &Hotkey) -> Result<(), Refusal> {
+    let mut current = run.shortcuts.borrow_mut();
+    if current.is_none() { *current = Shortcuts::new(run.api); }
+    current.as_mut().ok_or(Refusal::Failed)?.register(window, hotkey)
+}
+
+/// Releases the shortcut with this number, whichever window asked for it.
+pub(super) fn let_go(run: &Running, number: u64) {
+    if let Some(current) = run.shortcuts.borrow_mut().as_mut() { current.remove(&|_, id| id == number); }
+}
+
+/// Releases every shortcut that a closing window asked for.
+pub(super) fn closed(run: &Running, window: u64) {
+    if let Some(current) = run.shortcuts.borrow_mut().as_mut() { current.remove(&|owner, _| owner == window); }
+}
+
+/// Delivers a programmatic activation if a shortcut has this number.
+pub(super) fn press(run: &Running, number: u64) {
+    let held = run.shortcuts.borrow().as_ref().is_some_and(|current| {
+        current.held.iter().any(|held| held.number == number)
+    });
+    if held { callback(run, (), || run.program.borrow_mut().pressed(number)); }
+}
+
+/// Delivers the next queued press on the GTK thread. The one after it waits until the program had its say, since it
+/// may release that shortcut.
+pub(super) fn dispatch(run: &Running) {
+    let next = {
+        let mut shortcuts = run.shortcuts.borrow_mut();
+        let Some(current) = shortcuts.as_mut() else { return };
+        current.collect_pressed();
+        current.presses.take(run.stopping.get())
+    };
+    let Some(number) = next else { return };
+    callback(run, (), || run.program.borrow_mut().pressed(number));
+    wake();
+}
+
+/// GLib calls this to queue XCB input or retire a failed connection.
+unsafe extern "C" fn ready(_: c_int, condition: c_int, _: Ptr) -> c_int {
+    let Some(run) = active() else { return 0; };
+    let keep = condition & BROKEN_FD == 0 && callback(&run, false, || {
+        if let Some(current) = run.shortcuts.borrow_mut().as_mut() { current.collect_pressed(); }
+        wake();
+        !run.stopping.get()
+    });
+    if !keep {
+        if let Some(mut current) = run.shortcuts.borrow_mut().take() {
+            current.source = 0; // Returning false removes this watch.
+        }
+    }
+    keep as c_int
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Checks lock-key combinations when Num Lock is present, absent or already in the mask.
+    pub(crate) fn check_lock_variants() {
+        assert_eq!(lock_variants(4, 16), vec![4, 6, 20, 22]);
+        assert_eq!(lock_variants(4, 0), vec![4, 6]);
+        assert_eq!(lock_variants(20, 16), vec![20, 22]);
+    }
+
+    /// Checks that releasing a shortcut or closing its window drops only its queued presses.
+    pub(crate) fn check_waiting() {
+        let mut presses = Presses { waiting: vec![(1, 3), (1, 4), (2, 5), (1, 3), (2, 6)], ..Presses::default() };
+        presses.forget(&|_, number| number == 3);
+        assert_eq!(presses.waiting, [(1, 4), (2, 5), (2, 6)]);
+        assert_eq!(presses.take(true), None);
+        assert_eq!(presses.take(false), Some(4));
+        presses.forget(&|window, _| window == 2);
+        assert_eq!(presses.take(false), None);
+    }
+
+    /// Checks that a key that is held down repeats for the shortcut it was pressed for and for no other.
+    pub(crate) fn check_repeats() {
+        let mut presses = Presses::default();
+        presses.press(75, 10, Some((1, 3)));
+        presses.forget(&|_, number| number == 5); // Another one's end changes nothing.
+        presses.released = Some((75, 20));
+        presses.press(75, 20, Some((1, 3)));
+        assert_eq!(presses.waiting, [(1, 3), (1, 3)]);
+        // Caps Lock goes down and up meanwhile.
+        presses.press(66, 21, None);
+        presses.released = Some((66, 22));
+        presses.released = Some((75, 23));
+        presses.press(75, 23, Some((1, 3)));
+        assert_eq!(presses.waiting, [(1, 3); 3]);
+
+        // The shortcut is released and another one gets the chord, with the key still down.
+        presses.forget(&|_, number| number == 3);
+        for time in [30, 40] {
+            presses.released = Some((75, time));
+            presses.press(75, time, Some((1, 4)));
+        }
+        assert_eq!(presses.waiting, []);
+
+        // A press of its own counts, also one of another key at the same time as the last release.
+        presses.released = Some((75, 50));
+        presses.press(76, 50, Some((1, 5)));
+        presses.press(75, 60, Some((1, 4)));
+        assert_eq!(presses.waiting, [(1, 5), (1, 4)]);
+    }
+
+    /// Checks that grabs match their own key and modifiers across lock states.
+    pub(crate) fn check_matching() {
+        let held = Held { window: 1, number: 2, key: 23, masks: lock_variants(4, 16) };
+        for state in [4, 6, 20, 22, 4 | (1 << 8)] { assert!(held.matches(23, state)); }
+        assert!(!held.matches(24, 4));
+        assert!(!held.matches(23, 0));
+        assert!(!held.matches(23, 4 | 8));
+    }
+}

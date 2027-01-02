@@ -1,6 +1,6 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""The scripts under antt/tools and antt/bench that delete or write: what they refuse, and what they must still see."""
+"""What AnTT tools refuse, what they must still see, and the tests kept beside them."""
 import importlib.util
 import os
 import subprocess
@@ -82,12 +82,18 @@ class WhatIsSeen(unittest.TestCase):
         self.assertEqual(without_tests(kept)[0], kept)
 
 
-class MathlibWorkers(unittest.TestCase):
-    def test_a_worker_knows_the_names_of_the_library(self):
-        # The tests stand beside the checker of antt/mathlib, and no other check starts them.
-        got = subprocess.run([sys.executable, "-B", "-m", "unittest", "test_workers"], cwd=ANTT / "mathlib/tools/port",
+class TestsBesideTheTools(unittest.TestCase):
+    def check_suite(self, folder, module):
+        got = subprocess.run([sys.executable, "-B", "-m", "unittest", module], cwd=ANTT / folder,
                              capture_output=True, text=True, timeout=120)
         self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertNotIn("Ran 0 tests in ", got.stderr)
+
+    def test_a_worker_knows_the_names_of_the_library(self):
+        self.check_suite("mathlib/tools/port", "test_workers")
+
+    def test_lsp_benchmark_protocol(self):
+        self.check_suite("bench/workload", "measure_lsp")
 
 
 if __name__ == "__main__":

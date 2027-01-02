@@ -184,8 +184,27 @@ fn read_urlencoded(body: &[u8]) -> Result<Form, BadForm> {
     Ok(form)
 }
 
+/// Where `needle` first starts at or after `from`.
+///
+/// The search looks at the byte of the haystack under the needle's last one,
+/// and moves on by as much as that byte allows (Horspool). A boundary has
+/// some 40 bytes, so most of an uploaded file is never looked at.
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    haystack.get(from..)?.windows(needle.len()).position(|w| w == needle).map(|i| i + from)
+    let tail = haystack.get(from..)?;
+    let last = needle.len().checked_sub(1)?;
+    // How far the needle can move on when the byte under its last one is this.
+    let mut skip = [needle.len(); 256];
+    for (i, &byte) in needle.iter().take(last).enumerate() {
+        skip[usize::from(byte)] = last - i;
+    }
+    let mut at = 0;
+    while let Some(window) = tail.get(at..at + needle.len()) {
+        if window == needle {
+            return Some(from + at);
+        }
+        at += skip[usize::from(window[last])];
+    }
+    None
 }
 
 fn read_multipart(boundary: &[u8], body: &[u8]) -> Result<Form, BadForm> {

@@ -19,7 +19,19 @@ out/gpu kernels.ptx 100003 0 1
 
 The default is device 0. Each number selects a CUDA device visible to this process. Each host thread sets up its own GPU and launches the same kernel with a local count. The second command gives device 0 the first 50,002 pairs and device 1 the remaining 50,001. Both commands check the same sums bit for bit against the host.
 
-## Matrix multiplication on Linux
+## Three-term FP32 matrix product
+
+Use `gpu.matmul3()?` to load the built-in kernel once, then call
+`matmul.multiply(&shape, &left, &right, &mut output)?` with a
+`gpu_core::MatmulShape::new(rows, columns)?`. The three row-major FP32 buffers
+must have exactly `rows × 3`, `3 × columns` and `rows × columns` elements in
+the same CUDA context. The call overwrites the output and waits for completion.
+A zero-row or zero-column product completes without a launch. The kernel
+targets `sm_70` or newer and supports up to 1,024 output columns and
+`u32::MAX` elements per buffer for a nonempty product. Each cell uses three
+rounded multiplications and two rounded additions in left-to-right order.
+
+## Matrix multiplication with cuBLAS on Linux
 
 `gpu.blas()?` opens cuBLAS 13 or 12 on demand. Hold on to the handle for repeated products on the same GPU. Only this call needs cuBLAS, and the system loader must find a trusted copy of the library. A missing library gives `Error::NoBlas`.
 
