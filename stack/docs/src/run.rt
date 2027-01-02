@@ -5,6 +5,7 @@
 //! made by `source` and `page`; this module only finds the files and
 //! writes the output.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -72,6 +73,7 @@ pub fn read_crate(dir: &Path) -> Result<Vec<(Vec<String>, Module)>, String> {
         .ok_or_else(|| format!("{}: no src/lib.rt or src/main.rt", dir.display()))?;
     let mut out = Vec::new();
     let mut todo = vec![(Vec::new(), root)];
+    let mut declared = HashSet::new();
     while let Some((path, file)) = todo.pop() {
         if out.len() >= MAX_MODULES {
             return Err(format!("{}: more than {MAX_MODULES} modules", dir.display()));
@@ -83,6 +85,10 @@ pub fn read_crate(dir: &Path) -> Result<Vec<(Vec<String>, Module)>, String> {
             }
             let mut child = path.clone();
             child.push(name.clone());
+            // `#[cfg]` can give a module twice, and it has one page.
+            if !declared.insert(child.clone()) {
+                continue;
+            }
             todo.push((child, module_file(&file, name)?));
         }
         out.push((path, module));
