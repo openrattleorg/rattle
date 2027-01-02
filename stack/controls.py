@@ -20910,7 +20910,7 @@ CONTROLS = [
     ("cloud-save", "cloud-save/src/apple.rt",
      "                Ok(false) => all = false,",
      "                Ok(false) => return Ok(false),",
-     "apple::an_app_can_ask_whether_icloud_has_everything"),
+     ("apple::an_app_can_ask_whether_icloud_has_everything", "apple::an_answer_is_about_one_person")),
     ("cloud-save", "cloud-save/src/apple.rt",
      "                Ok(false) => all = false,",
      "                Ok(false) => {}",
