@@ -3,6 +3,9 @@
 """Tests for review_hold.py: when a request for changes holds a pull request, and what ends it."""
 import contextlib
 import io
+import os
+import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -195,6 +198,25 @@ class Merged(unittest.TestCase):
                               capture_output=True).stdout.decode().strip()
         self.assertEqual(H.file_merge([was, ours, theirs]), both)
         self.assertIsNone(H.file_merge([was, ours, was.replace(b"1", b"9")]))
+
+    def test_a_git_without_the_histogram_option_still_merges(self):
+        was, ours, theirs = (b"".join(b"%d\n" % n for n in it) for it in
+                             ((1, 2, 3, 4, 5, 6, 7), (0, 2, 3, 4, 5, 6, 7), (1, 2, 3, 4, 5, 6, 8)))
+        both = subprocess.run(["git", "hash-object", "--stdin"], input=b"0\n2\n3\n4\n5\n6\n8\n", check=True,
+                              capture_output=True).stdout.decode().strip()
+        with tempfile.TemporaryDirectory() as folder:
+            git = Path(folder, "git")
+            git.write_text("#!/bin/sh\n"
+                           "for arg in \"$@\"; do\n"
+                           "  case \"$arg\" in --diff-algorithm=*) echo 'error: unknown option' >&2; exit 129;; esac\n"
+                           "done\n"
+                           f"exec {shlex.quote(shutil.which('git'))} \"$@\"\n")
+            git.chmod(0o755)
+            H.HISTOGRAM = None
+            self.addCleanup(setattr, H, "HISTOGRAM", None)
+            with unittest.mock.patch.dict(os.environ, {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}):
+                self.assertEqual(H.file_merge([was, ours, theirs]), both)
+                self.assertIsNone(H.file_merge([was, ours, was.replace(b"1", b"9")]))
 
     def test_too_many_folders_are_not_proved(self):
         def wide(*names):

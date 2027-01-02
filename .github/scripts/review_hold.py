@@ -50,6 +50,7 @@ TREES = 400  # folders to read of one merge before it counts as not proved
 WAIT_DAYS = 7  # over a weekend or a holiday, and short enough that work does not rot
 POINT = re.compile(r"^\s*(?:[-*]\s+)?Point (\d+):\s*(\S.*)$", re.M | re.I)
 PLACE = re.compile(r"\s[\w./-]*\w:\d+\b")  # path:line
+HISTOGRAM = None  # whether this Git's merge-file knows --diff-algorithm, once asked
 
 
 def core_maintainers(text):
@@ -130,13 +131,28 @@ def covered(review, reviews, events, may, heads):
     return False
 
 
+def histogram_merge():
+    """True when `git merge-file` here knows --diff-algorithm, which Git 2.44 added."""
+    global HISTOGRAM
+    if HISTOGRAM is None:
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder, name) for name in ("base", "ours", "theirs")]
+            for path in paths:
+                path.write_bytes(b"same\n")
+            done = subprocess.run(["git", "merge-file", "-p", "--diff-algorithm=histogram", *paths],
+                                  capture_output=True)
+        HISTOGRAM = done.returncode == 0
+    return HISTOGRAM
+
+
 def file_merge(texts):
     """The git id of what git makes of a file's three texts, (base, ours, theirs), or None if they conflict."""
     with tempfile.TemporaryDirectory() as folder:
         base, ours, theirs = (Path(folder, name) for name in ("base", "ours", "theirs"))
         for path, text in zip((base, ours, theirs), texts):
             path.write_bytes(text)
-        done = subprocess.run(["git", "merge-file", "-p", "--diff-algorithm=histogram", ours, base, theirs],
+        algorithm = ["--diff-algorithm=histogram"] if histogram_merge() else []
+        done = subprocess.run(["git", "merge-file", "-p", *algorithm, ours, base, theirs],
                               capture_output=True)
     return hashlib.sha1(b"blob %d\0" % len(done.stdout) + done.stdout).hexdigest() if done.returncode == 0 else None
 

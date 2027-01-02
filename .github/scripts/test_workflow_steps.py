@@ -44,7 +44,7 @@ class Steps(unittest.TestCase):
         """Work that is taken from another project can bring that project's own actions, on its account."""
         root = S.WORKFLOWS.parents[1]
         asked = 0
-        for path in [*S.WORKFLOWS.glob("*.yml"), *root.glob("tools/*/*.yml")]:
+        for path in [*S.WORKFLOWS.glob("*.yml"), *(root / "tools").glob("*/*.yml")]:
             text = path.read_text(encoding="utf-8")
             asked += "uses:" in text
             self.assertEqual(other_owners(text), set(), path.name)

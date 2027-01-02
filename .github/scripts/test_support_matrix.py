@@ -101,7 +101,8 @@ class SupportMatrix(unittest.TestCase):
         # indexed properly".
         _, page, readme, files = real()
         self.assertNotRegex(page, r"<img|<svg|\.svg|<picture|<canvas")
-        for path in [ROOT / "README.md", *ROOT.glob(sm.TRANSLATED)]:
+        translated = Path(sm.TRANSLATED)
+        for path in [ROOT / "README.md", *(ROOT / translated.parent).glob(translated.name)]:
             whole = path.read_text(encoding="utf-8")
             self.assertNotRegex(whole, r"/(tables/[a-z0-9-]+|forks(-dark)?)\.svg", path.name)
             names = sm.TABLE.findall(whole)
