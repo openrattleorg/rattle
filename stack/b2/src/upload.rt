@@ -1,0 +1,82 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The addresses that take uploads. The service gives each with a token of its own, good for one upload at a time.
+
+use crate::account::{named, token, Account};
+use crate::{refusal, texts, Error};
+use client::request::Request;
+use client::Response;
+use std::sync::{Mutex, PoisonError};
+
+/// How many addresses are kept for the next uploads. More uploads than this at a time work, and ask for more.
+const MAX_KEPT: usize = 16;
+
+/// How often an upload is sent.
+const TRIES: usize = 3;
+
+/// Where one upload may go. It has no `Debug`, since it holds a token.
+pub(crate) struct Place {
+    pub url: String,
+    pub token: String,
+}
+
+/// The places that no upload is using now.
+pub(crate) struct Places(Mutex<Vec<Place>>);
+
+impl Places {
+    /// With no address yet.
+    pub fn new() -> Places {
+        Places(Mutex::new(Vec::new()))
+    }
+
+    /// Sends the file. If the service's machine cannot take it, or the connection fails, it goes to another place.
+    pub fn send(&self, account: &Account, request: &dyn Fn(&str) -> Result<Request, client::Error>) -> Result<Response, Error> {
+        let mut last = Error::Unreadable;
+        for attempt in 0..TRIES {
+            // Only the first try takes a kept one: they are of the same age, so if one has ended, all may have.
+            let kept = if attempt == 0 { self.take() } else { None };
+            let place = match kept {
+                Some(place) => place,
+                None => ask(account)?,
+            };
+            let request = request(&place.url).and_then(named).and_then(|r| r.header("Authorization", &place.token));
+            match client::send(&request.map_err(Error::Connection)?, &account.options) {
+                Ok(response) if is_spent(&response) => last = refusal(&response),
+                Ok(response) => {
+                    self.keep(place);
+                    return if response.status == 200 { Ok(response) } else { Err(refusal(&response)) };
+                }
+                Err(error) => last = Error::Connection(error),
+            }
+        }
+        Err(last)
+    }
+
+    /// An address that was kept, if there is one.
+    pub fn take(&self) -> Option<Place> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).pop()
+    }
+
+    /// Keeps an address for the next upload.
+    pub fn keep(&self, place: Place) {
+        let mut places = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if places.len() < MAX_KEPT {
+            places.push(place);
+        }
+    }
+}
+
+/// Whether the answer means that this place takes no more, and another one may.
+fn is_spent(response: &Response) -> bool {
+    matches!(response.status, 401 | 408 | 500..=599) || (response.status == 400 && crate::word(response) == "auth_token_limit")
+}
+
+/// Asks the service for an address that takes uploads.
+fn ask(account: &Account) -> Result<Place, Error> {
+    let answer = account.call("b2_get_upload_url", &|session| texts(&[("bucketId", &session.bucket_id)]))?;
+    let (url, _) = account.usable(&answer, "uploadUrl")?;
+    Ok(Place { url, token: token(&answer)? })
+}

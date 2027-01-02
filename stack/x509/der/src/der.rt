@@ -1,0 +1,88 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::error::{Error, Result};
+
+/// One element: its tag, its content, and all of its bytes with the header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tlv<'a> {
+    pub tag: u8,
+    pub content: &'a [u8],
+    /// Header and content. This is what a signature covers for the `tbsCertificate`.
+    pub raw: &'a [u8],
+}
+
+/// A cursor over a sequence of elements.
+#[derive(Clone, Copy, Debug)]
+pub struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// Reads the next element, whatever its tag.
+    #[inline]
+    #[total]
+    pub fn read(&mut self) -> Result<Tlv<'a>>
+        ensures buffer { self.new.«data».now ≡ self.old.«data».now }
+        ensures sound { (x : _) → result ≡ Ok x → specs.Reads self.old.«data».now self.old.pos self.new.pos x.tag x.content.now x.raw.now }
+        ensures complete { (e : _) → result ≡ Err e → specs.Refused (drop self.old.pos self.old.«data».now) }
+        ensures unchanged { (e : _) → result ≡ Err e → self.new.pos ≡ self.old.pos }
+    {
+        let start = self.pos;
+        if start > self.data.len() {
+            return Err(Error::Truncated);
+        }
+        let rest = &self.data[start..];
+        let Some((&tag, after_tag)) = rest.split_first() else {
+            return Err(Error::Truncated);
+        };
+        if tag & 0x1F == 0x1F {
+            return Err(Error::HighTagNumber);
+        }
+        let Some((&first, tail)) = after_tag.split_first() else {
+            return Err(Error::Truncated);
+        };
+        let (len, n) = if first < 128 {
+            (first as usize, 0)
+        } else {
+            if first == 128 {
+                return Err(Error::IndefiniteLength);
+            }
+            let n = first as usize - 128;
+            if n > 4 {
+                return Err(Error::BadLength);
+            }
+            if n > tail.len() {
+                return Err(Error::Truncated);
+            }
+            let digits = &tail[..n];
+            // No leading zeroes, and lengths below 128 must use the short form.
+            if digits[0] == 0 {
+                return Err(Error::BadLength);
+            }
+            let mut value: u64 = 0;
+            for &digit in digits {
+                value = value * 256 + digit as u64;
+            }
+            if value < 0x80 {
+                return Err(Error::BadLength);
+            }
+            prove! { specs.size value ≡ first ∷ digits.now };
+            // Keep the conversion checked even on targets with a narrow usize.
+            let length = value as usize;
+            if length as u64 != value {
+                return Err(Error::TooLarge);
+            }
+            (length, n)
+        };
+        prove! { specs.size len ≡ first ∷ take n tail.now };
+        let payload = &tail[n..];
+        if len > payload.len() {
+            return Err(Error::Truncated);
+        }
+        let end = start + 2 + n + len;
+        self.pos = end;
+        Ok(Tlv { tag, content: &payload[..len], raw: &rest[..2 + n + len] })
+    }
+}

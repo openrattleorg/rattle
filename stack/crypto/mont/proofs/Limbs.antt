@@ -1,0 +1,141 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Facts on single limbs and on lists of four.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use bit_and-two-pow-sub-one, bit_and-zero, bit_or-zero, zero-bit_or
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length, replicate
+from native.Nat use mul-le-mul, add-mul-mod_self_left, mod-eq_of_lt
+from Rattle.mont.specs use value, value5
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- An element that indexing gave.
+pub item : (l : List ℕ) (n x : ℕ) → n < length l → get_elem? l n ≡ some x → get_or l n 0 ≡ x
+item l n x inside is = some-injective (get_or l n 0) x (sym (get_elem?-eq-get_or l 0 inside) ∙ is)
+
+-- With the mask all ones a limb of `a` is taken, with the mask zero a limb of `b`.
+pub pick : (m x y : ℕ) → x < 2 ^ 64 → y < 2 ^ 64
+    → ((m ≡ 2 ^ 64 - 1) → bit_or (bit_and x m) (bit_and y (2 ^ 64 - 1 - m)) ≡ x)
+    × ((m ≡ 0) → bit_or (bit_and x m) (bit_and y (2 ^ 64 - 1 - m)) ≡ y)
+pick m x y hx hy =
+    ( λ e. let z : 2 ^ 64 - 1 - m ≡ 0 = omega e in
+        rw (z, e, bit_and-zero y, bit_or-zero (bit_and x (2 ^ 64 - 1)), bit_and-two-pow-sub-one 64 x, mod-eq_of_lt hx) refl
+    , λ e. let z : 2 ^ 64 - 1 - m ≡ 2 ^ 64 - 1 = omega e in
+        rw (z, e, bit_and-zero x, zero-bit_or (bit_and y (2 ^ 64 - 1)), bit_and-two-pow-sub-one 64 y, mod-eq_of_lt hy) refl )
+
+-- A list of four limbs below 2^64 is a number below 2^256.
+pub value-lt : (l : List ℕ) → length l ≡ 4 → ((i x : ℕ) → get_elem? l i ≡ some x → x < 2 ^ 64) → value l < 2 ^ 256
+value-lt l len each =
+    let n0 : 0 < length l = omega len in
+    let n1 : 1 < length l = omega len in
+    let n2 : 2 < length l = omega len in
+    let n3 : 3 < length l = omega len in
+    let b0 : get_or l 0 0 < 2 ^ 64 = each 0 (get_or l 0 0) (get_elem?-eq-get_or l 0 n0) in
+    let b1 : get_or l 1 0 < 2 ^ 64 = each 1 (get_or l 1 0) (get_elem?-eq-get_or l 0 n1) in
+    let b2 : get_or l 2 0 < 2 ^ 64 = each 2 (get_or l 2 0) (get_elem?-eq-get_or l 0 n2) in
+    let b3 : get_or l 3 0 < 2 ^ 64 = each 3 (get_or l 3 0) (get_elem?-eq-get_or l 0 n3) in
+    omega (b0, b1, b2, b3)
+
+-- What `top | (borrow ^ 1)` is, for two bits.
+pub flag : (t b : ℕ) → t ≤ 1 → b ≤ 1
+    → (bit_or t (bit_xor b 1) ≤ 1) × (t ≡ 1 → bit_or t (bit_xor b 1) ≡ 1)
+    × (t ≡ 0 → b ≡ 0 → bit_or t (bit_xor b 1) ≡ 1) × (t ≡ 0 → b ≡ 1 → bit_or t (bit_xor b 1) ≡ 0)
+flag t b ht hb =
+    let tc : (t ≡ 0) ⊎ (t ≡ 1) = omega in
+    let bc : (b ≡ 0) ⊎ (b ≡ 1) = omega in
+    elim tc [
+      inl e ↦ elim bc [ inl f ↦ rw (e, f) grind | inr f ↦ rw (e, f) grind ]
+    | inr e ↦ elim bc [ inl f ↦ rw (e, f) grind | inr f ↦ rw (e, f) grind ] ]
+
+-- The arithmetic of `final_subtract`: x + top*2^256 below 2m, d = x - m mod 2^256 with the borrow b, and `ge` says
+-- which of the two is chosen.
+pub fs-math : (X M D T B G Mk R : ℕ) → T ≤ 1 → B ≤ 1 → X < 2 ^ 256 → M < 2 ^ 256 → D < 2 ^ 256
+    → X + 2 ^ 256 * T < 2 * M → D + M ≡ X + 2 ^ 256 * B
+    → (G ≤ 1) × (T ≡ 1 → G ≡ 1) × (T ≡ 0 → B ≡ 0 → G ≡ 1) × (T ≡ 0 → B ≡ 1 → G ≡ 0)
+    → (G ≡ 0 → Mk ≡ 0) × (G ≡ 1 → Mk ≡ 2 ^ 64 - 1)
+    → (Mk ≡ 2 ^ 64 - 1 → R ≡ D) × (Mk ≡ 0 → R ≡ X)
+    → (R ≡ (X + 2 ^ 256 * T) % M) × (R < M)
+fs-math X M D T B G Mk R ht hb hx hm hd below diff gf mk sel = grind
+
+-- The arithmetic of `sub`: d = a - b mod 2^256 with the borrow B, e = d + m mod 2^256 with the carry C.
+pub sub-math : (A Bv M D E B C Mk R : ℕ) → B ≤ 1 → C ≤ 1 → A < M → Bv < M → M < 2 ^ 256 → D < 2 ^ 256 → E < 2 ^ 256
+    → D + Bv ≡ A + 2 ^ 256 * B → E + 2 ^ 256 * C ≡ D + M
+    → (B ≡ 0 → Mk ≡ 0) × (B ≡ 1 → Mk ≡ 2 ^ 64 - 1)
+    → (Mk ≡ 2 ^ 64 - 1 → R ≡ E) × (Mk ≡ 0 → R ≡ D)
+    → ((Bv ≤ A → R + Bv ≡ A) × (A < Bv → R + Bv ≡ A + M)) × (R < M)
+sub-math A Bv M D E B C Mk R hb hc ha hbm hm hd he diff add mk sel = grind
+
+-- The multiple of m that `round` adds clears limb 0: q = s * n mod 2^64 and m0 * n = -1 mod 2^64.
+pub redc : (s n m0 q : ℕ) → q ≡ (s * n) % 2 ^ 64 → (m0 * n + 1) % 2 ^ 64 ≡ 0 → (s + q * m0) % 2 ^ 64 ≡ 0
+redc s n m0 q e h =
+    let j = s * n / 2 ^ 64 in
+    let k = (m0 * n + 1) / 2 ^ 64 in
+    let e1 : s * n ≡ q + 2 ^ 64 * j = omega e in
+    let e2 : m0 * n + 1 ≡ 2 ^ 64 * k = omega h in
+    let p1 : s * n * m0 ≡ (q + 2 ^ 64 * j) * m0 = ap (λ x. x * m0) e1 in
+    let p2 : s * (m0 * n + 1) ≡ s * (2 ^ 64 * k) = ap (λ x. s * x) e2 in
+    let id : s + q * m0 + 2 ^ 64 * (j * m0) ≡ 2 ^ 64 * (s * k) = grind (p1, p2) in
+    let a1 : (s + q * m0 + 2 ^ 64 * (j * m0)) % 2 ^ 64 ≡ (s + q * m0) % 2 ^ 64 = add-mul-mod_self_left (s + q * m0) (2 ^ 64) (j * m0) in
+    omega (id, a1)
+
+-- The arithmetic of `round`, on its limbs. `c5` is the carry that `adc` made out of limb 4 of the first sum, and
+-- `k0` the limb 0 of the second, which `redc` makes zero.
+pub round-math : (t0 t1 t2 t3 t4 a0 a1 a2 a3 bi m0 m1 m2 m3 s0 s1 s2 s3 s4 c1 c2 c3 c4 c5 q k0 d1 u0 d2 u1 d3 u2 d4 u3 u4 : ℕ)
+    → t0 + 2 ^ 64 * t1 + 2 ^ 128 * t2 + 2 ^ 192 * t3 + 2 ^ 256 * t4 < 2 * (m0 + 2 ^ 64 * m1 + 2 ^ 128 * m2 + 2 ^ 192 * m3)
+    → a0 + 2 ^ 64 * a1 + 2 ^ 128 * a2 + 2 ^ 192 * a3 < m0 + 2 ^ 64 * m1 + 2 ^ 128 * m2 + 2 ^ 192 * m3
+    → m0 + 2 ^ 64 * m1 + 2 ^ 128 * m2 + 2 ^ 192 * m3 + 2 ^ 192 < 2 ^ 256
+    → bi < 2 ^ 64 → q < 2 ^ 64
+    → s0 + 2 ^ 64 * c1 ≡ t0 + a0 * bi + 0
+    → s1 + 2 ^ 64 * c2 ≡ t1 + a1 * bi + c1
+    → s2 + 2 ^ 64 * c3 ≡ t2 + a2 * bi + c2
+    → s3 + 2 ^ 64 * c4 ≡ t3 + a3 * bi + c3
+    → s4 + 2 ^ 64 * c5 ≡ t4 + c4 + 0
+    → k0 + 2 ^ 64 * d1 ≡ s0 + q * m0 + 0
+    → (s0 + q * m0) % 2 ^ 64 ≡ 0
+    → u0 + 2 ^ 64 * d2 ≡ s1 + q * m1 + d1
+    → u1 + 2 ^ 64 * d3 ≡ s2 + q * m2 + d2
+    → u2 + 2 ^ 64 * d4 ≡ s3 + q * m3 + d3
+    → u3 + 2 ^ 64 * u4 ≡ s4 + d4 + 0
+    → k0 < 2 ^ 64 → s0 < 2 ^ 64 → s1 < 2 ^ 64 → s2 < 2 ^ 64 → s3 < 2 ^ 64 → s4 < 2 ^ 64
+    → ((u0 + 2 ^ 64 * u1 + 2 ^ 128 * u2 + 2 ^ 192 * u3 + 2 ^ 256 * u4) * 2 ^ 64
+        ≡ (t0 + 2 ^ 64 * t1 + 2 ^ 128 * t2 + 2 ^ 192 * t3 + 2 ^ 256 * t4)
+          + (a0 + 2 ^ 64 * a1 + 2 ^ 128 * a2 + 2 ^ 192 * a3) * bi
+          + q * (m0 + 2 ^ 64 * m1 + 2 ^ 128 * m2 + 2 ^ 192 * m3))
+    × (u0 + 2 ^ 64 * u1 + 2 ^ 128 * u2 + 2 ^ 192 * u3 + 2 ^ 256 * u4 < 2 * (m0 + 2 ^ 64 * m1 + 2 ^ 128 * m2 + 2 ^ 192 * m3))
+round-math t0 t1 t2 t3 t4 a0 a1 a2 a3 bi m0 m1 m2 m3 s0 s1 s2 s3 s4 c1 c2 c3 c4 c5 q k0 d1 u0 d2 u1 d3 u2 d4 u3 u4 ht ha hm hbi hq e0 e1 e2 e3 e4 f0 redc f1 f2 f3 f4 bk b0 b1 b2 b3 b4 =
+    let A = a0 + 2 ^ 64 * a1 + 2 ^ 128 * a2 + 2 ^ 192 * a3 in
+    let M = m0 + 2 ^ 64 * m1 + 2 ^ 128 * m2 + 2 ^ 192 * m3 in
+    let ab : A * bi ≤ (M - 1) * (2 ^ 64 - 1) = mul-le-mul (omega ha) (omega hbi) in
+    let qm : q * M ≤ (2 ^ 64 - 1) * M = mul-le-mul (omega hq) (omega) in
+    let c5z : c5 ≡ 0 = omega (ht, ab, hm, e0, e1, e2, e3, e4, b0, b1, b2, b3, b4) in
+    let k0z : k0 ≡ 0 = omega (f0, redc, bk) in
+    omega (ht, ab, qm, hm, c5z, k0z, e0, e1, e2, e3, e4, f0, f1, f2, f3, f4, b0, b1, b2, b3, b4)
+
+-- A number is its remainder plus a multiple of the divisor.
+pub div-mod : (x M : ℕ) → 0 < M → x ≡ x % M + M * (x / M)
+div-mod x M pos = grind
+
+-- The arithmetic of `mul`: T4 * 2^256 = A * B + M * Q, and R is T4 mod M.
+pub mul-math : (A B0 B1 B2 B3 M T1 T2 T3 T4 q1 q2 q3 q4 R : ℕ) → 0 < M
+    → 2 ^ 64 * T1 ≡ A * B0 + q1 * M
+    → 2 ^ 64 * T2 ≡ T1 + A * B1 + q2 * M
+    → 2 ^ 64 * T3 ≡ T2 + A * B2 + q3 * M
+    → 2 ^ 64 * T4 ≡ T3 + A * B3 + q4 * M
+    → R ≡ T4 % M
+    → (R * 2 ^ 256) % M ≡ (A * (B0 + 2 ^ 64 * B1 + 2 ^ 128 * B2 + 2 ^ 192 * B3)) % M
+mul-math A B0 B1 B2 B3 M T1 T2 T3 T4 q1 q2 q3 q4 R pos e1 e2 e3 e4 hR =
+    let k = T4 / M in
+    let hk : T4 ≡ R + M * k = omega (div-mod T4 M pos, hR) in
+    let total : R * 2 ^ 256 + M * (k * 2 ^ 256) ≡ A * (B0 + 2 ^ 64 * B1 + 2 ^ 128 * B2 + 2 ^ 192 * B3) + M * (q4 * 2 ^ 192 + q3 * 2 ^ 128 + q2 * 2 ^ 64 + q1) = grind (e1, e2, e3, e4, hk) in
+    let l : (R * 2 ^ 256 + M * (k * 2 ^ 256)) % M ≡ (R * 2 ^ 256) % M = add-mul-mod_self_left (R * 2 ^ 256) M (k * 2 ^ 256) in
+    let r : (A * (B0 + 2 ^ 64 * B1 + 2 ^ 128 * B2 + 2 ^ 192 * B3) + M * (q4 * 2 ^ 192 + q3 * 2 ^ 128 + q2 * 2 ^ 64 + q1)) % M ≡ (A * (B0 + 2 ^ 64 * B1 + 2 ^ 128 * B2 + 2 ^ 192 * B3)) % M = add-mul-mod_self_left (A * (B0 + 2 ^ 64 * B1 + 2 ^ 128 * B2 + 2 ^ 192 * B3)) M (q4 * 2 ^ 192 + q3 * 2 ^ 128 + q2 * 2 ^ 64 + q1) in
+    sym l ∙ ap (◌% M) total ∙ r
+
+-- The start of `mul`: five zero limbs are the number 0.
+pub value5-zero : value5 (replicate 5 0) ≡ 0
+unfolding replicate
+value5-zero = refl

@@ -117,6 +117,12 @@ class ProvedTextTests(unittest.TestCase):
         line = "#[keyed_by(Shown)] pub struct Kept { of: S }"
         self.assertEqual(P.without_clauses("#[keyed_by(Shown)]\n" + line), [line])
 
+    def test_a_hint_on_its_line_goes_and_what_runs_beside_it_stays(self):
+        kept = ["pub fn f() {", "    prove! { 0 < 1 }; g();", "    prove! { 0 < 1 }; if a { b(); };", "    improve! { 0 };",
+                '    prove! { 0 < 1 {- /* outer /* inner */ "*/ -} }; g(); prove! { 0 < 1 {- /*" */ -} };', "}"]
+        lines = [*kept[:1], "    prove! { ((x : _) → g { x } ≡ 1) };", *kept[1:]]
+        self.assertEqual(P.without_clauses("\n".join(lines)), kept)
+
     def test_code_after_a_model_on_its_line_is_kept(self):
         line = "impl Model for S { ghost Value = { Nat }; } pub fn f() -> u32 { 1 }"
         self.assertEqual(P.without_clauses(line), [line])
