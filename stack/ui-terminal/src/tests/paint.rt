@@ -147,3 +147,69 @@ fn a_cell_changed_by_hand_writes_no_control_sequence() {
     // (the printable rest of the marks takes columns of its own here)
     Terminal::new(40, 1).show(&bytes);
 }
+
+#[test]
+fn a_character_with_marks_never_moves_what_follows_it() {
+    // A terminal may give each of these more cells than they have here.
+    for text in ["e\u{301}x", "e\u{200d}x", "\u{4e16}x", "\u{e9}x"] {
+        let bytes = paint(None, &frame(&t(text), 4, 1), Colors::None);
+        let column = if text.starts_with('\u{4e16}') { 3 } else { 2 };
+        assert!(bytes.ends_with(&format!("\x1b[1;{column}Hx")), "{bytes:?}");
+    }
+    let plain = paint(None, &frame(&t("a b"), 4, 1), Colors::None);
+    assert!(plain.ends_with("\x1b[2Ka b"), "{plain:?}");
+}
+
+#[test]
+fn each_look_has_its_code_and_ends() {
+    let sent = |tag: &str, style: &str| {
+        let bytes = paint(None, &frame(&el(tag, &[("style", style)], vec![t("x")]), 1, 1), Colors::Full);
+        bytes.split_once("\x1b[2K").expect("a row").1.to_string()
+    };
+    for (tag, style, codes) in [
+        ("small", "", "2"),
+        ("i", "", "3"),
+        ("u", "", "4"),
+        ("mark", "", "7"),
+        ("s", "", "9"),
+        ("span", "color: maroon", "31"),
+        ("span", "color: silver", "37"),
+        ("span", "color: gray", "90"),
+        ("span", "background: white", "107"),
+        ("span", "background: navy", "44"),
+        ("span", "color: #010203", "38;2;1;2;3"),
+    ] {
+        assert_eq!(sent(tag, style), format!("\x1b[0;{codes}mx\x1b[0m"), "{tag} {style}");
+    }
+    assert_eq!(sent("span", ""), "x");
+    // A look that goes on is said once, and one that ends is taken back.
+    let two = el("span", &[], vec![el("b", &[], vec![t("ab")]), t("c")]);
+    let bytes = paint(None, &frame(&two, 4, 1), Colors::Full);
+    assert!(bytes.ends_with("\x1b[2K\x1b[0;1mab\x1b[0mc"), "{bytes:?}");
+}
+
+#[test]
+fn a_color_is_the_nearest_of_the_table() {
+    let sent = |color: &str| {
+        let root = el("span", &[("style", &format!("color: {color}"))], vec![t("x")]);
+        paint(None, &frame(&root, 1, 1), Colors::Table)
+    };
+    for (color, number) in [("#000", 16), ("#fff", 231), ("#5f0000", 52), ("#005f00", 22), ("#00005f", 17), ("#303030", 59), ("#2f2f2f", 16)] {
+        assert!(sent(color).contains(&format!("\x1b[0;38;5;{number}m")), "{color}: {:?}", sent(color));
+    }
+}
+
+#[test]
+fn a_blank_with_a_look_is_sent_to_the_end_of_the_row() {
+    let root = el("div", &[("style", "background: red; width: 3ch")], vec![t("x")]);
+    let bytes = paint(None, &frame(&root, 5, 1), Colors::Full);
+    assert!(bytes.ends_with("\x1b[0;101mx  \x1b[0m"), "{bytes:?}");
+}
+
+#[test]
+fn a_frame_of_another_height_or_width_starts_anew() {
+    let page = |columns, lines| frame(&t("a"), columns, lines);
+    for old in [page(5, 3), page(4, 2)] {
+        assert!(paint(Some(&old), &page(5, 2), Colors::None).starts_with("\x1b[?25l\x1b[0m\x1b[2J"));
+    }
+}

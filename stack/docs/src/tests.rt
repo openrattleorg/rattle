@@ -404,7 +404,7 @@ fn the_search_list_has_every_module_and_item_with_its_place() {
 /// nothing.
 #[test]
 fn a_search_finds_names_the_best_match_first() {
-    let queries = ["top", "TOP new", "a::top", "deep", "ee", "k", "b", "gone", " : "];
+    let queries = ["top", "TOP new", "a::top", "deep", "ee", "k", "b", "k n", "p", "gone", " : "];
     let program = format!(
         "{}{}for (const q of {:?}) console.log(docsFind(docsIndex, q).map((e) => e[1]).join(\" \"));\n",
         search::index("k", &modules()),
@@ -433,6 +433,8 @@ fn a_search_finds_names_the_best_match_first() {
         "k::a::deeper k::a::b::DEEP",
         "k k::a k::Top k::a::b k::a::Top k::a::both k::a::twin k::a::twin k::Top::new k::a::deeper k::a::b::DEEP",
         "k::a::b k::a::both k::a::b::DEEP",
+        "k::Top::new k::a::twin k::a::twin",
+        "k::Top k::a::Top k::a::deeper k::a::b::DEEP k::Top::new",
         "",
         "",
     ];
@@ -666,4 +668,359 @@ fn a_raw_string_with_very_many_marks_is_read_at_once() {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || sender.send(source::parse(&text).items.len()));
     assert!(receiver.recv_timeout(std::time::Duration::from_secs(20)).is_ok());
+}
+
+#[test]
+fn the_name_of_an_item_is_found_behind_the_words_before_it() {
+    let text = r##"pub async fn a() {}
+pub unsafe extern "C" fn b() {}
+pub const fn c() -> u8 { 1 }
+pub const unsafe fn d() {}
+pub static mut E: u8 = 1;
+pub static F: u8 = 2;
+pub fn r#type() {}
+pub enum G { H }
+pub trait I { fn i(); }
+pub type J = Vec<u8>;
+pub struct K(pub u8);
+pub mod inline {
+    pub fn within() {}
+}
+pub fn _m2(a: [(u8, u8); 2]) {}
+pub use x::y;
+pub(super) fn l() {}
+pub fn _m1(
+"##;
+    let module = source::parse(text);
+    let want = [
+        "fn a",
+        "fn b",
+        "fn c",
+        "fn d",
+        "static E",
+        "static F",
+        "fn type",
+        "enum G",
+        "trait I",
+        "type J",
+        "struct K",
+        "mod inline",
+        "fn _m2", "use y",
+        "fn _m1",
+    ];
+    assert_eq!(names(&module.items), want);
+    assert!(module.mods.is_empty());
+    let signature = |name: &str| module.items.iter().find(|i| i.name == name).unwrap().signature.clone();
+    assert_eq!(signature("b"), "pub unsafe extern \"C\" fn b()");
+    assert_eq!(signature("E"), "pub static mut E: u8");
+    assert_eq!(signature("G"), "pub enum G");
+    assert_eq!(signature("J"), "pub type J = Vec<u8>");
+    assert_eq!(signature("K"), "pub struct K(pub u8)");
+    assert_eq!(signature("_m1"), "pub fn _m1(");
+    assert_eq!(signature("_m2"), "pub fn _m2(a: [(u8, u8); 2])");
+}
+
+#[test]
+fn a_signature_has_a_most_of_lines() {
+    let text = |lines: usize| format!("pub fn long(\n{}) {{}}\npub fn next() {{}}\n", "    a: u8,\n".repeat(lines - 2));
+    let most = source::parse(&text(source::MAX_SIGNATURE_LINES));
+    assert_eq!(names(&most.items), ["fn long", "fn next"]);
+    assert!(most.items[0].signature.ends_with("a: u8,\n)"), "{}", most.items[0].signature);
+    assert_eq!(most.items[0].signature.lines().count(), source::MAX_SIGNATURE_LINES);
+    let more = source::parse(&text(source::MAX_SIGNATURE_LINES + 1));
+    assert_eq!(names(&more.items), ["fn long", "fn next"]);
+    assert!(more.items[0].signature.ends_with("a: u8,"), "{}", more.items[0].signature);
+    assert_eq!(more.items[0].signature.lines().count(), source::MAX_SIGNATURE_LINES);
+}
+
+#[test]
+fn a_doc_comment_belongs_to_the_item_after_it() {
+    let text = "/// Of the private one.
+fn private() {
+    //! Inside a function.
+}
+pub fn none() {}
+///
+/// Kept over
+///  an attribute.
+// A plain comment.
+#[cfg(any(
+    unix,
+    feature = \"[\",
+))]
+
+pub fn kept() {}
+/*
+//! In a comment.
+/// In a comment.
+*/
+pub fn after() {}
+";
+    let module = source::parse(text);
+    assert_eq!(module.doc, "");
+    let docs: Vec<(&str, &str)> = module.items.iter().map(|i| (i.name.as_str(), i.doc.as_str())).collect();
+    assert_eq!(source::parse("//!\n//! A.\n//!\n").doc, "A.");
+    assert_eq!(docs, [("none", ""), ("kept", "Kept over\n an attribute."), ("after", "")]);
+}
+
+#[test]
+fn the_functions_of_an_impl_are_named_after_its_type() {
+    let text = "pub struct W<T>(T);
+impl<T: Fn() -> u8> W<T> {
+    pub const LEFT_OUT: u8 = 1;
+    pub fn arrow() {}
+    fn private() {}
+}
+pub fn top() {}
+impl<'a, const N: usize> V_1<'a, N> { }
+impl<T> W<T>
+where
+    T: Copy,
+{
+    /// In an impl with a where clause.
+    pub fn bound() {
+        pub fn inner() {}
+    }
+    pub fn second() {}
+}
+#[cfg(unix)] mod private {
+    pub fn within() {}
+}
+implements! {
+    pub fn made() {}
+}
+pub fn last() {}
+";
+    let module = source::parse(text);
+    assert_eq!(names(&module.items), ["struct W", "fn W::arrow", "fn top", "fn W::bound", "fn W::second", "fn last"]);
+    assert_eq!(module.items[1].signature, "pub fn arrow()");
+    assert_eq!(module.items[3].doc, "In an impl with a where clause.");
+}
+
+#[test]
+fn a_quote_and_a_raw_string_end_where_they_end() {
+    let text = r###"pub fn quotes() {
+    let a = ['\'','}'];
+    let b = '\u{7d}';
+    let c = r##"}"# } "##;
+    let d = r"
+    } \";
+    let e = r#loop + bar"\"}";
+    let f: &'a str = '}';
+    let g = "a \
+        }";
+    /* } */ /* { */
+    pub fn inner() {}
+}
+pub fn after() {}
+"###;
+    assert_eq!(names(&source::parse(text).items), ["fn quotes", "fn after"]);
+}
+
+#[test]
+fn a_page_has_the_way_to_it_and_what_it_holds() {
+    let modules = modules();
+    let links = Links::new("k", &modules);
+    let body =
+        |at: usize| -> String {
+            let text = page::render("k", &modules[at].0, &modules[at].1, &links);
+            assert!(text.contains(
+                "<script src=\"search-index.js\" defer></script>\n<script src=\"search.js\" defer></script>\n"
+            ));
+            text.split_once("<body>\n").unwrap().1.to_string()
+        };
+    assert_eq!(
+        body(0),
+        "<nav><a href=\"index.html\">k</a></nav>\n<h1>Crate <code>k</code></h1>\n<p>Root.</p>\n\
+<h2>Modules</h2>\n<ul>\n<li><a href=\"k.a.html\">a</a></li>\n</ul>\n<h2>Items</h2>\n\
+<section id=\"struct.Top\">\n<h3><code>struct</code> Top</h3>\n<pre><code>pub struct Top</code></pre>\n</section>\n\
+<section id=\"fn.Top.new\">\n<h3><code>fn</code> Top::new</h3>\n<pre><code>pub fn new() -&gt; Self</code></pre>\n\
+<p>Makes &quot;one&quot;.</p>\n</section>\n</body>\n</html>\n"
+    );
+    let a = body(1);
+    assert!(a.contains("<li><a href=\"k.a.b.html\">b</a></li>") && a.contains("<section id=\"mod.twin\">"), "{a}");
+    assert!(!a.contains("<section id=\"mod.b\">"), "{a}");
+    let b = body(2);
+    let way = "<nav><a href=\"index.html\">k</a><a href=\"k.a.html\">a</a><a href=\"k.a.b.html\">b</a></nav>\n\
+<h1>Module <code>k::a::b</code></h1>\n<p>B.</p>\n<h2>Items</h2>\n<section id=\"const.DEEP\">";
+    assert!(b.starts_with(way), "{b}");
+    assert_eq!(page::escape("&<>\"'é"), "&amp;&lt;&gt;&quot;&#39;é");
+}
+
+#[test]
+fn self_is_the_type_of_the_item_that_the_doc_is_of() {
+    let text = "/// [Self]\npub struct S {}\nimpl S {\n    /// [Self]\n    pub fn new() {}\n}\n/// [Self]\npub enum E {}\n\
+/// [Self]\npub trait T {}\n/// [Self]\npub type A = u8;\n/// [Self]\npub fn f() {}\n/// [Self]\npub const C: u8 = 1;\n";
+    let modules = [(Vec::new(), source::parse(text))];
+    let page = page::render("k", &[], &modules[0].1, &Links::new("k", &modules));
+    let docs: Vec<&str> = page.lines().filter(|l| l.starts_with("<p>")).collect();
+    let to = |anchor: &str| format!("<p><a href=\"index.html#{anchor}\">Self</a></p>");
+    let plain = "<p>[Self]</p>".to_string();
+    assert_eq!(docs, [to("struct.S"), to("struct.S"), to("enum.E"), to("trait.T"), to("type.A"), plain.clone(), plain]);
+}
+
+#[test]
+fn a_word_before_a_path_chooses_the_kind() {
+    let text = "pub fn a() {}\npub struct a {}\npub fn b() {}\npub enum b {}\npub fn c() {}\npub trait c {}\n\
+pub fn d() {}\npub type d = u8;\npub fn e() {}\npub mod e {}\npub const f: u8 = 1;\npub struct f {}\npub static g: u8 = 1;\npub struct g {}\npub fn h() {}\n";
+    let modules = [(Vec::new(), source::parse(text))];
+    let links = Links::new("k", &modules);
+    let place = Place { links: &links, krate: "k", module: &[], owner: None };
+    for (word, path, want) in [
+        ("fn", "a", "fn.a"),
+        ("function", "a", "fn.a"),
+        ("method", "a", "fn.a"),
+        ("struct", "a", "struct.a"),
+        ("enum", "b", "enum.b"),
+        ("trait", "c", "trait.c"),
+        ("mod", "e", "mod.e"),
+        ("module", "e", "mod.e"),
+        ("const", "f", "const.f"),
+        ("constant", "f", "const.f"),
+        ("static", "g", "static.g"),
+        ("type", "a", "struct.a"),
+        ("type", "b", "enum.b"),
+        ("type", "c", "trait.c"),
+        ("type", "d", "type.d"),
+        ("type", "e", "mod.e"),
+        ("value", "a", "fn.a"),
+        ("value", "f", "const.f"),
+        ("value", "g", "static.g"),
+        ("struct", "a()", "struct.a"),
+    ] {
+        assert_eq!(place.href(&format!("{word}@{path}")), Some(format!("index.html#{want}")), "{word}@{path}");
+    }
+    assert_eq!(place.href("const@a"), None);
+    assert_eq!(place.href("@a"), None);
+    assert_eq!((place.href("h"), place.href("odd@h")), (Some("index.html#fn.h".to_string()), None));
+}
+
+#[test]
+fn doc_text_is_made_of_paragraphs_lists_and_code() {
+    let html = |text: &str| page::doc_html(text, &Place { links: &Links::default(), krate: "k", module: &[], owner: None });
+    for (text, want) in [
+        ("a\n  b\n\nc", "<p>a\nb</p>\n<p>c</p>\n"),
+        ("a\n- b\nc", "<p>a</p>\n<ul>\n<li>b</li>\n</ul>\n<p>c</p>\n"),
+        ("- a\n\n- b", "<ul>\n<li>a</li>\n</ul>\n<ul>\n<li>b</li>\n</ul>\n"),
+        ("  - a\n  - b\n    c", "<ul>\n<li>a</li>\n<li>b c</li>\n</ul>\n"),
+        ("-a", "<p>-a</p>\n"),
+        (
+            "a\n  ```text\n- <b>\n\n    c\n  ```\nd",
+            "<p>a</p>\n<pre><code>- &lt;b&gt;\n\n    c</code></pre>\n<p>d</p>\n",
+        ),
+        ("- a\n```\nb\n```", "<ul>\n<li>a</li>\n</ul>\n<pre><code>b</code></pre>\n"),
+        ("```\n<never closed>\nb", "<pre><code>&lt;never closed&gt;\nb</code></pre>\n"),
+        ("`a` b `c`", "<p><code>a</code> b <code>c</code></p>\n"),
+        ("", ""),
+    ] {
+        assert_eq!(html(text), want, "{text}");
+    }
+}
+
+#[test]
+fn a_link_ends_at_its_own_bracket() {
+    let links = Links::new("k", &modules());
+    let place = Place { links: &links, krate: "k", module: &[], owner: None };
+    for (text, want) in [
+        ("[`a]b`](Top)", "<a href=\"index.html#struct.Top\"><code>a]b</code></a>"),
+        ("[a [b] c](Top) d", "<a href=\"index.html#struct.Top\">a [b] c</a> d"),
+        ("[x]( `Top` )", "<a href=\"index.html#struct.Top\">x</a>"),
+        ("[x][`Top`] y", "<a href=\"index.html#struct.Top\">x</a> y"),
+        ("[a [Top] c](Top)", "<a href=\"index.html#struct.Top\">a [Top] c</a>"),
+        ("[struct@Top](struct@Top)", "<a href=\"index.html#struct.Top\">struct@Top</a>"),
+        ("[struct@Top](Top)", "<a href=\"index.html#struct.Top\">struct@Top</a>"),
+        (
+            "[struct@Top] and [Top]",
+            "<a href=\"index.html#struct.Top\">Top</a> and <a href=\"index.html#struct.Top\">Top</a>",
+        ),
+        ("[https://a.b]", "[https://a.b]"),
+        ("[x][https://a.b]", "[x][https://a.b]"),
+        ("[x](https://a.b\u{7})", "[x](https://a.b\u{7})"),
+        ("[x](https:/a.b)", "[x](https:/a.b)"),
+    ] {
+        assert_eq!(page::doc_html(text, &place), format!("<p>{want}</p>\n"), "{text}");
+    }
+}
+
+#[test]
+fn a_crate_is_found_by_its_files() {
+    let dir = folder("files").join("k");
+    fs::create_dir_all(dir.join("src/a/c")).unwrap();
+    let paths = |dir: &std::path::Path| -> Vec<String> {
+        run::read_crate(dir)
+            .unwrap()
+            .iter()
+            .map(|(path, module)| format!("{} {}", path.join("::"), module.doc))
+            .collect()
+    };
+    assert!(run::read_crate(&dir).unwrap_err().contains("no src/lib.rt or src/main.rt"));
+    fs::write(dir.join("src/main.rt"), "//! Main.\npub mod a;\npub mod z;\n").unwrap();
+    fs::write(dir.join("src/a/mod.rs"), "//! A.\npub mod c;\n").unwrap();
+    fs::write(dir.join("src/a/c.rs"), "//! C.\npub mod d;\n").unwrap();
+    fs::write(dir.join("src/a/c/d.rs"), "//! D.\n").unwrap();
+    fs::write(dir.join("src/z.rs"), "//! Z.\n").unwrap();
+    assert_eq!(paths(&dir), [" Main.", "a A.", "a::c C.", "a::c::d D.", "z Z."]);
+    fs::rename(dir.join("src/a/mod.rs"), dir.join("src/a/mod.rt")).unwrap();
+    assert_eq!(paths(&dir), [" Main.", "a A.", "a::c C.", "a::c::d D.", "z Z."]);
+    fs::write(dir.join("src/lib.rt"), "//! Lib.\n").unwrap();
+    assert_eq!(paths(&dir), [" Lib."]);
+    fs::write(dir.join("src/lib.rt"), "pub mod é;\n").unwrap();
+    assert!(run::read_crate(&dir).unwrap_err().contains("module name é is not an identifier"));
+    let large = fs::File::create(dir.join("src/lib.rt")).unwrap();
+    large.set_len(run::MAX_FILE + 1).unwrap();
+    assert!(run::read_crate(&dir).unwrap_err().contains("larger than"));
+}
+
+#[test]
+fn a_crate_has_a_most_of_modules() {
+    let dir = folder("most").join("k");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let mut root = String::new();
+    for i in 1..run::MAX_MODULES {
+        root.push_str(&format!("pub mod m{i};\n"));
+        fs::write(dir.join(format!("src/m{i}.rs")), "").unwrap();
+    }
+    fs::write(dir.join("src/lib.rt"), &root).unwrap();
+    assert_eq!(run::read_crate(&dir).unwrap().len(), run::MAX_MODULES);
+    root.push_str("pub mod more;\n");
+    fs::write(dir.join("src/lib.rt"), &root).unwrap();
+    fs::write(dir.join("src/more.rs"), "").unwrap();
+    assert!(run::read_crate(&dir).unwrap_err().contains("more than 2000 modules"));
+}
+
+#[test]
+fn a_crate_is_named_after_its_folder() {
+    let dir = folder("names");
+    for (name, want) in [("my-crate", Some("my_crate")), ("_a1", Some("_a1")), ("1a", None), ("a.b", None)] {
+        fs::create_dir_all(dir.join(name)).unwrap();
+        assert_eq!(run::crate_name(&dir.join(name)).ok().as_deref(), want, "{name}");
+    }
+    assert!(run::crate_name(&dir.join("missing")).is_err());
+}
+
+#[test]
+fn a_second_run_replaces_the_pages() {
+    let dir = folder("again").join("k");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let out = dir.join("doc/api");
+    for text in ["First.", "Second."] {
+        fs::write(dir.join("src/lib.rt"), format!("//! {text}\n")).unwrap();
+        run::generate(&dir, &out).unwrap();
+        assert!(fs::read_to_string(out.join("index.html")).unwrap().contains(&format!("<p>{text}</p>")));
+        assert!(fs::read_to_string(out.join("search-index.js")).unwrap().contains(text));
+        assert_eq!(fs::read_to_string(out.join("search.js")).unwrap(), search::SCRIPT);
+    }
+}
+
+#[test]
+fn a_summary_is_one_line_of_plain_characters() {
+    let summary = |doc: &str| -> String {
+        let module = Module { doc: doc.to_string(), ..Module::default() };
+        search::index("k", &[(Vec::new(), module)]).lines().nth(1).unwrap().to_string()
+    };
+    let line = |text: &str| format!("[\"crate\",\"k\",\"index.html\",\"{text}\"],");
+    assert_eq!(summary("  a\n b \n\nc"), line("a b"));
+    assert_eq!(summary("a\u{1}b\tc\u{2028}d\u{2029}<e"), line("a\\u0001b\\u0009c\\u2028d\\u2029\\u003ce"));
+    let full = "é".repeat(search::MAX_SUMMARY);
+    assert_eq!(summary(&full), line(&full));
 }

@@ -120,3 +120,10 @@ fn a_user_gets_the_first_of_their_languages_that_the_catalog_has() {
         assert_eq!(catalog.choose(wanted.iter().copied()), chosen, "{wanted:?}");
     }
 }
+
+#[test]
+fn a_form_is_named_as_its_key_ends() {
+    let forms = [Plural::Zero, Plural::One, Plural::Two, Plural::Few, Plural::Many, Plural::Other];
+    assert_eq!(forms.map(Plural::name), ["zero", "one", "two", "few", "many", "other"]);
+    assert_eq!(Plural::of("en", " +1 "), Plural::One);
+}

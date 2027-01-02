@@ -45,7 +45,7 @@ fn safe_literals(x: usize) -> bool {
     /* outer /* x <= 1 */ y != 2 */
     let _s = "x < 10 && y == 2";
     let _b = b"a >= b";
-    let _r = r#"a < b || c != d"#;
+    let _r = r#"a" < "b" || c != d"#;
     let _c = '<';
     let _bc = b'>';
     let _e = '\'';
@@ -115,6 +115,8 @@ mod tests {
 }
 
 fn live(x: usize) -> bool {
+    const INNER_LIMIT: bool = 1 < 2;
+    static INNER_FLAG: bool = 3 == 4;
     match x {
         v if v < 3 => v == 2,
         _ => {
@@ -258,10 +260,11 @@ fn first_line_bad_directive(x: usize) -> bool {
 
 #[test]
 fn scans_real_repo_files_without_losing_named_sites() {
-    // Excerpt from stack/crypto/src/sha256.rt:32-50
+    // Excerpt from stack/crypto/src/sha256.rt:33-53 (includes `total_if` clause)
     let sha = r#"
 fn pad(msg: &[u8], block_len: usize, bitlen: u128, len_bytes: usize) -> Vec<u8>
     requires { (0 < block_len) × (len_bytes ≤ block_len) × (len_bytes ≤ 16) }
+    total_if { 0 < len_bytes }
     ensures {
         let zeros = length result - length msg.now - 1 - len_bytes in
         (result ≡ msg.now ++ [ 128 ] ++ replicate zeros 0 ++ drop (16 - len_bytes) (big_endian 16 bitlen))
@@ -563,6 +566,62 @@ fn live(x: u8) -> bool { x == 1 }
             ("==", Some("guards")),
             ("==", Some("guards")),
             ("==", Some("live")),
+        ]
+    );
+}
+
+#[test]
+fn handles_closure_contracts_cfg_test_arms_fields_and_let_chains() {
+    let src = "\
+fn closure_with_contract(n: u8, x: u8) -> bool {
+    let _f = || requires { n.old < 255 } ensures { n.new == 1 } { x == 2 };
+    x > 0
+}
+
+fn cfg_test_block_arm_and_struct_literal(e: E, a: u8, b: u8) -> bool {
+    let _s = S {
+        #[cfg(test)]
+        n: if a < b { 0 } else { 1 },
+        ok: a == b,
+    };
+    match e {
+        #[cfg(test)]
+        E::T => { a != b }
+        E::U => a >= b,
+    }
+}
+
+fn let_chains_and_match_let_guard(s: S, o: Option<u8>, a: bool, b: bool, c: bool, d: bool) -> bool {
+    if let S { x } = s && x == 1 {
+        return true;
+    }
+    if a && b && let Some(v) = o {
+        return v > 0;
+    }
+    match o {
+        Some(v) if let Some(w) = g(v) => a && b,
+        _ => c && d,
+    }
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    let found: Vec<(&str, Option<&str>)> = report
+        .sites
+        .iter()
+        .map(|s| (s.original.as_str(), s.enclosing_fn.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("==", Some("closure_with_contract")),
+            (">", Some("closure_with_contract")),
+            ("==", Some("cfg_test_block_arm_and_struct_literal")),
+            (">=", Some("cfg_test_block_arm_and_struct_literal")),
+            ("==", Some("let_chains_and_match_let_guard")),
+            (">", Some("let_chains_and_match_let_guard")),
+            ("&&", Some("let_chains_and_match_let_guard")),
+            ("&&", Some("let_chains_and_match_let_guard")),
         ]
     );
 }

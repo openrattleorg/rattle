@@ -11,6 +11,7 @@ Each component is a plain state value, with a `key` method for the keyboard on t
 | [`src/alert_dialog.rt`](src/alert_dialog.rt) | A question that must be answered: starts on the cancel button, Tab stays on the buttons, Escape cancels only if there is a cancel button, a click outside leaves it open |
 | [`src/popover.rt`](src/popover.rt) | A button and a panel; Escape or a click outside closes it |
 | [`src/menu.rt`](src/menu.rt) | A menu button: arrows go round the items, Home/End, typeahead, Enter chooses, Escape and Tab close, even with every item disabled |
+| [`src/menubar.rt`](src/menubar.rt) | A named row of menus: Left/Right move between names or open the next menu, Down opens at the first item, Up at the last |
 | [`src/context_menu.rt`](src/context_menu.rt) | The menu of an area: opens by right click, a long press, the menu key or Shift+F10, and stays inside the window |
 | [`src/tabs.rt`](src/tabs.rt) | Tabs: Left/Right select and go round, only the selected tab takes Tab, other panels hidden |
 | [`src/accordion.rt`](src/accordion.rt) | Headings with buttons that show or hide named regions, one or several open |
@@ -213,6 +214,32 @@ may go to a suitable element there instead.
 The [rendering example](examples/command_palette.rt) shows the whole
 list with no argument, the filtered list with an argument such as
 `open`, and the empty state with a query matching nothing.
+
+## Menu bar
+
+`Menubar::new` takes an ID prefix and the names of the menus, each with
+its own list of (label, disabled) commands. Give `view` a name for the
+whole bar. This is a widget in the app's view, not a platform menu bar.
+
+Pass each key with the renderer's actual `Focus` (menu title or command)
+and cancel the default key action when `Reply::handled` is true. In a
+right-to-left view, swap the horizontal keys with `Key::in_direction`
+before passing them on. Send title clicks to `click_menu` and command
+clicks to `click_item`. Render before applying a returned focus target;
+if `chose` is set, run the command at that zero-based (menu, item) pair.
+Disabled commands can receive focus but cannot be chosen.
+
+Tab and Shift+Tab use the renderer's default focus movement. The bar
+keeps one Tab stop: the active command in an open popup, or the current
+title when no command has focus. If focus lands on a title other than
+the current Tab stop, Tab makes that title the stop and closes any
+old popup. Report focus leaving the bar to `leave`. From a popup
+command, the popup must stay open until focus moves, rather than
+closing between keydown and the default action.
+If a terminal page has no other Tab stop, focus may wrap to the same
+command without a focus event. Escape then closes the popup and
+returns focus to its title. Also call `leave` on an outside click.
+Hovering over another title does not switch the open menu.
 
 ## Feed
 

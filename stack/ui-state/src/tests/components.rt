@@ -3,7 +3,7 @@
 use crate::components::{Scope, State, Tree};
 use crate::signals::Signals;
 use std::cell::RefCell;
-use ui::element::{Element, Node};
+use ui::element::{BuildError, Element, Node};
 use ui::render::render_to_string;
 
 fn tag(name: &str, children: Vec<Element>) -> Element {
@@ -311,4 +311,121 @@ fn after_a_caught_panic_the_tree_renders_again_with_its_state() {
     assert_eq!(render_to_string(&last.view), "<div><p>5<h1>Hello</h1></p><b>b</b></div>");
     assert_eq!(last.reran.iter().filter(|path| *path == "/shell").count(), 1, "only this render's runs are told");
     assert_eq!((tree.len(), last.dropped.len()), (4, 0));
+}
+
+fn keyed_root(label: &&'static str, _: &mut Scope) -> Element {
+    let row = Node::new("li").unwrap().key("row");
+    Element::node(row.child(Element::text(label)).unwrap())
+}
+
+fn keys(view: &Element) -> Vec<Option<&str>> {
+    let of = |element| match element {
+        &Element::Node(ref node) => node,
+        &Element::Text(ref text) => panic!("{text:?} is no node"),
+    };
+    of(view).children().iter().map(|child| of(child).key_of()).collect()
+}
+
+#[test]
+fn children_whose_outputs_share_a_key_go_by_the_keys_of_their_calls() {
+    fn rows(_: &(), cx: &mut Scope) -> Element {
+        let rows = ["one", "two"].map(|name| cx.child(Some(name), keyed_root, name));
+        let badge = cx.child(Some("three"), badge, BadgeProps { label: "three".into() });
+        tag("ul", rows.into_iter().chain([badge]).collect())
+    }
+    let shown = Tree::new().render(rows, ()).view;
+    assert_eq!(render_to_string(&shown), "<ul><li>one</li><li>two</li><b>three</b></ul>");
+    assert_eq!(keys(&shown), [Some("one"), Some("two"), Some("three")]);
+
+    fn twice(_: &(), cx: &mut Scope) -> Element {
+        let rows = ["one", "two"].map(|name| cx.child(Some("same"), keyed_root, name));
+        let refused = Node::new("ul").unwrap().with_children(rows);
+        assert_eq!(refused, Err(BuildError::DuplicateKey("same".into())));
+        Element::text("")
+    }
+    Tree::new().render(twice, ());
+}
+
+#[test]
+fn a_node_around_a_component_keeps_its_key_and_its_attributes() {
+    fn list(_: &(), cx: &mut Scope) -> Element {
+        let inner = cx.child(None, badge, BadgeProps { label: "a".into() });
+        let item = Node::new("li").unwrap().key("first").attr("class", "wide").unwrap().attr("id", "i").unwrap();
+        tag("ul", vec![Element::node(item.child(inner).unwrap())])
+    }
+    let shown = Tree::new().render(list, ()).view;
+    assert_eq!(render_to_string(&shown), r#"<ul><li class="wide" id="i"><b>a</b></li></ul>"#);
+    assert_eq!(keys(&shown), [Some("first")]);
+}
+
+#[test]
+fn another_root_drops_every_component_of_the_old_one() {
+    fn inner(_: &(), cx: &mut Scope) -> Element {
+        cx.child(None, badge, BadgeProps { label: "deep".into() })
+    }
+    fn outer(_: &(), cx: &mut Scope) -> Element {
+        cx.child(None, inner, ())
+    }
+    let mut tree = Tree::new();
+    assert!(tree.is_empty());
+    tree.render(outer, ());
+    assert!(!tree.is_empty());
+    assert_eq!(tree.len(), 3);
+    let next = tree.render(badge, BadgeProps { label: "new".into() });
+    assert_eq!(render_to_string(&next.view), "<b>new</b>");
+    assert_eq!(next.reran, ["/badge"]);
+    assert_eq!(next.dropped, [0, 1, 2]);
+    assert_eq!(tree.len(), 1);
+}
+
+#[test]
+fn a_closure_that_reruns_is_the_one_of_the_latest_render() {
+    let mut tree = Tree::new();
+    let mut show = |ending: &'static str, props: u32| {
+        let line = move |props: &u32, _: &mut Scope| Element::text(&format!("{props}{ending}"));
+        tree.render(line, props).view
+    };
+    assert_eq!(show(" old", 1), Element::text("1 old"));
+    assert_eq!(show(" new", 2), Element::text("2 new"));
+}
+
+#[test]
+fn the_handles_of_one_component_are_told_apart() {
+    thread_local! {
+        static MADE: RefCell<Vec<State<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+    fn two(_: &(), cx: &mut Scope) -> Element {
+        let made = [cx.state(|| 1u8), cx.state(|| 2u8)];
+        MADE.with(|all| all.borrow_mut().extend(made));
+        Element::text("")
+    }
+    fn pair(_: &(), cx: &mut Scope) -> Element {
+        let both = vec![cx.child(None, two, ()), cx.child(None, two, ())];
+        tag("p", both)
+    }
+    let mut tree = Tree::new();
+    tree.render(pair, ());
+    let made: Vec<State<u8>> = MADE.with(|all| all.borrow_mut().drain(..).collect());
+    let names: Vec<String> = made.iter().map(|state| format!("{state:?}")).collect();
+    assert_eq!(names, ["State(1#0)", "State(1#1)", "State(2#0)", "State(2#1)"]);
+    for (at, state) in made.iter().enumerate() {
+        for (other, wanted) in made.iter().enumerate() {
+            assert_eq!(state == wanted, at == other, "{state:?} and {wanted:?}");
+        }
+    }
+    assert_eq!((tree.get(made[1]), tree.get(made[2])), (Some(&2), Some(&1)));
+}
+
+#[test]
+#[should_panic(expected = "read another component's state")]
+fn the_state_of_another_component_is_not_read_by_its_handle() {
+    fn reads(state: &State<u8>, cx: &mut Scope) -> Element {
+        cx.state(|| 7u8);
+        Element::text(&cx.get(*state).to_string())
+    }
+    fn gives(_: &(), cx: &mut Scope) -> Element {
+        let mine = cx.state(|| 1u8);
+        cx.child(None, reads, mine)
+    }
+    Tree::new().render(gives, ());
 }
