@@ -442,3 +442,293 @@ fn render_includes_a1_disclosure_card_and_sections() {
     assert!(zero_doc.contains("- speedup: unavailable"), "zero_doc={zero_doc}");
     assert!(!zero_doc.contains("- speedup: 0.00x"), "zero_doc={zero_doc}");
 }
+
+#[test]
+fn mcp_reader_enforces_snapshot_budgets_pagination_and_errors() {
+    use crate::mcp::{self, Entry, Snapshot};
+
+    let long_msg = "x".repeat(300);
+    let snap = Snapshot {
+        handle: "snap-1".to_string(),
+        module_name: "fast".to_string(),
+        verdict: "scanned".to_string(),
+        observed: None,
+        clean_trust: false,
+        goals_without_detail: 0,
+        entries: vec![
+            Entry {
+                id: 0,
+                kind: "risk".to_string(),
+                code: "HOST_IO".to_string(),
+                location: "fast.py:2".to_string(),
+                message: long_msg,
+                detail: "Python call `open(path)` forces host I/O".to_string(),
+            },
+            Entry {
+                id: 1,
+                kind: "note".to_string(),
+                code: "N1".to_string(),
+                location: "fast.py:5".to_string(),
+                message: "second".to_string(),
+                detail: "second detail".to_string(),
+            },
+        ],
+        python_source: concat!(
+            "def add(x: int, y: int) -> int:\n    return x + y\n",
+            "def sub(x: int, y: int) -> int:\n    return x - y\n",
+        )
+        .to_string(),
+    };
+
+    // Handshake and notification (no reply frame).
+    let init = mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap();
+    assert!(init.contains("stack-port-reader"), "init={init}");
+    assert!(mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+
+    // Compact tools/list schema exposes only the 4 read-only port tools.
+    let list = mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+    assert!(list.len() < 6000, "list len={}", list.len());
+    assert!(
+        list.contains("summary")
+            && list.contains("diagnostics")
+            && list.contains("detail")
+            && list.contains("advise")
+            && !list.contains("check_spec")
+            && !list.contains("mutate_preview"),
+        "list={list}"
+    );
+
+    let parse_tool = |raw: &str| -> (bool, String) {
+        let json::Value::Object(root) = json::decode(raw).unwrap() else { panic!("bad root: {raw}") };
+        let Some(json::Value::Object(res)) = root.get("result") else { panic!("missing result: {raw}") };
+        let Some(json::Value::Bool(is_err)) = res.get("isError") else { panic!("missing isError: {raw}") };
+        let Some(json::Value::Array(content)) = res.get("content") else { panic!("missing content: {raw}") };
+        let Some(json::Value::Object(first)) = content.first() else { panic!("empty content: {raw}") };
+        let Some(json::Value::String(text)) = first.get("text") else { panic!("missing text: {raw}") };
+        (*is_err, text.clone())
+    };
+
+    // When no checker process ran, observed is "unavailable" rather than mirroring verdict.
+    let (err, summary_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"summary","arguments":{}}}"#).unwrap());
+    assert!(
+        !err
+            && summary_txt.contains("snap-1")
+            && summary_txt.contains("\"verdict\":\"scanned\"")
+            && summary_txt.contains("\"observed\":\"unavailable\""),
+        "summary={summary_txt}"
+    );
+
+    let ping = mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":9007199254740993,"method":"ping"}"#).unwrap();
+    assert!(ping.contains("\"id\":9007199254740993") && ping.contains("\"result\":{}"), "ping={ping}");
+
+    // Batch requests (including all-notification batch and empty batch rejection).
+    assert!(mcp::handle_frame(&snap, r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#).is_none());
+    let batch = mcp::handle_frame(&snap, r#"[{"jsonrpc":"2.0","id":101,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"}]"#).unwrap();
+    assert!(batch.starts_with('[') && batch.contains("\"id\":101") && batch.ends_with(']'), "batch={batch}");
+    assert!(mcp::handle_frame(&snap, "[]").unwrap().contains("-32600"));
+
+    // Pagination with 256-char preview truncation and detail lookup.
+    let (err, page1_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"snap-1","offset":0,"limit":1}}}"#).unwrap());
+    assert!(!err, "page1 err={page1_txt}");
+    let json::Value::Object(p1) = json::decode(&page1_txt).unwrap() else { panic!("bad page1") };
+    assert_eq!(p1.get("next_offset"), Some(&json::Value::Number(1.0)));
+    let Some(json::Value::Array(entries)) = p1.get("entries") else { panic!("missing entries") };
+    let Some(json::Value::Object(e0)) = entries.first() else { panic!("missing e0") };
+    assert_eq!(e0.get("truncated"), Some(&json::Value::Bool(true)));
+    let Some(json::Value::String(preview_str)) = e0.get("preview") else { panic!("missing preview") };
+    assert_eq!(preview_str.chars().count(), mcp::MAX_PREVIEW_CHARS);
+
+    let (err, _) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"snap-1","offset":5,"limit":1}}}"#).unwrap());
+    assert!(err, "offset past end should fail");
+
+    let (err, detail_txt) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":1}}}"#).unwrap());
+    assert!(!err && detail_txt.contains("second detail"), "detail={detail_txt}");
+
+    // Advise pagination across multiple pages.
+    let (err, adv_p1) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"advise","arguments":{"snapshot":"snap-1","offset":0,"limit":1}}}"#).unwrap());
+    assert!(!err && adv_p1.contains("port-pure-rattle") && adv_p1.contains("\"next_offset\":1"), "adv1={adv_p1}");
+    let (err, adv_p2) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"advise","arguments":{"snapshot":"snap-1","offset":1,"limit":1}}}"#).unwrap());
+    assert!(!err && adv_p2.contains("\"sub\"") && adv_p2.contains("\"next_offset\":null"), "adv2={adv_p2}");
+
+    // Negative controls: removed tools return -32602; stale handles rejected across all handle-bound tools.
+    for removed in ["check_spec", "mutate_preview", "exec"] {
+        let req = format!("{{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{{\"name\":\"{removed}\",\"arguments\":{{}}}}}}");
+        let resp = mcp::handle_frame(&snap, &req).unwrap();
+        assert!(resp.contains("-32602") && resp.contains("unknown tool"), "removed={removed} resp={resp}");
+    }
+    for tool_req in [
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"old","id":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"old","offset":0,"limit":1}}}"#,
+        r#"{"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"name":"advise","arguments":{"snapshot":"old"}}}"#,
+    ] {
+        let (err, stale_txt) = parse_tool(&mcp::handle_frame(&snap, tool_req).unwrap());
+        assert!(err && stale_txt.contains("stale"), "stale={stale_txt} req={tool_req}");
+    }
+    let (err, _) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"snap-1","offset":0,"limit":26}}}"#).unwrap());
+    assert!(err, "limit 26 should fail");
+    let (err, _) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":99}}}"#).unwrap());
+    assert!(err, "id 99 should fail");
+    assert!(mcp::handle_frame(&snap, "{bad").unwrap().contains("-32700"));
+    assert!(mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":12,"method":"nope"}"#).unwrap().contains("-32601"));
+
+    // Invalid and oversized request IDs return -32600 with id: null.
+    for bad_id in ["null", "true", "1.5", "[]", "{}"] {
+        let req = format!("{{\"jsonrpc\":\"2.0\",\"id\":{bad_id},\"method\":\"ping\"}}");
+        let resp = mcp::handle_frame(&snap, &req).unwrap();
+        assert!(resp.contains("\"id\":null") && resp.contains("-32600") && resp.contains("invalid request id"), "bad_id={bad_id} resp={resp}");
+    }
+    let long_id = format!("\"{}\"", "a".repeat(300));
+    let long_id_req = format!("{{\"jsonrpc\":\"2.0\",\"id\":{long_id},\"method\":\"ping\"}}");
+    assert!(mcp::handle_frame(&snap, &long_id_req).unwrap().contains("invalid request id"));
+    let long_num_id = "9".repeat(400);
+    let long_num_req = format!("{{\"jsonrpc\":\"2.0\",\"id\":{long_num_id},\"method\":\"ping\"}}");
+    assert!(mcp::handle_frame(&snap, &long_num_req).unwrap().contains("invalid request id"));
+    let bad_long_num = format!("{{\"jsonrpc\":\"2.0\",\"id\":{long_num_id},\"broken\":}}");
+    assert!(mcp::handle_frame(&snap, &bad_long_num).unwrap().contains("-32700"));
+
+    // Scalar or null params are rejected with -32600 across all methods.
+    for method in ["ping", "initialize", "tools/list", "tools/call"] {
+        for bad_params in ["false", "null", "42", "\"text\""] {
+            let req = format!("{{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"{method}\",\"params\":{bad_params}}}");
+            let resp = mcp::handle_frame(&snap, &req).unwrap();
+            assert!(resp.contains("-32600") && resp.contains("params must be an object or array"), "req={req} resp={resp}");
+        }
+    }
+
+    // Batch size cap and invalid batch JSON.
+    let ping_32: Vec<String> = (1..=32)
+        .map(|n| format!("{{\"jsonrpc\":\"2.0\",\"id\":{n},\"method\":\"ping\"}}"))
+        .collect();
+    let batch_32 = mcp::handle_frame(&snap, &format!("[{}]", ping_32.join(","))).unwrap();
+    assert!(batch_32.starts_with('[') && batch_32.contains("\"id\":32"), "batch_32={batch_32}");
+    let mut ping_33 = ping_32;
+    ping_33.push("{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"ping\"}".to_string());
+    assert!(mcp::handle_frame(&snap, &format!("[{}]", ping_33.join(","))).unwrap().contains("-32600"));
+    let bad_batch = mcp::handle_frame(&snap, r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"a":}]"#).unwrap();
+    assert!(bad_batch.contains("\"id\":null") && bad_batch.contains("-32700") && !bad_batch.contains("\"result\""), "bad_batch={bad_batch}");
+
+    // Oversized combined batch response preserves every request's original id within 64 KiB.
+    let mut pair_snap = snap.clone();
+    pair_snap.entries[0].detail = "a".repeat(35000);
+    pair_snap.entries[1].detail = "b".repeat(35000);
+    let pair_batch = r#"[{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":0}}},{"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":1}}}]"#;
+    let pair_resp = mcp::handle_frame(&pair_snap, pair_batch).unwrap();
+    assert!(pair_resp.len() <= mcp::MAX_RESPONSE_BYTES);
+    let json::Value::Array(pair_arr) = json::decode(&pair_resp).unwrap() else { panic!("expected batch array: {pair_resp}") };
+    assert_eq!(pair_arr.len(), 2);
+    assert!(pair_resp.contains("\"id\":201") && pair_resp.contains("\"id\":202") && pair_resp.contains("-32603"), "pair_resp={pair_resp}");
+
+    // Oversized fields in diagnostics and advise are truncated and never block limit: 1.
+    let mut long_fields = snap.clone();
+    long_fields.entries[0].location = "L".repeat(70000);
+    long_fields.python_source = format!("def {}(x: int) -> int:\n    return x\ndef tail(x: int) -> int:\n    return x\n", "f".repeat(70000));
+    let (err, ld_txt) = parse_tool(&mcp::handle_frame(&long_fields, r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"snap-1","offset":0,"limit":1}}}"#).unwrap());
+    assert!(!err && ld_txt.contains("\"truncated\":true") && ld_txt.contains("\"next_offset\":1"), "ld={ld_txt}");
+    let (err, la_txt) = parse_tool(&mcp::handle_frame(&long_fields, r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"advise","arguments":{"snapshot":"snap-1","offset":0,"limit":1}}}"#).unwrap());
+    assert!(!err && la_txt.contains("\"truncated\":true") && la_txt.contains("\"next_offset\":1"), "la={la_txt}");
+
+    // Oversized single frame (> 16 MiB), oversized detail (> 64 KiB), oversized offset, and double-escaped overflow.
+    let huge_frame = " ".repeat(mcp::MAX_INPUT_BYTES + 1);
+    let huge_resp = mcp::handle_frame(&snap, &huge_frame).unwrap();
+    assert!(huge_resp.contains("\"id\":null") && huge_resp.contains("-32600") && huge_resp.contains("16 MiB"), "huge_resp={huge_resp}");
+
+    let mut big = snap.clone();
+    big.entries[0].detail = "z".repeat(70000);
+    let (err, too_big_txt) = parse_tool(&mcp::handle_frame(&big, r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":0}}}"#).unwrap());
+    assert!(err && too_big_txt.contains("64 KiB"), "too_big={too_big_txt}");
+
+    let (err, _) = parse_tool(&mcp::handle_frame(&snap, r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"snap-1","offset":1e30,"limit":1}}}"#).unwrap());
+    assert!(err, "offset 1e30 should fail");
+
+    let mut escaped = snap;
+    escaped.entries[0].detail = "\"".repeat(25000);
+    let overflow_raw = mcp::handle_frame(&escaped, r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"snap-1","id":0}}}"#).unwrap();
+    let json::Value::Object(overflow_obj) = json::decode(&overflow_raw).unwrap() else { panic!("bad overflow json") };
+    assert_eq!(overflow_obj.get("id"), Some(&json::Value::Number(16.0)));
+    let (err, overflow_txt) = parse_tool(&overflow_raw);
+    assert!(err && overflow_txt.contains("64 KiB"), "expected tool error on double-escaped overflow: {overflow_raw}");
+}
+
+#[test]
+fn mcp_reader_end_to_end_scan_diagnostic_detail_and_stale_handle() {
+    use crate::mcp::{self, Entry, Snapshot};
+
+    // Scan 1: answers "which Python call made this port risky?" from the saved scan alone.
+    let py_v1 = "def fetch(path: str) -> str:\n    return open(path).read()\n";
+    let cands_v1 = scan::scan_python(py_v1);
+    assert_eq!(cands_v1.len(), 1);
+    let adv_v1 = advise::recommend(&cands_v1[0]);
+    let snap_v1 = Snapshot {
+        handle: "scan-1".to_string(),
+        module_name: "fetch".to_string(),
+        verdict: "keep-in-host".to_string(),
+        observed: None,
+        clean_trust: false,
+        goals_without_detail: 0,
+        entries: vec![Entry {
+            id: 0,
+            kind: "risk".to_string(),
+            code: "HOST_IO".to_string(),
+            location: "fetch.py:2".to_string(),
+            message: adv_v1.reasons.join("; "),
+            detail: format!("function={} risky_call=open(path) strategy={}", cands_v1[0].name, adv_v1.strategy.label()),
+        }],
+        python_source: py_v1.to_string(),
+    };
+
+    let diag1 = mcp::handle_frame(
+        &snap_v1,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diagnostics","arguments":{"snapshot":"scan-1","offset":0,"limit":1}}}"#,
+    )
+    .unwrap();
+    assert!(diag1.contains("HOST_IO") && diag1.contains("fetch.py:2"), "diag1={diag1}");
+    let detail1 = mcp::handle_frame(
+        &snap_v1,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"scan-1","id":0}}}"#,
+    )
+    .unwrap();
+    assert!(detail1.contains("open(path)") && detail1.contains("keep-in-host"), "detail1={detail1}");
+    let sum1 = mcp::handle_frame(
+        &snap_v1,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"summary","arguments":{}}}"#,
+    )
+    .unwrap();
+    assert!(sum1.contains("\\\"observed\\\":\\\"unavailable\\\""), "sum1={sum1}");
+
+    // Scan 2 also has entry id 0, yet the old handle "scan-1" must still fail.
+    let snap_v2 = Snapshot {
+        handle: "scan-2".to_string(),
+        module_name: "fetch".to_string(),
+        verdict: "port-pure-rattle".to_string(),
+        observed: Some("exit-0".to_string()),
+        clean_trust: false,
+        goals_without_detail: 0,
+        entries: vec![Entry {
+            id: 0,
+            kind: "note".to_string(),
+            code: "PURE".to_string(),
+            location: "fetch.py:1".to_string(),
+            message: "pure candidate".to_string(),
+            detail: "updated scan entry 0".to_string(),
+        }],
+        python_source: "def add(x: int, y: int) -> int:\n    return x + y\n".to_string(),
+    };
+    let stale = mcp::handle_frame(
+        &snap_v2,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"scan-1","id":0}}}"#,
+    )
+    .unwrap();
+    assert!(stale.contains("stale") && stale.contains("\"isError\":true"), "stale={stale}");
+    let fresh = mcp::handle_frame(
+        &snap_v2,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"detail","arguments":{"snapshot":"scan-2","id":0}}}"#,
+    )
+    .unwrap();
+    assert!(fresh.contains("updated scan entry 0"), "fresh={fresh}");
+    let sum2 = mcp::handle_frame(
+        &snap_v2,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"summary","arguments":{}}}"#,
+    )
+    .unwrap();
+    assert!(sum2.contains("\\\"observed\\\":\\\"exit-0\\\""), "sum2={sum2}");
+}

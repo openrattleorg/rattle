@@ -108,7 +108,7 @@ CRATES=(
   "stablehlo:stablehlo:"
   "vulkan:vulkan:"
   "linux:linux:"
-  "port:port:no_panic"
+  "port:port:json,no_panic"
 )
 
 # A typo must not report success without running any tests.

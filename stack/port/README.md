@@ -16,6 +16,7 @@ Pure helpers for porting components from other languages and libraries (Python f
 | `verify` | Compares reference and candidate outcomes (integers, bit-exact `f32`/`f64`, canonical `NaN`, `-0.0` policy, `c_int` status codes, slices) and reports the first mismatch |
 | `bench` | Computes `min`, median, `p95`, mean, `CV%`, and speedup from interleaved A/B timings, returning `Inconclusive` when variance or sample count violates the noise policy |
 | `render` | Produces read-only Markdown/ASCII summaries and the conditional A1/H1-H8 guarantee disclosure card |
+| `mcp` | Pure read-only JSON-RPC 2.0 snapshot reader (`summary`, `diagnostics`, `detail`, `advise`) separate from `antt/bench/proofs/reader.py` (RFC 0186, `#128`); marks `observed` as `"unavailable"` when no checker process ran |
 
 ## What it keeps
 
@@ -26,7 +27,8 @@ Each claim below has a test in `src/tests.rt`, and key guards have negative cont
 - **Python scanning precision.** Masks comments and string/docstring contents across lines, preserves single-quoted state across escaped newlines, advances over full escaped UTF-8 characters, keeps f-string replacement expressions visible while handling format specs like `f"{1:#x}"` without treating `#` as a comment, matches `time.`/`time()`/`import time`/`from time` without flagging plain `time` variables, tracks multiline `for`/`async for`/`while` loop headers without turning comprehensions or inline loops into dangling pending loops, and ignores column-zero lines inside open brackets.
 - **Noise-aware benchmarks.** `bench::compare` uses ordered median/`p95` ranks (`min <= median <= p95`), cross-multiplied `min_gain_pct` comparison in `f64` (not exact for integers above `2^53`) with a strictly positive delta requirement so equal medians stay `Inconclusive` when `min_gain_pct` is `0`, and refuses to report `Faster` or `Slower` on non-finite/negative thresholds, too few samples, excessive `cv_pct`, or deltas within `min_gain_pct`.
 - **Honest rendering.** `render::disclosure_card` states that guarantee level A1 applies only if the exported Rattle MIR is proved and H1-H8 hold; `render::summary` prints `unavailable` instead of `0.00x` when a zero median prevents computing a speedup ratio.
-- **Deterministic output.** `scan`, `advise`, `verify`, `bench`, and `render` produce reproducible output for the same inputs.
+- **Read-only MCP snapshot reader.** `mcp::handle_frame` binds strictly to one immutable `Snapshot`, enforces 16 MiB input / 64 KiB output / 256-char preview / 25-row page / 32-item batch caps, preserves exact integer request IDs, reports `observed: "unavailable"` when no checker process ran, and rejects stale handles even when a newer snapshot also has entry `0`.
+- **Deterministic output.** `scan`, `advise`, `verify`, `bench`, `render`, and `mcp` produce reproducible output for the same inputs.
 
 ## Limits of v0.1
 
