@@ -178,6 +178,7 @@ const CLONE_THREAD_FLAGS: u64 = 0x0005_0F00;
 // 64 KiB guard page / stack granularity (portable across 4K/16K/64K kernels)
 const GUARD_BYTES: u64 = 0x10000;
 
+/// Emits SVC #0 with the call number in X8, arguments in X0..X5, and the Linux result in X0.
 fn emit_svc(b: &mut CodeBuf, nr: u32) {
     b.emit(movz(X8, nr, 0));
     b.emit(svc(0));
@@ -195,6 +196,7 @@ fn branch_if_linux_ok(b: &mut CodeBuf, label: usize) {
     b.b_cond(Cond::Lo, label);
 }
 
+/// Materializes the current-directory sentinel -100 in the requested register.
 fn load_at_fdcwd(b: &mut CodeBuf, rd: u32) {
     // -100 = !99 = movn rd, #99
     b.emit(movn(rd, 99, 0));
@@ -202,6 +204,7 @@ fn load_at_fdcwd(b: &mut CodeBuf, rd: u32) {
 
 // ---- Memory management routines
 
+/// Emits anonymous mmap using the byte count in X0 and returns an address or null in X0.
 pub fn emit_map_pages() -> CodeBuf {
     let mut b = CodeBuf::new();
     let nz = b.new_label();
@@ -224,6 +227,7 @@ pub fn emit_map_pages() -> CodeBuf {
     b
 }
 
+/// Emits munmap using X0 as the address and X1 as the length, with zero length treated as a no-op.
 pub fn emit_unmap_pages() -> CodeBuf {
     let mut b = CodeBuf::new();
     let done = b.new_label();
@@ -235,6 +239,7 @@ pub fn emit_unmap_pages() -> CodeBuf {
     b
 }
 
+/// Emits moving mremap for X0 with old and new sizes in X1 and X2, returning null for zero lengths or errors.
 pub fn emit_remap_pages() -> CodeBuf {
     let mut b = CodeBuf::new();
     let fail = b.new_label();
@@ -255,6 +260,7 @@ pub fn emit_remap_pages() -> CodeBuf {
 
 // ---- Synchronization (Linux futex)
 
+/// Emits a private futex wait for address X0 and expected value X1, using X2 and X3 for an optional relative timeout.
 pub fn emit_wait() -> CodeBuf {
     // ABI: X0=addr, X1=expected (u32), X2=has_timeout (bool), X3=timeout_ns (u64)
     let mut b = CodeBuf::new();
@@ -297,6 +303,7 @@ pub fn emit_wait() -> CodeBuf {
     b
 }
 
+/// Emits a private futex wake at X0 for the low 32 bits of X1, skipping zero and clamping to INT_MAX.
 pub fn emit_wake() -> CodeBuf {
     // ABI: X0=addr, X1=count (u32; u32::MAX means wake_all)
     let mut b = CodeBuf::new();
@@ -320,6 +327,7 @@ pub fn emit_wake() -> CodeBuf {
 
 // ---- Thread spawning (raw Linux `clone` + guard page + per-thread TLS + register-only exit)
 
+/// Emits clone and child setup for descriptor, argument, and stack size in X0..X2, returning success in the parent's X0.
 pub fn emit_spawn() -> CodeBuf {
     // ABI: X0=entry_desc, X1=arg, X2=stack_size -> X0=1 (ok) or 0 (fail)
     let mut b = CodeBuf::new();
@@ -544,6 +552,7 @@ fn emit_repack_linux_stat(b: &mut CodeBuf) {
     }
 }
 
+/// Calls stat, repacks successful data from X19 into X20, then restores both registers and returns the status in X0.
 fn emit_stat_epilogue(b: &mut CodeBuf, nr: u32) {
     let on_err = b.new_label();
     emit_svc(b, nr);
@@ -613,6 +622,7 @@ fn emit_epoll_wait(b: &mut CodeBuf, nr: u32) {
     b.emit(RET);
 }
 
+/// Maps call names and ABI-compatible name families to kernel numbers for wrappers without argument adaptation.
 fn lookup_direct_syscall(name: &str) -> Option<u32> {
     if name.starts_with("setsockopt_") {
         return Some(SYS_SETSOCKOPT);
@@ -1147,6 +1157,7 @@ fn emit_ignore_sigpipe(b: &mut CodeBuf) {
     b.emit(add_imm(SP, SP, 32));
 }
 
+/// Emits the freestanding ELF entry that reads argv and envp from the initial SP, initializes Rattle state, and exits with main's X0.
 pub fn emit_start(main_key: ItemKey) -> CodeBuf {
     let mut b = CodeBuf::new();
 

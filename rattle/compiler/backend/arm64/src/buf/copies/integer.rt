@@ -8,31 +8,37 @@ use crate::buf::FixupKind;
 
 const SF: u32 = 1 << 31;
 
+/// Recognizes the UBFM form that zero-extends a 32-bit value into an X register.
 fn extend(w: u32) -> bool {
     w & !1023u32 == ubfm64(0, 0, 0, 31)
 }
 
+/// Recognizes unshifted ADD, SUB, AND, MUL, or ORR in either integer register width.
 fn arithmetic(w: u32) -> bool {
     let op = (w | SF) & 0xffe0_fc00;
     op == add_reg(0, 0, 0) || op == sub_reg(0, 0, 0) || op == and_reg(0, 0, 0)
         || op == mul(0, 0, 0) || op == orr_reg(0, 0, 0)
 }
 
+/// Recognizes the MADD encoding, including MUL with a zero addend.
 fn multiply_add(w: u32) -> bool {
     w & 0x7fe0_8000 == 0x1b00_0000
 }
 
+/// Recognizes either width of ADD or SUB with an unshifted immediate.
 fn immediate(w: u32) -> bool {
     let op = (w | SF) & 0xffc0_0000;
     op == add_imm(0, 0, 0) || op == sub_imm(0, 0, 0)
 }
 
+/// Tests whether a real GPR can be discarded according to the liveness mask, excluding register 31.
 fn dead(live: u32, reg: u32) -> bool {
     reg != XZR && live & (1u32 << reg) == 0
 }
 
 // Fold a producer and its single adjacent consumer. A later write to the
 // temporary also kills the producer, even if the new result is live.
+/// Returns one instruction for an adjacent producer and consumer when the intermediate value can be dropped.
 fn pair(a: u32, b: u32, live: u32) -> Option<u32> {
     let tmp = a & 31;
     let rd = b & 31;
@@ -95,6 +101,7 @@ fn pair(a: u32, b: u32, live: u32) -> Option<u32> {
 
 // CMP W agrees with CMP X of zero-extended operands on C and Z. Do not
 // use it for a signed condition, or where any other consumer sees NZCV.
+/// Removes two zero extensions before a compare whose caller only uses C and Z.
 fn compare32(a: u32, b: u32, c: u32, live: u32) -> Option<u32> {
     let x = a & 31;
     let y = b & 31;
@@ -105,6 +112,7 @@ fn compare32(a: u32, b: u32, c: u32, live: u32) -> Option<u32> {
     Some(cmp_reg(left, right) & !SF)
 }
 
+/// Propagates the GPR liveness mask backward through one word, treating unknown encodings as reading everything.
 fn live_before(w: u32, mut live: u32) -> u32 {
     let rd = w & 31;
     let usage = fields(w);
@@ -123,6 +131,7 @@ fn live_before(w: u32, mut live: u32) -> u32 {
 }
 
 impl CodeBuf {
+    /// Hoists eligible constants, then combines local integer operations and carry tests before resolving labels.
     #[partial]
     pub(crate) fn fold_integers(&mut self) {
         self.lift_literals();
@@ -133,6 +142,7 @@ impl CodeBuf {
         self.fold_carry_tests();
     }
 
+    /// Uses backward GPR liveness to fold integer sequences while respecting entry labels and relocation sites.
     #[partial]
     fn select_integer(&mut self) {
         let n = self.words.len();
@@ -220,6 +230,7 @@ impl CodeBuf {
         self.compact_integer(&remove);
     }
 
+    /// Drops marked words and updates every recorded code position to the compacted stream.
     #[partial]
     fn compact_integer(&mut self, remove: &[bool]) {
         let n = self.words.len();
@@ -237,6 +248,7 @@ impl CodeBuf {
 
 // Unsigned x > UINT32_MAX - y is precisely carry from a 32-bit addition.
 // Both temporary values must die at the MIR branch. Only C is consumed.
+/// Extracts the two original GPRs from a complement-and-compare sequence that detects 32-bit carry.
 fn carry_test(words: &[u32], pc: usize) -> Option<(u32, u32)> {
     let inv = *words.get(pc.wrapping_sub(3))?;
     let ext = *words.get(pc.wrapping_sub(2))?;
@@ -251,6 +263,7 @@ fn carry_test(words: &[u32], pc: usize) -> Option<(u32, u32)> {
 }
 
 impl CodeBuf {
+    /// Turns unsigned overflow comparisons into CMN or CCMN and makes the corresponding branch consume carry.
     #[partial]
     fn fold_carry_tests(&mut self) {
         let n = self.words.len();
