@@ -151,3 +151,24 @@ fn without_a_token_nothing_is_sent() {
     assert_eq!(asked.load(Ordering::SeqCst), 0);
     assert!(heads.lock().unwrap().is_empty());
 }
+
+#[test]
+fn who_waited_for_a_failed_answer_hears_it_and_the_next_call_asks_again() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let bearer = Bearer::new(move || match count.fetch_add(1, Ordering::SeqCst) {
+        0 => Err("no network".into()),
+        1 => Ok(None),
+        n => Ok(Some(format!("t{n}"))),
+    });
+    let times = || asked.load(Ordering::SeqCst);
+    // Two calls begin before the source has answered. The second has the lock when the first is done.
+    let offline = Err(Error::Source("no network".into()));
+    assert_eq!(bearer.token_since(0, None), offline);
+    assert_eq!((bearer.token_since(0, None), times()), (offline, 1));
+    // A call after that asks again, and who waited for that answer hears it.
+    assert_eq!((bearer.token(None), times()), (Err(Error::NoToken), 2));
+    assert_eq!((bearer.token_since(1, None), times()), (Err(Error::NoToken), 2));
+    assert_eq!((bearer.token(None), times()), (Ok(("t2".into(), 1)), 3));
+    assert_eq!((bearer.token_since(0, None), times()), (Ok(("t2".into(), 1)), 3));
+}

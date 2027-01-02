@@ -117,7 +117,9 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod icloud {
     use crate::entitlement::has;
-    use crate::icloud::{Access, container, coordinated, known, signed_in, uploaded};
+    use crate::icloud::{Access, Person, container, coordinated, known, person, uploaded};
+    use crate::platform::pooled;
+    use crate::webview::string;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::mpsc::channel;
@@ -172,9 +174,23 @@ mod icloud {
         assert!(ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("1 passed"), "{ran:?}");
     }
 
+    /// A text stands for the system's token here: an object that is the same as another with the same words.
+    #[test]
+    fn a_person_is_told_from_another_also_later() {
+        // SAFETY: a text, which no method of `NSString` changes, or null.
+        let keep = |words: &str| pooled(|| unsafe { Person::keep(string(words)) });
+        let long = "a text that is too long to be kept in the pointer itself";
+        let (ann, again, bob) = (keep(long), keep(long), keep("bob"));
+        assert!(ann.is_some() && ann == again && ann != bob && bob != None);
+        drop(again);
+        assert!(thread::spawn(move || ann == keep(long) && ann != bob).join().unwrap());
+        // SAFETY: null.
+        assert!(unsafe { Person::keep(std::ptr::null_mut()) }.is_none());
+    }
+
     #[test]
     fn without_an_entitlement_there_is_no_container_whoever_is_signed_in() {
-        assert_eq!(signed_in(), signed_in()); // either: it is about this Mac
+        assert!(person() == person()); // somebody or nobody: it is about this Mac
         assert_eq!([None, Some("iCloud.org.openrattle.none"), Some("")].map(container), [None, None, None]);
     }
 
@@ -256,7 +272,7 @@ mod gamekit {
 
     use crate::gamekit::{
         Ask, Board, Entry, HANDLER, Known, Person, Range, Reached, Told, achievements, asked, board, heard, known_achievements,
-        local, on_boards, on_done, on_entries, on_known, on_proof, on_reached, open, proof, report, serving, submit, told, Time,
+        local, taken, on_boards, on_done, on_entries, on_known, on_proof, on_reached, open, proof, report, serving, submit, told, Time,
     };
     use crate::icloud::Failure;
     use crate::platform::pooled;
@@ -531,6 +547,17 @@ mod gamekit {
         // SAFETY: a class method without arguments.
         assert_eq!(boards(unsafe { send(class(c"NSArray"), sel(c"array")) }), Ok(Told::NoBoard));
         assert_eq!(boards(null_mut()), Ok(Told::NoBoard));
+    }
+
+    #[test]
+    fn no_more_entries_are_given_than_were_asked_for() {
+        let answer = || Told::Board(Board { own: Some(entry()), entries: vec![entry(), entry()] });
+        for (count, given) in [(0, 0), (1, 1), (2, 2), (100, 2)] {
+            let board = taken(answer(), count).unwrap().unwrap();
+            assert_eq!((board.own, board.entries.len()), (Some(entry()), given));
+        }
+        assert_eq!(taken(Told::NoBoard, 5), Ok(None));
+        assert!(taken(Told::Done, 5).is_err());
     }
 
     /// The handler is called by hand, since `local` would tell GameKit that a game has started.

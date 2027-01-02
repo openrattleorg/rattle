@@ -26,6 +26,9 @@ unsafe extern "C" {
     /// Calls a method that takes nothing and gives a `double`.
     #[link_name = "objc_msgSend"]
     fn send_for_double(to: Id, sel: Sel) -> f64;
+    /// Calls a method that takes an object and gives a `BOOL`.
+    #[link_name = "objc_msgSend"]
+    fn send_id_for_bool(to: Id, sel: Sel, a: Id) -> bool;
     /// Calls a method that takes nothing and gives a C string.
     #[link_name = "objc_msgSend"]
     fn send_for_chars(to: Id, sel: Sel) -> *const c_char;
@@ -142,14 +145,48 @@ fn manager() -> Id {
     unsafe { send(class(c"NSFileManager"), sel(c"defaultManager")) }
 }
 
-/// Whether somebody is signed in to iCloud on this Mac and keeps documents there. A program without an entitlement
-/// hears it too. Quick, and shows nothing.
-pub fn signed_in() -> bool {
-    if foundation().is_null() {
-        return false;
+/// Someone's iCloud: the system's token for it, which says whether it is the same one, and not whose.
+pub struct Person(Id);
+
+// SAFETY: the token is an object that can be copied and written down, and has no method that changes it; its count is
+// kept with atomic steps by the system.
+unsafe impl Send for Person {}
+// SAFETY: as above.
+unsafe impl Sync for Person {}
+
+impl Person {
+    /// Keeps `token` for as long as this is there. `None` for null.
+    ///
+    /// # Safety
+    /// `token` is null, or an object that lives now and that no method changes.
+    pub(crate) unsafe fn keep(token: Id) -> Option<Person> {
+        // SAFETY: by the contract; every object has this method, and gives itself.
+        if token.is_null() { None } else { Some(Person(unsafe { send(token, sel(c"retain")) })) }
     }
-    // SAFETY: a property that is null or an object.
-    pooled(|| unsafe { !send(manager(), sel(c"ubiquityIdentityToken")).is_null() })
+}
+
+impl PartialEq for Person {
+    fn eq(&self, other: &Person) -> bool {
+        // SAFETY: both are kept objects, and every object can be compared with another.
+        pooled(|| unsafe { send_id_for_bool(self.0, sel(c"isEqual:"), other.0) })
+    }
+}
+
+impl Drop for Person {
+    fn drop(&mut self) {
+        // SAFETY: the end of what `keep` began, once.
+        pooled(|| unsafe { send(self.0, sel(c"release")) });
+    }
+}
+
+/// Who is signed in to iCloud on this Mac and keeps documents there, if anybody does. A program without an entitlement
+/// hears it too. Quick, and shows nothing.
+pub fn person() -> Option<Person> {
+    if foundation().is_null() {
+        return None;
+    }
+    // SAFETY: a property that is null or an object, the system's token.
+    pooled(|| unsafe { Person::keep(send(manager(), sel(c"ubiquityIdentityToken"))) })
 }
 
 /// The folder of the container `id`, or of the first one that the program is entitled to. `None` when the program is

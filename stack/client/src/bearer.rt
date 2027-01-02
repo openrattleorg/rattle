@@ -15,12 +15,14 @@
 //! address and no `Debug` of a `Bearer`. What the source says when it fails is
 //! given on as it is, so no token belongs in it; after a 401 the request goes once more with a new token,
 //! never twice; many calls at once ask for one token, not for one each, so a
-//! refresh token that works once is used once.
+//! refresh token that works once is used once, and when that fails they all hear
+//! why. The next call asks again.
 
 use crate::request::Request;
 use crate::url::Url;
 use crate::{send, Options, Response};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 type Source = Box<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
@@ -31,12 +33,16 @@ struct Held {
     token: Option<String>,
     /// Goes up with each token, also when the source gives the same words again.
     turn: u64,
+    /// Why the source gave none the last time, if it did not.
+    failed: Option<Error>,
 }
 
 /// The access token of one person or account, and how to get the next one.
 pub struct Bearer {
     source: Source,
     current: Mutex<Held>,
+    /// How many times the source has answered, whatever it said.
+    answers: AtomicU64,
 }
 
 /// Why there is no answer.
@@ -70,7 +76,7 @@ impl Bearer {
     /// means that nobody is signed in any more; `Err` that it can't be known now,
     /// such as with no network.
     pub fn new(source: impl Fn() -> Result<Option<String>, String> + Send + Sync + 'static) -> Bearer {
-        Bearer { source: Box::new(source), current: Mutex::new(Held::default()) }
+        Bearer { source: Box::new(source), current: Mutex::new(Held::default()), answers: AtomicU64::new(0) }
     }
 
     /// The token that is held now, also after another thread panicked while it held the lock.
@@ -81,18 +87,42 @@ impl Bearer {
     /// The current token and its turn. `ended` is the turn of one that the service refused: when it is
     /// the current one still, the source is asked for another.
     fn token(&self, ended: Option<u64>) -> Result<(String, u64), Error> {
+        self.token_since(self.answers.load(Ordering::SeqCst), ended)
+    }
+
+    /// The same for a call that began when the source had answered `before` times. An answer after that came
+    /// while the call waited, and was for it too: when the source failed, it isn't asked once more.
+    fn token_since(&self, before: u64, ended: Option<u64>) -> Result<(String, u64), Error> {
         let mut current = self.hold();
         if let Some(token) = current.token.as_ref().filter(|_| Some(current.turn) != ended) {
             return Ok((token.clone(), current.turn));
         }
-        current.token = None;
+        if let Some(why) = current.failed.as_ref().filter(|_| self.answers.load(Ordering::SeqCst) != before) {
+            return Err(why.clone());
+        }
+        (current.token, current.failed) = (None, None);
+        let asked = self.ask();
+        self.answers.fetch_add(1, Ordering::SeqCst);
+        match asked {
+            Ok(token) => {
+                current.token = Some(token.clone());
+                current.turn += 1;
+                Ok((token, current.turn))
+            }
+            Err(why) => {
+                current.failed = Some(why.clone());
+                Err(why)
+            }
+        }
+    }
+
+    /// A token of the source that can stand in a header.
+    fn ask(&self) -> Result<String, Error> {
         let token = (self.source)().map_err(Error::Source)?.ok_or(Error::NoToken)?;
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Error::NoToken);
         }
-        current.token = Some(token.clone());
-        current.turn += 1;
-        Ok((token, current.turn))
+        Ok(token)
     }
 
     /// Sends `request` with the token and gives the answer, whatever its status.

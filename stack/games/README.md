@@ -71,5 +71,6 @@ The game sends the `Proof` over `https://`; the server believes nothing of it be
 - **One process for one outbox.** The locks are in memory. Within the process a second `Outbox::open` of the same player and folder is an error while the first is open.
 - **Steps cost two requests at Google.** It says of steps only that they are enough, also the next time, so `reach` asks for the list of achievements first to know what is new.
 - **Game Center from a Mac only.** An iPhone app isn't covered.
+- **Not for Apple Arcade.** A player is known here by the id for the games of your team (`teamPlayerID`). A game in Apple Arcade is to use the id for that one game, which this doesn't give, so neither `apple::GameCenter` nor the check of a player's proof is for such a game.
 - **No other service yet.** Microsoft and Steam are tracked in [#1437](https://github.com/openrattleorg/rattle/issues/1437) and [#1438](https://github.com/openrattleorg/rattle/issues/1438).
 - **Tested, not proved, and with no outside review.** It has never run against the real Google or the real Game Center: `stack/test.sh games` uses stand-ins on this machine that were written from Google's and Apple's pages. `stack/controls.py games` plants a bug in each guard and requires that its test fails.

@@ -23,7 +23,8 @@ type Hook = Box<dyn FnOnce(&Path) + Send>;
 
 struct State {
     entitled: bool,
-    signed_in: bool,
+    /// Who is signed in.
+    person: Option<&'static str>,
     /// The container that is there.
     id: Option<&'static str>,
     count: u64,
@@ -39,6 +40,8 @@ struct State {
     waits: Option<String>,
     /// What becomes of the next file whose size is asked for: it is taken away, or the system says no.
     unknown: Option<Trouble>,
+    /// Who signs in, or that nobody does, when a file's size or whether it was sent is asked for.
+    next: Option<Option<&'static str>>,
 }
 
 /// One person's iCloud. A clone is another device, or the app started again.
@@ -58,7 +61,7 @@ impl Apple {
         fs::create_dir(&place.0).unwrap();
         let state = State {
             entitled: true,
-            signed_in: true,
+            person: Some("ann"),
             id: None,
             count: 0,
             asked: Vec::new(),
@@ -68,6 +71,7 @@ impl Apple {
             refuses_to_send: None,
             waits: None,
             unknown: None,
+            next: None,
         };
         Apple { place: Arc::new(place), state: Arc::new(Mutex::new(state)) }
     }
@@ -90,6 +94,11 @@ impl Apple {
         names
     }
 
+    /// Lets the next person sign in, if one waits for it.
+    fn changes_hands(&self) {
+        self.with(|state| state.person = state.next.take().unwrap_or(state.person));
+    }
+
     fn before(&self, access: Access, hook: impl FnOnce(&Path) + Send + 'static) {
         self.with(|state| state.before = Some((access, Box::new(hook))));
     }
@@ -100,28 +109,30 @@ impl System for Apple {
         self.with(|state| state.entitled)
     }
 
-    fn signed_in(&self) -> bool {
-        self.with(|state| state.signed_in)
+    type Person = &'static str;
+
+    fn person(&self) -> Option<&'static str> {
+        self.with(|state| state.person)
     }
 
     fn container(&self, id: Option<&str>) -> Option<PathBuf> {
         self.with(|state| {
-            assert!(state.entitled && state.signed_in);
+            assert!(state.entitled && state.person.is_some());
             (id == state.id).then(|| self.place.0.clone())
         })
     }
 
     fn coordinate(&self, path: &Path, access: Access, work: &mut dyn FnMut(&Path)) -> Result<(), Trouble> {
         assert!(path.starts_with(self.folder()));
-        let hook = self.with(|state| {
+        let (hook, trouble) = self.with(|state| {
             state.asked.push((access, name(path)));
-            if let Some((_, trouble)) = state.fails.take_if(|(kind, _)| *kind == access) {
-                return Err(trouble);
-            }
-            Ok(state.before.take_if(|(kind, _)| *kind == access).map(|(_, hook)| hook))
-        })?;
-        if let Some(hook) = hook {
+            (state.before.take_if(|(kind, _)| *kind == access), state.fails.take_if(|(kind, _)| *kind == access))
+        });
+        if let Some((_, hook)) = hook {
             hook(path);
+        }
+        if let Some((_, trouble)) = trouble {
+            return Err(trouble);
         }
         if access == Access::Read {
             // The file comes from iCloud, in the place of what stood for it.
@@ -141,6 +152,7 @@ impl System for Apple {
 
     fn known(&self, path: &Path) -> Result<(u64, u64), Trouble> {
         let away = path.with_file_name(format!(".{}.icloud", name(path)));
+        self.changes_hands();
         match self.with(|state| state.unknown.take()) {
             Some(Trouble::Gone) => fs::remove_file(&away).unwrap(),
             Some(trouble) => return Err(trouble),
@@ -150,6 +162,7 @@ impl System for Apple {
     }
 
     fn uploaded(&self, path: &Path) -> Result<bool, Trouble> {
+        self.changes_hands();
         self.with(|state| match &state.refuses_to_send {
             _ if state.waits.as_deref() == Some(name(path).as_str()) => Ok(false),
             Some(trouble) => Err(trouble.clone()),
@@ -195,11 +208,11 @@ fn each_reason_that_there_is_no_icloud_is_told_apart() {
         assert_eq!(device.uploaded().map(|_| ()), Err(list.clone()));
         list
     };
-    apple.with(|state| state.signed_in = false);
+    apple.with(|state| state.person = None);
     assert_eq!(all(&device), Error::NotSignedIn);
     apple.with(|state| state.entitled = false);
     assert!(matches!(all(&device), Error::Refused(why) if why.contains("entitlements for iCloud")));
-    apple.with(|state| (state.entitled, state.signed_in, state.id) = (true, true, Some("iCloud.org.example.game")));
+    apple.with(|state| (state.entitled, state.person, state.id) = (true, Some("ann"), Some("iCloud.org.example.game")));
     assert!(matches!(all(&device), Error::Refused(why) if why.contains("(the first one)")));
     let other = ICloud::over(apple.clone(), Some("iCloud.org.example.other"));
     assert!(matches!(all(&other), Error::Refused(why) if why.contains("(iCloud.org.example.other)")));
@@ -208,8 +221,67 @@ fn each_reason_that_there_is_no_icloud_is_told_apart() {
 
     // Who signs out is told in the next call.
     named.save("main", b"x", &[]).unwrap();
-    apple.with(|state| state.signed_in = false);
+    apple.with(|state| state.person = None);
     assert_eq!(named.list(), Err(Error::NotSignedIn));
+}
+
+/// The system keeps the files of whoever is signed in at the same place, so a call that waited for its turn can come
+/// back to the iCloud of another person.
+#[test]
+fn a_call_stops_when_another_person_signs_in() {
+    let apple = Apple::new();
+    let device = apple.device();
+    let first = device.save("main", b"one", &[]).unwrap();
+    let names = apple.names();
+    let other = || Error::Unavailable("another person has signed in to iCloud".into());
+    let calls: [(Access, &dyn Fn() -> Result<(), Error>); 6] = [
+        (Access::Look, &|| device.list().map(|_| ())),
+        (Access::Look, &|| device.uploaded().map(|_| ())),
+        (Access::Read, &|| device.load("main").map(|_| ())),
+        (Access::Write, &|| device.save("main", b"two", &[]).map(|_| ())),
+        (Access::Write, &|| device.save("other", b"two", &[]).map(|_| ())),
+        (Access::Delete, &|| device.delete("main", std::slice::from_ref(&first.id)).map(|_| ())),
+    ];
+    for (access, call) in calls {
+        // The system gives the place, or says that the file is gone: both are about the other person's.
+        for gone in [false, true] {
+            for (now, told) in [(Some("bob"), other()), (None, Error::NotSignedIn)] {
+                let signs_in = apple.clone();
+                apple.before(access, move |_| signs_in.with(|state| state.person = now));
+                apple.with(|state| state.fails = gone.then_some((access, Trouble::Gone)));
+                assert_eq!(call(), Err(told), "{access:?} {gone} {now:?}");
+                assert_eq!(apple.names(), names);
+                apple.with(|state| state.person = Some("ann"));
+                assert_eq!(slots(&device), ["main"]);
+            }
+        }
+    }
+    // The next call is for who is signed in then.
+    apple.with(|state| state.person = Some("bob"));
+    assert_eq!(slots(&device), ["main"]);
+}
+
+/// The size of a file that is only in iCloud, and whether one was sent, are asked for after the folder was listed.
+#[test]
+fn an_answer_is_about_one_person() {
+    let apple = Apple::new();
+    let device = apple.device();
+    device.save("main", b"one", &[]).unwrap();
+    let file = apple.names().remove(0);
+    for (person, told) in [(Some("bob"), Error::Unavailable("another person has signed in to iCloud".into())), (None, Error::NotSignedIn)] {
+        let asks = || apple.with(|state| (state.person, state.next) = (Some("ann"), Some(person)));
+        asks();
+        assert_eq!(device.uploaded(), Err(told.clone()));
+        fs::rename(apple.folder().join(&file), apple.folder().join(format!(".{file}.icloud"))).unwrap();
+        asks();
+        assert_eq!(device.list(), Err(told));
+        fs::rename(apple.folder().join(format!(".{file}.icloud")), apple.folder().join(&file)).unwrap();
+    }
+}
+
+/// The names of the slots.
+fn slots(device: &ICloud<Apple>) -> Vec<String> {
+    device.list().unwrap().into_iter().map(|slot| slot.name).collect()
 }
 
 #[test]
@@ -282,8 +354,10 @@ impl System for Never {
     fn entitled(&self) -> bool {
         true
     }
-    fn signed_in(&self) -> bool {
-        true
+    type Person = ();
+
+    fn person(&self) -> Option<()> {
+        Some(())
     }
     fn container(&self, id: Option<&str>) -> Option<PathBuf> {
         self.0.container(id)
@@ -328,7 +402,7 @@ fn a_save_that_fails_leaves_the_one_before_and_nothing_half() {
     // What a crash left is no save, and the same save writes over it.
     fs::write(in_the_way[0].with_extension("save.part"), b"half").unwrap();
     assert_eq!(bytes(&device.load("main").unwrap()), [b"one"]);
-    assert_eq!(device.files().unwrap().len(), 1);
+    assert_eq!(device.turn().files().unwrap().len(), 1);
     device.save("main", b"two", &seen).unwrap();
     assert_eq!(bytes(&device.load("main").unwrap()), [b"two"]);
     assert_eq!(apple.names().len(), 1);
@@ -343,9 +417,9 @@ fn a_file_name_never_leads_out_of_the_folder() {
     fs::write(&outside, b"mine").unwrap();
     for name in ["", "..", ".x", "../other.save", "/other.save", "a\\b", "a\0b"] {
         let refused = Error::Refused("not the name of a file of ours".into());
-        assert_eq!(device.read(name), Err(refused.clone()), "{name:?}");
-        assert_eq!(device.write(name, b"x"), Err(refused.clone()), "{name:?}");
-        assert_eq!(device.remove(name), Err(refused), "{name:?}");
+        assert_eq!(device.turn().read(name), Err(refused.clone()), "{name:?}");
+        assert_eq!(device.turn().write(name, b"x"), Err(refused.clone()), "{name:?}");
+        assert_eq!(device.turn().remove(name), Err(refused), "{name:?}");
     }
     assert_eq!(fs::read(outside).unwrap(), b"mine");
 }
@@ -355,11 +429,11 @@ fn a_file_that_is_gone_already_is_no_error() {
     let apple = Apple::new();
     let device = apple.device();
     // The folder isn't there yet either.
-    assert_eq!((device.files(), device.read("a.save"), device.remove("a.save")), (Ok(vec![]), Ok(None), Ok(())));
+    assert_eq!((device.turn().files(), device.turn().read("a.save"), device.turn().remove("a.save")), (Ok(vec![]), Ok(None), Ok(())));
     apple.with(|state| state.fails = Some((Access::Read, Trouble::Gone)));
-    assert_eq!(device.read("a.save"), Ok(None));
+    assert_eq!(device.turn().read("a.save"), Ok(None));
     apple.with(|state| state.fails = Some((Access::Delete, Trouble::Gone)));
-    assert_eq!(device.remove("a.save"), Ok(()));
+    assert_eq!(device.turn().remove("a.save"), Ok(()));
 }
 
 #[test]
@@ -372,9 +446,9 @@ fn the_largest_save_fits_and_a_larger_file_is_not_read() {
     let file = apple.folder().join(apple.names().remove(0));
     let kept = fs::File::options().write(true).open(file).unwrap();
     kept.set_len(MAX_BYTES as u64 + 1024).unwrap();
-    assert_eq!(device.read(&apple.names()[0]).unwrap().unwrap().len(), MAX_BYTES + 1024);
+    assert_eq!(device.turn().read(&apple.names()[0]).unwrap().unwrap().len(), MAX_BYTES + 1024);
     kept.set_len(MAX_BYTES as u64 + 1025).unwrap();
-    assert_eq!(device.read(&apple.names()[0]), Err(Error::Damaged));
+    assert_eq!(device.turn().read(&apple.names()[0]), Err(Error::Damaged));
 }
 
 #[test]
@@ -441,8 +515,10 @@ fn two_devices_save_with_the_systems_own_coordination() {
         fn entitled(&self) -> bool {
             true
         }
-        fn signed_in(&self) -> bool {
-            true
+        type Person = ();
+
+        fn person(&self) -> Option<()> {
+            Some(())
         }
         fn container(&self, _: Option<&str>) -> Option<PathBuf> {
             Some(self.0.clone())

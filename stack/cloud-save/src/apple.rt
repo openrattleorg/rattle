@@ -17,9 +17,13 @@
 //!
 //! The container is only open to an app that is signed with its entitlements.
 //! For any other, each call is `Refused` with a text that says so.
+//!
+//! A call belongs to the person who was signed in when it began. When another one
+//! signs in before it is done, it stops: a save is never put into, or taken out of,
+//! the iCloud of someone else.
 
 use crate::apart::{File, Files};
-use crate::{Error, MAX_BYTES};
+use crate::{Error, Id, Info, Saved, Saves, Slot, Version, MAX_BYTES};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -58,10 +62,12 @@ pub enum Trouble {
 
 /// What the system does for `ICloud`. `Mac` is the real one; a test has its own.
 pub trait System: Send + Sync {
+    /// Someone's iCloud, to be told from that of another. It names nobody.
+    type Person: PartialEq + Send + Sync;
     /// Whether the program's signature opens iCloud's containers to it.
     fn entitled(&self) -> bool;
-    /// Whether somebody is signed in to iCloud and keeps documents there.
-    fn signed_in(&self) -> bool;
+    /// Who is signed in to iCloud and keeps documents there, if anybody does.
+    fn person(&self) -> Option<Self::Person>;
     /// The folder of the container `id`, or of the first one of the program.
     fn container(&self, id: Option<&str>) -> Option<PathBuf>;
     /// Calls `work` once with the place to use for `path`, while nobody else
@@ -169,16 +175,62 @@ impl<S: System> ICloud<S> {
         ICloud { system, container: container.map(String::from) }
     }
 
+    /// The start of a call, for who is signed in now.
+    pub(crate) fn turn(&self) -> Turn<'_, S> {
+        Turn { system: &self.system, container: self.container.as_deref(), person: self.system.person() }
+    }
+
+    /// Whether iCloud has every save as it is on this Mac. `Full` when the system
+    /// could not send one because the person's iCloud has no room left: the save is
+    /// on this Mac all the same, and is sent when there is room.
+    pub fn uploaded(&self) -> Result<bool, Error> {
+        self.turn().uploaded()
+    }
+}
+
+impl<S: System> Saves for ICloud<S> {
+    fn list(&self) -> Result<Vec<Slot>, Error> {
+        self.turn().list()
+    }
+
+    fn load(&self, slot: &str) -> Result<Vec<Version>, Error> {
+        self.turn().load(slot)
+    }
+
+    fn save(&self, slot: &str, bytes: &[u8], seen: &[Id]) -> Result<Saved, Error> {
+        self.turn().save(slot, bytes, seen)
+    }
+
+    fn delete(&self, slot: &str, seen: &[Id]) -> Result<Vec<Info>, Error> {
+        self.turn().delete(slot, seen)
+    }
+}
+
+/// One call, for the person who was signed in when it began.
+pub(crate) struct Turn<'a, S: System> {
+    system: &'a S,
+    container: Option<&'a str>,
+    person: Option<S::Person>,
+}
+
+impl<S: System> Turn<'_, S> {
+    /// Refuses to go on when another person is signed in by now, or nobody is.
+    fn same(&self) -> Result<(), Error> {
+        match self.system.person() {
+            None => Err(Error::NotSignedIn),
+            now if now == self.person => Ok(()),
+            _ => Err(Error::Unavailable("another person has signed in to iCloud".into())),
+        }
+    }
+
     /// The folder of the saves, or why this program has none now.
     fn folder(&self) -> Result<PathBuf, Error> {
         if !self.system.entitled() {
             return Err(Error::Refused("this program is not signed with the entitlements for iCloud".into()));
         }
-        if !self.system.signed_in() {
-            return Err(Error::NotSignedIn);
-        }
-        let container = self.system.container(self.container.as_deref()).ok_or_else(|| {
-            let id = self.container.as_deref().unwrap_or("the first one");
+        self.same()?;
+        let container = self.system.container(self.container).ok_or_else(|| {
+            let id = self.container.unwrap_or("the first one");
             Error::Refused(format!("no iCloud container ({id}): it is not in the entitlements, or the person closed iCloud to this app"))
         })?;
         Ok(container.join(FOLDER))
@@ -186,9 +238,16 @@ impl<S: System> ICloud<S> {
 
     /// Does `work` when it is this program's turn. `None` when there is no such file.
     fn within<T>(&self, path: &Path, access: Access, work: impl Fn(&Path) -> io::Result<T>) -> Result<Option<T>, Error> {
-        let mut done = None;
-        match self.system.coordinate(path, access, &mut |path| done = Some(work(path))) {
-            Err(Trouble::Gone) => return Ok(None),
+        let (mut same, mut done) = (Ok(()), None);
+        let turn = self.system.coordinate(path, access, &mut |path| {
+            // The wait for this can be long, and the same path may be in the iCloud of another person now.
+            same = self.same();
+            done = same.is_ok().then(|| work(path));
+        });
+        same?;
+        match turn {
+            // It may only be gone because this is the iCloud of another person.
+            Err(Trouble::Gone) => return self.same().map(|()| None),
             other => other.map_err(unavailable)?,
         }
         match done {
@@ -199,10 +258,8 @@ impl<S: System> ICloud<S> {
         }
     }
 
-    /// Whether iCloud has every save as it is on this Mac. `Full` when the system
-    /// could not send one because the person's iCloud has no room left: the save is
-    /// on this Mac all the same, and is sent when there is room.
-    pub fn uploaded(&self) -> Result<bool, Error> {
+    /// See `ICloud::uploaded`.
+    fn uploaded(&self) -> Result<bool, Error> {
         let folder = self.folder()?;
         let mut all = true;
         for file in self.files()? {
@@ -213,11 +270,12 @@ impl<S: System> ICloud<S> {
                 Err(trouble) => return Err(unavailable(trouble)),
             }
         }
+        self.same()?;
         Ok(all)
     }
 }
 
-impl<S: System> Files for ICloud<S> {
+impl<S: System> Files for Turn<'_, S> {
     fn files(&self) -> Result<Vec<File>, Error> {
         let folder = self.folder()?;
         for _ in 0..TRIES {
@@ -231,6 +289,7 @@ impl<S: System> Files for ICloud<S> {
                 }
             }
             if !listed.changed {
+                self.same()?;
                 return Ok(listed.files);
             }
         }
@@ -288,12 +347,14 @@ pub struct Mac;
 
 #[cfg(target_os = "macos")]
 impl System for Mac {
+    type Person = foreign::icloud::Person;
+
     fn entitled(&self) -> bool {
         foreign::entitlement::has("com.apple.developer.ubiquity-container-identifiers")
     }
 
-    fn signed_in(&self) -> bool {
-        foreign::icloud::signed_in()
+    fn person(&self) -> Option<foreign::icloud::Person> {
+        foreign::icloud::person()
     }
 
     fn container(&self, id: Option<&str>) -> Option<PathBuf> {
