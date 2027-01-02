@@ -94,6 +94,7 @@ from std.Bool use false, true
 from std.List use [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
+from Rattle.std.crate.proofs.Rc.Laws {𝓁} use counts_arguments, for_counts, for_observers, observer_arguments
 use Rattle.core.contracts {𝓁} as core_contracts
 use Rattle.std.mir
 use Rattle.std.types {𝓁} as types
@@ -142,11 +143,6 @@ pub weak_fields : ⦃D : Declarations⦄ (T A : Name) (witness : Concrete)
 weak_fields T A witness found =
     the_variant (declared_variants found (to_args [ concrete_of T, concrete_of A, witness ]) refl) 0 refl
 
-abbrev counts_arguments : Concrete → Members {𝓁} → Lifetime → (T A : Name) → Name
-counts_arguments Self X κ T A =
-    args (fixed (field_names [ datum (a_witness Self) ]))
-      (field_names [ region κ, T, A, fixed (kept_members [ datum (a_function X.heap), X.Extra ]) ])
-
 abbrev pub Counts : Concrete → Members {𝓁} → Lifetime → (T A : Name) → Name
 Counts Self X κ T A = item Self counts_head.id (counts_arguments Self X κ T A)
 
@@ -177,28 +173,6 @@ as_counts D a =
     let kept = core_contracts.alloc-allocator-Allocator-kept_in Model (it.type 3) in
     counts_definition ⦃D = D⦄ (fixed_in a).self kept.heap kept.Extra (it.type 1) (it.type 2)
       (it.lifetime 0)
-
-abbrev observer_arguments : (Self : Concrete) → Name → Name
-observer_arguments Self T =
-    args (fixed (field_names [ datum (a_witness Self) ])) (field_names [ T ])
-
-for_observers {ℓ} : (Law : Name → Type ℓ) (Self : Concrete) (T : Name)
-    → ((U : Name) → Subtype U T → Law (observer_arguments Self U))
-    → (b : Name) → Subtype b (observer_arguments Self T)
-    → Law b
-for_observers _ _ _ each _ (sub_args sub_fixed (sub_args is_subtype sub_nothing)) =
-    each _ is_subtype
-
-for_counts {ℓ} :
-    (Law : Name → Type ℓ) (Self : Concrete) (X : Members {𝓁}) (κ : Lifetime) (T A : Name)
-    → ((ρ : Lifetime) (U B : Name)
-      → κ ⊑ ρ → Subtype U T → Subtype B A → Law (counts_arguments Self X ρ U B))
-    → (b : Name) → Subtype b (counts_arguments Self X κ T A)
-    → Law b
-for_counts _ _ _ _ _ _ each _
-      (sub_args sub_fixed
-        (sub_args (sub_region longer) (sub_args s (sub_args t (sub_args sub_fixed sub_nothing))))) =
-    each _ _ _ longer s t
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
   within_twice : (its life : Lifetime) (p : Pointer) (C : Cargo)

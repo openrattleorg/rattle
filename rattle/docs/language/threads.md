@@ -165,7 +165,7 @@ r[arc.count]
 Each `Arc::clone` is one more owner, and the last one drops the value. `try_unwrap` gives it to a lone owner. A `Weak` keeps nothing alive, and its `upgrade` gives an `Option`.
 
 r[arc.change]
-An `Arc` lends its value for reading only: ``error: `Arc<Vec<i32, Global>>` doesn't implement `DerefMut` ``. `get_mut` lends it for a change if there is no other owner and no `Weak`. `make_mut` always does: it clones the value if there is another owner, and otherwise cuts off any `Weak`.
+An `Arc` lends its value for reading only: ``error: `Arc<Vec<i32, Global>, Global>` doesn't implement `DerefMut` ``. `get_mut` lends it for a change if there is no other owner and no `Weak`. `make_mut` always does: it clones the value if there is another owner, and otherwise cuts off any `Weak`.
 
 ## Contracts
 
