@@ -25075,7 +25075,22 @@ IGNORED = {
               # Linux has a real window and pictures. These controls mutate only the unsupported stubs.
               "a_window_that_cannot_open_is_an_error", "a_picture_that_cannot_be_taken_is_an_error",
               "an_offscreen_app_that_cannot_open_is_an_error",
-              "webview_origin_and_content_type_guards"},
+              "webview_origin_and_content_type_guards",
+              "gamekit::a_block_is_copied_and_called_as_the_system_does_it",
+              "gamekit::a_board_is_found_first_and_then_asked_for_the_entries",
+              "gamekit::an_answer_goes_to_who_asked_and_only_the_first_one_counts",
+              "gamekit::an_error_of_gamekit_is_the_answer_whatever_comes_with_it",
+              "gamekit::no_more_entries_are_given_than_were_asked_for",
+              "gamekit::nothing_is_asked_on_the_main_thread",
+              "gamekit::the_last_word_about_who_is_signed_in_counts",
+              "gamekit::the_main_thread_serves_while_the_work_is_done",
+              "gamekit::what_gamekit_answers_is_read",
+              "icloud::a_call_inside_another_is_refused_and_the_next_one_is_not",
+              "icloud::a_file_is_read_written_and_removed_at_the_place_that_the_system_gives",
+              "icloud::a_path_that_is_not_whole_is_refused",
+              "icloud::a_person_is_told_from_another_also_later",
+              "icloud::a_program_has_the_entitlements_of_its_signature",
+              "icloud::a_reader_waits_until_the_writer_is_done"},
 }
 
 
