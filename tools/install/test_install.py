@@ -228,6 +228,25 @@ class InstallTest(unittest.TestCase):
         self.assertIn("matches SHA256SUMS", done.stderr)
         self.assertIn("rattle install: installed v0.0.0-test in %s" % (self.home / PACKAGE), done.stderr.splitlines())
 
+    def test_a_machine_without_python_is_told_what_cargo_rattle_needs(self):
+        words = "cargo-rattle needs Python 3.11 or later"
+        self.assertNotIn(words, self.run_script().stderr)
+        for tool in sorted({t for folder in os.environ["PATH"].split(os.pathsep) if os.path.isdir(folder)
+                            for t in os.listdir(folder)}):
+            if not tool.startswith("python") and shutil.which(tool) and not os.path.lexists(self.fake_bin / tool):
+                (self.fake_bin / tool).symlink_to(shutil.which(tool))
+        done = self.run_script(env={"PATH": str(self.fake_bin)})
+        self.assert_installed(done)
+        said = done.stderr.splitlines()
+        self.assertIn(words, said[-2])
+        self.assertIn("next: cargo-rattle new hello", said[-1])
+        # One that is too old answers the question with no.
+        (self.fake_bin / "python3").write_text("#!/bin/sh\nexit 1\n")
+        (self.fake_bin / "python3").chmod(0o755)
+        done = self.run_script()
+        self.assert_installed(done)
+        self.assertIn(words, done.stderr)
+
     def test_the_profile_line_treats_the_bin_folder_as_text(self):
         done = self.run_script()
         self.assert_installed(done)
@@ -559,6 +578,22 @@ class InstallTest(unittest.TestCase):
         done = self.run_script(extra=["--version", "v0.0.1"])
         self.assert_refused(done, "is v0.0.0-test, not the v0.0.1 that was asked for")
         self.assertIn("matches SHA256SUMS", done.stderr)
+
+    def test_a_withdrawn_release_is_refused(self):
+        # Its signature and its sum still check, and with no release asked for nothing else says that it is old.
+        text = self.script.read_text()
+        line = [l for l in text.splitlines() if l.startswith("WITHDRAWN=")]
+        self.assertEqual(len(line), 1)
+        self.assertIn(" v0.20.0-rc.2 ", " %s " % line[0][len("WITHDRAWN='"):-1])
+        for names in ("v0.0.0-test", "v0.0.0 v0.0.0-test v0.1.0"):
+            with self.subTest(names=names):
+                self.script.write_text(text.replace(line[0], "WITHDRAWN='%s'" % names))
+                done = self.run_script()
+                self.assert_refused(done, "v0.0.0-test was withdrawn")
+                self.assertIn("matches SHA256SUMS", done.stderr)
+        # Part of a name is another release.
+        self.script.write_text(text.replace(line[0], "WITHDRAWN='v0.0.0 v0.0.0-test.1'"))
+        self.assert_installed(self.run_script())
 
     def test_an_empty_release_name_is_refused(self):
         # As `--version "$PIN"` with PIN not set. It must not quietly mean the latest release.

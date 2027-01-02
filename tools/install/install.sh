@@ -38,7 +38,8 @@ Options (or the variables in brackets). After the one command they follow
   -h, --help        print this and stop
 
 You need a POSIX shell, curl, tar, gzip, find, readlink, ssh-keygen
-(OpenSSH 8.1 or later) and either sha256sum or shasum.
+(OpenSSH 8.1 or later) and either sha256sum or shasum. cargo-rattle, which the
+package holds beside the compiler, needs Python 3.11 or later, as python3.
 
 tools/install/README.md in that repository says what the package holds and
 what the checks do and do not show.
@@ -55,6 +56,11 @@ EOF
 # test_install.py put their own key in its place.
 RELEASE_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBGv+uoZz/4DZSEKtF8DjIi3KB/21ogM8qqCwOxfhnga openrattle-release'
 SIGNER='openrattle-release'
+# Releases that the key signed and that nobody should install any more, with a
+# space between them. Each signature stays good for ever, so without this list
+# an old or faulty one could be served at the address of the latest. A release
+# is added here on the day it is withdrawn.
+WITHDRAWN='v0.20.0-rc.2'
 NAMESPACE='openrattle-release'
 REPOSITORY='https://github.com/openrattleorg/rattle'
 
@@ -375,9 +381,14 @@ main() {
   # Every release is signed by the same key, and SHA256SUMS names no version:
   # an older release passes every check above at a newer one's address. The
   # package's own VERSION, which the sum covers, says which release it is.
+  if [ -f "$new/VERSION" ]; then
+    packaged=$(head -n 1 "$new/VERSION")
+    case " $WITHDRAWN " in
+      *" $packaged "*) die "$packaged was withdrawn, so this script does not install it: nothing was installed. $REPOSITORY/releases lists the others" ;;
+    esac
+  fi
   if [ -n "$version" ]; then
     [ -f "$new/VERSION" ] || die "$archive has no $package/VERSION, so it cannot be shown to be $version: nothing was installed"
-    packaged=$(head -n 1 "$new/VERSION")
     [ "$packaged" = "$version" ] || die "$archive is $packaged, not the $version that was asked for: nothing was installed"
   fi
 
@@ -453,6 +464,9 @@ main() {
     say "installed in $home/$package"
   fi
   suggest_path
+  # Not needed for the install itself, and rattle runs without it.
+  python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' > /dev/null 2>&1 ||
+    say "cargo-rattle needs Python 3.11 or later as python3 on PATH, which this machine has not: install it before the next step"
   say "next: cargo-rattle new hello && cd hello && cargo-rattle run   (tools/install/README.md)"
 }
 
