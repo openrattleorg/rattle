@@ -1,0 +1,816 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+// Port of the Python generator at 38a9fd54a26d, via parasxos/rattle-arm64 community/open-inputs.
+// Write seven tab-separated fields per case for record.c. This program only
+// generates inputs. It does not execute the instructions or check the model.
+// The optional signed 64-bit count defaults to 1000 cases per instruction.
+// Keep the random draws in order so that existing recordings can be replayed.
+#![dialect(Rust)]
+
+// A case seed is at most 31 ASCII bytes. One SHA-512 block suffices.
+// Round constants and initial values follow FIPS 180-4, sections 4.2.3 and 5.3.5.
+fn digest(seed: &[u8]) -> [u64; 8] {
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+        0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+        0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+        0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+        0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+        0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+        0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+        0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+        0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+        0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+        0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+        0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+        0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+    ];
+    const H: [u64; 8] = [
+        0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+    ];
+    let mut w = [0u64; 80];
+    for i in 0..seed.len() {
+        w[i / 8] |= (seed[i] as u64) << (56 - 8 * (i % 8));
+    }
+    w[seed.len() / 8] |= 0x80u64 << (56 - 8 * (seed.len() % 8));
+    w[15] = seed.len() as u64 * 8;
+    for i in 16..80 {
+        let x = w[i - 15];
+        let y = w[i - 2];
+        let s = x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7);
+        let t = y.rotate_right(19) ^ y.rotate_right(61) ^ (y >> 6);
+        w[i] = w[i - 16].wrapping_add(s).wrapping_add(w[i - 7]).wrapping_add(t);
+    }
+    let mut z = H;
+    for i in 0..80 {
+        let a = z[0];
+        let e = z[4];
+        let s = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+        let t = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+        let ch = (e & z[5]) ^ (!e & z[6]);
+        let maj = (a & z[1]) ^ (a & z[2]) ^ (z[1] & z[2]);
+        let p = z[7].wrapping_add(s).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+        z = [p.wrapping_add(t).wrapping_add(maj), a, z[1], z[2],
+             z[3].wrapping_add(p), e, z[5], z[6]];
+    }
+    for i in 0..8 {
+        z[i] = z[i].wrapping_add(H[i]);
+    }
+    z
+}
+
+// Python random.Random version 2 uses the big endian integer seed || digest,
+// split into 32 bit words starting at the least significant end.
+struct Random {
+    mt: [u32; 624],
+    index: usize,
+}
+
+impl Random {
+    fn new(seed: &[u8]) -> Random {
+        let hash = digest(seed);
+        let mut key = Vec::new();
+        for i in 0..8 {
+            key.push(hash[7 - i] as u32);
+            key.push((hash[7 - i] >> 32) as u32);
+        }
+        let mut end = seed.len();
+        while end > 0 {
+            let start = end.saturating_sub(4);
+            let mut word = 0u32;
+            for i in start..end {
+                word = (word << 8) | seed[i] as u32;
+            }
+            key.push(word);
+            end = start;
+        }
+
+        // MT19937 init_by_array (Matsumoto and Nishimura).
+        let mut mt = [0u32; 624];
+        mt[0] = 19650218;
+        for i in 1..624 {
+            let x = mt[i - 1];
+            mt[i] = (x ^ (x >> 30)).wrapping_mul(1812433253).wrapping_add(i as u32);
+        }
+        let mut i = 1;
+        for k in 0..1247 {
+            let x = mt[i - 1];
+            let j = k % key.len();
+            let y = x ^ (x >> 30);
+            mt[i] = if k < 624 {
+                (mt[i] ^ y.wrapping_mul(1664525)).wrapping_add(key[j]).wrapping_add(j as u32)
+            } else {
+                (mt[i] ^ y.wrapping_mul(1566083941)).wrapping_sub(i as u32)
+            };
+            i += 1;
+            if i == 624 {
+                mt[0] = mt[623];
+                i = 1;
+            }
+        }
+        mt[0] = 0x80000000;
+        Random { mt, index: 0 }
+    }
+
+    fn next(&mut self) -> u64 {
+        // Twist one word at a time in the same order as the full batch.
+        let i = self.index;
+        let next = (i + 1) % 624;
+        let y = (self.mt[i] & 0x80000000) | (self.mt[next] & 0x7fffffff);
+        let mut x = self.mt[(i + 397) % 624] ^ (y >> 1);
+        if y & 1 != 0 { x ^= 0x9908b0df; }
+        self.mt[i] = x;
+        self.index = next;
+        x ^= x >> 11;
+        x ^= (x << 7) & 0x9d2c5680;
+        x ^= (x << 15) & 0xefc60000;
+        (x ^ (x >> 18)) as u64
+    }
+
+    fn bits(&mut self, n: u64) -> u64 {
+        if n <= 32 { self.next() >> (32 - n) }
+        else { self.next() | ((self.next() >> (64 - n)) << 32) }
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        let width = 64 - limit.leading_zeros() as u64;
+        loop {
+            let x = self.bits(width);
+            if x < limit { return x; }
+        }
+    }
+
+    fn choose(&mut self, a: &[u64]) -> u64 {
+        a[self.below(a.len() as u64) as usize]
+    }
+}
+
+// Preserve the constructor order required by the hardware recorder.
+#[derive(Clone, Copy)]
+enum Form {
+    ArithmeticImmediate,
+    Shifted,
+    Move,
+    Full,
+    RegFull,
+    Branch,
+    RegisterBranch,
+    ArithmeticImmediateFlags,
+    CondBranch,
+    ZeroBranch,
+    Extended,
+    ExtendedFlags,
+    BitBranch,
+    LogicalImmediate,
+    LogicalImmediateFlags,
+    Pair,
+    LoadPair,
+    Address,
+    Three,
+    Divide,
+    Two,
+    Bitfield,
+    MultiplyAdd,
+    Select,
+    Part,
+    RegOffset,
+    Byte,
+    Half,
+    Word,
+    Unscaled,
+    Post,
+    Pre,
+    Ordered,
+    Atomic,
+    CompareSwap,
+    Fixed,
+    FloatThree,
+    FloatMultiplyAdd,
+    FloatTwo,
+    FloatCompare,
+    FloatSelect,
+    FloatConvert,
+    BitsToFloat,
+    BitsFromFloat,
+    ToInteger,
+    FromInteger,
+    VectorTwo,
+    FirstByte,
+}
+
+use Form::*;
+
+const FORMS: [(&str, u64, Form); 162] = [
+    ("addImm", 0x91000000, ArithmeticImmediate),
+    ("subImm", 0xD1000000, ArithmeticImmediate),
+    ("addReg", 0x8B000000, Shifted),
+    ("addRegAsr", 0x8B800000, Shifted),
+    ("addRegLsr", 0x8B400000, Shifted),
+    ("subReg", 0xCB000000, Shifted),
+    ("subRegAsr", 0xCB800000, Shifted),
+    ("subRegLsr", 0xCB400000, Shifted),
+    ("movZ", 0xD2800000, Move),
+    ("movK", 0xF2800000, Move),
+    ("ldr", 0x39400000, Full),
+    ("str", 0x39000000, Full),
+    ("ldrReg", 0xF8600800, RegFull),
+    ("strReg", 0xF8200800, RegFull),
+    ("b", 0x14000000, Branch),
+    ("bl", 0x94000000, Branch),
+    ("ret", 0xD65F0000, RegisterBranch),
+    ("addsImm", 0xB1000000, ArithmeticImmediateFlags),
+    ("subsImm", 0xF1000000, ArithmeticImmediateFlags),
+    ("addsReg", 0xAB000000, Shifted),
+    ("addsRegAsr", 0xAB800000, Shifted),
+    ("addsRegLsr", 0xAB400000, Shifted),
+    ("subsReg", 0xEB000000, Shifted),
+    ("subsRegAsr", 0xEB800000, Shifted),
+    ("subsRegLsr", 0xEB400000, Shifted),
+    ("andReg", 0x8A000000, Shifted),
+    ("andRegRor", 0x8AC00000, Shifted),
+    ("andRegAsr", 0x8A800000, Shifted),
+    ("andRegLsr", 0x8A400000, Shifted),
+    ("orrReg", 0xAA000000, Shifted),
+    ("orrRegRor", 0xAAC00000, Shifted),
+    ("orrRegAsr", 0xAA800000, Shifted),
+    ("orrRegLsr", 0xAA400000, Shifted),
+    ("eorReg", 0xCA000000, Shifted),
+    ("eorRegRor", 0xCAC00000, Shifted),
+    ("eorRegAsr", 0xCA800000, Shifted),
+    ("eorRegLsr", 0xCA400000, Shifted),
+    ("andsReg", 0xEA000000, Shifted),
+    ("andsRegRor", 0xEAC00000, Shifted),
+    ("andsRegAsr", 0xEA800000, Shifted),
+    ("andsRegLsr", 0xEA400000, Shifted),
+    ("bCond", 0x54000000, CondBranch),
+    ("cbz", 0xB4000000, ZeroBranch),
+    ("cbnz", 0xB5000000, ZeroBranch),
+    ("addExt", 0x8B200000, Extended),
+    ("subExt", 0xCB200000, Extended),
+    ("addsExt", 0xAB200000, ExtendedFlags),
+    ("subsExt", 0xEB200000, ExtendedFlags),
+    ("tbz", 0x36000000, BitBranch),
+    ("tbnz", 0x37000000, BitBranch),
+    ("andImm", 0x92000000, LogicalImmediate),
+    ("orrImm", 0xB2000000, LogicalImmediate),
+    ("eorImm", 0xD2000000, LogicalImmediate),
+    ("andsImm", 0xF2000000, LogicalImmediateFlags),
+    ("stp", 0xA8000000, Pair),
+    ("ldp", 0xA8400000, LoadPair),
+    ("movN", 0x92800000, Move),
+    ("addImmHigh", 0x91400000, ArithmeticImmediate),
+    ("subImmHigh", 0xD1400000, ArithmeticImmediate),
+    ("adr", 0x10000000, Address),
+    ("bicReg", 0x8A200000, Shifted),
+    ("bicRegRor", 0x8AE00000, Shifted),
+    ("bicRegAsr", 0x8AA00000, Shifted),
+    ("bicRegLsr", 0x8A600000, Shifted),
+    ("ornReg", 0xAA200000, Shifted),
+    ("ornRegRor", 0xAAE00000, Shifted),
+    ("ornRegAsr", 0xAAA00000, Shifted),
+    ("ornRegLsr", 0xAA600000, Shifted),
+    ("eonReg", 0xCA200000, Shifted),
+    ("eonRegRor", 0xCAE00000, Shifted),
+    ("eonRegAsr", 0xCAA00000, Shifted),
+    ("eonRegLsr", 0xCA600000, Shifted),
+    ("bicsReg", 0xEA200000, Shifted),
+    ("bicsRegRor", 0xEAE00000, Shifted),
+    ("bicsRegAsr", 0xEAA00000, Shifted),
+    ("bicsRegLsr", 0xEA600000, Shifted),
+    ("adc", 0x9A000000, Three),
+    ("adcs", 0xBA000000, Three),
+    ("sbc", 0xDA000000, Three),
+    ("sbcs", 0xFA000000, Three),
+    ("udiv", 0x9AC00800, Divide),
+    ("sdiv", 0x9AC00C00, Divide),
+    ("lslv", 0x9AC02000, Three),
+    ("lsrv", 0x9AC02400, Three),
+    ("asrv", 0x9AC02800, Three),
+    ("rorv", 0x9AC02C00, Three),
+    ("rorvW", 0x1AC02C00, Three),
+    ("umulh", 0x9BC07C00, Three),
+    ("smulh", 0x9B407C00, Three),
+    ("rbit", 0xDAC00000, Two),
+    ("rev", 0xDAC00C00, Two),
+    ("clz", 0xDAC01000, Two),
+    ("rev16W", 0x5AC00400, Two),
+    ("revW", 0x5AC00800, Two),
+    ("ubfm", 0xD3400000, Bitfield),
+    ("sbfm", 0x93400000, Bitfield),
+    ("madd", 0x9B000000, MultiplyAdd),
+    ("msub", 0x9B008000, MultiplyAdd),
+    ("csel", 0x9A800000, Select),
+    ("csinc", 0x9A800400, Select),
+    ("ldrPart", 0x39400000, Part),
+    ("strPart", 0x39000000, Part),
+    ("ldrPartReg", 0x38600800, RegOffset),
+    ("strPartReg", 0x38200800, RegOffset),
+    ("ldrsb", 0x39800000, Byte),
+    ("ldrsh", 0x39800000, Half),
+    ("ldrsw", 0x39800000, Word),
+    ("ldur", 0x38400000, Unscaled),
+    ("stur", 0x38000000, Unscaled),
+    ("ldrPost", 0x38400400, Post),
+    ("strPost", 0x38000400, Post),
+    ("ldrPre", 0x38400C00, Pre),
+    ("strPre", 0x38000C00, Pre),
+    ("ldar", 0x08DFFC00, Ordered),
+    ("stlr", 0x089FFC00, Ordered),
+    ("ldaddal", 0x38E00000, Atomic),
+    ("ldclral", 0x38E01000, Atomic),
+    ("ldeoral", 0x38E02000, Atomic),
+    ("ldsetal", 0x38E03000, Atomic),
+    ("ldsmaxal", 0x38E04000, Atomic),
+    ("ldsminal", 0x38E05000, Atomic),
+    ("ldumaxal", 0x38E06000, Atomic),
+    ("lduminal", 0x38E07000, Atomic),
+    ("swpal", 0x38E08000, Atomic),
+    ("casal", 0x08E0FC00, CompareSwap),
+    ("br", 0xD61F0000, RegisterBranch),
+    ("blr", 0xD63F0000, RegisterBranch),
+    ("nop", 0xD503201F, Fixed),
+    ("yield", 0xD503203F, Fixed),
+    ("dmbIsh", 0xD5033BBF, Fixed),
+    ("fadd", 0x1E202800, FloatThree),
+    ("fsub", 0x1E203800, FloatThree),
+    ("fmul", 0x1E200800, FloatThree),
+    ("fdiv", 0x1E201800, FloatThree),
+    ("fmax", 0x1E204800, FloatThree),
+    ("fmin", 0x1E205800, FloatThree),
+    ("fmaxnm", 0x1E206800, FloatThree),
+    ("fminnm", 0x1E207800, FloatThree),
+    ("fmadd", 0x1F000000, FloatMultiplyAdd),
+    ("fmsub", 0x1F008000, FloatMultiplyAdd),
+    ("fnmadd", 0x1F200000, FloatMultiplyAdd),
+    ("fabs", 0x1E20C000, FloatTwo),
+    ("fneg", 0x1E214000, FloatTwo),
+    ("fsqrt", 0x1E21C000, FloatTwo),
+    ("frintn", 0x1E244000, FloatTwo),
+    ("frintp", 0x1E24C000, FloatTwo),
+    ("frintm", 0x1E254000, FloatTwo),
+    ("frintz", 0x1E25C000, FloatTwo),
+    ("frinta", 0x1E264000, FloatTwo),
+    ("fcmp", 0x1E202000, FloatCompare),
+    ("fcmpe", 0x1E202010, FloatCompare),
+    ("fcsel", 0x1E200C00, FloatSelect),
+    ("fcvt", 0x00000000, FloatConvert),
+    ("fmovTo", 0x1E270000, BitsToFloat),
+    ("fmovFrom", 0x1E260000, BitsFromFloat),
+    ("fcvtzs", 0x1E380000, ToInteger),
+    ("fcvtzu", 0x1E390000, ToInteger),
+    ("scvtf", 0x1E220000, FromInteger),
+    ("ucvtf", 0x1E230000, FromInteger),
+    ("cnt", 0x0E205800, VectorTwo),
+    ("addv", 0x0E31B800, VectorTwo),
+    ("umov", 0x0E013C00, FirstByte),
+];
+
+const EDGES: [u64; 25] = [
+    0, 1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 0x7f, 0x80, 0xff, 0x7fff, 0x8000,
+    0xffff, 0x7fffffff, 0x80000000, 0xffffffff, 1 << 32, (1 << 63) - 1,
+    1 << 63, u64::MAX - 1, u64::MAX,
+];
+const PAGE: u64 = 0x200000000000;
+const SLOT: u64 = PAGE + 0x800;
+const WINDOW: u64 = 0x300000001000;
+
+struct Case {
+    r: Random,
+    x: [Option<u64>; 32], // Entry 31 holds SP if the instruction uses it.
+    v: [Option<u128>; 32],
+    memory: Vec<u8>,
+    at: usize,
+}
+
+impl Case {
+    fn new(name: &str, number: u64) -> Case {
+        let seed = format!("{} {}", name, number);
+        Case {
+            r: Random::new(seed.as_bytes()),
+            x: [None; 32],
+            v: [None; 32],
+            memory: Vec::new(),
+            at: 0,
+        }
+    }
+
+    fn value(&mut self) -> u64 {
+        let kind = self.r.below(4);
+        if kind == 0 { return self.r.choose(&EDGES); }
+        let x = self.r.bits(64);
+        if kind == 1 { return x; }
+        let small = x >> self.r.below(64);
+        if kind == 2 { small } else { 0u64.wrapping_sub(small) }
+    }
+
+    // Python evaluates setdefault's second argument even on a hit.
+    fn init(&mut self, n: u64) {
+        let value = self.value();
+        if self.x[n as usize].is_none() {
+            self.x[n as usize] = Some(value);
+        }
+    }
+
+    fn reg(&mut self, stack: bool) -> u64 {
+        if self.r.below(8) == 0 {
+            if stack && self.x[31].is_none() { self.init(31); }
+            return 31;
+        }
+        let n = self.r.below(31);
+        self.init(n);
+        n
+    }
+
+    fn same(&mut self, a: u64, b: u64) {
+        if a != 31 && b != 31 && self.r.below(8) == 0 {
+            self.x[a as usize] = self.x[b as usize];
+        }
+    }
+
+    fn target(&mut self, width: u64) -> u64 {
+        if self.r.below(2) != 0 {
+            let i = self.r.below(1023);
+            let d = if i < 512 { i.wrapping_sub(512) } else { i - 511 };
+            return d & ((1 << width) - 1);
+        }
+        loop {
+            let d = self.r.bits(width);
+            if d != 0 { return d; }
+        }
+    }
+
+    fn word(&mut self, form: Form, base: u64) -> u64 {
+        match form {
+            ArithmeticImmediate | ArithmeticImmediateFlags => {
+                let flags = matches!(form, ArithmeticImmediateFlags);
+                let rn = self.reg(true);
+                let rd = self.reg(!flags);
+                let random = self.r.bits(12);
+                let imm = self.r.choose(&[0, 1, 0x7ff, 0x800, 0xfff, random]);
+                if flags && rn != 31 && self.r.below(8) == 0 {
+                    self.x[rn as usize] = Some(imm);
+                }
+                base | imm << 10 | rn << 5 | rd
+            }
+            Shifted | Three | Divide => {
+                let rd = self.reg(false);
+                let rn = self.reg(false);
+                let rm = self.reg(false);
+                self.same(rn, rm);
+                let mut word = base | rm << 16 | rn << 5 | rd;
+                if matches!(form, Shifted) && self.r.below(3) != 0 {
+                    word |= self.r.below(64) << 10;
+                }
+                if matches!(form, Divide) && self.r.below(8) == 0 {
+                    if rn != 31 { self.x[rn as usize] = Some(1 << 63); }
+                    if rm != 31 { self.x[rm as usize] = Some(u64::MAX); }
+                }
+                word
+            }
+            Extended | ExtendedFlags => {
+                let rn = self.reg(true);
+                let rd = self.reg(matches!(form, Extended));
+                let rm = self.reg(false);
+                self.same(rn, rm);
+                base | rm << 16 | self.r.below(8) << 13 | self.r.below(5) << 10 | rn << 5 | rd
+            }
+            Move => {
+                let shift = self.r.below(4);
+                let random = self.r.bits(16);
+                base | shift << 21 | self.r.choose(&[0, 1, 0xffff, random]) << 5 | self.reg(false)
+            }
+            LogicalImmediate | LogicalImmediateFlags => {
+                let rn = self.reg(false);
+                let rd = self.reg(matches!(form, LogicalImmediate));
+                let size = self.r.choose(&[2, 4, 8, 16, 32, 64]);
+                let ones = self.r.below(size - 1);
+                let imms = (0u64.wrapping_sub(2 * size) & 63) | ones;
+                base | ((size == 64) as u64) << 22 | self.r.below(64) << 16 | imms << 10 | rn << 5 | rd
+            }
+            Branch => base | self.target(26),
+            CondBranch => base | self.target(19) << 5 | self.r.below(16),
+            ZeroBranch => {
+                let rt = self.reg(false);
+                if rt != 31 && self.r.below(2) != 0 {
+                    let bit = 1 << self.r.below(64);
+                    self.x[rt as usize] = Some(self.r.choose(&[0, bit]));
+                }
+                base | self.target(19) << 5 | rt
+            }
+            BitBranch => {
+                let bit = self.r.below(64);
+                base | (bit >> 5) << 31 | (bit & 31) << 19 | self.target(14) << 5 | self.reg(false)
+            }
+            RegisterBranch => {
+                let rn = self.r.below(31);
+                let i = self.r.below(1023);
+                let mut address = PAGE + 4 * (if i >= 512 { i + 1 } else { i });
+                if self.r.below(2) != 0 { address |= self.r.bits(8) << 56; }
+                self.x[rn as usize] = Some(address);
+                base | rn << 5
+            }
+            Address => base | self.r.below(4) << 29 | self.r.bits(19) << 5 | self.reg(false),
+            Two => base | self.reg(false) << 5 | self.reg(false),
+            Bitfield => base | self.r.below(64) << 16 | self.r.below(64) << 10 |
+                        self.reg(false) << 5 | self.reg(false),
+            MultiplyAdd => base | self.reg(false) << 16 | self.reg(false) << 10 |
+                           self.reg(false) << 5 | self.reg(false),
+            Select => base | self.reg(false) << 16 | self.r.below(16) << 12 |
+                      self.reg(false) << 5 | self.reg(false),
+            Fixed => base,
+            Full | Part | Byte | Half | Word | RegFull | RegOffset | Unscaled | Pre | Post |
+            Ordered | Atomic | CompareSwap | Pair | LoadPair => self.memory_word(form, base),
+            _ => self.float_word(form, base),
+        }
+    }
+
+    // Choose a valid address in the window. SP must stay aligned even when
+    // the instruction applies a signed offset. Skip any writeback conflicts.
+    fn base(&mut self, offset: i64, reach: u64, align: u64, exclude: &[u64]) -> u64 {
+        for _ in 0..32 {
+            let value = self.value();
+            self.memory.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut n = 31;
+        if self.r.below(4) != 0 {
+            let mut candidates = Vec::new();
+            for i in 0..31 {
+                if !exclude.contains(&i) { candidates.push(i); }
+            }
+            n = self.r.choose(&candidates);
+        }
+        // Every allowed stride divides 16. The allowed offsets form a
+        // progression starting at offset mod 16 for SP and zero otherwise.
+        let first = if n == 31 { (offset & 15) as u64 } else { 0 };
+        let stride = if n == 31 { 16 } else { align };
+        let at = first + stride * self.r.below(1 + (256 - reach - first) / stride);
+        self.at = at as usize;
+        let mut address = (WINDOW as i64 + at as i64 - offset) as u64;
+        if n != 31 && self.r.below(4) == 0 { address |= self.r.bits(8) << 56; }
+        self.x[n as usize] = Some(address);
+        n
+    }
+
+    fn memory_word(&mut self, form: Form, base: u64) -> u64 {
+        match form {
+            Full | Part | Byte | Half | Word => {
+                let size = match form {
+                    Full => self.r.choose(&[3]),
+                    Byte => self.r.choose(&[0]),
+                    Half => self.r.choose(&[1]),
+                    Word => self.r.choose(&[2]),
+                    _ => self.r.below(3),
+                };
+                let random = self.r.bits(12);
+                let imm = self.r.choose(&[0, 1, 31, 0x7ff, 0x800, 0xfff, random]);
+                let rn = self.base((imm << size) as i64, 1 << size, 1, &[]);
+                let rt = self.reg(false);
+                let mut word = base | size << 30 | imm << 10 | rn << 5 | rt;
+                if matches!(form, Byte | Half) { word |= self.r.below(2) << 22; }
+                word
+            }
+            RegFull | RegOffset => {
+                let size = if matches!(form, RegFull) { 3 } else { self.r.below(3) };
+                let rt = self.reg(false);
+                let rm = self.r.below(31);
+                self.init(rm);
+                let option = self.r.choose(&[2, 3, 6, 7]);
+                let scale = self.r.below(2);
+                // All four extensions leave these small positive indices unchanged.
+                let idx = if option >= 4 { self.r.choose(&[0, 1, 2, 254, 255]) }
+                          else { self.r.choose(&[0, 1, 2, 3, 15]) };
+                self.x[rm as usize] = Some(idx);
+                let rn = self.base((idx << (size * scale)) as i64, 1 << size, 1, &[rm]);
+                base | size << 30 | rm << 16 | option << 13 | scale << 12 | rn << 5 | rt
+            }
+            Unscaled | Pre | Post => {
+                let size = self.r.below(4);
+                let random = self.r.below(512);
+                let imm = self.r.choose(&[0, 255, 256, 257, 511, random]) as i64 - 256;
+                let (rn, rt) = if matches!(form, Unscaled) {
+                    (self.base(imm, 1 << size, 1, &[]), self.reg(false))
+                } else {
+                    let rt = self.reg(false);
+                    let offset = if matches!(form, Pre) { imm } else { 0 };
+                    (self.base(offset, 1 << size, 1, &[rt]), rt)
+                };
+                base | size << 30 | ((imm & 511) as u64) << 12 | rn << 5 | rt
+            }
+            Pair | LoadPair => {
+                let index = 1 + self.r.below(3);
+                let random = self.r.below(128);
+                let imm = self.r.choose(&[0, 63, 64, 65, 127, random]) as i64 - 64;
+                let rt = self.reg(false);
+                let mut rt2 = self.reg(false);
+                while matches!(form, LoadPair) && rt == rt2 { rt2 = self.reg(false); }
+                let offset = if index == 1 { 0 } else { 8 * imm };
+                let rn = if index == 2 { self.base(offset, 16, 1, &[]) }
+                         else { self.base(offset, 16, 1, &[rt, rt2]) };
+                base | index << 23 | ((imm & 127) as u64) << 15 | rt2 << 10 | rn << 5 | rt
+            }
+            Ordered => {
+                let size = self.r.below(4);
+                let rn = self.base(0, 1 << size, 1 << size, &[]);
+                base | size << 30 | rn << 5 | self.reg(false)
+            }
+            Atomic | CompareSwap => {
+                let size = self.r.below(4);
+                let bytes = 1 << size;
+                let rs = self.reg(false);
+                let rt = self.reg(false);
+                let rn = self.base(0, bytes, bytes, &[]);
+                if matches!(form, CompareSwap) && rs != 31 && rs != rn && self.r.below(2) != 0 {
+                    let mut value = self.r.bits(64);
+                    for i in 0..bytes as usize {
+                        value = (value << 8) | self.memory[self.at + bytes as usize - 1 - i] as u64;
+                    }
+                    self.x[rs as usize] = Some(value);
+                }
+                base | size << 30 | rs << 16 | rn << 5 | rt
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Build the bits directly, including subnormals, infinities and NaNs.
+    fn number(&mut self, double: u64, near: Option<u64>) -> u64 {
+        let (fraction, top, width) = if double == 1 { (52, 2047, 64) } else { (23, 255, 32) };
+        let sign = self.r.below(2) << (width - 1);
+        let unit = 1u64 << fraction;
+        let random = self.r.bits(fraction);
+        let low = self.r.choose(&[0, 1, unit - 1, unit >> 1, random]);
+        let kind = self.r.below(8);
+        if let Some(other) = near {
+            if kind < 4 {
+                let step = self.r.below(17) as i64 - 8;
+                let steps = [0i64, 0, 1, -1, step];
+                let f = fraction as i64;
+                let powers = [0i64, 0, 1, -1, f, -f, -f - 1, -f - 2];
+                let delta = steps[self.r.below(5) as usize];
+                let power = powers[self.r.below(8) as usize];
+                let value = other.wrapping_add(delta as u64).wrapping_add((power as u64) << fraction);
+                return (value & (u64::MAX >> (64 - width))) ^ sign;
+            }
+        }
+        match kind {
+            4 => sign | self.r.choose(&[0, low]),
+            5 => sign | top << fraction | self.r.choose(&[0, low]),
+            6 => {
+                let power = self.r.below(70) as i64 - 3;
+                let kept = power.max(0) as u64 + self.r.below(3);
+                let shift = fraction.saturating_sub(kept);
+                let rounded = (self.r.bits(fraction) >> shift) << shift;
+                sign | ((top as i64 / 2 + power) as u64) << fraction | rounded
+            }
+            _ => sign | self.r.below(top) << fraction | low,
+        }
+    }
+
+    fn upper(&mut self, double: u64) -> u128 {
+        let value = self.r.bits(64) as u128;
+        if double == 1 { value << 64 }
+        else { (value << 32) | ((self.r.bits(32) as u128) << 96) }
+    }
+
+    fn float(&mut self, double: u64, near: Option<u64>) -> u64 {
+        let n = self.r.below(32) as usize;
+        if self.v[n].is_none() {
+            let other = match near {
+                Some(i) => Some(self.v[i as usize].unwrap() as u64),
+                None => None,
+            };
+            let upper = self.upper(double);
+            let low = self.number(double, other);
+            self.v[n] = Some(upper | low as u128);
+        }
+        n as u64
+    }
+
+    fn target_register(&mut self) -> u64 {
+        let n = self.r.below(32) as usize;
+        let lo = self.r.bits(64) as u128;
+        let hi = self.r.bits(64) as u128;
+        if self.v[n].is_none() { self.v[n] = Some(lo | hi << 64); }
+        n as u64
+    }
+
+    fn float_word(&mut self, form: Form, base: u64) -> u64 {
+        match form {
+            VectorTwo => return base | self.target_register() << 5 | self.target_register(),
+            FirstByte => return base | self.target_register() << 5 | self.reg(false),
+            FromInteger => return base | self.r.below(2) << 31 | self.r.below(2) << 22 |
+                                  self.reg(false) << 5 | self.target_register(),
+            _ => {}
+        }
+        let double = self.r.below(2);
+        let word = base | double << 22;
+        match form {
+            FloatThree | FloatCompare | FloatSelect => {
+                let mut out = word;
+                if matches!(form, FloatSelect) { out |= self.target_register(); }
+                let rn = self.float(double, None);
+                let rm = self.float(double, Some(rn));
+                if matches!(form, FloatThree) { out |= self.target_register(); }
+                if matches!(form, FloatSelect) { out |= self.r.below(16) << 12; }
+                out | rm << 16 | rn << 5
+            }
+            FloatMultiplyAdd => {
+                let rn = self.float(double, None);
+                let near = if self.r.below(2) != 0 { Some(rn) } else { None };
+                let rm = self.float(double, near);
+                let ra = self.r.below(32);
+                if self.v[ra as usize].is_none() {
+                    // Bias the third operand towards cancellation.
+                    let (fraction, bias, width) = if double == 1 { (52, 1023, 64) } else { (23, 127, 32) };
+                    let a = self.v[rn as usize].unwrap() as u64;
+                    let b = self.v[rm as usize].unwrap() as u64;
+                    let product = a.wrapping_add(b).wrapping_sub(bias << fraction) & (u64::MAX >> (64 - width));
+                    let high = self.upper(double);
+                    let low = if self.r.below(2) != 0 { product ^ (self.r.below(2) << (width - 1)) }
+                              else { self.number(double, Some(product)) };
+                    self.v[ra as usize] = Some(high | low as u128);
+                }
+                word | rm << 16 | ra << 10 | rn << 5 | self.target_register()
+            }
+            FloatTwo => word | self.float(double, None) << 5 | self.target_register(),
+            FloatConvert => {
+                let rn = self.float(double, None);
+                if double == 1 && self.r.below(2) != 0 {
+                    let bits = self.number(0, None);
+                    let exponent = (bits >> 23) & 255;
+                    let half = 1 << 28;
+                    let random = self.r.bits(29);
+                    let spread = self.r.choose(&[0, 1, half, half - 1, half + 1, random]);
+                    let power = exponent + 896 - self.r.choose(&[0, 0, 24]);
+                    let value = (bits >> 31) << 63 | power << 52 | (bits & 0x7fffff) << 29 | spread;
+                    self.v[rn as usize] = Some(value as u128);
+                }
+                let opcode = if double == 1 { 0x1e624000 } else { 0x1e22c000 };
+                opcode | rn << 5 | self.target_register()
+            }
+            BitsToFloat => word | double << 31 | self.reg(false) << 5 | self.target_register(),
+            BitsFromFloat => word | double << 31 | self.float(double, None) << 5 | self.reg(false),
+            ToInteger => word | self.r.below(2) << 31 | self.float(double, None) << 5 | self.reg(false),
+            _ => unreachable!(),
+        }
+    }
+
+    fn line(&mut self, name: &str, number: u64, base: u64, form: Form) -> String {
+        use std::fmt::Write;
+        let word = self.word(form, base);
+        let extra = self.r.below(31);
+        self.init(extra);
+        let kind = if !self.memory.is_empty() { "memory" }
+                   else if matches!(form, Branch | CondBranch | ZeroBranch | BitBranch | RegisterBranch) { "control" }
+                   else if self.v.iter().any(|x| x.is_some()) { "float" }
+                   else { "integer" };
+        let mut line = format!("{}-{}\t{}\t{}\t-\t{:08x}\t", name, number, kind, name, word);
+        for i in 0..31 {
+            if let Some(x) = self.x[i] { write!(&mut line, "x{}={:016x} ", i, x).unwrap(); }
+        }
+        for i in 0..32 {
+            if let Some(v) = self.v[i] { write!(&mut line, "v{}={:032x} ", i, v).unwrap(); }
+        }
+        if let Some(sp) = self.x[31] { write!(&mut line, "sp={:016x} ", sp).unwrap(); }
+        write!(&mut line, "nzcv={:x} pc={:016x}\t", self.r.below(16), SLOT).unwrap();
+        if self.memory.is_empty() {
+            line.push('-');
+        } else {
+            write!(&mut line, "{:x}:", WINDOW).unwrap();
+            let digits = b"0123456789abcdef";
+            for &byte in &self.memory {
+                line.push(digits[(byte >> 4) as usize] as char);
+                line.push(digits[(byte & 15) as usize] as char);
+            }
+        }
+        line
+    }
+}
+
+fn main() -> u8 {
+    let count = match std::env::args().nth(1) {
+        Some(s) => match s.trim().parse::<i64>() {
+            Ok(n) => n.max(0) as u64,
+            Err(_) => {
+                eprintln!("expected a decimal case count");
+                return 1;
+            }
+        },
+        None => 1000,
+    };
+    for &(name, base, form) in &FORMS {
+        for number in 0..count {
+            let mut case = Case::new(name, number);
+            println!("{}", case.line(name, number, base, form));
+        }
+    }
+    0
+}
