@@ -39,6 +39,8 @@ pub struct Plan {
     pub disposition: u32,
     /// `FILE_FLAG_*` and `FILE_ATTRIBUTE_*` together, as the one argument of `CreateFileW`.
     pub attributes: u32,
+    /// Whether a file that this open makes is for its owner only.
+    pub private: bool,
 }
 
 /// Linux's `flags` and `mode` of `openat` as a `Plan`, or the errno that refuses them. The table of the choices, each
@@ -105,5 +107,33 @@ pub fn plan_open(flags: u32, mode: u32) -> Result<Plan, u16> {
     if create && mode & 0o200 == 0 {
         attributes |= FILE_ATTRIBUTE_READONLY;
     }
-    Ok(Plan { readable, writable, directory, nofollow, access, disposition, attributes })
+    let private = create && is_private(mode);
+    Ok(Plan { readable, writable, directory, nofollow, access, disposition, attributes, private })
+}
+
+/// Whether a new file or directory of this mode is for its owner only: no bit for the group and none for others.
+pub fn is_private(mode: u32) -> bool {
+    mode & 0o077 == 0
+}
+
+/// The security descriptor of a new file or directory that is for its owner only, as `SECURITY_ATTRIBUTES` points to
+/// it. It is `D:P(A;;FA;;;OW)(A;;FA;;;SY)` in the notation of the page "Security Descriptor String Format": a
+/// protected access list, so that nothing of the folder's own is inherited, which gives all rights to the owner,
+/// whoever that is, and to the system. Microsoft's [MS-DTYP] has the bytes: 2.4.6 the descriptor, 2.4.5 the list,
+/// 2.4.4.2 an entry, 2.4.2.4 the two names. An administrator who is not the owner can still take the file over, as root
+/// can read each file on Linux. In a directory the entries go on to what is made in it later (`OICI`).
+pub fn owner_only(directory: bool) -> [u32; 17] {
+    // ACCESS_ALLOWED_ACE_TYPE, the flags OBJECT_INHERIT_ACE and CONTAINER_INHERIT_ACE, and 20 bytes.
+    let entry: u32 = if directory { 0x0014_0300 } else { 0x0014_0000 };
+    [
+        // Revision 1, SE_SELF_RELATIVE, SE_DACL_PROTECTED and SE_DACL_PRESENT; no owner, no group and no audit list are
+        // named, so Windows fills in the usual ones; the access list begins at byte 20.
+        0x9004_0001, 0, 0, 0, 20,
+        // ACL_REVISION, 48 bytes, two entries.
+        0x0030_0002, 2,
+        // FILE_ALL_ACCESS for S-1-3-4, OWNER RIGHTS.
+        entry, 0x001F_01FF, 0x0000_0101, 0x0300_0000, 4,
+        // FILE_ALL_ACCESS for S-1-5-18, the system.
+        entry, 0x001F_01FF, 0x0000_0101, 0x0500_0000, 18,
+    ]
 }

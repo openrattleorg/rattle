@@ -31,12 +31,13 @@ use crate::os::windows::dirs::pure::{
 };
 use crate::os::windows::error::{EINVAL, ENOENT, errno_of, fail};
 use crate::os::windows::handle::is_invalid;
+use crate::os::windows::files::pure::{is_private, owner_only};
 use crate::os::windows::paths::{AT_FDCWD, Target, confirm};
 use crate::os::windows::kernel32::{
     CloseHandle, CreateDirectoryW, CreateFileW, GetFileAttributesW, GetLastError, MoveFileExW,
     SetFileInformationByHandle,
 };
-use crate::os::windows::types::{FileBasicInfo as FileBasicInfoRecord, FileDispositionInfo as DispositionRecord, FileDispositionInfoEx as DispositionExRecord, Handle};
+use crate::os::windows::types::{FileBasicInfo as FileBasicInfoRecord, FileDispositionInfo as DispositionRecord, FileDispositionInfoEx as DispositionExRecord, Handle, SecurityAttributes};
 
 /// `FILE_RENAME_INFO.Flags` for ignoring a read-only target (`FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`, 0x40, in the
 /// driver kit's `ntifs.h`, page `windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_rename_information_ex`). The SDK's
@@ -53,7 +54,9 @@ const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 const RENAME_LENGTH_AT: usize = 16;
 const RENAME_NAME_AT: usize = 20;
 
-/// `mkdir(path, mode, size)`. The mode is dropped. Windows makes only the last component: a missing parent is
+/// `mkdir(path, mode, size)`. A mode with no bit for the group and none for others, as 0o700, makes a directory that
+/// only its owner and the system can use, and so is what is made in it without a list of its own (`owner_only` in
+/// `files/pure.rt`). The rest of the mode is dropped. Windows makes only the last component: a missing parent is
 /// `ERROR_PATH_NOT_FOUND`, `ENOENT`, as on Linux; a name that exists (also a file) is `EEXIST`.
 #[partial]
 #[unconfined]
@@ -69,13 +72,20 @@ pub unsafe fn mkdir(path: *const u8, mode: u32, size: usize) -> isize {
 /// Windows as a name, so it is joined and not confirmed, as `mkdirat` is.
 #[partial]
 #[unconfined]
-pub unsafe fn mkdirat(directory: u32, path: *const u8, _mode: u32, size: usize) -> isize {
+pub unsafe fn mkdirat(directory: u32, path: *const u8, mode: u32, size: usize) -> isize {
     let native = match unsafe { target_of(directory, path, size) } {
         Ok(target) => target.name,
         Err(error) => return error,
     };
-    let none: *mut u8 = 0 as *mut u8;
-    if unsafe { CreateDirectoryW(native.as_slice().as_ptr(), none) } == 0 {
+    let mut list = owner_only(true);
+    let mut limit = SecurityAttributes {
+        length: core::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: &mut list as *mut [u32; 17] as *mut u8,
+        inherit: 0,
+    };
+    let limited = &mut limit as *mut SecurityAttributes as *mut u8;
+    let security = if is_private(mode) { limited } else { 0 as *mut u8 };
+    if unsafe { CreateDirectoryW(native.as_slice().as_ptr(), security) } == 0 {
         return fail();
     }
     0

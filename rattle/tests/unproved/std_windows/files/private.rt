@@ -1,0 +1,45 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Makes files and directories with a mode that leaves out everybody but the owner, and some with another mode. The
+//! script that runs this asks Windows for their access lists afterwards: `std` cannot read one. It exits with the
+//! number of the first step that failed, 0 if none, and names it on its output.
+
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+fn write(path: &str, mode: u32, text: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create(true).mode(mode).open(path)?;
+    file.write_all(text.as_bytes())
+}
+
+fn make() -> Result<(), (u8, std::io::Error)> {
+    write("shut", 0o600, "one").map_err(|error| (1, error))?;
+    write("shared", 0o644, "two").map_err(|error| (2, error))?;
+    // It is there already, so it keeps the list that it has.
+    write("shared", 0o600, "six").map_err(|error| (3, error))?;
+    DirBuilder::new().mode(0o700).create("shut-folder").map_err(|error| (4, error))?;
+    DirBuilder::new().mode(0o755).create("shared-folder").map_err(|error| (5, error))?;
+    // An ordinary file, which takes the list of its folder.
+    write("shut-folder/inside", 0o644, "ten").map_err(|error| (6, error))?;
+    // The owner can still open each of them.
+    for (number, path, expected) in [(7, "shut", "one"), (8, "shared", "six"), (9, "shut-folder/inside", "ten")] {
+        let mut text = String::new();
+        File::open(path).and_then(|mut file| file.read_to_string(&mut text)).map_err(|error| (number, error))?;
+        if text != expected {
+            return Err((number, std::io::Error::other("another text than was written")));
+        }
+    }
+    Ok(())
+}
+
+fn main() -> u8 {
+    match make() {
+        Ok(()) => 0,
+        Err((number, error)) => {
+            println!("FAIL step {number}: {error}");
+            number
+        }
+    }
+}
