@@ -208,7 +208,13 @@ fn timed(service: &Arc<Service>, index: usize, incoming: Incoming, deadline: Dea
     if work.is_err() {
         return failed(Code::Unavailable);
     }
-    let outcome = receive.recv_timeout(wait.saturating_sub(waiting.elapsed()));
+    let outcome = loop {
+        let outcome = receive.recv_timeout(wait.saturating_sub(waiting.elapsed()));
+        // The wait can be interrupted before its timeout elapsed.
+        if !matches!(&outcome, Err(RecvTimeoutError::Timeout)) || waiting.elapsed() >= wait {
+            break outcome;
+        }
+    };
     if deadline.left().is_zero() || matches!(&outcome, Err(RecvTimeoutError::Timeout)) {
         return failed(Code::DeadlineExceeded);
     }
