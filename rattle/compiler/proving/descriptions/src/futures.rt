@@ -447,6 +447,15 @@ fn some_members<'a>(
     Ok(record(members))
 }
 
+/// Adds the lifetimes that no function pointer or `dyn` binds.
+fn add_free(regions: &[Region], all: &mut Vec<Region>) {
+    for region in regions {
+        if !matches!(region, Region::OfCode(..)) {
+            all.push(region.clone());
+        }
+    }
+}
+
 impl<'a> Values<'a> {
     pub fn draft_future_type(&mut self, item: ItemRef<'a>, arguments: &Arguments<'a>) -> Draft<'a> {
         let mut regions = arguments.describe_regions();
@@ -616,20 +625,23 @@ impl<'a> Values<'a> {
     }
 
     /// A type's lifetimes, and then those of its variables. As in the statement, the former are here as often as they
-    /// occur, without those that a function pointer or a `dyn` binds.
+    /// occur, without those that a function pointer or a `dyn` binds. Its generic associated types come last.
     fn outliving(&self, whole: &Value<'a>) -> Vec<Region> {
         let (mut regions, mut lives, mut walk) = (Vec::new(), Vec::new(), Preorder::new(whole));
+        let (mut given, mut families) = (Vec::new(), Vec::new());
         while let Some(ty) = walk.next() {
             match ty.as_added() {
                 Node::Type(name) => lives.push(format!("{name}-lives")),
                 Node::Built(HeadRef::Impl(_), _) => {}
                 Node::Built(_, arguments) => {
-                    for region in &arguments.regions {
-                        if !matches!(region, Region::OfCode(..)) {
-                            regions.push(region.clone());
-                        }
-                    }
+                    add_free(&arguments.regions, &mut regions);
                     walk.enter_refs(&arguments.values);
+                }
+                Node::Given(inner, arguments) => {
+                    add_free(&arguments.regions, &mut given);
+                    if let Node::Type(name) = inner.as_added() {
+                        families.push(name.clone());
+                    }
                 }
                 Node::Pointer(_, _, arguments) => walk.enter_refs(&arguments.values),
                 _ => {}
@@ -639,6 +651,14 @@ impl<'a> Values<'a> {
         for life in &self.lives {
             if lives.contains(life) {
                 regions.push(Region::Named(life.clone()));
+            }
+        }
+        regions.append(&mut given);
+        for name in &families {
+            for (family, life) in &self.families {
+                if family == name && *life != Region::Static && !regions.contains(life) {
+                    regions.push(life.clone());
+                }
             }
         }
         regions

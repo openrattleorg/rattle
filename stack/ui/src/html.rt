@@ -67,7 +67,7 @@ pub fn to_markup_keeping_whitespace(html: &str) -> Translation {
 fn translate(html: &str, keep_whitespace: bool) -> Translation {
     let mut reader = Reader { s: html.chars().collect(), at: 0, flags: Vec::new(), open: Vec::new() };
     let roots = reader.children(None);
-    let mut writer = Writer { code: String::new(), flags: reader.flags, keep_whitespace };
+    let mut writer = Writer { code: String::new(), flags: reader.flags };
     for root in &roots {
         match root {
             Html::Text(text) if text.trim().is_empty() => {}
@@ -75,7 +75,7 @@ fn translate(html: &str, keep_whitespace: bool) -> Translation {
             Html::Comment(text) => writer.comment(text, 0),
             Html::Tag(tag) => {
                 let mut tops = Vec::new();
-                writer.top_level(tag, &mut tops);
+                writer.top_level(tag, keep_whitespace, &mut tops);
                 for top in tops {
                     writer.code.push_str("markup!(");
                     writer.code.push_str(&top);
@@ -369,7 +369,11 @@ fn flush(text: &mut String, out: &mut Vec<Html>) {
 struct Writer {
     code: String,
     flags: Vec<Flag>,
-    keep_whitespace: bool,
+}
+
+/// The children to write: with `keep` all of them, otherwise all but the page's indentation.
+fn written(children: &[Html], keep: bool) -> impl Iterator<Item = &Html> {
+    children.iter().filter(move |child| keep || !matches!(child, Html::Text(t) if t.trim().is_empty() && t.contains('\n')))
 }
 
 const KEYWORDS: [&str; 5] = ["type", "for", "loop", "async", "use"];
@@ -385,17 +389,17 @@ fn ident(name: &str) -> String {
 
 impl Writer {
     /// A top-level element; an unknown one is replaced by its elements.
-    fn top_level(&mut self, node: &Tag, tops: &mut Vec<String>) {
+    fn top_level(&mut self, node: &Tag, keep: bool, tops: &mut Vec<String>) {
         if known(tag::ALL, &node.name).is_some() {
             let mut out = String::new();
-            self.element(node, 0, &mut out);
+            self.element(node, 0, keep, &mut out);
             tops.push(out);
             return;
         }
         self.flags.push(Flag::UnknownTag(node.name.clone()));
         for child in &node.children {
             match child {
-                Html::Tag(tag) => self.top_level(tag, tops),
+                Html::Tag(tag) => self.top_level(tag, keep, tops),
                 Html::Text(text) if !text.trim().is_empty() => {
                     self.flags.push(Flag::TextOutsideElement(text.clone()));
                 }
@@ -410,7 +414,9 @@ impl Writer {
         self.code.push_str(&format!("// <!-- {line} -->\n"));
     }
 
-    fn element(&mut self, node: &Tag, depth: usize, out: &mut String) {
+    /// `keep` says whether text that is only indentation is written too; what
+    /// stands inside `pre` and `textarea` always keeps it.
+    fn element(&mut self, node: &Tag, depth: usize, keep: bool, out: &mut String) {
         let name = known(tag::ALL, &node.name).unwrap_or(&node.name);
         out.push_str(&ident(name));
         out.push_str(" {");
@@ -441,12 +447,8 @@ impl Writer {
             out.push(',');
             wrote_attr = true;
         }
-        let keep = self.keep_whitespace || node.name == "pre" || node.name == "textarea";
-        let children: Vec<&Html> = node
-            .children
-            .iter()
-            .filter(|child| keep || !matches!(child, Html::Text(t) if t.trim().is_empty() && t.contains('\n')))
-            .collect();
+        let keep = keep || node.name == "pre" || node.name == "textarea";
+        let children: Vec<&Html> = written(&node.children, keep).collect();
         match children.as_slice() {
             [] => {
                 if wrote_attr {
@@ -460,7 +462,7 @@ impl Writer {
             _ => {
                 out.push('\n');
                 for child in children {
-                    self.child(child, depth + 1, out);
+                    self.child(child, depth + 1, keep, out);
                 }
                 out.push_str(&"    ".repeat(depth));
                 out.push('}');
@@ -468,7 +470,7 @@ impl Writer {
         }
     }
 
-    fn child(&mut self, child: &Html, depth: usize, out: &mut String) {
+    fn child(&mut self, child: &Html, depth: usize, keep: bool, out: &mut String) {
         let indent = "    ".repeat(depth);
         match child {
             Html::Text(text) => out.push_str(&format!("{indent}{text:?}\n")),
@@ -479,13 +481,13 @@ impl Writer {
             Html::Tag(node) if known(tag::ALL, &node.name).is_none() => {
                 self.flags.push(Flag::UnknownTag(node.name.clone()));
                 out.push_str(&format!("{indent}// <{}> is not a known tag; its children follow\n", node.name));
-                for grandchild in &node.children {
-                    self.child(grandchild, depth, out);
+                for grandchild in written(&node.children, keep) {
+                    self.child(grandchild, depth, keep, out);
                 }
             }
             Html::Tag(node) => {
                 out.push_str(&indent);
-                self.element(node, depth, out);
+                self.element(node, depth, keep, out);
                 out.push('\n');
             }
         }

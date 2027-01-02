@@ -30,7 +30,8 @@ def destructors_end(walk):
 
 
 def relies_on_it(known):
-    """Whether the pass drops the test after a destructor that it doesn't know."""
+    """Whether the pass drops the test after a destructor that it doesn't know. An arm in a comment does nothing."""
+    known = re.sub(r"//[^\n]*", "", known)
     return bool(re.search(r"None if \*of == self\.names\.drop => return \(Effect::Keeps, None\)", known))
 
 
@@ -55,6 +56,11 @@ class Twins(unittest.TestCase):
         # With only the second, a panic that leaves a destructor would be lost and the program would go on.
         self.assertTrue(relies_on_it(PASS.read_text(encoding="utf-8")), f"{PASS.name} reads otherwise now: update this test")
         self.assertTrue(destructors_end(WALK.read_text(encoding="utf-8")), f"{PASS.name} takes it that none leaves one")
+
+    def test_an_arm_that_is_commented_out_is_none(self):
+        arm = "None if *of == self.names.drop => return (Effect::Keeps, None),"
+        self.assertTrue(relies_on_it(arm))
+        self.assertFalse(relies_on_it(f"// {arm}"))
 
     def test_a_destructor_that_returns_with_a_panic_is_seen(self):
         walk = (

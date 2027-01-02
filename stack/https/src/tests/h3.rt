@@ -365,10 +365,22 @@ fn curl_gets_http_3_from_the_same_routes() {
 #[test]
 fn a_client_gets_the_answers_that_it_would_get_over_http_2() {
     let Some(pki) = pki() else { return };
-    let running = serve_h3(&pki, bounds(), some_routes());
+    let trailer_calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&trailer_calls);
+    let router = some_routes().route("GET", "/trailers", Box::new(move |_: &Call| {
+        let observed = Arc::clone(&observed);
+        Response::text(200, "hi").with_trailers(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            vec![("Grpc-Status".into(), "0".into())]
+        })
+    }) as Handler);
+    let running = serve_h3(&pki, bounds(), router);
     let mut it = Client::connected(&running);
     let hi = it.get("/hi");
     assert_eq!((hi.0, field(&hi, "content-length"), &hi.2[..]), (200, Some("2"), &b"hi"[..]));
+    let trailers = it.get("/trailers");
+    assert_eq!((trailers.0, field(&trailers, "grpc-status"), &trailers.2[..]), (200, None, &b"hi"[..]));
+    assert_eq!(trailer_calls.load(Ordering::SeqCst), 0);
     let port = it.socket.local_addr().unwrap().port().to_string();
     assert_eq!(it.get("/who").2, port.as_bytes());
     let stream = it.ask("HEAD", "/hi", b"");

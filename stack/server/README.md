@@ -15,7 +15,7 @@ serve(std::net::TcpListener::bind("127.0.0.1:8080")?, router)?;
 
 A handler gets a `Call`: the parsed `request`, the route's decoded `params`, the whole `body`, and `peer`, the client's address (`None` through `handle` on a stream that is not a socket). Behind a proxy `peer` is the proxy; read the client from a header the proxy sets only when you trust it.
 
-**A handler must return an error, not panic.** Where this page says what happens when a handler or a streamed piece panics, it holds only once a panic can be caught. Rattle does not unwind: [a panic aborts](../../rattle/docs/REFERENCE.md#a-panic-aborts), so one request whose handler panics ends the whole server. Answer with a status such as 500 instead, let a streamed piece return its error, and use no `unwrap`, `expect`, `assert!` or indexing on what a request sent. How a server should outlive a panic under Rattle is not decided: [#1162](https://github.com/openrattleorg/rattle/issues/1162).
+**A handler must return an error, not panic.** Where this page says what happens when a handler or a streamed piece panics, it holds only in a program built with `--panic unwind` ([RFC 2080](../../rfcs/2080-unwinding.md)), as the tests here are; [`cargo rattle run`](../cargo-rattle/README.md#start-a-program) takes that option too. By default [a panic aborts](../../rattle/docs/REFERENCE.md#a-panic-aborts), so one request whose handler panics ends the whole server. A panic that leaves a destructor, an `async` body, an `extern "C"` function or a `finally`, a full stack or heap, and `panic!` or `assert!` in a crate that is not [unconfined](../../rattle/docs/REFERENCE.md#contracts) end it either way, and so can one in a closure that the handler itself gives to `catch_unwind` or `std::thread::spawn` ([the reference](../../rattle/docs/REFERENCE.md#a-crate) says which). Answer with a status such as 500 instead, let a streamed piece return its error, and use no `unwrap`, `expect`, `assert!` or indexing on what a request sent.
 
 | Case | Answer |
 |---|---|
@@ -23,7 +23,7 @@ A handler gets a `Call`: the parsed `request`, the route's decoded `params`, the
 | Malformed chunked body / chunk lines or trailers too long / `Content-Length` and `Transfer-Encoding` together | 400 / 431 / 400 |
 | Body over 1 MiB | 413, sent before the body is read (a chunked body, as soon as its sizes pass the limit) |
 | Unknown path / known path, other method | 404 / 405 with `Allow` |
-| Handler panics | 500, and the server keeps serving (once a panic can be caught; today it ends the program) |
+| Handler panics | 500, and the server keeps serving (built with `--panic unwind`; by default it ends the program) |
 | Handler built with `fallible` returns `Err(Failure)` | 500, the connection stays open, and the server keeps serving |
 | More than 256 connections open that are not switched (see "Switching protocols") | 503 straight away |
 | The system has no file descriptor, memory or thread for one more connection | `accept` is tried again after a short wait, and a connection that gets no thread is answered 503; the server keeps serving. Only `ACCEPT_FAILURES` (600) failed accepts in a row, about a minute, end `serve`, with the last error |
@@ -58,7 +58,9 @@ The same port speaks HTTP/2 with prior knowledge ([RFC 9113 section 3.3](https:/
 | Idle for `TIMEOUT` with no request in progress (PING does not count) | `GOAWAY` `NO_ERROR`, then closed |
 | Request not complete `TIMEOUT` after its first frame | `RST_STREAM` `CANCEL` |
 
-Limits of this first slice: no `Upgrade: h2c` (RFC 9113 removed it), no server push (the connection tells the client `ENABLE_PUSH` 0), no priorities (ignored, as RFC 9113 deprecates them), no cap on the number of requests one connection carries (HTTP/1.1 has `MAX_REQUESTS`), `Response::until_close` is sent as any streamed body, trailers of a request are dropped and a response has none. A connection counts as one of `MAX_CONNECTIONS`, however many streams it has, and may hold up to `MAX_STREAMS` request bodies of 1 MiB at once.
+HTTP/2 sends the fields from `Response::with_trailers` in a final HEADERS frame after the body, even when the body is empty or the client's windows have no credit. Invalid fields reset the stream. HTTP/1.1, HTTP/3 and `HEAD` responses skip the callback and its fields.
+
+Limits of this first slice: no `Upgrade: h2c` (RFC 9113 removed it), no server push (the connection tells the client `ENABLE_PUSH` 0), no priorities (ignored, as RFC 9113 deprecates them), no cap on the number of requests one connection carries (HTTP/1.1 has `MAX_REQUESTS`), `Response::until_close` is sent as any streamed body, and trailers of a request are dropped. A connection counts as one of `MAX_CONNECTIONS`, however many streams it has, and may hold up to `MAX_STREAMS` request bodies of 1 MiB at once.
 
 ## WebSockets over HTTP/2
 

@@ -158,6 +158,12 @@ impl PublicKey {
         Ok(PublicKey { n, byte_len: modulus.len(), bits, e, n0 })
     }
 
+    /// The big-endian modulus and exponent, as [`PublicKey::from_components`] takes them.
+    pub fn components(&self) -> (Vec<u8>, Vec<u8>) {
+        let exponent = self.e.to_be_bytes().into_iter().skip_while(|&b| b == 0).collect();
+        (limbs_to_be(&self.n, self.byte_len), exponent)
+    }
+
     /// The size of the modulus in bits.
     pub fn bits(&self) -> usize {
         self.bits
@@ -699,6 +705,11 @@ mod tests {
         padded.extend(modulus(2048));
         assert_eq!(PublicKey::from_components(&padded, &[1, 0, 1]), Err(Error::InvalidKey));
         assert_eq!(PublicKey::from_components(&[], &[1, 0, 1]), Err(Error::InvalidKey));
+        // An accepted key gives back what it was made of, also when the modulus does not fill its last limb.
+        for (bits, exponent) in [(2048, &[1u8, 0, 1][..]), (2049, &[3]), (4095, &[0x80, 0, 0, 1])] {
+            let key = PublicKey::from_components(&modulus(bits), exponent).unwrap();
+            assert_eq!(key.components(), (modulus(bits), exponent.to_vec()), "{bits}");
+        }
         // Exponents: odd, 3 to 2^32 - 1, no leading zero byte.
         let m = modulus(2048);
         let e = |bytes: &[u8]| PublicKey::from_components(&m, bytes).is_ok();

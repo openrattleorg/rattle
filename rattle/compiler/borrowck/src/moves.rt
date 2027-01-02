@@ -403,6 +403,8 @@ impl Moves {
         }
     }
 
+    /// Does what a note asks of this walk: an ended variable is checked and forgotten, and a reservation or an
+    /// array that is indexed is checked. Other notes ask nothing.
     fn note(&mut self, context: &Context<'_>, targets: &mut Vec<Join>, note: Note)
         requires ready { IsFor (body_of context.now) self.old }
         requires given {
@@ -441,6 +443,8 @@ impl Moves {
 
     // Uses
 
+    /// Checks each operand in order, as `operand` does, so a later one can't use a variable that an earlier one
+    /// moved.
     fn operands(&mut self, function: Ranged<'_>, operands: &[Operand])
         requires ready { IsFor (read function) self.old }
         requires given { All (OperandIn (read function)) operands.now }
@@ -451,6 +455,7 @@ impl Moves {
         }
     }
 
+    /// A copy needs the whole value to be there. A move also needs it not to be pinned, and leaves it moved.
     #[inline(always)]
     fn operand(&mut self, function: Ranged<'_>, operand: Operand)
         requires ready { IsFor (read function) self.old }
@@ -470,6 +475,8 @@ impl Moves {
         }
     }
 
+    /// Checks that `place` is in none of the `forbidden` states. Then marks it and its parts as moved, if it has
+    /// slots.
     fn move_out(&mut self, context: &Context<'_>, place: Place, forbidden: u8)
         requires ready { IsFor (body_of context.now) self.old }
         requires place { HasPlace (body_of context.now) place }
@@ -479,6 +486,8 @@ impl Moves {
         self.set_all(self.slots_of(place), MOVED | self.watch.mark_at(self.point));
     }
 
+    /// Checks that `place` has a value. Then marks it and its parts as pinned, if its variable is declared as pinned
+    /// and it has slots.
     fn pin(&mut self, context: &Context<'_>, place: Place)
         requires ready { IsFor (body_of context.now) self.old }
         requires place { HasPlace (body_of context.now) place }
@@ -495,6 +504,8 @@ impl Moves {
         }
     }
 
+    /// A drop of `place`. Without a drop flag, the way to it is checked. If it is tracked and may be full, it
+    /// becomes moved, and a flagged drop is then noted in `may_drop`.
     fn drop_place(&mut self, context: &Context<'_>, place: Place)
         requires ready { IsFor (body_of context.now) self.old }
         requires place { HasPlace (body_of context.now) place }
@@ -517,6 +528,8 @@ impl Moves {
         }
     }
 
+    /// A write to `place`. Its parent has to be there, and a variable that isn't mutable can't be assigned again.
+    /// What has to be consumed in it must be gone, and it becomes full.
     #[inline]
     fn write(&mut self, context: &Context<'_>, place: Place)
         requires ready { IsFor (body_of context.now) self.old }
@@ -581,6 +594,8 @@ impl Moves {
 
     // Checks
 
+    /// Reports a use of `place` if it may be in a `forbidden` state. A place with slots is checked with its parts.
+    /// Any other is checked through the nearest place above it that has slots.
     fn check(&mut self, context: &Context<'_>, place: Place, forbidden: u8)
         requires ready { IsFor (body_of context.now) self.old }
         requires place { HasPlace (body_of context.now) place }
@@ -656,6 +671,7 @@ impl Moves {
         }
     }
 
+    /// The first place of these slots that may be full and has to be consumed.
     #[inline]
     fn unconsumed_in(&self, slots: Slots) -> Option<Place>
         requires state { slots.end ≤ length self.now.state }
@@ -673,6 +689,8 @@ impl Moves {
         None
     }
 
+    /// Reports one variable, if any, that may still hold a value that has to be consumed, in the slots from `first`
+    /// on.
     fn check_consumed_from(&mut self, function: Ranged<'_>, first: usize)
         requires { IsFor (read function) self.old }
         ensures { Keeps self.old self.new }
@@ -682,6 +700,8 @@ impl Moves {
         }
     }
 
+    /// The declaration of the variable that owns the last slot, from `first` on, that may be full and has to be
+    /// consumed. `None` if there is none.
     #[inline]
     fn unconsumed_from(&self, first: usize) -> Option<Span> {
         for &(slot, variable) in self.consumed.iter().rev() {
@@ -694,6 +714,8 @@ impl Moves {
         None
     }
 
+    /// Reports the error for a use of `place` in the states `found`. A move counts before a missing value, and that
+    /// before a pin. It also tells `watch`.
     #[cold]
     fn report_use(&mut self, function: Ranged<'_>, place: Place, found: u8)
         requires { HasPoint (read function) self.old.point × HasPlace (read function) place }
@@ -734,6 +756,7 @@ impl Moves {
 
     // States
 
+    /// The states that the slot's place may be in, as bits like `FULL` and `MOVED`.
     #[inline(always)]
     fn get(&self, slot: u32) -> u8
         requires { slot < length self.now.state }
@@ -741,6 +764,7 @@ impl Moves {
         self.state[slot as usize]
     }
 
+    /// Replaces the slot's state bits.
     #[inline(always)]
     fn set(&mut self, slot: u32, state: u8)
         requires { slot < length self.old.state }
@@ -749,6 +773,7 @@ impl Moves {
         self.state[slot as usize] = state;
     }
 
+    /// Gives each of these slots the same state bits.
     #[inline(always)]
     fn set_all(&mut self, slots: Slots, state: u8)
         requires { slots.end ≤ length self.old.state }

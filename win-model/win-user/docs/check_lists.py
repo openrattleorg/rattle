@@ -40,6 +40,7 @@ NOT_COVERED = {
     "TlsGetValue": "thread-local storage; the model has no TLS",
     "TlsSetValue": "thread-local storage; the model has no TLS",
     "WSADuplicateSocketW": "describes a socket for a second WSASocketW to open; the model does not tie the two calls",
+    "VirtualQuery": "asks about the page after a range, which may be another's; the model speaks only of the program's own regions",
 }
 
 

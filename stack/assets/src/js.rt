@@ -9,10 +9,11 @@
 //! The tokens are those of ECMA-262 section 12. Where a `/` starts a regular
 //! expression or divides depends on the grammar around it; this reads it from
 //! the token before, and where that does not settle it (after `}`, after a
-//! word that is a keyword only in some places, after `++` or `--`), it gives
-//! up and the script is left as it is. So does a script with an HTML-like
-//! comment (`<!--`, `-->`) or a string or template that never ends. A script
-//! is never changed unless every token is known.
+//! word that is a keyword only in some places, after `++` or `--`, on the line
+//! after a name or a string), it gives up and the script is left as it is.
+//! So does a script with an HTML-like comment (`<!--`, `-->`) or a string or
+//! template that never ends. A script is never changed unless every token is
+//! known.
 //!
 //! Pure: bytes in, bytes out.
 
@@ -62,17 +63,26 @@ fn word_part(b: u8) -> bool {
     word_start(b) || b.is_ascii_digit()
 }
 
-/// Whitespace other than line ends: tab, VT, FF, space, and the non-ASCII
-/// spaces NBSP (C2 A0) and BOM (EF BB BF). Any other non-ASCII byte is taken
-/// for part of a name, so another kind of space stays where it is, with the
-/// token beside it.
+/// How many bytes of whitespace other than a line end are at `i`: tab, VT,
+/// FF, space, NBSP, BOM, or another space of Unicode (category Zs, ECMA-262
+/// section 12.2). Any other non-ASCII byte is taken for part of a name.
 fn blank(s: &[u8], i: usize) -> usize {
-    match s[i] {
-        b'\t' | 0x0b | 0x0c | b' ' => 1,
-        0xc2 if s.get(i + 1) == Some(&0xa0) => 2,
-        0xef if s[i..].starts_with(b"\xef\xbb\xbf") => 3,
+    match &s[i..] {
+        [b'\t' | 0x0b | 0x0c | b' ', ..] => 1,
+        [0xc2, 0xa0, ..] => 2,
+        // U+FEFF, U+1680, U+2000 to U+200A, U+202F, U+205F and U+3000.
+        [0xef, 0xbb, 0xbf, ..]
+        | [0xe1, 0x9a, 0x80, ..]
+        | [0xe2, 0x80, 0x80..=0x8a | 0xaf, ..]
+        | [0xe2, 0x81, 0x9f, ..]
+        | [0xe3, 0x80, 0x80, ..] => 3,
         _ => 0,
     }
+}
+
+/// Whether the byte at `i` goes on with a name.
+fn in_word(s: &[u8], i: usize) -> bool {
+    i < s.len() && word_part(s[i]) && blank(s, i) == 0 && !line_end(s, i)
 }
 
 /// The punctuators of ECMA-262 section 12.8 but `/` and `/=`, which depend on
@@ -130,7 +140,8 @@ impl Reader<'_> {
     }
 
     /// Whether a `/` here starts a regular expression, or `Unsure`.
-    fn regex_here(&self) -> Result<bool, Unsure> {
+    /// `newline` is whether a line ends before it.
+    fn regex_here(&self, newline: bool) -> Result<bool, Unsure> {
         let Some(last) = self.last() else { return Ok(true) };
         let text = self.text(last);
         // A property's name (`a.return`) is a value, whatever word it is.
@@ -142,6 +153,9 @@ impl Reader<'_> {
             Kind::Word if property => Ok(false),
             Kind::Word if BEFORE_EXPRESSION.contains(&text) => Ok(true),
             Kind::Word if UNSURE_WORDS.contains(&text) => Err(Unsure),
+            // The end of the line may end a statement here, as after `var x`,
+            // `break label` or `import "x"`, or not, as after `y = x`.
+            Kind::Word | Kind::Str if newline => Err(Unsure),
             Kind::Word | Kind::Number | Kind::Str | Kind::Regex => Ok(false),
             // A template piece that ends with `${` is followed by an
             // expression; one that ends the template is a value.
@@ -202,7 +216,7 @@ impl Reader<'_> {
 
     fn word(&self, mut j: usize) -> Result<usize, Unsure> {
         let s = self.s;
-        while j < s.len() && word_part(s[j]) {
+        while in_word(s, j) {
             if s[j] == b'\\' {
                 // `\uXXXX` or `\u{X...}`.
                 if s.get(j + 1) != Some(&b'u') {
@@ -307,7 +321,7 @@ impl Reader<'_> {
             }
         }
         k += 1;
-        while k < s.len() && word_part(s[k]) {
+        while in_word(s, k) {
             k += 1;
         }
         Ok(k)
@@ -328,7 +342,7 @@ impl Reader<'_> {
                 return Ok((self.tokens, self.gaps));
             };
             if word_start(b) || (b == b'#' && s.get(j + 1).is_some_and(|&c| word_start(c))) {
-                let end = self.word(if b == b'\\' { j } else { j + 1 })?;
+                let end = self.word(if b == b'#' { j + 1 } else { j })?;
                 self.push(Kind::Word, end, gap);
             } else if b.is_ascii_digit() || (b == b'.' && s.get(j + 1).is_some_and(u8::is_ascii_digit)) {
                 let end = self.number(j);
@@ -350,7 +364,7 @@ impl Reader<'_> {
                 }
                 self.push(Kind::Template, end, gap);
             } else if b == b'/' {
-                if self.regex_here()? {
+                if self.regex_here(gap.newline)? {
                     let end = self.regex(j)?;
                     self.push(Kind::Regex, end, gap);
                 } else {
@@ -417,7 +431,8 @@ fn needs_space(script: &[u8], before: &Token, after: &Token) -> bool {
         return false;
     };
     let pair = [last, first];
-    (word_part(last) && word_part(first))
+    // A name can end with the `}` of an escape, a number with a point.
+    (matches!(before.kind, Kind::Word | Kind::Number | Kind::Regex) && word_part(first))
         || (before.kind == Kind::Number && first == b'.')
         || matches!(&pair, b"//" | b"/*" | b"<!" | b"->" | b"?.")
         || (before.kind == Kind::Punct

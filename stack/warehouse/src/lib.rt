@@ -1,0 +1,93 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A data warehouse from a server: load rows in batches, and page through a query's answer. BigQuery, Amazon Redshift
+//! and Snowflake.
+//!
+//! `client` sends the requests with a short-lived access token, `query` runs a statement and reads its answer page by
+//! page, `load` sends rows and says which were refused, and `value` is what a cell or a parameter holds. These are for
+//! BigQuery. `redshift` does the same for Amazon Redshift, and `snowflake` for Snowflake.
+//!
+//! What it keeps, tested in `tests.rt`:
+//!
+//! - a value never becomes a part of the SQL: it goes beside it, with a name and a type;
+//! - an answer that ends early, repeats a page or has more rows than it says is an error, not a short answer;
+//! - one bad row does not stop the good ones, and is named by its place in what the caller gave;
+//! - a load that stops says which rows are settled and how many may or may not have arrived;
+//! - no error holds a token, a value or a row, and a token goes out over TLS or to this machine only.
+
+pub mod client;
+pub mod load;
+pub mod query;
+pub mod redshift;
+pub mod snowflake;
+pub mod value;
+
+pub use crate::client::Warehouse;
+pub use load::{Loaded, Problem, Refused, Row, Stopped};
+pub use query::{Answer, Query};
+pub use value::{Column, Type, Value};
+
+use std::fmt;
+
+/// Why something was not done. No text in it is or holds a token, a value or a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The address, or the name of a project, location, dataset or table, is not one that is used here. Says why.
+    BadName(&'static str),
+    /// A parameter cannot go beside the SQL. Says why. Nothing was sent.
+    BadParameter(&'static str),
+    /// No access token could be had.
+    NoToken(google_storage::Error),
+    /// The service refused the token, and a new one too.
+    TokenRefused,
+    /// The account may not do this.
+    Forbidden,
+    /// There is no such project, dataset, table or job.
+    NotFound,
+    /// Any other refusal: its status, and the reason in one word if there is one, such as `invalidQuery`. For 429 and
+    /// from 500 on, the same request may work after a while.
+    Service(u16, String),
+    /// The statement ran and failed, or was stopped, and changed nothing, unless it is a block or a procedure that did a
+    /// part of its work before. This is the service's name for it, under which it keeps the reason: that may hold
+    /// values, and is left out here.
+    Failed(String),
+    /// A whole number of 2^53 or more, which arrived as a JSON number: read as one, it may have lost its last digits.
+    /// Have it sent as text: `CAST(id AS VARCHAR)`. From Snowflake, a whole number beyond `i64`, or a time with digits
+    /// below a microsecond.
+    Inexact,
+    /// The query was still running when its time was over. It runs on in the warehouse.
+    StillRunning,
+    /// The pages do not add up to the number of rows that the answer has.
+    Incomplete,
+    /// No answer, or not one that can be read. Whether a statement ran is not known.
+    Connection(::client::Error),
+    /// The answer is not what the service sends. Whether a statement ran is not known.
+    Unreadable,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::BadName(why) | Error::BadParameter(why) => f.write_str(why),
+            Error::NoToken(why) => write!(f, "{why}"),
+            Error::TokenRefused => f.write_str("the service refused the access token"),
+            Error::Forbidden => f.write_str("the account may not do this"),
+            Error::NotFound => f.write_str("no such project, dataset, table or job"),
+            Error::Service(status, reason) => write!(f, "the service answered {status} {reason}"),
+            Error::Failed(id) => write!(f, "the statement {id} failed"),
+            Error::Inexact => f.write_str("a number or a time has more digits than fit here"),
+            Error::StillRunning => f.write_str("the query was still running when its time was over"),
+            Error::Incomplete => f.write_str("the pages do not have as many rows as the answer"),
+            Error::Connection(error) => write!(f, "no answer: {error:?}"),
+            Error::Unreadable => f.write_str("the answer cannot be read"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests;

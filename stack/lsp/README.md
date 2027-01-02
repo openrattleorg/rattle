@@ -33,6 +33,17 @@ lsp -- rattle mir src/lib.rt --crate-name hello --output {out} --interface /path
 - It runs in a copy of the workspace that has the editor's text of each open
   file, so nothing has to be saved. All other files are links, so the copy is
   cheap, but a command that writes to one of them writes to your workspace.
+- In a folder with a `Rattle.json`, the `src` of each crate is a real copy and
+  `target` is a new folder with only the packages that were downloaded, as
+  `cargo rattle check` asks for. So each check starts anew, and your `target`
+  stays as it is. A package at a path outside the workspace, as in
+  `../dep`, isn't in the copy, so that check fails: run it in a terminal.
+  Nor is a source behind a link that leads out of its `src`, also to another
+  folder of the package: it is a link out of the copy, and `cargo rattle check`
+  refuses it.
+  If there are more than 5,000 files, 64 MiB or 128 folders in each other to
+  copy, all but the open files are links, and the log says so: `cargo rattle
+  check` then refuses them.
 - `{out}` is a file that is thrown away with the copy.
 - It reads what the compiler prints: `error: MESSAGE` or
   `error[CODE]: MESSAGE`, then ` --> FILE:LINE:COLUMN`.

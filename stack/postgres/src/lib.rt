@@ -645,13 +645,7 @@ impl Connection {
         wire.write(&startup, deadline)?;
         let mut notifications = notify::Queue::new(options.max_notifications, options.max_notification_bytes);
         let tx = loop {
-            let message = match wire.read_message(deadline)? {
-                Backend::Notification { pid, channel, payload } => {
-                    notifications.push(Notification { pid, channel, payload })?;
-                    continue;
-                }
-                message => message,
-            };
+            let Some(message) = notifications.keep(wire.read_message(deadline)?)? else { continue };
             match login.on_message(message)? {
                 Step::Send(bytes) => wire.write(&bytes, deadline)?,
                 Step::Continue => {}
@@ -927,17 +921,13 @@ impl Connection {
                 Err(Error::Timeout) if skipping.is_none() => return Ok(None),
                 Err(e) => return Err(e),
             };
-            match message {
-                Backend::Notification { pid, channel, payload } => {
-                    self.notifications.push(Notification { pid, channel, payload })?;
-                    if skipping.is_some() {
-                        continue;
-                    }
-                    if let Some(notification) = self.notifications.pop() {
-                        return Ok(Some(notification));
-                    }
-                    return Err(Error::Protocol("the notification queue is empty"));
+            let Some(message) = self.notifications.keep(message)? else {
+                if skipping.is_some() {
+                    continue;
                 }
+                return Ok(self.notifications.pop());
+            };
+            match message {
                 Backend::Notice(_) | Backend::ParameterStatus { .. } | Backend::NegotiateProtocolVersion => {}
                 Backend::ReadyForQuery(status) => {
                     self.tx = status;
@@ -955,6 +945,16 @@ impl Connection {
                     skipping = Some(e);
                 }
                 _ => return Err(Error::Protocol("a message that does not belong while waiting for a notification")),
+            }
+        }
+    }
+
+    /// The next message of an answer. Notifications may arrive in the middle
+    /// of any answer; they are queued on the way and never returned.
+    pub(crate) fn next_message(&mut self, deadline: Instant) -> Result<Backend, Error> {
+        loop {
+            if let Some(message) = self.notifications.keep(self.wire.read_message(deadline)?)? {
+                return Ok(message);
             }
         }
     }
@@ -1018,7 +1018,7 @@ impl Connection {
         self.wire.write(bytes, deadline)?;
         let mut cancelled = false;
         loop {
-            let message = match self.wire.read_message(deadline) {
+            let message = match self.next_message(deadline) {
                 Err(Error::Timeout) if cancel_on_timeout && !cancelled && !self.options.cancel_timeout.is_zero() => {
                     cancelled = true;
                     deadline = Instant::now().checked_add(self.options.cancel_timeout).ok_or(Error::Timeout)?;
@@ -1027,10 +1027,6 @@ impl Connection {
                     continue;
                 }
                 Err(e) => return Err(e),
-                Ok(Backend::Notification { pid, channel, payload }) => {
-                    self.notifications.push(Notification { pid, channel, payload })?;
-                    continue;
-                }
                 Ok(message) => message,
             };
             match exchange.on_message(message)? {

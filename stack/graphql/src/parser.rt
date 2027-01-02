@@ -1,13 +1,16 @@
 // Copyright 2027 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
+mod schema;
+
 use crate::lexer::{Kind, Lexer, Token};
+use crate::schema::SchemaDocument;
 use crate::{
     Argument, Definition, Directive, Document, Error, ErrorKind, Field, Fragment, Operation,
     OperationKind, Selection, Type, Value, Variable, MAX_DEPTH,
 };
 
-/// One-token lookahead for a complete executable document.
+/// One-token lookahead shared by the two GraphQL document grammars.
 struct Parser<'a> {
     lexer: Lexer<'a>,
     token: Token<'a>,
@@ -15,17 +18,27 @@ struct Parser<'a> {
 
 /// Reads the nonempty list of definitions through the end of the source.
 pub(super) fn parse(source: &str) -> Result<Document<'_>, Error> {
-    let mut lexer = Lexer::new(source);
-    let token = lexer.next()?;
-    let mut parser = Parser { lexer, token };
-    let mut definitions = vec![parser.definition()?];
-    while !matches!(parser.token.kind, Kind::End) {
-        definitions.push(parser.definition()?);
-    }
-    Ok(Document { definitions })
+    Ok(Document { definitions: Parser::document(source, Parser::definition)? })
+}
+
+/// Reads type-system definitions through the end of the source.
+pub(super) fn parse_schema(source: &str) -> Result<SchemaDocument<'_>, Error> {
+    Ok(SchemaDocument { definitions: Parser::document(source, Parser::schema_definition)? })
 }
 
 impl<'a> Parser<'a> {
+    /// Parses one or more definitions with the same lexer.
+    fn document<T>(source: &'a str, definition: fn(&mut Self) -> Result<T, Error>) -> Result<Vec<T>, Error> {
+        let mut lexer = Lexer::new(source);
+        let token = lexer.next()?;
+        let mut parser = Self { lexer, token };
+        let mut definitions = vec![definition(&mut parser)?];
+        while !matches!(parser.token.kind, Kind::End) {
+            definitions.push(definition(&mut parser)?);
+        }
+        Ok(definitions)
+    }
+
     /// Returns the current token and reads its successor.
     fn take(&mut self) -> Result<Kind<'a>, Error> {
         let next = self.lexer.next()?;
@@ -87,6 +100,16 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Recognizes the operation kind shared by executable and schema documents.
+    fn operation_kind(&self) -> Option<OperationKind> {
+        match self.token.kind {
+            Kind::Name("query") => Some(OperationKind::Query),
+            Kind::Name("mutation") => Some(OperationKind::Mutation),
+            Kind::Name("subscription") => Some(OperationKind::Subscription),
+            _ => None,
+        }
+    }
+
     /// Parses an operation (including shorthand) or named fragment.
     fn definition(&mut self) -> Result<Definition<'a>, Error> {
         if self.at(b'{') {
@@ -118,12 +141,7 @@ impl<'a> Parser<'a> {
                 selections: self.selections(1)?,
             }));
         }
-        let kind = match self.token.kind {
-            Kind::Name("query") => OperationKind::Query,
-            Kind::Name("mutation") => OperationKind::Mutation,
-            Kind::Name("subscription") => OperationKind::Subscription,
-            _ => return Err(self.expected("an executable definition")),
-        };
+        let kind = self.operation_kind().ok_or_else(|| self.expected("an executable definition"))?;
         self.take()?;
         let name = if matches!(self.token.kind, Kind::Name(_)) { Some(self.name()?) } else { None };
         Ok(Definition::Operation(Operation {

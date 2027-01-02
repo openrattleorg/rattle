@@ -1,0 +1,169 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rounds on the planes are the rounds of the standard on each of the four states, when the round keys are the ones of the
+-- standard in every slot.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.aes.crate.proofs.Mix use pmc-block
+from Rattle.aes.crate.proofs.Round use cps-len, psub-block, pxk-block, pxk-len
+from Rattle.aes.crate.proofs.Shift use psr-block, psr-len
+from Rattle.aes.crate.proofs.Mix use pmc-len
+from Rattle.aes.crate.proofs.Blocks use block-get, block-len, ext16, unslice-len
+from Rattle.aes.specs use keyed, keyof, words_of, pcipher, pget, pmc, prounds, psr, psub, pxk, sbox_planes, unslice
+from Rattle.gcm.specs use aes_encrypt, block, ecb, full_rounds, mix_columns, round_key, rounds_of, shift_rows, sub_bytes, xor_bytes
+from native.Bool use ltb
+from native.List use ext_get_or, get_or, get_or-append, get_or-append_right, length, length-append, length-take_of_le
+from std.Bool use false, true
+from std.List use ◌++◌
+from Prim.Native.Nat use ◌%◌, ◌/◌
+from std.List use List
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub len-pmc : (q : List ℕ) → length (pmc q) ≡ length q
+len-pmc q = pmc-len q 8
+
+pub len-psr : (q : List ℕ) → length (psr q) ≡ length q
+len-psr q = psr-len q 8
+
+pub len-psub : (q : List ℕ) → length (psub (2 ^ 64 - 1) q) ≡ length q
+len-psub q =
+    cps-len (sbox_planes (2 ^ 64 - 1) (get_or q 7 0) (get_or q 6 0) (get_or q 5 0) (get_or q 4 0) (get_or q 3 0) (get_or q 2 0) (get_or q 1 0) (get_or q 0 0)) q 8
+
+pub len-pxk : (q k : List ℕ) → length (pxk q k) ≡ length q
+len-pxk q k = pxk-len q k 8
+
+-- Rounds 1 to n of the planes: 8 words, and each state is the state after n rounds of the standard.
+pub prounds-block : (rks : List (List ℕ)) (q : List ℕ) (words : List ℕ) (b n : ℕ) → length q ≡ 8 → b < 4
+    → ((r : ℕ) → 1 ≤ r → r ≤ n → length (pget rks r) ≡ 8)
+    → ((r : ℕ) → 1 ≤ r → r ≤ n → block (unslice (pget rks r)) b ≡ round_key words r)
+    → (length (prounds rks q n) ≡ 8) × (block (unslice (prounds rks q n)) b ≡ full_rounds words (block (unslice q) b) n)
+prounds-block rks q words b zero hq hb hl hk = (hq, refl)
+prounds-block rks q words b (suc n) hq hb hl hk =
+    let ih = prounds-block rks q words b n hq hb (λ r h1 h2. hl r h1 (grind_qf only (h2))) (λ r h1 h2. hk r h1 (grind_qf only (h2))) in
+    let p : List ℕ = prounds rks q n in
+    let l1 : length (psub (2 ^ 64 - 1) p) ≡ 8 = len-psub p ∙ ih.0 in
+    let l2 : length (psr (psub (2 ^ 64 - 1) p)) ≡ 8 = len-psr (psub (2 ^ 64 - 1) p) ∙ l1 in
+    let l3 : length (pmc (psr (psub (2 ^ 64 - 1) p))) ≡ 8 = len-pmc (psr (psub (2 ^ 64 - 1) p)) ∙ l2 in
+    let en : suc n ≡ n + 1 = omega in
+    let k : List ℕ = pget rks (suc n) in
+    let lk : length k ≡ 8 = hl (suc n) omega omega in
+    (len-pxk (pmc (psr (psub (2 ^ 64 - 1) p))) k ∙ l3,
+     pxk-block (pmc (psr (psub (2 ^ 64 - 1) p))) k b l3 lk hb
+     ∙ ap₂ xor_bytes
+         (pmc-block (psr (psub (2 ^ 64 - 1) p)) b l2 hb
+          ∙ ap mix_columns (psr-block (psub (2 ^ 64 - 1) p) b l1 hb
+              ∙ ap shift_rows (psub-block p b ih.0 hb ∙ ap sub_bytes ih.1)))
+         (hk (suc n) omega omega ∙ ap (round_key words) en))
+
+-- The whole cipher on the planes: each state ends as `Cipher` of the standard says, with round keys `words`.
+pub pcipher-block : (rks : List (List ℕ)) (q : List ℕ) (words : List ℕ) (b rounds : ℕ) → length q ≡ 8 → b < 4 → 1 ≤ rounds
+    → ((r : ℕ) → r ≤ rounds → length (pget rks r) ≡ 8)
+    → ((r : ℕ) → r ≤ rounds → block (unslice (pget rks r)) b ≡ round_key words r)
+    → block (unslice (pcipher rounds rks q)) b
+      ≡ xor_bytes (shift_rows (sub_bytes (full_rounds words (xor_bytes (block (unslice q) b) (round_key words 0)) (rounds - 1)))) (round_key words rounds)
+pcipher-block rks q words b rounds hq hb hr hl hk =
+    let k0 : List ℕ = pget rks 0 in
+    let q1 : List ℕ = pxk q k0 in
+    let l1 : length q1 ≡ 8 = len-pxk q k0 ∙ hq in
+    let ih = prounds-block rks q1 words b (rounds - 1) l1 hb (λ r h1 h2. hl r (grind_qf only (h2))) (λ r h1 h2. hk r (grind_qf only (h2))) in
+    let p : List ℕ = prounds rks q1 (rounds - 1) in
+    let l2 : length (psub (2 ^ 64 - 1) p) ≡ 8 = len-psub p ∙ ih.0 in
+    let l3 : length (psr (psub (2 ^ 64 - 1) p)) ≡ 8 = len-psr (psub (2 ^ 64 - 1) p) ∙ l2 in
+    pxk-block (psr (psub (2 ^ 64 - 1) p)) (pget rks rounds) b l3 (hl rounds omega) hb
+    ∙ ap₂ xor_bytes
+        (psr-block (psub (2 ^ 64 - 1) p) b l2 hb
+         ∙ ap shift_rows (psub-block p b ih.0 hb ∙ ap sub_bytes
+             (ih.1 ∙ ap (λ s. full_rounds words s (rounds - 1)) (pxk-block q k0 b hq (hl 0 omega) hb ∙ ap (xor_bytes (block (unslice q) b)) (hk 0 omega)))))
+        (hk rounds omega)
+
+-- The key of an `Aes` has 4 (Nr - 6) bytes.
+pub keyof-len : (rounds : ℕ) (rks : List (List ℕ)) → keyed rounds rks → length (keyof rounds rks) ≡ 4 * (rounds - 6)
+keyof-len rounds rks kd =
+    let l0 : length (block (unslice (pget rks 0)) 0) ≡ 16 =
+        block-len (unslice (pget rks 0)) 0 (grind_qf only (unslice-len (pget rks 0), (kd.4 0 omega).0)) in
+    let l1 : length (block (unslice (pget rks 1)) 0) ≡ 16 =
+        block-len (unslice (pget rks 1)) 0 (grind_qf only (unslice-len (pget rks 1), (kd.4 1 (omega kd.0)).0)) in
+    length-take_of_le (4 * (rounds - 6)) (block (unslice (pget rks 0)) 0 ++ block (unslice (pget rks 1)) 0)
+      (grind_qf only (length-append (block (unslice (pget rks 0)) 0) (block (unslice (pget rks 1)) 0), l0, l1, kd.0, kd.1))
+
+-- The whole cipher on the planes, for state b, is `aes_encrypt` of the key of the type on block b of the input.
+pub enc-block : (rks : List (List ℕ)) (q0 input : List ℕ) (rounds b : ℕ) → keyed rounds rks → length q0 ≡ 8 → unslice q0 ≡ input → b < 4
+    → block (unslice (pcipher rounds rks q0)) b ≡ aes_encrypt (keyof rounds rks) (block input b)
+enc-block rks q0 input rounds b kd hq hu hb =
+    let key : List ℕ = keyof rounds rks in
+    let words : List ℕ = words_of key in
+    let p = pcipher-block rks q0 words b rounds hq hb (omega kd.0) (λ r hr. (kd.4 r hr).0) (λ r hr. (kd.4 r hr).1 b hb) in
+    let e : rounds_of key ≡ rounds = omega (kd.0, keyof-len rounds rks kd) in
+    let ae : aes_encrypt key (block input b)
+        ≡ xor_bytes (shift_rows (sub_bytes (full_rounds words (xor_bytes (block input b) (round_key words 0)) (rounds - 1)))) (round_key words rounds) =
+        ap (λ n. xor_bytes (shift_rows (sub_bytes (full_rounds words (xor_bytes (block input b) (round_key words 0)) (n - 1)))) (round_key words n)) e in
+    p ∙ ap (λ x. xor_bytes (shift_rows (sub_bytes (full_rounds words (xor_bytes (block x b) (round_key words 0)) (rounds - 1)))) (round_key words rounds)) hu
+      ∙ sym ae
+
+pub ecb-len : (key x : List ℕ) (n : ℕ) → ((j : ℕ) → j < n → length (aes_encrypt key (block x j)) ≡ 16) → length (ecb key x n) ≡ 16 * n
+ecb-len key x zero h = refl
+ecb-len key x (suc n) h =
+    length-append (ecb key x n) (aes_encrypt key (block x n))
+    ∙ grind_qf only (ecb-len key x n (λ j hj. h j (omega hj)), h n omega)
+
+pub ecb-get : (key x : List ℕ) (n m : ℕ) → ((j : ℕ) → j < n → length (aes_encrypt key (block x j)) ≡ 16) → m < 16 * n
+    → get_or (ecb key x n) m 0 ≡ get_or (aes_encrypt key (block x (m / 16))) (m % 16) 0
+ecb-get key x zero m h hm = absurd (omega hm)
+ecb-get key x (suc n) m h hm =
+    let hl : length (ecb key x n) ≡ 16 * n = ecb-len key x n (λ j hj. h j (omega hj)) in
+    elim (ltb m (16 * n)) as (λ c. ltb m (16 * n) ≡ c
+        → get_or (ecb key x n ++ aes_encrypt key (block x n)) m 0 ≡ get_or (aes_encrypt key (block x (m / 16))) (m % 16) 0)
+      [ true ↦ λ e.
+          get_or-append (ecb key x n) (aes_encrypt key (block x n)) 0 m (grind_qf only (e, hl))
+          ∙ ecb-get key x n m (λ j hj. h j (omega hj)) (grind_qf only (e))
+      | false ↦ λ e.
+          get_or-append_right (ecb key x n) (aes_encrypt key (block x n)) 0 m (grind_qf only (e, hl))
+          ∙ ap (λ i. get_or (aes_encrypt key (block x n)) i 0) (grind_qf only (e, hl, hm))
+          ∙ ap (λ j. get_or (aes_encrypt key (block x j)) (m % 16) 0) (grind_qf only (e, hl, hm)) ] refl
+
+pub ecb-ok : (key input q : List ℕ) → length q ≡ 64 → ((b : ℕ) → b < 4 → block q b ≡ aes_encrypt key (block input b))
+    → (q ≡ ecb key input 4) × (length (aes_encrypt key (block input 0)) ≡ 16) × (length (aes_encrypt key (block input 1)) ≡ 16)
+      × (length (aes_encrypt key (block input 2)) ≡ 16) × (length (aes_encrypt key (block input 3)) ≡ 16)
+ecb-ok key input q hq E =
+    let l : (b : ℕ) → b < 4 → length (aes_encrypt key (block input b)) ≡ 16 =
+        λ b hb. sym (ap (λ x. length x) (E b hb)) ∙ block-len q b (omega) in
+    (ext_get_or 0 q (ecb key input 4) (grind_qf only (hq, ecb-len key input 4 l))
+       (λ m hm.
+          ap (λ x. get_or q x 0) (grind_qf only (hm))
+          ∙ sym (block-get q (m / 16) (m % 16) (omega))
+          ∙ ap (λ y. get_or y (m % 16) 0) (E (m / 16) (omega))
+          ∙ sym (ecb-get key input 4 m l (omega))),
+     l 0 omega, l 1 omega, l 2 omega, l 3 omega)
+
+pub pick4 : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → P 3 → (j : ℕ) → j < 4 → P j
+pick4 P a b c d zero h = a
+pick4 P a b c d (suc zero) h = b
+pick4 P a b c d (suc (suc zero)) h = c
+pick4 P a b c d (suc (suc (suc zero))) h = d
+pick4 P a b c d (suc (suc (suc (suc j)))) h = absurd (grind_qf only (h))
+
+-- The first 16 bytes of the 4 blocks that `encrypt_blocks` gives, for an input that has `blk` in its first 16 bytes.
+pub eb-one : (K input blk out one : List ℕ) → length input ≡ 64 → out ≡ ecb K input 4
+    → length (aes_encrypt K (block input 0)) ≡ 16 → length (aes_encrypt K (block input 1)) ≡ 16
+    → length (aes_encrypt K (block input 2)) ≡ 16 → length (aes_encrypt K (block input 3)) ≡ 16
+    → ((k : ℕ) → k < 16 → get_or input k 0 ≡ get_or blk k 0) → length blk ≡ 16 → length one ≡ 16
+    → ((k : ℕ) → k < 16 → get_or one k 0 ≡ get_or out k 0)
+    → one ≡ aes_encrypt K blk
+eb-one K input blk out one hin e0 l0 l1 l2 l3 hblk hbl hone hjn =
+    let lens : (j : ℕ) → j < 4 → length (aes_encrypt K (block input j)) ≡ 16 =
+        pick4 (λ (j : ℕ). length (aes_encrypt K (block input j)) ≡ 16) l0 l1 l2 l3 in
+    let hb : block input 0 ≡ blk =
+        ext16 (block input 0) blk (block-len input 0 (omega hin)) hbl
+          (λ k hk. block-get input 0 k hk ∙ ap (λ x. get_or input x 0) (grind_qf only (hk)) ∙ hblk k hk) in
+    let ael : length (aes_encrypt K blk) ≡ 16 = sym (ap (λ b. length (aes_encrypt K b)) hb) ∙ l0 in
+    ext_get_or 0 one (aes_encrypt K blk) (hone ∙ sym ael)
+      (λ k hk.
+         let c1 : k / 16 ≡ 0 = omega (hk, hone) in
+         let c2 : k % 16 ≡ k = omega (hk, hone) in
+         hjn k (omega (hk, hone))
+         ∙ ap (λ l. get_or l k 0) e0
+         ∙ ecb-get K input 4 k lens (omega (hk, hone))
+         ∙ ap (λ j. get_or (aes_encrypt K (block input j)) (k % 16) 0) c1
+         ∙ ap (λ i. get_or (aes_encrypt K (block input 0)) i 0) c2
+         ∙ ap (λ b. get_or (aes_encrypt K b) k 0) hb)

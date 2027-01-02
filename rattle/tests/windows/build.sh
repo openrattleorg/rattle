@@ -11,7 +11,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 compiler=$(realpath "$1"); lib=$(realpath "$2"); out=$(realpath -m "$3"); linker=$(realpath "$4")
 libs=core,os,access,heap,global,alloc,std
 options=(); for name in ${libs//,/ }; do options+=(--interface "$lib/$name.interface" --codegen-interface "$lib/$name.codegen-interface"); done
-# The runtime's own 13 functions are in every program (`check_mapped.py` names them). `--uses` is the rest, what the
+# The runtime's own 14 functions are in every program (`check_mapped.py` names them). `--uses` is the rest, what the
 # code of the program reaches in `std`'s Windows layer, in any order: `println!` and the panic message use the
 # console, a file, a pipe or a socket (so `ws2_32.dll` as well), `process::exit` uses `ExitProcess`, and the clock and
 # the timers of `sleep` and `park_timeout` use the rest. `exit_code` prints nothing and imports no more than the runtime.

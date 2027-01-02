@@ -1,0 +1,214 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The arithmetic of K-PKE in FIPS 203, algorithms 13 to 15, without the bytes: no sampling, no encoding and no
+-- compression. Each of them can only add noise, and what the receiver has may differ in any way from what was sent.
+-- k is the number of rows, 3 for ML-KEM-768. `Â` is the matrix, which the standard samples after the transform.
+from Prim.Native.Nat use suc, zero, ℕ
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, 𝟘, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from package.mlkem.Fips203 use Array, multiply_ntts, ntt, ntt_inverse
+from package.mlkem.Hats use hat, hat_adds, hat_multiplies, hat_of_ntt, plain, plain_adds
+from package.mlkem.Product use R_q, total
+from package.mlkem.Tables use Z_q, gamma, scale, zeta
+from std.Path use ap, ap₂, fun_ext, refl, sym, ◌∙◌
+
+-- k polynomials.
+abbrev pub Vector : Type 0
+Vector = (i : ℕ) → Array Z_q
+
+-- ---- The programs
+
+-- The product of a row with a column after the transform: algorithm 11 for each of the k places, added up.
+unfoldable pub dot : (k : ℕ) → Vector → Vector → Array Z_q
+dot zero p q = λ j. 𝟘
+dot (suc k) p q = λ j. dot k p q j + multiply_ntts gamma (p k) (q k) j
+
+-- t̂ of algorithm 13: Â ∘ NTT(s) + NTT(e).
+unfoldable pub public_key : (k : ℕ) (Â : (row column : ℕ) → Array Z_q) (s e : Vector) → Vector
+public_key k Â s e i = λ j. dot k (λ l. Â i l) (λ l. ntt zeta (s l)) j + ntt zeta (e i) j
+
+-- u of algorithm 14: NTT⁻¹(Âᵀ ∘ NTT(y)) + e₁.
+unfoldable pub sent_u : (k : ℕ) (Â : (row column : ℕ) → Array Z_q) (y e₁ : Vector) → Vector
+sent_u k Â y e₁ i = λ j. ntt_inverse zeta scale (dot k (λ l. Â l i) λ l. ntt zeta (y l)) j + e₁ i j
+
+-- v of algorithm 14: NTT⁻¹(t̂ᵀ ∘ NTT(y)) + e₂ + μ.
+unfoldable pub sent_v : (k : ℕ) (t̂ y : Vector) (e₂ μ : Array Z_q) → Array Z_q
+sent_v k t̂ y e₂ μ = λ j. ntt_inverse zeta scale (dot k t̂ λ l. ntt zeta (y l)) j + e₂ j + μ j
+
+-- w of algorithm 15, from what was received: v' - NTT⁻¹(NTT(s)ᵀ ∘ NTT(u')).
+unfoldable pub received_w : (k : ℕ) (s u' : Vector) (v' : Array Z_q) → Array Z_q
+received_w k s u' v' =
+    λ j. v' j - ntt_inverse zeta scale (dot k (λ l. ntt zeta (s l)) λ l. ntt zeta (u' l)) j
+
+-- ---- Sums
+
+mod _ {ℓ} {A : Type ℓ} ⦃cA : Coded A⦄ ⦃rA : CommRing A⦄ where
+  total_same : (k : ℕ) (f g : ℕ → A) → ((i : ℕ) → f i ≡ g i) → total k f ≡ total k g
+  unfolding total
+  total_same zero f g e = refl
+  total_same (suc k) f g e = ap₂ ◌+◌ (total_same k f g e) (e k)
+
+  total_adds : (k : ℕ) (f g : ℕ → A) → total k (λ i. f i + g i) ≡ total k f + total k g
+  unfolding total
+  total_adds zero f g = by_ring (reify terms) tt
+  total_adds (suc k) f g = ap (λ t. t + (f k + g k)) (total_adds k f g) ∙ by_ring (reify terms) tt
+
+  total_scales : (k : ℕ) (a : A) (f : ℕ → A) → total k (λ i. a * f i) ≡ a * total k f
+  unfolding total
+  total_scales zero a f = by_ring (reify terms) tt
+  total_scales (suc k) a f = ap (λ t. t + a * f k) (total_scales k a f) ∙ by_ring (reify terms) tt
+
+  total_none : (k : ℕ) → total k (λ _. 𝟘 {α = A}) ≡ 𝟘
+  unfolding total
+  total_none zero = refl
+  total_none (suc k) = ap (λ t. t + 𝟘) (total_none k) ∙ by_ring (reify terms) tt
+
+  -- Rows first or columns first.
+  total_swaps : (m k : ℕ) (f : ℕ → ℕ → A)
+      → total m (λ i. total k λ l. f i l) ≡ total k λ l. total m λ i. f i l
+  unfolding total
+  total_swaps zero k f = sym (total_none k)
+  total_swaps (suc m) k f =
+      ap (λ t. t + total k λ l. f m l) (total_swaps m k f)
+      ∙ sym (total_adds k (λ l. total m λ i. f i l) λ l. f m l)
+
+  -- s · (Aᵀ y) is (A s) · y.
+  crosses : (k : ℕ) (a : ℕ → ℕ → A) (s y : ℕ → A)
+      → total k (λ i. s i * total k λ l. a l i * y l)
+        ≡ total k λ i. total k (λ l. a i l * s l) * y i
+  crosses k a s y =
+      total_same k _ _ (λ i. sym (total_scales k (s i) λ l. a l i * y l))
+      ∙ total_swaps k k (λ i l. s i * (a l i * y l))
+      ∙ total_same k _ _ λ l.
+        total_same k _ _
+          (λ i. let e : s i * (a l i * y l) ≡ y l * (a l i * s i) = by_ring (reify terms) tt in e)
+        ∙ total_scales k (y l) (λ i. a l i * s i)
+        ∙ by_ring (reify terms) tt
+
+  -- What the two sums have in common goes, and the noise is left.
+  cancels : (k : ℕ) (a : ℕ → ℕ → A) (s e y e₁ u' : ℕ → A) (e₂ μ v' : A)
+      → v' - total k (λ i. s i * u' i)
+        ≡ μ
+          + (total k (λ i. e i * y i)
+              + e₂
+              + (v' - (total k (λ i. (total k (λ l. a i l * s l) + e i) * y i) + e₂ + μ))
+              - total k λ i. s i * (e₁ i + (u' i - (total k (λ l. a l i * y l) + e₁ i))))
+  cancels k a s e y e₁ u' e₂ μ v' =
+      let both_sides : A = total k λ i. total k (λ l. a i l * s l) * y i in
+      let sent : total k (λ i. (total k (λ l. a i l * s l) + e i) * y i)
+          ≡ both_sides + total k (λ i. e i * y i) =
+        total_same k _ _ (λ i. by_ring (reify terms) tt)
+        ∙ total_adds k (λ i. total k (λ l. a i l * s l) * y i) λ i. e i * y i in
+      let got : total k (λ i. s i * (e₁ i + (u' i - (total k (λ l. a l i * y l) + e₁ i))))
+          ≡ total k (λ i. s i * u' i) + - 𝟙 * both_sides =
+        total_same k _ (λ i. s i * u' i + - 𝟙 * (s i * total k λ l. a l i * y l))
+          (λ i. by_ring (reify terms) tt)
+        ∙ total_adds k (λ i. s i * u' i) (λ i. - 𝟙 * (s i * total k λ l. a l i * y l))
+        ∙ ap (λ t. total k (λ i. s i * u' i) + t)
+            (total_scales k (- 𝟙) (λ i. s i * total k λ l. a l i * y l)
+              ∙ ap (λ t. - 𝟙 * t) (crosses k a s y)) in
+      (let e' : v' - total k (λ i. s i * u' i)
+            ≡ μ
+              + (total k (λ i. e i * y i)
+                  + e₂
+                  + (v' - (both_sides + total k (λ i. e i * y i) + e₂ + μ))
+                  - (total k (λ i. s i * u' i) + - 𝟙 * both_sides)) =
+          by_ring (reify terms) tt in
+        e')
+      ∙ sym (ap₂ (λ p q. μ + (total k (λ i. e i * y i) + e₂ + (v' - (p + e₂ + μ)) - q)) sent got)
+
+-- ---- In the ring
+
+hat_none : hat (λ _. 𝟘) ≡ 𝟘
+hat_none =
+    let z : R_q = hat λ _. 𝟘 in
+    let same : z ≡ z + z =
+      ap hat (fun_ext λ _. let e : 𝟘 ≡ 𝟘 {α = Z_q} + 𝟘 = by_ring (reify terms) tt in e)
+      ∙ hat_adds (λ _. 𝟘) λ _. 𝟘 in
+    (let e : z ≡ z + z - z = by_ring (reify terms) tt in e)
+    ∙ ap (λ t. t - z) (sym same)
+    ∙ by_ring (reify terms) tt
+
+pub plain_minus : (f g : Array Z_q) → plain (λ j. f j - g j) ≡ plain f - plain g
+plain_minus f g =
+    let whole : plain f ≡ plain (λ j. f j - g j) + plain g =
+      ap plain (fun_ext λ j. let e : f j ≡ f j - g j + g j = by_ring (reify terms) tt in e)
+      ∙ plain_adds (λ j. f j - g j) g in
+    (let e : plain (λ j. f j - g j) ≡ plain (λ j. f j - g j) + plain g - plain g =
+        by_ring (reify terms) tt in
+      e)
+    ∙ ap (λ t. t - plain g) (sym whole)
+
+hat_dot : (k : ℕ) (p q : Vector) → hat (dot k p q) ≡ total k λ i. hat (p i) * hat (q i)
+unfolding dot total
+hat_dot zero p q = hat_none
+hat_dot (suc k) p q =
+    hat_adds (dot k p q) (multiply_ntts gamma (p k) (q k))
+    ∙ ap₂ ◌+◌ (hat_dot k p q) (hat_multiplies (p k) (q k))
+
+-- The noise: what is left beside μ. `u'` and `v'` are what was received, and count with how far they are from what was
+-- sent.
+unfoldable pub noise :
+    (k : ℕ) (Â : (row column : ℕ) → Array Z_q) (s e y e₁ : Vector) (e₂ μ : Array Z_q) (u' : Vector)
+    (v' : Array Z_q)
+    → R_q
+noise k Â s e y e₁ e₂ μ u' v' =
+    total k (λ i. plain (e i) * plain (y i))
+    + plain e₂
+    + (plain v' - plain (sent_v k (public_key k Â s e) y e₂ μ))
+    - total k λ i. plain (s i) * (plain (e₁ i) + (plain (u' i) - plain (sent_u k Â y e₁ i)))
+
+pub what_is_received :
+    (k : ℕ) (Â : (row column : ℕ) → Array Z_q) (s e y e₁ : Vector) (e₂ μ : Array Z_q) (u' : Vector)
+    (v' : Array Z_q)
+    → plain (received_w k s u' v') ≡ plain μ + noise k Â s e y e₁ e₂ μ u' v'
+unfolding noise received_w sent_v sent_u public_key
+what_is_received k Â s e y e₁ e₂ μ u' v' =
+    plain_minus v' (ntt_inverse zeta scale (dot k (λ l. ntt zeta (s l)) λ l. ntt zeta (u' l)))
+    ∙ ap (λ t. plain v' - t)
+        (hat_dot_ntt (λ l. ntt zeta (s l)) u'
+          ∙ total_same k _ _ λ i. ap (λ t. t * plain (u' i)) (hat_of_ntt (s i)))
+    ∙ cancels k (λ i l. hat (Â i l)) (λ i. plain (s i)) (λ i. plain (e i)) (λ i. plain (y i))
+        (λ i. plain (e₁ i)) (λ i. plain (u' i)) (plain e₂) (plain μ) (plain v')
+    ∙ sym (
+        ap₂
+          (λ p q.
+            plain μ + (total k (λ i. plain (e i) * plain (y i)) + plain e₂ + (plain v' - p) - q))
+          v_is
+          (total_same k _ _
+            λ i. ap (λ t. plain (s i) * (plain (e₁ i) + (plain (u' i) - t))) (u_is i)))
+  where
+    hat_dot_ntt :
+        (p q : Vector) → hat (dot k p λ l. ntt zeta (q l)) ≡ total k λ i. hat (p i) * plain (q i)
+    hat_dot_ntt p q =
+        hat_dot k p (λ l. ntt zeta (q l))
+        ∙ total_same k _ _ λ i. ap (λ t. hat (p i) * t) (hat_of_ntt (q i))
+
+    key_is : (i : ℕ)
+        → hat (public_key k Â s e i) ≡ total k (λ l. hat (Â i l) * plain (s l)) + plain (e i)
+    key_is i =
+        hat_adds (dot k (λ l. Â i l) λ l. ntt zeta (s l)) (ntt zeta (e i))
+        ∙ ap₂ ◌+◌ (hat_dot_ntt (λ l. Â i l) s) (hat_of_ntt (e i))
+
+    u_is : (i : ℕ)
+        → plain (sent_u k Â y e₁ i) ≡ total k (λ l. hat (Â l i) * plain (y l)) + plain (e₁ i)
+    u_is i =
+        plain_adds (ntt_inverse zeta scale (dot k (λ l. Â l i) λ l. ntt zeta (y l))) (e₁ i)
+        ∙ ap (λ t. t + plain (e₁ i)) (hat_dot_ntt (λ l. Â l i) y)
+
+    v_is :
+        plain (sent_v k (public_key k Â s e) y e₂ μ)
+        ≡ total k (λ i. (total k (λ l. hat (Â i l) * plain (s l)) + plain (e i)) * plain (y i))
+          + plain e₂
+          + plain μ
+    v_is =
+        plain_adds
+          (λ j. ntt_inverse zeta scale (dot k (public_key k Â s e) λ l. ntt zeta (y l)) j + e₂ j) μ
+        ∙ ap (λ t. t + plain μ)
+            (plain_adds (ntt_inverse zeta scale (dot k (public_key k Â s e) λ l. ntt zeta (y l))) e₂
+              ∙ ap (λ t. t + plain e₂)
+                  (hat_dot_ntt (public_key k Â s e) y
+                    ∙ total_same k _ _ λ i. ap (λ t. t * plain (y i)) (key_is i)))

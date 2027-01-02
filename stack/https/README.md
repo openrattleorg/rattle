@@ -52,6 +52,8 @@ How the stream behaves, each line tested:
 
 `https::h3` puts [`http3`](../http3/README.md) (QUIC and HTTP/3 as bytes in and bytes out) on a UDP socket. A browser first comes over TCP and learns of it from a field that your program adds to its answers: `Alt-Svc: h3=":8443"` (RFC 7838). So serve both, on the same port number.
 
+HTTP/2 sends the fields from `Response::with_trailers` after the body. HTTP/1.1 and HTTP/3 skip the callback and its fields.
+
 - **The same routes.** A request goes through the checks of HTTP/2 (`server::request_of`) and to the same handlers, and a streamed answer is sent piece by piece. A handler can't tell the versions apart. A scheme other than `https` is 421.
 - **Threads.** One reads the socket and never waits: a connection that doesn't keep up loses datagrams, and QUIC sends them again. Each connection has one thread for its state and, from its first request on, one for its handlers. It answers one request at a time.
 - **Limits.** As over TCP: 256 connections, 64 clients that haven't shown their address yet (the next one gets a Retry packet and has to first), 10 s for a handshake, 100 requests at a time, bodies of 1 MiB (413) and fields of `http::request::MAX_HEAD` (431). A request that isn't whole in time and an answer that nobody reads are given up. A connection keeps its place until its handler has returned.

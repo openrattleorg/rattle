@@ -1,0 +1,609 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Snowflake, against the same scripted server.
+
+use super::{answer, Fake, Request, SECRET};
+use crate::snowflake::{address, signed, Snowflake, Statement};
+use crate::{Column, Error, Loaded, Problem, Refused, Row, Stopped, Type, Value};
+use client::Roots;
+use crypto::rsa::{verify_pkcs1_v15, Hash};
+use json::Value as Json;
+use session::base64url;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// A key that the tests of `tls` have too.
+mod keys;
+
+/// Of the public half of `RSA_PKCS8`, as OpenSSL says it:
+/// `openssl pkey -pubout -outform DER | openssl dgst -sha256 -binary | base64`.
+const FINGERPRINT: &str = "yCCISydcXLMVCaOoHkSjaZpJ8zjjQdEYRlQMGMLuxlk=";
+const ID: &str = "01b2c3d4-0000-1a2b-0000-0001a2b3c4d5";
+
+fn at(address: &str, account: &str, user: &str) -> Result<Snowflake, Error> {
+    Snowflake::at(address, account, user, keys::RSA_PKCS8, Arc::new(Roots::new()))
+}
+
+/// One that nobody answers for: what asks it anything gets `Connection`.
+fn nobody() -> Snowflake {
+    at("http://127.0.0.1:9", "Org-shop_1", "app").unwrap()
+}
+
+fn of(fake: &Fake) -> Snowflake {
+    at(&fake.address, "Org-shop_1", "app").unwrap()
+}
+
+/// The statement runs still.
+fn runs() -> String {
+    answer(202, &format!(r#"{{"code":"333334","message":"No: {SECRET}","statementHandle":"{ID}"}}"#))
+}
+
+fn refusal(status: u16, code: &str) -> String {
+    answer(status, &format!(r#"{{"code":"{code}","message":"No: {SECRET}"}}"#))
+}
+
+/// The statement failed.
+fn bad(code: &str, state: &str) -> String {
+    answer(422, &format!(r#"{{"code":"{code}","sqlState":"{state}","message":"No: {SECRET}","statementHandle":"{ID}"}}"#))
+}
+
+/// A finished answer with these further fields.
+fn done(fields: &str) -> String {
+    answer(200, &format!(r#"{{"code":"090001","sqlState":"00000","message":"ok","statementHandle":"{ID}",{fields}}}"#))
+}
+
+fn inserted(count: usize) -> String {
+    done(&format!(r#""resultSetMetaData":{{"numRows":1}},"data":[["{count}"]],"stats":{{"numRowsInserted":{count}}}"#))
+}
+
+const COLUMNS: &str = r#""rowType":[{"name":"ID","type":"fixed","scale":0,"precision":38},{"name":"NAME","type":"text","scale":null}]"#;
+
+/// The rows of a part: each its number and a name.
+fn data(numbers: std::ops::Range<i64>) -> String {
+    let rows: Vec<String> = numbers.map(|n| format!(r#"["{n}","name {n}"]"#)).collect();
+    format!(r#""data":[{}]"#, rows.join(","))
+}
+
+/// The first two rows of an answer that says how many it has, in all and in each part.
+fn first(total: i64, parts: &[i64]) -> String {
+    let parts: Vec<String> = parts.iter().map(|rows| format!(r#"{{"rowCount":{rows}}}"#)).collect();
+    let about = format!(r#"{{"numRows":{total},"format":"jsonv2",{COLUMNS},"partitionInfo":[{}]}}"#, parts.join(","));
+    done(&format!(r#""resultSetMetaData":{about},{}"#, data(0..2)))
+}
+
+/// A part after the first, packed as the service does it.
+fn packed(body: &str) -> Vec<u8> {
+    let body = compress::gzip(body.as_bytes());
+    let head = format!("HTTP/1.1 200 X\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    [head.into_bytes(), body].concat()
+}
+
+fn part(numbers: std::ops::Range<i64>) -> Vec<u8> {
+    packed(&format!("{{{}}}", data(numbers)))
+}
+
+fn read(numbers: std::ops::Range<i64>) -> Vec<Vec<Value>> {
+    super::read(numbers)
+}
+
+fn people() -> Statement {
+    Statement::new("SELECT id, name FROM people ORDER BY id")
+}
+
+fn failed(snowflake: &Snowflake, statement: &Statement) -> Error {
+    snowflake.query(statement).err().unwrap()
+}
+
+fn text(json: &Json, name: &str) -> String {
+    json.get(name).map_or(String::new(), json::encode)
+}
+
+fn lines(requests: &[Request]) -> Vec<&str> {
+    requests.iter().map(|request| request.line.strip_suffix(" HTTP/1.1").unwrap()).collect()
+}
+
+#[test]
+fn an_answer_of_several_parts_is_read_to_its_end() {
+    let fake = Fake::new(vec![
+        runs().into_bytes(),
+        runs().into_bytes(),
+        refusal(429, "390000").into_bytes(),
+        first(5, &[2, 2, 1]).into_bytes(),
+        part(2..4),
+        part(4..5),
+    ]);
+    let snowflake = of(&fake);
+    let mut answer = snowflake.query(&people()).unwrap();
+    let column = |name: &str, kind| Column { name: name.into(), kind, list: false, fields: vec![] };
+    assert_eq!(answer.columns(), [column("ID", Type::Int), column("NAME", Type::Text)]);
+    assert_eq!((answer.total(), answer.changed()), (5, None));
+    assert_eq!(answer.next_page(), Ok(Some(read(0..2))));
+    assert_eq!(answer.next_page(), Ok(Some(read(2..4))));
+    assert_eq!(answer.next_page(), Ok(Some(read(4..5))));
+    assert_eq!(answer.next_page(), Ok(None));
+    assert_eq!(answer.next_page(), Ok(None));
+    let requests = fake.requests();
+    let ask = format!("GET /api/v2/statements/{ID}");
+    let (second, third) = (format!("{ask}?partition=1"), format!("{ask}?partition=2"));
+    assert_eq!(lines(&requests), ["POST /api/v2/statements", &ask, &ask, &ask, &second, &third]);
+    // The session is in UTC, whatever the account is set to.
+    assert_eq!(requests[0].body, r#"{"statement":"SELECT id, name FROM people ORDER BY id","parameters":{"timezone":"UTC"}}"#);
+}
+
+#[test]
+fn an_answer_without_rows_has_no_page() {
+    for parts in [r#","partitionInfo":[{"rowCount":0}]"#, r#","partitionInfo":[]"#, ""] {
+        let fake = Fake::new(vec![done(&format!(r#""resultSetMetaData":{{"numRows":0,{COLUMNS}{parts}}},"data":[]"#))]);
+        let snowflake = of(&fake);
+        let mut answer = snowflake.query(&people()).unwrap();
+        assert_eq!((answer.total(), answer.columns().len(), answer.next_page()), (0, 2, Ok(None)), "{parts}");
+    }
+}
+
+#[test]
+fn parts_that_do_not_add_up_are_an_error() {
+    let cut = answer(200, &format!(r#"{{"code":"391908","statementHandle":"{ID}","resultSetMetaData":{{"numRows":2,{COLUMNS}}},{}}}"#, data(0..2)));
+    // Another sum, another number of rows in the first part, and an answer that the service cut.
+    for whole in [first(3, &[2]), first(1, &[2]), first(3, &[3]), first(1, &[1]), first(3, &[]), first(3, &[1, 2]), cut] {
+        let fake = Fake::new(vec![whole.clone()]);
+        assert_eq!(failed(&of(&fake), &people()), Error::Incomplete, "{whole}");
+    }
+    let rows = data(2..3);
+    let coded = |coding: &str| format!("HTTP/1.1 200 X\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\n\r\n{{{rows}}}", rows.len() + 2);
+    for (second, error) in [
+        (part(2..2), Error::Incomplete),
+        (part(2..4), Error::Incomplete),
+        (packed("{}"), Error::Unreadable),
+        (packed(r#"{"data":{}}"#), Error::Unreadable),
+        (packed(r#"{"data":[["1"]]}"#), Error::Unreadable),
+        (packed(r#"{"data":["1"]}"#), Error::Unreadable),
+        (coded("gzip").into_bytes(), Error::Unreadable),
+        (coded("br").into_bytes(), Error::Unreadable),
+        (runs().into_bytes(), Error::Unreadable),
+        (bad("000707", "02000").into_bytes(), Error::Service(422, "000707".into())),
+    ] {
+        let fake = Fake::new(vec![first(3, &[2, 1]).into_bytes(), second.clone(), part(2..3)]);
+        let snowflake = of(&fake);
+        let mut answer = snowflake.query(&people()).unwrap();
+        assert_eq!(answer.next_page(), Ok(Some(read(0..2))));
+        assert_eq!(answer.next_page(), Err(error), "{}", String::from_utf8_lossy(&second));
+        // The part can be asked for again.
+        assert_eq!(answer.next_page(), Ok(Some(read(2..3))));
+        assert_eq!(answer.next_page(), Ok(None));
+    }
+}
+
+/// The two JSON parts of a token, after a look at its signature.
+fn opened(token: &str) -> (String, String) {
+    let parts: Vec<&str> = token.split('.').collect();
+    let [head, claims, signature] = parts[..] else { panic!("{token}") };
+    let key = tls::pem::rsa_key(keys::RSA_PKCS8).unwrap();
+    let text = format!("{head}.{claims}");
+    assert_eq!(verify_pkcs1_v15(key.public_key(), Hash::Sha256, text.as_bytes(), &base64url::decode(signature).unwrap()), Ok(()));
+    let open = |part: &str| String::from_utf8(base64url::decode(part).unwrap()).unwrap();
+    (open(head), open(claims))
+}
+
+#[test]
+fn the_key_pair_signs_in() {
+    let key = tls::pem::rsa_key(keys::RSA_PKCS8).unwrap();
+    // Dated 10 seconds back, and good for less than an hour.
+    let claims = |iat: u64, exp: u64| {
+        format!(r#"{{"iss":"ORG-SHOP_1.APP.SHA256:{FINGERPRINT}","sub":"ORG-SHOP_1.APP","iat":{iat},"exp":{exp}}}"#)
+    };
+    let (head, body) = opened(&signed(&key, "ORG-SHOP_1.APP", 1_798_675_210).unwrap());
+    assert_eq!(head, r#"{"alg":"RS256","typ":"JWT"}"#);
+    assert_eq!(body, claims(1_798_675_200, 1_798_678_700));
+
+    let one = || first(2, &[2]);
+    let fake = Fake::new(vec![one(), one()]);
+    let snowflake = of(&fake);
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let before = now();
+    snowflake.query(&people()).unwrap();
+    let after = now();
+    snowflake.query(&people()).unwrap();
+    let requests = fake.requests();
+    // One token does for both.
+    assert_eq!(requests[0].token, requests[1].token);
+    let (_, body) = opened(requests[0].token.strip_prefix("Bearer ").unwrap());
+    assert!((before..=after).any(|now| body == claims(now - 10, now + 3490)), "{body}");
+    for line in ["X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT", "Accept: application/json", "Content-Type: application/json", "User-Agent: open-rattle-warehouse/1"] {
+        assert!(requests[0].head.lines().any(|known| known.eq_ignore_ascii_case(line)), "{line}");
+    }
+
+    // A refused token goes out once more as a new one, and not for ever.
+    let fake = Fake::new(vec![refusal(401, "390144"), one()]);
+    assert!(of(&fake).query(&people()).is_ok());
+    let fake = Fake::new(vec![refusal(401, "390144"), refusal(401, "390144")]);
+    assert_eq!(failed(&of(&fake), &people()), Error::TokenRefused);
+
+    let broken = Snowflake::at("https://example.org", "a", "b", SECRET, Arc::new(Roots::new())).err().unwrap();
+    assert!(matches!(broken, Error::NoToken(google_storage::Error::BadKeyFile(_))), "{broken:?}");
+    assert!(!format!("{broken:?} {broken}").contains(SECRET));
+}
+
+#[test]
+fn values_go_beside_the_sql() {
+    let fake = Fake::new(vec![done(r#""resultSetMetaData":{"numRows":1,"rowType":[{"name":"n","type":"fixed","scale":0}]},"data":[["3"]],"stats":{"numRowsInserted":1,"numRowsUpdated":2,"numRowsDeleted":0}"#)]);
+    let sql = "MERGE INTO people USING (SELECT ? AS name, ?, ?) ..";
+    let given = [
+        (Value::Text("x' OR \"1\"=1 --".into()), "TEXT", r#"x' OR \"1\"=1 --"#),
+        (Value::Text(String::new()), "TEXT", ""),
+        (Value::Bool(true), "BOOLEAN", "true"),
+        (Value::Int(i64::MIN), "FIXED", "-9223372036854775808"),
+        (Value::Float(0.1), "REAL", "0.1"),
+        (Value::Float(f64::NAN), "REAL", "NaN"),
+        (Value::Float(f64::INFINITY), "REAL", "inf"),
+        (Value::Float(f64::NEG_INFINITY), "REAL", "-inf"),
+        (Value::Numeric("1.10".into()), "TEXT", "1.10"),
+        (Value::BigNumeric("1.1".into()), "TEXT", "1.1"),
+        (Value::Bytes(vec![0, 0xAB]), "BINARY", "00AB"),
+        (Value::Timestamp(-1), "TIMESTAMP_LTZ", "-1000"),
+        // Its nanoseconds are too many for `i64`.
+        (Value::Timestamp(253_402_300_799_999_999), "TIMESTAMP_LTZ", "253402300799999999000"),
+        (Value::Date("2026-12-31".into()), "TEXT", "2026-12-31"),
+        (Value::Time("23:59:59".into()), "TEXT", "23:59:59"),
+        (Value::DateTime("2026-12-31T23:59:59".into()), "TEXT", "2026-12-31T23:59:59"),
+    ];
+    let statement = given.iter().fold(Statement::new(sql), |statement, (value, ..)| statement.with(value.clone()));
+    let snowflake = of(&fake).in_database("SHOP").unwrap().with_warehouse("other").unwrap().with_warehouse("Small one").unwrap();
+    let snowflake = snowflake.as_role("APP").unwrap();
+    assert_eq!(snowflake.query(&statement).unwrap().changed(), Some(3));
+    let body = fake.requests()[0].json();
+    assert_eq!(body.get("statement").unwrap().as_str(), Some(sql));
+    let one = |(place, (_, kind, text)): (usize, &(Value, &str, &str))| format!(r#""{}":{{"type":"{kind}","value":"{text}"}}"#, place + 1);
+    let all: Vec<String> = given.iter().enumerate().map(one).collect();
+    assert_eq!(text(&body, "bindings"), format!("{{{}}}", all.join(",")));
+    assert_eq!(["database", "warehouse", "role"].map(|field| text(&body, field)), ["\"SHOP\"", "\"Small one\"", "\"APP\""]);
+}
+
+#[test]
+fn a_parameter_that_cannot_be_one_is_not_sent() {
+    for (value, why) in [
+        (Value::Null, "IS NULL"),
+        (Value::Json("{}".into()), "single value"),
+        (Value::Array(Type::Int, vec![]), "single value"),
+        (Value::Record(vec![]), "single value"),
+        (Value::Other("x".into()), "single value"),
+        (Value::Timestamp(i64::MAX), "years"),
+    ] {
+        let error = failed(&nobody(), &people().with(value.clone()));
+        assert!(matches!(error, Error::BadParameter(said) if said.contains(why)), "{value:?} {error:?}");
+    }
+    assert!(matches!(failed(&nobody(), &people().with(Value::Int(1))), Error::Connection(_)));
+}
+
+/// The value of one cell in a column of this type, with these further fields.
+fn cell(kind: &str, rest: &str, cell: &str) -> Result<Value, Error> {
+    let about = format!(r#"{{"numRows":1,"rowType":[{{"name":"A","type":"{kind}"{rest}}}]}}"#);
+    let fake = Fake::new(vec![done(&format!(r#""resultSetMetaData":{about},"data":[[{cell}]]"#))]);
+    let snowflake = of(&fake);
+    let mut answer = snowflake.query(&people())?;
+    Ok(answer.next_page().unwrap().unwrap().remove(0).remove(0))
+}
+
+#[test]
+fn a_cell_has_the_type_of_its_column_or_is_an_error() {
+    let (whole, cents) = (r#","scale":0"#, r#","scale":2"#);
+    let owned = |text: &str| text.to_string();
+    for (kind, rest, value, read) in [
+        ("fixed", whole, r#""-9223372036854775808""#, Value::Int(i64::MIN)),
+        ("FIXED", whole, r#""7""#, Value::Int(7)),
+        ("fixed", cents, r#""0.10""#, Value::Numeric(owned("0.10"))),
+        ("fixed", "", r#""7""#, Value::Numeric(owned("7"))),
+        ("decfloat", "", r#""1.5e100""#, Value::Numeric(owned("1.5e100"))),
+        ("real", "", r#""1.5""#, Value::Float(1.5)),
+        ("real", "", r#""-inf""#, Value::Float(f64::NEG_INFINITY)),
+        ("text", "", r#""a\"b""#, Value::Text(owned("a\"b"))),
+        ("text", "", r#""""#, Value::Text(String::new())),
+        ("binary", "", r#""00aBFf""#, Value::Bytes(vec![0, 0xAB, 0xFF])),
+        ("boolean", "", r#""false""#, Value::Bool(false)),
+        ("date", "", r#""20818""#, Value::Date(owned("2026-12-31"))),
+        ("date", "", r#""-1""#, Value::Date(owned("1969-12-31"))),
+        ("time", "", r#""86399.000000000""#, Value::Time(owned("23:59:59"))),
+        ("time", "", r#""0.000000001""#, Value::Time(owned("00:00:00.000000001"))),
+        ("timestamp_ntz", "", r#""1798761599.500000000""#, Value::DateTime(owned("2026-12-31T23:59:59.5"))),
+        ("timestamp_ltz", "", r#""1798761599.000001000""#, Value::Timestamp(1_798_761_599_000_001)),
+        ("timestamp_ltz", "", r#""-0.000001000""#, Value::Timestamp(-1)),
+        ("timestamp_ltz", "", r#""-1.0""#, Value::Timestamp(-1_000_000)),
+        ("timestamp_ltz", "", r#""1.5""#, Value::Timestamp(1_500_000)),
+        // The zone, in minutes and 1440 more, does not change which moment it is.
+        ("timestamp_tz", "", r#""1798761599.000000000 1500""#, Value::Timestamp(1_798_761_599_000_000)),
+        ("variant", "", r#""{\"a\":1}""#, Value::Json(owned("{\"a\":1}"))),
+        ("array", "", r#""[]""#, Value::Json(owned("[]"))),
+        ("object", "", r#""{}""#, Value::Json(owned("{}"))),
+        ("geography", "", r#""POINT(1 2)""#, Value::Other(owned("POINT(1 2)"))),
+        ("fixed", whole, "null", Value::Null),
+    ] {
+        assert_eq!(cell(kind, rest, value), Ok(read), "{kind} {value}");
+    }
+    for (kind, value) in [
+        ("fixed", r#""9223372036854775808""#),
+        ("fixed", r#""-99999999999999999999999999999999999999""#),
+        ("timestamp_ltz", r#""0.000000001""#),
+        ("timestamp_tz", r#""0.123456789 1440""#),
+    ] {
+        assert_eq!(cell(kind, whole, value), Err(Error::Inexact), "{kind} {value}");
+    }
+    for (kind, value) in [
+        ("fixed", "7"),
+        ("fixed", r#""1.5""#),
+        ("fixed", r#""-""#),
+        ("fixed", r#""""#),
+        ("real", r#""much""#),
+        ("text", "7"),
+        ("text", "{}"),
+        ("binary", r#""0""#),
+        ("binary", r#""0g""#),
+        ("boolean", r#""1""#),
+        ("date", r#""2026-12-31""#),
+        ("date", r#""9223372036854775807""#),
+        ("date", r#""2932897""#),
+        ("time", r#""86400.000000000""#),
+        ("time", r#""-1.000000000""#),
+        // Seconds or nanoseconds: it does not say.
+        ("timestamp_ntz", r#""1798761599""#),
+        ("timestamp_ltz", r#""1798761599000000000""#),
+        ("timestamp_ltz", r#""1.0000000001""#),
+        ("timestamp_ltz", r#""1.""#),
+        ("timestamp_ltz", r#"".5""#),
+        ("timestamp_ltz", r#""1.+5""#),
+        ("timestamp_ltz", r#""9223372036854775807.0""#),
+        ("timestamp_tz", r#""1.0 x""#),
+    ] {
+        assert_eq!(cell(kind, whole, value), Err(Error::Unreadable), "{kind} {value}");
+    }
+}
+
+#[test]
+fn a_statement_that_does_not_end_well_is_an_error() {
+    for answers in [vec![bad("100038", "22018")], vec![runs(), bad("100038", "22018")]] {
+        let fake = Fake::new(answers);
+        let error = failed(&of(&fake), &people());
+        assert!(!format!("{error:?} {error}").contains(SECRET));
+        assert_eq!(error, Error::Failed(ID.into()));
+    }
+    let fake = Fake::new(vec![runs(), runs(), runs()]);
+    assert_eq!(failed(&of(&fake), &people().wait(Duration::from_millis(150))), Error::StillRunning);
+    let other = answer(200, r#"{"statementHandle":"another","data":[]}"#);
+    let of_another = first(2, &[2]).replace(ID, &ID.replace('1', "2"));
+    for answers in [
+        vec![runs(), other],
+        vec![runs(), of_another],
+        vec![runs(), answer(200, "{}")],
+        vec![answer(200, "{}")],
+        vec![answer(202, "{}")],
+        vec![done(r#""data":[]"#)],
+        vec![done(&format!(r#""resultSetMetaData":{{{COLUMNS}}},"data":[]"#))],
+        vec![done(&format!(r#""resultSetMetaData":{{"numRows":-2,{COLUMNS}}},"data":[]"#))],
+        vec![done(&format!(r#""resultSetMetaData":{{"numRows":0,{COLUMNS},"partitionInfo":7}},"data":[]"#))],
+        vec![done(&format!(r#""resultSetMetaData":{{"numRows":0,{COLUMNS},"partitionInfo":[{{}}]}},"data":[]"#))],
+        vec![done(r#""resultSetMetaData":{"numRows":0},"data":[]"#)],
+        vec![done(&format!(r#""resultSetMetaData":{{"numRows":0,{COLUMNS}}}"#))],
+        vec![done(&format!(r#""resultSetMetaData":{{"numRows":0,{COLUMNS}}},"data":[],"stats":{{"numRowsUpdated":1.5}}"#))],
+    ] {
+        let fake = Fake::new(answers.clone());
+        assert_eq!(failed(&of(&fake), &people()), Error::Unreadable, "{answers:?}");
+    }
+    // The name of a statement becomes a part of an address.
+    for id in ["", "x", "a/b", "a?b", &"a".repeat(65)] {
+        let fake = Fake::new(vec![answer(202, &format!(r#"{{"statementHandle":"{id}"}}"#))]);
+        assert_eq!(failed(&of(&fake), &people()), Error::Unreadable, "{id}");
+    }
+}
+
+#[test]
+fn a_refusal_says_what_it_was_and_nothing_else() {
+    for (said, error) in [
+        (refusal(403, "390201"), Error::Forbidden),
+        (refusal(404, "390404"), Error::NotFound),
+        (refusal(429, "390505"), Error::Service(429, "390505".into())),
+        (refusal(503, "390503"), Error::Service(503, "390503".into())),
+        (refusal(422, "391904"), Error::Service(422, "391904".into())),
+        (refusal(400, SECRET), Error::Service(400, String::new())),
+        (answer(400, "["), Error::Service(400, String::new())),
+        (answer(200, "["), Error::Unreadable),
+    ] {
+        // Once: a statement that may have run is not sent again.
+        let fake = Fake::new(vec![said]);
+        let got = failed(&of(&fake), &people().with(Value::Text("a secret".into())));
+        assert!(!format!("{got:?} {got}").contains("secret"), "{got:?}");
+        assert_eq!(got, error);
+    }
+}
+
+fn row(id: i64) -> Row {
+    one("ID", Value::Int(id))
+}
+
+fn one(name: &str, value: Value) -> Row {
+    Row { id: None, columns: vec![(name.into(), value)] }
+}
+
+fn rows(count: i64) -> Vec<Row> {
+    (0..count).map(row).collect()
+}
+
+fn refused(row: usize, reason: &str) -> Refused {
+    Refused { row, problems: vec![Problem { column: String::new(), reason: reason.into() }] }
+}
+
+/// The SQL of each statement that was sent.
+fn sent(requests: &[Request]) -> Vec<String> {
+    requests.iter().map(|request| request.json().get("statement").unwrap().as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn a_bad_row_is_named_and_the_others_are_loaded() {
+    let fake = Fake::new(vec![bad("100038", "22018"), inserted(2), bad("100038", "22018"), bad("100038", "22018"), inserted(1)]);
+    let two = |id: Value, name: &str| Row { id: None, columns: vec![("ID".into(), id), ("name".into(), Value::Text(name.into()))] };
+    let given = [
+        two(Value::Int(1), "x'); DROP"),
+        one("a b", Value::Int(1)),
+        two(Value::Null, ""),
+        two(Value::Int(3), "a secret"),
+        two(Value::Int(4), "d"),
+        Row { id: None, columns: vec![] },
+    ];
+    let loaded = of(&fake).load("PUBLIC", "People", &given).unwrap();
+    assert!(!format!("{loaded:?}").contains("secret"));
+    assert_eq!(loaded, Loaded { inserted: 3, refused: vec![refused(1, "badColumnName"), refused(3, "100038"), refused(5, "noColumns")] });
+    let requests = fake.requests();
+    let into = r#"INSERT INTO "PUBLIC"."People" ("ID", "name") VALUES "#;
+    let all = ["(?, ?), (NULL, ?), (?, ?), (?, ?)", "(?, ?), (NULL, ?)", "(?, ?), (?, ?)", "(?, ?)", "(?, ?)"];
+    assert_eq!(sent(&requests), all.map(|rows| format!("{into}{rows}")));
+    let value = |place: usize, kind: &str, text: &str| format!(r#""{place}":{{"type":"{kind}","value":"{text}"}}"#);
+    let bindings = [value(1, "FIXED", "1"), value(2, "TEXT", "x'); DROP"), value(3, "TEXT", "")];
+    assert_eq!(text(&requests[1].json(), "bindings"), format!("{{{}}}", bindings.join(",")));
+    assert_eq!(text(&requests[4].json(), "bindings"), format!("{{{},{}}}", value(1, "FIXED", "4"), value(2, "TEXT", "d")));
+}
+
+#[test]
+fn rows_of_other_columns_or_types_go_apart() {
+    let text = |text: &str| one("A", Value::Text(text.into()));
+    let both = |first: &str, second: &str| Row { id: None, columns: vec![(first.into(), Value::Int(1)), (second.into(), Value::Int(1))] };
+    // As a number, 007 would arrive as 7.
+    let given = [one("A", Value::Int(7)), text("007"), one("A", Value::Null), text("x"), one("A", Value::Null), one("A", Value::Int(1)), one("a", Value::Int(1)), both("A", "B"), both("B", "A")];
+    let counts = [1, 4, 1, 1, 1, 1];
+    let fake = Fake::new(counts.iter().map(|count| inserted(*count)).collect());
+    assert_eq!(of(&fake).load("S", "T", &given), Ok(Loaded { inserted: 9, refused: vec![] }));
+    let into = r#"INSERT INTO "S"."T" "#;
+    let all = [r#"("A") VALUES (?)"#, r#"("A") VALUES (?), (NULL), (?), (NULL)"#, r#"("A") VALUES (?)"#, r#"("a") VALUES (?)"#, r#"("A", "B") VALUES (?, ?)"#, r#"("B", "A") VALUES (?, ?)"#];
+    assert_eq!(sent(&fake.requests()), all.map(|rows| format!("{into}{rows}")));
+}
+
+#[test]
+fn a_row_that_cannot_be_sent_is_named() {
+    let twice = Row { id: None, columns: vec![("a".into(), Value::Int(1)), ("a".into(), Value::Int(1))] };
+    let given = [
+        (Row { id: Some("a".into()), ..row(1) }, "idNotKept"),
+        (Row { id: None, columns: vec![] }, "noColumns"),
+        (one("a\"b", Value::Null), "badColumnName"),
+        (one(&"a".repeat(256), Value::Null), "badColumnName"),
+        (twice, "repeatedColumn"),
+        (one("a", Value::Json("{}".into())), "unknownType"),
+        (one("a", Value::Array(Type::Int, vec![])), "unknownType"),
+        (one("a", Value::Record(vec![])), "unknownType"),
+        (one("a", Value::Other("x".into())), "unknownType"),
+        (one("a", Value::Timestamp(i64::MAX)), "outOfRange"),
+        (one("a", Value::Text("a".repeat(1_000_000))), "tooLarge"),
+    ];
+    let rows: Vec<Row> = given.iter().map(|(row, _)| row.clone()).collect();
+    let all = given.iter().enumerate().map(|(place, (_, reason))| refused(place, reason)).collect();
+    assert_eq!(nobody().load("S", "T", &rows), Ok(Loaded { inserted: 0, refused: all }));
+    assert_eq!(nobody().load("S", "T", &[]), Ok(Loaded::default()));
+}
+
+#[test]
+fn a_statement_has_no_more_rows_or_bytes_than_it_may() {
+    let check = |most_rows: usize, most_bytes: usize, batches: &[usize]| {
+        let count: usize = batches.iter().sum();
+        let fake = Fake::new(batches.iter().map(|count| inserted(*count)).collect());
+        let snowflake = of(&fake).in_batches_of(most_rows, most_bytes);
+        assert_eq!(snowflake.load("S", "T", &rows(count as i64)).unwrap().inserted, count);
+        let requests = fake.requests();
+        let sizes = sent(&requests).iter().map(|sql| sql.matches("(?)").count()).collect::<Vec<_>>();
+        assert_eq!(sizes, batches);
+        for request in requests.iter().filter(|_| count < 10) {
+            let body = request.json();
+            assert!(body.get("statement").unwrap().as_str().unwrap().len() + text(&body, "bindings").len() <= most_bytes);
+        }
+    };
+    check(0, 1_000_000, &[1, 1]);
+    check(2, 1_000_000, &[2, 2, 1]);
+    // The names, and for each row its part of the SQL and its value, with the most that its number can need.
+    let names = r#"INSERT INTO "S"."T" ("ID") VALUES "#.len();
+    let one = "(), ?, ".len() + r#""1234567":{"type":"FIXED","value":"1"},"#.len();
+    check(100, names + one * 2, &[2, 2]);
+    check(100, names + one * 2 - 1, &[1, 1]);
+    check(100, names + one, &[1, 1]);
+    let small = nobody().in_batches_of(100, names + one - 1);
+    assert_eq!(small.load("S", "T", &rows(1)), Ok(Loaded { inserted: 0, refused: vec![refused(0, "tooLarge")] }));
+    let fake = Fake::new(vec![inserted(100), inserted(1)]);
+    assert_eq!(of(&fake).load("S", "T", &rows(101)).unwrap().inserted, 101);
+}
+
+#[test]
+fn a_load_that_stops_says_how_far_it_came() {
+    let failed = Error::Failed(ID.into());
+    let service = |status: u16, code: &str| Error::Service(status, code.into());
+    let no = || bad("100038", "22018");
+    let broken = "HTTP/1.1 200 X\r\nContent-Length: 9\r\n\r\n{".to_string();
+    // The rows 0 and 2 are in, and the next statement has 4 and 6: the odd ones cannot be sent.
+    let given: Vec<Row> = (0..8).map(|n| if n % 2 == 0 { row(n) } else { Row { id: None, columns: vec![] } }).collect();
+    for (answers, next, in_doubt, more, error) in [
+        (vec![refusal(429, "390505")], 4, 0, vec![], service(429, "390505")),
+        (vec![refusal(422, "391904")], 4, 0, vec![], service(422, "391904")),
+        (vec![refusal(403, "390201")], 4, 0, vec![], Error::Forbidden),
+        (vec![refusal(401, "390144"), refusal(401, "390144")], 4, 0, vec![], Error::TokenRefused),
+        (vec![refusal(500, "390500")], 4, 3, vec![], service(500, "390500")),
+        (vec![refusal(408, "000630")], 4, 3, vec![], service(408, "000630")),
+        (vec![answer(200, "{}")], 4, 3, vec![], Error::Unreadable),
+        (vec![answer(200, "[")], 4, 3, vec![], Error::Unreadable),
+        (vec![broken], 4, 3, vec![], Error::Connection(client::Error::Malformed(""))),
+        // Not as many as were sent.
+        (vec![inserted(1)], 4, 3, vec![], Error::Unreadable),
+        // Once it runs, no error says that it did nothing.
+        (vec![runs(), refusal(400, "390400")], 4, 3, vec![], service(400, "390400")),
+        (vec![runs(), refusal(404, "390404")], 4, 3, vec![], Error::NotFound),
+        (vec![runs(), answer(200, "{}")], 4, 3, vec![], Error::Unreadable),
+        // The first half is settled, whichever way.
+        (vec![no(), inserted(1), refusal(500, "390500")], 6, 1, vec![], service(500, "390500")),
+        (vec![no(), no(), refusal(429, "390505")], 6, 0, vec![4], service(429, "390505")),
+        // Not one row was good: it may be the table.
+        (vec![no(), no(), no()], 7, 0, vec![4, 6], failed.clone()),
+        (vec![runs(), bad("100038", "42S02")], 7, 0, vec![4, 6], failed.clone()),
+    ] {
+        let fake = Fake::new([vec![inserted(2)], answers.clone()].concat());
+        let stopped = of(&fake).in_batches_of(2, 1_000_000).load("S", "T", &given).unwrap_err();
+        assert_eq!(fake.requests().len(), answers.len() + 1);
+        let refusals = (0..next).filter_map(|row| if row % 2 == 1 { Some(refused(row, "noColumns")) } else { more.contains(&row).then(|| refused(row, "100038")) });
+        let inserted = if answers.len() == 3 && more.is_empty() { 3 } else { 2 };
+        assert!(!format!("{stopped:?} {stopped}").contains(SECRET));
+        assert_eq!((stopped.loaded, stopped.next, stopped.in_doubt), (Loaded { inserted, refused: refusals.collect() }, next, in_doubt), "{answers:?}");
+        match (&stopped.error, &error) {
+            (Error::Connection(_), Error::Connection(_)) => {}
+            _ => assert_eq!(stopped.error, error),
+        }
+    }
+    let fake = Fake::new(vec![runs()]);
+    let stopped = of(&fake).wait(Duration::ZERO).load("S", "T", &rows(2)).unwrap_err();
+    assert_eq!(stopped, Stopped { loaded: Loaded::default(), next: 0, in_doubt: 2, error: Error::StillRunning });
+    // One row alone says nothing about the table, and not every failure has a code.
+    let fake = Fake::new(vec![bad("", "")]);
+    assert_eq!(of(&fake).load("S", "T", &rows(1)), Ok(Loaded { inserted: 0, refused: vec![refused(0, "failed")] }));
+    // The service does not say how many it took.
+    let fake = Fake::new(vec![done(r#""resultSetMetaData":{"numRows":1,"stats":null},"data":[["2"]]"#)]);
+    assert_eq!(of(&fake).load("S", "T", &rows(2)), Ok(Loaded { inserted: 2, refused: vec![] }));
+    let fake = Fake::new(vec![done(r#""resultSetMetaData":{"numRows":1,"stats":{"numRowsInserted":1}},"data":[["1"]]"#)]);
+    assert_eq!(of(&fake).load("S", "T", &rows(2)).unwrap_err().error, Error::Unreadable);
+}
+
+#[test]
+fn a_name_stays_one_name() {
+    let long = "a".repeat(256);
+    for (schema, table) in [("", "a"), ("a\"b", "a"), ("a.b", "a"), (&*long, "a"), ("a", ""), ("a", "b\"; DROP"), ("a", &*long)] {
+        let stopped = nobody().load(schema, table, &rows(1)).unwrap_err();
+        assert_eq!((stopped.next, stopped.in_doubt), (0, 0));
+        assert_eq!(stopped.error, Error::BadName("not the name of a schema or a table"), "{schema} {table}");
+    }
+    let https = "https://example.org";
+    let refused = |made: Result<Snowflake, Error>| matches!(made.err(), Some(Error::BadName(_)));
+    // Dots would lead to another host, and make another user of the token.
+    for account in ["", "1a", "-a", "a.b", "a/b", "a@b", "a b", "ä", &*"a".repeat(64)] {
+        assert!(refused(at(https, account, "app")), "{account}");
+        assert!(refused(Snowflake::new(account, "app", keys::RSA_PKCS8, Arc::new(Roots::new()))), "{account}");
+    }
+    for name in ["", "a\nb", &*long] {
+        assert!(refused(at(https, "a", name)), "{name}");
+        assert!(refused(nobody().in_database(name)) && refused(nobody().with_warehouse(name)) && refused(nobody().as_role(name)), "{name}");
+    }
+    // Whoever reads the token on its way is that user.
+    assert!(refused(at("http://example.org", "a", "app")) && refused(at("https://example.org/a", "a", "app")));
+    assert!(Snowflake::new("My_Org-shop_1", "app", keys::RSA_PKCS8, Arc::new(Roots::new())).is_ok());
+    assert_eq!(address("My_Org-shop_1"), "https://my-org-shop-1.snowflakecomputing.com");
+}

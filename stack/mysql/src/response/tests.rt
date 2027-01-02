@@ -1,0 +1,229 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::io::{Cursor, ErrorKind};
+
+const EOF: &[u8] = &[0xfe, 0, 0, 2, 0];
+const END: &[u8] = &[0xfe, 8, 0, 3, 0];
+const MORE: &[u8] = &[0xfe, 0, 0, 8, 0];
+
+fn reply(packets: &[&[u8]]) -> Wire<Cursor<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    for (i, packet) in packets.iter().enumerate() {
+        let mut header = (packet.len() as u32).to_le_bytes();
+        header[3] = i as u8;
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(packet);
+    }
+    Wire { stream: Cursor::new(bytes), sequence: 0 }
+}
+
+fn column(name: &str, code: u8, flags: u8, collation: u8) -> Vec<u8> {
+    let mut bytes = b"\x03def\x02db\x01t\x01t".to_vec();
+    bytes.push(name.len() as u8);
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.extend_from_slice(&[0, 12, collation, 0, 64, 0, 0, 0, code, flags, 0, 0, 0, 0]);
+    bytes
+}
+
+#[test]
+fn ok_keeps_both_counters_and_reads_status_before_warnings() {
+    let packet = b"\0\xfd\x03\x02\x01\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x03\x01\x08\0info";
+    let (result, flags) = read(&mut reply(&[packet]), false).unwrap();
+    assert_eq!(flags, 0x103);
+    assert_eq!(result.affected_rows, 0x10203);
+    assert_eq!(result.last_insert_id, u64::MAX);
+    assert!(result.rows.is_empty() && result.columns.is_empty());
+    for n in 0..packet.len() - 4 {
+        assert!(ok(&packet[..n]).is_err());
+    }
+    assert!(ok(&[0xfe, 0, 0, 0, 0, 0, 0]).is_err());
+    assert!(ok(&[0, 0xfb, 0, 0, 0, 0, 0]).is_err());
+    assert!(ok(&[0, 0, 0xff, 0, 0, 0, 0]).is_err());
+    assert!(ok(&[0, 0, 0, 8, 0, 0, 0]).is_err());
+}
+
+#[test]
+fn prepare_consumes_exactly_one_eof_per_nonempty_block() {
+    let param = column("?", 6, 0, 63);
+    let field = column("id", 3, 0, 63);
+    let mut wire = reply(&[&param, &param, EOF, &field, EOF, &[42]]);
+    metadata(&mut wire, 0).unwrap();
+    metadata(&mut wire, 2).unwrap();
+    metadata(&mut wire, 1).unwrap();
+    assert_eq!(wire.read().unwrap(), vec![42]);
+    assert!(metadata(&mut reply(&[&param, EOF]), 2).is_err());
+    assert!(metadata(&mut reply(&[&param, MORE]), 1).is_err());
+    assert!(metadata(&mut reply(&[&param, &[0, 0, 0, 2, 0, 0, 0]]), 1).is_err());
+    assert!(matches!(metadata(&mut reply(&[]), 65536), Err(Error::TooLarge(_))));
+}
+
+#[test]
+fn malformed_column_definitions_fail_before_rows() {
+    let mut field = column("x", 3, 0, 63);
+    for n in 0..field.len() {
+        assert!(definition(&field[..n]).is_err());
+    }
+    field.push(0);
+    assert!(definition(&field).is_err());
+    field.pop();
+    let length = field.len() - 13;
+    field[length] = 11;
+    assert!(definition(&field).is_err());
+    field[length] = 12;
+    field[length - 2] = 0xff;
+    assert!(definition(&field).is_err());
+}
+
+#[test]
+fn both_formats_preserve_numbers_nulls_and_binary_strings() {
+    let id = column("id", 8, 0x20, 63);
+    let n = column("n", 8, 0, 63);
+    let text = column("名", 252, 0x80, 46);
+    let blob = column("b", 252, 0x80, 63);
+    let price = column("p", 246, 0, 63);
+    let f = column("f", 4, 0, 63);
+    let d = column("d", 5, 0, 63);
+    let empty = column("e", 253, 0, 45);
+    let null = column("z", 6, 0, 63);
+    let expected = vec![
+        Value::UInt(u64::MAX), Value::Int(i64::MIN), Value::Text("é".to_owned()),
+        Value::Bytes(vec![0, 255]), Value::Text("9007199254740993.00".to_owned()),
+        Value::Float(0.1_f32 as f64), Value::Float(-1.25), Value::Text(String::new()), Value::Null,
+    ];
+    let mut plain = b"\x1418446744073709551615\x14-9223372036854775808".to_vec();
+    let mut binary = vec![0, 0, 4];
+    binary.extend_from_slice(&u64::MAX.to_le_bytes());
+    binary.extend_from_slice(&i64::MIN.to_le_bytes());
+    let strings = b"\x02\xc3\xa9\x02\0\xff\x139007199254740993.00";
+    plain.extend_from_slice(strings);
+    plain.extend_from_slice(b"\x030.1\x05-1.25\0\xfb");
+    binary.extend_from_slice(strings);
+    binary.extend_from_slice(&0.1_f32.to_le_bytes());
+    binary.extend_from_slice(&(-1.25_f64).to_le_bytes());
+    binary.push(0);
+    for is_binary in [false, true] {
+        let data = if is_binary { &binary } else { &plain };
+        let mut wire = reply(&[&[9], &id, &n, &text, &blob, &price, &f, &d, &empty, &null, EOF, data, END]);
+        let (result, flags) = read(&mut wire, is_binary).unwrap();
+        assert_eq!(flags, 3);
+        assert_eq!(result.columns, ["id", "n", "名", "b", "p", "f", "d", "e", "z"]);
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0], expected);
+    }
+}
+
+#[test]
+fn null_bits_span_bytes_and_consume_no_value() {
+    let kinds = [Kind::Text, Kind::Bytes, Kind::Null, Kind::Null, Kind::Null, Kind::Null, Kind::Null, Kind::Text];
+    let values = row(&[0, 0xf4, 1, 0, 1, b'x'], true, &kinds).unwrap();
+    assert_eq!(values[0], Value::Null);
+    assert_eq!(values[1], Value::Bytes(vec![]));
+    assert_eq!(values[6], Value::Null);
+    assert_eq!(values[7], Value::Text("x".to_owned()));
+    assert!(row(&[0, 0xff], true, &kinds).is_err());
+    assert!(row(&[0, 0, 0xfb], true, &[Kind::Text]).is_err());
+    assert!(row(&[0], false, &[Kind::Null]).is_err());
+}
+
+#[test]
+fn integer_widths_control_sign_extension_and_range() {
+    for (code, width) in [(1, 1), (2, 2), (9, 4), (3, 4), (8, 8), (13, 2)] {
+        let signed = Column { code, unsigned: false, collation: 63 }.kind().unwrap();
+        let unsigned = Column { code, unsigned: true, collation: 63 }.kind().unwrap();
+        let mut bytes = vec![0xff; width];
+        let mut input = Packet(&bytes);
+        assert_eq!(value(&mut input, true, &signed).unwrap(), Value::Int(-1));
+        input.end().unwrap();
+        if code == 9 {
+            assert!(value(&mut Packet(&bytes), true, &unsigned).is_err());
+            bytes[3] = 0;
+            assert!(value(&mut Packet(&bytes), true, &signed).is_err());
+        }
+        let max = if code == 9 { 0xff_ffff } else { u64::MAX >> (64 - width * 8) };
+        assert_eq!(value(&mut Packet(&bytes), true, &unsigned).unwrap(), Value::UInt(max));
+    }
+    let tiny = Column { code: 1, unsigned: false, collation: 63 }.kind().unwrap();
+    assert!(row(b"\x03128", false, &[tiny]).is_err());
+    let big = Column { code: 8, unsigned: true, collation: 63 }.kind().unwrap();
+    assert!(row(b"\x1418446744073709551616", false, &[big]).is_err());
+}
+
+#[test]
+fn length_prefixes_are_checked_against_the_current_packet() {
+    let field = column("s", 253, 0, 45);
+    let long = b"\xfe\x01\0\0\0\0\0\0\0x";
+    let mut wire = reply(&[&[1], &field, EOF, long, &[0xfc, 1, 0, b'y'], &[0], &[0xfb], END]);
+    let (result, _) = read(&mut wire, false).unwrap();
+    assert_eq!(result.rows, vec![
+        vec![Value::Text("x".to_owned())], vec![Value::Text("y".to_owned())],
+        vec![Value::Text(String::new())], vec![Value::Null],
+    ]);
+    assert!(row(&[0xfd, 2, 0, 0, b'z'], false, &[Kind::Text]).is_err());
+    assert!(row(&[0xfe, 255, 255, 255, 255, 255, 255, 255, 255], false, &[Kind::Bytes]).is_err());
+    assert!(row(&[1, 0xff], false, &[Kind::Text]).is_err());
+    assert!(row(&[0, 0, 1, 0xff], true, &[Kind::Text]).is_err());
+}
+
+#[test]
+fn lengths_cross_the_null_marker_and_the_two_byte_limit() {
+    for (size, prefix) in [(250, vec![250]), (251, vec![252, 251, 0]),
+                           (65535, vec![252, 255, 255]), (65536, vec![253, 0, 0, 1])] {
+        let payload = vec![0xfb; size];
+        let mut bytes = prefix;
+        bytes.extend_from_slice(&payload);
+        assert_eq!(row(&bytes, false, &[Kind::Bytes]).unwrap(), vec![Value::Bytes(payload)]);
+        bytes.pop();
+        assert!(row(&bytes, false, &[Kind::Bytes]).is_err());
+    }
+}
+
+#[test]
+fn truncated_or_extra_row_bytes_and_invalid_numbers_are_errors() {
+    let kinds = [Kind::Float, Kind::Double, Kind::Bytes];
+    let bytes = [0; 15];
+    for n in 0..bytes.len() {
+        assert!(row(&bytes[..n], true, &kinds).is_err());
+    }
+    assert!(row(&[1, 4], true, &[Kind::Text]).is_err());
+    assert!(row(&[0, 4, 0], true, &[Kind::Text]).is_err());
+    assert!(row(&[0, 0], false, &[Kind::Text]).is_err());
+    assert!(row(b"\x03NaN", false, &[Kind::Double]).is_err());
+    assert!(row(b"\x051e100", false, &[Kind::Float]).is_err());
+    assert!(row(b"\x061e-100", false, &[Kind::Float]).is_err());
+    assert!(row(b"\x061e-500", false, &[Kind::Double]).is_err());
+    assert_eq!(row(b"\x060e-500", false, &[Kind::Double]).unwrap(), vec![Value::Float(0.0)]);
+    assert!(row(&[0, 0, 0, 0, 0x80, 0x7f], true, &[Kind::Float]).is_err());
+}
+
+#[test]
+fn final_eof_is_required_and_an_error_after_rows_discards_them() {
+    let field = column("s", 253, 0, 45);
+    let mut wire = reply(&[&[1], &field, EOF, END]);
+    let (empty, flags) = read(&mut wire, false).unwrap();
+    assert!(empty.rows.is_empty());
+    assert_eq!(flags, 3);
+    assert_eq!(read(&mut reply(&[&[1], &field, EOF]), false), Err(Error::Io(ErrorKind::UnexpectedEof)));
+    let mut wire = reply(&[&[1], &field, EOF, &[0], b"\xff\x01\0oops"]);
+    assert!(matches!(read(&mut wire, false), Err(Error::Server { code: 1, .. })));
+    assert!(read(&mut reply(&[&[1], &field, EOF, MORE]), false).is_err());
+    assert!(read(&mut reply(&[&[1], &field, EOF, &[0xfe, 0, 0, 0]]), false).is_err());
+    assert!(read(&mut reply(&[&[1], &field, &[0xfe, 0, 0, 64, 0], END]), false).is_err());
+    assert!(read(&mut reply(&[&[1], &column("t", 10, 0, 63), EOF, END]), true).is_err());
+    assert!(read(&mut reply(&[&[0xfb]]), false).is_err());
+    assert!(read(&mut reply(&[&[1, 0]]), false).is_err());
+}
+
+#[test]
+fn limits_apply_before_allocating_columns_rows_or_values() {
+    let mut wire = reply(&[&[0xfe, 255, 255, 255, 255, 255, 255, 255, 255]]);
+    assert!(matches!(read(&mut wire, false), Err(Error::TooLarge(_))));
+    let mut remaining = 4;
+    let mut wire = reply(&[&[0; 4], &[0]]);
+    packet(&mut wire, &mut remaining).unwrap();
+    assert!(matches!(packet(&mut wire, &mut remaining), Err(Error::TooLarge(_))));
+    check_row_count(MAX_ROWS, 1).unwrap();
+    assert!(check_row_count(MAX_ROWS + 1, 1).is_err());
+    check_row_count(MAX_VALUES / MAX_COLUMNS, MAX_COLUMNS).unwrap();
+    assert!(check_row_count(MAX_VALUES / MAX_COLUMNS + 1, MAX_COLUMNS).is_err());
+}

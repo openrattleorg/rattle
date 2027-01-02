@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+
+//! MySQL 8 connection phase, Protocol 4.1 and caching_sha2_password.
+//! Plain TCP supports fast authentication with a cached password. A cache
+//! miss with a nonempty password needs verified TLS. We do not request an
+//! RSA key over an unauthenticated connection.
+
+use crate::wire::{MAX_PACKET, Phase, Wire};
+use crate::{Config, Error, response};
+use crypto::sha256;
+use std::time::Instant;
+
+mod transport;
+pub(crate) use transport::Stream;
+
+const CONNECT_WITH_DB: u32 = 0x0008;
+const PROTOCOL_41: u32 = 0x0200;
+const SSL: u32 = 0x0800;
+const SECURE_CONNECTION: u32 = 0x8000;
+const PLUGIN_AUTH: u32 = 0x0008_0000;
+const REQUIRED: u32 = PROTOCOL_41 | SECURE_CONNECTION | PLUGIN_AUTH;
+const OPTIONAL: u32 = 0x0001 | 0x0004 | 0x2000; // LONG_PASSWORD, LONG_FLAG, TRANSACTIONS
+const PLUGIN: &[u8] = b"caching_sha2_password\0";
+const UTF8MB4_GENERAL_CI: u8 = 45;
+
+/// Check lengths and field terminators before opening a socket.
+fn validate(config: &Config) -> Result<(), Error> {
+    if config.host.is_empty() || config.host.contains('\0') || config.port == 0 {
+        return Err(Error::Invalid("invalid host or port"));
+    }
+    if config.timeout.is_zero() {
+        return Err(Error::Invalid("the timeout must be positive"));
+    }
+    if config.user.is_empty() || config.user.contains('\0') || config.user.chars().count() > 32 {
+        return Err(Error::Invalid("invalid MySQL user name"));
+    }
+    if let Some(db) = &config.database {
+        if db.is_empty() || db.contains('\0') || db.chars().count() > 64 {
+            return Err(Error::Invalid("invalid MySQL database name"));
+        }
+    }
+    if config.password.len() >= MAX_PACKET || config.password.contains('\0') {
+        return Err(Error::Invalid("password too long or contains a zero byte"));
+    }
+    Ok(())
+}
+
+/// Read the capabilities and the two parts of the challenge in HandshakeV10.
+fn greeting(packet: &[u8]) -> Result<(u32, [u8; 20]), Error> {
+    let Some(version) = packet.strip_prefix(&[10]) else {
+        return Err(Error::Protocol("expected MySQL protocol version 10"));
+    };
+    let end = version.iter().position(|&b| b == 0).ok_or(Error::Protocol("missing server version"))?;
+    let fields = &version[end + 1..];
+    if end == 0 || fields.len() < 44 || fields[12] != 0 || fields[21..31] != [0; 10] {
+        return Err(Error::Protocol("malformed server greeting"));
+    }
+    let capabilities = u32::from_le_bytes([fields[13], fields[14], fields[18], fields[19]]);
+    if capabilities & REQUIRED != REQUIRED {
+        return Err(Error::Protocol("server lacks Protocol 4.1 plugin authentication"));
+    }
+    if fields[20] != 21 || fields[43] != 0 {
+        return Err(Error::Protocol("invalid authentication challenge"));
+    }
+    // The server announces its default before it knows the account. Both
+    // defaults supply a 20-byte challenge. We always reply with caching_sha2_password.
+    let default_plugin = &fields[44..];
+    if default_plugin != PLUGIN && default_plugin != b"mysql_native_password\0" {
+        return Err(Error::Authentication("unsupported authentication plugin in server greeting"));
+    }
+    let mut nonce = [0; 20];
+    nonce[..8].copy_from_slice(&fields[4..12]);
+    nonce[8..].copy_from_slice(&fields[31..43]);
+    Ok((capabilities, nonce))
+}
+
+/// Build the common prefix of SSLRequest and HandshakeResponse41 without account details.
+fn header(config: &Config, offered: u32) -> Result<Vec<u8>, Error> {
+    let mut flags = REQUIRED | (offered & OPTIONAL);
+    if config.database.is_some() {
+        if offered & CONNECT_WITH_DB == 0 {
+            return Err(Error::Protocol("server cannot select a database at login"));
+        }
+        flags |= CONNECT_WITH_DB;
+    }
+    if config.tls_roots.is_some() {
+        if offered & SSL == 0 {
+            return Err(Error::Authentication("the server does not offer TLS"));
+        }
+        flags |= SSL;
+    }
+    let mut bytes = vec![0; 32];
+    bytes[..4].copy_from_slice(&flags.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(MAX_PACKET as u32).to_le_bytes());
+    bytes[8] = UTF8MB4_GENERAL_CI;
+    Ok(bytes)
+}
+
+/// Build the caching_sha2_password response for the challenge in this handshake.
+fn scramble(password: &str, nonce: &[u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let first = sha256(password.as_bytes());
+    let mut input = sha256(&first).to_vec();
+    input.extend_from_slice(nonce);
+    let mut token = sha256(&input);
+    for i in 0..32 {
+        token[i] ^= first[i];
+    }
+    token.to_vec()
+}
+
+/// Finish HandshakeResponse41 using only the features agreed with the server.
+fn handshake_response(mut bytes: Vec<u8>, config: &Config, nonce: &[u8]) -> Vec<u8> {
+    bytes.extend_from_slice(config.user.as_bytes());
+    bytes.push(0);
+    let token = scramble(&config.password, nonce);
+    bytes.push(token.len() as u8);
+    bytes.extend_from_slice(&token);
+    if let Some(db) = &config.database {
+        bytes.extend_from_slice(db.as_bytes());
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(PLUGIN);
+    bytes
+}
+
+/// Handle at most one plugin switch and one authentication challenge, then require a final OK.
+fn finish(wire: &mut Wire<Stream>, password: &str) -> Result<u16, Error> {
+    let mut packet = wire.read_packet(Phase::Login)?;
+    if packet[0] == 0xfe {
+        let data = packet[1..].strip_prefix(PLUGIN)
+            .ok_or(Error::Authentication("unsupported authentication switch"))?;
+        let nonce = match data.len() {
+            20 => data,
+            21 if data[20] == 0 => &data[..20],
+            _ => return Err(Error::Protocol("invalid authentication switch challenge")),
+        };
+        wire.write(&scramble(password, nonce))?;
+        packet = wire.read_packet(Phase::Login)?;
+    }
+    match packet.as_slice() {
+        [1, 3] => packet = wire.read_packet(Phase::Login)?,
+        [1, 4] => {
+            if !password.is_empty() && !matches!(&wire.stream, Stream::Tls(_, _)) {
+                return Err(Error::Authentication("full caching_sha2_password authentication requires TLS"));
+            }
+            let mut answer = password.as_bytes().to_vec();
+            answer.push(0);
+            wire.write(&answer)?;
+            packet = wire.read_packet(Phase::Login)?;
+        }
+        _ => {}
+    }
+    if packet[0] != 0 {
+        return Err(Error::Protocol("expected a final authentication OK"));
+    }
+    let (_, status) = response::ok(&packet)?;
+    Ok(status)
+}
+
+/// Open the transport, negotiate capabilities and sign in under one deadline.
+pub(crate) fn connect(config: &Config) -> Result<(Wire<Stream>, u16), Error> {
+    validate(config)?;
+    let deadline = Instant::now().checked_add(config.timeout).ok_or(Error::Invalid("timeout too long"))?;
+    let client = transport::client(config)?;
+    let mut wire = Wire { stream: Stream::open(config, deadline)?, sequence: 0 };
+    let phase = if client.is_some() { Phase::BeforeTls } else { Phase::Login };
+    let (offered, nonce) = greeting(&wire.read_packet(phase)?)?;
+    let prefix = header(config, offered)?;
+    if let Some(client) = client {
+        wire.write(&prefix)?;
+        wire.stream = wire.stream.upgrade(client)?;
+    }
+    wire.write(&handshake_response(prefix, config, &nonce))?;
+    let status = finish(&mut wire, &config.password)?;
+    wire.stream.logged_in(config.timeout);
+    Ok((wire, status))
+}
+
+#[cfg(test)]
+mod tests;

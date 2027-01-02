@@ -571,6 +571,13 @@ class SharedLists(Judging):
     def test_a_lesson_that_loses_its_guard_is_held(self):
         self.assertEqual(self.go("lessons:\n  a:\n    guards: []\n"), ("hold", ["list"]))
 
+    def test_a_crates_list_that_loses_a_planted_bug_is_held(self):
+        row = '("csv", "csv/src/lib.rt", "a", "b", "t"),\n'
+        for new, said in ((row + row.replace('"a"', '"c"'), ("auto", [])), ("", ("hold", ["list"]))):
+            files = [{"path": "stack/csv/controls.txt", "status": "M", "old_mode": "100644", "new_mode": "100644",
+                      "old": row.encode(), "data": new.encode()}]
+            self.assertEqual(self.judge(files=files, owners=G.owner_rules("* @o\n/stack/\n")), said)
+
 
 class Conflicts(unittest.TestCase):
     """conflicts() and conflict_text(): in which files a pull request conflicts, and whose move that is."""

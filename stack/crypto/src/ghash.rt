@@ -21,9 +21,11 @@
 //! * **Reduction.** The 255-bit product is folded back with `x^128 = x^7 + x^2 + x + 1`: the high half
 //!   is added in shifted by 0, 1, 2 and 7, and the few bits that overflow past `x^127` once more.
 //!
-//! Every step is a multiplication, shift, AND or XOR, so the time does not depend on the data. Not
-//! proved, not measured for timing, no outside review.
+//! Every step is a multiplication, shift, AND or XOR, so the time does not depend on the data. The
+//! functions between the marks below are proved against `gcm/specs/Lib.antt`; the rest is not
+//! proved. Not measured for timing, no outside review.
 
+// BEGIN gcm/src/ghash.rt, without its clauses. .github/scripts/proved_text.py checks it.
 /// Reverses the order of the 64 bits.
 fn reverse_bits(mut x: u64) -> u64 {
     x = ((x >> 1) & 0x5555_5555_5555_5555) | ((x & 0x5555_5555_5555_5555) << 1);
@@ -113,14 +115,16 @@ impl GHash {
     /// All of `data`, the last block padded with zeros if it is short. GCM pads the additional data
     /// and the ciphertext each on its own (SP 800-38D section 7.1), so this is called once for each.
     pub fn update_padded(&mut self, data: &[u8]) {
-        let mut chunks = data.chunks_exact(16);
-        for chunk in &mut chunks {
-            self.update_block(chunk.try_into().unwrap());
+        let mut i = 0;
+        while data.len() - i >= 16 {
+            let mut block = [0u8; 16];
+            block.copy_from_slice(&data[i..i + 16]);
+            self.update_block(&block);
+            i += 16;
         }
-        let rest = chunks.remainder();
-        if !rest.is_empty() {
+        if i < data.len() {
             let mut last = [0u8; 16];
-            last[..rest.len()].copy_from_slice(rest);
+            last[..data.len() - i].copy_from_slice(&data[i..]);
             self.update_block(&last);
         }
     }
@@ -135,6 +139,15 @@ impl GHash {
         store(self.y)
     }
 }
+
+/// GHASH of the additional data and the ciphertext, as the tag of GCM has it (SP 800-38D section 7.1, step 4).
+pub fn ghash_of(h: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    let mut hash = GHash::new(h);
+    hash.update_padded(aad);
+    hash.update_padded(ciphertext);
+    hash.finish(aad.len() as u64, ciphertext.len() as u64)
+}
+// END gcm/src/ghash.rt
 
 #[cfg(test)]
 mod tests {

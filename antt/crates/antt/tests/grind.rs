@@ -179,7 +179,12 @@ sealed n = n
 
 /// What `antt report` says of each declaration of a file with `HEAD` and `text`: its status, and its first error's code and words.
 fn report(tag: &str, text: &str) -> BTreeMap<String, (String, String, String)> {
-    let out = run(tag, &[("Lib.antt", &format!("{HEAD}{text}"))]);
+    report_alone(tag, &format!("{HEAD}{text}"))
+}
+
+/// The same for a module that has its own imports in place of [`HEAD`].
+fn report_alone(tag: &str, text: &str) -> BTreeMap<String, (String, String, String)> {
+    let out = run(tag, &[("Lib.antt", text)]);
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
     let text = |v: &serde_json::Value| {
         let words = v.as_str().unwrap_or("").split_whitespace();
@@ -13859,6 +13864,51 @@ g_false i n h = grind (arith, bump_step)
         assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
     }
     assert_eq!(said["g_false"].0, "rejected", "{}", said["g_false"].2);
+}
+
+/// A goal of a program outside this repository. The keys of a listed lemma that go by the values of numbers come after all others:
+/// before that they used up the instances, and `grind` gave up.
+#[test]
+fn a_listed_lemma_of_numbers_leaves_room_for_the_others() {
+    let said = report_alone(
+        "listed-last",
+        "from Prim.Native.Nat use ℕ, bit_and, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌
+from std.Path use ◌≡◌
+from std.Bool use cond
+from std.Option use some
+from std.List use List
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, lengths, set
+from native.Bits use bit_and-le_left
+
+abbrev at_bank : ℕ → ℕ → ℕ → ℕ → ℕ
+at_bank len size bank addr =
+    let banks = len / size in
+    let within = bit_and addr (size - 1) in
+    cond (eqb banks 0) (addr % len) (((bank % banks) * size + within) % len)
+
+abbrev stored : (chr ram : List ℕ) → (size bank addr byte : ℕ) → List ℕ
+stored chr ram size bank addr byte =
+    cond (eqb (length chr) 0)
+        (cond (eqb (length ram) 0) ram (set ram (at_bank (length ram) size bank addr) byte))
+        ram
+
+abbrev stored_by : (banks chr ram : List ℕ) → (addr byte : ℕ) → List ℕ
+stored_by banks chr ram addr byte =
+    let slot = bit_and (addr / 1024) 7 in
+    stored chr ram 1024 (get_or banks slot 0) addr byte
+
+abbrev Each : (ℕ → Type 0) → List ℕ → Type 0
+Each Holds all = (index item : ℕ) → get_elem? all index ≡ some item → Holds item
+
+g_bank : (banks chr old new last : List ℕ) (addr byte slot e : ℕ) → length banks ≡ 8
+    → Each (λ item. item < 2 ^ 8) banks → Each (λ item. item < 2 ^ 8) chr → length last ≡ length old
+    → slot ≡ bit_and (addr / 2 ^ 10) 7 → get_elem? banks slot ≡ some e → length new ≡ length old
+    → new ≡ stored chr old 1024 e addr byte → last ≡ new → last ≡ stored_by banks chr old addr byte
+g_bank banks chr old new last addr byte slot e h1 h2 h3 h4 h5 h6 h7 h8 h9 = grind (lengths, bit_and-le_left)
+",
+    );
+    assert_eq!(said["g_bank"].0, "admitted", "{}", said["g_bank"].2);
 }
 
 /// A rule `(P x y → ⊥) → x ≡ y` is taken at a denial of the context, and where its end itself is wanted: the facts may deny `P` for

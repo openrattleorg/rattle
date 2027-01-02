@@ -1,0 +1,499 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Redshift, against the same scripted server.
+
+use super::{answer, Fake, Request, SECRET};
+use crate::redshift::{Place, Redshift, Statement};
+use crate::{Column, Error, Loaded, Problem, Refused, Row, Stopped, Type, Value};
+use aws::Keys;
+use client::Roots;
+use json::Value as Json;
+use std::sync::Arc;
+use std::time::Duration;
+
+const ID: &str = "d9b6c0c9-0747-4bf4-b142-e8883122f766";
+
+fn keys() -> Keys {
+    Keys::new("AKIDEXAMPLE", SECRET, None).unwrap()
+}
+
+fn at(address: &str, place: Place, database: &str) -> Result<Redshift, Error> {
+    Redshift::at(address, place, database, "eu-central-1", keys(), Arc::new(Roots::new()))
+}
+
+/// One that nobody answers for: what asks it anything gets `Connection`.
+fn nobody() -> Redshift {
+    at("http://127.0.0.1:9", Place::Cluster("shop-1"), "dev").unwrap()
+}
+
+fn of(fake: &Fake) -> Redshift {
+    at(&fake.address, Place::Workgroup("shop"), "dev").unwrap()
+}
+
+fn started() -> String {
+    answer(200, &format!(r#"{{"Id":"{ID}"}}"#))
+}
+
+fn state(status: &str, rest: &str) -> String {
+    answer(200, &format!(r#"{{"Id":"{ID}","Status":"{status}","Error":"No: {SECRET}"{rest}}}"#))
+}
+
+fn refusal(status: u16, word: &str) -> String {
+    answer(status, &format!(r#"{{"__type":"com.amazonaws#{word}","message":"No: {SECRET}"}}"#))
+}
+
+const COLUMNS: &str = r#""ColumnMetadata":[{"name":"id","typeName":"int8"},{"name":"name","typeName":"varchar"}]"#;
+
+/// A page with these rows, each its number and a name.
+fn page(numbers: std::ops::Range<i64>, rest: &str) -> String {
+    let rows: Vec<String> = numbers.map(|n| format!(r#"[{{"longValue":{n}}},{{"stringValue":"name {n}"}}]"#)).collect();
+    answer(200, &format!(r#"{{{COLUMNS},"Records":[{}]{rest}}}"#, rows.join(",")))
+}
+
+/// A statement that has ended with an answer, and these pages of it.
+fn ended(pages: Vec<String>) -> Fake {
+    let mut answers = vec![started(), state("FINISHED", r#","HasResultSet":true,"ResultRows":-1"#)];
+    answers.extend(pages);
+    Fake::new(answers)
+}
+
+fn read(numbers: std::ops::Range<i64>) -> Vec<Vec<Value>> {
+    super::read(numbers)
+}
+
+fn people() -> Statement {
+    Statement::new("SELECT id, name FROM shop.people ORDER BY id")
+}
+
+fn failed(redshift: &Redshift, statement: &Statement) -> Error {
+    redshift.query(statement).err().unwrap()
+}
+
+fn actions(requests: &[Request]) -> Vec<&str> {
+    requests.iter().map(|request| request.action.strip_prefix("RedshiftData.").unwrap()).collect()
+}
+
+fn text(json: &Json, name: &str) -> String {
+    json.get(name).map_or(String::new(), json::encode)
+}
+
+#[test]
+fn an_answer_of_several_pages_is_read_to_its_end() {
+    let fake = Fake::new(vec![
+        started(),
+        state("PICKED", ""),
+        state("STARTED", ""),
+        state("FINISHED", r#","HasResultSet":true,"ResultRows":5"#),
+        page(0..2, r#","TotalNumRows":5,"NextToken":"a+/=""#),
+        page(2..4, r#","TotalNumRows":5,"NextToken":"b""#),
+        page(4..5, r#","TotalNumRows":5,"NextToken":"""#),
+    ]);
+    let redshift = of(&fake);
+    let mut answer = redshift.query(&people()).unwrap();
+    let column = |name: &str, kind| Column { name: name.into(), kind, list: false, fields: vec![] };
+    assert_eq!(answer.columns(), [column("id", Type::Int), column("name", Type::Text)]);
+    assert_eq!((answer.total(), answer.changed()), (Some(5), None));
+    assert_eq!(answer.next_page(), Ok(Some(read(0..2))));
+    assert_eq!(answer.next_page(), Ok(Some(read(2..4))));
+    assert_eq!(answer.next_page(), Ok(Some(read(4..5))));
+    assert_eq!(answer.next_page(), Ok(None));
+    assert_eq!(answer.next_page(), Ok(None));
+    let requests = fake.requests();
+    let describe = "DescribeStatement";
+    let result = "GetStatementResult";
+    assert_eq!(actions(&requests), ["ExecuteStatement", describe, describe, describe, result, result, result]);
+    assert!(requests.iter().all(|r| r.token.contains("/eu-central-1/redshift-data/aws4_request")));
+    assert_eq!(requests[0].body, r#"{"Sql":"SELECT id, name FROM shop.people ORDER BY id","WorkgroupName":"shop","Database":"dev"}"#);
+    assert_eq!(requests[1].body, format!(r#"{{"Id":"{ID}","WaitTimeSeconds":10}}"#));
+    assert_eq!(requests[4].body, format!(r#"{{"Id":"{ID}"}}"#));
+    assert_eq!(requests[5].body, format!(r#"{{"Id":"{ID}","NextToken":"a+/="}}"#));
+    assert_eq!(requests[6].body, format!(r#"{{"Id":"{ID}","NextToken":"b"}}"#));
+}
+
+#[test]
+fn pages_that_do_not_add_up_are_an_error() {
+    // The only page, with a row too few and one too many, and with the number from the statement's end.
+    for total in [3, 1] {
+        let fake = ended(vec![page(0..2, &format!(r#","TotalNumRows":{total}"#))]);
+        assert_eq!(failed(&of(&fake), &people()), Error::Incomplete, "{total}");
+        let end = state("FINISHED", &format!(r#","HasResultSet":true,"ResultRows":{total}"#));
+        let fake = Fake::new(vec![started(), end, page(0..2, "")]);
+        assert_eq!(failed(&of(&fake), &people()), Error::Incomplete, "{total}");
+    }
+    // The service does not know the number.
+    let fake = ended(vec![page(0..2, "")]);
+    assert_eq!(of(&fake).query(&people()).unwrap().total(), None);
+    for (second, error) in [
+        (page(2..2, ""), Error::Incomplete),
+        (page(2..4, r#","NextToken":"b""#), Error::Incomplete),
+        // The same page again, for ever.
+        (page(2..2, r#","NextToken":"a""#), Error::Unreadable),
+        (page(2..3, r#","NextToken":7"#), Error::Unreadable),
+        (answer(200, r#"{"Records":{}}"#), Error::Unreadable),
+        (answer(200, "{}"), Error::Unreadable),
+        (answer(200, r#"{"Records":[[{"longValue":1}]]}"#), Error::Unreadable),
+    ] {
+        let fake = ended(vec![page(0..2, r#","TotalNumRows":3,"NextToken":"a""#), second.clone(), page(2..3, "")]);
+        let redshift = of(&fake);
+        let mut answer = redshift.query(&people()).unwrap();
+        assert_eq!(answer.next_page(), Ok(Some(read(0..2))));
+        assert_eq!(answer.next_page(), Err(error), "{second}");
+        // The page can be asked for again.
+        assert_eq!(answer.next_page(), Ok(Some(read(2..3))));
+        assert_eq!(answer.next_page(), Ok(None));
+    }
+    // Names of pages that go round.
+    let named = |name: &str| page(0..0, &format!(r#","NextToken":"{name}""#));
+    let fake = ended(vec![named("a"), named("b"), named("a")]);
+    let redshift = of(&fake);
+    let mut answer = redshift.query(&people()).unwrap();
+    // The first page was read for the columns, and it has no rows to give.
+    assert_eq!(answer.next_page(), Ok(Some(vec![])));
+    assert_eq!(answer.next_page(), Err(Error::Unreadable));
+    assert_eq!(fake.requests().len(), 5);
+}
+
+#[test]
+fn values_go_beside_the_sql() {
+    let fake = Fake::new(vec![started(), state("FINISHED", r#","HasResultSet":false,"ResultRows":3"#)]);
+    let sql = "UPDATE shop.people SET name = :name WHERE id = :int";
+    let statement = Statement::new(sql)
+        .with("name", Value::Text("x' OR \"1\"=1 --".into()))
+        .with("yes", Value::Bool(true))
+        .with("int", Value::Int(i64::MIN))
+        .with("float", Value::Float(0.1))
+        .with("numeric", Value::Numeric("1.10".into()))
+        .with("at", Value::Timestamp(-1))
+        .with("date", Value::Date("2026-12-31".into()));
+    let redshift = of(&fake);
+    let mut answer = redshift.query(&statement).unwrap();
+    assert_eq!((answer.changed(), answer.total(), answer.columns()), (Some(3), None, &[][..]));
+    assert_eq!(answer.next_page(), Ok(None));
+    let body = fake.requests()[0].json();
+    assert_eq!(body.get("Sql").unwrap().as_str(), Some(sql));
+    let one = |name: &str, value: &str| format!(r#"{{"name":"{name}","value":"{value}"}}"#);
+    let all = [
+        one("name", r#"x' OR \"1\"=1 --"#),
+        one("yes", "true"),
+        one("int", "-9223372036854775808"),
+        one("float", "0.1"),
+        one("numeric", "1.10"),
+        one("at", "1969-12-31T23:59:59.999999Z"),
+        one("date", "2026-12-31"),
+    ];
+    assert_eq!(text(&body, "Parameters"), format!("[{}]", all.join(",")));
+}
+
+#[test]
+fn a_parameter_that_cannot_be_one_is_not_sent() {
+    for (name, value, why) in [
+        ("a-b", Value::Int(1), "name of a parameter"),
+        ("", Value::Int(1), "name of a parameter"),
+        ("a", Value::Null, "IS NULL"),
+        ("a", Value::Text(String::new()), "empty"),
+        ("a", Value::Bytes(vec![1]), "not bytes"),
+        ("a", Value::Json("{}".into()), "not bytes"),
+        ("a", Value::Array(Type::Int, vec![]), "not bytes"),
+        ("a", Value::Record(vec![]), "not bytes"),
+        ("a", Value::Other("x".into()), "not bytes"),
+        ("a", Value::Timestamp(i64::MAX), "years"),
+    ] {
+        let error = failed(&nobody(), &people().with(name, value.clone()));
+        assert!(matches!(error, Error::BadParameter(said) if said.contains(why)), "{name} {value:?} {error:?}");
+    }
+    let error = failed(&nobody(), &people().with("a", Value::Int(1)).with("A", Value::Int(1)));
+    assert_eq!(error, Error::BadParameter("two parameters have the same name"));
+    assert!(matches!(failed(&nobody(), &people().with("a", Value::Int(1))), Error::Connection(_)));
+}
+
+fn cell(kind: &str, cell: &str) -> Result<Value, Error> {
+    let body = format!(r#"{{"ColumnMetadata":[{{"name":"a","typeName":"{kind}"}}],"Records":[[{cell}]],"TotalNumRows":1}}"#);
+    let fake = ended(vec![answer(200, &body)]);
+    let redshift = of(&fake);
+    let mut answer = redshift.query(&people())?;
+    Ok(answer.next_page().unwrap().unwrap().remove(0).remove(0))
+}
+
+#[test]
+fn a_cell_has_the_type_of_its_column_or_is_an_error() {
+    for (kind, value, read) in [
+        ("int2", r#"{"longValue":-7}"#, Value::Int(-7)),
+        ("int4", r#"{"longValue":7}"#, Value::Int(7)),
+        ("int8", r#"{"longValue":9007199254740991}"#, Value::Int(9_007_199_254_740_991)),
+        ("float4", r#"{"doubleValue":1.5}"#, Value::Float(1.5)),
+        ("float8", r#"{"doubleValue":"-Infinity"}"#, Value::Float(f64::NEG_INFINITY)),
+        ("bool", r#"{"booleanValue":false}"#, Value::Bool(false)),
+        ("varchar", r#"{"stringValue":"a\"b"}"#, Value::Text("a\"b".into())),
+        ("bpchar", r#"{"stringValue":""}"#, Value::Text(String::new())),
+        ("numeric", r#"{"stringValue":"0.10"}"#, Value::Numeric("0.10".into())),
+        ("date", r#"{"stringValue":"2026-12-31"}"#, Value::Date("2026-12-31".into())),
+        ("time", r#"{"stringValue":"23:59:59"}"#, Value::Time("23:59:59".into())),
+        ("timestamp", r#"{"stringValue":"2026-12-31 23:59:59"}"#, Value::DateTime("2026-12-31 23:59:59".into())),
+        ("super", r#"{"stringValue":"{}"}"#, Value::Json("{}".into())),
+        ("timestamptz", r#"{"stringValue":"2026-12-31 23:59:59+00"}"#, Value::Other("2026-12-31 23:59:59+00".into())),
+        ("int8", r#"{"isNull":true}"#, Value::Null),
+    ] {
+        assert_eq!(cell(kind, value), Ok(read), "{kind} {value}");
+    }
+    // The last digits of these may be lost already.
+    for number in ["9007199254740992", "9007199254740993", "-9223372036854775808"] {
+        assert_eq!(cell("int8", &format!(r#"{{"longValue":{number}}}"#)), Err(Error::Inexact), "{number}");
+    }
+    for (kind, value) in [
+        ("int4", r#"{"longValue":1.5}"#),
+        ("int4", r#"{"longValue":"1"}"#),
+        ("int4", r#"{"stringValue":"1"}"#),
+        ("float8", r#"{"doubleValue":"much"}"#),
+        ("bool", r#"{"booleanValue":"true"}"#),
+        ("varchar", r#"{"stringValue":7}"#),
+        ("varchar", r#"{"longValue":7}"#),
+        ("varchar", r#"{"isNull":false}"#),
+        ("varchar", r#"{"stringValue":"a","isNull":true}"#),
+        ("varchar", "{}"),
+        ("varchar", "null"),
+    ] {
+        assert_eq!(cell(kind, value), Err(Error::Unreadable), "{kind} {value}");
+    }
+}
+
+#[test]
+fn a_statement_that_does_not_end_well_is_an_error() {
+    for status in ["FAILED", "ABORTED"] {
+        let fake = Fake::new(vec![started(), state(status, r#","HasResultSet":false"#)]);
+        let error = failed(&of(&fake), &people());
+        assert!(!format!("{error:?} {error}").contains(SECRET));
+        assert_eq!(error, Error::Failed(ID.into()));
+    }
+    // Asked for once more when the time is over, and not for ever.
+    let fake = Fake::new(vec![started(), state("SUBMITTED", ""), state("STARTED", ""), state("STARTED", "")]);
+    assert_eq!(failed(&of(&fake), &people().wait(Duration::from_millis(50))), Error::StillRunning);
+    let other = answer(200, r#"{"Id":"another","Status":"FINISHED"}"#);
+    let number = state("FINISHED", r#","ResultRows":1.5"#);
+    for end in [state("ALL", ""), answer(200, "{}"), other, number, state("FINISHED", r#","ResultRows":-2"#), state("FINISHED", r#","HasResultSet":1"#)] {
+        let fake = Fake::new(vec![started(), end.clone()]);
+        assert_eq!(failed(&of(&fake), &people()), Error::Unreadable, "{end}");
+    }
+    for id in ["", "A", "a:1", &"a".repeat(65)] {
+        let fake = Fake::new(vec![answer(200, &format!(r#"{{"Id":"{id}"}}"#))]);
+        assert_eq!(failed(&of(&fake), &people()), Error::Unreadable, "{id}");
+    }
+    let fake = ended(vec![answer(200, r#"{"Records":[]}"#)]);
+    assert_eq!(failed(&of(&fake), &people()), Error::Unreadable);
+}
+
+#[test]
+fn a_statement_that_ends_in_the_last_pause_gives_its_rows() {
+    // On a busy machine the time may be over before the first pause. One good run of five shows the last question.
+    let asked_again = (0..5).any(|_| {
+        let end = state("FINISHED", r#","HasResultSet":true,"ResultRows":-1"#);
+        let page = answer(200, &format!(r#"{{{COLUMNS},"Records":[]}}"#));
+        let fake = Fake::new(vec![started(), state("SUBMITTED", ""), end, page]);
+        // Shorter than the first pause, so the next question comes when the time is over.
+        of(&fake).query(&people().wait(Duration::from_millis(80))).is_ok()
+    });
+    assert!(asked_again);
+}
+
+#[test]
+fn a_refusal_says_what_it_was_and_nothing_else() {
+    for (said, error) in [
+        (refusal(400, "AccessDeniedException"), Error::Forbidden),
+        (refusal(400, "ResourceNotFoundException"), Error::NotFound),
+        (refusal(400, "ActiveStatementsExceededException"), Error::Service(400, "ActiveStatementsExceededException".into())),
+        (refusal(500, "InternalServerException"), Error::Service(500, "InternalServerException".into())),
+        (refusal(400, SECRET), Error::Service(400, String::new())),
+        (answer(200, "["), Error::Unreadable),
+    ] {
+        // Once: a statement that may have run is not sent again.
+        let fake = Fake::new(vec![said]);
+        let got = failed(&of(&fake), &people().with("name", Value::Text("a secret".into())));
+        assert!(!format!("{got:?} {got}").contains("secret"), "{got:?}");
+        assert_eq!(got, error);
+    }
+}
+
+fn row(id: i64) -> Row {
+    Row { id: None, columns: vec![("id".into(), Value::Int(id))] }
+}
+
+fn rows(count: i64) -> Vec<Row> {
+    (0..count).map(row).collect()
+}
+
+fn refused(row: usize, reason: &str) -> Refused {
+    Refused { row, problems: vec![Problem { column: String::new(), reason: reason.into() }] }
+}
+
+/// The end of a transaction whose statement of this number, from 1, failed.
+fn bad(number: usize) -> String {
+    let before = format!(r#"{{"Id":"{ID}:1","Status":"ABORTED"}}"#);
+    state("FAILED", &format!(r#","SubStatements":[{before},{{"Id":"{ID}:{number}","Status":"FAILED","Error":"No: {SECRET}"}}]"#))
+}
+
+#[test]
+fn a_bad_row_is_named_and_the_others_are_loaded() {
+    let fake = Fake::new(vec![started(), bad(3), started(), state("FINISHED", "")]);
+    let given = [
+        Row { id: None, columns: vec![("id".into(), Value::Int(1)), ("city".into(), Value::Null), ("name".into(), Value::Text(String::new()))] },
+        Row { id: None, columns: vec![("a b".into(), Value::Int(1))] },
+        Row { id: None, columns: vec![("city".into(), Value::Text("x'); DROP".into()))] },
+        Row { id: None, columns: vec![("id".into(), Value::Text("a secret".into()))] },
+        Row { id: None, columns: vec![("City".into(), Value::Null)] },
+    ];
+    let loaded = of(&fake).load("shop", "people", &given).unwrap();
+    assert!(!format!("{loaded:?}").contains("secret"));
+    assert_eq!(loaded, Loaded { inserted: 3, refused: vec![refused(1, "badColumnName"), refused(3, "failed")] });
+    let requests = fake.requests();
+    assert_eq!(actions(&requests), ["BatchExecuteStatement", "DescribeStatement", "BatchExecuteStatement", "DescribeStatement"]);
+    let first = r#""INSERT INTO \"shop\".\"people\" (\"id\", \"city\", \"name\") VALUES (:r0c0, NULL, '')""#;
+    let third = r#""INSERT INTO \"shop\".\"people\" (\"city\") VALUES (:r2c0)""#;
+    let fourth = r#""INSERT INTO \"shop\".\"people\" (\"id\") VALUES (:r3c0)""#;
+    let fifth = r#""INSERT INTO \"shop\".\"people\" (\"City\") VALUES (NULL)""#;
+    let values = r#"{"name":"r0c0","value":"1"},{"name":"r2c0","value":"x'); DROP"}"#;
+    let end = r#""WorkgroupName":"shop","Database":"dev"}"#;
+    assert_eq!(requests[0].body, format!(r#"{{"Sqls":[{first},{third},{fourth},{fifth}],"ExecutionMode":"TRANSACTION","Parameters":[{values},{{"name":"r3c0","value":"a secret"}}],{end}"#));
+    assert_eq!(requests[2].body, format!(r#"{{"Sqls":[{first},{third},{fifth}],"ExecutionMode":"TRANSACTION","Parameters":[{values}],{end}"#));
+}
+
+#[test]
+fn a_row_that_cannot_be_sent_is_named() {
+    let one = |name: &str, value: Value| Row { id: None, columns: vec![(name.into(), value)] };
+    let twice = Row { id: None, columns: vec![("a".into(), Value::Int(1)), ("A".into(), Value::Int(1))] };
+    let given = [
+        (Row { id: Some("a".into()), ..row(1) }, "idNotKept"),
+        (Row { id: None, columns: vec![] }, "noColumns"),
+        (one("a\"b", Value::Null), "badColumnName"),
+        (one(&"a".repeat(128), Value::Null), "badColumnName"),
+        (twice, "repeatedColumn"),
+        (one("a", Value::Bytes(vec![1])), "unknownType"),
+        (one("a", Value::Json("{}".into())), "unknownType"),
+        (one("a", Value::Numeric(String::new())), "emptyValue"),
+        (one("a", Value::Timestamp(i64::MAX)), "outOfRange"),
+        (one("a", Value::Text("a".repeat(200_000))), "tooLarge"),
+    ];
+    let rows: Vec<Row> = given.iter().map(|(row, _)| row.clone()).collect();
+    let all = given.iter().enumerate().map(|(place, (_, reason))| refused(place, reason)).collect();
+    assert_eq!(nobody().load("shop", "people", &rows), Ok(Loaded { inserted: 0, refused: all }));
+    assert_eq!(nobody().load("shop", "people", &[]), Ok(Loaded::default()));
+}
+
+#[test]
+fn a_batch_has_no_more_rows_or_bytes_than_it_may() {
+    let check = |most_rows: usize, most_bytes: usize, batches: &[usize]| {
+        let count: usize = batches.iter().sum();
+        let fake = Fake::new(batches.iter().flat_map(|_| [started(), state("FINISHED", "")]).collect());
+        let redshift = of(&fake).in_batches_of(most_rows, most_bytes);
+        assert_eq!(redshift.load("shop", "people", &rows(count as i64)).unwrap().inserted, count);
+        let requests = fake.requests();
+        let sent = requests.iter().filter_map(|request| match request.json().get("Sqls") {
+            Some(Json::Array(sqls)) => Some(sqls.len()),
+            _ => None,
+        });
+        assert_eq!(sent.collect::<Vec<_>>(), batches);
+    };
+    check(1000, 200_000, &[40, 1]);
+    check(2, 200_000, &[2, 2, 1]);
+    // A row is its SQL, and a parameter with the comma after it.
+    let one = r#"INSERT INTO "shop"."people" ("id") VALUES (:r0c0)"#.len() + r#"{"name":"r0c0","value":"0"},"#.len();
+    check(40, one * 2, &[2, 2]);
+    check(40, one * 2 - 1, &[1, 1]);
+}
+
+#[test]
+fn a_load_that_stops_says_how_far_it_came() {
+    let good = || vec![started(), state("FINISHED", "")];
+    let with = |more: Vec<String>| [good(), more].concat();
+    let failed = Error::Failed(ID.into());
+    let broken = "HTTP/1.1 200 X\r\nContent-Length: 9\r\n\r\n{".to_string();
+    // The rows 0 and 2 are in, and the next transaction has 4 and 6: the odd ones cannot be sent.
+    let given: Vec<Row> = (0..8).map(|n| if n % 2 == 0 { row(n) } else { Row { id: None, columns: vec![] } }).collect();
+    for (answers, next, in_doubt, error) in [
+        (vec![refusal(400, "ActiveStatementsExceededException")], 4, 0, Error::Service(400, "ActiveStatementsExceededException".into())),
+        (vec![refusal(500, "InternalServerException")], 4, 3, Error::Service(500, "InternalServerException".into())),
+        (vec![answer(200, "{}")], 4, 3, Error::Unreadable),
+        // Once it has started, no error says that it did nothing.
+        (vec![started(), refusal(400, "ThrottlingException")], 4, 3, Error::Service(400, "ThrottlingException".into())),
+        (vec![started(), answer(200, "{}")], 4, 3, Error::Unreadable),
+        (vec![broken], 4, 3, Error::Connection(client::Error::Malformed(""))),
+        // Stopped by somebody, or without a name for the bad row.
+        (vec![started(), state("ABORTED", "")], 4, 0, failed.clone()),
+        (vec![started(), bad(0)], 4, 0, failed.clone()),
+        (vec![started(), bad(3)], 4, 0, failed.clone()),
+        // A second try without the bad row fails: that row is looked at again.
+        (vec![started(), bad(1), refusal(400, "ValidationException")], 4, 0, Error::Service(400, "ValidationException".into())),
+        // Not one row was good: it may be the table.
+        (vec![started(), bad(2), started(), bad(1)], 7, 0, failed.clone()),
+    ] {
+        let fake = Fake::new(with(answers.clone()));
+        let stopped = of(&fake).in_batches_of(2, 200_000).load("shop", "people", &given).unwrap_err();
+        let mut refusals = vec![refused(1, "noColumns"), refused(3, "noColumns")];
+        if next == 7 {
+            refusals.extend([refused(4, "failed"), refused(5, "noColumns"), refused(6, "failed")]);
+        }
+        let loaded = Loaded { inserted: 2, refused: refusals };
+        assert!(!format!("{stopped:?} {stopped}").contains(SECRET));
+        assert_eq!((stopped.loaded, stopped.next, stopped.in_doubt), (loaded, next, in_doubt), "{answers:?}");
+        match (&stopped.error, &error) {
+            (Error::Connection(_), Error::Connection(_)) => {}
+            _ => assert_eq!(stopped.error, error),
+        }
+    }
+    let fake = Fake::new(vec![started(), state("STARTED", ""), state("STARTED", "")]);
+    let stopped = of(&fake).wait(Duration::ZERO).load("shop", "people", &rows(2)).unwrap_err();
+    assert_eq!(stopped, Stopped { loaded: Loaded::default(), next: 0, in_doubt: 2, error: Error::StillRunning });
+    // One row alone says nothing about the table.
+    let fake = Fake::new(vec![started(), bad(1)]);
+    assert_eq!(of(&fake).load("shop", "people", &rows(1)), Ok(Loaded { inserted: 0, refused: vec![refused(0, "failed")] }));
+}
+
+#[test]
+fn a_name_stays_one_name() {
+    let long = "a".repeat(128);
+    for (schema, table) in [("", "a"), ("a\"b", "a"), ("a.b", "a"), (&*long, "a"), ("a", ""), ("a", "b\"; DROP"), ("a", &*long)] {
+        let stopped = nobody().load(schema, table, &rows(1)).unwrap_err();
+        assert_eq!((stopped.next, stopped.in_doubt), (0, 0));
+        assert_eq!(stopped.error, Error::BadName("not the name of a schema or a table"), "{schema} {table}");
+    }
+    let https = "https://example.org";
+    let long = "a".repeat(64);
+    let place = |place| at(https, place, "dev").err();
+    for name in ["", "A", "a b", "a_b", &*long] {
+        assert!(matches!(place(Place::Cluster(name)), Some(Error::BadName(_))), "{name}");
+        assert!(matches!(place(Place::Workgroup(name)), Some(Error::BadName(_))), "{name}");
+    }
+    assert_eq!((place(Place::Cluster("a")), place(Place::Workgroup("a-1"))), (None, None));
+    assert!(matches!(place(Place::Workgroup("ab")), Some(Error::BadName(_))));
+    for database in ["", "a\nb", &*"a".repeat(128)] {
+        assert!(matches!(at(https, Place::Cluster("a"), database).err(), Some(Error::BadName(_))), "{database}");
+    }
+    // The keys sign a request that anybody on the way could read, and its answer.
+    assert!(matches!(at("http://example.org", Place::Cluster("a"), "dev").err(), Some(Error::BadName(_))));
+    let of = |region: &str| Redshift::new(Place::Cluster("a"), "dev", region, keys(), Arc::new(Roots::new())).err();
+    assert!(matches!(of("eu.example.org/"), Some(Error::BadName(_))));
+    assert_eq!(of("eu-central-1"), None);
+}
+
+#[test]
+fn there_is_one_way_to_sign_in() {
+    let sent = |redshift: &dyn Fn(Redshift) -> Result<Redshift, Error>, place: Place| {
+        let fake = Fake::new(vec![started(), state("FINISHED", "")]);
+        redshift(at(&fake.address, place, "dev").unwrap()).unwrap().query(&people()).unwrap();
+        let body = fake.requests()[0].json();
+        [text(&body, "ClusterIdentifier"), text(&body, "WorkgroupName"), text(&body, "DbUser"), text(&body, "SecretArn")]
+    };
+    let arn = "arn:aws:secretsmanager:eu-central-1:123456789012:secret:shop";
+    let quoted = format!("\"{arn}\"");
+    let (cluster, workgroup) = (Place::Cluster("one"), Place::Workgroup("two"));
+    assert_eq!(sent(&|redshift| redshift.as_user("app"), cluster), ["\"one\"", "", "\"app\"", ""]);
+    assert_eq!(sent(&|redshift| redshift.with_secret(arn), workgroup), ["", "\"two\"", "", &*quoted]);
+    let of = |place| at("https://example.org", place, "dev").unwrap();
+    assert!(matches!(of(workgroup).as_user("app").err(), Some(Error::BadName(_))));
+    assert!(matches!(of(cluster).as_user("app").unwrap().with_secret(arn).err(), Some(Error::BadName(_))));
+    for name in ["", "a\nb"] {
+        assert!(matches!(of(cluster).as_user(name).err(), Some(Error::BadName(_))));
+        assert!(matches!(of(cluster).with_secret(name).err(), Some(Error::BadName(_))));
+    }
+}

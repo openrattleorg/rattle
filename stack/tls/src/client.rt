@@ -78,6 +78,7 @@
 //! | `WaitServerHello` | a second `HelloRetryRequest` | `unexpected_message` (section 4.1.4) |
 //! | `WaitServerHello` | a request that asks for nothing, or for a group not offered or sent | `illegal_parameter` |
 //! | `WaitEncryptedExtensions` | `EncryptedExtensions` | ALPN kept; another extension: `unsupported_extension` |
+//! | `WaitCertificate` | one `CertificateRequest` with `send_empty_certificate` | stay here, send an empty list before our `Finished` |
 //! | `WaitCertificate` | `Certificate` | a context: `illegal_parameter`; entry extensions: `unsupported_extension` |
 //! | `WaitCertificate` | `Certificate` with no certificate | `decode_error` |
 //! | `WaitCertificateVerify` | `CertificateVerify` | scheme not offered: `illegal_parameter`; the verifier's alert |
@@ -415,6 +416,8 @@ pub struct ClientConnection {
     /// The private key of each share that was sent, and its group.
     shares: Vec<([u8; 32], u16)>,
     retried: bool,
+    send_empty_certificate: bool,
+    certificate_requested: bool,
     /// Extension types that `EncryptedExtensions` may also carry (for the traces: none in real use).
     also_allowed: Vec<u16>,
     flight: Option<Flight>,
@@ -571,6 +574,11 @@ impl ClientConnection {
         ClientConnection::with_layer(config, random, layer)
     }
 
+    /// Opt in for this handshake only, before receiving any bytes from the server.
+    pub(crate) fn allow_empty_certificate(&mut self) {
+        self.send_empty_certificate = true;
+    }
+
     /// A connection to the server of `session`, with the configuration of the connection that the session came from
     /// (its name, verifier and protocols), whose hello offers to resume the session with a fresh key exchange. The
     /// session is used up, whatever follows.
@@ -659,6 +667,8 @@ impl ClientConnection {
             suites,
             shares,
             retried: false,
+            send_empty_certificate: false,
+            certificate_requested: false,
             also_allowed: Vec::new(),
             flight: None,
             alpn: None,
@@ -841,6 +851,7 @@ impl ClientConnection {
         (self.state == State::Connected).then(|| self.layer.suite())
     }
 
+    /// Report whether the handshake is complete, the connection is closing or an error ended it.
     pub fn status(&self) -> Status {
         match (&self.failed, self.state) {
             (Some(failed), _) => Status::Failed(*failed),
@@ -909,6 +920,11 @@ impl ClientConnection {
         match (self.state, kind) {
             (State::WaitServerHello, handshake_types::SERVER_HELLO) => self.on_server_hello(&message),
             (State::WaitEncryptedExtensions, handshake_types::ENCRYPTED_EXTENSIONS) => self.on_extensions(&message),
+            (State::WaitCertificate, handshake_types::CERTIFICATE_REQUEST)
+                if self.send_empty_certificate && !self.certificate_requested && !self.layer.is_quic() =>
+            {
+                self.on_certificate_request(&message)
+            }
             (State::WaitCertificate, handshake_types::CERTIFICATE) => self.on_certificate(&message),
             (State::WaitCertificateVerify, handshake_types::CERTIFICATE_VERIFY) => self.on_certificate_verify(&message),
             (State::WaitFinished, handshake_types::FINISHED) => self.on_finished(&message),
@@ -1093,6 +1109,31 @@ impl ClientConnection {
         Ok(())
     }
 
+    /// Record a request for a client certificate while still requiring the server's own certificate.
+    fn on_certificate_request(&mut self, message: &Message) -> Result<()> {
+        let (context, list) = server::parse_certificate_request(message.body())?;
+        if !context.is_empty() {
+            return Err(Error::illegal("a request context during the handshake"));
+        }
+        for e in list.iter() {
+            match e.kind {
+                types::SIGNATURE_ALGORITHMS | types::SIGNATURE_ALGORITHMS_CERT => {
+                    extension::parse_signature_algorithms(e.data)?;
+                }
+                types::SERVER_NAME | types::SUPPORTED_GROUPS | types::ALPN | types::PRE_SHARED_KEY
+                | types::EARLY_DATA | types::SUPPORTED_VERSIONS | types::COOKIE | types::PSK_KEY_EXCHANGE_MODES
+                | types::KEY_SHARE | types::QUIC_TRANSPORT_PARAMETERS => {
+                    return Err(Error::illegal("extension not allowed in CertificateRequest"));
+                }
+                // We have no certificate to select. Ignore hints and unknown extensions.
+                _ => {}
+            }
+        }
+        self.add(message)?;
+        self.certificate_requested = true;
+        Ok(())
+    }
+
     fn on_certificate(&mut self, message: &Message) -> Result<()> {
         let certificate = server::Certificate::parse(message.body())?;
         if !certificate.request_context.is_empty() {
@@ -1143,11 +1184,18 @@ impl ClientConnection {
         let hash = self.transcript.hash();
         let main = flight.handshake.into_main();
         let (application_client, application_server) = (main.client_traffic(&hash), main.server_traffic(&hash));
-        let finished = server::write_finished(&flight.client.finished_key().verify_data(&hash))?;
         if !self.session_id.is_empty() {
             self.layer.write_compatibility_ccs()?;
         }
         self.layer.set_write_keys(&flight.client);
+        // Application traffic uses the transcript through the server Finished.
+        // Our Finished also covers our Certificate, with empty context and list.
+        if self.certificate_requested {
+            let empty = handshake::write_message(handshake_types::CERTIFICATE, &[0, 0, 0, 0])?;
+            self.transcript.add(&empty).map_err(|_| internal("the transcript refused a message"))?;
+            self.layer.write_handshake(&empty)?;
+        }
+        let finished = server::write_finished(&flight.client.finished_key().verify_data(&self.transcript.hash()))?;
         self.layer.write_handshake(&finished)?;
         self.layer.set_write_keys(&application_client);
         self.write_secret = Some(application_client);

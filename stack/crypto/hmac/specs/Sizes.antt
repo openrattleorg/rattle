@@ -1,0 +1,47 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What follows from the definitions of Lib.antt about sizes. A caller needs it to show that an HMAC is never given
+-- more than its hasher can count.
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.hmac.specs use Holds, K0, ipad, opad, xor_pad
+from Rattle.sha256.specs use sha256
+from Rattle.sha256.specs.Sizes use holds-sizes as sha256-holds-sizes, sha256-length
+from native.Bool use ltb, ltb-eq-false_iff
+from native.List use length, length-append, length-map, length-replicate, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌++◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The key made as long as a block is as long as a block.
+pub key-length : (key : List ℕ) → length (K0 key) ≡ 64
+key-length key = go (ltb 64 (length key)) refl
+  where
+    go : (b : Bool) → ltb 64 (length key) ≡ b
+      → length (cond b (sha256 key ++ replicate 32 0) (key ++ replicate (64 - length key) 0)) ≡ 64
+    go true _ = length-append (sha256 key) (replicate 32 0)
+      ∙ omega (sha256-length key, length-replicate {A = ℕ} 32 0)
+    go false short =
+      length-append key (replicate (64 - length key) 0) ∙ ap (λ n. length key + n) (length-replicate _ _)
+      ∙ omega ((ltb-eq-false_iff 64 (length key)).0 short)
+
+-- K0 ⊕ opad is as long as a block, like K0 ⊕ ipad.
+pub opad-length : (key : List ℕ) → length (xor_pad opad (K0 key)) ≡ 64
+opad-length key = length-map (K0 key) (λ b. bit_xor b opad) ∙ key-length key
+
+-- After a message, less than a block waits in the hasher's buffer, and it has read a block more than the message.
+pub holds-sizes : {state buf : List ℕ} {len : ℕ} {outer_state outer_buf : List ℕ} {outer_len : ℕ} (key m : List ℕ)
+    → Holds state buf len outer_state outer_buf outer_len key m → (length buf < 64) × (len ≡ 64 + length m)
+holds-sizes key m holds =
+    let sizes = sha256-holds-sizes (xor_pad ipad (K0 key) ++ m) holds.0 in
+    (sizes.0,
+      sizes.1 ∙ length-append (xor_pad ipad (K0 key)) m
+      ∙ ap (λ n. n + length m) (length-map (K0 key) (λ b. bit_xor b ipad) ∙ key-length key))
+
+-- The outer hasher has read K0 ⊕ opad, one block, and nothing else yet.
+pub outer-sizes : {state buf : List ℕ} {len : ℕ} {outer_state outer_buf : List ℕ} {outer_len : ℕ} (key m : List ℕ)
+    → Holds state buf len outer_state outer_buf outer_len key m → (length outer_buf < 64) × (outer_len ≡ 64)
+outer-sizes key m holds =
+    let sizes = sha256-holds-sizes (xor_pad opad (K0 key)) holds.1 in
+    (sizes.0, sizes.1 ∙ opad-length key)

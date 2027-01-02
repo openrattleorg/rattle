@@ -7,9 +7,13 @@
 # test.sh calls it with the compiler of compiler.sh. The stack is written in Rattle's Rust dialect, and
 # no other compiler builds it.
 #
-# PACKAGE is a folder with rattle (the compiler) and std/ (the standard library, built: core.rti,
+# PACKAGE is a folder with rattle (the compiler) and std-unwind/ (the standard library, built: core.rti,
 # core.rtc, core.rtg and core.rts for each of its seven crates): rattle-std.sh makes one from a compiler. Nothing is
 # proved: every build is --unproved, so run this in a sandbox and trust no result as a theorem. No Bazel and no network.
+#
+# Everything is built with --panic unwind (rfcs/2080-unwinding.md), as Rust builds tests: many of them panic on purpose
+# and look at what goes on after it. It is not the compiler's default. A program built without it ends at a panic, and
+# no test here runs that way.
 # .github/scripts/rattle_compiler.py fetch gets the compiler that CI uses, and calls rattle-std.sh.
 # STACK_OUT names the folder for the outputs (default: a new one). STACK_JOBS (a positive integer, default 4) is how many
 # crates run their tests side by side, STACK_TESTS (the same) how many tests of one crate, and STACK_TEST_TIMEOUT
@@ -40,9 +44,9 @@ cd "$(dirname "$0")"
 
 # ---- what does not pass yet: "crate|reason" or "crate::path::of::the_test|reason" ----------------------
 
-# Left out, and not in the lists below: a test or module under `#[cfg(panic = "unwind")]` is in no build, since Rattle's
-# `panic` is "abort". .github/scripts/source_language.py holds the crates of this list to the attributes in the sources, both
-# ways, and lets no crate get more of them; whoever makes one of these work deletes its attribute and its line here.
+# Left out, and not in the lists below: a test or module under `#[cfg(all(panic = "unwind", panic = "abort"))]` is in no
+# build, since a panic never does both. .github/scripts/source_language.py holds the crates of this list to the attributes in the
+# sources, both ways, and lets no crate get more of them; whoever makes one of these work deletes its attribute and its line here.
 #   client: tests::tls and tests::client_auth, the whole modules
 #       (they start openssl with std::process::Child, which Rattle's std does not have)
 #   server: tests::h2::a_connection_that_waits_for_window_holds_no_more_for_what_the_client_goes_on_to_send
@@ -53,8 +57,6 @@ cd "$(dirname "$0")"
 #       (runs node with std::process::Command, which Rattle's std does not have)
 #   tls: connection_openssl and client_openssl, the whole modules
 #       (they start openssl with std::process::Child, which Rattle's std does not have)
-#   ui: tests::registry, the three tests of a link that leads outside
-#       (they make a folder link, on Windows with std::process::Command, which Rattle's std does not have)
 
 # The library does not build. Its dependents are not built either, and are not listed.
 KNOWN_LIBRARY=(
@@ -73,38 +75,9 @@ KNOWN_PROGRAM=()
 KNOWN_TEST_FAILS=(
   "notes::tests::with_tls_the_same_routes_are_served_over_https_and_without_it_over_http|starts openssl, and Rattle's std starts no program yet"
   "notes::tests::over_tls_the_limits_on_sign_in_attempts_hold_as_they_do_over_http|starts openssl, and Rattle's std starts no program yet"
-  "load::tests::a_worker_that_panics_ends_the_run_and_is_counted|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "jobs::tests::a_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "log::tests::a_writer_that_panics_is_a_lost_line_and_the_sink_goes_on|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "log::tests::a_5xx_is_an_error_line_and_a_panic_is_500_and_goes_on_to_the_server|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "middleware::tests::layers_see_a_404_and_a_405_and_a_panic_skips_them|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::a_panicking_handler_gets_500|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::the_server_answers_over_a_real_socket_and_survives_a_panic|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::a_panicking_handler_closes_the_connection|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::a_streamed_body_that_fails_is_cut_with_no_end_and_the_connection_closes|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::a_failure_in_the_first_piece_gives_a_clean_500_not_a_cut_200|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::switch::a_101_hands_the_socket_over_with_the_bytes_read_past_the_request|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "ui_live::tests::a_handler_that_panics_ends_only_its_session|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "ui_state::tests::components::after_a_caught_panic_the_tree_renders_again_with_its_state|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "ui_live::tests::a_state_that_panics_while_it_is_dropped_ends_no_other_connection|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "metrics::tests::a_check_that_panics_fails_alone_and_runs_again_next_time|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "metrics::tests::requests_are_counted_and_timed_by_method_route_pattern_and_status|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "client::pool::tests::a_poisoned_idle_lock_is_recovered|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "telemetry::tests::a_sign_function_that_panics_ends_only_the_exporter|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "cloud_jobs::tests::a_job_that_fails_comes_back_after_a_wait_that_doubles|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "orm::tests::a_panic_in_a_transaction_rolls_it_back|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "orm::tests::suite::a_panic_in_a_transaction_of_the_embedded_database_rolls_it_back|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "runtime::tests::executor::a_panic_fails_only_its_task|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::head_errors_send_no_body|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::h2::the_server_answers_errors_as_over_http_1|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::tunnel::a_handler_that_panics_has_its_stream_reset_and_its_bytes_released|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::asynch::a_streamed_response_gets_the_answer_of_the_thread_mode|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::asynch::a_panicking_handler_gets_500_and_the_server_keeps_serving|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::asynch::a_head_request_gets_no_body_after_a_panicking_handler|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::asynch::a_101_hands_the_socket_over_and_a_switch_that_cannot_be_served_is_refused|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "server::tests::transport::a_connection_that_fails_to_set_up_is_closed_unanswered_counted_and_leaves_its_place|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "ui_desktop::tests::an_app_that_panics_leaves_the_previous_window_and_environment_in_place|a panic aborts the process under Rattle, so catch_unwind catches nothing"
-  "ui_desktop::tests::tasks::work_that_panics_is_an_answer|a panic aborts the process under Rattle, so catch_unwind catches nothing"
+  "runtime::tests::executor::a_panic_fails_only_its_task|a panic that leaves an async body ends the program (rfcs/2080-unwinding.md)"
+  "ui_live::tests::a_state_that_panics_while_it_is_dropped_ends_no_other_connection|a panic that leaves a destructor ends the program (rfcs/2080-unwinding.md)"
+  "ui_desktop::tests::tasks::work_that_panics_is_an_answer|a panic ends the program when it leaves a closure that is in a variable and owns what it only reads"
   "app::tests::a_packaged_app_has_the_program_its_icon_and_its_files|it starts a process, which Rattle's std does not do yet"
   "app::tests::an_edited_sheet_or_page_shows_whatever_its_name_and_however_it_is_loaded|it starts a process, which Rattle's std does not do yet"
   "app::tests::bash_completes_commands_options_folders_and_shells|it starts a process, which Rattle's std does not do yet"
@@ -134,8 +107,8 @@ fi
 CRATES=()
 while IFS=: read -r folder name deps; do CRATES+=("$folder:$name:$deps"); done < <(sed -n '/^CRATES=(/,/^)/p' test.sh | grep '"' | tr -d ' "')
 
-if [ $# -lt 1 ] || [ ! -x "$1/rattle" ] || [ ! -f "$1/std/std.rti" ]; then
-  echo "usage: rattle.sh PACKAGE [CRATE...]   (PACKAGE holds rattle and std/)" >&2
+if [ $# -lt 1 ] || [ ! -x "$1/rattle" ] || [ ! -f "$1/std-unwind/std.rti" ]; then
+  echo "usage: rattle.sh PACKAGE [CRATE...]   (PACKAGE holds rattle and std-unwind/)" >&2
   exit 2
 fi
 package=$(cd "$1" && pwd)
@@ -170,8 +143,10 @@ if ! [ "$tests_limit" -gt 0 ] 2>/dev/null; then
 fi
 
 rattle=$package/rattle
-std=$package/std
+std=$package/std-unwind
 libraries=core,os,access,heap,global,alloc,std
+# What every step of the compiler is told. A step that was told otherwise refuses the files of the rest.
+every_step=(--library-crates "$libraries" --panic unwind)
 harness_source=$(cd ../rattle/bazel/harness && pwd)
 out=$(realpath -m "${STACK_OUT:-$(mktemp -d)}")
 mkdir -p "$out"/{lib,tests,run,log,harness,programs}
@@ -207,14 +182,17 @@ root_of() { if [ -f "$1.rt" ]; then echo "$1.rt"; else echo "$1.rs"; fi; }
 # build_crate NAME ROOT WHERE [--tests]: interface, bodies and object of one crate into WHERE
 build_crate() {
   local name=$1 root=$2 where=$3 tests=${4:-} dep
-  local common=(--library-crates "$libraries" --crate-name "$name" ${tests:+$tests})
+  local common=("${every_step[@]}" --crate-name "$name" ${tests:+$tests})
   local opts=(); mapfile -t opts < <(interfaces "$name" "$out/lib")
   local exports=() lib; for lib in ${libraries//,/ }; do exports+=("$std/$lib.rtg"); done
   for dep in $(below "$name"); do exports+=("$out/lib/$dep.rtg"); done
+  # The library of crypto alone is optimized. With --panic unwind a test follows most calls, and crypto calls a function
+  # for almost every byte: without -O3 the tests of what is built on it take three times as long.
+  local level=(); [ "$name$tests" != crypto ] || level=(-O3)
   mkdir -p "$where"
   "$rattle" interface "${common[@]}" --output "$where/$name.rti" --codegen-output "$where/$name.rtc" "${opts[@]}" "$root" &&
   "$rattle" bodies "${common[@]}" --output "$where/$name.rtb" --export-output "$where/$name.rtg" "${opts[@]}" "$root" &&
-  "$rattle" object "${common[@]}" --output "$where/$name.rto" "$where/$name.rtb" "${exports[@]}" &&
+  "$rattle" object "${common[@]}" "${level[@]}" --output "$where/$name.rto" "$where/$name.rtb" "${exports[@]}" &&
   ln -sfn "$name.rto" "$where/$name.rts"
 }
 
@@ -222,7 +200,7 @@ build_crate() {
 # every crate below, into FOLDER of the outputs (programs, unless it is given)
 link_program() {
   local name=$1 root=$2 direct=$3 tested=${4:-} into=$out/${5:-programs} dep lib
-  local common=(--library-crates "$libraries" --crate-name "$name") opts=() exports=() objects=() seen=
+  local common=("${every_step[@]}" --crate-name "$name") opts=() exports=() objects=() seen=
   for lib in core alloc std; do opts+=(--interface "$std/$lib.rti" --codegen-interface "$std/$lib.rtc"); done
   for lib in ${libraries//,/ }; do exports+=("$std/$lib.rtg"); objects+=("$std/$lib.rts"); done
   for dep in $direct; do
@@ -313,9 +291,10 @@ run_test() {
   local name=$1 id=$2 test=$3 expected=$4 text=$5 log=$out/log/$1 status=0 reason=
   # (--foreground: in the process group of this run, so that who stops the run stops the test, and counts its memory)
   { timeout --foreground "${STACK_TEST_TIMEOUT:-60}" "$out/programs/${name}_tests" "$id" < /dev/null > "$log.$id.out" 2>&1; } 2> /dev/null || status=$?
+  # (a panic that leaves the test is 101. One that cannot leave a function, such as a destructor, is 132)
   case $status in
     50) ;;
-    132) reason=panicked ;;
+    101 | 132) reason=panicked ;;
     133) reason="ran out of room" ;;
     124) reason="timed out" ;;
     51) reason="returned an error" ;;
@@ -323,7 +302,7 @@ run_test() {
   esac
   # #[should_panic]: a panic passes, and with a text, the text has to be in the message (the text is in hexadecimal)
   if [ "$expected" = panics ]; then
-    if [ $status = 132 ] && grep -qF -- "$(printf "$(sed 's/../\\x&/g' <<< "$text")")" "$log.$id.out"; then reason=; else reason=${reason:-"did not panic"}; fi
+    if [ "$reason" = panicked ] && grep -qF -- "$(printf "$(sed 's/../\\x&/g' <<< "$text")")" "$log.$id.out"; then reason=; else reason=${reason:-"did not panic"}; fi
   fi
   if [ -z "$reason" ]; then echo "ok $test"; else echo "FAILED $test: $reason"; fi > "$log.$id.result"
 }
@@ -335,7 +314,7 @@ check_gpu_borrow() {
   mkdir -p "$dir" || return
   mapfile -t opts < <(interfaces gpu "$out/lib")
   opts+=(--interface "$out/tests/gpu.rti" --codegen-interface "$out/tests/gpu.rtc")
-  local compiler=("$rattle" bodies --library-crates "$libraries" --crate-name borrow "${opts[@]}")
+  local compiler=("$rattle" bodies "${every_step[@]}" --crate-name borrow "${opts[@]}")
   sed -n '/^    \/\/\/ ```compile_fail$/,/^    \/\/\/ ```$/ {
     /```/d
     s|^    /// # ||
@@ -361,7 +340,7 @@ run_crate() {
     echo "failed to build" > "$log.tests"; first_error "$log.tests.log" >> "$log.tests"; return
   fi
   local opts=(); mapfile -t opts < <(interfaces "$name" "$out/lib")
-  if ! "$rattle" test-list --library-crates "$libraries" --crate-name "$name" --tests --output "$log.list" "${opts[@]}" "$(root_of "$here/$folder/src/lib")" > "$log.list.log" 2>&1; then
+  if ! "$rattle" test-list "${every_step[@]}" --crate-name "$name" --tests --output "$log.list" "${opts[@]}" "$(root_of "$here/$folder/src/lib")" > "$log.list.log" 2>&1; then
     # A crate whose tests are all for other systems (foreign) has none to run.
     if grep -qxF "error: \`$name\` has no tests" "$log.list.log"; then : > "$log.results"; echo ran > "$log.tests"; return; fi
     echo "failed to list" > "$log.tests"; first_error "$log.list.log" >> "$log.tests"; return

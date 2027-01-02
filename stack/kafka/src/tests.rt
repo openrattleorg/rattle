@@ -1,0 +1,711 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+mod recorded;
+
+use crate::messages::*;
+use crate::records::*;
+use crate::wire::{Reader, Writer};
+use crate::{Error, FrameReader, Limits};
+
+const CORRELATION: i32 = 42;
+
+// Frame lengths exclude the length field itself. All fields below follow the
+// corresponding Kafka 4.1.0 JSON schema at the version in the request header.
+const API_REQUEST: &[u8] = &[
+    0, 0, 0, 17, // Frame length.
+    0, 18, // ApiVersions.
+    0, 3, // Version.
+    0, 0, 0, 42, // Correlation.
+    0, 1, b'c', // Legacy client id.
+    0, // Header tags.
+    2, b'n', // Software name.
+    2, b'v', // Software version.
+    0, // Request tags.
+];
+
+const API_RESPONSE: &[u8] = &[
+    0, 0, 0, 23, // Frame length.
+    0, 0, 0, 42, // Correlation. Header v0 ends here.
+    0, 0, // Error.
+    2, // One API.
+    0, 3, // Metadata.
+    0, 1, // Minimum version.
+    0, 9, // Maximum version.
+    0, // API tags.
+    0, 0, 0, 4, // Throttle.
+    1, 42, 2, 0xde, 0xad, // One body tag, number 42, size two.
+];
+
+const LEGACY_API_RESPONSE: &[u8] = &[
+    0, 0, 0, 16, // Frame length.
+    0, 0, 0, 42, // Correlation.
+    0, 35, // Unsupported version.
+    0, 0, 0, 1, // Legacy array of one API.
+    0, 18, // ApiVersions.
+    0, 0, // Minimum version.
+    0, 2, // Maximum version.
+];
+
+const METADATA_REQUEST: &[u8] = &[
+    0, 0, 0, 19, // Frame length.
+    0, 3, // Metadata.
+    0, 9, // Version.
+    0, 0, 0, 42, // Correlation.
+    0xff, 0xff, // Null legacy client id.
+    0, // Header tags.
+    2, // One topic.
+    2, b't', // Topic name.
+    0, // Topic tags.
+    1, // Allow auto creation.
+    0, // Cluster operations flag.
+    0, // Topic operations flag.
+    0, // Request tags.
+];
+
+const METADATA_RESPONSE: &[u8] = &[
+    0, 0, 0, 74, // Frame length.
+    0, 0, 0, 42, // Correlation.
+    1, 40, 1, 0xab, // One header tag, number 40, size one.
+    0, 0, 0, 3, // Throttle.
+    2, // One broker.
+    0, 0, 0, 7, // Node id.
+    2, b'h', // Host.
+    0, 0, 0x23, 0x84, // Port 9092.
+    0, // Null rack.
+    0, // Broker tags.
+    2, b'c', // Cluster id.
+    0, 0, 0, 7, // Controller id.
+    2, // One topic.
+    0, 0, // Topic error.
+    2, b't', // Topic name.
+    1, // Internal topic.
+    2, // One partition.
+    0, 6, // Partition error.
+    0, 0, 0, 5, // Partition index.
+    0, 0, 0, 7, // Leader id.
+    0, 0, 0, 2, // Leader epoch.
+    2, 0, 0, 0, 7, // One replica, node 7.
+    2, 0, 0, 0, 8, // One in-sync replica, node 8.
+    1, // No offline replicas.
+    0, // Partition tags.
+    0x80, 0, 0, 0, // Topic authorized operations, omitted sentinel.
+    0, // Topic tags.
+    0x80, 0, 0, 0, // Cluster authorized operations, omitted sentinel.
+    0, // Response tags.
+];
+
+const PRODUCE_REQUEST: &[u8] = &[
+    0, 0, 0, 31, // Frame length.
+    0, 0, // Produce.
+    0, 9, // Version.
+    0, 0, 0, 42, // Correlation.
+    0, 1, b'c', // Client id.
+    0, // Header tags.
+    0, // Null transactional id.
+    0xff, 0xff, // All in-sync replica acknowledgments.
+    0, 0, 3, 0xe8, // Timeout in milliseconds.
+    2, // One topic.
+    2, b't', // Topic name.
+    2, // One partition.
+    0, 0, 0, 5, // Partition index.
+    1, // Empty records field.
+    0, // Partition tags.
+    0, // Topic tags.
+    0, // Request tags.
+];
+
+const PRODUCE_RESPONSE: &[u8] = &[
+    0, 0, 0, 55, // Frame length.
+    0, 0, 0, 42, // Correlation.
+    0, // Header tags.
+    2, // One topic.
+    2, b't', // Topic name.
+    2, // One partition.
+    0, 0, 0, 5, // Partition index.
+    0x23, 0x45, // Unrecognized error code.
+    0, 0, 0, 0, 0, 0, 0, 9, // Base offset.
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // No log append time.
+    0, 0, 0, 0, 0, 0, 0, 2, // Log start offset.
+    2, // One record error.
+    0, 0, 0, 3, // Error batch index.
+    2, b'e', // Batch error message.
+    0, // Batch error tags.
+    0, // Null partition error message.
+    0, // Partition tags.
+    0, // Topic tags.
+    0, 0, 0, 4, // Throttle.
+    0, // Response tags.
+];
+
+const FETCH_REQUEST: &[u8] = &[
+    0, 0, 0, 79, // Frame length.
+    0, 1, // Fetch.
+    0, 12, // Version.
+    0, 0, 0, 42, // Correlation.
+    0, 1, b'c', // Client id.
+    0, // Header tags.
+    0xff, 0xff, 0xff, 0xff, // Consumer replica id.
+    0, 0, 0, 8, // Max wait.
+    0, 0, 0, 1, // Min bytes.
+    0, 0, 4, 0, // Max bytes.
+    0, // Read uncommitted.
+    0, 0, 0, 0, // No session id.
+    0xff, 0xff, 0xff, 0xff, // No session creation.
+    2, // One topic.
+    2, b't', // Topic name.
+    2, // One partition.
+    0, 0, 0, 5, // Partition index.
+    0, 0, 0, 2, // Current leader epoch.
+    0, 0, 0, 0, 0, 0, 0, 9, // Fetch offset.
+    0xff, 0xff, 0xff, 0xff, // Last fetched epoch.
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // Replica log start offset.
+    0, 0, 2, 0, // Partition max bytes.
+    0, // Partition tags.
+    0, // Topic tags.
+    1, // Empty forgotten topics array.
+    2, b'r', // Rack id.
+    0, // Request tags.
+];
+
+const FETCH_RESPONSE: &[u8] = &[
+    0, 0, 0, 81, // Frame length.
+    0, 0, 0, 42, // Correlation.
+    0, // Header tags.
+    0, 0, 0, 3, // Throttle.
+    0, 0, // Top-level error.
+    0, 0, 0, 0, // No session id.
+    2, // One topic.
+    2, b't', // Topic name.
+    2, // One partition.
+    0, 0, 0, 5, // Partition index.
+    0, 0, // Partition error.
+    0, 0, 0, 0, 0, 0, 0, 10, // High watermark.
+    0, 0, 0, 0, 0, 0, 0, 8, // Last stable offset.
+    0, 0, 0, 0, 0, 0, 0, 2, // Log start offset.
+    2, // One aborted transaction.
+    0, 0, 0, 0, 0, 0, 0, 7, // Aborted transaction producer id.
+    0, 0, 0, 0, 0, 0, 0, 3, // Aborted transaction first offset.
+    0, // Aborted transaction tags.
+    0, 0, 0, 4, // Preferred replica.
+    4, 0, 0, 0, // Three record bytes, inside the first batch prefix.
+    1, 40, 1, 0xe1, // One partition tag, number 40, size one.
+    0, // Topic tags.
+    0, // Response tags.
+];
+
+const OFFSETS_REQUEST: &[u8] = &[
+    0, 0, 0, 40, // Frame length.
+    0, 2, // ListOffsets.
+    0, 6, // Version.
+    0, 0, 0, 42, // Correlation.
+    0, 1, b'c', // Client id.
+    0, // Header tags.
+    0xff, 0xff, 0xff, 0xff, // Consumer replica id.
+    0, // Read uncommitted.
+    2, // One topic.
+    2, b't', // Topic name.
+    2, // One partition.
+    0, 0, 0, 5, // Partition index.
+    0, 0, 0, 2, // Current leader epoch.
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, // Earliest offset.
+    0, // Partition tags.
+    0, // Topic tags.
+    0, // Request tags.
+];
+
+const OFFSETS_RESPONSE: &[u8] = &[
+    0, 0, 0, 42, // Frame length.
+    0, 0, 0, 42, // Correlation.
+    0, // Header tags.
+    0, 0, 0, 3, // Throttle.
+    2, // One topic.
+    2, b't', // Topic name.
+    2, // One partition.
+    0, 0, 0, 5, // Partition index.
+    0, 0, // Error.
+    0, 0, 0, 0, 0, 0, 0, 8, // Timestamp.
+    0, 0, 0, 0, 0, 0, 0, 9, // Offset.
+    0, 0, 0, 2, // Leader epoch.
+    0, // Partition tags.
+    0, // Topic tags.
+    0, // Response tags.
+];
+
+fn response<R: Request>(bytes: &[u8]) -> R::Response {
+    let limits = Limits::default();
+    let mut frames = FrameReader::new(limits.frame_bytes);
+    let (used, payload) = frames.push(bytes).unwrap();
+    assert_eq!(used, bytes.len());
+    decode_response::<R>(&payload.unwrap(), CORRELATION, &limits).unwrap()
+}
+
+#[test]
+fn api_versions_fixtures() {
+    let request = ApiVersionsRequest { software_name: "n".to_owned(), software_version: "v".to_owned() };
+    assert_eq!(encode_request(&request, CORRELATION, Some("c")).unwrap(), API_REQUEST);
+    assert_eq!(response::<ApiVersionsRequest>(API_RESPONSE), ApiVersionsResponse {
+        error: ErrorCode::NONE, throttle_ms: 4,
+        api_versions: vec![ApiVersion { api_key: 3, min_version: 1, max_version: 9 }],
+    });
+}
+
+#[test]
+fn legacy_api_versions_fixture() {
+    assert_eq!(response::<ApiVersionsRequest>(LEGACY_API_RESPONSE), ApiVersionsResponse {
+        error: ErrorCode::UNSUPPORTED_VERSION, throttle_ms: 0,
+        api_versions: vec![ApiVersion { api_key: 18, min_version: 0, max_version: 2 }],
+    });
+    let empty = [0, 0, 0, 42, 0, 35, 0, 0, 0, 0];
+    let decoded = decode_response::<ApiVersionsRequest>(&empty, CORRELATION, &Limits::default()).unwrap();
+    assert!(decoded.api_versions.is_empty());
+    let mut other_error = empty;
+    other_error[5] = 34;
+    assert!(decode_response::<ApiVersionsRequest>(&other_error, CORRELATION, &Limits::default()).is_err());
+}
+
+#[test]
+fn metadata_fixtures() {
+    let request = MetadataRequest { topics: Some(vec!["t".to_owned()]), allow_auto_topic_creation: true };
+    assert_eq!(encode_request(&request, CORRELATION, None).unwrap(), METADATA_REQUEST);
+    assert_eq!(response::<MetadataRequest>(METADATA_RESPONSE), MetadataResponse {
+        throttle_ms: 3, cluster_id: Some("c".to_owned()), controller_id: 7,
+        brokers: vec![Broker { node_id: 7, host: "h".to_owned(), port: 9092, rack: None }],
+        topics: vec![MetadataTopic {
+            error: ErrorCode::NONE, name: "t".to_owned(), internal: true,
+            partitions: vec![MetadataPartition {
+                error: ErrorCode(6), partition: 5, leader_id: 7, leader_epoch: 2,
+                replicas: vec![7], in_sync_replicas: vec![8], offline_replicas: vec![],
+            }],
+        }],
+    });
+}
+
+#[test]
+fn produce_fixtures() {
+    let request = ProduceRequest { acks: -1, timeout_ms: 1000, topics: vec![Topic {
+        name: "t".to_owned(), partitions: vec![ProducePartition { partition: 5, records: Some(vec![]) }],
+    }] };
+    assert_eq!(encode_request(&request, CORRELATION, Some("c")).unwrap(), PRODUCE_REQUEST);
+    assert_eq!(response::<ProduceRequest>(PRODUCE_RESPONSE), ProduceResponse {
+        throttle_ms: 4, topics: vec![Topic { name: "t".to_owned(), partitions: vec![ProducePartitionResponse {
+            partition: 5, error: ErrorCode(0x2345), base_offset: 9, log_append_time_ms: -1, log_start_offset: 2,
+            record_errors: vec![ProduceRecordError { batch_index: 3, message: Some("e".to_owned()) }],
+            error_message: None,
+        }] }],
+    });
+}
+
+#[test]
+fn fetch_fixtures() {
+    let request = FetchRequest {
+        max_wait_ms: 8, min_bytes: 1, max_bytes: 1024, rack_id: "r".to_owned(),
+        topics: vec![Topic { name: "t".to_owned(), partitions: vec![FetchPartition {
+            partition: 5, leader_epoch: 2, offset: 9, max_bytes: 512,
+        }] }],
+    };
+    assert_eq!(encode_request(&request, CORRELATION, Some("c")).unwrap(), FETCH_REQUEST);
+    assert_eq!(response::<FetchRequest>(FETCH_RESPONSE), FetchResponse {
+        throttle_ms: 3, error: ErrorCode::NONE,
+        topics: vec![Topic { name: "t".to_owned(), partitions: vec![FetchPartitionResponse {
+            partition: 5, error: ErrorCode::NONE, high_watermark: 10, last_stable_offset: 8,
+            log_start_offset: 2, preferred_replica: 4, batches: Some(vec![]),
+        }] }],
+    });
+}
+
+#[test]
+fn list_offsets_fixtures() {
+    let request = ListOffsetsRequest { topics: vec![Topic {
+        name: "t".to_owned(), partitions: vec![ListOffsetsPartition { partition: 5, leader_epoch: 2, timestamp: EARLIEST }],
+    }] };
+    assert_eq!(encode_request(&request, CORRELATION, Some("c")).unwrap(), OFFSETS_REQUEST);
+    assert_eq!(response::<ListOffsetsRequest>(OFFSETS_RESPONSE), ListOffsetsResponse {
+        throttle_ms: 3, topics: vec![Topic { name: "t".to_owned(), partitions: vec![ListOffsetsPartitionResponse {
+            partition: 5, error: ErrorCode::NONE, timestamp: 8, offset: 9, leader_epoch: 2,
+        }] }],
+    });
+}
+
+fn check_cuts<R: Request>(bytes: &[u8]) {
+    let limits = Limits::default();
+    for cut in 0..bytes.len() {
+        let mut reader = FrameReader::new(limits.frame_bytes);
+        assert_eq!(reader.push(&bytes[..cut]), Ok((cut, None)));
+        let (used, whole) = reader.push(&bytes[cut..]).unwrap();
+        assert_eq!(used, bytes.len() - cut);
+        assert_eq!(whole.unwrap(), &bytes[4..]);
+    }
+    for cut in 4..bytes.len() {
+        assert!(decode_response::<R>(&bytes[4..cut], CORRELATION, &limits).is_err());
+    }
+}
+
+#[test]
+fn every_response_cut() {
+    check_cuts::<ApiVersionsRequest>(API_RESPONSE);
+    check_cuts::<ApiVersionsRequest>(LEGACY_API_RESPONSE);
+    check_cuts::<MetadataRequest>(METADATA_RESPONSE);
+    check_cuts::<ProduceRequest>(PRODUCE_RESPONSE);
+    check_cuts::<FetchRequest>(FETCH_RESPONSE);
+    check_cuts::<ListOffsetsRequest>(OFFSETS_RESPONSE);
+}
+
+#[test]
+fn frames_stop_at_boundaries_and_reject_excess_lengths() {
+    let bytes = [0, 0, 0, 1, 3, 0, 0, 0, 2, 4, 5];
+    let mut frames = FrameReader::new(2);
+    let (used, first) = frames.push(&bytes).unwrap();
+    assert_eq!((used, first), (5, Some(vec![3])));
+    assert_eq!(frames.push(&bytes[used..]), Ok((6, Some(vec![4, 5]))));
+    let mut frames = FrameReader::new(2);
+    assert_eq!(frames.push(&[0, 0, 0]), Ok((3, None)));
+    assert_eq!(frames.push(&[3, 1, 2, 3]), Err(Error::FrameLimit));
+    let mut frames = FrameReader::new(2);
+    assert_eq!(frames.push(&[0xff, 0xff, 0xff, 0xff]), Err(Error::InvalidLength));
+}
+
+#[test]
+fn response_limits_correlation_and_trailing_bytes() {
+    let limits = Limits::default();
+    let body = &API_RESPONSE[4..];
+    assert_eq!(decode_response::<ApiVersionsRequest>(body, 41, &limits),
+        Err(Error::Correlation { expected: 41, actual: 42 }));
+    let small = Limits { frame_bytes: body.len() - 1, elements: limits.elements };
+    assert_eq!(decode_response::<ApiVersionsRequest>(body, CORRELATION, &small), Err(Error::FrameLimit));
+    let small = Limits { frame_bytes: limits.frame_bytes, elements: 1 };
+    assert_eq!(decode_response::<ApiVersionsRequest>(body, CORRELATION, &small), Err(Error::ElementLimit));
+    let mut surplus = body.to_vec();
+    surplus.push(0);
+    assert_eq!(decode_response::<ApiVersionsRequest>(&surplus, CORRELATION, &limits), Err(Error::TrailingBytes));
+}
+
+#[test]
+fn client_id_must_fit_signed_sixteen_bits() {
+    let request = ListOffsetsRequest { topics: vec![] };
+    let client = "x".repeat(32767);
+    assert!(encode_request(&request, CORRELATION, Some(&client)).is_ok());
+    let longer = "x".repeat(32768);
+    assert_eq!(encode_request(&request, CORRELATION, Some(&longer)), Err(Error::LengthOverflow));
+}
+
+#[test]
+fn broker_errors_keep_the_code_and_classify_retries() {
+    for code in [2, 3, 5, 6, 7, 9, 13, 14, 15, 16, 19, 20, 41, 56, 70, 71, 72, 74, 75, 78, 80, 83, 88, 89, 100, 103, 106] {
+        assert!(ErrorCode(code).retriable());
+    }
+    for code in [-1, 0, 1, 4, 8, 10, 17, 18, 29, 35, 60, 0x2345] {
+        assert!(!ErrorCode(code).retriable());
+    }
+}
+
+#[test]
+fn fixed_values_and_zigzag_have_exact_bytes() {
+    let expected: &[u8] = &[
+        0xfe, // int8 -2.
+        0x12, 0x34, // int16.
+        0xff, 0xff, 0xff, 0xfd, // int32 -3.
+        0, 0, 0, 1, 2, 3, 4, 5, // int64.
+        0, 1, // False, true.
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, // UUID bytes.
+        0xac, 0x02, // Unsigned varint 300.
+        0xff, 0xff, 0xff, 0xff, 0x0f, // Unsigned varint maximum.
+        0x81, 0x01, // Zigzag int32 -65.
+        0xff, 0xff, 0xff, 0xff, 0x0f, // Zigzag int32 minimum.
+        0xfe, 0xff, 0xff, 0xff, 0x0f, // Zigzag int32 maximum.
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, // Zigzag int64 minimum.
+        0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, // Zigzag int64 maximum.
+    ];
+    let uuid = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut writer = Writer::new();
+    writer.i8(-2);
+    writer.i16(0x1234);
+    writer.i32(-3);
+    writer.i64(0x0102_0304_05);
+    writer.boolean(false);
+    writer.boolean(true);
+    writer.uuid(&uuid);
+    writer.uvarint(300);
+    writer.uvarint(u32::MAX);
+    writer.varint(-65);
+    writer.varint(i32::MIN);
+    writer.varint(i32::MAX);
+    writer.varlong(i64::MIN);
+    writer.varlong(i64::MAX);
+    assert_eq!(writer.into_bytes(), expected);
+
+    let mut reader = Reader::new(expected, 0);
+    assert_eq!(reader.i8(), Ok(-2));
+    assert_eq!(reader.i16(), Ok(0x1234));
+    assert_eq!(reader.i32(), Ok(-3));
+    assert_eq!(reader.i64(), Ok(0x0102_0304_05));
+    assert_eq!(reader.boolean(), Ok(false));
+    assert_eq!(reader.boolean(), Ok(true));
+    assert_eq!(reader.uuid(), Ok(uuid));
+    assert_eq!(reader.uvarint(), Ok(300));
+    assert_eq!(reader.uvarint(), Ok(u32::MAX));
+    assert_eq!(reader.varint(), Ok(-65));
+    assert_eq!(reader.varint(), Ok(i32::MIN));
+    assert_eq!(reader.varint(), Ok(i32::MAX));
+    assert_eq!(reader.varlong(), Ok(i64::MIN));
+    assert_eq!(reader.varlong(), Ok(i64::MAX));
+    assert_eq!(reader.finish(), Ok(()));
+    assert_eq!(Reader::new(&[0xff], 0).boolean(), Ok(true));
+}
+
+fn write_i16(writer: &mut Writer, value: &i16) -> Result<(), Error> {
+    writer.i16(*value);
+    Ok(())
+}
+
+#[test]
+fn compact_values_keep_null_empty_and_nonempty_distinct() {
+    let expected: &[u8] = &[
+        0, // Null string.
+        1, // Empty string.
+        3, 0xc3, 0xa9, // UTF-8 string with two bytes.
+        0, // Null bytes.
+        1, // Empty bytes.
+        2, 0xff, // One byte.
+        0, // Null array.
+        1, // Empty array.
+        3, 0, 4, 0, 6, // Two int16s.
+    ];
+    let mut writer = Writer::new();
+    writer.nullable_string(None).unwrap();
+    writer.nullable_string(Some("")).unwrap();
+    writer.string("é").unwrap();
+    writer.nullable_bytes(None).unwrap();
+    writer.nullable_bytes(Some(&[])).unwrap();
+    writer.bytes(&[0xff]).unwrap();
+    writer.nullable_array(None, write_i16).unwrap();
+    writer.nullable_array(Some(&[]), write_i16).unwrap();
+    writer.array(&[4, 6], write_i16).unwrap();
+    assert_eq!(writer.into_bytes(), expected);
+
+    let mut reader = Reader::new(expected, 2);
+    assert_eq!(reader.nullable_string(), Ok(None));
+    assert_eq!(reader.nullable_string(), Ok(Some("")));
+    assert_eq!(reader.string(), Ok("é"));
+    assert_eq!(reader.nullable_bytes(), Ok(None));
+    assert_eq!(reader.nullable_bytes().unwrap().unwrap(), &[]);
+    assert_eq!(reader.bytes().unwrap(), &[0xff]);
+    assert_eq!(reader.nullable_array(2, Reader::i16), Ok(None));
+    assert_eq!(reader.nullable_array(2, Reader::i16), Ok(Some(vec![])));
+    assert_eq!(reader.array(2, Reader::i16), Ok(vec![4, 6]));
+    assert_eq!(reader.finish(), Ok(()));
+}
+
+#[test]
+fn malformed_values_are_refused_before_reading_entries() {
+    assert_eq!(Reader::new(&[0], 1).string(), Err(Error::UnexpectedNull));
+    assert_eq!(Reader::new(&[0], 1).bytes(), Err(Error::UnexpectedNull));
+    assert_eq!(Reader::new(&[0], 1).array(2, Reader::i16), Err(Error::UnexpectedNull));
+    assert_eq!(Reader::new(&[2, 0xff], 1).string(), Err(Error::Utf8));
+    assert_eq!(Reader::new(&[3, 7], 1).bytes(), Err(Error::Truncated));
+    assert_eq!(Reader::new(&[0x80], 1).uvarint(), Err(Error::Truncated));
+    assert_eq!(Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x10], 1).uvarint(), Err(Error::VarintOverflow));
+    assert_eq!(Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x80], 1).uvarint(), Err(Error::VarintOverflow));
+    assert_eq!(Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2], 1).varlong(),
+        Err(Error::VarintOverflow));
+
+    // Compact array with a billion entries and no room to hold them.
+    let huge = [0x81, 0x94, 0xeb, 0xdc, 0x03, 0, 0, 0, 0, 0];
+    let needs_no_calls = |_: &mut Reader<'_>| -> Result<i16, Error> { Err(Error::UnexpectedNull) };
+    assert_eq!(Reader::new(&huge, usize::MAX).array(2, needs_no_calls), Err(Error::Truncated));
+    assert_eq!(Reader::new(&huge, 10).array(2, needs_no_calls), Err(Error::ElementLimit));
+    let mut writer = Writer::new();
+    assert_eq!(writer.compact_length(u32::MAX as usize), Err(Error::LengthOverflow));
+}
+
+#[test]
+fn tags_skip_unknown_ids_and_check_sizes() {
+    let tags: &[(u32, &[u8])] = &[(99, &[0xab, 0xcd]), (128, &[])];
+    let expected: &[u8] = &[2, 99, 2, 0xab, 0xcd, 0x80, 1, 0];
+    let mut writer = Writer::new();
+    writer.tags(tags).unwrap();
+    assert_eq!(writer.into_bytes(), expected);
+    let mut reader = Reader::new(expected, 2);
+    assert_eq!(reader.skip_tags(), Ok(()));
+    assert_eq!(reader.finish(), Ok(()));
+    assert_eq!(Reader::new(expected, 1).skip_tags(), Err(Error::ElementLimit));
+    assert_eq!(Reader::new(&[1, 99, 3, 0xab], 1).skip_tags(), Err(Error::Truncated));
+    assert_eq!(Writer::new().tags(&[(2, &[]), (2, &[])]), Err(Error::TagOrder));
+    assert_eq!(Writer::new().tags(&[(2, &[]), (1, &[])]), Err(Error::TagOrder));
+}
+
+fn batch() -> RecordBatch {
+    RecordBatch {
+        base_offset: 7, partition_leader_epoch: 2, base_timestamp: 100, max_timestamp: 104,
+        timestamp_type: TimestampType::CreateTime, has_delete_horizon: false, control: false, last_offset_delta: 3,
+        records: vec![Record {
+            offset_delta: 2, timestamp_delta: -4, key: Some(vec![b'k']), value: None,
+            headers: vec![RecordHeader { key: "h".to_owned(), value: Some(vec![]) }],
+        }],
+    }
+}
+
+// The CRC covers every byte starting at the attributes.
+const BATCH: &[u8] = &[
+    0, 0, 0, 0, 0, 0, 0, 7, // Base offset.
+    0, 0, 0, 60, // Batch length, starting at the partition leader epoch.
+    0, 0, 0, 2, // Partition leader epoch.
+    2, // Magic.
+    0xe1, 0xcf, 0x7a, 0x14, // CRC-32C.
+    0, 0, // Attributes (uncompressed, create time).
+    0, 0, 0, 3, // Last offset delta, including a compacted record.
+    0, 0, 0, 0, 0, 0, 0, 100, // Base timestamp.
+    0, 0, 0, 0, 0, 0, 0, 104, // Maximum timestamp.
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // No producer id.
+    0xff, 0xff, // No producer epoch.
+    0xff, 0xff, 0xff, 0xff, // No sequence number.
+    0, 0, 0, 1, // One record.
+    20, // Record length (signed varint for ten bytes).
+    0, // Record attributes.
+    7, // Timestamp delta -4.
+    4, // Offset delta 2.
+    2, b'k', // Key length 1 and key.
+    1, // Null value.
+    2, // One header.
+    2, b'h', // Header key length 1 and key.
+    0, // Empty header value.
+];
+
+#[test]
+fn crc_vector_and_record_batch_fixture() {
+    assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+    let record_batch = batch();
+    assert_eq!(encode_batch(&record_batch).unwrap(), BATCH);
+    assert_eq!(decode_batches(BATCH, 3).unwrap(), vec![record_batch.clone()]);
+    assert_eq!(record_batch.offset(&record_batch.records[0]), Ok(9));
+    assert_eq!(record_batch.timestamp(&record_batch.records[0]), Ok(96));
+}
+
+#[test]
+fn batches_round_trip_and_only_complete_batches_survive() {
+    let mut second = batch();
+    second.base_offset = 11;
+    second.timestamp_type = TimestampType::LogAppendTime;
+    second.has_delete_horizon = true;
+    second.records[0].key = None;
+    second.records[0].value = Some(vec![0, 1, 0xff]);
+    second.records[0].headers[0].value = None;
+    assert_eq!(second.timestamp(&second.records[0]), Ok(104));
+    let bytes = encode_batch(&second).unwrap();
+    let mut combined = BATCH.to_vec();
+    combined.extend_from_slice(&bytes);
+    assert_eq!(decode_batches(&combined, 6), Ok(vec![batch(), second]));
+    for cut in 0..bytes.len() {
+        assert_eq!(decode_batches(&bytes[..cut], 3), Ok(vec![]));
+        assert_eq!(decode_batches(&combined[..BATCH.len() + cut], 6), Ok(vec![batch()]));
+    }
+    let mut empty = batch();
+    empty.records.clear();
+    assert_eq!(decode_batches(&encode_batch(&empty).unwrap(), 1), Ok(vec![empty]));
+}
+
+fn fix_crc(bytes: &mut [u8]) {
+    let crc = crc32c(&bytes[21..]).to_be_bytes();
+    bytes[17..21].copy_from_slice(&crc);
+}
+
+#[test]
+fn control_batches_keep_their_place_without_entries() {
+    let mut control = BATCH.to_vec();
+    control[22] = 0x20;
+    fix_crc(&mut control);
+    let marker = RecordBatch { control: true, records: vec![], ..batch() };
+    assert_eq!(decode_batches(&control, 1), Ok(vec![marker.clone()]));
+    // Offsets 7 to 10 belong to the batch, so a reader that got only this goes on at 11.
+    assert_eq!(marker.next_offset(), Ok(11));
+    control.extend_from_slice(BATCH);
+    assert_eq!(decode_batches(&control, 4), Ok(vec![marker, batch()]));
+    let last = RecordBatch { base_offset: i64::MAX - 3, ..batch() };
+    assert_eq!(last.next_offset(), Err(Error::RecordOffset));
+}
+
+#[test]
+fn crc_magic_and_compression_are_checked() {
+    let mut bytes = BATCH.to_vec();
+    bytes[57] ^= 0x80; // Would otherwise be an impossible record count.
+    assert_eq!(decode_batches(&bytes, 3), Err(Error::RecordCrc));
+    bytes[16] = 1;
+    assert_eq!(decode_batches(&bytes, 3), Err(Error::RecordMagic(1)));
+    for (codec, name) in [(1, "gzip"), (2, "snappy"), (3, "lz4"), (4, "zstd"), (7, "codec 7")] {
+        let mut bytes = BATCH.to_vec();
+        bytes[22] = codec;
+        fix_crc(&mut bytes);
+        assert_eq!(decode_batches(&bytes, 3), Err(Error::Compression(codec)));
+        assert!(Error::Compression(codec).to_string().contains(name));
+    }
+}
+
+#[test]
+fn batches_refuse_malformed_lengths_counts_and_values() {
+    assert_eq!(decode_batches(BATCH, 0), Err(Error::ElementLimit));
+    assert_eq!(decode_batches(BATCH, 1), Err(Error::ElementLimit));
+    assert_eq!(decode_batches(BATCH, 2), Err(Error::ElementLimit));
+    let mut bytes = BATCH.to_vec();
+    bytes[8..12].copy_from_slice(&(-1i32).to_be_bytes());
+    assert_eq!(decode_batches(&bytes, 3), Err(Error::InvalidLength));
+    bytes[8..12].copy_from_slice(&48i32.to_be_bytes());
+    assert_eq!(decode_batches(&bytes, 3), Err(Error::InvalidLength));
+
+    let mut bytes = BATCH.to_vec();
+    bytes[57..61].copy_from_slice(&1_000_000_000i32.to_be_bytes());
+    fix_crc(&mut bytes);
+    assert_eq!(decode_batches(&bytes, usize::MAX), Err(Error::Truncated));
+    let invalid_fields = [
+        (61, 1, Error::InvalidLength), // Negative record length.
+        (61, 22, Error::Truncated), // Record length past the end of the batch.
+        (61, 18, Error::Truncated), // Header value is past the end of the record.
+        (65, 3, Error::InvalidLength), // Key length -2.
+        (68, 1, Error::InvalidLength), // Negative header count.
+        (68, 0, Error::TrailingBytes), // Extra bytes left in a record.
+        (69, 1, Error::InvalidLength), // Null header key length.
+        (70, 0xff, Error::Utf8), // Invalid UTF-8 header key.
+    ];
+    for (index, value, error) in invalid_fields {
+        let mut bytes = BATCH.to_vec();
+        bytes[index] = value;
+        fix_crc(&mut bytes);
+        assert_eq!(decode_batches(&bytes, 10), Err(error));
+    }
+}
+
+#[test]
+fn batch_offsets_and_timestamps_do_not_wrap() {
+    let mut record_batch = batch();
+    record_batch.base_offset = i64::MAX;
+    assert_eq!(encode_batch(&record_batch), Err(Error::RecordOffset));
+    let mut bytes = BATCH.to_vec();
+    bytes[..8].copy_from_slice(&i64::MAX.to_be_bytes());
+    assert_eq!(decode_batches(&bytes, 3), Err(Error::RecordOffset));
+    let mut record_batch = batch();
+    record_batch.base_timestamp = i64::MIN;
+    assert_eq!(encode_batch(&record_batch), Err(Error::RecordTimestamp));
+    let mut bytes = BATCH.to_vec();
+    bytes[27..35].copy_from_slice(&i64::MIN.to_be_bytes());
+    fix_crc(&mut bytes);
+    assert_eq!(decode_batches(&bytes, 3), Err(Error::RecordTimestamp));
+}
+
+#[test]
+fn fetch_batch_data_shares_the_response_budget() {
+    let record_field = FETCH_RESPONSE.len() - 10;
+    let mut payload = FETCH_RESPONSE[4..record_field].to_vec();
+    payload.push(73); // Compact length of the 72-byte batch.
+    payload.extend_from_slice(BATCH);
+    payload.extend_from_slice(&FETCH_RESPONSE[record_field + 4..]);
+    let mut limits = Limits { frame_bytes: payload.len(), elements: 7 };
+    let result = decode_response::<FetchRequest>(&payload, CORRELATION, &limits).unwrap();
+    assert_eq!(result.topics[0].partitions[0].batches, Some(vec![batch()]));
+    limits.elements -= 1;
+    assert_eq!(decode_response::<FetchRequest>(&payload, CORRELATION, &limits), Err(Error::ElementLimit));
+
+    let mut null = FETCH_RESPONSE[4..record_field].to_vec();
+    null.push(0);
+    null.extend_from_slice(&FETCH_RESPONSE[record_field + 4..]);
+    let result = decode_response::<FetchRequest>(&null, CORRELATION, &limits).unwrap();
+    assert_eq!(result.topics[0].partitions[0].batches, None);
+}

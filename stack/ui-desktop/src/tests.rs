@@ -645,12 +645,22 @@ fn a_permission_without_a_reason_in_the_metadata_is_undeclared_whatever_the_syst
     assert_eq!(access_of(true, None), Access::Unsupported);
 }
 
+#[test]
+fn notices_need_an_app_and_the_users_yes() {
+    use native::{Access, notice_access_of};
+    let read = [None, Some(0), Some(1), Some(2), Some(3), Some(4)].map(|status| notice_access_of(true, status));
+    let expected = [Access::Unsupported, Access::NotAsked, Access::Refused, Access::Allowed, Access::Allowed, Access::Blocked];
+    assert_eq!(read, expected);
+    assert_eq!(notice_access_of(false, None), Access::Undeclared);
+    assert_eq!(notice_access_of(false, Some(2)), Access::Undeclared);
+}
+
 /// This test program is not in an app, so nothing is declared; asking must not stop it, and shows nothing.
 #[test]
 fn outside_an_app_nothing_is_asked_and_a_plugin_says_why() {
-    use native::{Access, Badge, Permission, access, ask, call};
+    use native::{Access, Badge, Notice, Permission, access, ask, call};
     let expected = if cfg!(target_os = "macos") { Access::Undeclared } else { Access::Unsupported };
-    for permission in [Permission::Camera, Permission::Microphone] {
+    for permission in [Permission::Camera, Permission::Microphone, Permission::Notices] {
         ask(permission);
         assert_eq!(access(permission), expected);
     }
@@ -658,6 +668,10 @@ fn outside_an_app_nothing_is_asked_and_a_plugin_says_why() {
     assert_eq!((denied.permission, denied.access), (Permission::Camera, expected));
     let said = denied.to_string();
     assert!(said.starts_with("camera: ") && (said.contains("app.json") || !cfg!(target_os = "macos")), "{said}");
+    let denied = call(Notice { name: "order".into(), title: "Ready".into(), body: "Table 4".into() }).unwrap_err();
+    assert_eq!((denied.permission, denied.access), (Permission::Notices, expected));
+    let said = denied.to_string();
+    assert!(said.starts_with("notices: ") && (said.ends_with("not in an app") || !cfg!(target_os = "macos")), "{said}");
     assert_eq!(call(Badge("3".into())), Ok(None), "no window is open");
 }
 

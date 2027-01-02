@@ -1,47 +1,65 @@
 // Modified by Anthropic, 2026-12-14
 
-use core::marker::{Owns, PhantomData};
+use core::marker::Owns;
 use core::ptr::{self, NonNull};
-use crate::alloc::out_of_memory;
+use crate::alloc::{Allocator, Global, out_of_memory};
 use crate::fmt::{self, Debug, Formatter};
 use crate::intrinsics;
 use crate::sync::ArcInner;
-use super::counts::{Counts, Observer};
+use super::counts::{Counts, Observer, release};
 use super::{Rc, WeakDyn};
 
-/// A pointer to an `Rc`'s value that doesn't keep it alive.
+/// A pointer to an `Rc`'s value that doesn't keep it alive. The last pointer of all frees the block.
 #[str_form(super::RcWeakStr)]
 #[slice_form(super::RcWeakSlice)]
 #[dyn_form(WeakDyn)]
 #[tail_form(super::WeakTail)]
-pub struct Weak<T>(pub(super) NonNull<ArcInner<T>>);
+pub struct Weak<T, A: Allocator = Global>(pub(super) NonNull<ArcInner<T>>, pub(super) A);
 
-unsafe impl<T> Owns for Weak<T> {
+unsafe impl<T, A: Allocator> Owns for Weak<T, A> {
     ghost Value = { Unit };
     ghost decode = { λ _ _. tt };
     ghost agrees = { true };
-    ghost definition = { specs.rc.weak_definition Self-mir T-name };
+    ghost definition = {
+        specs.rc.weak_definition Self-mir A-Allocator.heap A-Allocator.Extra T-name A-name
+    };
 }
 
-impl<T> Rc<T> {
-    pub fn downgrade(this: &Rc<T>) -> Weak<T> {
+impl<T, A: Allocator> Rc<T, A> {
+    pub fn downgrade(this: &Rc<T, A>) -> Weak<T, A>
+    where
+        A: Copy,
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         observe(Counts::of_owner(this))
     }
 
-    pub fn strong_count(this: &Rc<T>) -> usize {
+    pub fn strong_count(this: &Rc<T, A>) -> usize
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         Counts::of_owner(this).owners()
     }
 
-    pub fn weak_count(this: &Rc<T>) -> usize {
+    pub fn weak_count(this: &Rc<T, A>) -> usize
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         Counts::of_owner(this).observers().saturating_sub(1)
     }
 
-    pub fn as_ptr(this: &Rc<T>) -> *const T {
+    pub fn as_ptr(this: &Rc<T, A>) -> *const T
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         Counts::of_owner(this).as_ptr()
     }
 
-    pub fn ptr_eq(this: &Rc<T>, other: &Rc<T>) -> bool
+    pub fn ptr_eq(this: &Rc<T, A>, other: &Rc<T, A>) -> bool
         ensures { result ≡ true → this.now ≡ other.now }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
         let left: *const ArcInner<T> = unsafe { intrinsics::retype(this.0) };
         let right: *const ArcInner<T> = unsafe { intrinsics::retype(other.0) };
@@ -50,23 +68,20 @@ impl<T> Rc<T> {
 }
 
 /// A full count is like a full heap.
-fn observe<T>(counts: Counts<'_, T>) -> Weak<T> {
+fn observe<T, A: Allocator + Copy>(counts: Counts<'_, T, A>) -> Weak<T, A>
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
     match counts.try_observe() {
-        Some(observer) => Weak::of(observer),
+        Some(observer) => observer,
         None => out_of_memory(),
     }
 }
 
 impl<T> Weak<T> {
-    /// One that points to nothing, and allocates nothing. Its address is the last, which leaves null for an `Option`.
+    /// One that points to nothing, and allocates nothing.
     pub const fn new() -> Weak<T> {
-        Weak(unsafe { intrinsics::retype(intrinsics::with_addr(0 as *const u8, !0)) })
-    }
-
-    fn of(observer: Observer<T>) -> Weak<T> {
-        let inner = observer.0;
-        intrinsics::forget(observer);
-        Weak(inner)
+        Weak::new_in(Global)
     }
 
     pub(super) fn into_observer(self) -> Option<Observer<T>> {
@@ -77,17 +92,44 @@ impl<T> Weak<T> {
         }
         Some(Observer(inner))
     }
+}
 
-    fn counts(&self) -> Option<Counts<'_, T>> {
+impl<T, A: Allocator> Weak<T, A> {
+    /// As `new`, with the handle that its clones get. Its address is the last, which leaves null for an `Option`.
+    pub const fn new_in(alloc: A) -> Weak<T, A>
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        Weak(unsafe { intrinsics::retype(intrinsics::with_addr(0 as *const u8, !0)) }, alloc)
+    }
+
+    /// The handle that this pointer holds of its allocator. One made by [`Self::new_in`] has it too, though
+    /// it has no block.
+    pub fn allocator(&self) -> &A
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        &self.1
+    }
+
+    fn counts(&self) -> Option<Counts<'_, T, A>>
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         let inner = self.0;
         if intrinsics::addr::<u8>(unsafe { intrinsics::retype(inner) }) == !0 {
             return None;
         }
-        Some(Counts(inner, PhantomData))
+        Some(Counts(inner, &self.1))
     }
 
     /// A new owner, unless the last has gone.
-    pub fn upgrade(&self) -> Option<Rc<T>> {
+    pub fn upgrade(&self) -> Option<Rc<T, A>>
+    where
+        A: Copy,
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         match self.counts()?.try_own() {
             Some(owner) => Some(owner),
             None => {
@@ -99,7 +141,10 @@ impl<T> Weak<T> {
         }
     }
 
-    pub fn strong_count(&self) -> usize {
+    pub fn strong_count(&self) -> usize
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         let Some(counts) = self.counts() else {
             return 0;
         };
@@ -107,7 +152,10 @@ impl<T> Weak<T> {
     }
 
     /// It is 0 once the last owner has gone.
-    pub fn weak_count(&self) -> usize {
+    pub fn weak_count(&self) -> usize
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         let Some(counts) = self.counts() else {
             return 0;
         };
@@ -115,12 +163,18 @@ impl<T> Weak<T> {
         if self.strong_count() == 0 { 0 } else { observers.saturating_sub(1) }
     }
 
-    pub fn ptr_eq(&self, other: &Weak<T>) -> bool {
+    pub fn ptr_eq(&self, other: &Weak<T, A>) -> bool
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         self.as_ptr().addr() == other.as_ptr().addr()
     }
 
     /// Where the value is, or was. It is the last address if there never was one.
-    pub fn as_ptr(&self) -> *const T {
+    pub fn as_ptr(&self) -> *const T
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         match self.counts() {
             Some(counts) => counts.as_ptr(),
             None => ptr::null::<T>().with_addr(!0),
@@ -128,22 +182,25 @@ impl<T> Weak<T> {
     }
 }
 
-impl<T> Clone for Weak<T> {
+impl<T, A: Allocator + Copy> Clone for Weak<T, A> {
     ghost exact = { Some λ original _ _. λ _. original };
 
-    fn clone(&self) -> Weak<T> {
+    fn clone(&self) -> Weak<T, A>
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
         match self.counts() {
             Some(counts) => observe(counts),
-            None => Weak::new(),
+            None => Weak::new_in(*self.allocator()),
         }
     }
 }
 
-unsafe impl<#[may_dangle] T> Drop for Weak<T> {
+unsafe impl<#[may_dangle] T, A: Allocator + Drop> Drop for Weak<T, A> {
     fn drop(&mut self) {
         let inner = self.0;
         if intrinsics::addr::<u8>(unsafe { intrinsics::retype(inner) }) != !0 {
-            Observer(inner).release();
+            unsafe { release(inner, &self.1) };
         }
     }
 }
@@ -154,7 +211,7 @@ impl<T> Default for Weak<T> {
     }
 }
 
-impl<T> Debug for Weak<T> {
+impl<T, A: Allocator> Debug for Weak<T, A> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str("(Weak)")
     }

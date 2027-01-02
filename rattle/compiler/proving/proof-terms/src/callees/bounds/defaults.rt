@@ -508,6 +508,11 @@ impl<'a, W: Drop> Walk<'a, W> {
         }
     }
 
+    /// Returns where to stop walking when this call cannot be handled by a defaults law.
+    ///
+    /// It gives `None` once this walk has recorded a law, so a later missing bound does not hide it.
+    /// A defaults law used only for a derived payload comparison does not set that record. Otherwise
+    /// it records the callee's function and whether the stop is at the root call.
     fn stop_at(&self, called: &Called<'a>) -> Option<Stop<'a>> {
         (!self.has_law).then_some(Stop {
             function: called.function,
@@ -526,6 +531,7 @@ impl<'a, W: Drop> Walk<'a, W> {
 }
 
 impl<'a> Cause<'a> {
+    /// Builds a cause from a proof term, marked as not being about an impl.
     fn by(proof: Expr<'a>) -> Self {
         Cause {
             proof,
@@ -535,21 +541,26 @@ impl<'a> Cause<'a> {
 }
 
 impl Called<'_> {
+    /// Reports whether this callee declares its own generic parameters but the call supplies fewer
+    /// arguments than its generic parameters.
     pub(super) fn lacks_own_arguments(&self) -> bool {
         self.is_generic_method()
             && self.arguments.len() < self.function.item().generics().parameters().len()
     }
 
+    /// Reports whether this callee declares its own generic parameters and the call supplies them all.
     pub(super) fn has_own_arguments(&self) -> bool {
         self.is_generic_method() && !self.lacks_own_arguments()
     }
 
+    /// Reports whether the callee declares generic parameters beyond those it inherits.
     fn is_generic_method(&self) -> bool {
         statements::is_generic_method(self.function.declared)
     }
 }
 
 impl<'a> Ending<'a> {
+    /// Creates an ending for the given argument binders with no law or lemma applied yet.
     fn at(arguments: Vec<Binder<'a>>) -> Self {
         Ending {
             law: None,
@@ -560,6 +571,11 @@ impl<'a> Ending<'a> {
         }
     }
 
+    /// Turns a termination proof into the final proof term for this ending.
+    ///
+    /// It applies the stored lemma and the law's `ends` proof when present, lifts a raised
+    /// termination proof through the law, then wraps the result in lambdas for the ending's
+    /// argument binders.
     fn of(&self, x: &'a Exprs, mut proof: Expr<'a>) -> Expr<'a> {
         if let Some(lemma) = self.lemma {
             proof = x.apply(lemma, &[proof]);
@@ -589,6 +605,10 @@ pub(super) fn by_cases<'a>(x: &'a Exprs, any: Expr<'a>, cases: &[Expr<'a>]) -> E
     either_way(x, any, *first, later)
 }
 
+/// Builds an `either_way` elimination for a disjunctive cause.
+///
+/// It uses `first` for the left case and `later` for the right case, passing each branch a
+/// `cause` binder.
 fn either_way<'a>(x: &'a Exprs, any: Expr<'a>, first: Expr<'a>, later: Expr<'a>) -> Expr<'a> {
     x.call(
         "either_way",

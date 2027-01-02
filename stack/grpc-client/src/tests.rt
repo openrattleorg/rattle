@@ -1,0 +1,807 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+mod certificates;
+
+use super::*;
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+
+use http2::conn::{self, Event as Request};
+use http2::frame::{self, Frame};
+use http2::stream::DEFAULT_WINDOW;
+
+struct Peer<S> {
+    wire: S,
+    http: conn::Connection,
+    requests: VecDeque<Request>,
+}
+
+impl<S: Read + Write> Peer<S> {
+    fn new(mut wire: S) -> Peer<S> {
+        let mut preface = [0; 24];
+        wire.read_exact(&mut preface).unwrap();
+        assert_eq!(&preface, frame::PREFACE);
+        let mut http = conn::Connection::new(conn::Config { initial_window_size: DEFAULT_WINDOW, ..conn::Config::default() }).unwrap();
+        assert!(http.recv(&preface).is_empty());
+        let mut peer = Peer { wire, http, requests: VecDeque::new() };
+        peer.flush();
+        peer
+    }
+
+    fn flush(&mut self) {
+        let bytes = self.http.take_output();
+        self.wire.write_all(&bytes).unwrap();
+        self.wire.flush().unwrap();
+    }
+
+    fn send(&mut self, frame: Frame) {
+        let mut bytes = Vec::new();
+        frame::encode(&frame, &mut bytes);
+        self.wire.write_all(&bytes).unwrap();
+        self.wire.flush().unwrap();
+    }
+
+    fn frame(&mut self) -> Option<Frame> {
+        let mut head = [0; 9];
+        match self.wire.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return None,
+            Err(error) => panic!("{error}"),
+        }
+        let length = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+        let mut bytes = head.to_vec();
+        bytes.resize(9 + length, 0);
+        self.wire.read_exact(&mut bytes[9..]).unwrap();
+        let (frame, used) = frame::decode(&bytes, DEFAULT_MAX_FRAME_SIZE).unwrap().unwrap();
+        assert_eq!(used, bytes.len());
+        self.requests.extend(self.http.recv(&bytes));
+        self.flush();
+        Some(frame)
+    }
+
+    fn event(&mut self) -> Request {
+        loop {
+            if let Some(request) = self.requests.pop_front() {
+                return request;
+            }
+            self.frame().expect("the client ended before the next request event");
+        }
+    }
+
+    fn request(&mut self) -> (u32, grpc::Call) {
+        let Request::Request { stream, headers, end_stream: false } = self.event() else { panic!("expected a request head") };
+        (stream, grpc::read_call(&headers).unwrap())
+    }
+
+    fn body(&mut self, id: u32, wait_for_window: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            let Request::Data { stream, data, end_stream } = self.event() else { panic!("expected request data") };
+            assert_eq!(stream, id);
+            bytes.extend_from_slice(&data);
+            if wait_for_window {
+                if bytes.len() == DEFAULT_WINDOW as usize {
+                    self.http.release(id, DEFAULT_WINDOW).unwrap();
+                    self.flush();
+                }
+            } else {
+                self.http.release(id, data.len() as u32).unwrap();
+                self.flush();
+            }
+            if end_stream {
+                let mut reader = grpc::Reader::new(grpc::DEFAULT_LIMIT);
+                reader.push(&bytes);
+                let message = reader.next().unwrap().unwrap();
+                assert!(reader.is_empty());
+                return message;
+            }
+        }
+    }
+
+    fn fill_window(&mut self, id: u32) {
+        let mut held = 0;
+        while held < DEFAULT_WINDOW as usize {
+            let Request::Data { stream, data, end_stream: false } = self.event() else {
+                panic!("expected a piece of the request body");
+            };
+            assert_eq!(stream, id);
+            held += data.len();
+        }
+        assert_eq!(held, DEFAULT_WINDOW as usize);
+    }
+
+    fn answer(&mut self, stream: u32, head: &Metadata, messages: &[&[u8]], trailers: &Metadata) {
+        self.http.send_headers(stream, &grpc::answer_head(head), false).unwrap();
+        let mut body = Vec::new();
+        for message in messages {
+            assert!(grpc::put(message, &mut body));
+        }
+        assert_eq!(self.http.send_data(stream, &body, false).unwrap(), body.len());
+        self.http.send_headers(stream, &grpc::answer_trailers(&Status::ok(), trailers), true).unwrap();
+        self.flush();
+    }
+
+    fn until_eof(&mut self) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        while let Some(frame) = self.frame() {
+            frames.push(frame);
+        }
+        frames
+    }
+}
+
+fn pair(serve: impl FnOnce(Peer<TcpStream>) + Send + 'static, options: &Options) -> (Client, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nodelay(true).unwrap();
+        serve(Peer::new(socket));
+    });
+    let client = Client::connect(&format!("http://{address}"), options).unwrap();
+    (client, server)
+}
+
+fn meta(value: &[u8]) -> Metadata {
+    let mut metadata = Metadata::new();
+    metadata.insert("test-bin", value).unwrap();
+    metadata
+}
+
+fn method() -> Method {
+    Method::new("test.Echo", "Send").unwrap()
+}
+
+fn call(client: &mut Client, bytes: &[u8]) -> Result<Answer, Failure> {
+    client.call(&method(), &Metadata::new(), bytes, None)
+}
+
+#[test]
+fn two_calls_share_a_connection_and_keep_metadata_and_timeouts() {
+    let options = Options { timeout: Duration::from_secs(90), ..Options::default() };
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        for (id, timeout, message) in [(1, 90, b"first".as_slice()), (3, 45, b"".as_slice())] {
+            let (stream, request) = peer.request();
+            assert_eq!(stream, id);
+            assert_eq!(request.method, method());
+            assert_eq!(request.timeout, Some(Duration::from_secs(timeout)));
+            assert_eq!(request.metadata, meta(b"request"));
+            assert_eq!(peer.body(id, false), message);
+            peer.answer(stream, &meta(b"head"), &[message], &meta(b"trailers"));
+        }
+        peer.until_eof();
+    }, &options);
+    for (timeout, message) in [(None, b"first".as_slice()), (Some(Duration::from_secs(45)), b"".as_slice())] {
+        let answer = client.call(&method(), &meta(b"request"), message, timeout).unwrap();
+        assert_eq!((answer.head, answer.message.as_slice(), answer.trailers), (meta(b"head"), message, meta(b"trailers")));
+        assert!(!client.is_over());
+    }
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_large_request_keeps_reading_when_both_windows_are_shut() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        assert_eq!(peer.body(stream, true), vec![37; 90_000]);
+        peer.answer(stream, &Metadata::new(), &[b"done"], &Metadata::new());
+        peer.until_eof();
+    }, &Options::default());
+    assert_eq!(call(&mut client, &vec![37; 90_000]).unwrap().message, b"done");
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn even_the_last_response_bytes_go_back_to_the_connection_window() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        peer.body(stream, false);
+        peer.answer(stream, &Metadata::new(), &[b"ok"], &Metadata::new());
+        let updates: u32 = peer.until_eof().into_iter().filter_map(|frame: Frame| match frame {
+            Frame::WindowUpdate { stream: 0, increment } if increment == 7 => Some(increment),
+            _ => None,
+        }).sum();
+        assert_eq!(updates, 7);
+    }, &Options::default());
+    assert_eq!(call(&mut client, b"request").unwrap().message, b"ok");
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn an_early_failure_keeps_its_trailers_and_stops_the_request_body() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        peer.fill_window(stream);
+        let status = Status::new(Code::PermissionDenied, "declined");
+        peer.http.send_headers(stream, &grpc::answer_only(&status, &meta(b"reason")), true).unwrap();
+        peer.flush();
+        let frames = peer.until_eof();
+        assert!(frames.contains(&Frame::RstStream { stream, code: ErrorCode::CANCEL }));
+        assert!(!frames.iter().any(|frame: &Frame| matches!(frame, Frame::Data { end_stream: true, .. })));
+    }, &Options::default());
+    let failure = call(&mut client, &vec![0; 128 * 1024]).unwrap_err();
+    assert_eq!(failure.status, Status::new(Code::PermissionDenied, "declined"));
+    assert_eq!(failure.trailers, meta(b"reason"));
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn no_error_after_an_early_complete_answer_keeps_the_answer() {
+    // Also exercise the same order in a single read, independently of TCP framing.
+    let mut reply = Exchange::new(1, grpc::DEFAULT_LIMIT);
+    reply.handle(Event::Response { stream: 1, headers: grpc::answer_head(&Metadata::new()), end_stream: false });
+    reply.handle(Event::Data { stream: 1, data: vec![0, 0, 0, 0, 0], end_stream: false });
+    reply.handle(Event::Trailers { stream: 1, headers: grpc::answer_trailers(&Status::ok(), &Metadata::new()) });
+    reply.handle(Event::Reset { stream: 1, code: ErrorCode::NO_ERROR });
+    assert!(reply.result.unwrap().is_ok());
+
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        peer.fill_window(stream);
+        peer.http.send_headers(stream, &grpc::answer_head(&Metadata::new()), false).unwrap();
+        assert_eq!(peer.http.send_data(stream, &[0, 0, 0, 0, 1, 8], false).unwrap(), 6);
+        peer.http.send_headers(stream, &grpc::answer_trailers(&Status::ok(), &Metadata::new()), true).unwrap();
+        peer.http.reset(stream, ErrorCode::NO_ERROR);
+        peer.http.release(stream, DEFAULT_WINDOW).unwrap();
+        peer.flush();
+        let (next, _) = loop {
+            match peer.event() {
+                Request::Request { stream, headers, .. } => break (stream, grpc::read_call(&headers).unwrap()),
+                Request::Reset { stream: reset, code: ErrorCode::CANCEL } if reset == stream => {}
+                _ => panic!("the early stream carried more requests"),
+            }
+        };
+        assert_eq!(next, 3);
+        peer.body(next, false);
+        peer.answer(next, &Metadata::new(), &[b"next"], &Metadata::new());
+        peer.until_eof();
+    }, &Options::default());
+    assert_eq!(call(&mut client, &vec![0; 128 * 1024]).unwrap().message, &[8]);
+    assert_eq!(call(&mut client, b"again").unwrap().message, b"next");
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_failure_carries_metadata_from_separate_trailers() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        peer.body(stream, false);
+        let status = Status::new(Code::InvalidArgument, "invalid request");
+        peer.http.send_headers(stream, &grpc::answer_head(&Metadata::new()), false).unwrap();
+        peer.http.send_headers(stream, &grpc::answer_trailers(&status, &meta(b"detail")), true).unwrap();
+        peer.flush();
+        peer.until_eof();
+    }, &Options::default());
+    let failure = call(&mut client, b"").unwrap_err();
+    assert_eq!(failure.status, Status::new(Code::InvalidArgument, "invalid request"));
+    assert_eq!(failure.trailers, meta(b"detail"));
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn ok_without_a_message_is_internal_and_keeps_the_trailers() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        peer.body(stream, false);
+        peer.answer(stream, &Metadata::new(), &[], &meta(b"end"));
+        peer.until_eof();
+    }, &Options::default());
+    let failure = call(&mut client, b"").unwrap_err();
+    assert_eq!(failure.status.code, Code::Internal);
+    assert_eq!(failure.trailers, meta(b"end"));
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_second_message_resets_the_unfinished_answer() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        peer.body(stream, false);
+        peer.http.send_headers(stream, &grpc::answer_head(&Metadata::new()), false).unwrap();
+        let messages = [0; 10]; // Two messages of zero bytes.
+        assert_eq!(peer.http.send_data(stream, &messages, false).unwrap(), messages.len());
+        peer.flush();
+        assert!(peer.until_eof().contains(&Frame::RstStream { stream, code: ErrorCode::CANCEL }));
+    }, &Options::default());
+    let failure = call(&mut client, b"").unwrap_err();
+    assert_eq!(failure.status.code, Code::Internal);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_server_that_never_answers_gives_a_deadline_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0; 512];
+        while socket.read(&mut buf).unwrap() != 0 {}
+    });
+    let mut client = Client::connect(&format!("http://{address}"), &Options::default()).unwrap();
+    let failure = client.call(&method(), &Metadata::new(), b"", Some(Duration::from_millis(30))).unwrap_err();
+    assert_eq!(failure.status.code, Code::DeadlineExceeded);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn an_expired_open_stream_sends_cancel_and_leaves_the_connection_usable() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        assert_eq!(peer.event(), Request::Reset { stream, code: ErrorCode::CANCEL });
+        let (next, _) = peer.request();
+        assert_eq!(next, 3);
+        peer.body(next, false);
+        peer.answer(next, &Metadata::new(), &[b"next"], &Metadata::new());
+        peer.until_eof();
+    }, &Options::default());
+    let head = Call { method: method(), timeout: Some(Duration::from_secs(1)), metadata: Metadata::new() };
+    let stream = client.http.request(&head.head(&client.url.authority(), false), false).unwrap();
+    let soon = Instant::now() + Duration::from_secs(30);
+    client.write_output(Some(soon), None).unwrap();
+    let failure = client.io_failure(io::ErrorKind::TimedOut.into(), Some(stream), Instant::now());
+    assert_eq!(failure.status.code, Code::DeadlineExceeded);
+    assert!(!client.is_over());
+    assert_eq!(call(&mut client, b"").unwrap().message, b"next");
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn an_expired_write_emits_no_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut wire = Transport::Plain(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+    let (mut peer, _) = listener.accept().unwrap();
+    let deadline = Instant::now();
+    assert_eq!(wire.write(b"too late", Some(deadline)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    drop(wire);
+    let mut byte = [0; 1];
+    assert_eq!(peer.read(&mut byte).unwrap(), 0);
+}
+
+#[test]
+fn failed_output_discards_the_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut input = Vec::new();
+        socket.read_to_end(&mut input).unwrap();
+        assert!(input.starts_with(frame::PREFACE));
+        let mut rest = &input[frame::PREFACE.len()..];
+        while let Some((_, used)) = frame::decode(rest, DEFAULT_MAX_FRAME_SIZE).unwrap() {
+            rest = &rest[used..];
+        }
+        assert_eq!(rest.len(), 1);
+    });
+    let mut client = Client::connect(&format!("http://{address}"), &Options::default()).unwrap();
+    let head = Call { method: method(), timeout: None, metadata: Metadata::new() };
+    client.http.request(&head.head(&client.url.authority(), false), false).unwrap();
+    let queued = client.http.take_output();
+    let mut socket = client.wire.as_ref().unwrap().socket();
+    // Put only the first byte of a frame on the wire, then cause the next write to fail.
+    socket.write_all(&queued[..1]).unwrap();
+    socket.shutdown(Shutdown::Write).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    client.http.reset(1, ErrorCode::CANCEL);
+    assert!(client.write_output(Some(deadline), None).is_err());
+    assert!(client.is_over());
+    assert_eq!(call(&mut client, b"").unwrap_err().status.code, Code::Unavailable);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn an_answer_that_came_before_a_failed_write_counts() {
+    let (send, receive) = mpsc::channel();
+    let (mut client, server) = pair(move |mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        let refusal = Status::new(Code::PermissionDenied, "not yours");
+        peer.http.send_headers(stream, &grpc::answer_only(&refusal, &Metadata::new()), true).unwrap();
+        let bytes = peer.http.take_output();
+        peer.wire.write_all(&bytes).unwrap();
+        send.send(bytes).unwrap();
+        peer.until_eof();
+    }, &Options::default());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let head = Call { method: method(), timeout: None, metadata: Metadata::new() };
+    let stream = client.http.request(&head.head(&client.url.authority(), false), false).unwrap();
+    let mut reply = Exchange::new(stream, grpc::DEFAULT_LIMIT);
+    client.write_output(Some(deadline), Some(&mut reply)).unwrap();
+    // The whole answer is here and unread when the next write fails.
+    let answer: Vec<u8> = receive.recv().unwrap();
+    let socket = client.wire.as_ref().unwrap().socket();
+    let mut seen = [0; 4096];
+    loop {
+        let n = socket.peek(&mut seen).unwrap();
+        if seen[..n].ends_with(&answer) {
+            break;
+        }
+        thread::yield_now();
+    }
+    socket.shutdown(Shutdown::Write).unwrap();
+    assert!(reply.result.is_none());
+    client.http.send_data(stream, b"more", false).unwrap();
+    assert!(client.write_output(Some(deadline), Some(&mut reply)).is_err());
+    assert_eq!(reply.result.unwrap().unwrap_err().status, Status::new(Code::PermissionDenied, "not yours"));
+    assert!(client.wire.is_none());
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_refused_or_reset_stream_produces_one_status_without_a_retry() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        for (id, code) in [(1, ErrorCode::REFUSED_STREAM), (3, ErrorCode::CANCEL)] {
+            let (stream, _) = peer.request();
+            assert_eq!(stream, id);
+            peer.body(stream, false);
+            peer.http.reset(stream, code);
+            peer.flush();
+        }
+        assert!(!peer.until_eof().iter().any(|frame: &Frame| matches!(frame, Frame::Headers { .. })));
+    }, &Options::default());
+    assert_eq!(call(&mut client, b"").unwrap_err().status.code, Code::Unavailable);
+    assert_eq!(call(&mut client, b"").unwrap_err().status.code, Code::Cancelled);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn goaway_above_and_within_its_last_stream() {
+    for last in [0, 1] {
+        let (mut client, server) = pair(move |mut peer: Peer<TcpStream>| {
+            let (stream, _) = peer.request();
+            peer.body(stream, false);
+            peer.send(Frame::GoAway { last_stream: last, code: ErrorCode::NO_ERROR, debug: vec![] });
+            if last == stream {
+                peer.answer(stream, &Metadata::new(), &[b"taken"], &Metadata::new());
+            }
+            assert!(!peer.until_eof().iter().any(|frame: &Frame| matches!(frame, Frame::Headers { .. })));
+        }, &Options::default());
+        let result = call(&mut client, b"");
+        if last == 0 {
+            assert_eq!(result.unwrap_err().status.code, Code::Unavailable);
+        } else {
+            assert_eq!(result.unwrap().message, b"taken");
+        }
+        assert!(client.is_over());
+        assert_eq!(call(&mut client, b"").unwrap_err().status.code, Code::Unavailable);
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn eof_before_status_ends_the_call_and_the_connection() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        peer.body(stream, false);
+        peer.http.send_headers(stream, &grpc::answer_head(&Metadata::new()), false).unwrap();
+        peer.flush();
+    }, &Options::default());
+    let lost = call(&mut client, b"").unwrap_err().status;
+    assert_eq!((lost.code, lost.message.as_str()), (Code::Unavailable, "the connection ended before the answer was complete"));
+    assert!(client.is_over());
+    assert_eq!(call(&mut client, b"").unwrap_err().status.code, Code::Unavailable);
+    server.join().unwrap();
+}
+
+#[test]
+fn idle_eof_refuses_the_next_call_before_sending_any_request() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        peer.wire.shutdown(Shutdown::Write).unwrap();
+        // The peer has finished writing. Only the client's startup frames are allowed.
+        let mut bytes = Vec::new();
+        peer.wire.read_to_end(&mut bytes).unwrap();
+        let mut rest = bytes.as_slice();
+        while !rest.is_empty() {
+            let (frame, used) = frame::decode(rest, DEFAULT_MAX_FRAME_SIZE).unwrap().unwrap();
+            assert!(!matches!(frame, Frame::Headers { .. }));
+            rest = &rest[used..];
+        }
+    }, &Options::default());
+    // Consume SETTINGS with the normal receive path, then wait until the EOF is readable.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while socket_has_input(&client) {
+        client.receive(deadline, false, None).unwrap();
+    }
+    // The message says that this request never went out.
+    let refused = call(&mut client, b"").unwrap_err().status;
+    assert_eq!((refused.code, refused.message.as_str()), (Code::Unavailable, "the connection takes no further request"));
+    assert!(client.is_over());
+    drop(client);
+    server.join().unwrap();
+}
+
+fn socket_has_input(client: &Client) -> bool {
+    let socket = client.wire.as_ref().unwrap().socket();
+    socket.set_read_timeout(None).unwrap();
+    socket.peek(&mut [0; 1]).unwrap() != 0
+}
+
+#[test]
+fn broken_http2_ends_the_call_and_writes_goaway() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        peer.body(stream, false);
+        peer.send(Frame::Data { stream: stream + 2, end_stream: true, data: vec![] });
+        assert!(peer.until_eof().contains(&Frame::GoAway {
+            last_stream: 0, code: ErrorCode::PROTOCOL_ERROR, debug: vec![],
+        }));
+    }, &Options::default());
+    assert_eq!(call(&mut client, b"").unwrap_err().status.code, Code::Internal);
+    assert!(client.is_over());
+    assert_eq!(call(&mut client, b"").unwrap_err().status.code, Code::Unavailable);
+    server.join().unwrap();
+}
+
+#[test]
+fn ready_idle_control_frames_are_handled_before_a_new_request() {
+    let (idle, ready) = mpsc::channel();
+    let (mut client, server) = pair(move |mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        peer.body(stream, false);
+        peer.answer(stream, &Metadata::new(), &[b"first"], &Metadata::new());
+        // Wait until that answer has been returned before writing the idle frames.
+        ready.recv().unwrap();
+        let ping = Frame::Ping { ack: false, data: [4; 8] };
+        let goaway = Frame::GoAway { last_stream: stream, code: ErrorCode::NO_ERROR, debug: vec![] };
+        let mut bytes = Vec::new();
+        frame::encode(&ping, &mut bytes);
+        frame::encode(&goaway, &mut bytes);
+        peer.wire.write_all(&bytes).unwrap();
+        let frames = peer.until_eof();
+        assert!(frames.contains(&Frame::Ping { ack: true, data: [4; 8] }));
+        assert!(!frames.iter().any(|frame: &Frame| matches!(frame, Frame::Headers { .. })));
+    }, &Options::default());
+    assert_eq!(call(&mut client, b"").unwrap().message, b"first");
+    idle.send(()).unwrap();
+    let socket = client.wire.as_ref().unwrap().socket();
+    socket.set_read_timeout(None).unwrap();
+    let mut pending = [0; 34]; // PING and GOAWAY each have eight payload bytes.
+    while socket.peek(&mut pending).unwrap() < pending.len() {
+        thread::yield_now();
+    }
+    assert_eq!(call(&mut client, b"").unwrap_err().status.code, Code::Unavailable);
+    assert!(client.is_over());
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn settings_and_ping_are_answered_while_waiting_for_status() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        peer.body(stream, false);
+        peer.send(Frame::Settings { ack: false, params: vec![] });
+        peer.send(Frame::Ping { ack: false, data: [7; 8] });
+        // The initial settings can be acknowledged before or after the head.
+        let mut settings = 0;
+        loop {
+            match peer.frame().expect("a control frame was not answered") {
+                Frame::Settings { ack: true, .. } => settings += 1,
+                Frame::Ping { ack: true, data } => {
+                    assert_eq!(data, [7; 8]);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        // The first ACK may have been consumed by request() or body().
+        assert!(settings >= 1);
+        peer.answer(stream, &Metadata::new(), &[b"ack"], &Metadata::new());
+        peer.until_eof();
+    }, &Options::default());
+    assert_eq!(call(&mut client, b"").unwrap().message, b"ack");
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn message_limits_apply_in_both_directions() {
+    let options = Options { max_message: 2, ..Options::default() };
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        assert_eq!(stream, 1);
+        assert_eq!(peer.body(stream, false), b"ok");
+        peer.http.send_headers(stream, &grpc::answer_head(&Metadata::new()), false).unwrap();
+        // The length alone is enough to refuse the message.
+        assert_eq!(peer.http.send_data(stream, &[0, 0, 0, 0, 3], false).unwrap(), 5);
+        peer.flush();
+        assert!(peer.until_eof().contains(&Frame::RstStream { stream, code: ErrorCode::CANCEL }));
+    }, &options);
+    assert_eq!(Options::default().max_message, grpc::DEFAULT_LIMIT);
+    assert_eq!(call(&mut client, b"big").unwrap_err().status.code, Code::ResourceExhausted);
+    assert_eq!(call(&mut client, b"ok").unwrap_err().status.code, Code::ResourceExhausted);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn endpoint_urls_have_only_a_scheme_host_and_explicit_port() {
+    for bad in ["localhost:80", "ftp://localhost:80", "http://localhost", "http://localhost:",
+        "http://localhost:80/", "http://localhost:80/a", "http://localhost:80?q",
+        "http://localhost:80#f", "http://user@localhost:80", "http://[::1]"] {
+        assert!(matches!(transport::endpoint(bad), Err(ConnectError::BadUrl(_))), "{bad}");
+    }
+    assert_eq!(transport::endpoint("http://[::1]:50051").unwrap().authority(), "[::1]:50051");
+    assert_eq!(transport::endpoint("https://localhost:443").unwrap().authority(), "localhost");
+}
+
+#[test]
+fn https_requires_roots_before_a_socket_is_opened() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    assert!(matches!(Client::connect(&url, &Options::default()), Err(ConnectError::BadUrl(_))));
+    assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn tls_offers_only_h2() {
+    let url = transport::endpoint("https://localhost:50051").unwrap();
+    let options = Options { tls: Some(Arc::new(Roots::new())), ..Options::default() };
+    let config = transport::secure_config(&url, &options).unwrap();
+    assert_eq!(config.alpn, vec![b"h2".to_vec()]);
+}
+
+#[test]
+fn incoming_header_blocks_are_bounded() {
+    let (mut client, server) = pair(|mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        peer.body(stream, false);
+        peer.answer(stream, &meta(&vec![0; 64 << 10]), &[b"ok"], &Metadata::new());
+        peer.until_eof();
+    }, &Options::default());
+    assert_eq!(call(&mut client, b"").unwrap_err().status.code, Code::Internal);
+    assert!(client.is_over());
+    server.join().unwrap();
+}
+
+/// The one certificate of a PEM text.
+fn certificate(text: &str) -> Vec<u8> {
+    tls::pem::certificates(text).unwrap().remove(0)
+}
+
+/// Options that trust the root of the tests and nothing else.
+fn trusting() -> Options {
+    let root = certificate(certificates::ROOT);
+    Options { tls: Some(Arc::new(Roots::from_der([root.as_slice()]).unwrap())), ..Options::default() }
+}
+
+/// A server with the certificate for `localhost` that speaks the protocols of `alpn`.
+fn server_config(alpn: &[&[u8]]) -> tls::connection::ServerConfig {
+    let chain = vec![certificate(certificates::LEAF), certificate(certificates::ROOT)];
+    let key = tls::pem::p256_key(certificates::LEAF_KEY).unwrap();
+    let mut config = tls::connection::ServerConfig::new(chain, Box::new(tls::connection::EcdsaP256(key)));
+    config.alpn = alpn.iter().map(|name: &&[u8]| name.to_vec()).collect();
+    config
+}
+
+struct TlsPeer {
+    socket: TcpStream,
+    conn: tls::connection::ServerConnection,
+}
+
+impl TlsPeer {
+    fn accept(listener: TcpListener, config: tls::connection::ServerConfig) -> io::Result<TlsPeer> {
+        use tls::connection::{ServerConnection, Status, SystemRandom};
+        let (socket, _) = listener.accept()?;
+        socket.set_nodelay(true)?;
+        let mut peer = TlsPeer { socket, conn: ServerConnection::new(Arc::new(config), Box::new(SystemRandom)) };
+        while !matches!(peer.conn.status(), Status::Connected { .. } | Status::Closing) {
+            if peer.step()? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(peer)
+    }
+
+    fn step(&mut self) -> io::Result<usize> {
+        let mut buf = [0; 4096];
+        let n = self.socket.read(&mut buf)?;
+        let mut at = 0;
+        while at < n {
+            match self.conn.receive(&buf[at..n]) {
+                Ok(taken) if taken > 0 => at += taken,
+                Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+                Err(error) => {
+                    let _ = self.flush();
+                    return Err(io::Error::other(format!("{error:?}")));
+                }
+            }
+        }
+        self.flush()?;
+        Ok(n)
+    }
+}
+
+impl Read for TlsPeer {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.conn.read_into(buf);
+            if n != 0 {
+                return Ok(n);
+            }
+            if self.conn.end_of_input().is_ok() || self.step()? == 0 {
+                return Ok(0);
+            }
+        }
+    }
+}
+
+impl Write for TlsPeer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.conn.write(buf).map_err(|error: tls::connection::Failed| io::Error::other(format!("{error:?}")))?;
+        self.flush()?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.write_all(&self.conn.output())
+    }
+}
+
+#[test]
+fn a_trusted_h2_server_can_answer_over_tls() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = server_config(&[b"http/1.1", b"h2"]);
+    let server = thread::spawn(move || {
+        let wire = TlsPeer::accept(listener, config).unwrap();
+        assert_eq!(wire.conn.alpn(), Some(b"h2".as_slice()));
+        let mut peer = Peer::new(wire);
+        let (stream, _) = peer.request();
+        assert_eq!(peer.body(stream, false), b"secure");
+        peer.answer(stream, &Metadata::new(), &[b"tls"], &Metadata::new());
+        peer.until_eof();
+    });
+    let mut client = Client::connect(&format!("https://localhost:{port}"), &trusting()).unwrap();
+    assert_eq!(call(&mut client, b"secure").unwrap().message, b"tls");
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn tls_without_h2_sends_no_http2_preface() {
+    for protocols in [&[][..], &[b"http/1.1".as_slice()][..]] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = server_config(protocols);
+        let server = thread::spawn(move || {
+            if let Ok(mut peer) = TlsPeer::accept(listener, config) {
+                let mut byte = [0; 1];
+                assert_eq!(peer.read(&mut byte).unwrap(), 0);
+            }
+        });
+        let error = Client::connect(&format!("https://localhost:{port}"), &trusting()).err();
+        assert!(matches!(error, Some(ConnectError::Alpn | ConnectError::Tls(_))), "{error:?}");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn tls_checks_the_host_of_the_url() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = server_config(&[b"h2"]);
+    let server = thread::spawn(move || {
+        assert!(TlsPeer::accept(listener, config).is_err());
+    });
+    let error = Client::connect(&format!("https://{address}"), &trusting()).err();
+    assert!(matches!(error, Some(ConnectError::Tls(_))), "{error:?}");
+    server.join().unwrap();
+}

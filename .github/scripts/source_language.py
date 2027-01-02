@@ -14,13 +14,14 @@ stack-was-rattle-in-name-only). This reads names and a few lines, builds nothing
   stack/rattle.sh, which reads that list, would never build it with Rattle;
 - not-built: a `.rs` file of stack/ outside a crate's src/ and outside WAITING;
 - two-files: NAME.rt beside NAME.rs or NAME/mod.rs in stack/, which Rattle refuses;
-- left-out-list: a crate of stack/ with a line such as `#[cfg(panic = "unwind")]` that the list at the top of
+- left-out-list: a crate of stack/ with a line such as `#[cfg(all(panic = "unwind", panic = "abort"))]` that the list at the top of
   stack/rattle.sh does not name with its reason, or a crate in that list that has no such line;
-and with --base REF, against that commit:
+and with --base REF, against that commit (a pull request into another branch than main may also bring what main
+already has, since it came in there by this same check):
 - no-doc-comment: a function or type of stack/ or rattle/ that comes in with no /// comment (not a test, main or a method of a
   trait impl, and not one of upstream's);
-- hidden-from-rattle: more lines such as `#[cfg(panic = "unwind")]` in a crate than before
-  (what it marks is in no build: Rattle ends a panic with an abort);
+- hidden-from-rattle: more lines such as `#[cfg(all(panic = "unwind", panic = "abort"))]` in a crate than before
+  (what it marks is in no build, since a panic never does both);
 - contracts-lost: NAME.rt gone and NAME.rs there in its place;
 - rust-comes-back: a `.rs` file, or a file that only a Rust tool reads (TOOL_FILES), that the commit does not have,
   wherever it is. Rust only goes: a new file is a `.rt` file. Upstream's own files, with --upstream=REF, and those of
@@ -135,6 +136,7 @@ KEPT = {
     "tools/maintainer/landing_guard.py": "part of land-pr.sh, run on a machine with the owner's login before any compiler is built",
     "tools/maintainer/sandboxed.sh": "starts macOS sandbox-exec around repo scripts, the Rattle compiler's build included",
     "antt/mathlib/tools/port/test_workers.py": "tests of check.py and find.py beside it, which are Python of the original project",
+    "rattle/logic/linux/disk/tests/planted.py": "plants errors in copies of AnTT files and runs antt on them, where no Rattle compiler is built, like model_checks.py",
     "win-model/win-load/trace/check_image.py": "writes an .exe as an AnTT project, on any machine and with no compiler there, like win-user/trace",
     "win-model/win-load/trace/record_entry.py": "stops a program under a debugger on a Windows machine that has no compiler, like win-user/trace",
     "rattle/tests/debug_info/gdb.sh": "drives gdb, a program of the system, as lines.sh beside it drives addr2line",
@@ -149,10 +151,11 @@ KEPT = {
     ".github/scripts/test_build_site.py": "tests of the shell script that builds the page",
     "stack/guide/test.py": "builds and starts the guide's programs through the shell, as a reader of the guide does",
 }
-HIDDEN = '#[cfg(panic = "unwind")]'
-# The same mark in each spelling, also with more conditions. stack/controls.py (Waiting.left_out) looks for it too, and
-# test_source_language.py holds the two together.
-HIDES = re.compile(r'#!?\[\s*cfg\s*\((?!not)(?:[^\n]*?|[^\]]*?)panic\s*=\s*"unwind"')
+HIDDEN = '#[cfg(all(panic = "unwind", panic = "abort"))]'
+# The same mark in each spelling, also with more conditions, and a mark for abort alone: no build of stack/ has what it marks,
+# since each is made with --panic unwind. stack/controls.py (Waiting.left_out) looks for them too, and test_source_language.py
+# holds the two together.
+HIDES = re.compile(r'#!?\[\s*cfg\s*\((?:(?!not)(?:[^\n]*?|[^\]]*?)panic\s*=\s*"(?:unwind|abort)"|not\(panic\s*=\s*"unwind")')
 # The list in stack/rattle.sh of what such a mark leaves out: comment lines, up to the first line that is none.
 LEFT_OUT = re.compile(r"^# Left out, and not in the lists below:[^\n]*\n((?:#[^\n]*\n)*)", re.M)
 ROOTS = ("src/lib.rs", "src/main.rs", "src/lib.rt", "src/main.rt")
@@ -225,11 +228,11 @@ def list_problems(now_hidden, rattle_sh):
                   "Delete its lines there" for crate in sorted(listed - marked)]
 
 
-def delta_problems(old_files, new_files, old_hidden, new_hidden):
-    """What a change makes worse."""
+def delta_problems(old_files, new_files, old_hidden, new_hidden, main_gained=None):
+    """What a change makes worse. What main itself gained since the two parted is not the change's."""
     out, new = [], set(new_files)
     for crate in sorted(new_hidden):
-        was, now = old_hidden.get(crate, 0), new_hidden[crate]
+        was, now = old_hidden.get(crate, 0) + (main_gained or {}).get(crate, 0), new_hidden[crate]
         if now > was:
             out.append(f"hidden-from-rattle: stack/{crate}: {now} lines like {HIDDEN}, and {was} before. What it marks "
                        "is in no build. Write the test so that Rattle runs it too")
@@ -280,15 +283,20 @@ def undocumented(path, text):
     return out
 
 
-def comment_problems(old, new, upstream):
+def comment_problems(old, new, upstream=None, main=None, parted=None):
     """Items that a change brings in with no doc comment. Each argument is path -> text of the files it touches; an
-    item that was moved is not new, and upstream's own bare items may come in."""
-    had, theirs = collections.Counter(), {path: undocumented(path, text) for path, text in upstream.items()}
+    item that was moved is not new, and upstream's bare items may come in. For a pull request into another branch than
+    main, so may those that main got since the commit where the two parted; what both have counts once."""
+    had, theirs = collections.Counter(), collections.defaultdict(collections.Counter)
+    for path, text in (upstream or {}).items():
+        theirs[path] = undocumented(path, text)
+    for path, text in (main or {}).items():
+        theirs[path] |= undocumented(path, text) - undocumented(path, (parted or {}).get(path, ""))
     for path, text in old.items():
         had += undocumented(path, text)
     out = []
     for path in sorted(new):
-        for name, count in sorted((undocumented(path, new[path]) - theirs.get(path, collections.Counter())).items()):
+        for name, count in sorted((undocumented(path, new[path]) - theirs[path]).items()):
             moved = min(count, had[name])
             had[name] -= moved
             if count > moved:
@@ -327,12 +335,12 @@ def folder(path):
     return crate if src and not path.startswith("rattle/tests/") else None
 
 
-def dialect_comes_in(old_files, old_marked, new_marked):
-    """The files that bring the Rust dialect into a crate that had none of it."""
+def dialect_comes_in(old_files, old_marked, new_marked, main_marked=()):
+    """The files that bring the Rust dialect into a crate that had none of it. Those that main has may come in, and excuse no other."""
     had = {folder(f) for f in old_files if f.endswith(".rs")} | {folder(f) for f in old_marked}
     plain = {folder(f) for f in old_files if f.endswith(".rt")} - had - {None}
     return [f"dialect-comes-in: {f}: {folder(f)} is plain Rattle, and the Rust dialect only goes. Write this file in plain Rattle"
-            for f in sorted(set(new_marked) - set(old_marked)) if folder(f) in plain]
+            for f in sorted(set(new_marked) - {*old_marked, *main_marked}) if folder(f) in plain]
 
 
 def git(*args):
@@ -342,7 +350,7 @@ def git(*args):
 def tree(ref):
     """The paths of a commit, and the text of each stack/ file that may have the mark."""
     files = [f for f in git("ls-tree", "-rz", "--name-only", ref).split("\0") if f]
-    marked = git("grep", "-lF", '"unwind"', ref, "--", "stack/*.rs", "stack/*.rt").splitlines() if any(
+    marked = git("grep", "-lF", "-e", '"unwind"', "-e", '"abort"', ref, "--", "stack/*.rs", "stack/*.rt").splitlines() if any(
         f.startswith("stack/") for f in files) else []
     texts = {m.split(":", 1)[1]: git("show", m) for m in marked}
     return files, texts
@@ -356,12 +364,23 @@ def marked(ref):
     return [name.split(":", 1)[1] for name in said.stdout.split("\0") if name]
 
 
-def changed(base, upstream):
-    """The texts of the .rt files of stack/ and rattle/ that the change touches: before, after, and upstream's."""
+def taken_from_main(base, main="refs/remotes/origin/main"):
+    """The commit of main that a change into another branch stands on; empty when `base` is itself a commit of main, or when
+    main is not here. Without it, a pull request that brings such a branch up to date is blamed for all that main got since."""
+    def said(*args):
+        done = subprocess.run(["git", "-C", subjects.top("source_language"), *args], capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else None
+    if said("rev-parse", "--verify", "--quiet", main + "^{commit}") is None or said("merge-base", "--is-ancestor", base, main) is not None:
+        return ""
+    return said("merge-base", "HEAD", main) or ""
+
+
+def changed(base, *others):
+    """The texts of the .rt files of stack/ and rattle/ that the change touches: before, after, and those of the other commits."""
     said = git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")
     paths = [f for f in said if f.endswith(".rt") and f.startswith(("stack/", "rattle/"))]
     out = []
-    for ref in (base, "HEAD", upstream):
+    for ref in (base, "HEAD", *others):
         there = set(git("ls-tree", "-rz", "--name-only", ref, "--", *paths).split("\0")) if ref and paths else set()
         out.append({path: git("show", f"{ref}:{path}") for path in paths if path in there})
     return out
@@ -375,11 +394,14 @@ def main(argv):
     problems = state_problems(files, crates(git("show", "HEAD:stack/test.sh")))
     problems += list_problems(hidden(texts), git("show", "HEAD:stack/rattle.sh"))
     if base:
-        old_files, old_texts = tree(base)
-        problems += delta_problems(old_files, files, hidden(old_texts), hidden(texts))
-        problems += comes_back(old_files, files, tree(upstream)[0] if upstream else ())
-        problems += dialect_comes_in(old_files, marked(base), marked("HEAD"))
-        problems += comment_problems(*changed(base, upstream))
+        (old_files, old_texts), main_has = tree(base), taken_from_main(base)
+        main_files, main_texts = tree(main_has) if main_has else ([], {})
+        parted = git("merge-base", base, main_has).strip() if main_has else ""
+        gained = collections.Counter(hidden(main_texts)) - collections.Counter(hidden(tree(parted)[1]) if parted else {})
+        problems += delta_problems(old_files, files, hidden(old_texts), hidden(texts), gained)
+        problems += comes_back(old_files, files, {*(tree(upstream)[0] if upstream else ()), *main_files})
+        problems += dialect_comes_in(old_files, marked(base), marked("HEAD"), marked(main_has) if main_has else ())
+        problems += comment_problems(*changed(base, upstream, main_has, parted))
     for line in problems:
         print(f"source_language: {line}", file=sys.stderr)
     if problems:

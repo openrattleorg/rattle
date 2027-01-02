@@ -39,11 +39,11 @@
 //! - Nothing is kept below `rsp`. cpp/build/stack-usage: "All memory beyond the current address of RSP is
 //!   considered volatile: The OS, or a debugger, may overwrite this memory during a user debug session, or an
 //!   interrupt handler." Every routine here moves `rsp` first and then only uses memory above it ([`FRAME_BYTES`],
-//!   `spawn`, `thread_start`, `wait`).
+//!   `unmap`, `spawn`, `thread_start`, `wait`).
 //! - 32 bytes of home space above the return address of each call, owned by the callee, and `rsp` 16-byte aligned
 //!   at the call (the same page: "The stack will always be maintained 16-byte aligned"; "these 4 stack locations are
 //!   effectively owned by the called function"). A routine is entered 8 off a multiple of 16, so each frame here is
-//!   8 more than a multiple of 16 ([`FRAME_BYTES`] is 40, `thread_start` takes 264, `spawn` 56).
+//!   8 more than a multiple of 16 ([`FRAME_BYTES`] is 40, `thread_start` takes 264, `unmap` 88, `spawn` 56).
 //! - No frame here is as large as a page, so none needs `__chkstk` (cpp/build/prolog-and-epilog: only "if the fixed
 //!   allocation in the stack is more than one page (that is, greater than 4096 bytes)"). A thread's whole stack is
 //!   committed at the start (win32/procthread/thread-stack-size: the size given to `CreateThread` "is rounded up to
@@ -60,7 +60,7 @@
 //! `_enter` (`enter.rt`), and then each thread that the runtime makes has a record of its thread locals in a slot of
 //! `TlsAlloc`, so that a call back on that thread, from inside a function of Windows, finds them. The first thread's record
 //! is a word on its stack, and a spawned thread's is the first word of its block, which held the entry until the thread
-//! has read it. A program with no such function has none of this: its runtime is as it was, and imports 13 functions.
+//! has read it. A program with no such function has none of this: its runtime is as it was, and imports 14 functions.
 
 use pe::mapped::PAGE_BYTES;
 use runtime::{Calls, Fills, MAX_STACK_BYTES, RuntimeConfig, at, breakpoint, inputs, routine, settings, table_bytes, ud2};
@@ -78,7 +78,7 @@ use object::{Code, Declaration, Marker, Object, Runtime, Symbol};
 /// The DLL of most imports, and the functions of it that the runtime calls, in the order of their slots.
 pub const DLL: &str = "kernel32.dll";
 
-pub const IMPORTS: [&str; 10] = [
+pub const IMPORTS: [&str; 11] = [
     "TerminateProcess",
     "GetStdHandle",
     "WriteFile",
@@ -89,6 +89,7 @@ pub const IMPORTS: [&str; 10] = [
     "CloseHandle",
     "SwitchToThread",
     "GetLastError",
+    "VirtualQuery",
 ];
 
 /// The three futex functions are not in `kernel32.dll` (its page says `API-MS-Win-Core-Synch-l1-2-0.dll`; Rust's
@@ -128,6 +129,7 @@ const CREATE_THREAD: usize = KERNEL_FIRST + 6;
 const CLOSE_HANDLE: usize = KERNEL_FIRST + 7;
 const SWITCH_TO_THREAD: usize = KERNEL_FIRST + 8;
 const GET_LAST_ERROR: usize = KERNEL_FIRST + 9;
+const VIRTUAL_QUERY: usize = KERNEL_FIRST + 10;
 
 /// `SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX`: a panic (`ud2`) or an overflow (`int3`)
 /// ends the process, and Windows must not stop to show a dialog first. Go sets the same.
@@ -155,7 +157,16 @@ pub(crate) fn stack_bytes(config: RuntimeConfig) -> u64 {
 }
 
 pub(crate) const MEM_COMMIT_AND_RESERVE: i32 = 0x3000;
+const MEM_DECOMMIT: i32 = 0x4000;
 pub(crate) const MEM_RELEASE: i32 = 0x8000;
+const MEM_FREE: i32 = 0x10000;
+
+/// `MEMORY_BASIC_INFORMATION` on x64 (win32/api/winnt/ns-winnt-memory_basic_information): its size, and where its
+/// `AllocationBase` (a pointer) and its `State` (a DWORD) are.
+const INFORMATION_BYTES: i32 = 48;
+const ALLOCATION_BASE: i32 = 8;
+const STATE: i32 = 32;
+
 pub(crate) const PAGE_READ_WRITE: i32 = 4;
 const MIN_STACK_BYTES: i32 = 256 * 1024;
 const CURRENT_PROCESS: i32 = -1;
@@ -234,7 +245,7 @@ const VECTORS: i32 = 32;
 
 pub(crate) fn call_import(asm: &mut Assembler, index: usize) {
     asm.refer(LoadAddress(Rax), table_symbol());
-    // `index` is one of the runtime's slots above (at most 13), or a slot that `imports::plan` gave to a function of the program
+    // `index` is one of the runtime's slots above (at most 14), or a slot that `imports::plan` gave to a function of the program
     // (at most `imports::MAX_SLOT`, which `link_imports` checks), so `8 * index` is at most 32,768 and fits an `i32`.
     asm.emit(Mov(Rax, Mem(at(Rax, 8 * index as i32))));
     asm.emit(CallIndirect(Rax));
@@ -302,24 +313,80 @@ fn map() -> Code {
     asm.finish_short()
 }
 
-/// `fn(start: *mut u8, size: u64)`. `VirtualFree(start, 0, MEM_RELEASE)` frees the WHOLE reservation when `start` is
-/// its base, even if `size` is less, and frees nothing when `start` is not the base. So this is right only for a caller
-/// that unmaps a whole mapping, as the heap does: every caller of `unmap_pages` in `library/`
-/// (`heap/src/alloc/kept.rt`, `heap/src/mapping.rt` `release`, `heap/src/alloc/vacant.rt`) passes the start and the
-/// size that `map_pages` gave. A program that unmaps the head of a mapping loses its tail on Windows, which the Linux
-/// rule for `unmap_pages` does not allow. If Windows refuses, the pages leak, as on Linux. A size of 0 does nothing.
+/// `fn(start: *mut u8, size: u64)`. A size of 0 does nothing. As on Linux, a program may unmap any whole pages of a
+/// mapping (the last part may end where the mapping does, inside a page) and go on using the others. Windows can't
+/// release a part: win32/api/memoryapi/nf-memoryapi-virtualfree: `MEM_RELEASE` wants the base and a size of 0, "frees
+/// the entire region that is reserved in the initial allocation call", and "fails if either of these conditions is not
+/// met". `MEM_DECOMMIT` takes any pages, and "does not fail if you attempt to decommit an uncommitted page".
+///
+/// So `VirtualQuery` is asked first about the page after the range (the size is rounded up to pages, as `VirtualAlloc`
+/// rounded the mapping's). `AllocationBase` is the start of the reservation that a page is in, and is undefined for a
+/// free page.
+///
+/// - The page isn't free and its `AllocationBase` is `start`: `start` is the mapping's base and the mapping goes on after
+///   the range. The rest may be in use, so the range is only decommitted.
+/// - Else either the range is the whole mapping, and `MEM_RELEASE` frees it, or `start` isn't the base, so `MEM_RELEASE`
+///   fails and frees nothing, and the range is decommitted.
+/// - The query fails (it gives 0): the range is decommitted, which never touches a page outside it.
+///
+/// So a reservation is released only by a call whose range is the whole of it. No other part of it is in use then, and
+/// no other thread may unmap one, since a page is unmapped only once. Until such a call the reservation stays, so
+/// between the two calls here no other thread can change the answer: the page after the range stays in this
+/// reservation, or stays outside it. A mapping that was unmapped in parts gives its memory back, but its address space
+/// stays reserved until the process ends, even when the last part is gone. If Windows refuses, the pages leak, as on
+/// Linux.
 fn unmap() -> Code {
+    // 32 bytes of shadow space, and the `MEMORY_BASIC_INFORMATION` at 32. 88 is 8 more than a multiple of 16.
+    const FRAME: i32 = 88;
+    const INFORMATION: i32 = 32;
+    let page = PAGE_BYTES as i32;
     let mut asm = Assembler::new();
     let done = asm.new_label();
     let to_done = done.label();
+    let release = asm.new_label();
+    let to_release = release.label();
+    let decommit = asm.new_label();
+    let to_decommit = decommit.label();
+    let leave = asm.new_label();
+    let to_leave = leave.label();
+
     asm.emit(Alu(Cmp, Rsi, Imm(0)));
     asm.jump(JumpIf(Condition::Equal), to_done);
-    asm.emit(Alu(Sub, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME)));
+    // `rdi` and `rsi` survive the calls.
+    asm.emit(Alu(Add, Rsi, Imm(page - 1)));
+    asm.emit(Alu(And, Rsi, Imm(-page)));
+    asm.emit(Mov(Rcx, Reg(Rdi)));
+    asm.emit(Alu(Add, Rcx, Reg(Rsi)));
+    asm.emit(Lea(Rdx, at(Rsp, INFORMATION)));
+    asm.emit(Mov(R8, Imm(INFORMATION_BYTES)));
+    call_import(&mut asm, VIRTUAL_QUERY);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_decommit);
+    asm.emit(Load(Rax, Width::Bits32, at(Rsp, INFORMATION + STATE)));
+    asm.emit(Alu(Cmp, Rax, Imm(MEM_FREE)));
+    asm.jump(JumpIf(Condition::Equal), to_release);
+    asm.emit(Mov(Rax, Mem(at(Rsp, INFORMATION + ALLOCATION_BASE))));
+    asm.emit(Alu(Cmp, Rax, Reg(Rdi)));
+    asm.jump(JumpIf(Condition::Equal), to_decommit);
+
+    asm.bind(release);
     asm.emit(Mov(Rcx, Reg(Rdi)));
     asm.emit(Mov(Rdx, Imm(0)));
     asm.emit(Mov(R8, Imm(MEM_RELEASE)));
     call_import(&mut asm, VIRTUAL_FREE);
-    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES)));
+    // The answer is a BOOL: the upper half of `rax` is not Windows' to set.
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_leave);
+
+    asm.bind(decommit);
+    asm.emit(Mov(Rcx, Reg(Rdi)));
+    asm.emit(Mov(Rdx, Reg(Rsi)));
+    asm.emit(Mov(R8, Imm(MEM_DECOMMIT)));
+    call_import(&mut asm, VIRTUAL_FREE);
+    asm.bind(leave);
+    asm.emit(Alu(Add, Rsp, Imm(FRAME)));
     asm.bind(done);
     asm.emit(Ret);
     asm.finish_short()

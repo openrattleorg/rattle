@@ -51,6 +51,9 @@ impl Wire for TcpStream {
 /// bytes the server had read past the request (the first frames, say).
 pub type Takeover = Box<dyn FnOnce(Box<dyn Wire>, Vec<u8>) + Send>;
 
+/// The fields to compute after a response body is sent.
+pub type Trailers = Box<dyn FnOnce() -> Vec<(String, String)> + Send>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
@@ -64,6 +67,8 @@ pub struct Response {
     length: Option<u64>,
     /// What takes over the connection after a `101`.
     takeover: Option<Taker>,
+    /// What computes the trailers after the body.
+    trailers: Option<TrailerSource>,
 }
 
 /// A `Takeover` that clones of a response share, and only one runs.
@@ -83,6 +88,24 @@ impl PartialEq for Taker {
 }
 
 impl Eq for Taker {}
+
+/// A trailer callback that clones of a response share, and only one runs.
+#[derive(Clone)]
+struct TrailerSource(Arc<Mutex<Option<Trailers>>>);
+
+impl std::fmt::Debug for TrailerSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrailerSource")
+    }
+}
+
+impl PartialEq for TrailerSource {
+    fn eq(&self, other: &TrailerSource) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TrailerSource {}
 
 /// What a streamed handler produces: pieces of the body, or the error that
 /// cuts it. Clones of a response share one source, which is read once.
@@ -167,7 +190,10 @@ pub struct BadHeader(pub String);
 
 impl Response {
     pub fn new(status: u16) -> Response {
-        Response { status, headers: Vec::new(), body: Vec::new(), pieces: None, chunked: true, length: None, takeover: None }
+        Response {
+            status, headers: Vec::new(), body: Vec::new(), pieces: None, chunked: true,
+            length: None, takeover: None, trailers: None,
+        }
     }
 
     /// A response whose body is `pieces`, sent as they come and never held
@@ -230,6 +256,27 @@ impl Response {
         self.takeover.as_ref()?.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
     }
 
+    /// Computes trailer fields once, after the server has sent the whole body.
+    /// HTTP/2 sends them on responses that permit a body, including empty ones.
+    /// HTTP/1.1, HTTP/3 and responses to `HEAD` skip the callback and its fields.
+    pub fn with_trailers(mut self, trailers: impl FnOnce() -> Vec<(String, String)> + Send + 'static) -> Response {
+        self.trailers = Some(TrailerSource(Arc::new(Mutex::new(Some(Box::new(trailers))))));
+        self
+    }
+
+    /// Whether this response still has a trailer callback to take.
+    pub fn has_trailers(&self) -> bool {
+        self.trailers.as_ref().is_some_and(|source| {
+            source.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some()
+        })
+    }
+
+    /// Takes the trailer callback for the server to run after sending the body.
+    /// Only one clone of a response can take it.
+    pub fn take_trailers(&self) -> Option<Trailers> {
+        self.trailers.as_ref()?.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+    }
+
     /// The length promised by `streaming_sized`.
     pub fn promised_length(&self) -> Option<u64> {
         self.length
@@ -274,6 +321,13 @@ impl Response {
     /// Adds a header, refusing one that would break the response (including
     /// any control byte other than HTAB, RFC 9110 section 5.5).
     pub fn header(mut self, name: &str, value: &str) -> Result<Response, BadHeader> {
+        Self::check_header(name, value)?;
+        self.headers.push((name.to_string(), value.to_string()));
+        Ok(self)
+    }
+
+    /// Checks the name and value as `header` does, without adding a field.
+    pub fn check_header(name: &str, value: &str) -> Result<(), BadHeader> {
         let has_control = |s: &str| s.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f);
         let token = !name.is_empty()
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
@@ -282,13 +336,12 @@ impl Response {
         {
             return Err(BadHeader(name.to_string()));
         }
-        self.headers.push((name.to_string(), value.to_string()));
-        Ok(self)
+        Ok(())
     }
 
     /// This response with `headers` in place of its own, each refused as
     /// `header` refuses it. Status, body or pieces, framing (chunks, a
-    /// promised length, `until_close`) and takeover are kept: for a layer
+    /// promised length, `until_close`), takeover and trailers are kept: for a layer
     /// that must remove a header, which `header` cannot.
     pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Result<Response, BadHeader> {
         self.headers = Vec::new();

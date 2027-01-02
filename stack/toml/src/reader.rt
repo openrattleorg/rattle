@@ -1,6 +1,6 @@
 //! Reading TOML text into a `Document`.
 //!
-//! Owns: the grammar of TOML 1.0 and the limits (`MAX_SIZE`, `MAX_DEPTH`).
+//! Owns: the grammar of TOML 1.1 and the limits (`MAX_SIZE`, `MAX_DEPTH`).
 //! Never absorbs: writing, which no crate here does.
 
 use std::collections::BTreeMap;
@@ -651,12 +651,17 @@ impl Reader<'_> {
         self.at += 1;
         Ok(match b {
             b'b' => '\u{8}',
+            b'e' => '\u{1b}',
             b't' => '\t',
             b'n' => '\n',
             b'f' => '\u{c}',
             b'r' => '\r',
             b'"' => '"',
             b'\\' => '\\',
+            b'x' => match char::from_u32(self.hex(2)?) {
+                Some(c) => c,
+                None => return self.refuse_at(at, "bad \\x escape"),
+            },
             b'u' => match char::from_u32(self.hex(4)?) {
                 Some(c) => c,
                 None => return self.refuse_at(at, "bad \\u escape"),
@@ -830,12 +835,13 @@ impl Reader<'_> {
         }
     }
 
-    /// An inline table `{ ... }`: one line, no trailing comma, dotted keys
-    /// allowed. It cannot be extended from outside.
+    /// An inline table `{ ... }`: newlines, comments and a trailing comma
+    /// are allowed (TOML 1.1), and dotted keys are allowed. It cannot be
+    /// extended from outside.
     fn inline_table(&mut self, depth: usize) -> Result<V, Refused> {
         self.at += 1;  // the `{`
         let mut node = Node::new(Form::Inline);
-        self.skip_ws();
+        self.skip_layout()?;
         if self.eat(b"}") {
             return Ok(V::Table(node));
         }
@@ -857,21 +863,16 @@ impl Reader<'_> {
                 Ok(()) => {}
                 Err(why) => return self.refuse_at(start, why),
             }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.at += 1;
-                    self.skip_ws();
-                    if self.peek() == Some(b'}') {
-                        return self.refuse("trailing comma in inline table");
-                    }
-                }
-                Some(b'}') => {
-                    self.at += 1;
-                    return Ok(V::Table(node));
-                }
-                Some(b'\n') | Some(b'\r') => return self.refuse("newline in inline table"),
-                _ => return self.refuse("expected , or }"),
+            self.skip_layout()?;
+            if self.eat(b"}") {
+                return Ok(V::Table(node));
+            }
+            if !self.eat(b",") {
+                return self.refuse("expected , or }");
+            }
+            self.skip_layout()?;
+            if self.eat(b"}") {
+                return Ok(V::Table(node));
             }
         }
     }

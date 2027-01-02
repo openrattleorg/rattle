@@ -117,6 +117,26 @@ The app says in its `app.json` why it wants a permission, and `app package` puts
 ([`camera` and `microphone`](../app/README.md#a-macos-app)). Without it, or outside an app, the permission is
 `Undeclared` and `ask` does nothing, because macOS ends a program that asks without a reason.
 
+### Notices
+
+A notice is a plugin that needs `Permission::Notices`. That one needs no reason in `app.json`, only an app:
+
+```rust
+("remind", _) => native::ask(Permission::Notices), // macOS asks once, at a moment that you pick
+("done", _) => {
+    let notice = Notice { name: "order".into(), title: "Ready".into(), body: "Table 4".into() };
+    state.said = native::call(notice); // Ok(true): macOS was given it. Err(denied) without the user's yes
+}
+```
+
+| Good to know | |
+|---|---|
+| A notice with the `name` of an earlier one takes its place | So a count goes up and does not pile up |
+| It shows while the app is in front too | macOS leaves that to the program, which says yes here; in a host with its own notification delegate, that one decides |
+| `Ok(true)` does not say that anybody saw it | The user can turn banners off, or have a focus on; then it is in the list only |
+| `access` asks another process | It takes a moment, and is `Unsupported` if macOS says nothing for two seconds |
+| A click on it brings the app to the front, and the app hears nothing | No buttons, sounds or pictures, no later time and no taking back either |
+
 ### Opening and saving files
 
 The system's own panels are plugins too ([`ui_desktop::dialog`](src/dialog.rs)). `call` shows one and returns; the
@@ -148,7 +168,8 @@ counts as cancelled.
 | What is there | What is not |
 |---|---|
 | The panels for files | A first folder, files and folders in one panel, a file input in the page on macOS |
-| The Dock label; how the camera and the microphone stand, and asking for them | Taking a picture or a sound, location, Bluetooth, notifications |
+| The Dock label; how the camera and the microphone stand, and asking for them | Taking a picture or a sound, location, Bluetooth |
+| On macOS, notices that the app itself shows | An event for a click on one; those that a server sends; notices on Linux and Windows |
 | macOS authorization and [Linux app-document requests](#on-linux) | iOS, Android and Windows permissions |
 | A plugin's `NEEDS`, checked when it is called | Copying `NEEDS` into `app.json` by itself: you write the reason there |
 
@@ -230,10 +251,44 @@ panel took about a millisecond on the Mac it was tried on.
 | `is_open()` is `false` once the app called `quit` | The host's own event loop goes on; drop the `Offscreen` |
 | The host's menu, its delegate and its windows are left as they are | Its run loop does run inside `render`, so a timer of the host can fire there |
 | On macOS the hidden window is in `NSApplication`'s list and says that it is visible | WebKit stops the animations of a page that is not. A host that goes through that list will meet it |
-| The page is opaque and has one pixel for each point | No see-through panels and no Retina sharpness yet |
-| Pixels go through memory | Copying them into a texture of the graphics card is the host's work |
+| One pixel for each point | No Retina sharpness yet |
+| On Linux the page is opaque and its pixels go through memory | `see_through` changes nothing there yet, and `render_to` is `Err(NoSurface)` |
 | Not there yet | The wheel, the other mouse buttons, a double click, keys held with Shift or Command, a new size |
 | On macOS the page reads `event.buttons` as 0 during a drag | The system reports the real mouse there; `pointerdown` and `pointerup` are right |
+
+### Straight to the graphics card, and see-through
+
+This is for macOS. A game draws with the graphics card, so it needs the panel as a texture. The host makes an `IOSurface`, which is memory
+that the program and the card share, and a Metal texture from it (`newTextureWithDescriptor:iosurface:plane:`).
+`render_to` takes the surface's number and draws the app into it; the texture shows it with nothing to copy:
+
+```rust
+let config = Config::new("Menu").size(300.0, 200.0).see_through(true);
+let mut panel = Offscreen::open::<Menu>(&config, || 0)?;
+panel.render_to(surface)?; // from IOSurfaceGetID
+```
+
+| Good to know | |
+|---|---|
+| The surface is as large as the panel, with `BGRA` or `RGBA` pixels of eight bits for each colour | Any other is `Err(NoSurface)` and stays as it was |
+| WebKit's picture is drawn into the surface by the processor | It saves the host the copy to the card; it is not drawn by the card |
+| The card should not read a surface while it is drawn | A host that still shows the last picture gives two surfaces in turn |
+| `see_through(true)` leaves holes where the page has no background | Colours come multiplied by the opacity: show `panel + picture * (1 - opacity)` |
+| A window and a `picture` stay white there | Only an `Offscreen` has something behind it |
+| WebKit has the switch for this but does not document it | With `see_through(true)` it is looked up first: `open` answers `Err(NoWebView)` on a macOS without it |
+
+[examples/engine.rt](examples/engine.rt) is such a host, with Metal and a program for the card that puts the panel over
+the game's picture. Built and run by hand, it reads back the pixels that the card wrote, checks them, and ends with the line `opaque`; no test runs it yet.
+
+### What Windows and Linux need
+
+On Windows `Offscreen::open` answers `Err(Unsupported)`. On Linux it draws into the host's memory only. None of this is built:
+
+| System | Missing |
+|---|---|
+| Windows | WebView2 without a window (its composition controller), and its picture captured into a Direct3D 11 texture |
+| Windows | A transparent background for that web view, and the host's mouse and keys passed to it |
+| Linux | A transparent background, and the picture as a texture for Vulkan or OpenGL |
 
 ## Menus and a tray icon
 
@@ -483,8 +538,8 @@ under Docker's default policy, Bubblewrap could not create the namespace needed 
 
 ## What it doesn't do yet
 
-The remaining features on [Windows](#on-windows) and [Linux](#on-linux), and a graphics card texture as the target
-([#346](https://github.com/openrattleorg/rattle/issues/346)). A link with `target="_blank"` to one of the app's own
+The remaining features on [Windows](#on-windows) and [Linux](#on-linux)
+([#346](https://github.com/openrattleorg/rattle/issues/346), [what a panel needs there](#what-windows-and-linux-need)). A link with `target="_blank"` to one of the app's own
 pages does nothing, and on macOS neither do a file input and `alert`. Work on another thread tells the app once, when it
 is done: it can't yet report how far it is, and it can't be stopped.
 
@@ -524,4 +579,6 @@ of `task`, which it does run, stand in for the page but not for the wake-up of t
 `native.py` packages [examples/native.rt](examples/native.rt) with `app package` and runs it off the screen: a component
 puts a label on the Dock icon and takes it away, and the camera is declared where the microphone is not. It never asks
 for the camera, which would put a question on the screen, so the question itself and the answers `Allowed` and
-`Refused` are not tested on a real Mac.
+`Refused` are not tested on a real Mac. It asks nothing about notices either: the unit tests
+read back what would be handed to macOS, ask the program as macOS does whether to show one while it is in front, and see
+that nothing is asked or shown outside an app. That a notice appears on the screen is not tested.

@@ -9,6 +9,8 @@
 -- Nothing here is code: the contracts in src/hmac.rt say that the code computes `hmac`, and the tests at the end
 -- evaluate it on RFC 4231's cases.
 
+pub mod Sizes
+
 from Prim.Native.Nat use bit_xor, ℕ, ◌-◌
 from Rattle.sha256.specs use Holds as Sha256Holds, sha256
 from native.Bool use ltb
@@ -42,10 +44,17 @@ hmac key text = sha256 (xor_pad opad (K0 key) ++ sha256 (xor_pad ipad (K0 key) +
 -- ---- The MAC that takes the message in pieces, `HmacSha256` in src/hmac.rt. FIPS 198-1 has no such thing.
 
 -- After a key and a message m, an `HmacSha256` holds a SHA-256 hasher that has read (K0 ⊕ ipad) || m, steps 4 and
--- 5 so far, in the sense of the crate `sha256`'s `Holds`, and it keeps K0 ⊕ opad for step 7.
-abbrev pub Holds : (state buf : List ℕ) (len : ℕ) (outer_pad key m : List ℕ) → Type 0
-Holds state buf len outer_pad key m =
-    Sha256Holds state buf len (xor_pad ipad (K0 key) ++ m) × (outer_pad ≡ xor_pad opad (K0 key))
+-- 5 so far, in the sense of the crate `sha256`'s `Holds`, and one that has read K0 ⊕ opad, for step 7.
+abbrev pub Holds :
+    (state buf : List ℕ) (len : ℕ) (outer_state outer_buf : List ℕ) (outer_len : ℕ) (key m : List ℕ) → Type 0
+Holds state buf len outer_state outer_buf outer_len key m =
+    Sha256Holds state buf len (xor_pad ipad (K0 key) ++ m)
+    × Sha256Holds outer_state outer_buf outer_len (xor_pad opad (K0 key))
+
+-- Whatever its key, the outer hasher of an `HmacSha256` has read one block of 64 bytes, and nothing else yet. This is
+-- the type invariant of `HmacSha256`: `finish` needs it to know that the outer hasher can read the inner hash.
+abbrev pub Block : (state buf : List ℕ) (len : ℕ) → Type 0
+Block state buf len = (pad : List ℕ) × Sha256Holds state buf len pad × (length pad ≡ 64)
 
 -- These evaluate `hmac` on the test cases of RFC 4231, section 4, which give the key and the data as bytes and
 -- the HMAC-SHA-256 tag, and AnTT checks each by computing both sides. Case 1: a key of 20 bytes 0x0b, the data

@@ -53,7 +53,7 @@ fn scan_date(rest: &[u8]) -> Option<usize> {
     Some(len)
 }
 
-/// A time `hour:minute:second` with an optional fraction of a second, and
+/// A time `hour:minute` with optional `:second` and fraction of a second, and
 /// with an offset when `allow_offset` is set. Returns the length.
 fn scan_time(rest: &[u8], allow_offset: bool) -> Option<usize> {
     let hour = two(rest, 0)?;
@@ -61,23 +61,29 @@ fn scan_time(rest: &[u8], allow_offset: bool) -> Option<usize> {
         return None;
     }
     let minute = two(rest, 3)?;
-    if rest.get(5) != Some(&b':') {
+    if hour >= 24 || minute >= 60 {
         return None;
     }
-    let second = two(rest, 6)?;
-    if hour >= 24 || minute >= 60 || second > 60 {
-        return None;
+    if rest.get(5) == Some(&b'.') {
+        return None;  // fractional seconds require :ss first
     }
-    let mut len = 8;
-    if rest.get(8) == Some(&b'.') {
-        let mut i = 9;
-        while rest.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
+    let mut len = 5;
+    if rest.get(5) == Some(&b':') {
+        let second = two(rest, 6)?;
+        if second > 60 {
+            return None;
         }
-        if i == 9 {
-            return None;  // a dot with no digit after it
+        len = 8;
+        if rest.get(8) == Some(&b'.') {
+            let mut i = 9;
+            while rest.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if i == 9 {
+                return None;  // a dot with no digit after it
+            }
+            len = i;
         }
-        len = i;
     }
     if allow_offset {
         match rest.get(len) {

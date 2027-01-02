@@ -2,12 +2,16 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- Lending the value of a pointer to a `dyn` that is its block's only pointer.
-mod ObjectLending {𝓁} where
+from RattleGenerated.Prelude use ThisTarget
+mod ObjectLending {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
 from Rattle.core.specs.Lemmas.Objects.Tails.Cells {𝓁} use unit_is_empty
 from Rattle.core.specs.Lemmas.Objects.Tails.Marks {𝓁} use plain_marks
 from Rattle.core.specs.Lemmas.Objects.Tails.References {𝓁} use Opens
 from Rattle.core.specs.Objects.Tail {𝓁} use MayEndIn, Placed, fopened, tail_offset
+from Rattle.core.specs.Unsafe.Allocator.Trait use value_in as fvalue_in
+from Rattle.core.specs.Unsafe.Memory use bytes_at, size_of
+from Rattle.std.crate.proofs.Shared.Handles {𝓁} use lend_value_as
 from Rattle.std.crate.proofs.Shared.ObjectLaws {𝓁} use IsWide, Wide, wide_of
 from Rattle.std.specs.Owners.Arc {𝓁} use frest, funique, observers_in, owners_in, value_in
 from Rattle.std.specs.Owners.SharedObject {𝓁} use Form, Holding, IsBlock, fcell_table
@@ -24,16 +28,17 @@ from RattleLanguage.Value use Pointer, Value, ptr
 from RattleOwnership.Alive {𝓁} use alive
 from RattleOwnership.Builtin {𝓁} use HasBuiltins, Mut, Scalar
 from RattleOwnership.Formula.Forms {𝓁} use fplace
-from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
 from RattleOwnership.Meaning {𝓁} use mean, own, place
 from RattleOwnership.Model use Model, pair
-from RattleOwnership.Observations.Observing use observed
 from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Observations.Observing use observed
 from RattleOwnership.Place {𝓁} use points, room
 from RattleOwnership.References use mut
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
 from RattleOwnership.Stored.Meaning {𝓁} use is_below
+from RattleOwnership.Stored.Setting {𝓁} use included
 from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
 from RattleOwnership.Tokens use Token
 from RattleOwnership.Values use a_usize, pointer_of, type_align, type_size, usize_type
@@ -51,6 +56,7 @@ from RattleSpecs.Proofs.SepScript {𝓁} use
 from RattleSpecs.Proofs.TypesStoredWorld {𝓁} use whole_world
 from RattleTypes.Builtin.Mutable {𝓁} use mut_close, mut_drop, opened_mut
 from RattleTypes.Name {𝓁} use shortened_concrete
+from RattleTypes.Rules.Borrows {𝓁} use opened
 from RattleTypes.Rules.Invariants {𝓁} use law_new
 from RattleTypes.Rules.Ownership {𝓁} use below_refl, place_below
 from RattleTypes.Slice.References {𝓁} use mut_onto
@@ -171,6 +177,46 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
               from [ "value", "words", "table", "owners", "observers", "rest" ]
               have [ "value", "owners", "observers", "rest" ] [ "block" ]
                   (along (λ d. mean (funique d V x p)) same ⨾ unique x)
+              exact [ "words", "table", "block" ] (
+                  choosing _ (wide_pointer Self p table) (
+                    mono itself (
+                      choosing₁ _ (V, (tag, subst (λ d. IsBlock d p) same block)) itself
+                      ⨾ wide_of it Self (pair tag x) (plain D) p table))))
+      finish [ "all" ] itself
+
+    -- The same for a block that is lent, whose value goes back with its bytes.
+    pub lending_kept :
+        (life : Lifetime) (ρ : Token) (m : Model) (z : Retyped T table) (Rest : Assertion)
+        → ρ.lifetime ⊑ κ
+        → ((x : Model)
+          → mean (fvalue_in life z.0 (value_in (concrete_of T) p) x) ∗ Rest
+            ⊢ mean (owned (pair tag x, tag) z.0 p))
+        → let at = value_in (concrete_of T) p in
+          opened_mut κ (Wide head Self (plain D)) γ v τ
+            ∗ words
+            ∗ is_below T z.0
+            ∗ mean (fcell_table z.0 (plain D) tag table)
+            ∗ included κ life
+            ∗ place T m at
+            ∗ opened life (bytes_at at (size_of T)) ρ
+            ∗ Rest
+          ⇛ exists λ ε.
+            own (Mut κ z.0) (mut ε m) (ptr at)
+            ∗ observed (λ π. π γ ≡ pair tag (π ε))
+            ∗ alive τ
+            ∗ alive ρ
+    lending_kept life ρ m (V, same, _) Rest lasts rebuild = by do
+      let at = value_in (concrete_of T) p
+      begin [ "opened", "words", "below", "table", "within", "value", "bytes", "rest" ]
+      have [ "below", "value" ] [ "value" ] (place_below T V m at)
+      have [ "bytes" ] [ "bytes" ]
+          (along (λ d. opened life (bytes_at at (type_size d)) ρ) same)
+      have [ "words", "table", "rest" ] [ "rest" ] itself
+      update [ "opened", "rest", "within", "value", "bytes" ] [ "all" ] (
+          lend_value_as κ life τ ρ V (Wide head Self (plain D)) γ v m at (pair tag) _ lasts
+            λ x. by do
+              from [ "value", "words", "table", "rest" ]
+              have [ "value", "rest" ] [ "block" ] (rebuild x)
               exact [ "words", "table", "block" ] (
                   choosing _ (wide_pointer Self p table) (
                     mono itself (

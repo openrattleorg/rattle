@@ -93,12 +93,12 @@ def wait_for(path):
 
 
 class Checks(unittest.TestCase):
-    def run_checks(self, files, *patterns):
+    def run_checks(self, files, *patterns, options=()):
         with tempfile.TemporaryDirectory() as folder:
             rattle, compiler = tree(folder, files)
             said, summary = io.StringIO(), Path(folder, "summary")
             with contextlib.redirect_stdout(said):
-                status = checks.main(["--summary", str(summary), str(compiler), str(Path(folder, "cache")), *(patterns or ["..."])], rattle)
+                status = checks.main(["--summary", str(summary), *options, str(compiler), str(Path(folder, "cache")), *(patterns or ["..."])], rattle)
             return status, said.getvalue(), summary.read_text()
 
     def test_what_passes_is_counted(self):
@@ -257,6 +257,17 @@ class Checks(unittest.TestCase):
             "a/BUILD.bazel": UNIT, "a/src/lib.rt": "ok      adds\n", "c/BUILD.bazel": foreign, "c/src/lib.rt": "ok      adds\n"})
         self.assertEqual(status, 0, summary)
         self.assertIn("skipped //c:run: one calls foreign code, which Bazel links", summary)
+
+    def test_what_no_lane_runs_fails_the_run(self):
+        foreign = UNIT.replace('name = "one"', 'name = "one", cc_deps = []')
+        files = {"a/BUILD.bazel": UNIT, "a/src/lib.rt": "ok      adds\n", "c/BUILD.bazel": foreign, "c/src/lib.rt": "ok      adds\n"}
+        with tempfile.TemporaryDirectory() as folder:
+            linked = Path(folder, "linked.txt")
+            for label, wanted in (("//c:run", 0), ("//c:other", 1)):
+                linked.write_text(label + "\n")
+                status, _, summary = self.run_checks(files, options=["--linked", str(linked)])
+                self.assertEqual(status, wanted, summary)
+        self.assertIn("FAILED //c:run: no lane runs it, as it is not in the list of --linked: one calls foreign code", summary)
 
     def test_a_computed_source_that_is_not_there_fails_the_run(self):
         """As a test that is skipped, it would go unseen when the step that computes the source stops working."""

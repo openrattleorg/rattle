@@ -1,0 +1,617 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the carry-less product of src/ghash.rt needs: a count of the pairs of set bits that meet at one place, which is
+-- what a bit of the carry-less product is the parity of, and how it moves when a factor is shifted.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Nat use pow-add, add-mul-mod_self_left, div-add-mod, le_refl, mod-eq_of_lt, mod-lt, mod-zero, mul_assoc, sub-zero, zero-lt-suc
+from Rattle.gcm.specs use clm, clm_low, clm_high, reverse64
+from Rattle.gcm.crate.proofs.Bits use low_digits, reverse_low-digit, reverse_low-lt
+from native.Bits use test_bit-div-two-pow, test_bit_of_lt-two-pow, bit_and-le_right, bit_or-lt-two-pow, digit_laws, eq_of_test_bit-eq, test_bit-div-two-pow, test_bit, test_bit-bit_and, test_bit-bit_xor, test_bit-mul-two-pow, test_bit-div-two, test_bit-mod-two-pow, test_bit-mul-two, test_bit-zero, zero-test_bit
+from native.Bool use eqb, leb, ltb
+from native.Nat use pow-suc
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.Path use ap, ap₂, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- Digit `s` of `n` as a number, 0 or 1.
+unfoldable pub bf : ℕ → ℕ → ℕ
+bf n s = cond (test_bit n s) 1 0
+
+-- The pairs of set bits that meet at place `p`: bit `p - s` of `a` and bit `s` of `f`, for `s` up to `p`.
+pub cv : (a : ℕ) (f : ℕ → ℕ) (p : ℕ) → ℕ
+cv a f zero = bf a 0 * f 0
+cv a f (suc p) = bf a 0 * f (suc p) + cv (a / 2) f p
+
+-- `f` moved up by one place.
+pub up : (f : ℕ → ℕ) → ℕ → ℕ
+up f zero = 0
+up f (suc s) = f s
+
+pub bf-le : (n s : ℕ) → bf n s ≤ 1
+unfolding bf
+bf-le n s = grind_qf
+
+pub bf-double-zero : (a : ℕ) → bf (a * 2) 0 ≡ 0
+unfolding bf
+bf-double-zero a = rw (test_bit-mul-two a 0) grind_qf
+
+pub bf-double : (n s : ℕ) → bf (n * 2) s ≡ up (bf n) s
+unfolding bf up
+bf-double n zero = bf-double-zero n
+bf-double n (suc t) = rw (test_bit-mul-two n (suc t)) grind_qf
+
+pub bf-half : (n s : ℕ) → bf (n / 2) s ≡ bf n (suc s)
+unfolding bf
+bf-half n s = rw (test_bit-div-two n s) grind_qf
+
+-- A factor moved up by one place moves the place of the count.
+pub cv-double : (a : ℕ) (f : ℕ → ℕ) (p : ℕ) → cv (a * 2) f (suc p) ≡ cv a f p
+unfolding cv
+cv-double a f p =
+    let d : a * 2 / 2 ≡ a = omega in
+    rw (bf-double-zero a, d) omega
+
+pub cv-up : (f : ℕ → ℕ) (p a : ℕ) → cv a (up f) (suc p) ≡ cv a f p
+unfolding cv up
+cv-up f zero a = omega
+cv-up f (suc p) a = rw (cv-up f p (a / 2)) refl
+
+pub cv-double_b : (a b p : ℕ) → cv a (bf (b * 2)) (suc p) ≡ cv a (bf b) p
+cv-double_b a b p = rw (fun_ext (bf-double b)) (cv-up (bf b) p a)
+
+-- ---- The digits of base 16: a product of two numbers that have a 0 or a 1 in each is read without a carry.
+
+pub bf-zero : (n : ℕ) → bf n 0 ≡ n % 2
+unfolding bf
+bf-zero n = let h : n % 2 ≤ 1 = omega in rw (test_bit-zero n) grind_qf
+
+pub bf-at : (n a b : ℕ) → a ≡ b → bf n a ≡ bf n b
+bf-at n a b h = ap (λ t. bf n t) h
+
+pub bf-div16 : (n s : ℕ) → bf (n / 16) s ≡ bf n (s + 4)
+bf-div16 n s =
+    let e : n / 16 ≡ n / 2 / 2 / 2 / 2 = omega in
+    rw e (bf-half (n / 2 / 2 / 2) s ∙ bf-half (n / 2 / 2) (suc s) ∙ bf-half (n / 2) (suc (suc s))
+      ∙ bf-half n (suc (suc (suc s))) ∙ bf-at n (suc (suc (suc (suc s)))) (s + 4) omega)
+
+-- Digit `g` of `n` in base 16.
+pub dg : (n g : ℕ) → ℕ
+dg n zero = n % 16
+dg n (suc g) = dg (n / 16) g
+
+pub dg-suc : (n g : ℕ) → dg n (suc g) ≡ dg (n / 16) g
+unfolding dg
+dg-suc n g = refl
+
+pub dg-bits : (n g : ℕ) →
+    dg n g ≡ bf n (4 * g) + 2 * bf n (4 * g + 1) + 4 * bf n (4 * g + 2) + 8 * bf n (4 * g + 3)
+unfolding dg
+dg-bits n zero =
+    let b1 : bf n 1 ≡ bf (n / 2) 0 = sym (bf-half n 0) in
+    let b2 : bf n 2 ≡ bf (n / 2 / 2) 0 = sym (bf-half n 1) ∙ sym (bf-half (n / 2) 0) in
+    let b3 : bf n 3 ≡ bf (n / 2 / 2 / 2) 0 = sym (bf-half n 2) ∙ sym (bf-half (n / 2) 1) ∙ sym (bf-half (n / 2 / 2) 0) in
+    omega (bf-zero n, bf-zero (n / 2), bf-zero (n / 2 / 2), bf-zero (n / 2 / 2 / 2), b1, b2, b3)
+dg-bits n (suc g) =
+    omega (dg-bits (n / 16) g, bf-div16 n (4 * g), bf-div16 n (4 * g + 1), bf-div16 n (4 * g + 2), bf-div16 n (4 * g + 3),
+      bf-at n (4 * g + 4) (4 * suc g) omega, bf-at n (4 * g + 1 + 4) (4 * suc g + 1) omega,
+      bf-at n (4 * g + 2 + 4) (4 * suc g + 2) omega, bf-at n (4 * g + 3 + 4) (4 * suc g + 3) omega)
+
+-- Every digit is 0 or 1.
+abbrev pub Sp : ℕ → Type 0
+Sp n = (g : ℕ) → dg n g ≤ 1
+
+pub sp-div : (n : ℕ) → Sp n → Sp (n / 16)
+unfolding dg
+sp-div n h g = h (suc g)
+
+pub bf-dg : (n : ℕ) → Sp n → (g : ℕ) → bf n (4 * g) ≡ dg n g
+bf-dg n h g =
+    omega (dg-bits n g, h g, bf-le n (4 * g), bf-le n (4 * g + 1), bf-le n (4 * g + 2), bf-le n (4 * g + 3))
+
+pub bf-dg-two : (n g : ℕ) → bf n (4 * g) ≡ dg n g % 2
+bf-dg-two n g =
+    omega (dg-bits n g, bf-le n (4 * g), bf-le n (4 * g + 1), bf-le n (4 * g + 2), bf-le n (4 * g + 3))
+
+pub mul01 : (p q : ℕ) → p ≤ 1 → q ≤ 1 → p * q ≤ 1
+mul01 p q hp hq = grind
+
+-- The count of the pairs of set digits that meet at digit `w`.
+pub cd : (a b w : ℕ) → ℕ
+cd a b zero = bf a 0 * bf b 0
+cd a b (suc w) = bf a 0 * bf b (4 * suc w) + cd (a / 16) b w
+
+pub cd-le : (a b w : ℕ) → cd a b w ≤ w + 1
+unfolding cd
+cd-le a b zero = omega (mul01 (bf a 0) (bf b 0) (bf-le a 0) (bf-le b 0))
+cd-le a b (suc w) =
+    omega (mul01 (bf a 0) (bf b (4 * suc w)) (bf-le a 0) (bf-le b (4 * suc w)), cd-le (a / 16) b w)
+
+-- Adding two numbers digit by digit, if no digit below the one asked for overflows.
+pub add-dg : (w u v : ℕ) → ((h : ℕ) → h < w → dg u h + dg v h ≤ 15) → dg (u + v) w ≡ (dg u w + dg v w) % 16
+unfolding dg
+add-dg zero u v ok = omega
+add-dg (suc w) u v ok =
+    let h0 : u % 16 + v % 16 ≤ 15 = ok 0 omega in
+    let split : (u + v) / 16 ≡ u / 16 + v / 16 = omega in
+    rw (dg-suc (u + v) w, split) (add-dg w (u / 16) (v / 16) λ h hh. ok (suc h) omega)
+
+pub dg-zero : (g : ℕ) → dg 0 g ≡ 0
+unfolding dg
+dg-zero zero = refl
+dg-zero (suc g) = dg-zero g
+
+pub dg-scale : (c n g : ℕ) → c ≤ 1 → dg (c * n) g ≡ c * dg n g
+dg-scale zero n g h =
+    let e : 0 * n ≡ 0 = omega in
+    rw (e, dg-zero g) omega
+dg-scale (suc c) n g h =
+    let c0 : c ≡ 0 = omega in
+    rw c0 (let e : suc 0 * n ≡ n = omega in rw e omega)
+
+-- The product of two numbers with digits 0 and 1: its digit 0 and the rest.
+pub pm : (a a' b b' : ℕ) → a ≤ 1 → b ≤ 1 → (a + 16 * a') * (b + 16 * b') ≡ a * b + 16 * (a * b' + a' * (b + 16 * b'))
+pm a a' b b' ha hb = omega
+
+pub pm-div : (a b : ℕ) → a % 16 ≤ 1 → b % 16 ≤ 1 →
+    (a * b ≡ a % 16 * (b % 16) + 16 * (a % 16 * (b / 16) + a / 16 * b))
+pm-div a b ha hb =
+    let ea : a % 16 + 16 * (a / 16) ≡ a = omega in
+    let eb : b % 16 + 16 * (b / 16) ≡ b = omega in
+    ap₂ (λ x y. x * y) (sym ea) (sym eb) ∙ pm (a % 16) (a / 16) (b % 16) (b / 16) ha hb
+    ∙ ap (λ y. a % 16 * (b % 16) + 16 * (a % 16 * (b / 16) + a / 16 * y)) eb
+
+-- The digits of a product, each as the count of pairs, up to digit 15.
+pub heart : (b : ℕ) → Sp b → (w a : ℕ) → Sp a → (g : ℕ) → g ≤ w → w ≤ 15 → dg (a * b) g ≡ cd a b g % 16
+unfolding cd dg
+heart b hb w a ha zero hg hw =
+    let m = mul01 (a % 16) (b % 16) (ha 0) (hb 0) in
+    let e = pm-div a b (ha 0) (hb 0) in
+    let ea : a % 2 ≡ a % 16 = omega (ha 0) in
+    let eb : b % 2 ≡ b % 16 = omega (hb 0) in
+    rw (bf-zero a, bf-zero b, ea, eb) (omega (e, m))
+heart b hb zero a ha (suc g) hg hw = absurd omega
+heart b hb (suc w) a ha (suc g) hg hw =
+    let e = pm-div a b (ha 0) (hb 0) in
+    let quot : a * b / 16 ≡ a % 16 * (b / 16) + a / 16 * b = omega (e, mul01 (a % 16) (b % 16) (ha 0) (hb 0)) in
+    let ih : (h : ℕ) → h ≤ w → dg (a / 16 * b) h ≡ cd (a / 16) b h % 16 =
+      λ h hh. heart b hb w (a / 16) (sp-div a ha) h hh omega in
+    let ok : (h : ℕ) → h < g → dg (a % 16 * (b / 16)) h + dg (a / 16 * b) h ≤ 15 =
+      λ h hh.
+        omega (dg-scale (a % 16) (b / 16) h (ha 0), hb (suc h), mul01 (a % 16) (dg (b / 16) h) (ha 0) (hb (suc h)),
+          ih h omega, cd-le (a / 16) b h) in
+    rw (dg-suc (a * b) g, quot, add-dg g (a % 16 * (b / 16)) (a / 16 * b) ok, dg-scale (a % 16) (b / 16) g (ha 0), ih g omega)
+      (let ea : a % 2 ≡ a % 16 = omega (ha 0) in
+       rw (bf-zero a, ea, bf-dg b hb (suc g), dg-suc b g) omega)
+
+-- ---- A factor moved up by `i` places moves the place of the count by `i`.
+
+pub mul-pow-suc : (a i : ℕ) → a * 2 ^ suc i ≡ a * 2 ^ i * 2
+mul-pow-suc a i = ap (λ x. a * x) (pow-suc 2 i) ∙ sym (mul_assoc a (2 ^ i) 2)
+
+pub shift-a : (i a : ℕ) (f : ℕ → ℕ) (p : ℕ) → cv (a * 2 ^ i) f p ≡ cond (leb i p) (cv a f (p - i)) 0
+unfolding cv
+shift-a zero a f p =
+    let e0 : a * 2 ^ 0 ≡ a = omega in
+    rw (e0, sub-zero p) grind_qf
+shift-a (suc i) a f zero = rw (mul-pow-suc a i, bf-double-zero (a * 2 ^ i)) grind_qf
+shift-a (suc i) a f (suc q) =
+    let n1 : suc q - suc i ≡ q - i = omega in
+    rw (mul-pow-suc a i, cv-double (a * 2 ^ i) f q, shift-a i a f q)
+      (grind_qf (ap (λ t. cv a f t) n1))
+
+pub shift-b : (j a b : ℕ) (p : ℕ) → cv a (bf (b * 2 ^ j)) p ≡ cond (leb j p) (cv a (bf b) (p - j)) 0
+unfolding cv up
+shift-b zero a b p =
+    let e0 : b * 2 ^ 0 ≡ b = omega in
+    rw (e0, sub-zero p) grind_qf
+shift-b (suc j) a b zero =
+    rw (mul-pow-suc b j, fun_ext (bf-double (b * 2 ^ j))) grind_qf
+shift-b (suc j) a b (suc q) =
+    let n1 : suc q - suc j ≡ q - j = omega in
+    rw (mul-pow-suc b j, fun_ext (bf-double (b * 2 ^ j)), cv-up (bf (b * 2 ^ j)) q a, shift-b j a b q)
+      (grind_qf (ap (λ t. cv a (bf b) t) n1))
+
+pub shift : (i j a b p : ℕ) →
+    cv (a * 2 ^ i) (bf (b * 2 ^ j)) p ≡ cond (leb (i + j) p) (cv a (bf b) (p - (i + j))) 0
+shift i j a b p =
+    let n1 : p - i - j ≡ p - (i + j) = omega in
+    rw (shift-a i a (bf (b * 2 ^ j)) p, shift-b j a b (p - i))
+      (grind_qf (ap (λ t. cv a (bf b) t) n1))
+
+-- ---- The count at place 4w is the count of digits
+
+pub cv-four : (a : ℕ) (f : ℕ → ℕ) (p q : ℕ) → q ≡ suc (suc (suc (suc p))) → a % 16 ≤ 1 →
+    cv a f q ≡ bf a 0 * f q + cv (a / 16) f p
+unfolding cv
+cv-four a f p q e h =
+    let z1 : bf (a / 2) 0 ≡ 0 = rw (bf-zero (a / 2)) omega in
+    let z2 : bf (a / 2 / 2) 0 ≡ 0 = rw (bf-zero (a / 2 / 2)) omega in
+    let z3 : bf (a / 2 / 2 / 2) 0 ≡ 0 = rw (bf-zero (a / 2 / 2 / 2)) omega in
+    let d : a / 2 / 2 / 2 / 2 ≡ a / 16 = omega in
+    rw (e, z1, z2, z3, d) omega
+
+pub cvd : (b w a : ℕ) → Sp a → cv a (bf b) (4 * w) ≡ cd a b w
+unfolding cv cd dg
+cvd b zero a h = refl
+cvd b (suc w) a h =
+    rw (cv-four a (bf b) (4 * w) (4 * suc w) (omega) (h 0), cvd b w (a / 16) (sp-div a h)) refl
+
+pub heart-bit : (b : ℕ) → Sp b → (w a : ℕ) → Sp a → w ≤ 15 → bf (a * b) (4 * w) ≡ cv a (bf b) (4 * w) % 2
+heart-bit b hb w a ha hw =
+    omega (heart b hb w a ha w (le_refl w) hw, bf-dg-two (a * b) w, cvd b w a ha)
+
+-- ---- The spec side: bit k of clm (Horner form in the spec file)
+
+pub mod-mul-two : (n c : ℕ) → n % (c * 2) ≡ n / 2 % c * 2 + n % 2
+mod-mul-two n zero = omega (mod-zero n, mod-zero (n / 2))
+mod-mul-two n (suc c) =
+    let low = n / 2 % suc c * 2 + n % 2 in
+    let parts : n ≡ low + suc c * 2 * (n / 2 / suc c) = omega (div-add-mod (n / 2) (suc c)) in
+    ap (λ x. x % (suc c * 2)) parts
+    ∙ add-mul-mod_self_left low (suc c * 2) (n / 2 / suc c)
+    ∙ mod-eq_of_lt (omega (mod-lt (n / 2) (zero-lt-suc c)))
+
+pub mod-pow-suc : (n k : ℕ) → n % 2 ^ suc k ≡ n / 2 % 2 ^ k * 2 + n % 2
+mod-pow-suc n k = ap (λ x. n % x) (pow-suc 2 k) ∙ mod-mul-two n (2 ^ k)
+
+pub bf-0 : (k : ℕ) → bf 0 k ≡ 0
+unfolding bf
+bf-0 k = rw (zero-test_bit k) refl
+
+pub bf-cond : (b : Bool) (y s : ℕ) → bf (cond b y 0) s ≡ cond b (bf y s) 0
+bf-cond true y s = refl
+bf-cond false y s = bf-0 s
+
+pub cv-zero : (f : ℕ → ℕ) (k : ℕ) → cv 0 f k ≡ 0
+unfolding cv bf
+cv-zero f zero = rw (zero-test_bit 0) grind_qf
+cv-zero f (suc k) = rw (zero-test_bit 0, cv-zero f k) grind_qf
+
+pub bf-xor : (a b k : ℕ) → bf (bit_xor a b) k ≡ (bf a k + bf b k) % 2
+unfolding bf
+bf-xor a b k = rw test_bit-bit_xor grind_qf
+
+pub bf-mod : (m x s : ℕ) → bf (x % 2 ^ m) s ≡ cond (ltb s m) (bf x s) 0
+unfolding bf
+bf-mod m x s = rw test_bit-mod-two-pow grind_qf
+
+pub clm-bit : (n x y k : ℕ) → bf (clm x y n) k ≡ cv (x % 2 ^ n) (bf y) k % 2
+unfolding cv up bf
+clm-bit zero x y k =
+    let e : x % 2 ^ 0 ≡ 0 = omega in
+    rw (e, cv-zero (bf y) k, bf-0 k) refl
+clm-bit (suc n) x y zero =
+    rw (bf-xor, bf-double-zero (clm (x / 2) y n), bf-cond, bf-mod (suc n) x 0, bf-zero x)
+      grind_qf
+clm-bit (suc n) x y (suc p) =
+    let half : x % 2 ^ suc n / 2 ≡ x / 2 % 2 ^ n = omega (mod-pow-suc x n) in
+    rw (bf-xor, bf-cond, bf-double (clm (x / 2) y n) (suc p), clm-bit n (x / 2) y p, half, bf-mod (suc n) x 0, bf-zero x)
+      grind_qf
+
+-- ---- The four classes of bits
+
+pub mask-bit : (i : ℕ) → i < 4 → (m : ℕ) → test_bit (1229782938247303441 * 2 ^ i) m ≡ (ltb m 64 && eqb (m % 4) i)
+unfolding test_bit
+mask-bit zero h m = low_digits (1229782938247303441 * 2 ^ 0) (λ k. eqb (k % 4) 0) (omega) refl m
+mask-bit (suc zero) h m = low_digits (1229782938247303441 * 2 ^ 1) (λ k. eqb (k % 4) 1) (omega) refl m
+mask-bit (suc (suc zero)) h m = low_digits (1229782938247303441 * 2 ^ 2) (λ k. eqb (k % 4) 2) (omega) refl m
+mask-bit (suc (suc (suc zero))) h m = low_digits (1229782938247303441 * 2 ^ 3) (λ k. eqb (k % 4) 3) (omega) refl m
+mask-bit (suc (suc (suc (suc i)))) h m = absurd omega
+
+-- The bits of `x` at the places that are `i` more than a multiple of 4, in place.
+abbrev pub msk : ℕ → ℕ
+msk i = 1229782938247303441 * 2 ^ i
+
+abbrev pub cls : ℕ → ℕ → ℕ
+cls i x = bit_and x (msk i)
+
+-- The same moved down to the place 0.
+abbrev pub xp : ℕ → ℕ → ℕ
+xp i x = cls i x / 2 ^ i
+
+pub cls-bit : (i x m : ℕ) → i < 4 → test_bit (cls i x) m ≡ (test_bit x m && (ltb m 64 && eqb (m % 4) i))
+cls-bit i x m h = rw (test_bit-bit_and x (msk i) m, mask-bit i h m) refl
+
+pub xp-bit : (i x m : ℕ) → i < 4 →
+    test_bit (xp i x) m ≡ (test_bit x (i + m) && (ltb (i + m) 64 && eqb (m % 4) 0))
+xp-bit i x m h = rw (test_bit-div-two-pow i (cls i x) m, cls-bit i x (i + m) h) grind
+
+pub cls-split : (i x : ℕ) → i < 4 → cls i x ≡ xp i x * 2 ^ i
+cls-split i x h =
+    eq_of_test_bit-eq (cls i x) (xp i x * 2 ^ i) λ m.
+      rw (test_bit-mul-two-pow i (xp i x) m, xp-bit i x (m - i) h, cls-bit i x m h) grind
+
+pub bf-xp-off : (i x m : ℕ) → i < 4 → 0 < m % 4 → bf (xp i x) m ≡ 0
+unfolding bf
+bf-xp-off i x m h hm = rw (xp-bit i x m h) grind
+
+pub sp-xp : (i x : ℕ) → i < 4 → Sp (xp i x)
+sp-xp i x h g =
+    omega (dg-bits (xp i x) g, bf-le (xp i x) (4 * g), bf-xp-off i x (4 * g + 1) h omega,
+      bf-xp-off i x (4 * g + 2) h omega, bf-xp-off i x (4 * g + 3) h omega)
+
+-- ---- One product of two classes: bit k is the parity of the count.
+
+pub swap4 : (a b c d : ℕ) → a * b * (c * d) ≡ a * c * (b * d)
+swap4 a b c d = grind
+
+pub pair-gen : (i j k X Y X' Y' : ℕ) → X ≡ X' * 2 ^ i → Y ≡ Y' * 2 ^ j → Sp X' → Sp Y' → k < 64 →
+    k % 4 ≡ (i + j) % 4 → bf (X * Y % 2 ^ 64) k ≡ cv X (bf Y) k % 2
+unfolding bf
+pair-gen i j k X Y X' Y' eX eY hX hY hk hm =
+    let prod : X' * 2 ^ i * (Y' * 2 ^ j) ≡ X' * Y' * 2 ^ (i + j) =
+      swap4 X' (2 ^ i) Y' (2 ^ j) ∙ ap (λ t. X' * Y' * t) (sym (pow-add 2 i j)) in
+    let low : bf (X' * Y' * 2 ^ (i + j) % 2 ^ 64) k ≡ cond (leb (i + j) k) (bf (X' * Y') (k - (i + j))) 0 =
+      rw (test_bit-mod-two-pow 64 (X' * Y' * 2 ^ (i + j)) k, test_bit-mul-two-pow (i + j) (X' * Y') k) grind_qf in
+    let hb : (m : ℕ) → m % 4 ≡ 0 → m < 64 → bf (X' * Y') m ≡ cv X' (bf Y') m % 2 =
+      λ m h0 h1.
+        let e : m ≡ 4 * (m / 4) = omega in
+        ap (λ t. bf (X' * Y') t) e ∙ heart-bit Y' hY (m / 4) X' hX omega ∙ sym (ap (λ t. cv X' (bf Y') t % 2) e) in
+    let go : (b : Bool) → leb (i + j) k ≡ b →
+        cond b (bf (X' * Y') (k - (i + j))) 0 ≡ cond b (cv X' (bf Y') (k - (i + j))) 0 % 2 =
+      λ b e. elim b as (λ c. leb (i + j) k ≡ c → cond c (bf (X' * Y') (k - (i + j))) 0 ≡ cond c (cv X' (bf Y') (k - (i + j))) 0 % 2)
+        [ true ↦ (λ e. hb (k - (i + j)) grind grind) | false ↦ (λ e. refl) ] e in
+    rw (eX, eY, prod, low, shift i j X' Y' k) (go (leb (i + j) k) refl)
+
+-- ---- The sum of the four products of one class is the count of the whole product.
+
+pub pair-bit : (i j x y k : ℕ) → i < 4 → j < 4 → k < 64 → k % 4 ≡ (i + j) % 4 →
+    bf (cls i x * cls j y % 2 ^ 64) k ≡ cv (cls i x) (bf (cls j y)) k % 2
+pair-bit i j x y k hi hj hk hm =
+    pair-gen i j k (cls i x) (cls j y) (xp i x) (xp j y) (cls-split i x hi) (cls-split j y hj) (sp-xp i x hi)
+      (sp-xp j y hj) hk hm
+
+pub cv-cong : (p a a' : ℕ) (f f' : ℕ → ℕ) → ((s : ℕ) → s ≤ p → bf a (p - s) * f s ≡ bf a' (p - s) * f' s) →
+    cv a f p ≡ cv a' f' p
+unfolding cv
+cv-cong zero a a' f f' h = h 0 omega
+cv-cong (suc p) a a' f f' h =
+    let n0 : suc p - suc p ≡ 0 = omega in
+    let top : bf a 0 * f (suc p) ≡ bf a' 0 * f' (suc p) =
+      ap (λ t. bf a t * f (suc p)) (sym n0) ∙ h (suc p) omega ∙ ap (λ t. bf a' t * f' (suc p)) n0 in
+    let rest : cv (a / 2) f p ≡ cv (a' / 2) f' p =
+      cv-cong p (a / 2) (a' / 2) f f' λ s hs.
+        ap (λ t. t * f s) (bf-half a (p - s) ∙ bf-at a (suc (p - s)) (suc p - s) omega)
+        ∙ h s omega
+        ∙ sym (ap (λ t. t * f' s) (bf-half a' (p - s) ∙ bf-at a' (suc (p - s)) (suc p - s) omega)) in
+    omega (top, rest)
+
+pub cv-add : (a : ℕ) (f g : ℕ → ℕ) (p : ℕ) → cv a (λ s. f s + g s) p ≡ cv a f p + cv a g p
+unfolding cv
+cv-add a f g zero = omega
+cv-add a f g (suc p) = omega (cv-add (a / 2) f g p)
+
+pub cv-add4 : (a : ℕ) (f0 f1 f2 f3 : ℕ → ℕ) (p : ℕ) →
+    cv a (λ s. f0 s + f1 s + f2 s + f3 s) p ≡ cv a f0 p + cv a f1 p + cv a f2 p + cv a f3 p
+cv-add4 a f0 f1 f2 f3 p =
+    omega (cv-add a (λ s. f0 s + f1 s + f2 s) f3 p, cv-add a (λ s. f0 s + f1 s) f2 p, cv-add a f0 f1 p)
+
+pub cls-pt : (i j x y k s : ℕ) → i < 4 → j < 4 → s ≤ k → k < 64 → (i + j) % 4 ≡ k % 4 →
+    bf (cls i x) (k - s) * bf (cls j y) s ≡ bf x (k - s) * bf (cls j y) s
+unfolding bf
+cls-pt i j x y k s hi hj hs hk hm = rw (cls-bit i x (k - s) hi, cls-bit j y s hj) grind
+
+pub cls-part : (y s : ℕ) → s < 64 → bf (cls 0 y) s + bf (cls 1 y) s + bf (cls 2 y) s + bf (cls 3 y) s ≡ bf y s
+unfolding bf
+cls-part y s hs =
+    rw (cls-bit 0 y s omega, cls-bit 1 y s omega, cls-bit 2 y s omega, cls-bit 3 y s omega) grind
+
+pub cls-sum : (x y k i0 i1 i2 i3 : ℕ) → i0 < 4 → i1 < 4 → i2 < 4 → i3 < 4 → k < 64 →
+    (i0 + 0) % 4 ≡ k % 4 → (i1 + 1) % 4 ≡ k % 4 → (i2 + 2) % 4 ≡ k % 4 → (i3 + 3) % 4 ≡ k % 4 →
+    cv (cls i0 x) (bf (cls 0 y)) k + cv (cls i1 x) (bf (cls 1 y)) k + cv (cls i2 x) (bf (cls 2 y)) k
+      + cv (cls i3 x) (bf (cls 3 y)) k ≡ cv x (bf y) k
+cls-sum x y k i0 i1 i2 i3 h0 h1 h2 h3 hk m0 m1 m2 m3 =
+    let c0 : cv (cls i0 x) (bf (cls 0 y)) k ≡ cv x (bf (cls 0 y)) k =
+      cv-cong k (cls i0 x) x (bf (cls 0 y)) (bf (cls 0 y)) λ s hs. cls-pt i0 0 x y k s h0 omega hs hk m0 in
+    let c1 : cv (cls i1 x) (bf (cls 1 y)) k ≡ cv x (bf (cls 1 y)) k =
+      cv-cong k (cls i1 x) x (bf (cls 1 y)) (bf (cls 1 y)) λ s hs. cls-pt i1 1 x y k s h1 omega hs hk m1 in
+    let c2 : cv (cls i2 x) (bf (cls 2 y)) k ≡ cv x (bf (cls 2 y)) k =
+      cv-cong k (cls i2 x) x (bf (cls 2 y)) (bf (cls 2 y)) λ s hs. cls-pt i2 2 x y k s h2 omega hs hk m2 in
+    let c3 : cv (cls i3 x) (bf (cls 3 y)) k ≡ cv x (bf (cls 3 y)) k =
+      cv-cong k (cls i3 x) x (bf (cls 3 y)) (bf (cls 3 y)) λ s hs. cls-pt i3 3 x y k s h3 omega hs hk m3 in
+    let whole : cv x (λ s. bf (cls 0 y) s + bf (cls 1 y) s + bf (cls 2 y) s + bf (cls 3 y) s) k ≡ cv x (bf y) k =
+      cv-cong k x x _ (bf y) λ s hs. ap (λ t. bf x (k - s) * t) (cls-part y s omega) in
+    omega (c0, c1, c2, c3, whole, cv-add4 x (bf (cls 0 y)) (bf (cls 1 y)) (bf (cls 2 y)) (bf (cls 3 y)) k)
+
+pub xor4 : (A B C D k : ℕ) → bf (bit_xor (bit_xor (bit_xor A B) C) D) k ≡ (bf A k + bf B k + bf C k + bf D k) % 2
+xor4 A B C D k = simp bf-xor omega
+
+pub z0-bit : (x y k A B C D : ℕ) → k < 64 → k % 4 ≡ 0 →
+    bf A k ≡ cv (cls 0 x) (bf (cls 0 y)) k % 2 → bf B k ≡ cv (cls 1 x) (bf (cls 3 y)) k % 2 →
+    bf C k ≡ cv (cls 2 x) (bf (cls 2 y)) k % 2 → bf D k ≡ cv (cls 3 x) (bf (cls 1 y)) k % 2 →
+    bf (bit_xor (bit_xor (bit_xor A B) C) D) k ≡ cv x (bf y) k % 2
+z0-bit x y k A B C D hk hm hA hB hC hD =
+    omega (xor4 A B C D k, hA, hB, hC, hD, cls-sum x y k 0 3 2 1 omega omega omega omega hk omega omega omega omega)
+
+pub z1-bit : (x y k A B C D : ℕ) → k < 64 → k % 4 ≡ 1 →
+    bf A k ≡ cv (cls 0 x) (bf (cls 1 y)) k % 2 → bf B k ≡ cv (cls 1 x) (bf (cls 0 y)) k % 2 →
+    bf C k ≡ cv (cls 2 x) (bf (cls 3 y)) k % 2 → bf D k ≡ cv (cls 3 x) (bf (cls 2 y)) k % 2 →
+    bf (bit_xor (bit_xor (bit_xor A B) C) D) k ≡ cv x (bf y) k % 2
+z1-bit x y k A B C D hk hm hA hB hC hD =
+    omega (xor4 A B C D k, hA, hB, hC, hD, cls-sum x y k 1 0 3 2 omega omega omega omega hk omega omega omega omega)
+
+pub z2-bit : (x y k A B C D : ℕ) → k < 64 → k % 4 ≡ 2 →
+    bf A k ≡ cv (cls 0 x) (bf (cls 2 y)) k % 2 → bf B k ≡ cv (cls 1 x) (bf (cls 1 y)) k % 2 →
+    bf C k ≡ cv (cls 2 x) (bf (cls 0 y)) k % 2 → bf D k ≡ cv (cls 3 x) (bf (cls 3 y)) k % 2 →
+    bf (bit_xor (bit_xor (bit_xor A B) C) D) k ≡ cv x (bf y) k % 2
+z2-bit x y k A B C D hk hm hA hB hC hD =
+    omega (xor4 A B C D k, hA, hB, hC, hD, cls-sum x y k 2 1 0 3 omega omega omega omega hk omega omega omega omega)
+
+pub z3-bit : (x y k A B C D : ℕ) → k < 64 → k % 4 ≡ 3 →
+    bf A k ≡ cv (cls 0 x) (bf (cls 3 y)) k % 2 → bf B k ≡ cv (cls 1 x) (bf (cls 2 y)) k % 2 →
+    bf C k ≡ cv (cls 2 x) (bf (cls 1 y)) k % 2 → bf D k ≡ cv (cls 3 x) (bf (cls 0 y)) k % 2 →
+    bf (bit_xor (bit_xor (bit_xor A B) C) D) k ≡ cv x (bf y) k % 2
+z3-bit x y k A B C D hk hm hA hB hC hD =
+    omega (xor4 A B C D k, hA, hB, hC, hD, cls-sum x y k 3 2 1 0 omega omega omega omega hk omega omega omega omega)
+
+-- ---- The combination of the four classes, and the spec's bit
+
+pub mk0 : (m : ℕ) → test_bit 1229782938247303441 m ≡ (ltb m 64 && eqb (m % 4) 0)
+mk0 m = mask-bit 0 omega m
+
+pub mk1 : (m : ℕ) → test_bit 2459565876494606882 m ≡ (ltb m 64 && eqb (m % 4) 1)
+mk1 m = mask-bit 1 omega m
+
+pub mk2 : (m : ℕ) → test_bit 4919131752989213764 m ≡ (ltb m 64 && eqb (m % 4) 2)
+mk2 m = mask-bit 2 omega m
+
+pub mk3 : (m : ℕ) → test_bit 9838263505978427528 m ≡ (ltb m 64 && eqb (m % 4) 3)
+mk3 m = mask-bit 3 omega m
+
+pub r-bit : (z0 z1 z2 z3 k : ℕ) → test_bit (bit_or (bit_or (bit_or (bit_and z0 1229782938247303441)
+      (bit_and z1 2459565876494606882)) (bit_and z2 4919131752989213764)) (bit_and z3 9838263505978427528)) k ≡
+    cond (eqb (k % 4) 0) (ltb k 64 && test_bit z0 k) (cond (eqb (k % 4) 1) (ltb k 64 && test_bit z1 k)
+      (cond (eqb (k % 4) 2) (ltb k 64 && test_bit z2 k) (ltb k 64 && test_bit z3 k)))
+r-bit z0 z1 z2 z3 k = simp (digit_laws, mk0 k, mk1 k, mk2 k, mk3 k) grind_qf
+
+pub r-lt : (z0 z1 z2 z3 : ℕ) → bit_or (bit_or (bit_or (bit_and z0 1229782938247303441)
+      (bit_and z1 2459565876494606882)) (bit_and z2 4919131752989213764)) (bit_and z3 9838263505978427528) < 2 ^ 64
+r-lt z0 z1 z2 z3 =
+    bit_or-lt-two-pow 64 _ _
+      (bit_or-lt-two-pow 64 _ _
+        (bit_or-lt-two-pow 64 _ _ (omega (bit_and-le_right z0 1229782938247303441))
+          (omega (bit_and-le_right z1 2459565876494606882)))
+        (omega (bit_and-le_right z2 4919131752989213764)))
+      (omega (bit_and-le_right z3 9838263505978427528))
+
+pub test-of-bf : (a b k : ℕ) → bf a k ≡ bf b k → test_bit a k ≡ test_bit b k
+unfolding bf
+test-of-bf a b k h = grind_qf
+
+pub clm_low-bit : (x y k : ℕ) → x < 2 ^ 64 → k < 64 → bf (clm_low x y) k ≡ cv x (bf y) k % 2
+unfolding bf
+clm_low-bit x y k hx hk = rw (bf-mod 64 (clm x y 64) k, clm-bit 64 x y k, mod-eq_of_lt hx) grind_qf
+
+-- ---- Reflection: the product of the bit-reversed factors counts the same pairs from the other end.
+
+pub sm : (F : ℕ → ℕ) (n : ℕ) → ℕ
+sm F zero = 0
+sm F (suc n) = sm F n + F n
+
+pub sm-cong : (F G : ℕ → ℕ) (n : ℕ) → ((s : ℕ) → s < n → F s ≡ G s) → sm F n ≡ sm G n
+unfolding sm
+sm-cong F G zero h = refl
+sm-cong F G (suc n) h = omega (sm-cong F G n (λ s hs. h s (omega)), h n (omega))
+
+pub sm-zero : (F : ℕ → ℕ) (n : ℕ) → ((s : ℕ) → s < n → F s ≡ 0) → sm F n ≡ 0
+unfolding sm
+sm-zero F zero h = refl
+sm-zero F (suc n) h = omega (sm-zero F n (λ s hs. h s (omega)), h n (omega))
+
+pub sm-bottom : (F : ℕ → ℕ) (n : ℕ) → sm F (suc n) ≡ F 0 + sm (λ s. F (suc s)) n
+unfolding sm
+sm-bottom F zero = omega
+sm-bottom F (suc n) = omega (sm-bottom F n)
+
+pub sm-rev : (n : ℕ) (F : ℕ → ℕ) → sm F n ≡ sm (λ s. F (n - 1 - s)) n
+unfolding sm
+sm-rev zero F = refl
+sm-rev (suc n) F =
+    let last : F (suc n - 1 - n) ≡ F 0 = ap F omega in
+    let inner : sm (λ s. F (suc n - 1 - s)) n ≡ sm (λ s. F (suc s)) n =
+      sm-cong (λ s. F (suc n - 1 - s)) (λ s. F (suc (n - 1 - s))) n (λ s hs. ap F omega)
+      ∙ sym (sm-rev n (λ s. F (suc s))) in
+    omega (sm-bottom F n, last, inner)
+
+pub sm-ext : (F : ℕ → ℕ) (m n : ℕ) → m ≤ n → ((s : ℕ) → m ≤ s → s < n → F s ≡ 0) → sm F n ≡ sm F m
+unfolding sm
+sm-ext F m zero hmn h = let e : m ≡ 0 = omega in rw e refl
+sm-ext F m (suc n) hmn h =
+    let go : (b : Bool) → leb m n ≡ b → sm F (suc n) ≡ sm F m =
+      λ b e. elim b as (λ c. leb m n ≡ c → sm F (suc n) ≡ sm F m)
+        [ true ↦ (λ e. omega (sm-ext F m n (grind) (λ s a b. h s a (omega)), h n (grind) (omega)))
+        | false ↦ (λ e. let e2 : m ≡ suc n = grind in rw e2 refl) ] e in
+    go (leb m n) refl
+
+-- The pairs of bits at place `p` that count, as the term for one bit `s` of the second factor.
+abbrev pub gt : (a : ℕ) (f : ℕ → ℕ) (p s : ℕ) → ℕ
+gt a f p s = cond (leb s p) (bf a (p - s) * f s) 0
+
+pub cv-sm1 : (p a : ℕ) (f : ℕ → ℕ) → cv a f p ≡ sm (gt a f p) (suc p)
+unfolding cv sm
+cv-sm1 zero a f = grind_qf
+cv-sm1 (suc p) a f =
+    let low : sm (gt a f (suc p)) (suc p) ≡ sm (gt (a / 2) f p) (suc p) =
+      sm-cong (gt a f (suc p)) (gt (a / 2) f p) (suc p) λ s hs.
+        rw (bf-half a (p - s) ∙ bf-at a (suc (p - s)) (suc p - s) omega) grind_qf in
+    let top : gt a f (suc p) (suc p) ≡ bf a 0 * f (suc p) = grind_qf in
+    omega (cv-sm1 p (a / 2) f, low, top)
+
+pub cv-sm : (a : ℕ) (f : ℕ → ℕ) (p : ℕ) → ((s : ℕ) → 64 ≤ s → f s ≡ 0) → cv a f p ≡ sm (gt a f p) 64
+cv-sm a f p hf = rw (cv-sm1 p a f) (go (leb (suc p) 64) refl)
+  where
+    go : (b : Bool) → leb (suc p) 64 ≡ b → sm (gt a f p) (suc p) ≡ sm (gt a f p) 64
+    go true e = sym (sm-ext (gt a f p) (suc p) 64 (grind) (λ s a2 b2. grind_qf))
+    go false e = sm-ext (gt a f p) 64 (suc p) (grind) (λ s a2 b2. rw (hf s a2) grind_qf)
+
+pub bf-rev : (x i : ℕ) → bf (reverse64 x) i ≡ cond (ltb i 64) (bf x (63 - i)) 0
+unfolding bf
+bf-rev x i = rw (reverse_low-digit 64 x i) grind
+
+pub bf-vanish : (x s : ℕ) → x < 2 ^ 64 → 64 ≤ s → bf x s ≡ 0
+unfolding bf
+bf-vanish x s hx hs = rw (test_bit_of_lt-two-pow 64 x s hx hs) refl
+
+pub refl-pt : (x y j s : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → j < 64 → s < 64 →
+    gt (reverse64 x) (bf (reverse64 y)) j (64 - 1 - s) ≡ gt x (bf y) (126 - j) s
+refl-pt x y j s hx hy hj hs =
+    rw (bf-rev x (j - (64 - 1 - s)), bf-rev y (64 - 1 - s)) (go (leb (64 - 1 - s) j) refl)
+  where
+    go : (b : Bool) → leb (64 - 1 - s) j ≡ b →
+        cond (leb (64 - 1 - s) j) (cond (ltb (j - (64 - 1 - s)) 64) (bf x (63 - (j - (64 - 1 - s)))) 0
+          * cond (ltb (64 - 1 - s) 64) (bf y (63 - (64 - 1 - s))) 0) 0
+        ≡ cond (leb s (126 - j)) (bf x (126 - j - s) * bf y s) 0
+    go true e =
+        let i1 : 63 - (j - (64 - 1 - s)) ≡ 126 - j - s = grind in
+        let i2 : 63 - (64 - 1 - s) ≡ s = grind in
+        rw (i1, i2) grind_qf
+    go false e = rw (bf-vanish x (126 - j - s) hx grind) grind_qf
+
+pub refl-cv : (x y j : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → j < 64 →
+    cv (reverse64 x) (bf (reverse64 y)) j ≡ cv x (bf y) (126 - j)
+refl-cv x y j hx hy hj =
+    cv-sm (reverse64 x) (bf (reverse64 y)) j (λ s hs. bf-vanish (reverse64 y) s (reverse_low-lt 64 y) hs)
+    ∙ sm-rev 64 (gt (reverse64 x) (bf (reverse64 y)) j)
+    ∙ sm-cong (λ s. gt (reverse64 x) (bf (reverse64 y)) j (64 - 1 - s)) (gt x (bf y) (126 - j)) 64
+        (λ s hs. refl-pt x y j s hx hy hj hs)
+    ∙ sym (cv-sm x (bf y) (126 - j) (λ s hs. bf-vanish y s hy hs))
+
+pub cv-hi : (x y k : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → 127 ≤ k → cv x (bf y) k ≡ 0
+cv-hi x y k hx hy hk =
+    cv-sm x (bf y) k (λ s hs. bf-vanish y s hy hs)
+    ∙ sm-zero (gt x (bf y) k) 64 (λ s hs. rw (bf-vanish x (k - s) hx omega) grind_qf)
+
+pub bf-prod : (x y k : ℕ) → x < 2 ^ 64 → bf (clm x y 64) k ≡ cv x (bf y) k % 2
+bf-prod x y k hx = rw (clm-bit 64 x y k, mod-eq_of_lt hx) refl
+
+pub zero-of-bf : (a k : ℕ) → bf a k ≡ 0 → test_bit a k ≡ false
+unfolding bf
+zero-of-bf a k h = grind_qf
+
+pub test-of-bf2 : (a b k l : ℕ) → bf a k ≡ bf b l → test_bit a k ≡ test_bit b l
+unfolding bf
+test-of-bf2 a b k l h = grind_qf
+
+pub high-case : (x y i : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → (b : Bool) → ltb (1 + i) 64 ≡ b →
+    (b && test_bit (clm_low (reverse64 x) (reverse64 y)) (64 - 1 - (1 + i))) ≡ test_bit (clm x y 64) (64 + i)
+unfolding bf
+high-case x y i hx hy true e =
+    let e2 : 126 - (64 - 1 - (1 + i)) ≡ 64 + i = grind in
+    let hl : bf (clm_low (reverse64 x) (reverse64 y)) (64 - 1 - (1 + i)) ≡ bf (clm x y 64) (64 + i) =
+      clm_low-bit (reverse64 x) (reverse64 y) (64 - 1 - (1 + i)) (reverse_low-lt 64 x) grind
+      ∙ ap (λ t. t % 2) (refl-cv x y (64 - 1 - (1 + i)) hx hy grind ∙ ap (λ t. cv x (bf y) t) e2)
+      ∙ sym (bf-prod x y (64 + i) hx) in
+    test-of-bf2 (clm_low (reverse64 x) (reverse64 y)) (clm x y 64) (64 - 1 - (1 + i)) (64 + i) hl
+high-case x y i hx hy false e =
+    sym (zero-of-bf (clm x y 64) (64 + i)
+      (bf-prod x y (64 + i) hx ∙ ap (λ t. t % 2) (cv-hi x y (64 + i) hx hy grind)))
+
+pub high-spec : (x y : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 →
+    reverse64 (clm_low (reverse64 x) (reverse64 y)) / 2 ≡ clm_high x y
+high-spec x y hx hy =
+    eq_of_test_bit-eq _ _ λ i.
+      rw (test_bit-div-two (reverse64 (clm_low (reverse64 x) (reverse64 y))) i,
+          test_bit-div-two-pow 64 (clm x y 64) i,
+          reverse_low-digit 64 (clm_low (reverse64 x) (reverse64 y)) (1 + i))
+        (high-case x y i hx hy (ltb (1 + i) 64) refl)

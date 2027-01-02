@@ -381,7 +381,15 @@ A trait takes those of the types in its methods' headers in the same way, and th
 
 A derived `PartialEq`, `Eq`, `PartialOrd`, `Ord` or `Hash` gets its ghost members, its laws and its method's proof from its fields' impls. core's `specs/Derive/Shapes.antt` says what a comparison returns.
 
-The `==` of an `Option`, a `Result`, a `Poll` or a `ControlFlow` ends if the payloads that it compares do. So comparing with `None` asks nothing of the payload's `==`. It may still panic wherever a payload's `==` may.
+The derived `==` of `Option`, `Result`, `Poll` and `ControlFlow` terminates if the payload comparisons it makes terminate. For example, comparing `Pending` with `Ready(x)` needs no evidence about the payload. Comparing `Ready(x)` with `Ready(y)` needs evidence for `x == y`, in that order.
+
+Two `Bound` values compare their payloads only for two `Included` or two `Excluded` values. Both cases use the same equality witness in operand order. Mixed variants and comparisons with `Unbounded` need no termination guarantee from the payload.
+
+The `==` of two `ManuallyDrop` values ends if comparing their stored values in the same order ends. Comparing the wrappers borrows both values.
+
+`Range` and `RangeInclusive` compare the starts first and the ends only if the starts compare equal. Both comparisons use the same bound. The exhaustion flag of `RangeInclusive` is a boolean and needs no guarantee from the endpoint type. `RangeFrom` compares only the starts. `RangeTo` and `RangeToInclusive` compare only the ends.
+
+These termination guarantees leave the panic condition unchanged. It still allows any panic permitted by the payload methods.
 
 A type with an `impl Model` has its fields read back from the model. By default a struct's model is taken for its one field, for a record with its fields' names, or for a tuple if they have none. A `PhantomData` doesn't count. For any other model, and for an enum, `specs/Lib.antt` has an `abbrev pub NAME-fields`, such as `m-Id-fields` for `m::Id`; see `tests/prover/derives/models`. If either reads the fields wrongly, the derived methods are left with goals. A model that forgets a field can't work, since a comparison's result has to depend only on the two models.
 

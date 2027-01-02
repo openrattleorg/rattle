@@ -60,7 +60,7 @@ REASONS = {
     "path": "a file name is unusual (non-ASCII, a leading dash or dot, or a case clash)",
     "guidance": "it is a file of instructions for agents below the root",
     "link": "it links to a web host the tree does not already link to",
-    "list": "it removes or rewrites an entry of a shared list (MISTAKES.yaml, NAMING.yaml), which may be what guards a rule",
+    "list": "it removes or rewrites an entry of a shared list (MISTAKES.yaml, NAMING.yaml) or a planted bug of a crate (controls.txt), which may be what guards a rule",
     "unproved": "it changes proved Rattle code, and the bot can't see a proof run of this commit: a maintainer lands it after that run. "
                 "Comments alone in `.rt` files need no such run, so please start none for them",
     "axiom": "it adds an axiom, an unproved escape or a `sorry`",
@@ -108,6 +108,8 @@ GENERATED = {RECONCILE_FILE}
 # Lists that anyone may add to. An entry that goes away may have been the guard
 # of a rule, so `list` holds a removed or changed line.
 SHARED_LISTS = {"MISTAKES.yaml", "NAMING.yaml"}
+# The planted bugs that a crate of stack/ keeps beside its code: each one watches a test.
+OWN_LIST = re.compile(r"stack/[^/]+/controls\.txt")
 
 LINK = re.compile(r"https?://([A-Za-z0-9.-]+)")
 # Names that RFC 2606 and RFC 6761 keep for examples and tests: nobody can own one.
@@ -590,7 +592,7 @@ def file_reasons(f, ctx):
                 out.add("link")
         if not is_md and AXIOM.search(line):
             out.add("axiom")
-    if path in SHARED_LISTS and removed_lines(f):
+    if (path in SHARED_LISTS or OWN_LIST.fullmatch(path)) and removed_lines(f):
         out.add("list")
     if path.endswith((".rs", ".rt")) and any(UNSAFE.search(line) for line in added_lines(f) + removed_lines(f)):
         out.add("unsafe")

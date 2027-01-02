@@ -284,6 +284,7 @@ impl Solution {
         }
     }
 
+    /// Solves and appends to `list` the origins among `regions` that stand for a lifetime.
     fn list_lifetimes(
         &mut self,
         facts: &Facts,
@@ -304,6 +305,7 @@ impl Solution {
         }
     }
 
+    /// Solves the origins by which variables hold what a hidden type may borrow.
     fn add_hidden(&mut self, facts: &Facts, relations: &Relations)
         requires { Agree facts.now relations.now.tables }
     {
@@ -315,6 +317,8 @@ impl Solution {
         }
     }
 
+    /// Lists for each variable the origins of its lifetimes, and where its value is still to be used. A parameter's
+    /// origins aren't listed.
     fn add_variables(&mut self, facts: &Facts, relations: &Relations)
         requires { Agree facts.now relations.now.tables }
     {
@@ -337,6 +341,8 @@ impl Solution {
         }
     }
 
+    /// The moments of a statement's trace, with the origins of the callee's lifetimes and arguments. Its loan is
+    /// filled in later.
     fn statement_of(&mut self, facts: &Facts, relations: &Relations, trace: Trace) -> Statement
         requires agree { Agree facts.now relations.now.tables }
         requires callee { IsInstance relations.now.tables trace.callee }
@@ -388,6 +394,7 @@ impl Solution {
         true
     }
 
+    /// Gives `atom`, at every step, to `from` and to each origin that `from` flows to.
     fn spread(&mut self, relations: &mut Relations, atom: Atom, from: OriginId)
         requires { HasOrigin relations.old.tables from }
         ensures { Grows relations.old.tables relations.new.tables }
@@ -432,6 +439,8 @@ impl Solution {
         }
     }
 
+    /// For each named lifetime, gives `Atom::Reaches` of it to the origins that flow into it and have
+    /// `Escape::Outlives`.
     fn add_reached(&mut self, tables: &mut Tables, escapes: &Escapes)
         requires { length escapes.now.by_origin ≡ tables.old.origins }
         ensures { KeepsOrigins tables.old tables.new }
@@ -450,6 +459,8 @@ impl Solution {
         }
     }
 
+    /// Like `spread`, for a loan that is followed path by path: an origin holds it only at the steps where the loan
+    /// has reached it. For an origin of the caller's, those steps go in `given` instead.
     #[cold]
     fn spread_by_path(
         &mut self,
@@ -472,6 +483,7 @@ impl Solution {
         }
     }
 
+    /// Records that the origin has `atom` at these steps, or at each step if `steps` is `None`.
     fn add_hold(&mut self, origin: OriginId, atom: Atom, steps: Option<StepSet>) {
         let index = origin.index() as usize;
         while self.holds.len() <= index {
@@ -481,10 +493,13 @@ impl Solution {
     }
 }
 
+/// The moment of a step. The two are numbered alike.
 fn moment_of(step: StepId) -> Moment {
     Moment(step.index())
 }
 
+/// For each pair of regions that was noted in a function's type or a bound, if both are origins, makes the two
+/// outlive each other at the step that noted them. It empties that list.
 pub fn equate_in_code(relations: &mut Relations)
     ensures { Grows relations.old.tables relations.new.tables }
 {
@@ -546,6 +561,7 @@ fn raw_borrow_at(facts: &Facts, step: Step) -> Option<Regions>
     None
 }
 
+/// Whether `from` is, or flows to, an origin of the caller's other than `except`.
 fn reaches_caller(relations: &mut Relations, from: OriginId, except: Option<OriginId>) -> bool
     requires from { HasOrigin relations.old.tables from }
     requires except { IfSome except (HasOrigin relations.old.tables) }

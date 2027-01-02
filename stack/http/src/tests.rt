@@ -882,6 +882,29 @@ fn new_headers_change_the_headers_and_nothing_else() {
 }
 
 #[test]
+fn clones_and_header_replacement_share_one_lazy_trailer_callback() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let response = Response::text(200, "body").with_trailers(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        vec![("X-Result".into(), "done".into())]
+    });
+    let clone = response.clone();
+    let edited = clone.clone().with_headers(vec![("X-Head".into(), "yes".into())]).unwrap();
+    assert_eq!(response, clone);
+    assert_ne!(response, Response::text(200, "body").with_trailers(Vec::new));
+    assert!(response.has_trailers() && clone.has_trailers() && edited.has_trailers());
+    let trailers = edited.take_trailers().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(response.take_trailers().is_none() && clone.take_trailers().is_none());
+    assert!(!response.has_trailers() && !clone.has_trailers() && !edited.has_trailers());
+    assert_eq!(trailers(), vec![(String::from("X-Result"), String::from("done"))]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn a_response_built_again_can_carry_the_takeover_of_another_101() {
     let switching = Response::new(101).switching(|_, _| {});
     let again = Response::new(101).with_takeover_of(&switching);
