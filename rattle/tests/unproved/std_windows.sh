@@ -66,9 +66,28 @@ if [[ ${1:-} == --on-windows ]]; then
     done
 
     programs=(files/calls files/public files/positional files/offsets files/stream_vectored files/metadata files/sockets
-        files/status files/control files/socketcalls files/descriptors
+        files/status files/control files/socketcalls files/descriptors files/private
         windows/net/calls windows/net/inherit windows/net/join windows/net/options windows/net/tcp windows/os_names)
     [[ $# == 2 ]] || programs=(files/descriptors)
+
+    # lists_are_right FOLDER: what `files/private.rt` made there has the access lists that it should have, as Windows
+    # writes them: OW is the owner, SY the system, P a list that takes nothing from its folder, ID an entry that came
+    # from there.
+    lists_are_right() {
+        local name list wrong=0
+        for name in shut shared shut-folder shared-folder shut-folder/inside; do
+            list=$(cd "$1" && powershell.exe -NoProfile -Command "(Get-Acl -LiteralPath '$name').Sddl" | tr -d '\r')
+            list=D:${list#*D:}
+            echo "$name $list"
+            case $name in
+                shut) [[ $list == 'D:P(A;;FA;;;OW)(A;;FA;;;SY)' || $list == 'D:PAI(A;;FA;;;OW)(A;;FA;;;SY)' ]] ;;
+                shut-folder) [[ $list == 'D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)' || $list == 'D:PAI(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)' ]] ;;
+                shut-folder/inside) [[ $list == *'(A;ID;FA;;;OW)(A;ID;FA;;;SY)' && $list != D:P* ]] ;;
+                *) [[ $list == *'ID;'* && $list != D:P* ]] ;;
+            esac || { echo "FAIL the access list of $name"; wrong=1; }
+        done
+        return $wrong
+    }
 
     failed=()
     for program in "${programs[@]}"; do
@@ -92,6 +111,9 @@ if [[ ${1:-} == --on-windows ]]; then
         fi
         status=0
         (cd "$folder/empty" && timeout 120 ../app.exe) > "$folder/output.log" 2>&1 || status=$?
+        if [[ $status == 0 && $program == files/private ]]; then
+            lists_are_right "$folder/empty" > "$folder/output.log" 2>&1 || status=lists
+        fi
         if [[ $status == 0 ]]; then
             echo "ok   $program"
         else
@@ -321,7 +343,7 @@ grep -q 'windows' errors || { echo "the error for a Linux program that uses std:
 
 # The programs that run on Windows (`std_windows/files/`) compile for it. They run on Windows,
 # with --on-windows.
-for program in calls public positional offsets stream_vectored status control socketcalls descriptors metadata; do
+for program in calls public positional offsets stream_vectored status control socketcalls descriptors metadata private; do
     rm -rf "program-$program"
     mkdir "program-$program"
     case $program in

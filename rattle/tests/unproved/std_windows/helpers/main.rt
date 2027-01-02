@@ -92,7 +92,7 @@ fn main() -> u8 {
 }
 
 /// The number of the last check of `files_checks`, which main adds to its own 11.
-const LAST_FILES_CHECK: u8 = 76;
+const LAST_FILES_CHECK: u8 = 78;
 
 /// The number of the last check of `status_checks`.
 const LAST_STATUS_CHECK: u8 = 41;
@@ -281,6 +281,37 @@ fn files_checks() -> u8 {
     let verbatim_share: [u16; 12] = [0x5C, 0x5C, 0x3F, 0x5C, 0x55, 0x4E, 0x43, 0x5C, 0x73, 0x5C, 0x68, 0];
     if paths::pure::verbatim_of(&share).as_slice() != verbatim_share.as_slice() {
         return 51;
+    }
+    private_checks()
+}
+
+/// Which modes make a file for its owner only, and the bytes of the list that Windows is given for it.
+fn private_checks() -> u8 {
+    let w = pure::O_WRONLY | pure::O_CREAT;
+    for (flags, mode, expected) in [
+        (w, 0o600, true), (w, 0o400, true), (w, 0o640, false), (w, 0o604, false), (w, 0o610, false),
+        (w, 0o666, false), (pure::O_WRONLY, 0o600, false),
+    ] {
+        match pure::plan_open(flags, mode) {
+            Ok(plan) if plan.private == expected => {}
+            _ => return 77,
+        }
+    }
+    // What `ConvertSecurityDescriptorToStringSecurityDescriptorW` writes as
+    // `D:P(A;;FA;;;OW)(A;;FA;;;SY)`, and with `OICI` in each entry for a directory.
+    for (directory, flags) in [(false, 0u8), (true, 3)] {
+        let expected: [u8; 68] = [
+            1, 0, 0x04, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0,
+            2, 0, 48, 0, 2, 0, 0, 0,
+            0, flags, 20, 0, 0xFF, 0x01, 0x1F, 0, 1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0,
+            0, flags, 20, 0, 0xFF, 0x01, 0x1F, 0, 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0,
+        ];
+        let words = pure::owner_only(directory);
+        for (at, word) in words.iter().enumerate() {
+            if word.to_le_bytes().as_slice() != &expected[at * 4..at * 4 + 4] {
+                return 78;
+            }
+        }
     }
     paths_checks()
 }

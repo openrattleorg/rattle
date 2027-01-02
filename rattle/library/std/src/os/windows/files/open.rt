@@ -14,11 +14,11 @@
 //! | `O_CREAT` | `OPEN_ALWAYS` |
 //! | `O_TRUNC` | `TRUNCATE_EXISTING`, which needs `GENERIC_WRITE` (the page: "the calling process must open the file with the GENERIC_WRITE bit set"). With `O_APPEND` the handle has no `FILE_WRITE_DATA`, so that is `EOPNOTSUPP`. `O_TRUNC` without write access is `EINVAL`. |
 //! | none of them | `OPEN_EXISTING` |
-//! | `mode` of a new file | its owner's write bit: if it is 0, `FILE_ATTRIBUTE_READONLY`. The handle that creates the file can still write (measured; the file is read-only for the next open). Other bits have no meaning on Windows. |
+//! | `mode` of a new file | its owner's write bit: if it is 0, `FILE_ATTRIBUTE_READONLY`. The handle that creates the file can still write (measured; the file is read-only for the next open). If the mode has no bit for the group and none for others, as 0o600, the new file's access list names only its owner and the system (`owner_only` in `pure.rt`), from its first moment on. A file that is there already keeps its list, as it keeps its mode on Linux. A file system without access lists (FAT) ignores that, as Linux does there. Other bits have no meaning on Windows. |
 //! | `O_DIRECTORY` | Every open has `FILE_FLAG_BACKUP_SEMANTICS`: the page says that it is required "to obtain a handle to a directory". A handle that is not a directory is closed again and answers `ENOTDIR`. With `O_CREAT` or `O_TRUNC` it is `EINVAL`, so that nothing is created or cut before the kind is known. |
 //! | a directory, opened for writing | `EISDIR`, as Linux. |
 //! | `O_NOFOLLOW` | `FILE_FLAG_OPEN_REPARSE_POINT`: the page says that the link itself is opened. A handle whose reparse tag has the name-surrogate bit (a symbolic link or a junction) is closed again and answers `ELOOP`. A reparse point of another kind (a cloud placeholder, a compressed file) is the file itself, so it is opened again without the flag. With `O_TRUNC` it is `EOPNOTSUPP`. |
-//! | `O_CLOEXEC` and its absence | Nothing: a null `SECURITY_ATTRIBUTES` makes the handle not inheritable (the page: "cannot be inherited"), and `std` cannot start a process, so no open file is passed on. |
+//! | `O_CLOEXEC` and its absence | Nothing: no `SECURITY_ATTRIBUTES`, or one whose `bInheritHandle` is 0, makes the handle not inheritable (the page: "cannot be inherited"), and `std` cannot start a process, so no open file is passed on. |
 //! | `O_DSYNC`, `O_SYNC` | `FILE_FLAG_WRITE_THROUGH` |
 //! | `O_DIRECT`, `O_ASYNC` | `EINVAL` |
 //! | `O_PATH`, `O_TMPFILE` | `EOPNOTSUPP` |
@@ -38,7 +38,8 @@ use crate::os::windows::handle::{descriptor_of, is_invalid};
 use crate::os::windows::kernel32::{CloseHandle, CreateFileW, GetFileAttributesW, GetFileType, GetLastError};
 
 use crate::os::windows::paths::{c_string, confirm, resolve};
-use super::pure::plan_open;
+use crate::os::windows::types::SecurityAttributes;
+use super::pure::{owner_only, plan_open};
 use super::query::{base_of, tag_of};
 
 /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
@@ -63,11 +64,20 @@ pub unsafe fn openat(directory: u32, path: *const u8, flags: u32, mode: u32, pat
         Err(errno) => return -(errno as isize),
     };
     let name = &target.name;
+    // Both live to the end of the function, so past each `CreateFileW` that reads them.
+    let mut list = owner_only(false);
+    let mut limit = SecurityAttributes {
+        length: core::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: &mut list as *mut [u32; 17] as *mut u8,
+        inherit: 0,
+    };
+    let limited = &mut limit as *mut SecurityAttributes as *mut u8;
+    let security = if plan.private { limited } else { 0 as *mut u8 };
     let mut attributes = plan.attributes;
     let mut nofollow = plan.nofollow;
     loop {
         let handle = unsafe {
-            CreateFileW(name.as_ptr(), plan.access, SHARE_ALL, 0 as *mut u8, plan.disposition, attributes, 0)
+            CreateFileW(name.as_ptr(), plan.access, SHARE_ALL, security, plan.disposition, attributes, 0)
         };
         if is_invalid(handle) {
             let code = unsafe { GetLastError() };
