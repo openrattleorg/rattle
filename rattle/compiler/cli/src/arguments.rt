@@ -3,7 +3,7 @@
 
 //! The command line.
 
-use crate::{host, paths};
+use crate::{disk, host, paths};
 use driver::{Platform, Tests};
 use limits::{CompilationConfig, EffortConfig};
 use runtime::RuntimeConfig;
@@ -564,13 +564,28 @@ impl<'a> Arguments<'a> {
     }
 
     fn check_outputs(&self) -> Result<(), String> {
+        let axioms = disk::axioms_beside(self.output);
+        let partial = disk::partial_path(self.output);
+        let outputs = [self.output, axioms.as_str(), partial.as_str()];
         let overwrites = |path: &str| format!("error: writing {path} would overwrite an input");
-        match self.codegen_output.or(self.export_output) {
-            _ if self.may_read(self.output) => Err(overwrites(self.output)),
-            Some(path) if self.may_read(path) => Err(overwrites(path)),
-            Some(path) if path == self.output => Err(format!("error: both outputs are {path}")),
-            _ => Ok(()),
+
+        for path in outputs {
+            if self.may_read(path) {
+                return Err(overwrites(path));
+            }
         }
+
+        if let Some(path) = self.codegen_output.or(self.export_output) {
+            if self.may_read(path) {
+                return Err(overwrites(path));
+            }
+            for output in outputs {
+                if disk::same_path(path, output) {
+                    return Err(format!("error: both outputs are {path}"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_incremental(&self) -> Result<(), String> {
@@ -805,16 +820,16 @@ impl<'a> Arguments<'a> {
         ((path.ends_with(".rt") || path.ends_with(".rs")) && !matches!(self.step, Step::Shims))
             || path.ends_with(".antt")
             || (matches!(self.step, Step::Build) && is_of_a_built_crate(path))
-            || has_name(&self.inputs, path)
-            || has_name(&self.interfaces, path)
-            || has_name(&self.codegen_interfaces, path)
-            || has_name(&self.if_io_tests, path)
-            || has_name(&self.contracts, path)
-            || has_name(&self.records, path)
-            || has_name(&self.bodies, path)
-            || matches!(self.image, Some(it) if it == path)
-            || matches!(self.logic_hashes, Some(it) if it == path)
-            || matches!(self.profile, Some(it) if it == path)
+            || has_path(&self.inputs, path)
+            || has_path(&self.interfaces, path)
+            || has_path(&self.codegen_interfaces, path)
+            || has_path(&self.if_io_tests, path)
+            || has_path(&self.contracts, path)
+            || has_path(&self.records, path)
+            || has_path(&self.bodies, path)
+            || matches!(self.image, Some(it) if disk::same_path(it, path))
+            || matches!(self.logic_hashes, Some(it) if disk::same_path(it, path))
+            || matches!(self.profile, Some(it) if disk::same_path(it, path))
     }
 
     pub fn level(&self) -> Level {
@@ -1102,6 +1117,15 @@ fn parse_names(word: &str) -> Result<Vec<&str>, String> {
 pub fn has_name(names: &[&str], name: &str) -> bool {
     for &it in names {
         if it == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_path(paths: &[&str], path: &str) -> bool {
+    for &it in paths {
+        if disk::same_path(it, path) {
             return true;
         }
     }
