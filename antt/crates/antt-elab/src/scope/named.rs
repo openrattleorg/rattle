@@ -3,13 +3,12 @@
 
 //! Named blocks, `mod X Γ where`: sections whose `pub` names are a table, and whose name is a row of the scope around.
 
+mod parts;
 mod words;
 
 use super::*;
 use crate::matter::scope::{Finding, MadeARow, WantedFor};
 use layers::{Below, Module, Takes};
-
-mod parts;
 
 /// The blocks around a declaration, outermost first, each with how many levels and terms it binds.
 type Chain = Arc<[(ModuleId, u32, u32)]>;
@@ -28,6 +27,10 @@ struct Block<'a, 't> {
     within: Option<DeclId>,
     /// what all its openings declare and bring
     names: Below<'a>,
+    /// direct persistent `use` leaves of this block, keyed by `leaf.local()` with textual scan order
+    use_leaves: crate::hash::Map<TokIx, (u32, &'a cst::UseDecl, cst::UseLeaf)>,
+    /// direct persistent module aliases of this block in textual scan order (`(order, alias_name, local_tok)`)
+    block_aliases: Vec<(u32, &'a str, TokIx)>,
     blocks: TextMap<&'a str, usize>,
     /// something in it is marked `pub`
     shows: bool,
@@ -97,6 +100,7 @@ impl<'a, 't> Scoper<'a, 't> {
     pub(super) fn scan(&mut self, decls: &'a [DeclId]) {
         let mut all = vec![Block::default()];
         let mut types = TextMap::default();
+        let mut scan_order: u32 = 0;
         let mut todo = Vec::from_iter(decls.iter().rev().map(|d| (*d, 0, None)));
         while let Some((d, of, within)) = todo.pop() {
             let (marks, it) = self.marks(d);
@@ -139,6 +143,24 @@ impl<'a, 't> Scoper<'a, 't> {
                     let lines = self.opened_by(&[d]).into_sorted();
                     let lines = lines.filter(|_| within.is_none() && of > 0);
                     lines.for_each(|it| all[of].names.entry(it.0).or_default().extend(it.1));
+                    if within.is_none()
+                        && of > 0
+                        && let cst::Decl::Use(u) = it
+                        && u.in_the_body
+                    {
+                        let leaves = u.leaves(public, marks.unfoldable.is_some());
+                        for leaf in leaves.into_iter().filter(|l| !l.glob(self.src, self.toks)) {
+                            scan_order = scan_order.saturating_add(1);
+                            let local_tok = leaf.local();
+                            if leaf.groups.is_empty() {
+                                let alias_name = self.last_name(local_tok);
+                                all[of]
+                                    .block_aliases
+                                    .push((scan_order, alias_name, local_tok));
+                            }
+                            all[of].use_leaves.insert(local_tok, (scan_order, u, leaf));
+                        }
+                    }
                     for (tok, kind, _) in self.group_names(d).into_iter().flatten() {
                         let takes = match kind {
                             GlobalKind::Con { .. } => Takes::Constructor,
@@ -726,6 +748,496 @@ impl<'a, 't> Scoper<'a, 't> {
         match may {
             true => Ok(()),
             false => self.finds(at, Finding::PubLineInABlockGivesArguments),
+        }
+    }
+}
+
+mod reservations {
+    //! Stratified Layer-1/2 reservation classification and compatibility for named blocks.
+    //!
+    //! Integrates the valid-behavior functional core of the consolidated R92 abstract model
+    //! (`R92Model/{Domain,Layer1,Layer2,Layer3}.lean`):
+    //! - Layer 1 (`classify_future_reservation`): classifies future persistent reservations of an
+    //!   enclosing named block using only local declaration syntax, prior persistent block aliases,
+    //!   and pure module-path resolution (independent of term/level arguments in applied `use` lines).
+    //! - Layer 2 (`res_compat_incoming`, `conflicts_with_future_block_reservation`): checks uniform
+    //!   constructor-overloading and fixity compatibility across enclosing named-block frames.
+    //! - Layer 3 observation preservation: every external module/item probe routes through
+    //!   `self.module_path_read` / `self.asked`, recording dependencies for incremental cache soundness
+    //!   while saving and restoring transient path-walk flags.
+
+    use super::*;
+
+    /// Defensive recursion bound for chained prior block aliases or nested scanned blocks.
+    const MAX_RESERVATION_DEPTH: u8 = 8;
+
+    /// Abstract reservation class for a future persistent statement in an enclosing named block
+    /// (corresponds to `R92Model.ResClass`).
+    pub(in crate::scope) enum FutureResClass {
+        /// Non-empty set of constructors from external or resolved tables, with their data types and fixity.
+        ConSet {
+            globals: Vec<GlobalId>,
+            sorts: Vec<GlobalId>,
+            fixity: Option<Fixity>,
+        },
+        /// Constructor declared further down in this file (always introduces a fresh local data type).
+        LocalCon { fixity: Option<Fixity> },
+        /// Non-constructor declaration, non-constructor import, `open`, module alias, or nested block.
+        NonCon,
+        /// Unresolvable module/item or conflicting fixities within the target set (deterministically
+        /// incompatible, matching `R92Model.ResClass.invalid`).
+        Invalid,
+    }
+
+    /// Target of pure Layer-1 module-path resolution.
+    enum ResolvedTarget {
+        /// Resolved module export table.
+        Table(Arc<ModuleExports>),
+        /// Nested named block of this file already scanned in `self.named.all` whose `here` table
+        /// has not yet been finalized.
+        ScannedBlock(usize),
+    }
+
+    /// Fixity compatibility (`R92Model.fixCompat`): names whose fixity is read by mixfix parsing
+    /// must agree on fixity.
+    fn fix_compat(text: &str, f1: Option<Fixity>, f2: Option<Fixity>) -> bool {
+        !layers::takes_a_fixity(text) || f1 == f2
+    }
+
+    impl<'a, 't> Scoper<'a, 't> {
+        /// Runs `f` while saving and restoring transient path-walk flags on `self` so read-only
+        /// reservation probes never perturb the caller's `late_line` state, while keeping all
+        /// `self.asked` read records intact for incremental cache validation.
+        fn save_and_restore_walk_cells<R>(&self, f: impl FnOnce() -> R) -> R {
+            let came_by_a_row = self.named.came_by_a_row.get();
+            let by_the_own_path = self.named.by_the_own_path.get();
+            let came_by_a_private_row = self.came_by_a_private_row.get();
+            let after_a_refusal = self.asked.after_a_refusal.get();
+            let out = f();
+            self.named.came_by_a_row.set(came_by_a_row);
+            self.named.by_the_own_path.set(by_the_own_path);
+            self.came_by_a_private_row.set(came_by_a_private_row);
+            self.asked.after_a_refusal.set(after_a_refusal);
+            out
+        }
+
+        /// Reservation compatibility predicate (`R92Model.resCompat`) between an incoming constructor
+        /// set and a future persistent reservation in an enclosing named block.
+        ///
+        /// Contract:
+        /// - Returns `true` only if `incoming_rows` is non-empty, all incoming rows are constructors,
+        ///   the future reservation is a compatible constructor set (`LocalCon` or `ConSet`) with
+        ///   no distinct constructor of the same data type (`packaging.md` §1.2), and fixities agree
+        ///   whenever `layers::takes_a_fixity(text)` holds.
+        /// - `FutureResClass::NonCon` and `FutureResClass::Invalid` always return `false`.
+        fn res_compat_incoming(
+            &self,
+            text: &str,
+            incoming_rows: &[&Import],
+            incoming_fixity: Option<Fixity>,
+            future: &FutureResClass,
+        ) -> bool {
+            if incoming_rows.is_empty()
+                || !incoming_rows
+                    .iter()
+                    .all(|r| self.is_a_constructor(r.global))
+            {
+                return false;
+            }
+            match future {
+                FutureResClass::LocalCon { fixity } => fix_compat(text, incoming_fixity, *fixity),
+                FutureResClass::ConSet {
+                    globals,
+                    sorts,
+                    fixity,
+                } => {
+                    if globals.is_empty()
+                        || sorts.is_empty()
+                        || !fix_compat(text, incoming_fixity, *fixity)
+                    {
+                        return false;
+                    }
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the ids are of rows that a line asked a table for"
+                    )]
+                    let said = self.globals.looks().as_its_table_says();
+                    incoming_rows.iter().all(|r| {
+                        let Some(sort) = said.data_type_of(r.global) else {
+                            return false;
+                        };
+                        !sorts.contains(&sort) || globals.contains(&r.global)
+                    })
+                }
+                FutureResClass::NonCon | FutureResClass::Invalid => false,
+            }
+        }
+
+        /// Deterministic Layer-1 classification of rows returned by an external table lookup
+        /// (`R92Model.classifyLookup` + `R92Model.extractConSet`).
+        fn classify_external_rows(
+            &self,
+            text: &str,
+            block_fixity: Option<Fixity>,
+            rows: &[&Import],
+        ) -> FutureResClass {
+            let Some(first) = rows.first() else {
+                return FutureResClass::Invalid;
+            };
+            if !rows.iter().all(|r| self.is_a_constructor(r.global)) {
+                return FutureResClass::NonCon;
+            }
+            let ref_fix = first.fixity;
+            if layers::takes_a_fixity(text) && rows.iter().any(|r| r.fixity != ref_fix) {
+                return FutureResClass::Invalid;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the ids are of rows that a line asked a table for"
+            )]
+            let said = self.globals.looks().as_its_table_says();
+            let mut globals = Vec::with_capacity(rows.len());
+            let mut sorts = Vec::with_capacity(rows.len());
+            for r in rows {
+                let Some(sort) = said.data_type_of(r.global) else {
+                    return FutureResClass::Invalid;
+                };
+                globals.push(r.global);
+                if !sorts.contains(&sort) {
+                    sorts.push(sort);
+                }
+            }
+            let effective_fixity = block_fixity.or(ref_fix);
+            FutureResClass::ConSet {
+                globals,
+                sorts,
+                fixity: effective_fixity,
+            }
+        }
+
+        /// Finds the latest direct persistent module alias named `seg` in `block_k` that precedes
+        /// `before_order` in textual scan order (`R92Model.resolvePriorAlias`).
+        /// Transient aliases inside `mod _` sections are never present in `block_aliases`.
+        fn resolve_prior_block_alias(
+            &self,
+            block_k: usize,
+            before_order: u32,
+            seg: &str,
+        ) -> Option<(u32, TokIx)> {
+            self.named.all[block_k]
+                .block_aliases
+                .iter()
+                .rev()
+                .find(|&&(order, name, _)| order < before_order && name == seg)
+                .map(|&(order, _, tok)| (order, tok))
+        }
+
+        /// Steps read-only through submodule segments `rest` starting from a resolved `target`.
+        fn step_target_segments(
+            &self,
+            mut target: ResolvedTarget,
+            rest: &[&str],
+        ) -> Option<ResolvedTarget> {
+            for &seg in rest {
+                match target {
+                    ResolvedTarget::Table(table) => {
+                        let row = self.asked.module_named(&table, &Unmarked::of(seg))?;
+                        target = ResolvedTarget::Table(Arc::clone(&row.table));
+                    }
+                    ResolvedTarget::ScannedBlock(k) => {
+                        let child_k = *self.named.all[k].blocks.get(seg)?;
+                        target = match &self.named.all[child_k].here {
+                            Some(table) => ResolvedTarget::Table(Arc::clone(table)),
+                            None => ResolvedTarget::ScannedBlock(child_k),
+                        };
+                    }
+                }
+            }
+            Some(target)
+        }
+
+        /// Pure Layer-1 module-path resolution (`mod_path`, ignoring any `u.applied` term/level
+        /// arguments, corresponding to `R92Model.layer1_term_independent`).
+        fn resolve_future_module(
+            &self,
+            block_k: usize,
+            before_order: u32,
+            mod_path: &str,
+            rooted: bool,
+            at: Span,
+            depth: u8,
+        ) -> Option<ResolvedTarget> {
+            if depth > MAX_RESERVATION_DEPTH || mod_path.is_empty() {
+                return None;
+            }
+            let segs: Vec<&str> = mod_path.split('.').collect();
+            let (&first, rest) = segs.split_first()?;
+
+            if !rooted {
+                // 1. Prior persistent module alias in the same named block (`resolvePriorAlias`).
+                if let Some((alias_order, alias_tok)) =
+                    self.resolve_prior_block_alias(block_k, before_order, first)
+                    && let Some(&(_, alias_u, ref alias_leaf)) =
+                        self.named.all[block_k].use_leaves.get(&alias_tok)
+                {
+                    let alias_rooted = alias_leaf.rooted(self.src, self.toks);
+                    let alias_path = match &alias_u.applied {
+                        Some(_) => self.text(alias_u.tree.span_tokens().0).to_string(),
+                        None => alias_leaf.whole(self.src, self.toks),
+                    };
+                    let alias_at = self.span(alias_leaf.path);
+                    let base = self.resolve_future_module(
+                        block_k,
+                        alias_order,
+                        &alias_path,
+                        alias_rooted,
+                        alias_at,
+                        depth + 1,
+                    )?;
+                    return self.step_target_segments(base, rest);
+                }
+
+                // 2. Nested named block declared in `block_k` (may not have finalized `here` yet).
+                if let Some(&child_k) = self.named.all[block_k].blocks.get(first) {
+                    let base = match &self.named.all[child_k].here {
+                        Some(table) => ResolvedTarget::Table(Arc::clone(table)),
+                        None => ResolvedTarget::ScannedBlock(child_k),
+                    };
+                    return self.step_target_segments(base, rest);
+                }
+            }
+
+            // 3. Standard read-only module path walk (outer frames, header, libraries, mounts).
+            let names = format!("{mod_path}._");
+            let table = self.save_and_restore_walk_cells(|| {
+                let (table, tail) = self.module_path_read(
+                    Dotted {
+                        rooted,
+                        names: &names,
+                    },
+                    at,
+                )?;
+                if tail != "_" {
+                    return None;
+                }
+                self.for_a_line(table)
+            })?;
+            Some(ResolvedTarget::Table(table))
+        }
+
+        /// Classifies an item name inside a nested named block `child_k` of this file whose `here`
+        /// table has not been finalized yet.
+        fn classify_in_scanned_block(
+            &self,
+            child_k: usize,
+            item_name: &str,
+            text: &str,
+            block_fixity: Option<Fixity>,
+            depth: u8,
+        ) -> FutureResClass {
+            if depth > MAX_RESERVATION_DEPTH {
+                return FutureResClass::Invalid;
+            }
+            let child = &self.named.all[child_k];
+            let Some(entries) = child.names.get(item_name) else {
+                return FutureResClass::Invalid;
+            };
+            let Some(&(tok, takes)) = entries.first() else {
+                return FutureResClass::Invalid;
+            };
+            match takes {
+                Takes::Constructor => {
+                    // Local constructor declared inside nested block `child_k` (fresh local data type).
+                    let fixity = child
+                        .open
+                        .and_then(|open_at| {
+                            self.frames[open_at].fixities.get(item_name).map(|f| f.0)
+                        })
+                        .or_else(|| child.shut.fixities.get(item_name).map(|f| f.0))
+                        .or(block_fixity);
+                    FutureResClass::LocalCon { fixity }
+                }
+                Takes::Line(true, _) | Takes::Applied(true, _) => {
+                    let child_at = child.open.unwrap_or(FILE);
+                    self.classify_future_use(child_at, child_k, tok, text, depth + 1)
+                }
+                Takes::Declaration | Takes::Open | Takes::Alias => FutureResClass::NonCon,
+                Takes::Line(false, _) | Takes::Applied(false, _) => FutureResClass::Invalid,
+            }
+        }
+
+        /// Classifies a single item `item_tail` (either `item` or `Type.con`) against a resolved
+        /// `ModuleExports` table, recording the lookup in `self.asked`.
+        fn classify_table_item(
+            &self,
+            table: &ModuleExports,
+            item_tail: &str,
+            text: &str,
+            block_fixity: Option<Fixity>,
+            plain: bool,
+        ) -> FutureResClass {
+            let own = item_tail.rsplit('.').next().unwrap_or(item_tail);
+            let mut rows = self.asked.named(table, own);
+            let behind = item_tail.len() > own.len();
+            if behind {
+                let of = antt_text::show::first_name(item_tail);
+                let of_id = self.asked.named(table, of).first().map(|it| it.global);
+                let is_con = |it: &&Import| {
+                    of_id.and_then(|sort| self.globals.looks().con_of(sort, own)) == Some(it.global)
+                };
+                rows.retain(|it| !plain || is_con(it));
+            }
+            self.classify_external_rows(text, block_fixity, &rows)
+        }
+
+        /// Layer-1 classification of a future persistent `use`/`from` leaf (`Takes::Line` or
+        /// `Takes::Applied`) in `block_k`.
+        fn classify_future_use(
+            &self,
+            block_at: usize,
+            block_k: usize,
+            tok: TokIx,
+            text: &str,
+            depth: u8,
+        ) -> FutureResClass {
+            if depth > MAX_RESERVATION_DEPTH {
+                return FutureResClass::Invalid;
+            }
+            let Some(&(order, u, ref leaf)) = self.named.all[block_k].use_leaves.get(&tok) else {
+                return FutureResClass::Invalid;
+            };
+            let rooted = leaf.rooted(self.src, self.toks);
+            let whole = leaf.whole(self.src, self.toks);
+            let at = self.span(leaf.path);
+            let block_fixity = self.frames[block_at].fixities.get(text).map(|it| it.0);
+            let plain = u.applied.is_none();
+
+            if !plain {
+                let mod_path = self.text(u.tree.span_tokens().0);
+                let Some(item_tail) = whole.get(mod_path.len() + 1..) else {
+                    return FutureResClass::Invalid;
+                };
+                let Some(target) =
+                    self.resolve_future_module(block_k, order, mod_path, rooted, at, depth + 1)
+                else {
+                    return FutureResClass::Invalid;
+                };
+                return match target {
+                    ResolvedTarget::Table(table) => {
+                        self.classify_table_item(&table, item_tail, text, block_fixity, false)
+                    }
+                    ResolvedTarget::ScannedBlock(child_k) => {
+                        let leaf_name = item_tail.rsplit('.').next().unwrap_or(item_tail);
+                        self.classify_in_scanned_block(
+                            child_k,
+                            leaf_name,
+                            text,
+                            block_fixity,
+                            depth + 1,
+                        )
+                    }
+                };
+            }
+
+            let Some((mod_path, item_name)) = whole.rsplit_once('.') else {
+                return FutureResClass::Invalid;
+            };
+            if let Some(target) =
+                self.resolve_future_module(block_k, order, mod_path, rooted, at, depth + 1)
+            {
+                return match target {
+                    ResolvedTarget::Table(table) => {
+                        self.classify_table_item(&table, item_name, text, block_fixity, true)
+                    }
+                    ResolvedTarget::ScannedBlock(child_k) => self.classify_in_scanned_block(
+                        child_k,
+                        item_name,
+                        text,
+                        block_fixity,
+                        depth + 1,
+                    ),
+                };
+            }
+
+            // Fallback for `from Mod.Type use con` / `from Mod use Type.con` where `mod_path` ended at a type.
+            if let Some((before, last_seg)) = mod_path.rsplit_once('.')
+                && let Some(ResolvedTarget::Table(table)) =
+                    self.resolve_future_module(block_k, order, before, rooted, at, depth + 1)
+            {
+                let tail = format!("{last_seg}.{item_name}");
+                return self.classify_table_item(&table, &tail, text, block_fixity, true);
+            }
+
+            FutureResClass::Invalid
+        }
+
+        /// Classifies a single future persistent reservation entry `(tok, takes)` in enclosing named
+        /// block `block_k` (`R92Model.classifyStmt`).
+        fn classify_future_reservation(
+            &self,
+            block_at: usize,
+            block_k: usize,
+            tok: TokIx,
+            takes: Takes,
+            text: &str,
+        ) -> FutureResClass {
+            match takes {
+                Takes::Declaration | Takes::Open | Takes::Alias => FutureResClass::NonCon,
+                Takes::Constructor => {
+                    let fixity = self.frames[block_at].fixities.get(text).map(|it| it.0);
+                    FutureResClass::LocalCon { fixity }
+                }
+                Takes::Line(_, _) | Takes::Applied(_, _) => {
+                    self.classify_future_use(block_at, block_k, tok, text, 0)
+                }
+            }
+        }
+
+        /// Layer-2 future-reservation check (`R92Model.futureCompatible` / `admitIntro`):
+        /// returns `true` iff bringing `incoming_rows` under `text` inside an internal `mod _` section
+        /// conflicts with any future persistent reservation (or nested block) of an enclosing named block.
+        pub(in crate::scope) fn conflicts_with_future_block_reservation(
+            &self,
+            text: &str,
+            incoming_rows: &[&Import],
+            incoming_fixity: Option<Fixity>,
+        ) -> bool {
+            let incoming_is_cons = !incoming_rows.is_empty()
+                && incoming_rows
+                    .iter()
+                    .all(|r| self.is_a_constructor(r.global));
+            for (at, f) in self.frames.outward() {
+                if at >= self.lines_of {
+                    continue;
+                }
+                let Some(block_k) = f.block else {
+                    continue;
+                };
+                if let Some(&nested_k) = f.blocks.get(text)
+                    && (incoming_is_cons
+                        || !matches!(incoming_rows, [it] if self.may_come_beside(nested_k, it.global)))
+                {
+                    return true;
+                }
+                if let Some(entries) = f.below.get(text) {
+                    for &(tok, takes) in entries {
+                        if !incoming_is_cons {
+                            return true;
+                        }
+                        let future_cls =
+                            self.classify_future_reservation(at, block_k, tok, takes, text);
+                        if !self.res_compat_incoming(
+                            text,
+                            incoming_rows,
+                            incoming_fixity,
+                            &future_cls,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
         }
     }
 }

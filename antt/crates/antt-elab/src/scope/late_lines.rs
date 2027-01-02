@@ -1016,9 +1016,18 @@ impl<'a, 't> Scoper<'a, 't> {
         };
         let again = |it: &Import| !constructors || rows.iter().any(|row| row.global == it.global);
         let a_row = || (self.header().used.iter()).any(|it| it.spelling == text && again(it));
+        let incoming_fixity = rows.first().and_then(|it| fixity(it));
+        let future_block_conflict = || {
+            self.in_a_named_block()
+                && self.conflicts_with_future_block_reservation(text, rows, incoming_fixity)
+        };
         if taken
             || self.lookup_local(text).is_some()
-            || !named && (further_out() || plain && spoken_for() || public && a_row())
+            || !named
+                && (further_out()
+                    || plain && spoken_for()
+                    || future_block_conflict()
+                    || public && a_row())
         {
             let taken = Self::name_spelling(text);
             return self.finds(name.at, Finding::NameOfAUseIsBoundHere { name: taken });
