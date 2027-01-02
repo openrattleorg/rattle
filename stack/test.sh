@@ -52,6 +52,7 @@ CRATES=(
   "runtime:runtime:"
   "jobs:jobs:datetime,runtime"
   "server:server:http,http2,runtime,datetime"
+  "grpc-server:grpc_server:grpc,http,http2,server"
   "https:https:http,http3,crypto,tls,server,ws"
   "metrics:metrics:http,server,no_panic"
   "client:client:http,ws,server,tls,x509,crypto"
