@@ -130,12 +130,14 @@ class Verdict(unittest.TestCase):
 
 
 class OfTheStack(unittest.TestCase):
-    def slips(self, row, code="fn add() { one }\n#[test]\nfn adds() {}\n"):
+    def slips(self, row, code="fn add() { one }\n#[test]\nfn adds() {}\n", beside=None):
         with tempfile.TemporaryDirectory() as tmp:
             crate = pathlib.Path(tmp, "stack/sum/src")
             crate.mkdir(parents=True)
             (crate / "lib.rt").write_text(code, "utf-8")
-            (crate.parents[1] / "controls.py").write_text(f'ALL = ("adds",)\nCONTROLS = [\n    {row},\n]\n', "utf-8")
+            (crate.parents[1] / "controls.py").write_text(f'ALL = ("adds",)\nCONTROLS = [\n    {row and row + ","}\n]\n', "utf-8")
+            if beside is not None:
+                (crate.parent / "controls.txt").write_text(beside, "utf-8")
             return C.stack_slips(pathlib.Path(tmp))
 
     def test_a_planted_bug_of_the_stack_names_a_test_of_its_crate(self):
@@ -152,6 +154,27 @@ class OfTheStack(unittest.TestCase):
         self.assertIn("2 times", str(self.slips(row, "fn adds() { one + one }")))
         self.assertIn("0 times", str(self.slips(row, "fn adds() {}")))
         self.assertIn("0 times", str(self.slips('("sum", "sum/src/gone.rt", "one", "two", "adds")')))
+
+    def test_a_planted_bug_of_the_stack_names_a_test_that_has_to_fail(self):
+        for named in ("()", '"?adds"', '("?adds", "?adds")'):
+            self.assertEqual(self.slips(f'("sum", "sum/src/lib.rt", "one", "two", {named})'),
+                             ["a planted bug of stack/sum/src/lib.rt names no test that has to fail: 'one'"])
+
+    def test_the_rows_beside_a_crate_are_held_to_the_same(self):
+        row = '("sum", "sum/src/lib.rt", "one", "two", "adds")'
+        self.assertEqual(self.slips(row, beside=f"# A comment.\n{row},\n"), [])
+        self.assertEqual(self.slips(row, beside=""), [])
+        self.assertEqual(self.slips(row, beside=row.replace('"adds"', '"gone"')),
+                         ["stack/sum has no test gone, which a planted bug of sum/src/lib.rt names"])
+        self.assertEqual(self.slips("", beside=row), [])
+        # (the same rows that controls.py refuses when it loads)
+        for wrong in (row.replace('"sum"', '"tls"', 1), "[" + row[1:-1] + "]", row.replace('"one", ', ""), '"sum"',
+                      row.replace('"two"', "2"), row.replace('"adds"', "1"), row.replace('"adds"', '("adds", 1)')):
+            slips = self.slips(row, beside=wrong)
+            self.assertEqual(len(slips), 1, slips)
+            self.assertIn("stack/sum/controls.txt has a row that is not one of this crate", slips[0])
+        with self.assertRaises(ValueError):
+            self.slips(row, beside='("sum", "sum/src/lib.rt", "one", "two", print("adds"))')
 
     def test_a_row_that_runs_something_is_not_read(self):
         with self.assertRaises(ValueError):

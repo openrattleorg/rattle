@@ -172,3 +172,19 @@ fn memo_outputs_are_read_only_and_forward_dependencies_are_refused() {
     assert_eq!(ui.peek(source), Some(&2));
     assert_eq!(ui.peek(second), Some(&4));
 }
+
+#[test]
+fn a_memo_cannot_read_itself() {
+    let mut ui = Reactive::new();
+    let source = ui.signal(1);
+    let own = Rc::new(Cell::new(None));
+    let handle = own.clone();
+    let doubled = ui.memo(move |cx| {
+        let before = handle.get().and_then(|output| cx.read(output)).copied();
+        assert_eq!(before, None, "a memo read what it computed before");
+        *cx.read(source).unwrap() * 2
+    });
+    own.set(Some(doubled));
+    ui.set(source, 4).unwrap();
+    assert_eq!(ui.peek(doubled), Some(&8));
+}

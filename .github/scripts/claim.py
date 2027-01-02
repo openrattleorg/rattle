@@ -7,7 +7,7 @@
 claim.yml runs this for one comment at a time. The work it does:
 
   * refuse a closed issue, a tracking issue, or a person who already holds
-    ten open claimed issues, or thirty of documentation, which are counted
+    ten open claimed issues, or 300 of documentation, which are counted
     apart (one comment cannot claim several: GitHub assigns an outside
     contributor only to an issue on which that person has commented);
   * assign the issue and label it `claimed`;
@@ -31,7 +31,7 @@ import sys
 
 LIMIT = 10
 DOCS = "A-docs"
-DOCS_LIMIT = 30  # its issues are small and there are thousands; each claim takes six of the requests that all our workflows share
+DOCS_LIMIT = 300  # its issues are small and there are thousands (owner, 2 Jan 2027)
 BOT = "github-actions[bot]"
 
 
@@ -60,7 +60,8 @@ def pages(path):
 
 def open_claims(who, repo, read=pages, docs=False):
     """How many open, non-pull-request issues `who` holds with the `claimed` label: those of documentation, or the others."""
-    path = "repos/%s/issues?assignee=%s&labels=claimed&state=open" % (repo, who)
+    # 100 on a page: two counts of 300 claims take six of the requests that all our workflows share, not twenty.
+    path = "repos/%s/issues?assignee=%s&labels=claimed&state=open&per_page=100" % (repo, who)
     items = read(path)
     if isinstance(items, str):
         items = json.loads(items)

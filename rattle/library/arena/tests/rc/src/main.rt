@@ -1,0 +1,43 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Several owners share one value in an arena. A write to a shared one takes a second block, and the value goes with its last
+//! owner, though a weak pointer is left.
+
+#![total]
+
+use arena::Arena;
+use std::alloc::{Allocator, Global};
+use std::rc::Rc;
+
+/// Two more owners of the same value.
+fn twins<A: Allocator + Copy>(shared: &Rc<u8, A>) -> (Rc<u8, A>, Rc<u8, A>)
+    ensures { (result.0 ≡ shared.now) × (result.1 ≡ shared.now) }
+{
+    (shared.clone(), shared.clone())
+}
+
+fn main() -> u8 {
+    let Ok(arena) = Arena::new_in(64, Global) else { return 1 };
+    let shared = Rc::new_in(41, &*arena);
+    let (same, mut apart) = twins(&shared);
+    if !Rc::ptr_eq(&shared, &same) {
+        return 2;
+    }
+
+    // Sharing ends with a write, which takes a second block.
+    *Rc::make_mut(&mut apart) = 1;
+    if Rc::ptr_eq(&shared, &apart) {
+        return 3;
+    }
+
+    // Three blocks don't fit.
+    let Err(5) = Rc::try_new_in(5, &*arena) else { return 4 };
+    let weak = Rc::downgrade(&apart);
+    let Ok(last) = Rc::try_unwrap(apart) else { return 5 };
+    let None = weak.upgrade() else { return 6 };
+    if Rc::strong_count(&shared) != 2 {
+        return 7;
+    }
+    *same + last
+}

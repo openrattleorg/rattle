@@ -353,7 +353,9 @@ impl Search<'_, '_, '_> {
         if !it.listed {
             keys.extend(self.cut_short(&keys));
         }
-        keys.extend(self.near_numbers(&keys));
+        // (those of a listed lemma come last: they fit so much that they would use up the count of instances before the
+        // other keys had their turn)
+        keys.extend(self.near_numbers(&keys, if it.listed { 6 } else { 5 }));
         if keys.iter().all(|it| it.is.is_empty()) {
             let all = self.calls_in(&stated, false, &mut |s, n| s.shows(c, n).1 < Bar::Far);
             let late = self.by_values(c, &all).into_iter();
@@ -791,7 +793,7 @@ impl Search<'_, '_, '_> {
     }
 
     /// For keys with a closed number argument or a repeated number variable: the same keys, fitting where the values agree.
-    fn near_numbers(&mut self, keys: &[Key]) -> Vec<Key> {
+    fn near_numbers(&mut self, keys: &[Key], stage: u8) -> Vec<Key> {
         let mut all = Vec::new();
         for it in keys.iter().filter(|it| it.stage == 1) {
             let args = Vec::from_iter(it.calls.iter().flat_map(|&n| self.as_a_call(n).1));
@@ -805,7 +807,7 @@ impl Search<'_, '_, '_> {
             if (closed_num || repeats) && !already {
                 all.push(Key {
                     by_values: true,
-                    stage: 5,
+                    stage,
                     ..it.clone()
                 });
             }

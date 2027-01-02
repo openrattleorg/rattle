@@ -130,7 +130,7 @@ const snap = () => ({
 
 def page_parts():
     """The cells the script works on, cut from the real page."""
-    page = (SITE / "index.html").read_text(encoding="utf-8")
+    page = (SITE / "status.html").read_text(encoding="utf-8")
     table = page[page.index("<!-- forks:start -->"):page.index("<!-- forks:end -->")]
     heads = re.findall(r"<th>([^<]*)</th>", table)
     rows = [{"ours": 'class="ours"' in attrs, "cells": [re.sub(r"<[^>]+>", "", td) for td in re.findall(r"<td>(.*?)</td>", body)]}
@@ -483,7 +483,7 @@ class Page(unittest.TestCase):
         # the browser and the build write a count the same way
         self.assertEqual(js["formats"], {k: [f(n) for n in (0, 7, 999, 1000, 1436, 1234567)] for k, f in ft.FORMATS.items()})
         # every place on the page shows a number from the list, in the list's format
-        page = (SITE / "index.html").read_text(encoding="utf-8")
+        page = (SITE / "status.html").read_text(encoding="utf-8")
         specs = {n["key"]: n for n in NUMBERS}
         places = re.findall(r'data-stat="([^"]*)"(?: data-format="([^"]*)")?', page)
         self.assertGreaterEqual(len(places), 4)
@@ -493,15 +493,16 @@ class Page(unittest.TestCase):
         self.assertEqual(len(places), page.count('data-stat="'))
 
     def test_page_loads_scripts_from_our_own_origin_with_none_inline(self):
-        page = (SITE / "index.html").read_text(encoding="utf-8")
+        page = (SITE / "status.html").read_text(encoding="utf-8")
         self.assertRegex(page, r'<script src="/live-stats\.js\?v=[0-9a-f]{10}" defer></script>')
-        for tag, body in re.findall(r"<script\b([^>]*)>(.*?)</script>", page, re.S):
-            if "application/ld+json" in tag:
-                continue  # data, not code
-            self.assertRegex(tag, r'\bsrc="/[^/"][^"]*"')
-            self.assertEqual(body.strip(), "")
-        self.assertNotRegex(page, r"\son[a-z]+=\"")  # no inline handlers either
-        self.assertNotIn("api.github.com", page)
+        for page in (page, (SITE / "index.html").read_text(encoding="utf-8")):
+            for tag, body in re.findall(r"<script\b([^>]*)>(.*?)</script>", page, re.S):
+                if "application/ld+json" in tag:
+                    continue  # data, not code
+                self.assertRegex(tag, r'\bsrc="/[^/"][^"]*"')
+                self.assertEqual(body.strip(), "")
+            self.assertNotRegex(page, r"\son[a-z]+=\"")  # no inline handlers either
+            self.assertNotIn("api.github.com", page)
 
     def test_headers_let_scripts_reach_the_stats_file_and_githubs_api_and_nothing_else(self):
         text = (SITE / "_headers").read_text(encoding="utf-8")

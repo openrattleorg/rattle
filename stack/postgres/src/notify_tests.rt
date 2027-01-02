@@ -2,7 +2,7 @@
 //! client against scripted loopback servers.
 
 use crate::error::Error;
-use crate::message::TxStatus;
+use crate::message::{Backend, TxStatus};
 use crate::notify::{is_listen_statement, quote_channel, quote_literal, Notification, Queue};
 use crate::{Config, Connection, Options, Pool, PoolOptions};
 use std::io::{Read, Write};
@@ -918,4 +918,28 @@ fn a_pooled_connection_does_not_hand_on_notifications() {
     }
     pool.close();
     fake.finish();
+}
+
+
+#[test]
+fn an_empty_statement_or_a_vertical_tab_does_not_hide_the_keyword() {
+    // PostgreSQL skips empty statements and takes a vertical tab as a space,
+    // so each of these runs a LISTEN or an UNLISTEN.
+    assert!(is_listen_statement(";LISTEN \"chan\""));
+    assert!(is_listen_statement(" ; ; UNLISTEN \"chan\""));
+    assert!(is_listen_statement("/* c */;LISTEN \"chan\""));
+    assert!(is_listen_statement("\u{b}LISTEN \"chan\""));
+    assert!(!is_listen_statement(";"));
+    assert!(!is_listen_statement("; SELECT 1"));
+}
+
+#[test]
+fn the_queue_keeps_a_notification_and_gives_any_other_message_back() {
+    let mut queue = Queue::new(1, usize::MAX);
+    let sent = |payload: &str| Backend::Notification { pid: 7, channel: "chan".into(), payload: payload.into() };
+    assert_eq!(queue.keep(Backend::ReadyForQuery(TxStatus::Idle)), Ok(Some(Backend::ReadyForQuery(TxStatus::Idle))));
+    assert!(queue.is_empty());
+    assert_eq!(queue.keep(sent("one")), Ok(None));
+    assert!(matches!(queue.keep(sent("two")), Err(Error::TooLarge(_))));
+    assert_eq!(queue.pop(), Some(Notification { pid: 7, channel: "chan".into(), payload: "one".into() }));
 }

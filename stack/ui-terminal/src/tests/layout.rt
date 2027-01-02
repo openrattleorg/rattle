@@ -278,3 +278,187 @@ fn a_caption_is_laid_out_once_at_each_level() {
     assert_eq!(text(&captions, 9), "x");
     assert!(as_fast_as(&cells, &captions, 9), "each level doubles the work");
 }
+
+static UNMOVED: std::collections::BTreeMap<Vec<usize>, usize> = std::collections::BTreeMap::new();
+
+fn look<'a>(drafts: &'a Drafts, focus: &'a Vec<usize>) -> Look<'a> {
+    Look { drafts, focus: Some(focus), caret: 0, scrolls: &UNMOVED, reveal: false }
+}
+
+#[test]
+fn a_block_has_the_room_its_tag_gives_it() {
+    let block = |tag: &str| el(tag, &[], vec![t("x")]);
+    for tag in ["p", "h1", "h2", "h3", "h4", "h5", "h6", "dl", "menu", "pre", "figure"] {
+        assert_eq!(text(&el("div", &[], vec![t("a"), block(tag), t("b")]), 9), "a\n\nx\n\nb", "{tag}");
+    }
+    for tag in ["div", "section", "dt", "form", "address", "summary"] {
+        assert_eq!(text(&el("div", &[], vec![t("a"), block(tag), t("b")]), 9), "a\nx\nb", "{tag}");
+    }
+    assert_eq!(text(&el("div", &[], vec![block("dt"), block("dd")]), 9), "x\n  x");
+    assert_eq!(text(&el("div", &[], vec![t("a"), block("blockquote")]), 9), "a\n\n  x");
+    let styled = el("blockquote", &[("style", "padding: 0 0 0 1ch")], vec![t("x")]);
+    assert_eq!(text(&el("div", &[], vec![t("a"), styled]), 9), "a\n\n x");
+    assert_eq!(text(&el("div", &[], vec![t("a"), el("hr", &[], vec![]), t("b")]), 3), "a\n\u{2500}\u{2500}\u{2500}\nb");
+}
+
+#[test]
+fn a_field_set_has_a_border_unless_its_style_says_otherwise() {
+    let set = |style: &str| text(&el("fieldset", &[("style", style)], vec![t("x")]), 3);
+    assert_eq!(set(""), "\u{250c}\u{2500}\u{2510}\n\u{2502}x\u{2502}\n\u{2514}\u{2500}\u{2518}");
+    assert_eq!(set("border: none"), "x");
+    let open = el("dialog", &[("open", "")], vec![t("x")]);
+    assert_eq!(text(&open, 3), set(""));
+}
+
+#[test]
+fn an_inline_element_is_a_block_when_it_holds_or_says_so() {
+    let span = |style: &str, child: Element| el("div", &[], vec![t("a"), el("span", &[("style", style)], vec![child]), t("b")]);
+    assert_eq!(text(&span("", t("x")), 9), "axb");
+    assert_eq!(text(&span("display: block", t("x")), 9), "a\nx\nb");
+    assert_eq!(text(&span("", el("div", &[], vec![t("x")])), 9), "a\nx\nb");
+    // What is not drawn makes no block.
+    assert_eq!(text(&span("", el("div", &[("hidden", "")], vec![t("x")])), 9), "ab");
+    let inline = el("div", &[("style", "display: inline")], vec![t("x")]);
+    assert_eq!(text(&el("div", &[], vec![t("a"), inline, t("b")]), 9), "axb");
+}
+
+#[test]
+fn padding_is_on_its_own_side() {
+    let boxed = |style: &str| el("div", &[("style", style)], vec![t("x")]);
+    let around = |style: &str| text(&el("div", &[], vec![t("a"), boxed(style), t("b")]), 9);
+    assert_eq!(around("padding: 1rem 0 0 0"), "a\n\nx\nb");
+    assert_eq!(around("padding: 0 0 2rem 0"), "a\nx\n\n\nb");
+    assert_eq!(around("padding: 0 0 0 2ch"), "a\n  x\nb");
+    let long = |style: &str| text(&el("div", &[("style", style)], vec![t("ab cd")]), 5);
+    assert_eq!((long("").as_str(), long("padding: 0 1ch 0 0").as_str()), ("ab cd", "ab\ncd"));
+    // No box is wider than the page.
+    assert_eq!(page(&boxed("width: 20ch"), 4).rows[0].len(), 4);
+}
+
+#[test]
+fn a_list_inside_a_list_has_markers_of_its_own() {
+    let li = |children: Vec<Element>| el("li", &[], children);
+    let inner = |tag: &str| el(tag, &[("style", "margin: 0")], vec![li(vec![t("x")]), li(vec![t("y")])]);
+    let outer = el("ol", &[], vec![li(vec![t("a"), inner("ul")]), li(vec![t("b"), inner("ol")])]);
+    assert_eq!(text(&outer, 20), "1. a\n   \u{2022} x\n   \u{2022} y\n2. b\n   1. x\n   2. y");
+}
+
+#[test]
+fn a_flex_row_shares_what_is_left_and_shrinks_the_widest() {
+    let item = |style: &str, words: &str| el("div", &[("style", style)], vec![t(words)]);
+    let row = |style: &str, items: Vec<Element>| el("div", &[("style", style)], items);
+    let grow = || vec![item("flex: 1", "a"), item("flex: 1", "b"), item("flex: 1", "c")];
+    assert_eq!(text(&row("display: flex", grow()), 11), "a   b   c");
+    assert_eq!(text(&row("display: flex", vec![item("", "a"), item("", "bbb bb")]), 4), "abbb\n bb");
+    // What is not drawn takes no gap.
+    let hidden = row("display: flex; gap: 1ch", vec![item("", "a"), item("display: none", "x"), item("", "b")]);
+    assert_eq!(text(&hidden, 9), "a b");
+    // One is as wide as all that is in it.
+    let boxed = item("border: 1px solid; padding: 0 1ch", "x");
+    let nested = row("display: flex; gap: 2ch", vec![item("", "a"), item("", "b")]);
+    let both = row("display: flex; gap: 1ch", vec![boxed, nested, item("width: 3ch", "c"), item("", "d")]);
+    let line = text(&both, 40).lines().next().unwrap_or("").to_string();
+    assert_eq!(line, "\u{250c}\u{2500}\u{2500}\u{2500}\u{2510} a  b c   d");
+    let list = el("ul", &[], vec![el("li", &[], vec![t("one")])]);
+    assert_eq!(text(&row("display: flex", vec![list, item("", "x")]), 40), "\u{2022} onex");
+    let area = el("textarea", &[("cols", "3"), ("rows", "1")], vec![t("a")]);
+    assert_eq!(text(&row("display: flex", vec![area, item("", "x")]), 40), "a  x");
+    let table = el("table", &[], vec![el("tr", &[], vec![el("td", &[], vec![t("a")]), el("td", &[], vec![t("b")])])]);
+    assert_eq!(text(&row("display: flex", vec![table, item("", "x")]), 40), "a  bx");
+}
+
+#[test]
+fn a_table_leaves_out_what_is_hidden_and_draws_its_sections() {
+    let cell = |attrs: &[(&str, &str)], words: &str| el("td", attrs, vec![t(words)]);
+    let row = |cells| el("tr", &[], cells);
+    let head = el("thead", &[], vec![row(vec![el("th", &[], vec![t("n")]), cell(&[], "m")])]);
+    let foot = el("tfoot", &[], vec![row(vec![cell(&[], "z")])]);
+    let gone = el("tr", &[("hidden", "")], vec![cell(&[], "gone and wide")]);
+    let table = el("table", &[], vec![head, gone, row(vec![cell(&[("hidden", "")], "x"), cell(&[], "ab"), cell(&[], "c")]), foot]);
+    assert_eq!(text(&table, 40), "n   m\nab  c\nz");
+    let page = page(&table, 40);
+    assert!(page.rows[0][0].style.bold && !page.rows[0][4].style.bold);
+    assert_eq!(page.at(4, 0), Some(&vec![0, 0, 1]));
+}
+
+#[test]
+fn a_bar_shows_the_share_that_is_done() {
+    let bar = |tag: &str, attrs: &[(&str, &str)]| text(&el(tag, attrs, vec![]), 40);
+    let full = |count: usize, percent: usize| "\u{2588}".repeat(count) + &"\u{2591}".repeat(20 - count) + &format!(" {percent}%");
+    assert_eq!(bar("progress", &[("value", "0.5")]), full(10, 50));
+    assert_eq!(bar("meter", &[("min", "10"), ("max", "20"), ("value", "12")]), full(4, 20));
+    assert_eq!(bar("meter", &[("max", "2"), ("value", "9")]), full(20, 100));
+    assert_eq!(bar("meter", &[("min", "2"), ("max", "2"), ("value", "2")]), full(0, 0));
+    assert_eq!(bar("progress", &[]), "[working]");
+    assert_eq!(bar("progress", &[("value", "NaN")]), "[working]");
+    assert_eq!(bar("div", &[("role", "slider"), ("aria-valuenow", "25")]), full(5, 25));
+    let own = [("role", "progressbar"), ("aria-valuemin", "1"), ("aria-valuemax", "3"), ("aria-valuenow", "2"), ("value", "3")];
+    assert_eq!(bar("div", &own), full(10, 50));
+    // With text of its own, that is shown.
+    assert_eq!(text(&el("div", &own, vec![t("half")]), 40), "half");
+}
+
+#[test]
+fn buttons_pictures_and_files_say_what_they_are() {
+    let one = |tag: &str, attrs: &[(&str, &str)], words: &str| text(&el("p", &[], vec![el(tag, attrs, if words.is_empty() { vec![] } else { vec![t(words)] })]), 40);
+    for (attrs, wanted) in [
+        (&[("type", "reset")][..], "[ Reset ]"),
+        (&[("type", "button")], "[  ]"),
+        (&[("type", "submit"), ("value", "Go")], "[ Go ]"),
+        (&[("type", "image"), ("alt", "Find")], "[ Find ]"),
+        (&[("type", "file")], "[no file]"),
+        (&[("type", "radio"), ("checked", "")], "(*)"),
+        (&[("type", "checkbox")], "[ ]"),
+        (&[("type", "PassWord"), ("value", "e\u{301}a")], "\u{2022}\u{2022}"),
+    ] {
+        assert_eq!(one("input", attrs, ""), wanted, "{attrs:?}");
+    }
+    assert_eq!(one("button", &[("aria-checked", "true")], "On"), "[x] On");
+    assert_eq!(one("button", &[("aria-checked", "false")], "On"), "[ ] On");
+    assert_eq!(one("img", &[], ""), "[image]");
+    assert_eq!(one("img", &[("alt", "")], ""), "");
+    assert_eq!(one("select", &[], ""), "[ \u{25be}]");
+}
+
+#[test]
+fn a_field_shows_its_placeholder_dimly_until_it_holds_something() {
+    let field = |value: &str| el("input", &[("placeholder", "Name"), ("value", value), ("size", "6")], vec![]);
+    let (empty, filled) = (page(&field(""), 40), page(&field("ab"), 40));
+    assert_eq!((text(&field(""), 40).as_str(), text(&field("ab"), 40).as_str()), ("Name", "ab"));
+    assert!(empty.rows[0][0].style.dim && !filled.rows[0][0].style.dim);
+    // The line under it is as long as the field, and no longer than the page.
+    assert!(filled.rows[0].len() == 6 && filled.rows[0].iter().all(|cell| cell.style.underline));
+    assert_eq!(page(&field("ab"), 4).rows[0].len(), 4);
+    for odd in ["0", "x", "-1"] {
+        assert_eq!(page(&el("input", &[("size", odd)], vec![]), 40).rows[0].len(), 20, "{odd}");
+    }
+}
+
+#[test]
+fn what_has_focus_is_reversed_unless_it_has_a_caret() {
+    let drafts = Drafts::new();
+    let root = el("p", &[], vec![el("button", &[], vec![t("a")]), el("input", &[], vec![]), el("button", &[("disabled", "")], vec![t("b")])]);
+    let shown = |focus: Vec<usize>| layout(&root, 40, &look(&drafts, &focus)).rows[0].clone();
+    let button = shown(vec![0]);
+    assert!(button[..5].iter().all(|cell| cell.style.reverse) && !button[5].style.reverse);
+    let field = shown(vec![1]);
+    assert!(!field.iter().any(|cell| cell.style.reverse) && field[5].caret);
+    assert!(field[25].style.dim && !field[0].style.dim);
+}
+
+#[test]
+fn a_text_area_is_as_large_as_it_says() {
+    let area = |attrs: &[(&str, &str)]| page(&el("textarea", attrs, vec![t("a\tb")]), 60);
+    let plain = area(&[]);
+    assert_eq!((plain.rows.len(), plain.rows[0].len()), (2, 60));
+    assert_eq!(plain.rows[0].iter().filter(|cell| cell.style.underline).count(), 40);
+    assert_eq!(area(&[("rows", "4")]).rows.len(), 4);
+    assert_eq!(plain.rows[0][..3].iter().map(|cell| cell.lead).collect::<String>(), "a b");
+}
+
+#[test]
+fn a_tab_in_preformatted_text_goes_to_the_next_eighth_column() {
+    let pre = |words: &str| text(&el("pre", &[], vec![t(words)]), 40);
+    assert_eq!(pre("ab\tc\td"), "ab      c       d");
+    assert_eq!(pre("abc\r\nx\ty"), "abc\nx       y");
+}

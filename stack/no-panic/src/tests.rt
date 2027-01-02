@@ -164,3 +164,49 @@ fn this_crate_keeps_its_own_rule_where_it_can() {
     let worse: Vec<_> = own.iter().filter(|site| site.kind != Kind::Index).collect();
     assert_eq!(worse, Vec::<&Site>::new());
 }
+
+#[test]
+fn comments_strings_and_characters_end_where_rust_ends_them() {
+    // Each hides `v[0]` and ends before the call that counts.
+    for source in [
+        "/* a /* b */ v[0] */ w.unwrap();",
+        "let s = r##\"a\"# v[0]\"##; w.unwrap();",
+        "let s = r\"v[0]\\\"; w.unwrap();",
+        "let s = br#\"one \" v[0]\"#; w.unwrap();",
+        "let s = cr#\"one \" v[0]\"#; w.unwrap();",
+        "let q = ['\"', b'\"']; w.unwrap(); // v[0]",
+        "f('\\'','\"'); w.unwrap();",
+        "f('\\\\', '\"'); w.unwrap();",
+        "let s = \"v[0]\\\\\"; w.unwrap();",
+    ] {
+        assert_eq!(kinds(source), vec![(1, Kind::Unwrap, ".unwrap(".into())], "{source}");
+    }
+    // An r at the end of a longer name starts no raw string.
+    assert_eq!(kinds("color\"\\\" v[0]\"; abr\"\\\" v[0]\";"), vec![]);
+}
+
+#[test]
+fn a_name_that_only_looks_like_one_is_not_found() {
+    let source = "x.my_unwrap(); my_panic!(); x.unwrap_it(); x.unwrap; unwrap(x); let todo = 1; todo; assert_that!(x); a.expect = 1;";
+    assert_eq!(kinds(source), vec![]);
+    assert_eq!(kinds("x . unwrap ( );"), vec![(1, Kind::Unwrap, ".unwrap(".into())]);
+    assert_eq!(kinds("Option :: unwrap (x);"), vec![(1, Kind::Unwrap, "::unwrap(".into())]);
+}
+
+#[test]
+fn a_bracket_right_after_a_keyword_is_no_index() {
+    for keyword in ["mut", "in", "return", "else", "match", "if", "dyn", "impl", "as", "move"] {
+        assert_eq!(kinds(&format!("x {keyword}[1]")), vec![], "{keyword}");
+        assert_eq!(kinds(&format!("x {keyword}s[1]")).len(), 1, "{keyword}");
+    }
+}
+
+#[test]
+fn a_test_only_field_named_like_a_keyword_and_an_item_under_more_attributes_end_at_their_own_ends() {
+    let field = "fn k() -> S { S { #[cfg(test)] union: 0, real: v[0] } }";
+    assert_eq!(kinds(field), vec![(1, Kind::Index, "[".into())]);
+    for attribute in ["#[inline]", "#[a([b])]", "#[a[b]] #[c]"] {
+        let item = format!("#[cfg(test)] {attribute} fn g<A, B>() {{ v[0]; }}\nfn z() {{ w[1]; }}");
+        assert_eq!(kinds(&item), vec![(2, Kind::Index, "[".into())], "{attribute}");
+    }
+}

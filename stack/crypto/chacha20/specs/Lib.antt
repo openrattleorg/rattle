@@ -8,10 +8,15 @@
 -- in src/chacha20.rt say that the code computes these functions, and the tests at the end evaluate them on the RFC's
 -- test vectors.
 
-from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from native.List use drop, get_or, length, set, take
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from native.Decide use dec_le
+from native.List use
+    drop, drop_of_length-le, get_or, length, length-append, length-set, length-take_of_le, set, take, take-add, take-nil,
+    take_of_length-le
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Path use refl, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from native.Bits use bit_xor-zero, bit_xor_assoc, bit_xor_self
 
 -- 2.1: "+" is addition modulo 2^32.
 infixl 65 ◌⊞◌
@@ -128,6 +133,140 @@ encrypt_blocks key counter nonce plaintext (suc j) =
 -- data that ends by that block.
 abbrev pub encrypt : (key : List ℕ) (counter : ℕ) (nonce plaintext : List ℕ) → List ℕ
 encrypt key counter nonce plaintext = encrypt_blocks key counter nonce plaintext ((length plaintext + 63) / 64)
+
+-- ---- What the proofs of the AEAD (aead/specs) take from this file: the block is 64 bytes, and encrypting twice with
+-- the same key, counter and nonce gives the message back (RFC 8439, 2.4: "decrypting is the same function"), whatever
+-- the key, the counter and the message are.
+
+pub quarter_length : (s : List ℕ) (x y z w : ℕ) → length (QUARTERROUND s x y z w) ≡ length s
+quarter_length s x y z w = length-set _ w _ ∙ length-set _ z _ ∙ length-set _ y _ ∙ length-set _ x _
+
+pub inner_length : (s : List ℕ) → length (inner_block s) ≡ length s
+inner_length s =
+    quarter_length _ 3 4 9 14 ∙ quarter_length _ 2 7 8 13 ∙ quarter_length _ 1 6 11 12 ∙ quarter_length _ 0 5 10 15
+    ∙ quarter_length _ 3 7 11 15 ∙ quarter_length _ 2 6 10 14 ∙ quarter_length _ 1 5 9 13 ∙ quarter_length _ 0 4 8 12
+
+pub rounds_length : (s : List ℕ) (n : ℕ) → length (rounds s n) ≡ length s
+rounds_length s zero = refl
+rounds_length s (suc n) = inner_length _ ∙ rounds_length s n
+
+pub add_words_length : (x y : List ℕ) → length x ≡ length y → length (add_words x y) ≡ length x
+add_words_length [] [] _ = refl
+add_words_length [] (b ∷ y) e = absurd (omega only e)
+add_words_length (a ∷ x) [] e = absurd (omega only e)
+add_words_length (a ∷ x) (b ∷ y) e = omega (add_words_length x y (omega only e))
+
+pub serialize_length : (l : List ℕ) → length (serialize l) ≡ 4 * length l
+serialize_length [] = refl
+serialize_length (x ∷ l) =
+    let whole : length (le_bytes x ++ serialize l) ≡ 4 + length (serialize l) = length-append (le_bytes x) (serialize l) in
+    omega (whole, serialize_length l)
+
+-- The block of the key stream is 64 bytes.
+pub block_length : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) → length (block key counter nonce) ≡ 64
+block_length key counter nonce =
+    let r : length (rounds (state key counter nonce) 10) ≡ 16 = rounds_length (state key counter nonce) 10 in
+    let a : length (add_words (rounds (state key counter nonce) 10) (state key counter nonce)) ≡ 16 =
+        add_words_length (rounds (state key counter nonce) 10) (state key counter nonce) r ∙ r in
+    let sl = serialize_length (add_words (rounds (state key counter nonce) 10) (state key counter nonce)) in
+    omega only (sl, a)
+
+pub xor_nil : (a : List ℕ) → xor a [] ≡ []
+xor_nil [] = refl
+xor_nil (a ∷ rs) = refl
+
+pub app_nil : (l : List ℕ) → l ++ [] ≡ l
+app_nil [] = refl
+app_nil (a ∷ l) = ap (λ t. a ∷ t) (app_nil l)
+
+pub xor_length : (a b : List ℕ) → length a ≤ length b → length (xor a b) ≡ length a
+xor_length [] b _ = refl
+xor_length (a ∷ rs) [] h = absurd (omega only h)
+xor_length (a ∷ rs) (b ∷ bs) h = omega (xor_length rs bs (omega only h))
+
+-- Xoring with a key stream twice undoes it, rs long rs the key stream is not shorter than the message.
+pub xor_xor : (a b : List ℕ) → length a ≤ length b → xor (xor a b) b ≡ a
+xor_xor [] b _ = refl
+xor_xor (a ∷ rs) [] h = absurd (omega only h)
+xor_xor (a ∷ rs) (b ∷ bs) h =
+    let one : bit_xor (bit_xor a b) b ≡ a = bit_xor_assoc a b b ∙ ap (λ t. bit_xor a t) (bit_xor_self b) ∙ bit_xor-zero a in
+    rw one (ap (λ t. a ∷ t) (xor_xor rs bs (omega only h)))
+
+pub xor_prefix : (a b1 b2 : List ℕ) → length a ≤ length b1 → xor a (b1 ++ b2) ≡ xor a b1
+xor_prefix [] b1 b2 _ = refl
+xor_prefix (a ∷ rs) [] b2 h = absurd (omega only h)
+xor_prefix (a ∷ rs) (b ∷ bs) b2 h = ap (λ t. bit_xor a b ∷ t) (xor_prefix rs bs b2 (omega only h))
+
+pub xor_append : (a1 a2 b1 b2 : List ℕ) → length a1 ≡ length b1 → xor (a1 ++ a2) (b1 ++ b2) ≡ xor a1 b1 ++ xor a2 b2
+xor_append [] a2 [] b2 _ = refl
+xor_append [] a2 (b ∷ bs) b2 e = absurd (omega only e)
+xor_append (a ∷ rs) a2 [] b2 e = absurd (omega only e)
+xor_append (a ∷ rs) a2 (b ∷ bs) b2 e = ap (λ t. bit_xor a b ∷ t) (xor_append rs a2 bs b2 (omega only e))
+
+-- The key stream of the first j blocks.
+abbrev pub keystream : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) → ℕ → List ℕ
+keystream key counter nonce zero = []
+keystream key counter nonce (suc j) = keystream key counter nonce j ++ block key (counter + j) nonce
+
+pub keystream_length : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) (j : ℕ) → length (keystream key counter nonce j) ≡ 64 * j
+keystream_length key counter nonce zero = refl
+keystream_length key counter nonce (suc j) =
+    omega only (length-append (keystream key counter nonce j) (block key (counter + j) nonce),
+        keystream_length key counter nonce j, block_length key (counter + j) nonce)
+
+-- The first j blocks of `encrypt` are the first 64j bytes of the message xored with the key stream.
+pub encrypt_blocks-is : (key : List ℕ) (counter : ℕ) (nonce x : List ℕ) (j : ℕ)
+    → encrypt_blocks key counter nonce x j ≡ xor (take (64 * j) x) (keystream key counter nonce j)
+encrypt_blocks-is key counter nonce x zero = sym (xor_nil (take (64 * 0) x))
+encrypt_blocks-is key counter nonce x (suc j) =
+    let ih = encrypt_blocks-is key counter nonce x j in
+    let ks : List ℕ = block key (counter + j) nonce in
+    let KS : List ℕ = keystream key counter nonce j in
+    let kl : length KS ≡ 64 * j = keystream_length key counter nonce j in
+    let s1 : suc j ≡ j + 1 = omega in
+    let e : 64 * suc j ≡ 64 * j + 64 = rw s1 omega in
+    elim (dec_le (64 * j) (length x)) [
+      | yes h ↦
+          let a1 : length (take (64 * j) x) ≡ 64 * j = length-take_of_le (64 * j) x h in
+          let t : take (64 * suc j) x ≡ take (64 * j) x ++ take 64 (drop (64 * j) x) = rw e (take-add (64 * j) 64 x) in
+          rw t (ap (λ l. l ++ xor (take 64 (drop (64 * j) x)) ks) ih
+                ∙ sym (xor_append (take (64 * j) x) (take 64 (drop (64 * j) x)) KS ks (omega only (a1, kl))))
+      | no h ↦
+          let tx : take (64 * j) x ≡ x = take_of_length-le x (omega only h) in
+          let tx2 : take (64 * suc j) x ≡ x = take_of_length-le x (omega only (h, e)) in
+          let dx : drop (64 * j) x ≡ [] = drop_of_length-le x (omega only h) in
+          let z : take 64 (drop (64 * j) x) ≡ [] = rw dx (take-nil 64) in
+          let ih2 : encrypt_blocks key counter nonce x j ≡ xor x KS = rw tx at ih in
+          rw (z, tx2) (ap (λ l. l ++ xor [] ks) ih2 ∙ app_nil (xor x KS)
+                ∙ sym (xor_prefix x KS ks (omega only (h, kl))))
+    ]
+
+pub encrypt_is : (key : List ℕ) (counter : ℕ) (nonce x : List ℕ)
+    → encrypt key counter nonce x ≡ xor x (keystream key counter nonce ((length x + 63) / 64))
+encrypt_is key counter nonce x =
+    let big : length x ≤ 64 * ((length x + 63) / 64) = omega in
+    let h = encrypt_blocks-is key counter nonce x ((length x + 63) / 64) in
+    let h2 = rw (take_of_length-le x big) at h in
+    h2
+
+-- Encrypting keeps the length.
+pub encrypt_length : (key : List ℕ) (counter : ℕ) (nonce x : List ℕ) → length (encrypt key counter nonce x) ≡ length x
+encrypt_length key counter nonce x =
+    let big : length x ≤ 64 * ((length x + 63) / 64) = omega in
+    let kl = keystream_length key counter nonce ((length x + 63) / 64) in
+    ap length (encrypt_is key counter nonce x) ∙ xor_length x _ (omega only (big, kl))
+
+-- Encrypting twice with the same key, counter and nonce gives the message back.
+pub encrypt_twice : (key : List ℕ) (counter : ℕ) (nonce x : List ℕ) → encrypt key counter nonce (encrypt key counter nonce x) ≡ x
+encrypt_twice key counter nonce x =
+    let big : length x ≤ 64 * ((length x + 63) / 64) = omega in
+    let kl = keystream_length key counter nonce ((length x + 63) / 64) in
+    let ly : length (encrypt key counter nonce x) ≡ length x = encrypt_length key counter nonce x in
+    let e2 = encrypt_is key counter nonce (encrypt key counter nonce x) in
+    let e3 = e2 ∙ ap (λ k. xor (encrypt key counter nonce x) k)
+        (ap (λ m. keystream key counter nonce ((m + 63) / 64)) ly) in
+    e3 ∙ ap (λ t. xor t (keystream key counter nonce ((length x + 63) / 64))) (encrypt_is key counter nonce x)
+       ∙ xor_xor x _ (omega only (big, kl))
 
 -- ---- RFC 8439's test vectors, the inputs and outputs as the RFC prints them. AnTT checks each by computing both sides.
 

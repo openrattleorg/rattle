@@ -1,29 +1,36 @@
 -- Modified by Anthropic, 2026-12-14
 
--- What an `Rc<T>` means, and what the weak pointers to it do. Its model is its value's, and its block is
--- like an `Arc`'s. Both counts lie in one of this thread's cells.
+-- What an `Rc<T, A>` means, and what the weak pointers to it do. Its model is its value's, and its block
+-- is laid out as an `Arc`'s. Both counts lie in one of this thread's cells.
+--
+-- The last pointer frees the block with its own handle, whichever pointer that is. So the cell names the
+-- block's origin, and each pointer has a handle that stands for the same one.
 
 mod Rc {𝓁} where
 from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.alloc.specs.Heap use Rest, the_heap
 from Rattle.core.specs.Cells.Counting {𝓁} use fcounted, fpiece
+from Rattle.core.specs.Unsafe.Allocator.Kept {𝓁} use fkept
+from Rattle.core.specs.Unsafe.Allocator.Receipt use Heap, may_free
+from Rattle.core.specs.Unsafe.Allocator.Trait use
+    Members, heap_from, heap_of, life_of, place_at, value_in as fvalue_in
+from Rattle.core.specs.Unsafe.Memory use bytes_at, size_of
 from Rattle.std.specs.Owners.Arc {𝓁} use
-    Address, FirstAddress, arc_to, frest, funique, inner_type, observers_in, owners_in,
-    unless_empty, value_in
-from Rattle.std.specs.Owners.SharedObject {𝓁} use Form, FirstWords, Holding, Inside, fhidden, wide
+    Address, inner_type, observers_in, owners_in, unless_empty, value_in
+from Rattle.std.specs.Owners.Handles {𝓁} use handle_to, pointer_meaning
+from Rattle.std.specs.Owners.SharedObject {𝓁} use FirstWords, Form, Holding, Inside, fhidden, wide
 from RattleAssertions.Shares use Share, whole
 from RattleLanguage.Types use Concrete, Declarations
-from RattleLanguage.Value use Pointer
-from RattleOwnership.Atom {𝓁} use has_room, is_atom_alive
-from RattleOwnership.Builtin {𝓁} use freadable
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleOwnership.Atom {𝓁} use has_remainder, has_room, is_atom_alive
 from RattleOwnership.Formula {𝓁} use
-    Definition, Formula, fatom, fbelow, fdead, feither, fhere, fincluded, flender, fpoints, fshared,
-    fsome_name, ftrue, ◌⋆◌
+    Definition, Formula, fatom, fbelow, fborrow, fdead, feither, fhere, fincluded, flender, fpoints,
+    fshared, fsome_name, ftrue, ◌⋆◌
 from RattleOwnership.Formula.Binders use fsome
-from RattleOwnership.Formula.Forms {𝓁} use flent_place
-from RattleOwnership.Lifetime use Lifetime
-from RattleOwnership.Model use Model
+from RattleOwnership.Lifetime use Lifetime, meet
+from RattleOwnership.Model use Model, nil
 from RattleOwnership.Name {𝓁} use Name, concrete_of
-from RattleOwnership.Values use IsPlace, a_usize, usize_type
+from RattleOwnership.Values use IsPlace, a_usize, type_align, type_size, usize_type
 from RattleSpecs.Ambient {𝓁} use fkey
 from RattleSpecs.Threads {𝓁} use fthread_cell
 from std.Bool use Bool, cond
@@ -38,6 +45,18 @@ pub record Sharing : Type 0 where
   pub owners : ℕ
   pub observers : ℕ
   pub permit : ℕ
+
+-- Whose a block is, and what that allocator keeps with it.
+pub record Origin : Type (𝓁 + 1) where
+  pub heap : Heap
+  pub Extra : Name
+
+abbrev pub origin_of : Members {𝓁} → (handle : Model) → Origin
+origin_of X a = record { heap = heap_of X a; Extra = X.Extra }
+
+-- That of each block of `Global`'s.
+abbrev pub global_origin : Origin
+global_origin = record { heap = heap_from the_heap; Extra = Rest }
 
 abbrev pub flasts : (atom : ℕ) → Share → Formula
 flasts a r = fatom (is_atom_alive a λ _. r)
@@ -59,12 +78,41 @@ fgone s = fdead [ s.value_atom ] ⋆ fdead [ s.block_atom ] ⋆ fpermit s
 abbrev pub its_atom : (is_owner : Bool) → Sharing → ℕ
 its_atom is_owner s = cond is_owner s.value_atom s.block_atom
 
+-- The value is shared until the last owner goes, and no longer than its bytes are lent.
+abbrev pub value_life : Origin → Sharing → Lifetime
+value_life o s = meet [ s.value_atom ] o.heap.life
+
 mod _ ⦃D : Declarations⦄ (c : Concrete) where
+  -- The block is lent by its heap, in two parts. This is the one round the value.
+  abbrev pub fshell : Pointer → Formula
+  fshell p =
+      fatom (has_room usize_type (owners_in c p))
+      ⋆ fatom (has_room usize_type (observers_in c p))
+      ⋆ fatom (has_remainder (inner_type c) whole p 0)
+
+  abbrev pub fwords : Pointer → (owners observers : ℕ) → Formula
+  fwords p a b =
+      fpoints usize_type whole (owners_in c p) (a_usize a)
+      ⋆ fpoints usize_type whole (observers_in c p) (a_usize b)
+      ⋆ fatom (has_remainder (inner_type c) whole p 0)
+
+mod _ ⦃D : Declarations⦄ (c : Concrete) (o : Origin) where
+  abbrev pub fkept_words : Pointer → (owners observers : ℕ) → Formula
+  fkept_words p a b = fkept o.heap.life (λ _. fwords c p a b) (fshell c p) nil
+
+  abbrev pub fkept_value : Name → Model → Pointer → Formula
+  fkept_value T m p =
+      fkept o.heap.life (place_at T (value_in c p)) (bytes_at (value_in c p) (size_of T)) m
+
+  -- The right to give the block back.
+  abbrev pub fright : Pointer → Formula
+  fright p = may_free o.Extra o.heap p (type_size (inner_type c)) (type_align (inner_type c))
+
   abbrev pub ffor_owner : Name → Model → Pointer → Sharing → Formula
-  ffor_owner T m p s = flender 0 [ s.value_atom ] (flent_place T whole m (value_in c p)) ⋆ fpermit s
+  ffor_owner T m p s = flender 0 [ s.value_atom ] (fkept_value T m p) ⋆ fpermit s
 
   abbrev pub fvacated : Pointer → Sharing → Formula
-  fvacated p s = fatom (has_room c (value_in c p)) ⋆ fpermit s
+  fvacated p s = fborrow o.heap.life (bytes_at (value_in c p) (type_size c)) ⋆ fpermit s
 
   -- The owners together count as one observer. The last gets that piece when the value has gone.
   abbrev pub fwith_owners : Name → Model → Pointer → Sharing → (count : ℕ) → Formula
@@ -74,106 +122,150 @@ mod _ ⦃D : Declarations⦄ (c : Concrete) where
 
   abbrev pub fbalance : Name → Model → Pointer → Sharing → (owners observers : ℕ) → Formula
   fbalance T m p s owners observers =
-      fwith_owners T m p s owners ⋆ fcounted (flasts s.block_atom) s.observers observers ⋆ frest c p
+      fwith_owners T m p s owners ⋆ fcounted (flasts s.block_atom) s.observers observers ⋆ fright p
 
   abbrev pub fcounts : Name → Model → Pointer → Sharing → Formula
   fcounts T m p s =
-      feither
-        (fsome (ℕ × ℕ) λ n.
-          fpoints usize_type whole (owners_in c p) (a_usize n.0)
-          ⋆ fpoints usize_type whole (observers_in c p) (a_usize n.1)
-          ⋆ fbalance T m p s n.0 n.1)
-        (fgone s)
+      feither (fsome (ℕ × ℕ) λ n. fkept_words p n.0 n.1 ⋆ fbalance T m p s n.0 n.1) (fgone s)
+
+  -- ---- What a pointer has, if its handle can be used during ν
+
+  -- Nobody has had a `&` to the value since the block was made, or found to have one pointer.
+  abbrev pub funique : Lifetime → Name → Model → Pointer → Formula
+  funique ν T m p =
+      fincluded ν o.heap.life
+      ⋆ fvalue_in o.heap.life T (value_in c p) m
+      ⋆ fkept_words p 1 1
+      ⋆ fright p
 
   -- The value comes back at the type that it was shared with, which may be a subtype of T.
-  abbrev pub fhandle : Name → Model → Pointer → Sharing → Formula
-  fhandle T m p s =
+  abbrev pub fhandle : Lifetime → Name → Model → Pointer → Sharing → Formula
+  fhandle ν T m p s =
       (fsome_name (λ _. Unit {0})
         λ z. fbelow z.0 T ⋆ fhere λ home. fthread_cell home 0 (fcounts z.0 m p s))
-      ⋆ fshared T [ s.value_atom ] m (value_in c p)
+      ⋆ fshared T (value_life o s) m (value_in c p)
+      ⋆ fincluded ν o.heap.life
 
-  abbrev pub fone_owner : Name → Model → Pointer → Formula
-  fone_owner T m p = fsome Sharing λ s. fhandle T m p s ⋆ fowning s
+  abbrev pub fone_owner : Lifetime → Name → Model → Pointer → Formula
+  fone_owner ν T m p = fsome Sharing λ s. fhandle ν T m p s ⋆ fowning s
 
-  abbrev pub fone_observer : Name → Pointer → Formula
-  fone_observer T p = fsome (Model × Sharing) λ (m, s). fhandle T m p s ⋆ fobserving s
+  abbrev pub fan_owner : Lifetime → Name → Model → Pointer → Formula
+  fan_owner ν T m p = feither (funique ν T m p) (fone_owner ν T m p)
+
+  abbrev pub fone_observer : Lifetime → Name → Pointer → Formula
+  fone_observer ν T p = fsome (Model × Sharing) λ (m, s). fhandle ν T m p s ⋆ fobserving s
 
   -- An owner or an observer lasts for κ.
-  abbrev pub fview : Name → Lifetime → Pointer → Formula
-  fview T κ p =
+  abbrev pub fview : Lifetime → Name → Lifetime → Pointer → Formula
+  fview ν T κ p =
       fsome (Model × Sharing × Bool)
-        λ (m, s, is_owner). fhandle T m p s ⋆ fincluded κ [ its_atom is_owner s ]
+        λ (m, s, is_owner). fhandle ν T m p s ⋆ fincluded κ [ its_atom is_owner s ]
 
-  abbrev pub meaning : (Self : Concrete) (T : Name) → Definition
-  meaning Self T = record {
-    owned = λ m v. fsome (Address c Self v) λ z. feither (funique c T m z.0) (fone_owner T m z.0);
-    lent = λ κ m l. fsome ((p : Pointer) × Sharing × IsPlace (inner_type c) p) λ (p, s, _).
-        freadable Self κ l (arc_to Self p) ⋆ fhandle T m p s ⋆ fincluded κ [ s.value_atom ];
-    pinned = none;
-  }
+-- ---- The pointers themselves. Each has a handle beside its address.
 
-  abbrev pub observer_meaning : (Self : Concrete) (T : Name) → Definition
-  observer_meaning Self T = record {
-    owned = λ _ v. fsome (Address c Self v) λ z. fone_observer T z.0;
-    lent = λ κ _ l.
-        fsome ((p : Pointer) × IsPlace (inner_type c) p)
-          λ (p, _). freadable Self κ l (arc_to Self p) ⋆ fview T κ p;
-    pinned = none;
-  }
+mod _ ⦃D : Declarations⦄ (X : Members {𝓁}) (T A : Name) where
+  abbrev pub owner_in : (handle value : Model) → Pointer → Formula
+  owner_in a m p =
+      let c = concrete_of T in
+      fsome (IsPlace (inner_type c) p) λ _. fan_owner c (origin_of X a) (life_of A) T m p
 
-  abbrev pub fweak : (T : Name) → Pointer → Formula
-  fweak T p = unless_empty c p (fone_observer T p)
+  abbrev pub lent_owner : (handle : Model) → Lifetime → (value : Model) → Pointer → Formula
+  lent_owner a κ m p =
+      let c = concrete_of T in
+      fsome (IsPlace (inner_type c) p × Sharing)
+        λ (_, s). fhandle c (origin_of X a) (life_of A) T m p s ⋆ fincluded κ [ s.value_atom ]
 
-  abbrev pub weak_meaning : (Self : Concrete) (T : Name) → Definition
-  weak_meaning Self T = record {
-    owned = λ _ v. fsome ((p : Pointer) × (arc_to Self p ≡ v)) λ z. fweak T z.0;
-    lent = λ κ _ l.
-        fsome Pointer λ p. freadable Self κ l (arc_to Self p) ⋆ unless_empty c p (fview T κ p);
-    pinned = none;
-  }
+  abbrev pub weak_in : (handle value : Model) → Pointer → Formula
+  weak_in a _ p =
+      let c = concrete_of T in
+      unless_empty c p (fone_observer c (origin_of X a) (life_of A) T p)
 
-  abbrev pub counts_meaning : (Self : Concrete) (T : Name) → Lifetime → Definition
-  counts_meaning Self T κ = record {
-    owned = λ _ v. fsome (FirstAddress c Self v) λ z. fview T κ z.0;
+  abbrev pub lent_weak : (handle : Model) → Lifetime → (value : Model) → Pointer → Formula
+  lent_weak a κ _ p =
+      let c = concrete_of T in
+      unless_empty c p (fview c (origin_of X a) (life_of A) T κ p)
+
+  -- It borrows the handle of the pointer that lends it.
+  abbrev pub CountsParts : (Self : Concrete) → Value → Type 0
+  CountsParts Self v =
+      (p : Pointer) × IsPlace (inner_type (concrete_of T)) p × Model × (handle : Pointer)
+      × (handle_to Self p (ptr handle) ≡ v)
+
+  abbrev pub counts_meaning : (Self : Concrete) → Lifetime → Definition
+  counts_meaning Self κ = record {
+    owned = λ _ v. fsome (CountsParts Self v) λ z.
+        fshared A κ z.2 z.3 ⋆ fview (concrete_of T) (origin_of X z.2) (life_of A) T κ z.0;
     lent = λ _ _ _. ftrue;
     pinned = none;
   }
 
+-- An observer of a block of `Global`'s, which needs no handle.
+abbrev pub observer_meaning : ⦃D : Declarations⦄ → (c Self : Concrete) (T : Name) → Definition
+observer_meaning c Self T = record {
+  owned = λ _ v. fsome (Address c Self v) λ z. fone_observer c global_origin [] T z.0;
+  lent = λ _ _ _. ftrue;
+  pinned = none;
+}
+
 mod _ ⦃D : Declarations⦄ where
-  abbrev pub definition : (Self : Concrete) (T : Name) → Definition
-  definition Self T = meaning (concrete_of T) Self T
+  abbrev pub definition : (Self : Concrete) (heap : Model → Model) (Extra T A : Name) → Definition
+  definition Self heap Extra T A =
+      let X : Members {𝓁} = record { heap = heap; Extra = Extra } in
+      pointer_meaning Self A (owner_in X T A) (lent_owner X T A)
+
+  abbrev pub weak_definition :
+      (Self : Concrete) (heap : Model → Model) (Extra T A : Name) → Definition
+  weak_definition Self heap Extra T A =
+      let X : Members {𝓁} = record { heap = heap; Extra = Extra } in
+      pointer_meaning Self A (weak_in X T A) (lent_weak X T A)
+
+  abbrev pub counts_definition :
+      (Self : Concrete) (heap : Model → Model) (Extra T A : Name) → Lifetime → Definition
+  counts_definition Self heap Extra T A =
+      counts_meaning (record { heap = heap; Extra = Extra }) T A Self
 
   abbrev pub observer_definition : (Self : Concrete) (T : Name) → Definition
   observer_definition Self T = observer_meaning (concrete_of T) Self T
 
-  abbrev pub weak_definition : (Self : Concrete) (T : Name) → Definition
-  weak_definition Self T = weak_meaning (concrete_of T) Self T
+  -- An observer at p, for whoever has this handle.
+  abbrev pub observer_at :
+      (heap : Model → Model) (Extra T A : Name) (handle : Model) → Pointer → Formula
+  observer_at heap Extra T A a p =
+      fsome (IsPlace (inner_type (concrete_of T)) p) λ _.
+        fone_observer (concrete_of T) (origin_of (record { heap = heap; Extra = Extra }) a)
+          (life_of A) T p
 
-  abbrev pub counts_definition : (Self : Concrete) (T : Name) → Lifetime → Definition
-  counts_definition Self T = counts_meaning (concrete_of T) Self T
+  -- An owner in a block of `Global`'s, whose value is at this address.
+  abbrev pub raw_owner : (T : Name) (value : Pointer) → Model → Formula
+  raw_owner T value m =
+      let c = concrete_of T in
+      fsome ((p : Pointer) × IsPlace (inner_type c) p × (value_in c p ≡ value))
+        λ z. fan_owner c global_origin [] T m z.0
 
 -- ---- An `Rc<dyn ..>` is an `Rc` of some type, with that type's table. Its weak pointers are alike.
+-- Their blocks are `Global`'s.
 
 mod _ ⦃D : Declarations⦄ where
   abbrev pub an_owner : Holding
   an_owner shown T p =
-      fsome (Inside shown) λ (m, _). feither (funique (concrete_of T) T m p) (fone_owner (concrete_of T) T m p)
+      fsome (Inside shown) λ (m, _). fan_owner (concrete_of T) global_origin [] T m p
 
   abbrev pub a_lent_owner : Lifetime → Holding
   a_lent_owner κ shown T p =
       fsome (Inside shown × Sharing)
-        λ ((m, _), s). fhandle (concrete_of T) T m p s ⋆ fincluded κ [ s.value_atom ]
+        λ ((m, _), s).
+          fhandle (concrete_of T) global_origin [] T m p s ⋆ fincluded κ [ s.value_atom ]
 
   abbrev pub an_observer : Holding
-  an_observer _ T = fone_observer (concrete_of T) T
+  an_observer _ T = fone_observer (concrete_of T) global_origin [] T
 
   abbrev pub a_view : Lifetime → Holding
-  a_view κ _ T = fview (concrete_of T) T κ
+  a_view κ _ T = fview (concrete_of T) global_origin [] T κ
 
   abbrev pub a_view_inside : Lifetime → Holding
   a_view_inside κ shown T p =
       fsome (Inside shown × Sharing × Bool) λ ((m, _), s, is_owner).
-        fhandle (concrete_of T) T m p s ⋆ fincluded κ [ its_atom is_owner s ]
+        fhandle (concrete_of T) global_origin [] T m p s ⋆ fincluded κ [ its_atom is_owner s ]
 
   abbrev pub hidden_owner : (Self : Concrete) (K : Form) → Definition
   hidden_owner = wide an_owner a_lent_owner

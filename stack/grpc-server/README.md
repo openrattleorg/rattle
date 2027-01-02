@@ -21,8 +21,8 @@ Register all unary methods in one `Service` per router. `onto` selects gRPC medi
 | A gRPC error | HTTP 200 with the status in the ending head. A handler's status text is preserved |
 | Wrong HTTP method or media type on a registered path | HTTP 405 or 415 |
 | A gRPC POST over HTTP/1.1 | HTTP 505 with text that says HTTP/2 is required |
-| No message, a partial message or extra bytes after one message | `Internal` |
-| Compression | `Unimplemented` |
+| No message, a second message or compression | `Unimplemented` |
+| A message that is cut off, or other bytes after it | `Internal` |
 | A gRPC message over `message_limit` | `ResourceExhausted` |
 | An HTTP request body over 1 MiB, including the five-byte gRPC prefix | The HTTP server answers 413 before dispatch. A gRPC client maps that answer to `Unknown` |
 
@@ -30,9 +30,4 @@ The default gRPC limit is 4 MiB. With the server's body limit, at most 1 MiB min
 
 `Incoming::time_left` includes the time since the server received the request head. A call whose deadline passes while its handler runs gets `DeadlineExceeded`. The handler may keep running and its late result is discarded. Each service allows 64 timed handlers still running and answers excess timed calls with `Unavailable`. A handler without a deadline runs on the connection's thread. The HTTP server also applies its own request read timeout.
 
-With panic unwinding enabled, a handler panic returns `Unknown` with empty status text and the connection continues. The default Rattle build aborts on panic. To exercise recovery, build a second standard-library package in unwind mode and run the crate's tests with that package.
-
-```sh
-STACK_RATTLE_PANIC=unwind stack/rattle-std.sh "$COMPILER" "$RATTLE_SOURCES" "$UNWIND_PACKAGE"
-STACK_RATTLE_PANIC=unwind stack/rattle.sh "$UNWIND_PACKAGE" grpc-server
-```
+In a program built with `--panic unwind`, a handler's panic gives `Unknown` with no text, and the connection goes on. By default [a panic aborts](../../rattle/docs/REFERENCE.md#a-panic-aborts) and ends the program, so a handler must return an error, not panic.

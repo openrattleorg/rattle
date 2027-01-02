@@ -18,7 +18,7 @@ class Links(unittest.TestCase):
         self.assertEqual(bad("[a](CONTRIBUTING.yaml) [b](rattle/docs/THREAT_MODEL.md#the-machine) [c](/README.md)"), [])
 
     def test_an_anchor_that_is_no_heading_is_broken(self):
-        self.assertEqual(bad("[a](rattle/docs/THREAT_MODEL.md#no-such-heading) [b](README.md#open-questions)"),
+        self.assertEqual(bad("[a](rattle/docs/THREAT_MODEL.md#no-such-heading) [b](docs/ABOUT.md#open-questions)"),
                          ["rattle/docs/THREAT_MODEL.md#no-such-heading"])
 
     def test_anchors_are_named_as_github_names_them(self):

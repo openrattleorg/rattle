@@ -1,0 +1,90 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! Kafka protocol codecs without I/O.
+
+use std::fmt;
+
+mod api_versions;
+mod fetch;
+mod frame;
+mod list_offsets;
+mod metadata;
+mod produce;
+pub mod messages;
+pub mod records;
+pub mod wire;
+#[cfg(test)]
+mod tests;
+
+pub use frame::FrameReader;
+
+/// Limits on an incoming frame and on the total decoded entries in a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Frame payload bytes, excluding the four-byte length prefix.
+    pub frame_bytes: usize,
+    /// Array entries, tagged fields, batches, records and record headers.
+    pub elements: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { frame_bytes: 32 * 1024 * 1024, elements: 1_000_000 }
+    }
+}
+
+/// A malformed or unsupported wire value, or a value that cannot be encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Truncated,
+    TrailingBytes,
+    InvalidLength,
+    LengthOverflow,
+    FrameLimit,
+    ElementLimit,
+    VarintOverflow,
+    UnexpectedNull,
+    Utf8,
+    TagOrder,
+    Correlation { expected: i32, actual: i32 },
+    RecordMagic(i8),
+    RecordCrc,
+    RecordOffset,
+    RecordTimestamp,
+    Compression(u8),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Error::Truncated => f.write_str("Kafka input ends inside a field"),
+            Error::TrailingBytes => f.write_str("bytes remain after the Kafka value"),
+            Error::InvalidLength => f.write_str("invalid Kafka length or count"),
+            Error::LengthOverflow => f.write_str("length does not fit the Kafka field"),
+            Error::FrameLimit => f.write_str("Kafka frame exceeds the byte limit"),
+            Error::ElementLimit => f.write_str("Kafka element limit exceeded"),
+            Error::VarintOverflow => f.write_str("Kafka varint exceeds its width"),
+            Error::UnexpectedNull => f.write_str("null in a non-nullable Kafka field"),
+            Error::Utf8 => f.write_str("Kafka string is not UTF-8"),
+            Error::TagOrder => f.write_str("Kafka tags must increase in order"),
+            Error::Correlation { expected, actual } => {
+                write!(f, "Kafka correlation id {actual} does not match {expected}")
+            }
+            Error::RecordMagic(magic) => write!(f, "unsupported Kafka record magic {magic}"),
+            Error::RecordCrc => f.write_str("Kafka record batch CRC-32C mismatch"),
+            Error::RecordOffset => f.write_str("Kafka record offset is outside its range"),
+            Error::RecordTimestamp => f.write_str("Kafka record timestamp is outside its range"),
+            Error::Compression(codec) => match codec {
+                1 => f.write_str("Kafka gzip compression is unsupported"),
+                2 => f.write_str("Kafka snappy compression is unsupported"),
+                3 => f.write_str("Kafka lz4 compression is unsupported"),
+                4 => f.write_str("Kafka zstd compression is unsupported"),
+                _ => write!(f, "unknown Kafka compression codec {codec}"),
+            },
+        }
+    }
+}
+
+impl std::error::Error for Error {}

@@ -17,6 +17,7 @@ pub mod Finish
 from Prim.Native.Nat use bit_and, bit_or, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use Rattle.poly1305.crate.needs as needs
 from Rattle.poly1305.crate.invariants.Limbs use carry_out, pass
+from Rattle.poly1305.crate.proofs.Limbs use product-fits, sum-fits
 from Rattle.poly1305.crate.proofs.Limbs use
     carry-is, carry_out-snoc, freeze-carry, item, mul-is, pass-snoc, value-set4, value-sum
 from Rattle.poly1305.crate.proofs.Message use of_little_endian-is, pad16-none, pad16-short
@@ -39,7 +40,7 @@ from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Option use some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-pub ruleset default_tactic = (auto)
+pub ruleset default_tactic = (auto, product-fits)
 
 -- The four shifts and masks cut t into limbs of 26 bits.
 pub limbs-returns {𝓁} : needs.limbs-returns-goal {𝓁}
@@ -76,6 +77,122 @@ mul-returns known =
         (item R 1 _ (omega lr) known.element-r.is) (item R 2 _ (omega lr) known.element-r-2.is)
         (item R 3 _ (omega lr) known.element-r-3.is) (item R 4 _ (omega lr) known.element-r-4.is))
 
+-- Each limb of the product leaves `carry` room.
+pub mul-returns-clause-small {𝓁} : needs.mul-returns-clause-small-goal {𝓁}
+mul-returns-clause-small known sa low =
+    let A = known.args.a.now in
+    let R = known.args.r.now in
+    let la = known.ranges.a-length in
+    let lr = known.ranges.r-length in
+    let a0 : known.element-a.value < 2 ^ 28 = omega (item A 0 _ (omega la) known.element-a.is, sa.0) in
+    let a1 : known.element-a-2.value < 2 ^ 28 = omega (item A 1 _ (omega la) known.element-a-2.is, sa.1) in
+    let a2 : known.element-a-3.value < 2 ^ 28 = omega (item A 2 _ (omega la) known.element-a-3.is, sa.2) in
+    let a3 : known.element-a-4.value < 2 ^ 28 = omega (item A 3 _ (omega la) known.element-a-4.is, sa.3) in
+    let a4 : known.element-a-5.value < 2 ^ 28 = omega (item A 4 _ (omega la) known.element-a-5.is, sa.4) in
+    let r0 : known.element-r-5.value < 2 ^ 26 = omega (item R 0 _ (omega lr) known.element-r-5.is, low.0) in
+    let r1 : known.element-r.value < 2 ^ 26 = omega (item R 1 _ (omega lr) known.element-r.is, low.1) in
+    let r2 : known.element-r-2.value < 2 ^ 26 = omega (item R 2 _ (omega lr) known.element-r-2.is, low.2) in
+    let r3 : known.element-r-3.value < 2 ^ 26 = omega (item R 3 _ (omega lr) known.element-r-3.is, low.3) in
+    let r4 : known.element-r-4.value < 2 ^ 26 = omega (item R 4 _ (omega lr) known.element-r-4.is, low.4) in
+    let s4 : known.element-s.value < 5 * 2 ^ 26 = omega (some-injective _ _ (sym known.element-s.is), r4) in
+    let s3 : known.element-s-2.value < 5 * 2 ^ 26 = omega (some-injective _ _ (sym known.element-s-2.is), r3) in
+    let s2 : known.element-s-3.value < 5 * 2 ^ 26 = omega (some-injective _ _ (sym known.element-s-3.is), r2) in
+    let s1 : known.element-s-4.value < 5 * 2 ^ 26 = omega (some-injective _ _ (sym known.element-s-4.is), r1) in
+    (sum-fits _ _ _ _ _ _ _ _ _ _ a0 a1 a2 a3 a4 (omega r0) s4 s3 s2 s1,
+      sum-fits _ _ _ _ _ _ _ _ _ _ a0 a1 a2 a3 a4 (omega r1) (omega r0) s4 s3 s2,
+      sum-fits _ _ _ _ _ _ _ _ _ _ a0 a1 a2 a3 a4 (omega r2) (omega r1) (omega r0) s4 s3,
+      sum-fits _ _ _ _ _ _ _ _ _ _ a0 a1 a2 a3 a4 (omega r3) (omega r2) (omega r1) (omega r0) s4,
+      sum-fits _ _ _ _ _ _ _ _ _ _ a0 a1 a2 a3 a4 (omega r4) (omega r3) (omega r2) (omega r1) (omega r0))
+
+-- No sum in `mul` reaches 2^64: twenty more of the fifty products and sums, each from just the limbs in it. The
+-- tactic proves the others by itself.
+pub mul-mul-19-allowed {𝓁} : needs.mul-mul-19-allowed-goal {𝓁}
+mul-mul-19-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a-5.is,
+      known.element-s-2.is, known.element-r-3.is)
+pub mul-add-12-allowed {𝓁} : needs.mul-add-12-allowed-goal {𝓁}
+mul-add-12-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a.is,
+      known.element-r-2.is, known.element-a-2.is, known.element-r.is, known.element-a-3.is, known.element-r-5.is,
+      known.element-a-4.is, known.element-s.is, known.element-a-5.is, known.element-s-2.is, known.element-r-4.is,
+      known.element-r-3.is)
+pub mul-mul-20-allowed {𝓁} : needs.mul-mul-20-allowed-goal {𝓁}
+mul-mul-20-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a.is,
+      known.element-r-3.is)
+pub mul-mul-21-allowed {𝓁} : needs.mul-mul-21-allowed-goal {𝓁}
+mul-mul-21-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a-2.is,
+      known.element-r-2.is)
+pub mul-add-13-allowed {𝓁} : needs.mul-add-13-allowed-goal {𝓁}
+mul-add-13-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a.is,
+      known.element-r-3.is, known.element-a-2.is, known.element-r-2.is)
+pub mul-mul-22-allowed {𝓁} : needs.mul-mul-22-allowed-goal {𝓁}
+mul-mul-22-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a-3.is,
+      known.element-r.is)
+pub mul-add-14-allowed {𝓁} : needs.mul-add-14-allowed-goal {𝓁}
+mul-add-14-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a.is,
+      known.element-r-3.is, known.element-a-2.is, known.element-r-2.is, known.element-a-3.is, known.element-r.is)
+pub mul-mul-23-allowed {𝓁} : needs.mul-mul-23-allowed-goal {𝓁}
+mul-mul-23-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a-4.is,
+      known.element-r-5.is)
+pub mul-add-15-allowed {𝓁} : needs.mul-add-15-allowed-goal {𝓁}
+mul-add-15-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a.is,
+      known.element-r-3.is, known.element-a-2.is, known.element-r-2.is, known.element-a-3.is, known.element-r.is,
+      known.element-a-4.is, known.element-r-5.is)
+pub mul-mul-24-allowed {𝓁} : needs.mul-mul-24-allowed-goal {𝓁}
+mul-mul-24-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a-5.is,
+      known.element-s.is, known.element-r-4.is)
+pub mul-add-16-allowed {𝓁} : needs.mul-add-16-allowed-goal {𝓁}
+mul-add-16-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a.is,
+      known.element-r-3.is, known.element-a-2.is, known.element-r-2.is, known.element-a-3.is, known.element-r.is,
+      known.element-a-4.is, known.element-r-5.is, known.element-a-5.is, known.element-s.is, known.element-r-4.is)
+pub mul-mul-25-allowed {𝓁} : needs.mul-mul-25-allowed-goal {𝓁}
+mul-mul-25-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a.is,
+      known.element-r-4.is)
+pub mul-mul-26-allowed {𝓁} : needs.mul-mul-26-allowed-goal {𝓁}
+mul-mul-26-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a-2.is,
+      known.element-r-3.is)
+pub mul-add-17-allowed {𝓁} : needs.mul-add-17-allowed-goal {𝓁}
+mul-add-17-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a.is,
+      known.element-r-4.is, known.element-a-2.is, known.element-r-3.is)
+pub mul-mul-27-allowed {𝓁} : needs.mul-mul-27-allowed-goal {𝓁}
+mul-mul-27-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a-3.is,
+      known.element-r-2.is)
+pub mul-add-18-allowed {𝓁} : needs.mul-add-18-allowed-goal {𝓁}
+mul-add-18-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a.is,
+      known.element-r-4.is, known.element-a-2.is, known.element-r-3.is, known.element-a-3.is, known.element-r-2.is)
+pub mul-mul-28-allowed {𝓁} : needs.mul-mul-28-allowed-goal {𝓁}
+mul-mul-28-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a-4.is,
+      known.element-r.is)
+pub mul-add-19-allowed {𝓁} : needs.mul-add-19-allowed-goal {𝓁}
+mul-add-19-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a.is,
+      known.element-r-4.is, known.element-a-2.is, known.element-r-3.is, known.element-a-3.is, known.element-r-2.is,
+      known.element-a-4.is, known.element-r.is)
+pub mul-mul-29-allowed {𝓁} : needs.mul-mul-29-allowed-goal {𝓁}
+mul-mul-29-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a-5.is,
+      known.element-r-5.is)
+pub mul-add-20-allowed {𝓁} : needs.mul-add-20-allowed-goal {𝓁}
+mul-add-20-allowed known over fits =
+    grind only (over, fits, product-fits, known.ranges.a-length, known.ranges.r-length, known.element-a.is,
+      known.element-r-4.is, known.element-a-2.is, known.element-r-3.is, known.element-a-3.is, known.element-r-2.is,
+      known.element-a-4.is, known.element-r.is, known.element-a-5.is, known.element-r-5.is)
+
 -- One more limb of the pass: its low 26 bits stay, and the rest goes on as the carry.
 pub carry-loop-limb-preserved {𝓁} : needs.carry-loop-limb-preserved-goal {𝓁}
 carry-loop-limb-preserved known =
@@ -104,7 +221,7 @@ carry-loop-limb-preserved known =
       omega (known.add-limb.passed))
 
 -- After the loop of `carry`: the limbs lent are the pass over the old ones, and the carry is the one out of it.
-carry-ends {𝓁} : (known : needs.carry-known-10 {𝓁})
+carry-ends {𝓁} : (known : needs.carry-known-15 {𝓁})
     → (known.borrow-iter_mut.new ≡ pass 0 known.args.h.old) × (known.loop-limb.c ≡ carry_out 0 known.args.h.old)
 carry-ends known =
     let I = known.iter_mut.result.rest in
@@ -125,7 +242,7 @@ carry-ends known =
       ap (carry_out known.loop-limb.c) (sym ended.0.0) ∙ inv.3 ∙ ap (carry_out 0) Iold)
 
 -- What `carry` ends with, from its old limbs.
-carry-does {𝓁} : (known : needs.carry-known-10 {𝓁})
+carry-does {𝓁} : (known : needs.carry-known-15 {𝓁})
     → let O = known.args.h.old in
       let N = known.args.h.new in
       (value N % P ≡ value O % P) × Carried N × (Carried O → Reduced N)
@@ -305,3 +422,9 @@ impl-Poly1305-pad_to_block-returns known key m holds =
           subst (λ s. Holds key s.r s.s s.h s.buf s.used (m ++ pad16 m)) (sym way.end-self)
             (subst (Holds key S.r S.s S.h S.buf u0) none holds)
     ]
+
+-- A new state has the limbs that `limbs` cuts, below 2^26, and an accumulator of 0.
+pub impl-Poly1305-new-invariant_of-result {𝓁} : needs.impl-Poly1305-new-invariant_of-result-goal {𝓁}
+unfolding replicate
+impl-Poly1305-new-invariant_of-result known =
+    record { fits = (known.limbs.ensures.bounds, (omega, omega, omega, omega, omega), omega) }

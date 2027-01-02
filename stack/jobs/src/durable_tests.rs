@@ -470,9 +470,8 @@ fn a_refused_queue_keeps_no_lock_while_children_start() {
     let dir = tempdir("refused-lock");
     let path = dir.join("queue.log");
     std::fs::write(&path, mark_record(5, 1)).unwrap();
-    let starting = std::sync::atomic::AtomicBool::new(true);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let children = scope.spawn(|| {
             for _ in 0..200 {
                 std::process::Command::new(std::env::current_exe().unwrap())
                     .arg("--list")
@@ -480,10 +479,10 @@ fn a_refused_queue_keeps_no_lock_while_children_start() {
                     .status()
                     .unwrap();
             }
-            starting.store(false, Ordering::Relaxed);
         });
         let mut locked = 0;
-        while starting.load(Ordering::Relaxed) {
+        // (not a flag that the thread sets at its end: it would stay unset after a panic there)
+        while !children.is_finished() {
             match Durable::open(&path) {
                 Err(Error::Corrupt) => {}
                 Err(Error::Locked) => locked += 1,

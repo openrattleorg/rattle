@@ -2,7 +2,7 @@
 // Writes README.md of openrattleorg/stats from a stats.json document: our
 // numbers, and the ranked fork table once every fork has been looked at.
 // It is text, never a picture: a reader can select it, search it and hear
-// it, and a program can read it. Rattle's own README holds a copy of the fork
+// it, and a program can read it. Rattle's docs/STATUS.md holds a copy of the fork
 // table, refilled by .github/scripts/support_matrix.py --forks.
 // Which numbers it shows, their words and their format come from
 // numbers.json. Plain text in, text out: nothing here asks the network.
@@ -77,7 +77,7 @@ export const readme = (doc, numbers) => {
   out.push(
     "## About this repository",
     "",
-    "It holds the numbers [openrattle.org](https://openrattle.org/#forks) shows: [`stats.json`](stats.json) for programs, and this page for people. A GitHub Action rewrites both from the public GitHub API, so an edit made here by hand is overwritten. The code and its tests are reviewed in [openrattleorg/rattle](https://github.com/openrattleorg/rattle/tree/main/tools/site-stats). Apache-2.0.",
+    "It holds the numbers [the status page of openrattle.org](https://en.openrattle.org/status#forks) shows: [`stats.json`](stats.json) for programs, and this page for people. A GitHub Action rewrites both from the public GitHub API, so an edit made here by hand is overwritten. The code and its tests are reviewed in [openrattleorg/rattle](https://github.com/openrattleorg/rattle/tree/main/tools/site-stats). Apache-2.0.",
     "",
   );
   return out.join("\n");

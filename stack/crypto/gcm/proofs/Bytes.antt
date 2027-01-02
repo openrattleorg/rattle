@@ -1,0 +1,41 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `load` and `store` of src/ghash.rt need: the bytes of a block as the numbers of the standard (`be_num`, `be_bytes`) and
+-- as the big-endian numbers of the two eight-byte halves that `from_be_bytes` and `to_be_bytes` work with.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.gcm.specs use be_bytes, be_num, be_num_from
+from native.List use drop, length, length-drop, length-take_of_le, take, take-append-drop, take-append_of_le, take_of_length-le
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- The number of bytes read after a prefix `acc`.
+pub be-from : (acc : ℕ) (l : List ℕ) → be_num_from acc l ≡ acc * 256 ^ length l + of_big_endian l
+be-from acc [] = grind_qf
+be-from acc (b ∷ rest) = be-from (acc * 256 + b) rest ∙ grind_qf
+
+-- Bytes read in two pieces.
+pub be-append : (acc : ℕ) (l m : List ℕ) → be_num_from acc (l ++ m) ≡ be_num_from (be_num_from acc l) m
+be-append acc [] m = refl
+be-append acc (b ∷ rest) m = be-append (acc * 256 + b) rest m
+
+-- Sixteen bytes are two eight-byte numbers.
+pub load-num : (b : List ℕ) → length b ≡ 16
+    → be_num b ≡ of_big_endian (take 8 b) * 2 ^ 64 + of_big_endian (drop 8 b)
+load-num b len =
+    let n8 : length (take 8 b) ≡ 8 = length-take_of_le 8 b (omega) in
+    let d8 : length (drop 8 b) ≡ 8 = length-drop 8 b ∙ grind_qf in
+    ap (be_num_from 0) (sym (take-append-drop 8 b)) ∙ be-append 0 (take 8 b) (drop 8 b)
+      ∙ ap (λ a. be_num_from a (drop 8 b)) (be-from 0 (take 8 b) ∙ grind_qf)
+      ∙ be-from _ (drop 8 b) ∙ ap (λ k. of_big_endian (take 8 b) * 256 ^ k + of_big_endian (drop 8 b)) d8 ∙ grind_qf
+
+
+-- Two eight-byte numbers are sixteen bytes.
+pub store-num : (x y : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → be_bytes 16 (x * 2 ^ 64 + y) ≡ big_endian 8 x ++ big_endian 8 y
+store-num x y hx hy = grind_qf
+
+-- The first eight bytes of a longer list.
+pub take-eight : (u w : List ℕ) → length u ≡ 8 → take 8 (u ++ w) ≡ u
+take-eight u w len = take-append_of_le 8 u w (omega) ∙ take_of_length-le u {i = 8} (omega)

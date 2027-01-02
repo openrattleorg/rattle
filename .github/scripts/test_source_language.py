@@ -147,11 +147,12 @@ class Delta(unittest.TestCase):
 
     def test_every_spelling_of_the_mark_is_counted(self):
         for line in (S.HIDDEN, '#[cfg(all(test, panic = "unwind"))]', '#[cfg(all(unix, panic = "unwind"), )]',
-                     '#[cfg(panic="unwind")]', '#[cfg(all(\n    test,\n    panic = "unwind",\n))]', '#![cfg(panic = "unwind")]'):
+                     '#[cfg(panic="unwind")]', '#[cfg(all(\n    test,\n    panic = "unwind",\n))]', '#![cfg(panic = "unwind")]',
+                     '#[cfg(panic = "abort")]', '#[cfg(all(test, panic = "abort"))]', '#[cfg(not(panic = "unwind"))]'):
             self.assertEqual(S.hidden({"stack/ui/src/tests.rs": f"{line}\nfn a() {{}}\n"}), {"ui": 1}, line)
         two = f"{S.HIDDEN} fn a() {{}} {S.HIDDEN} fn b() {{}}\n"
         self.assertEqual(S.hidden({"stack/ui/src/tests.rs": two}), {"ui": 2})
-        for line in ('#[cfg(not(panic = "unwind"))]', "#[cfg(test)]", '#[cfg(test)]\nconst A: &str = "unwind";'):
+        for line in ('#[cfg(not(panic = "abort"))]', "#[cfg(test)]", '#[cfg(test)]\nconst A: &str = "abort";'):
             self.assertEqual(S.hidden({"stack/ui/src/tests.rs": f"{line}\nfn a() {{}}\n"}), {"ui": 0}, line)
 
     def test_controls_py_and_this_check_find_the_same_marks(self):
@@ -159,12 +160,13 @@ class Delta(unittest.TestCase):
         controls = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(controls)
         # What controls.py looks for. When it changes there, HIDES has to follow.
-        self.assertIn(r"""r'^ *#\[cfg\((?!not)[^\n]*panic = "unwind"[^\n]*\n(?:""", inspect.getsource(controls.Waiting.left_out))
+        self.assertIn(r"""r'^ *#\[cfg\((?:(?!not)[^\n]*panic = "(?:unwind|abort)"|not\(panic = "unwind")[^\n]*\n(?:""", inspect.getsource(controls.Waiting.left_out))
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "ui/src").mkdir(parents=True)
             (Path(folder) / "rattle.sh").write_text(
                 "".join(f"{name}=(\n)\n" for name in ("KNOWN_LIBRARY", "KNOWN_TESTS_DO_NOT_BUILD", "KNOWN_TEST_FAILS")))
-            for line in (S.HIDDEN, '#[cfg(all(test, panic = "unwind"))]', '#[cfg(all(unix, panic = "unwind"))]'):
+            for line in (S.HIDDEN, '#[cfg(all(test, panic = "unwind"))]', '#[cfg(all(unix, panic = "unwind"))]',
+                         '#[cfg(panic = "abort")]', '#[cfg(not(panic = "unwind"))]'):
                 text = f"{line}\n#[test]\nfn a() {{}}\n"
                 (Path(folder) / "ui/src/tests.rs").write_text(text)
                 self.assertEqual(controls.Waiting(folder).left_out("ui"), {"a"}, line)
@@ -195,7 +197,7 @@ class Delta(unittest.TestCase):
             try:
                 os.chdir(folder)
                 texts = {"stack/ui/src/a.rs": S.HIDDEN + "\n", "stack/ui/src/b.rt": '#[cfg(all(test, panic = "unwind"))]\n',
-                         "stack/ui/src/c.rt": "fn c() {}\n"}
+                         "stack/ui/src/c.rt": "fn c() {}\n", "stack/ui/src/d.rt": '#[cfg(panic = "abort")]\n'}
                 for path, text in texts.items():
                     Path(path).parent.mkdir(parents=True, exist_ok=True)
                     Path(path).write_text(text)
@@ -205,7 +207,7 @@ class Delta(unittest.TestCase):
                 files, found = S.tree("HEAD")
             finally:
                 os.chdir(before)
-        self.assertEqual((sorted(files), S.hidden(found)), (sorted(texts), {"ui": 2}))
+        self.assertEqual((sorted(files), S.hidden(found)), (sorted(texts), {"ui": 3}))
 
     def test_a_mark_that_moves_inside_its_crate_is_no_news(self):
         old = S.hidden({"stack/ui/src/tests.rs": S.HIDDEN})

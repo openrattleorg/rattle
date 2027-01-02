@@ -343,7 +343,8 @@ enum OutState {
 ///   are protocol errors.
 /// - After an `ErrorResponse` the machine reads on to `ReadyForQuery`, so
 ///   the connection is in a known state. A fatal error ends at once.
-/// - Notices, notifications and parameter changes are ignored in any state.
+/// - Notices, notifications and parameter changes are ignored in any state;
+///   the connection queues the notifications before they reach the machine.
 /// - The bytes and the rows of the data are limited.
 pub struct CopyOutExchange {
     state: OutState,
@@ -442,7 +443,8 @@ enum InState {
 /// does about it. Pure: no I/O.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CopyInOutcome {
-    /// A notice, a notification or a parameter change: ignore it.
+    /// A notice, a parameter change, or a notification (which the connection
+    /// queues before it reaches the machine): ignore it.
     More,
     /// The server ended the copy with an error. Read on to `ReadyForQuery`;
     /// the connection is usable again unless the error is fatal.
@@ -567,11 +569,11 @@ impl Connection {
         // 0: `ParseComplete` expected, 1: `BindComplete`, 2: the COPY response.
         let mut stage = 0;
         loop {
-            let m = self.wire.read_message(deadline)?;
+            let m = self.next_message(deadline)?;
             match m {
                 Backend::ParseComplete if stage == 0 => stage = 1,
                 Backend::BindComplete if stage == 1 => stage = 2,
-                Backend::Notice(_) | Backend::Notification { .. } | Backend::ParameterStatus { .. } | Backend::NegotiateProtocolVersion => {}
+                Backend::Notice(_) | Backend::ParameterStatus { .. } | Backend::NegotiateProtocolVersion => {}
                 Backend::CopyIn(body) if stage == 2 => {
                     check_text_formats(&body)?;
                     return Ok(());
@@ -590,13 +592,13 @@ impl Connection {
                     // none was sent yet: this is the copy's one.
                     self.wire.write(&SYNC, deadline)?;
                     loop {
-                        let m = self.wire.read_message(deadline)?;
+                        let m = self.next_message(deadline)?;
                         match m {
                             Backend::ReadyForQuery(status) => {
                                 self.tx = status;
                                 break;
                             }
-                            Backend::Notice(_) | Backend::Notification { .. } | Backend::ParameterStatus { .. } | Backend::NegotiateProtocolVersion => {}
+                            Backend::Notice(_) | Backend::ParameterStatus { .. } | Backend::NegotiateProtocolVersion => {}
                             Backend::Error(e2) if e2.is_fatal() => return Err(Error::Server(e2)),
                             _ => return Err(Error::Protocol("a message that does not belong after the error at the start of a COPY")),
                         }
@@ -616,7 +618,7 @@ impl Connection {
         self.wire.write(&bytes, deadline)?;
         let mut exchange = CopyOutExchange::new(Limits { max_rows: self.options.max_rows, max_bytes: self.options.max_result_bytes });
         loop {
-            let m = self.wire.read_message(deadline)?;
+            let m = self.next_message(deadline)?;
             match exchange.on_message(m)? {
                 CopyOutOutcome::More => {}
                 CopyOutOutcome::Fatal(e) => return Err(Error::Server(e)),
@@ -729,7 +731,7 @@ impl CopyIn<'_> {
     }
 
     fn poll_and_handle(&mut self, deadline: Instant) -> Result<(), Error> {
-        let polled = poll(&mut self.conn.wire, deadline)?;
+        let polled = poll(self.conn, deadline)?;
         let mut at = 0;
         while at < polled.len() {
             let m = polled[at].clone();
@@ -761,7 +763,7 @@ impl CopyIn<'_> {
                     rest = tail;
                     first.clone()
                 }
-                None => self.conn.wire.read_message(deadline)?,
+                None => self.conn.next_message(deadline)?,
             };
             match self.exchange.on_message(m)? {
                 CopyInOutcome::More => {}
@@ -778,7 +780,7 @@ impl CopyIn<'_> {
         bytes.extend_from_slice(&SYNC);
         self.conn.wire.write(&bytes, deadline)?;
         loop {
-            let m = self.conn.wire.read_message(deadline)?;
+            let m = self.conn.next_message(deadline)?;
             match self.exchange.on_message(m)? {
                 CopyInOutcome::More => {}
                 CopyInOutcome::Tagged(tag) => {
@@ -801,7 +803,7 @@ impl CopyIn<'_> {
     fn send_fail_and_read(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Error> {
         self.conn.wire.write(&[bytes, SYNC.as_slice()].concat(), deadline)?;
         loop {
-            let m = self.conn.wire.read_message(deadline)?;
+            let m = self.conn.next_message(deadline)?;
             match self.exchange.on_message(m)? {
                 CopyInOutcome::More => {}
                 CopyInOutcome::Aborted => {
@@ -837,14 +839,15 @@ impl Drop for CopyIn<'_> {
 }
 
 /// Reads whatever the server has already sent, without waiting, and returns
-/// the complete messages in it. A partial message stays buffered for the
+/// the complete messages in it; notifications are queued. A partial message stays buffered for the
 /// next blocking read. The read is bounded, so a server that keeps sending
 /// cannot hold the caller or grow the buffer without bound: at most
 /// `POLL_BUDGET` bytes are taken here — the rest stays in the decoder and on
 /// the socket for the next blocking read — and the deadline is checked before
 /// every read.
-fn poll(wire: &mut Wire, deadline: Instant) -> Result<Vec<Backend>, Error> {
+fn poll(conn: &mut Connection, deadline: Instant) -> Result<Vec<Backend>, Error> {
     const POLL_BUDGET: usize = 256 * 1024;
+    let wire = &mut conn.wire;
     wire.set_nonblocking(true).map_err(|e| wire.failed(e))?;
     let read = (|| -> Result<(), Error> {
         let mut chunk = [0u8; 32 * 1024];
@@ -869,8 +872,8 @@ fn poll(wire: &mut Wire, deadline: Instant) -> Result<Vec<Backend>, Error> {
     read?;
     restored?;
     let mut out = Vec::new();
-    while let Some(m) = wire.decoder.next_message()? {
-        out.push(m);
+    while let Some(m) = conn.wire.decoder.next_message()? {
+        out.extend(conn.notifications.keep(m)?);
     }
     Ok(out)
 }

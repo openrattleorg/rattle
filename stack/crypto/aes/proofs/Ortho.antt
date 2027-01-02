@@ -1,0 +1,471 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `ortho` on the planes, bit by bit: bit 8 m + n of word w comes from bit 8 m + w of word n. Each of its three rounds
+-- exchanges one bit of the number of the word with one bit of the place in the byte.
+
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.aes.crate.proofs.Shift use mk_ok, mk-at
+from Rattle.aes.specs use orth, orth1, orth2, orth4, sw_a, sw_b
+from native.Bits use digit_laws, test_bit, test_bit-bit_xor
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub tb-swa : (a b s m i : ℕ) (f : ℕ → Bool) → i < 64 → test_bit m (i - s) ≡ f (i - s)
+    → test_bit (sw_a a b s m) i ≡ cond (leb s i && f (i - s)) (test_bit b (i - s)) (test_bit a i)
+tb-swa a b s m i f hi h = simp digit_laws (grind_qf (h))
+
+pub tb-swb : (a b s m i : ℕ) (f : ℕ → Bool) → i < 64 → test_bit m i ≡ f i
+    → test_bit (sw_b a b s m) i ≡ cond (f i) (test_bit a (s + i)) (test_bit b i)
+tb-swb a b s m i f hi h = simp digit_laws (grind_qf (h))
+
+abbrev pub f1 : ℕ → Bool
+f1 j = eqb (j % 2) 0
+
+pub f1-ok : mk_ok 0x5555555555555555 f1 64 ≡ true
+f1-ok = refl
+
+abbrev pub from_w1 : ℕ → ℕ → ℕ
+from_w1 w j = w - 1 * (w / 1 % 2) + 1 * (j / 1 % 2)
+
+abbrev pub from_j1 : ℕ → ℕ → ℕ
+from_j1 w j = j - 1 * (j / 1 % 2) + 1 * (w / 1 % 2)
+
+pub orth1-0 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth1 q) 0 0) j ≡ test_bit (get_or q (from_w1 0 j) 0) (from_j1 0 j)
+orth1-0 q j hj =
+    let swap = tb-swa (get_or q 0 0) (get_or q 1 0) 1 0x5555555555555555 j f1 hj (mk-at 0x5555555555555555 f1 64 (j - 1) f1-ok (grind_qf only (hj))) in
+    elim (eqb (j / 1 % 2) 1) as (λ c. eqb (j / 1 % 2) 1 ≡ c → test_bit (get_or (orth1 q) 0 0) j ≡ test_bit (get_or q (from_w1 0 j) 0) (from_j1 0 j))
+      [ true ↦ λ e.
+          let on : (leb 1 j && f1 (j - 1)) ≡ true = grind_qf only (e) in
+          let ew : from_w1 0 j ≡ 1 = grind_qf only (e) in
+          let ej : from_j1 0 j ≡ j - 1 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 1 0) (j - 1)) (test_bit (get_or q 0 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 1)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 0 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 1 j && f1 (j - 1)) ≡ false = grind_qf only (e) in
+          let ew : from_w1 0 j ≡ 0 = grind_qf only (e) in
+          let ej : from_j1 0 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 1 0) (j - 1)) (test_bit (get_or q 0 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 0 j) 0) i) (sym ej) ]  refl
+
+pub orth1-1 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth1 q) 1 0) j ≡ test_bit (get_or q (from_w1 1 j) 0) (from_j1 1 j)
+orth1-1 q j hj =
+    let swap = tb-swb (get_or q 0 0) (get_or q 1 0) 1 0x5555555555555555 j f1 hj (mk-at 0x5555555555555555 f1 64 j f1-ok hj) in
+    elim (eqb (j / 1 % 2) 0) as (λ c. eqb (j / 1 % 2) 0 ≡ c → test_bit (get_or (orth1 q) 1 0) j ≡ test_bit (get_or q (from_w1 1 j) 0) (from_j1 1 j))
+      [ true ↦ λ e.
+          let on : f1 j ≡ true = grind_qf only (e) in
+          let ew : from_w1 1 j ≡ 0 = grind_qf only (e) in
+          let ej : from_j1 1 j ≡ 1 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 0 0) (1 + j)) (test_bit (get_or q 1 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (1 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 1 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f1 j ≡ false = grind_qf only (e) in
+          let ew : from_w1 1 j ≡ 1 = grind_qf only (e) in
+          let ej : from_j1 1 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 0 0) (1 + j)) (test_bit (get_or q 1 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 1 j) 0) i) (sym ej) ]  refl
+
+pub orth1-2 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth1 q) 2 0) j ≡ test_bit (get_or q (from_w1 2 j) 0) (from_j1 2 j)
+orth1-2 q j hj =
+    let swap = tb-swa (get_or q 2 0) (get_or q 3 0) 1 0x5555555555555555 j f1 hj (mk-at 0x5555555555555555 f1 64 (j - 1) f1-ok (grind_qf only (hj))) in
+    elim (eqb (j / 1 % 2) 1) as (λ c. eqb (j / 1 % 2) 1 ≡ c → test_bit (get_or (orth1 q) 2 0) j ≡ test_bit (get_or q (from_w1 2 j) 0) (from_j1 2 j))
+      [ true ↦ λ e.
+          let on : (leb 1 j && f1 (j - 1)) ≡ true = grind_qf only (e) in
+          let ew : from_w1 2 j ≡ 3 = grind_qf only (e) in
+          let ej : from_j1 2 j ≡ j - 1 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 3 0) (j - 1)) (test_bit (get_or q 2 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 1)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 2 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 1 j && f1 (j - 1)) ≡ false = grind_qf only (e) in
+          let ew : from_w1 2 j ≡ 2 = grind_qf only (e) in
+          let ej : from_j1 2 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 3 0) (j - 1)) (test_bit (get_or q 2 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 2 j) 0) i) (sym ej) ]  refl
+
+pub orth1-3 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth1 q) 3 0) j ≡ test_bit (get_or q (from_w1 3 j) 0) (from_j1 3 j)
+orth1-3 q j hj =
+    let swap = tb-swb (get_or q 2 0) (get_or q 3 0) 1 0x5555555555555555 j f1 hj (mk-at 0x5555555555555555 f1 64 j f1-ok hj) in
+    elim (eqb (j / 1 % 2) 0) as (λ c. eqb (j / 1 % 2) 0 ≡ c → test_bit (get_or (orth1 q) 3 0) j ≡ test_bit (get_or q (from_w1 3 j) 0) (from_j1 3 j))
+      [ true ↦ λ e.
+          let on : f1 j ≡ true = grind_qf only (e) in
+          let ew : from_w1 3 j ≡ 2 = grind_qf only (e) in
+          let ej : from_j1 3 j ≡ 1 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 2 0) (1 + j)) (test_bit (get_or q 3 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (1 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 3 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f1 j ≡ false = grind_qf only (e) in
+          let ew : from_w1 3 j ≡ 3 = grind_qf only (e) in
+          let ej : from_j1 3 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 2 0) (1 + j)) (test_bit (get_or q 3 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 3 j) 0) i) (sym ej) ]  refl
+
+pub orth1-4 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth1 q) 4 0) j ≡ test_bit (get_or q (from_w1 4 j) 0) (from_j1 4 j)
+orth1-4 q j hj =
+    let swap = tb-swa (get_or q 4 0) (get_or q 5 0) 1 0x5555555555555555 j f1 hj (mk-at 0x5555555555555555 f1 64 (j - 1) f1-ok (grind_qf only (hj))) in
+    elim (eqb (j / 1 % 2) 1) as (λ c. eqb (j / 1 % 2) 1 ≡ c → test_bit (get_or (orth1 q) 4 0) j ≡ test_bit (get_or q (from_w1 4 j) 0) (from_j1 4 j))
+      [ true ↦ λ e.
+          let on : (leb 1 j && f1 (j - 1)) ≡ true = grind_qf only (e) in
+          let ew : from_w1 4 j ≡ 5 = grind_qf only (e) in
+          let ej : from_j1 4 j ≡ j - 1 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 5 0) (j - 1)) (test_bit (get_or q 4 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 1)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 4 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 1 j && f1 (j - 1)) ≡ false = grind_qf only (e) in
+          let ew : from_w1 4 j ≡ 4 = grind_qf only (e) in
+          let ej : from_j1 4 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 5 0) (j - 1)) (test_bit (get_or q 4 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 4 j) 0) i) (sym ej) ]  refl
+
+pub orth1-5 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth1 q) 5 0) j ≡ test_bit (get_or q (from_w1 5 j) 0) (from_j1 5 j)
+orth1-5 q j hj =
+    let swap = tb-swb (get_or q 4 0) (get_or q 5 0) 1 0x5555555555555555 j f1 hj (mk-at 0x5555555555555555 f1 64 j f1-ok hj) in
+    elim (eqb (j / 1 % 2) 0) as (λ c. eqb (j / 1 % 2) 0 ≡ c → test_bit (get_or (orth1 q) 5 0) j ≡ test_bit (get_or q (from_w1 5 j) 0) (from_j1 5 j))
+      [ true ↦ λ e.
+          let on : f1 j ≡ true = grind_qf only (e) in
+          let ew : from_w1 5 j ≡ 4 = grind_qf only (e) in
+          let ej : from_j1 5 j ≡ 1 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 4 0) (1 + j)) (test_bit (get_or q 5 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (1 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 5 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f1 j ≡ false = grind_qf only (e) in
+          let ew : from_w1 5 j ≡ 5 = grind_qf only (e) in
+          let ej : from_j1 5 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 4 0) (1 + j)) (test_bit (get_or q 5 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 5 j) 0) i) (sym ej) ]  refl
+
+pub orth1-6 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth1 q) 6 0) j ≡ test_bit (get_or q (from_w1 6 j) 0) (from_j1 6 j)
+orth1-6 q j hj =
+    let swap = tb-swa (get_or q 6 0) (get_or q 7 0) 1 0x5555555555555555 j f1 hj (mk-at 0x5555555555555555 f1 64 (j - 1) f1-ok (grind_qf only (hj))) in
+    elim (eqb (j / 1 % 2) 1) as (λ c. eqb (j / 1 % 2) 1 ≡ c → test_bit (get_or (orth1 q) 6 0) j ≡ test_bit (get_or q (from_w1 6 j) 0) (from_j1 6 j))
+      [ true ↦ λ e.
+          let on : (leb 1 j && f1 (j - 1)) ≡ true = grind_qf only (e) in
+          let ew : from_w1 6 j ≡ 7 = grind_qf only (e) in
+          let ej : from_j1 6 j ≡ j - 1 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 7 0) (j - 1)) (test_bit (get_or q 6 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 1)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 6 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 1 j && f1 (j - 1)) ≡ false = grind_qf only (e) in
+          let ew : from_w1 6 j ≡ 6 = grind_qf only (e) in
+          let ej : from_j1 6 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 7 0) (j - 1)) (test_bit (get_or q 6 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 6 j) 0) i) (sym ej) ]  refl
+
+pub orth1-7 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth1 q) 7 0) j ≡ test_bit (get_or q (from_w1 7 j) 0) (from_j1 7 j)
+orth1-7 q j hj =
+    let swap = tb-swb (get_or q 6 0) (get_or q 7 0) 1 0x5555555555555555 j f1 hj (mk-at 0x5555555555555555 f1 64 j f1-ok hj) in
+    elim (eqb (j / 1 % 2) 0) as (λ c. eqb (j / 1 % 2) 0 ≡ c → test_bit (get_or (orth1 q) 7 0) j ≡ test_bit (get_or q (from_w1 7 j) 0) (from_j1 7 j))
+      [ true ↦ λ e.
+          let on : f1 j ≡ true = grind_qf only (e) in
+          let ew : from_w1 7 j ≡ 6 = grind_qf only (e) in
+          let ej : from_j1 7 j ≡ 1 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 6 0) (1 + j)) (test_bit (get_or q 7 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (1 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 7 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f1 j ≡ false = grind_qf only (e) in
+          let ew : from_w1 7 j ≡ 7 = grind_qf only (e) in
+          let ej : from_j1 7 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 6 0) (1 + j)) (test_bit (get_or q 7 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w1 7 j) 0) i) (sym ej) ]  refl
+
+pub orth1-bit : (q : List ℕ) (w j : ℕ) → w < 8 → j < 64 → test_bit (get_or (orth1 q) w 0) j ≡ test_bit (get_or q (from_w1 w j) 0) (from_j1 w j)
+orth1-bit q zero j hw hj = orth1-0 q j hj
+orth1-bit q (suc zero) j hw hj = orth1-1 q j hj
+orth1-bit q (suc (suc zero)) j hw hj = orth1-2 q j hj
+orth1-bit q (suc (suc (suc zero))) j hw hj = orth1-3 q j hj
+orth1-bit q (suc (suc (suc (suc zero)))) j hw hj = orth1-4 q j hj
+orth1-bit q (suc (suc (suc (suc (suc zero))))) j hw hj = orth1-5 q j hj
+orth1-bit q (suc (suc (suc (suc (suc (suc zero)))))) j hw hj = orth1-6 q j hj
+orth1-bit q (suc (suc (suc (suc (suc (suc (suc zero))))))) j hw hj = orth1-7 q j hj
+orth1-bit q (suc (suc (suc (suc (suc (suc (suc (suc w)))))))) j hw hj = absurd (grind_qf only (hw))
+
+abbrev pub f2 : ℕ → Bool
+f2 j = ltb (j % 4) 2
+
+pub f2-ok : mk_ok 0x3333333333333333 f2 64 ≡ true
+f2-ok = refl
+
+abbrev pub from_w2 : ℕ → ℕ → ℕ
+from_w2 w j = w - 2 * (w / 2 % 2) + 2 * (j / 2 % 2)
+
+abbrev pub from_j2 : ℕ → ℕ → ℕ
+from_j2 w j = j - 2 * (j / 2 % 2) + 2 * (w / 2 % 2)
+
+pub orth2-0 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth2 q) 0 0) j ≡ test_bit (get_or q (from_w2 0 j) 0) (from_j2 0 j)
+orth2-0 q j hj =
+    let swap = tb-swa (get_or q 0 0) (get_or q 2 0) 2 0x3333333333333333 j f2 hj (mk-at 0x3333333333333333 f2 64 (j - 2) f2-ok (grind_qf only (hj))) in
+    elim (eqb (j / 2 % 2) 1) as (λ c. eqb (j / 2 % 2) 1 ≡ c → test_bit (get_or (orth2 q) 0 0) j ≡ test_bit (get_or q (from_w2 0 j) 0) (from_j2 0 j))
+      [ true ↦ λ e.
+          let on : (leb 2 j && f2 (j - 2)) ≡ true = grind_qf only (e) in
+          let ew : from_w2 0 j ≡ 2 = grind_qf only (e) in
+          let ej : from_j2 0 j ≡ j - 2 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 2 0) (j - 2)) (test_bit (get_or q 0 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 2)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 0 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 2 j && f2 (j - 2)) ≡ false = grind_qf only (e) in
+          let ew : from_w2 0 j ≡ 0 = grind_qf only (e) in
+          let ej : from_j2 0 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 2 0) (j - 2)) (test_bit (get_or q 0 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 0 j) 0) i) (sym ej) ]  refl
+
+pub orth2-1 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth2 q) 1 0) j ≡ test_bit (get_or q (from_w2 1 j) 0) (from_j2 1 j)
+orth2-1 q j hj =
+    let swap = tb-swa (get_or q 1 0) (get_or q 3 0) 2 0x3333333333333333 j f2 hj (mk-at 0x3333333333333333 f2 64 (j - 2) f2-ok (grind_qf only (hj))) in
+    elim (eqb (j / 2 % 2) 1) as (λ c. eqb (j / 2 % 2) 1 ≡ c → test_bit (get_or (orth2 q) 1 0) j ≡ test_bit (get_or q (from_w2 1 j) 0) (from_j2 1 j))
+      [ true ↦ λ e.
+          let on : (leb 2 j && f2 (j - 2)) ≡ true = grind_qf only (e) in
+          let ew : from_w2 1 j ≡ 3 = grind_qf only (e) in
+          let ej : from_j2 1 j ≡ j - 2 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 3 0) (j - 2)) (test_bit (get_or q 1 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 2)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 1 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 2 j && f2 (j - 2)) ≡ false = grind_qf only (e) in
+          let ew : from_w2 1 j ≡ 1 = grind_qf only (e) in
+          let ej : from_j2 1 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 3 0) (j - 2)) (test_bit (get_or q 1 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 1 j) 0) i) (sym ej) ]  refl
+
+pub orth2-2 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth2 q) 2 0) j ≡ test_bit (get_or q (from_w2 2 j) 0) (from_j2 2 j)
+orth2-2 q j hj =
+    let swap = tb-swb (get_or q 0 0) (get_or q 2 0) 2 0x3333333333333333 j f2 hj (mk-at 0x3333333333333333 f2 64 j f2-ok hj) in
+    elim (eqb (j / 2 % 2) 0) as (λ c. eqb (j / 2 % 2) 0 ≡ c → test_bit (get_or (orth2 q) 2 0) j ≡ test_bit (get_or q (from_w2 2 j) 0) (from_j2 2 j))
+      [ true ↦ λ e.
+          let on : f2 j ≡ true = grind_qf only (e) in
+          let ew : from_w2 2 j ≡ 0 = grind_qf only (e) in
+          let ej : from_j2 2 j ≡ 2 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 0 0) (2 + j)) (test_bit (get_or q 2 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (2 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 2 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f2 j ≡ false = grind_qf only (e) in
+          let ew : from_w2 2 j ≡ 2 = grind_qf only (e) in
+          let ej : from_j2 2 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 0 0) (2 + j)) (test_bit (get_or q 2 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 2 j) 0) i) (sym ej) ]  refl
+
+pub orth2-3 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth2 q) 3 0) j ≡ test_bit (get_or q (from_w2 3 j) 0) (from_j2 3 j)
+orth2-3 q j hj =
+    let swap = tb-swb (get_or q 1 0) (get_or q 3 0) 2 0x3333333333333333 j f2 hj (mk-at 0x3333333333333333 f2 64 j f2-ok hj) in
+    elim (eqb (j / 2 % 2) 0) as (λ c. eqb (j / 2 % 2) 0 ≡ c → test_bit (get_or (orth2 q) 3 0) j ≡ test_bit (get_or q (from_w2 3 j) 0) (from_j2 3 j))
+      [ true ↦ λ e.
+          let on : f2 j ≡ true = grind_qf only (e) in
+          let ew : from_w2 3 j ≡ 1 = grind_qf only (e) in
+          let ej : from_j2 3 j ≡ 2 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 1 0) (2 + j)) (test_bit (get_or q 3 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (2 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 3 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f2 j ≡ false = grind_qf only (e) in
+          let ew : from_w2 3 j ≡ 3 = grind_qf only (e) in
+          let ej : from_j2 3 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 1 0) (2 + j)) (test_bit (get_or q 3 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 3 j) 0) i) (sym ej) ]  refl
+
+pub orth2-4 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth2 q) 4 0) j ≡ test_bit (get_or q (from_w2 4 j) 0) (from_j2 4 j)
+orth2-4 q j hj =
+    let swap = tb-swa (get_or q 4 0) (get_or q 6 0) 2 0x3333333333333333 j f2 hj (mk-at 0x3333333333333333 f2 64 (j - 2) f2-ok (grind_qf only (hj))) in
+    elim (eqb (j / 2 % 2) 1) as (λ c. eqb (j / 2 % 2) 1 ≡ c → test_bit (get_or (orth2 q) 4 0) j ≡ test_bit (get_or q (from_w2 4 j) 0) (from_j2 4 j))
+      [ true ↦ λ e.
+          let on : (leb 2 j && f2 (j - 2)) ≡ true = grind_qf only (e) in
+          let ew : from_w2 4 j ≡ 6 = grind_qf only (e) in
+          let ej : from_j2 4 j ≡ j - 2 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 6 0) (j - 2)) (test_bit (get_or q 4 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 2)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 4 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 2 j && f2 (j - 2)) ≡ false = grind_qf only (e) in
+          let ew : from_w2 4 j ≡ 4 = grind_qf only (e) in
+          let ej : from_j2 4 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 6 0) (j - 2)) (test_bit (get_or q 4 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 4 j) 0) i) (sym ej) ]  refl
+
+pub orth2-5 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth2 q) 5 0) j ≡ test_bit (get_or q (from_w2 5 j) 0) (from_j2 5 j)
+orth2-5 q j hj =
+    let swap = tb-swa (get_or q 5 0) (get_or q 7 0) 2 0x3333333333333333 j f2 hj (mk-at 0x3333333333333333 f2 64 (j - 2) f2-ok (grind_qf only (hj))) in
+    elim (eqb (j / 2 % 2) 1) as (λ c. eqb (j / 2 % 2) 1 ≡ c → test_bit (get_or (orth2 q) 5 0) j ≡ test_bit (get_or q (from_w2 5 j) 0) (from_j2 5 j))
+      [ true ↦ λ e.
+          let on : (leb 2 j && f2 (j - 2)) ≡ true = grind_qf only (e) in
+          let ew : from_w2 5 j ≡ 7 = grind_qf only (e) in
+          let ej : from_j2 5 j ≡ j - 2 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 7 0) (j - 2)) (test_bit (get_or q 5 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 2)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 5 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 2 j && f2 (j - 2)) ≡ false = grind_qf only (e) in
+          let ew : from_w2 5 j ≡ 5 = grind_qf only (e) in
+          let ej : from_j2 5 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 7 0) (j - 2)) (test_bit (get_or q 5 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 5 j) 0) i) (sym ej) ]  refl
+
+pub orth2-6 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth2 q) 6 0) j ≡ test_bit (get_or q (from_w2 6 j) 0) (from_j2 6 j)
+orth2-6 q j hj =
+    let swap = tb-swb (get_or q 4 0) (get_or q 6 0) 2 0x3333333333333333 j f2 hj (mk-at 0x3333333333333333 f2 64 j f2-ok hj) in
+    elim (eqb (j / 2 % 2) 0) as (λ c. eqb (j / 2 % 2) 0 ≡ c → test_bit (get_or (orth2 q) 6 0) j ≡ test_bit (get_or q (from_w2 6 j) 0) (from_j2 6 j))
+      [ true ↦ λ e.
+          let on : f2 j ≡ true = grind_qf only (e) in
+          let ew : from_w2 6 j ≡ 4 = grind_qf only (e) in
+          let ej : from_j2 6 j ≡ 2 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 4 0) (2 + j)) (test_bit (get_or q 6 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (2 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 6 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f2 j ≡ false = grind_qf only (e) in
+          let ew : from_w2 6 j ≡ 6 = grind_qf only (e) in
+          let ej : from_j2 6 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 4 0) (2 + j)) (test_bit (get_or q 6 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 6 j) 0) i) (sym ej) ]  refl
+
+pub orth2-7 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth2 q) 7 0) j ≡ test_bit (get_or q (from_w2 7 j) 0) (from_j2 7 j)
+orth2-7 q j hj =
+    let swap = tb-swb (get_or q 5 0) (get_or q 7 0) 2 0x3333333333333333 j f2 hj (mk-at 0x3333333333333333 f2 64 j f2-ok hj) in
+    elim (eqb (j / 2 % 2) 0) as (λ c. eqb (j / 2 % 2) 0 ≡ c → test_bit (get_or (orth2 q) 7 0) j ≡ test_bit (get_or q (from_w2 7 j) 0) (from_j2 7 j))
+      [ true ↦ λ e.
+          let on : f2 j ≡ true = grind_qf only (e) in
+          let ew : from_w2 7 j ≡ 5 = grind_qf only (e) in
+          let ej : from_j2 7 j ≡ 2 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 5 0) (2 + j)) (test_bit (get_or q 7 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (2 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 7 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f2 j ≡ false = grind_qf only (e) in
+          let ew : from_w2 7 j ≡ 7 = grind_qf only (e) in
+          let ej : from_j2 7 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 5 0) (2 + j)) (test_bit (get_or q 7 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w2 7 j) 0) i) (sym ej) ]  refl
+
+pub orth2-bit : (q : List ℕ) (w j : ℕ) → w < 8 → j < 64 → test_bit (get_or (orth2 q) w 0) j ≡ test_bit (get_or q (from_w2 w j) 0) (from_j2 w j)
+orth2-bit q zero j hw hj = orth2-0 q j hj
+orth2-bit q (suc zero) j hw hj = orth2-1 q j hj
+orth2-bit q (suc (suc zero)) j hw hj = orth2-2 q j hj
+orth2-bit q (suc (suc (suc zero))) j hw hj = orth2-3 q j hj
+orth2-bit q (suc (suc (suc (suc zero)))) j hw hj = orth2-4 q j hj
+orth2-bit q (suc (suc (suc (suc (suc zero))))) j hw hj = orth2-5 q j hj
+orth2-bit q (suc (suc (suc (suc (suc (suc zero)))))) j hw hj = orth2-6 q j hj
+orth2-bit q (suc (suc (suc (suc (suc (suc (suc zero))))))) j hw hj = orth2-7 q j hj
+orth2-bit q (suc (suc (suc (suc (suc (suc (suc (suc w)))))))) j hw hj = absurd (grind_qf only (hw))
+
+abbrev pub f4 : ℕ → Bool
+f4 j = ltb (j % 8) 4
+
+pub f4-ok : mk_ok 0x0f0f0f0f0f0f0f0f f4 64 ≡ true
+f4-ok = refl
+
+abbrev pub from_w4 : ℕ → ℕ → ℕ
+from_w4 w j = w - 4 * (w / 4 % 2) + 4 * (j / 4 % 2)
+
+abbrev pub from_j4 : ℕ → ℕ → ℕ
+from_j4 w j = j - 4 * (j / 4 % 2) + 4 * (w / 4 % 2)
+
+pub orth4-0 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth4 q) 0 0) j ≡ test_bit (get_or q (from_w4 0 j) 0) (from_j4 0 j)
+orth4-0 q j hj =
+    let swap = tb-swa (get_or q 0 0) (get_or q 4 0) 4 0x0f0f0f0f0f0f0f0f j f4 hj (mk-at 0x0f0f0f0f0f0f0f0f f4 64 (j - 4) f4-ok (grind_qf only (hj))) in
+    elim (eqb (j / 4 % 2) 1) as (λ c. eqb (j / 4 % 2) 1 ≡ c → test_bit (get_or (orth4 q) 0 0) j ≡ test_bit (get_or q (from_w4 0 j) 0) (from_j4 0 j))
+      [ true ↦ λ e.
+          let on : (leb 4 j && f4 (j - 4)) ≡ true = grind_qf only (e) in
+          let ew : from_w4 0 j ≡ 4 = grind_qf only (e) in
+          let ej : from_j4 0 j ≡ j - 4 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 4 0) (j - 4)) (test_bit (get_or q 0 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 4)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 0 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 4 j && f4 (j - 4)) ≡ false = grind_qf only (e) in
+          let ew : from_w4 0 j ≡ 0 = grind_qf only (e) in
+          let ej : from_j4 0 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 4 0) (j - 4)) (test_bit (get_or q 0 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 0 j) 0) i) (sym ej) ]  refl
+
+pub orth4-1 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth4 q) 1 0) j ≡ test_bit (get_or q (from_w4 1 j) 0) (from_j4 1 j)
+orth4-1 q j hj =
+    let swap = tb-swa (get_or q 1 0) (get_or q 5 0) 4 0x0f0f0f0f0f0f0f0f j f4 hj (mk-at 0x0f0f0f0f0f0f0f0f f4 64 (j - 4) f4-ok (grind_qf only (hj))) in
+    elim (eqb (j / 4 % 2) 1) as (λ c. eqb (j / 4 % 2) 1 ≡ c → test_bit (get_or (orth4 q) 1 0) j ≡ test_bit (get_or q (from_w4 1 j) 0) (from_j4 1 j))
+      [ true ↦ λ e.
+          let on : (leb 4 j && f4 (j - 4)) ≡ true = grind_qf only (e) in
+          let ew : from_w4 1 j ≡ 5 = grind_qf only (e) in
+          let ej : from_j4 1 j ≡ j - 4 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 5 0) (j - 4)) (test_bit (get_or q 1 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 4)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 1 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 4 j && f4 (j - 4)) ≡ false = grind_qf only (e) in
+          let ew : from_w4 1 j ≡ 1 = grind_qf only (e) in
+          let ej : from_j4 1 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 5 0) (j - 4)) (test_bit (get_or q 1 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 1 j) 0) i) (sym ej) ]  refl
+
+pub orth4-2 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth4 q) 2 0) j ≡ test_bit (get_or q (from_w4 2 j) 0) (from_j4 2 j)
+orth4-2 q j hj =
+    let swap = tb-swa (get_or q 2 0) (get_or q 6 0) 4 0x0f0f0f0f0f0f0f0f j f4 hj (mk-at 0x0f0f0f0f0f0f0f0f f4 64 (j - 4) f4-ok (grind_qf only (hj))) in
+    elim (eqb (j / 4 % 2) 1) as (λ c. eqb (j / 4 % 2) 1 ≡ c → test_bit (get_or (orth4 q) 2 0) j ≡ test_bit (get_or q (from_w4 2 j) 0) (from_j4 2 j))
+      [ true ↦ λ e.
+          let on : (leb 4 j && f4 (j - 4)) ≡ true = grind_qf only (e) in
+          let ew : from_w4 2 j ≡ 6 = grind_qf only (e) in
+          let ej : from_j4 2 j ≡ j - 4 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 6 0) (j - 4)) (test_bit (get_or q 2 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 4)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 2 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 4 j && f4 (j - 4)) ≡ false = grind_qf only (e) in
+          let ew : from_w4 2 j ≡ 2 = grind_qf only (e) in
+          let ej : from_j4 2 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 6 0) (j - 4)) (test_bit (get_or q 2 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 2 j) 0) i) (sym ej) ]  refl
+
+pub orth4-3 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth4 q) 3 0) j ≡ test_bit (get_or q (from_w4 3 j) 0) (from_j4 3 j)
+orth4-3 q j hj =
+    let swap = tb-swa (get_or q 3 0) (get_or q 7 0) 4 0x0f0f0f0f0f0f0f0f j f4 hj (mk-at 0x0f0f0f0f0f0f0f0f f4 64 (j - 4) f4-ok (grind_qf only (hj))) in
+    elim (eqb (j / 4 % 2) 1) as (λ c. eqb (j / 4 % 2) 1 ≡ c → test_bit (get_or (orth4 q) 3 0) j ≡ test_bit (get_or q (from_w4 3 j) 0) (from_j4 3 j))
+      [ true ↦ λ e.
+          let on : (leb 4 j && f4 (j - 4)) ≡ true = grind_qf only (e) in
+          let ew : from_w4 3 j ≡ 7 = grind_qf only (e) in
+          let ej : from_j4 3 j ≡ j - 4 = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 7 0) (j - 4)) (test_bit (get_or q 3 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (j - 4)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 3 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : (leb 4 j && f4 (j - 4)) ≡ false = grind_qf only (e) in
+          let ew : from_w4 3 j ≡ 3 = grind_qf only (e) in
+          let ej : from_j4 3 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 7 0) (j - 4)) (test_bit (get_or q 3 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 3 j) 0) i) (sym ej) ]  refl
+
+pub orth4-4 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth4 q) 4 0) j ≡ test_bit (get_or q (from_w4 4 j) 0) (from_j4 4 j)
+orth4-4 q j hj =
+    let swap = tb-swb (get_or q 0 0) (get_or q 4 0) 4 0x0f0f0f0f0f0f0f0f j f4 hj (mk-at 0x0f0f0f0f0f0f0f0f f4 64 j f4-ok hj) in
+    elim (eqb (j / 4 % 2) 0) as (λ c. eqb (j / 4 % 2) 0 ≡ c → test_bit (get_or (orth4 q) 4 0) j ≡ test_bit (get_or q (from_w4 4 j) 0) (from_j4 4 j))
+      [ true ↦ λ e.
+          let on : f4 j ≡ true = grind_qf only (e) in
+          let ew : from_w4 4 j ≡ 0 = grind_qf only (e) in
+          let ej : from_j4 4 j ≡ 4 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 0 0) (4 + j)) (test_bit (get_or q 4 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (4 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 4 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f4 j ≡ false = grind_qf only (e) in
+          let ew : from_w4 4 j ≡ 4 = grind_qf only (e) in
+          let ej : from_j4 4 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 0 0) (4 + j)) (test_bit (get_or q 4 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 4 j) 0) i) (sym ej) ]  refl
+
+pub orth4-5 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth4 q) 5 0) j ≡ test_bit (get_or q (from_w4 5 j) 0) (from_j4 5 j)
+orth4-5 q j hj =
+    let swap = tb-swb (get_or q 1 0) (get_or q 5 0) 4 0x0f0f0f0f0f0f0f0f j f4 hj (mk-at 0x0f0f0f0f0f0f0f0f f4 64 j f4-ok hj) in
+    elim (eqb (j / 4 % 2) 0) as (λ c. eqb (j / 4 % 2) 0 ≡ c → test_bit (get_or (orth4 q) 5 0) j ≡ test_bit (get_or q (from_w4 5 j) 0) (from_j4 5 j))
+      [ true ↦ λ e.
+          let on : f4 j ≡ true = grind_qf only (e) in
+          let ew : from_w4 5 j ≡ 1 = grind_qf only (e) in
+          let ej : from_j4 5 j ≡ 4 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 1 0) (4 + j)) (test_bit (get_or q 5 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (4 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 5 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f4 j ≡ false = grind_qf only (e) in
+          let ew : from_w4 5 j ≡ 5 = grind_qf only (e) in
+          let ej : from_j4 5 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 1 0) (4 + j)) (test_bit (get_or q 5 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 5 j) 0) i) (sym ej) ]  refl
+
+pub orth4-6 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth4 q) 6 0) j ≡ test_bit (get_or q (from_w4 6 j) 0) (from_j4 6 j)
+orth4-6 q j hj =
+    let swap = tb-swb (get_or q 2 0) (get_or q 6 0) 4 0x0f0f0f0f0f0f0f0f j f4 hj (mk-at 0x0f0f0f0f0f0f0f0f f4 64 j f4-ok hj) in
+    elim (eqb (j / 4 % 2) 0) as (λ c. eqb (j / 4 % 2) 0 ≡ c → test_bit (get_or (orth4 q) 6 0) j ≡ test_bit (get_or q (from_w4 6 j) 0) (from_j4 6 j))
+      [ true ↦ λ e.
+          let on : f4 j ≡ true = grind_qf only (e) in
+          let ew : from_w4 6 j ≡ 2 = grind_qf only (e) in
+          let ej : from_j4 6 j ≡ 4 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 2 0) (4 + j)) (test_bit (get_or q 6 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (4 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 6 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f4 j ≡ false = grind_qf only (e) in
+          let ew : from_w4 6 j ≡ 6 = grind_qf only (e) in
+          let ej : from_j4 6 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 2 0) (4 + j)) (test_bit (get_or q 6 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 6 j) 0) i) (sym ej) ]  refl
+
+pub orth4-7 : (q : List ℕ) (j : ℕ) → j < 64 → test_bit (get_or (orth4 q) 7 0) j ≡ test_bit (get_or q (from_w4 7 j) 0) (from_j4 7 j)
+orth4-7 q j hj =
+    let swap = tb-swb (get_or q 3 0) (get_or q 7 0) 4 0x0f0f0f0f0f0f0f0f j f4 hj (mk-at 0x0f0f0f0f0f0f0f0f f4 64 j f4-ok hj) in
+    elim (eqb (j / 4 % 2) 0) as (λ c. eqb (j / 4 % 2) 0 ≡ c → test_bit (get_or (orth4 q) 7 0) j ≡ test_bit (get_or q (from_w4 7 j) 0) (from_j4 7 j))
+      [ true ↦ λ e.
+          let on : f4 j ≡ true = grind_qf only (e) in
+          let ew : from_w4 7 j ≡ 3 = grind_qf only (e) in
+          let ej : from_j4 7 j ≡ 4 + j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 3 0) (4 + j)) (test_bit (get_or q 7 0) j)) on ∙ ap (λ n. test_bit (get_or q n 0) (4 + j)) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 7 j) 0) i) (sym ej)
+      | false ↦ λ e.
+          let off : f4 j ≡ false = grind_qf only (e) in
+          let ew : from_w4 7 j ≡ 7 = grind_qf only (e) in
+          let ej : from_j4 7 j ≡ j = grind_qf only (e) in
+          swap ∙ ap (λ c. cond c (test_bit (get_or q 3 0) (4 + j)) (test_bit (get_or q 7 0) j)) off ∙ ap (λ n. test_bit (get_or q n 0) j) (sym ew) ∙ ap (λ i. test_bit (get_or q (from_w4 7 j) 0) i) (sym ej) ]  refl
+
+pub orth4-bit : (q : List ℕ) (w j : ℕ) → w < 8 → j < 64 → test_bit (get_or (orth4 q) w 0) j ≡ test_bit (get_or q (from_w4 w j) 0) (from_j4 w j)
+orth4-bit q zero j hw hj = orth4-0 q j hj
+orth4-bit q (suc zero) j hw hj = orth4-1 q j hj
+orth4-bit q (suc (suc zero)) j hw hj = orth4-2 q j hj
+orth4-bit q (suc (suc (suc zero))) j hw hj = orth4-3 q j hj
+orth4-bit q (suc (suc (suc (suc zero)))) j hw hj = orth4-4 q j hj
+orth4-bit q (suc (suc (suc (suc (suc zero))))) j hw hj = orth4-5 q j hj
+orth4-bit q (suc (suc (suc (suc (suc (suc zero)))))) j hw hj = orth4-6 q j hj
+orth4-bit q (suc (suc (suc (suc (suc (suc (suc zero))))))) j hw hj = orth4-7 q j hj
+orth4-bit q (suc (suc (suc (suc (suc (suc (suc (suc w)))))))) j hw hj = absurd (grind_qf only (hw))
+
+-- The three rounds together: the number of the word and the place in the byte change places.
+pub orth-bit : (q : List ℕ) (w j : ℕ) → w < 8 → j < 64 → test_bit (get_or (orth q) w 0) j ≡ test_bit (get_or q (j % 8) 0) (8 * (j / 8) + w)
+orth-bit q w j hw hj =
+    let w1 : ℕ = from_w4 w j in
+    let j1 : ℕ = from_j4 w j in
+    let hw1 : w1 < 8 = omega (hw) in
+    let hj1 : j1 < 64 = omega (hw, hj) in
+    let w2 : ℕ = from_w2 w1 j1 in
+    let j2 : ℕ = from_j2 w1 j1 in
+    let hw2 : w2 < 8 = omega (hw1) in
+    let hj2 : j2 < 64 = omega (hw1, hj1) in
+    let ew : from_w1 w2 j2 ≡ j % 8 = omega (hw, hj) in
+    let ej : from_j1 w2 j2 ≡ 8 * (j / 8) + w = omega (hw, hj) in
+    orth4-bit (orth2 (orth1 q)) w j hw hj
+    ∙ orth2-bit (orth1 q) w1 j1 hw1 hj1
+    ∙ orth1-bit q w2 j2 hw2 hj2
+    ∙ ap (λ n. test_bit (get_or q n 0) (from_j1 w2 j2)) ew
+    ∙ ap (λ i. test_bit (get_or q (j % 8) 0) i) ej

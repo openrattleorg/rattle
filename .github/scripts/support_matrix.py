@@ -3,14 +3,18 @@
 One source, two readers, the same tables, as real text on both: selectable,
 searchable, translatable and read by screen readers. Both have the same titles,
 columns, rows and order (the owner, 22 Dec 2026: "make sure tables on github and
-website is same!"). The README's tables were drawings until the owner lifted the
-ban on sideways scrolling (31 Dec 2026: "we need github readme to be text, so it
-can be translated and indexed properly").
+website is same!"). On GitHub they stand in docs/STATUS.md and on the site in
+site/status.html: the README and the home page held them until the owner asked
+for both to be as plain as Rust's (2 Jan 2027: "too messy with too many
+checkpoint etc, confusing"). GitHub's tables were drawings until the owner
+lifted the ban on sideways scrolling (31 Dec 2026: "we need github readme to be
+text, so it can be translated and indexed properly").
 
 The page is kept current by itself: the stats job (tools/site-stats) runs this
 with --publish on main about every six minutes, site/live-tables.js puts
 tables.json into the page, and build_site.sh writes the same tables into the
-page it builds. The README and its translations hold the counts of their last
+page it builds. docs/STATUS.md and the translated READMEs, which still hold the
+tables until their new text is translated, have the counts of their last
 refresh: run this with no argument to fill every marked table anew.
 
 No table is folded away behind a click, on either. Each grid is ONE table with
@@ -32,7 +36,7 @@ One more table stands apart, in its own section and block (the owner, 23 Dec
 2026: "a seperate table, dont merge into existing one and cause confusion"): how
 much of the checklist Anthropic's Rattle had, by each row's origin, next to ours.
 
-Usage: support_matrix.py                       fill the tables of the README and its translations
+Usage: support_matrix.py                       fill the tables of docs/STATUS.md and of the translated READMEs
        support_matrix.py --forks FILE          also take the fork table from the stats repository's README.md
        support_matrix.py --check               fail if a marked table has no source
        support_matrix.py --page FILE --as-of T [--source DIR]   put the tables into a built page
@@ -56,6 +60,8 @@ import functionality_checklist
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = "site/support.json"
+STATUS = "docs/STATUS.md"  # the tables on GitHub, as text
+STATUS_PAGE = "site/status.html"  # the tables on the site: build_site.sh fills them in
 ISSUES = "https://github.com/openrattleorg/rattle/issues/"
 START, END = "<!-- support:start -->", "<!-- support:end -->"
 ORIGINAL = "<!-- original:start -->", "<!-- original:end -->"  # a table of its own, in a section of its own
@@ -690,7 +696,7 @@ def publish(data, folder, as_of):
 
 
 def main(argv):
-    ask = argparse.ArgumentParser(description="the support tables of the README and the site")
+    ask = argparse.ArgumentParser(description="the support tables of docs/STATUS.md and the site")
     ask.add_argument("--check", action="store_true")
     ask.add_argument("--page", type=Path)
     ask.add_argument("--publish", type=Path)
@@ -704,7 +710,7 @@ def main(argv):
     if args.publish:
         publish(data, args.publish / "tables", args.as_of)
         return 0
-    path = args.page or ROOT / "README.md"
+    path = args.page or ROOT / STATUS
     old = path.read_text(encoding="utf-8")
     tables = {}
     new = splice(old, page_block(data, args.as_of) if args.page else render(data, "md", tables))
@@ -714,7 +720,7 @@ def main(argv):
         new = refill(new, tables)
     others = [] if args.page else sorted(ROOT.glob(TRANSLATED))
     if args.check:
-        # The counts on a README are those of its last refresh: a pull request that finishes a row does not
+        # The counts on GitHub are those of their last refresh: a pull request that finishes a row does not
         # have to rewrite a hundred pages. What it must not leave is a table that nothing fills.
         bad = 0
         for page in [path, *others]:

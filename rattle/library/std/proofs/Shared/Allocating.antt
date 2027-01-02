@@ -1,0 +1,125 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What asking an allocator for the block of an `Rc` or an `Arc` gives.
+from RattleGenerated.Prelude use ThisTarget
+mod Allocating {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.alloc.contracts {𝓁} as alloc_contracts
+use Rattle.core.contracts {𝓁} as core_contracts
+use Rattle.core.types {𝓁} as core_types
+from Prim.Native.Nat use ℕ
+from Rattle.alloc.specs.Heap use lent_room
+from Rattle.core.specs.Lemmas.Steps.Answer {𝓁} use pointer_or_err
+from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use passing_in
+from Rattle.core.specs.Lemmas.Steps.Calling {𝓁} use CanCall, by_contract
+from Rattle.core.specs.Lemmas.Steps.Entering {𝓁} use passed_on
+from Rattle.core.specs.Lemmas.Tokens {𝓁} use bounded_callee, with_bound
+from Rattle.core.specs.Lemmas.Written use fact_among
+from Rattle.core.specs.Unsafe.Allocator.Trait use Members
+from Rattle.core.specs.Unsafe.Allocator.Words use if_ok
+from Rattle.std.crate.proofs.Shared.ArcParts {𝓁} use result_type
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp
+from RattleAssertions.Derived {𝓁} use ◌or◌
+from RattleAssertions.Quantifiers use exists
+from RattleDescriptions.Calls use needs_for
+from RattleDescriptions.Function {𝓁} use FunctionContract, callee_at
+from RattleDescriptions.Use {𝓁} use Basics, Use, UsesHold
+from RattleGenerated.Logic.Claims {𝓁} use AnyOf
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use Concrete, to_args
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Builtin {𝓁} use Scalar
+from RattleOwnership.Lifetime use Lifetime, meet, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.References use reference
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use non_null_type
+from RattleSep.Places.Typing use declared_variants
+from RattleSep.Statements.Scalars use as_raw
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Forms.Needs use Offers
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, forget, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside
+from RattleSpecs.Proofs.SepScript {𝓁} use ◌>>=◌, ◌>>◌
+from RattleStatements.DataType {𝓁} use layout_use
+from RattleStatements.Goal {𝓁} use AreMet, Budget, own_floor
+from RattleStatements.Proofs.Floors {𝓁} use may_call_at
+from RattleStatements.Use {𝓁} use calls_function
+from RattleTyping.Givens use find_use, key_of_use
+from RattleTyping.Givens {𝓁} use use_among
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+abbrev Answer : Name
+Answer = core_types.result-Result-name (Scalar Ty.non_null) core_types.alloc-allocator-AllocError-name
+
+abbrev pub room_at : Pointer → Value
+room_at p = aggregate (concrete_of Answer) 0 (to_values [ ptr p ])
+
+abbrev pub refusal : Value → Value
+refusal e = aggregate (concrete_of Answer) 1 (to_values [ e ])
+
+abbrev allocates : FunctionContract
+allocates = alloc_contracts.alloc-one_in-try_allocate_one_in-contract
+
+abbrev pub members : {V : Type 0} → core_contracts.alloc-allocator-Allocator-Members V → Members {𝓁}
+members it = record { heap = it.heap; Extra = it.Extra }
+
+-- What a list of one says.
+pub the_only : {A : Type 𝓁} → AnyOf [ A ] → A
+the_only = elim [ inl it ↦ it | inr nothing ↦ absurd nothing.lower ]
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (G : Basics) (B : Budget) (τ : Token) (t : Thread)
+    (suits : Offers (needs_for B.wanted (own_floor B)) t) (used : List Use)
+    (uses : UsesHold G B.callees used) (x : allocates.Generics) (κ : Lifetime) (a : Model)
+    (r : Pointer) where
+  abbrev pub asking : Assertion
+  asking = mean ((with_bound B allocates x).pre (passing_in κ [ a ] [ ptr r ]))
+
+  abbrev pub block_at : Pointer → Assertion
+  block_at p =
+      mean (if_ok (room_at p) (lent_room (x.A-Allocator.heap a) x.A.name x.A-Allocator.Extra x.T.name))
+
+  pub to_allocate :
+      find_use (key_of_use (calls_function allocates)) used ≡ some (calls_function allocates)
+      → find_use (key_of_use (layout_use result_type)) used ≡ some (layout_use result_type)
+      → τ.lifetime ⊑ meet κ B.witnesses.during
+      → AreMet G B.wanted.is_total B.witnesses (allocates.at_generics S.declarations x).constraints
+      → CanCall B τ t (callee_at allocates S.declarations x) [ (reference, ptr r) ] asking
+          (λ v.
+            (exists λ (z : (p : Pointer) × (v ≡ room_at p)). block_at z.0)
+            or exists λ (z : (e : Value) × (v ≡ refusal e)). emp)
+          (concrete_of Answer)
+  to_allocate is_used is_laid lasts met =
+      let fact = fact_among G B.callees used uses in
+      by_contract (with_bound B allocates x)
+        (bounded_callee G B allocates x
+          (use_among G B.callees used uses (calls_function allocates) is_used) (tt, met))
+        (passing_in κ [ a ] [ ptr r ]) refl
+        (lasts, passed_on B t _ suits, may_call_at B B.witnesses.during B.witnesses.level 1)
+        itself
+        λ v typed.
+          let variants =
+            declared_variants (fact (layout_use result_type) is_laid)
+              (to_args [ non_null_type, concrete_of core_types.alloc-allocator-AllocError-name ]) refl in
+          for_each λ o. for_each_beside _ _ λ e.
+            mono itself (second _) ⨾ elim (pointer_or_err _ _ _ (λ _. as_raw) variants typed) [
+              | inl z ↦
+                  second _
+                  ⨾ along
+                      (λ u. mean (
+                        if_ok u
+                          (lent_room (x.A-Allocator.heap a) x.A.name x.A-Allocator.Extra x.T.name)))
+                      (sym e ∙ z.1)
+                  ⨾ choosing _ z itself
+                  ⨾ on_left _
+              | inr (error, _, is) ↦ forget ⨾ choosing _ (error, is) itself ⨾ on_right _
+            ]

@@ -414,6 +414,7 @@ impl Loaded {
         })
     }
 
+    /// Whether these two share the same layouts, one `Arc` between them.
     pub(crate) fn is_shared_with(&self, other: &Loaded) -> bool {
         Arc::ptr_eq(&self.layouts, &other.layouts)
     }
@@ -427,16 +428,20 @@ impl Loaded {
             .then_some(rest)
     }
 
+    /// The declaration with this id, loaded from the unit that shelved it.
     pub(crate) fn find_declaration(&self, id: ItemId) -> Option<&Named<PackedDeclaration>> {
         let (unit, found) = self.shelved_declaration(id)?;
         unit.load(found)
     }
 
+    /// The function header with this id, loaded from the unit that shelved it.
     pub(crate) fn find_header(&self, id: ItemId) -> Option<&Named<PackedFunction>> {
         let (unit, found) = self.shelved_header(id)?;
         unit.load(found)
     }
 
+    /// The unit that shelved a declaration with this id, and its record there. A clear mark says with
+    /// one test that it isn't here.
     #[inline]
     fn shelved_declaration(
         &self,
@@ -453,6 +458,8 @@ impl Loaded {
         None
     }
 
+    /// The unit that shelved a function header with this id, and its record there. A clear mark says with
+    /// one test that it isn't here.
     #[inline]
     fn shelved_header(
         &self,
@@ -474,6 +481,7 @@ impl Loaded {
         wanted.len() <= self.id_count && wanted.keys().all(|id| !self.has(*id))
     }
 
+    /// Whether a declaration or a header with this id is shelved here.
     fn has(&self, id: ItemId) -> bool {
         self.shelved_declaration(id).is_some() || self.shelved_header(id).is_some()
     }
@@ -497,6 +505,7 @@ pub struct Outside {
     symbols: Vec<(ItemId, Symbol)>,
 }
 
+/// How an id was met, which decides whether meeting it again adds a symbol.
 #[derive(Clone, Copy)]
 enum Met {
     InCrate,
@@ -506,6 +515,7 @@ enum Met {
 }
 
 impl Outside {
+    /// Nothing met yet, before any batch.
     pub fn new() -> Self {
         Outside {
             met: HashMap::new(),
@@ -542,6 +552,7 @@ impl Outside {
         std::mem::replace(&mut self.symbols, Vec::new())
     }
 
+    /// Adds the symbols that these definitions point at and that `add` takes, from their relocations and data pointers.
     fn add_targets(&mut self, context: &Passes, definitions: &[Definition]) {
         'definitions: for definition in definitions {
             'code: for relocation in definition.contents().relocations() {
@@ -564,6 +575,7 @@ impl Outside {
         }
     }
 
+    /// Whether meeting this id now adds a symbol. None is added if the crate has it or this batch met it; a listed id is new for a kind it lacks. The first meeting records how.
     fn is_new(&mut self, context: &Passes, id: ItemId, kind: Kinds) -> bool {
         match self.met.get_mut(&id) {
             Some(Met::InCrate) => false,

@@ -1036,3 +1036,142 @@ fn other_text_is_written_as_it_is() {
     assert_eq!(row(&[Some("caf\u{e9} \u{1F600} \"q\" 'x' \u{8}")]), "caf\u{e9} \u{1F600} \"q\" 'x' \u{8}\n".as_bytes());
     assert_eq!(row(&[]), b"\n");
 }
+
+
+// ---- notifications during a COPY ----
+
+fn notification(payload: &str) -> Vec<u8> {
+    let mut body = 7i32.to_be_bytes().to_vec();
+    body.extend(cstr("chan"));
+    body.extend(cstr(payload));
+    frame(b'A', &body)
+}
+
+/// The payloads of the notifications the connection holds, oldest first.
+fn held(conn: &mut Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    while conn.pending_notifications() > 0 {
+        out.push(conn.next_notification(Duration::ZERO).unwrap().unwrap().payload);
+    }
+    out
+}
+
+#[test]
+fn notifications_during_a_copy_to_stdout_are_delivered_in_order() {
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        copy_statement(p);
+        let mut out = notification("one");
+        out.extend(frame(b'1', &[]));
+        out.extend(frame(b'2', &[]));
+        out.extend(copy_response(b'H', 1));
+        out.extend(copy_data_frame(b"1\n"));
+        out.extend(notification("two"));
+        out.extend(copy_data_frame(b"2\n"));
+        out.extend(frame(b'c', &[]));
+        out.extend(frame(b'C', &cstr("COPY 2")));
+        out.extend(notification("three"));
+        out.extend(ready(b'I'));
+        p.send(&out);
+        assert_eq!(p.msg().0, b'X');
+    });
+    let mut conn = connect(&fake);
+    let out = conn.copy_to_stdout("COPY users TO STDOUT").unwrap();
+    assert_eq!(out.data, b"1\n2\n");
+    assert_eq!(held(&mut conn), ["one", "two", "three"]);
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn notifications_during_a_copy_from_stdin_are_delivered_in_order() {
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        copy_in_statement(p);
+        let mut out = frame(b'1', &[]);
+        out.extend(frame(b'2', &[]));
+        out.extend(notification("start"));
+        out.extend(copy_response(b'G', 1));
+        out.extend(notification("while writing"));
+        p.send(&out);
+        assert_eq!(p.msg(), (b'd', b"1\n".to_vec()));
+        assert_eq!(p.msg().0, b'c');
+        assert_eq!(p.msg().0, b'S');
+        let mut out = notification("after done");
+        out.extend(frame(b'C', &cstr("COPY 1")));
+        out.extend(notification("before ready"));
+        out.extend(ready(b'I'));
+        p.send(&out);
+        assert_eq!(p.msg().0, b'X');
+    });
+    let mut conn = connect(&fake);
+    let mut copy = conn.copy_from_stdin("COPY users FROM STDIN").unwrap();
+    copy.write(b"1\n").unwrap();
+    assert_eq!(copy.finish().unwrap(), 1);
+    assert_eq!(held(&mut conn), ["start", "while writing", "after done", "before ready"]);
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn notifications_around_an_aborted_copy_are_delivered() {
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        copy_in_statement(p);
+        let mut out = frame(b'1', &[]);
+        out.extend(frame(b'2', &[]));
+        out.extend(copy_response(b'G', 1));
+        p.send(&out);
+        assert_eq!(p.msg().0, b'f');
+        assert_eq!(p.msg().0, b'S');
+        let mut out = notification("before the error");
+        out.extend(err_frame("57014", "stop"));
+        out.extend(notification("after the error"));
+        out.extend(ready(b'I'));
+        p.send(&out);
+        assert_eq!(p.msg().0, b'X');
+    });
+    let mut conn = connect(&fake);
+    conn.copy_from_stdin("COPY users FROM STDIN").unwrap().fail("stop").unwrap();
+    assert_eq!(held(&mut conn), ["before the error", "after the error"]);
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn notifications_around_an_error_at_the_start_of_a_copy_are_delivered() {
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        copy_in_statement(p);
+        let mut out = notification("before the error");
+        out.extend(err_frame("42P01", "no such table"));
+        p.send(&out);
+        assert_eq!(p.msg(), (b'S', vec![]));
+        let mut out = notification("after the error");
+        out.extend(ready(b'I'));
+        p.send(&out);
+        assert_eq!(p.msg().0, b'X');
+    });
+    let mut conn = connect(&fake);
+    assert!(matches!(conn.copy_from_stdin("COPY users FROM STDIN"), Err(Error::Server(_))));
+    assert_eq!(held(&mut conn), ["before the error", "after the error"]);
+    drop(conn);
+    fake.finish();
+}
+
+#[test]
+fn a_notification_over_the_queue_bound_fails_the_copy() {
+    let fake = Fake::start(|p| {
+        p.trust_login();
+        copy_statement(p);
+        let mut out = notification("one");
+        out.extend(notification("two"));
+        p.send(&out);
+        assert!(p.closed());
+    });
+    let mut conn = Connection::connect(&fake.config(), &Options { max_notifications: 1, ..options() }).unwrap();
+    assert!(matches!(conn.copy_to_stdout("COPY users TO STDOUT"), Err(Error::TooLarge(_))));
+    assert!(!conn.is_usable());
+    drop(conn);
+    fake.finish();
+}

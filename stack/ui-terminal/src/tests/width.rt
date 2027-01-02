@@ -2,7 +2,7 @@ use crate::width::{char_width, cluster_width, clusters, drives_terminal};
 
 #[test]
 fn marks_take_no_cell_and_wide_characters_two() {
-    for (c, width) in [('a', 1), ('\u{e9}', 1), ('\u{301}', 0), ('\u{200d}', 0), ('\u{4e16}', 2), ('\u{ac00}', 2), ('\u{1f600}', 2), ('\u{2502}', 1)] {
+    for (c, width) in [('a', 1), ('\u{e9}', 1), ('\u{301}', 0), ('\u{200d}', 0), ('\u{4e16}', 2), ('\u{ac00}', 2), ('\u{1f600}', 2), ('\u{2502}', 1), ('\u{ad}', 0), ('\u{36f}', 0), ('\u{370}', 1), ('\u{fe0f}', 0)] {
         assert_eq!(char_width(c), width, "{c:?}");
     }
 }
@@ -15,13 +15,40 @@ fn what_is_drawn_as_one_is_one_cluster() {
     let split: Vec<&str> = clusters(&text).collect();
     assert_eq!(split, ["a", "e\u{301}", family, flag, flag, "\u{1f44d}\u{1f3fd}", "b"]);
     assert_eq!(split.iter().map(|cluster| cluster_width(cluster)).collect::<Vec<_>>(), [1, 1, 2, 2, 2, 2, 1]);
+    // Half a flag is a character of its own.
+    let odd = format!("{flag}\u{1f1f3}a");
+    assert_eq!(clusters(&odd).map(|cluster| (cluster, cluster_width(cluster))).collect::<Vec<_>>(), [(flag, 2), ("\u{1f1f3}", 1), ("a", 1)]);
+    assert_eq!((clusters("").count(), cluster_width("")), (0, 0));
+}
+
+#[test]
+fn emoji_of_narrow_characters_are_one_cluster_too() {
+    let heart = "\u{2764}\u{fe0f}\u{200d}\u{1f525}";
+    let doctor = "\u{1f469}\u{200d}\u{2695}\u{fe0f}";
+    let finger = "\u{261d}\u{1f3fd}";
+    // An eye and a speech bubble, each narrow alone.
+    let witness = "\u{1f441}\u{fe0f}\u{200d}\u{1f5e8}\u{fe0f}";
+    let text = format!("{heart}{doctor}{finger}{witness}x");
+    assert_eq!(clusters(&text).map(|cluster| (cluster, cluster_width(cluster))).collect::<Vec<_>>(), [(heart, 2), (doctor, 2), (finger, 2), (witness, 2), ("x", 1)]);
+    // A joiner or a skin tone after a letter hides nothing wide behind it.
+    let letters = "e\u{200d}\u{4e16}e\u{1f3fd}\u{4e16}\u{200d}\u{4e17}";
+    assert_eq!(clusters(letters).map(cluster_width).collect::<Vec<_>>(), [1, 2, 1, 2, 2, 2]);
+    // After an emoji that has no skin it is a square of its own.
+    assert_eq!(clusters("\u{a9}\u{1f3fd}").map(cluster_width).collect::<Vec<_>>(), [1, 2]);
+    // Nor is a symbol an emoji because it stands among them.
+    let symbols = "\u{2200}\u{200d}\u{2203}x";
+    assert_eq!(clusters(symbols).collect::<Vec<_>>(), ["\u{2200}\u{200d}", "\u{2203}", "x"]);
+    // Two emoji with nothing that joins them are two.
+    assert_eq!(clusters("\u{1f525}\u{1f525}").count(), 2);
 }
 
 #[test]
 fn what_drives_a_terminal_is_known_and_stands_alone() {
-    for c in ['\x1b', '\x07', '\n', '\u{9b}', '\u{202e}', '\u{2066}', '\u{2028}'] {
+    for c in ['\x1b', '\x07', '\n', '\x7f', '\u{9b}', '\u{61c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{202e}', '\u{2066}', '\u{2069}'] {
         assert!(drives_terminal(c), "{c:?}");
         assert_eq!(clusters(&format!("a{c}\u{301}")).nth(1), Some(c.to_string().as_str()));
     }
-    assert!(!drives_terminal(' ') && !drives_terminal('\u{200d}'));
+    for c in [' ', '\u{200d}', '\u{2027}', '\u{202f}', '\u{206a}'] {
+        assert!(!drives_terminal(c), "{c:?}");
+    }
 }

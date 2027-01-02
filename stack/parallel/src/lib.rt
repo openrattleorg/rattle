@@ -36,6 +36,29 @@ impl Parallel {
         self.collect(items, &|chunk: &[T]| chunk.iter().filter(|item: &&T| keep(*item)).cloned().collect())
     }
 
+    /// Add signed integers in input order, returning `None` if any prefix
+    /// does not fit in an `i64`. An empty slice sums to zero.
+    pub fn checked_sum(&self, items: &[i64]) -> Option<i64> {
+        self.checked_sum_by(items, |item| *item)
+    }
+
+    /// Like `checked_sum`, after mapping each item to an `i64`.
+    /// Mapping can overlap and is not short-circuited by a sum overflow.
+    pub fn checked_sum_by<T: Sync, F: Fn(&T) -> i64 + Sync>(&self, items: &[T], value: F) -> Option<i64> {
+        self.collect_with(
+            items,
+            &|chunk: &[T]| Sum::of(chunk, &value),
+            |part| part.add_to(0),
+            |ordered| {
+                let mut total = 0;
+                for sum in ordered {
+                    total = sum.add_to(total)?;
+                }
+                Some(total)
+            },
+        )
+    }
+
     /// Return a stably sorted copy, leaving the input slice unchanged.
     pub fn sort<T: Clone + Ord + Send + Sync>(&self, items: &[T]) -> Vec<T> {
         self.sort_by(items, |left, right| left.cmp(right))
@@ -52,12 +75,12 @@ impl Parallel {
             let mut sorted = chunk.to_vec();
             sorted.sort_by(&compare);
             sorted
-        }, |parts| merge_parts(parts, &compare))
+        }, |part| part, |parts| merge_parts(parts, &compare))
     }
 
     /// Run `work` on the chunks and collect its results in slice order.
     fn collect<T: Sync, U: Send, F: Fn(&[T]) -> Vec<U> + Sync>(&self, items: &[T], work: &F) -> Vec<U> {
-        self.collect_with(items, work, |ordered| {
+        self.collect_with(items, work, |part| part, |ordered| {
             let mut output = Vec::new();
             for part in ordered {
                 output.extend(part);
@@ -67,20 +90,21 @@ impl Parallel {
     }
 
     /// Combine the worker results in slice order. The single-worker case needs no join.
-    fn collect_with<T, U, F, G>(&self, items: &[T], work: &F, combine: G) -> Vec<U>
+    fn collect_with<T, U, R, F, S, G>(&self, items: &[T], work: &F, single: S, combine: G) -> R
     where
         T: Sync,
         U: Send,
-        F: Fn(&[T]) -> Vec<U> + Sync,
-        G: FnOnce(Vec<Vec<U>>) -> Vec<U>,
+        F: Fn(&[T]) -> U + Sync,
+        S: FnOnce(U) -> R,
+        G: FnOnce(Vec<U>) -> R,
     {
         let count = items.len().div_ceil(self.chunk_size);
         if count == 0 {
-            return Vec::new();
+            return combine(Vec::new());
         }
         let workers = self.workers.min(count);
         if workers == 1 {
-            return work(items);
+            return single(work(items));
         }
 
         // Give each worker a consecutive span, sharing out any extra chunks first.
@@ -107,7 +131,7 @@ impl Parallel {
                 }));
             }
 
-            let mut ordered: Vec<Option<Vec<U>>> = (0..count).map(|_| None).collect();
+            let mut ordered: Vec<Option<U>> = (0..count).map(|_| None).collect();
             for handle in handles {
                 for (index, part) in handle.join().expect("a parallel worker panicked") {
                     ordered[index] = Some(part);
@@ -116,6 +140,39 @@ impl Parallel {
             ordered.into_iter().map(|part| part.expect("each chunk was taken once")).collect()
         });
         combine(ordered)
+    }
+}
+
+/// A chunk's total and the extremes of its partial sums, including zero.
+struct Sum {
+    total: i128,
+    least: i128,
+    most: i128,
+}
+
+impl Sum {
+    /// Sum the values and record the least and greatest prefix sums, including zero.
+    fn of<T, F: Fn(&T) -> i64>(items: &[T], value: &F) -> Sum {
+        let mut sum = Sum { total: 0, least: 0, most: 0 };
+        // At most 2^64 - 1 items, each of magnitude at most 2^63:
+        // every exact partial sum fits in a signed 128-bit integer.
+        for item in items {
+            sum.total += value(item) as i128;
+            sum.least = sum.least.min(sum.total);
+            sum.most = sum.most.max(sum.total);
+        }
+        sum
+    }
+
+    /// Add this chunk if every prefix stays in the signed 64-bit range.
+    fn add_to(&self, before: i64) -> Option<i64> {
+        let before = before as i128;
+        // Shift the whole chunk's prefix range by the preceding chunks' sum.
+        // Checking both ends detects even overflow that a later value cancels.
+        if before + self.least < i64::MIN as i128 || before + self.most > i64::MAX as i128 {
+            return None;
+        }
+        Some((before + self.total) as i64)
     }
 }
 

@@ -294,3 +294,115 @@ fn a_file_name_stays_on_its_line_of_the_report() {
     assert_eq!(report.lines().count(), 1, "{report:?}");
     assert!(!report.contains(['\x1b', '\u{202e}']) && report.starts_with("a.rs\\u{a}b.rs"), "{report:?}");
 }
+
+#[test]
+fn hooks_are_found_in_every_form_of_their_place() {
+    let cases = [
+        ("fn view() { if a { use_a::<fn() -> u8>(); } }", Rule::InCondition, 20),
+        ("fn view() { if a { (use_a)(); } }", Rule::InCondition, 21),
+        ("fn view() { let é = 1; if a { use_a(); } }", Rule::InCondition, 31),
+        ("fn view() { while a { use_a(); } }", Rule::InLoop, 23),
+        ("fn view() { if a { loop { use_a(); } } }", Rule::InLoop, 27),
+        ("fn view() { let f = |a: Vec<u8>, (b, c): (u8, u8)| -> u8 { use_a() }; }", Rule::InClosure, 60),
+        ("fn view() { let f = |(A | B)| use_a(); }", Rule::InClosure, 31),
+        ("fn view() { let f = || use_a(); }", Rule::InClosure, 24),
+        ("fn view() { f(|a| (a, use_a())); }", Rule::InClosure, 23),
+        ("fn view() { let f = |a| { if a { use_a(); } }; }", Rule::InCondition, 34),
+        ("fn view() { for a in b { return; } use_a(); }", Rule::AfterEarlyReturn, 36),
+        ("fn view() { if a { fn inner() { if b { return; } } } if a { return; } use_a(); }", Rule::AfterEarlyReturn, 71),
+    ];
+    for (source, rule, column) in cases {
+        assert_eq!(rules(source), [(rule, "use_a".to_string(), 1, column)], "{source}");
+    }
+}
+
+#[test]
+fn code_beside_a_condition_a_loop_or_a_closure_is_clean() {
+    for source in [
+        "fn view() { let f = if a { use_a } else { use_b }; }",
+        "fn view() { let f = if a { use_a::<u8> } else { use_b }; }",
+        "fn view() { f(|a| a, use_a()); }",
+        "fn view() { let f = |a| a; use_a(); }",
+        "fn view() { f(|a| a); use_a(); }",
+        "fn view() { f([|a| a]); use_a(); }",
+        "fn view() { return; use_a(); }",
+        "fn view() { if a { return; } fn inner() { use_a(); } }",
+        "fn view() { if a {} use_a(); }",
+        "fn view() { match a { b if c => {} } use_a(); }",
+        "async fn view() { use_a(); }",
+        "trait View { fn view(); } mod a { fn view() { use_a(); } }",
+        "}} fn view() { use_a(); }",
+        "fn view() { if a { let _ = { factory }(use_a)(); let _ = factory(use_b)(); } }",
+    ] {
+        assert_eq!(rules(source), [], "{source}");
+    }
+}
+
+#[test]
+fn each_rule_has_its_name_its_message_and_its_fix() {
+    use crate::lint::Finding;
+    let finding = |rule, return_line| Finding { rule, hook: "use_a".into(), line: 1, column: 1, return_line };
+    for (finding, name, message, fix) in [
+        (
+            finding(Rule::InCondition, None),
+            "hook-in-condition",
+            "`use_a` is called inside a condition, so some renders skip it",
+            "call `use_a` unconditionally at the top of the function and use its value inside the condition",
+        ),
+        (
+            finding(Rule::InLoop, None),
+            "hook-in-loop",
+            "`use_a` is called inside a loop, so renders call it a different number of times",
+            "call `use_a` once before the loop, or make each item a component that calls it",
+        ),
+        (
+            finding(Rule::InClosure, None),
+            "hook-in-closure",
+            "`use_a` is called inside a closure, which runs later or not at all",
+            "call `use_a` in the function body and move its value into the closure",
+        ),
+        (
+            finding(Rule::AfterEarlyReturn, None),
+            "hook-after-early-return",
+            "`use_a` is called after an early return, so renders that return skip it",
+            "call `use_a` before the early return",
+        ),
+        (
+            finding(Rule::ServerOnly, None),
+            "server-only-code",
+            "`use_a` is server-only but is called from code that can run on the client",
+            "mark the caller with `#[cfg(not(target_arch = \"wasm32\"))]` or move the call into a server-only function",
+        ),
+    ] {
+        assert_eq!((finding.rule.name(), finding.message().as_str(), finding.fix().as_str()), (name, message, fix));
+    }
+    let two = check("fn view() {\n    if a { return; }\n    if a { return; }\n    use_a();\n}");
+    assert_eq!((two.len(), two[0].return_line), (1, Some(2)), "the first return is the one to name");
+}
+
+#[test]
+fn findings_of_both_kinds_come_in_source_order() {
+    let source = "#[cfg(not(target_arch = \"wasm32\"))]\nfn load() {}\nfn view() {\n    if a { use_a(); }\n    load(); if a { use_b(); }\n}\n";
+    let found: Vec<String> = check(source).into_iter().map(|finding| finding.hook).collect();
+    assert_eq!(found, ["use_a", "load", "use_b"]);
+}
+
+#[test]
+fn the_marker_belongs_to_the_function_it_stands_before() {
+    let server = "#[cfg(not(target_arch = \"wasm32\"))]";
+    for (source, reported) in [
+        (format!("{server} #[inline] pub fn load() {{}} fn view() {{ load(); }}"), true),
+        (format!("{server} fn other() {{}} fn load() {{}} fn view() {{ load(); }}"), false),
+        (format!("{server} use a; fn load() {{}} fn view() {{ load(); }}"), false),
+        ("#[cfg(target_arch = \"wasm32\")] fn load() {} fn view() { load(); }".to_string(), false),
+        ("#[cfg(not(target_arch = \"arm\"))] fn load() {} fn view() { load(); }".to_string(), false),
+        (format!("{server} fn load<const N: usize>() -> impl Fn() -> [u8; {{ N }}] {{}} fn view() {{ load(); }}"), true),
+        (format!("{server} fn load(); fn view() {{ load(); }}"), false),
+        (format!("struct S; impl S {{ {server} fn load() {{}} }} fn view() {{ load(); }}"), false),
+        (format!("mod a {{ {server} fn load() {{}} }} fn view() {{ load(); }}"), false),
+        (format!("{server} fn load() {{}} fn view(a: A) {{ a.load(); }}"), false),
+        (format!("{server} fn load() {{}} fn view() {{ return (load)(); }}"), true),
+    ] {
+        assert_eq!(check(&source).len(), usize::from(reported), "{source}");
+    }
+}

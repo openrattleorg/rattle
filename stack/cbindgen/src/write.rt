@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::lex::{self, Token};
 use crate::names::{Crate, Found};
-use crate::parse::{Export, Kind, Type};
+use crate::parse::{Export, Field, Kind, Type};
 use crate::value;
 
 const MAX_DEPTH: usize = 64;
@@ -98,8 +98,10 @@ pub struct Written {
 struct Writer<'a> {
     all: &'a Crate,
     bodies: BTreeMap<usize, Body>,
-    /// The items whose fields are being settled.
+    /// The aliases and transparent structs that are being followed.
     open: Vec<usize>,
+    /// The items whose fields are being settled.
+    filling: Vec<usize>,
 }
 
 fn unsaid<T>(reason: &str) -> Result<T, No> {
@@ -239,24 +241,12 @@ impl<'a> Writer<'a> {
         let (item, module) = &all.items[index];
         let name = &item.name;
         // Whether it is wide comes first: a pointer to what is only unsaid below is a `void *`, which has one word.
-        let wide = match &item.kind {
-            Kind::Alias(ty) => match self.settle(*module, ty, by_value, depth + 1) {
-                Err(No::Wide(reason)) => Some(reason),
-                // (refused below)
-                _ if item.generic || item.condition.is_some() => None,
-                // (the name of an alias is not written)
-                settled => return settled,
-            },
-            // A struct is as wide as its last field.
-            Kind::Struct(fields) => match fields.last().map(|last| self.settle(*module, &last.ty, false, depth + 1)) {
-                Some(Err(No::Wide(reason))) if name.len() > MAX_NAME => Some(format!("a type whose name has more than {MAX_NAME} letters, which ends with {reason}")),
-                Some(Err(No::Wide(reason))) => Some(format!("`{name}`, which ends with {reason}")),
-                _ => None,
-            },
-            Kind::Enum(_) | Kind::Union | Kind::Const(..) => None,
-        };
-        if let Some(reason) = wide {
+        if let Some(reason) = self.wide_item(index, depth) {
             return Err(No::Wide(reason));
+        }
+        // The name of an alias is not written.
+        if let Kind::Alias(ty) = &item.kind && !item.generic && item.condition.is_none() {
+            return self.inside(index, |writer| writer.settle(*module, ty, by_value, depth + 1));
         }
         if name.len() > MAX_NAME {
             return unsaid(&format!("a type whose name has more than {MAX_NAME} letters"));
@@ -268,19 +258,10 @@ impl<'a> Writer<'a> {
             return unsaid(&format!("`{name}`, which is only there under `{condition}`"));
         }
         match &item.kind {
-            Kind::Struct(fields) => {
-                if item.repr == ["transparent"] {
-                    let mut held = Settled { ty: CType::Nothing, never_null: false };
-                    for field in fields {
-                        let settled = self.settle(*module, &field.ty, by_value, depth + 1)?;
-                        if settled.ty != CType::Nothing {
-                            held = settled;
-                        }
-                    }
-                    return Ok(held);
-                }
+            Kind::Struct(fields) if item.repr == ["transparent"] => {
+                return self.inside(index, |writer| writer.held(*module, fields, by_value, depth));
             }
-            Kind::Alias(_) | Kind::Enum(_) | Kind::Union | Kind::Const(..) => {}
+            Kind::Struct(_) | Kind::Alias(_) | Kind::Enum(_) | Kind::Union | Kind::Const(..) => {}
         }
         if by_value && let Body::Opaque(reason) = self.body(index) {
             return unsaid(&match reason {
@@ -291,15 +272,83 @@ impl<'a> Writer<'a> {
         Ok(Settled { ty: CType::Item(index), never_null: false })
     }
 
+    /// What `settle` gives for what is in the item, which has no form where it leads back to itself.
+    fn inside(&mut self, index: usize, settle: impl FnOnce(&mut Self) -> Result<Settled, No>) -> Result<Settled, No> {
+        if self.open.contains(&index) {
+            return unsaid(&format!("`{}`, which holds itself", self.all.items[index].0.name));
+        }
+        self.open.push(index);
+        let found = settle(self);
+        self.open.pop();
+        found
+    }
+
+    /// The only field of a transparent struct that takes a place.
+    fn held(&mut self, module: usize, fields: &[Field], by_value: bool, depth: usize) -> Result<Settled, No> {
+        let mut held = Settled { ty: CType::Nothing, never_null: false };
+        for field in fields {
+            if let Some(condition) = &field.condition {
+                return unsaid(&format!("a field that is only there under `{condition}`"));
+            }
+            let settled = self.settle(module, &field.ty, by_value, depth + 1)?;
+            if settled.ty != CType::Nothing {
+                held = settled;
+            }
+        }
+        Ok(held)
+    }
+
+    /// Why a pointer to the item has two words, if it has: it isn't known how long the item is.
+    fn wide_item(&self, index: usize, depth: usize) -> Option<String> {
+        let (item, module) = &self.all.items[index];
+        match &item.kind {
+            Kind::Alias(ty) => self.wide(*module, ty, depth + 1),
+            // A struct is as wide as its last field.
+            Kind::Struct(fields) => {
+                let reason = self.wide(*module, &fields.last()?.ty, depth + 1)?;
+                Some(if item.name.len() > MAX_NAME {
+                    format!("a type whose name has more than {MAX_NAME} letters, which ends with {reason}")
+                } else {
+                    format!("`{}`, which ends with {reason}", item.name)
+                })
+            }
+            Kind::Enum(_) | Kind::Union | Kind::Const(..) => None,
+        }
+    }
+
+    /// Why a pointer to the type has two words, if it has. It looks at nothing behind a pointer, so it ends.
+    fn wide(&self, module: usize, ty: &Type, depth: usize) -> Option<String> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let (path, arguments) = match ty {
+            Type::Slice(_) => return Some("a slice that isn't behind a parameter's or a field's reference".to_string()),
+            Type::Dyn => return Some("a `dyn` type".to_string()),
+            Type::Path(path, arguments) => (path, arguments),
+            _ => return None,
+        };
+        match self.all.find(module, path, false) {
+            Found::Item(index) => self.wide_item(index, depth),
+            Found::Outside(path) if is_standard(&path) => match (path.last()?.as_str(), &arguments[..]) {
+                (name @ ("str" | "CStr" | "OsStr" | "Path"), []) => Some(format!("`{name}`")),
+                ("MaybeUninit" | "ManuallyDrop" | "UnsafeCell" | "Cell", [inner]) => self.wide(module, inner, depth + 1),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// What C can know of a struct or an enum.
     fn body(&mut self, index: usize) -> Body {
         if let Some(body) = self.bodies.get(&index) {
             return body.clone();
         }
-        if self.open.contains(&index) {
+        if self.filling.contains(&index) {
             return Body::Opaque(Some("itself".to_string()));
         }
-        self.open.push(index);
+        self.filling.push(index);
+        // A field may name the alias again that led here: that is a pointer back, and no circle of aliases.
+        let open = std::mem::take(&mut self.open);
         let all = self.all;
         let (item, module) = &all.items[index];
         let body = match &item.kind {
@@ -315,12 +364,13 @@ impl<'a> Writer<'a> {
             Kind::Union if item.repr == ["C"] => Body::Opaque(Some("a union's fields".to_string())),
             _ => Body::Opaque(None),
         };
-        self.open.pop();
+        self.open = open;
+        self.filling.pop();
         self.bodies.insert(index, body.clone());
         body
     }
 
-    fn fields(&mut self, module: usize, fields: &[crate::parse::Field]) -> Result<Vec<Place>, No> {
+    fn fields(&mut self, module: usize, fields: &[Field]) -> Result<Vec<Place>, No> {
         let (mut found, mut taken) = (Vec::new(), Names::default());
         for (index, field) in fields.iter().enumerate() {
             if let Some(condition) = &field.condition {
@@ -614,7 +664,7 @@ fn place_name(name: &str, types: &BTreeSet<String>) -> String {
 }
 
 pub fn header(all: &Crate, title: &str) -> Written {
-    let mut writer = Writer { all, bodies: BTreeMap::new(), open: Vec::new() };
+    let mut writer = Writer { all, bodies: BTreeMap::new(), open: Vec::new(), filling: Vec::new() };
     let mut functions = Vec::new();
     let mut left_out = Vec::new();
     for (export, module) in &all.exports {
@@ -731,7 +781,12 @@ pub fn header(all: &Crate, title: &str) -> Written {
     }
 
     let mut macros = String::new();
-    let mut used = words(&format!("{opaque}{enums}{structs}{calls}"));
+    let mut guard: String = title.to_ascii_uppercase().chars().map(|letter| if letter.is_ascii_alphanumeric() { letter } else { '_' }).collect();
+    if guard.starts_with(|first: char| first.is_ascii_digit()) {
+        guard.insert(0, '_');
+    }
+    guard.push_str("_H");
+    let mut used = words(&format!("{guard} {opaque}{enums}{structs}{calls}"));
     used.append(&mut taken.taken);
     for (item, module) in &all.items {
         let Kind::Const(ty, value) = &item.kind else { continue };
@@ -744,8 +799,6 @@ pub fn header(all: &Crate, title: &str) -> Written {
         }
     }
 
-    let raw_guard: String = title.to_ascii_uppercase().chars().map(|letter| if letter.is_ascii_alphanumeric() { letter } else { '_' }).collect();
-    let guard = if raw_guard.as_bytes().first().is_some_and(u8::is_ascii_digit) { format!("_{raw_guard}") } else { raw_guard };
     let safe_title = title.replace("*/", "* /").replace("/*", "/ *").replace(['\r', '\n'], " ");
     let mut out = format!("/* Written by cbindgen from the crate `{safe_title}`. Don't change it by hand. */\n");
     if !left_out.is_empty() {
@@ -756,7 +809,7 @@ pub fn header(all: &Crate, title: &str) -> Written {
         }
         out.push_str(" */\n");
     }
-    out.push_str(&format!("\n#ifndef {guard}_H\n#define {guard}_H\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n"));
+    out.push_str(&format!("\n#ifndef {guard}\n#define {guard}\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n"));
     for part in [macros, opaque] {
         if !part.is_empty() {
             out.push_str(&part);
@@ -765,6 +818,6 @@ pub fn header(all: &Crate, title: &str) -> Written {
     }
     out.push_str(&enums);
     out.push_str(&structs);
-    out.push_str(&format!("#ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n{calls}#ifdef __cplusplus\n}}\n#endif\n\n#endif /* {guard}_H */\n"));
+    out.push_str(&format!("#ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n{calls}#ifdef __cplusplus\n}}\n#endif\n\n#endif /* {guard} */\n"));
     Written { header: out, left_out, functions: functions.len() }
 }

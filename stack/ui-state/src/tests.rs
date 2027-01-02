@@ -22,9 +22,9 @@ mod layouts;
 mod lifecycle;
 mod gestures;
 mod links;
-// Left out of the build: Rattle refuses the type `Mapped<User, str>`, since `str` has no size, and its `panic` is
-// "abort".
-#[cfg(panic = "unwind")]
+// Left out of the build by an attribute that is never true: Rattle refuses the type `Mapped<User, str>`, since `str` has
+// no size.
+#[cfg(all(panic = "unwind", panic = "abort"))]
 mod mapped;
 mod motion;
 mod mounted;
@@ -287,4 +287,38 @@ fn a_run_that_never_settles_stops_and_shows_nothing_new() {
     assert_eq!(app.event("echo"), Some(Err(Runaway)));
     assert_eq!(app.shown(), &before);
     const { assert!(MAX_MESSAGES > 0) };
+}
+
+#[test]
+fn a_reader_that_left_is_not_woken_by_an_earlier_write() {
+    let mut signals = Signals::new();
+    let s = signals.create(1u32);
+    signals.read(s, 7);
+    signals.read(s, 8);
+    signals.set(s, 2).unwrap();
+    signals.unsubscribe(7);
+    assert_eq!(signals.take_woken(), [8]);
+}
+
+#[test]
+fn a_dropped_signal_is_not_updated() {
+    let mut signals = Signals::new();
+    let s = signals.create(1u32);
+    signals.drop_signal(s).unwrap();
+    assert_eq!(signals.update(s, |_| panic!("there is no value to change")), Err(Dropped(s)));
+}
+
+#[test]
+fn the_census_names_each_live_signal_and_counts_each_reader_once() {
+    let mut signals = Signals::new();
+    let first = signals.create("first");
+    let gone = signals.create("gone");
+    signals.drop_signal(gone).unwrap();
+    let second = signals.create("second");
+    for reader in [4, 4, 5] {
+        signals.read(second, reader);
+    }
+    assert_eq!(signals.census(), [(first, 0), (second, 2)]);
+    signals.set(second, "written").unwrap();
+    assert_eq!(signals.census(), [(first, 0), (second, 0)]);
 }

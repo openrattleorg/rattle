@@ -244,11 +244,13 @@ fn a_body_reads_the_request_and_shapes_the_answer() {
     assert_eq!(refused.headers().iter().filter(|(n, _)| n == "content-type").count(), 1);
 
     // What a body may not set.
-    let request = Request { method: "POST".into(), path: "/".into(), query: Some("a+b=c+d&e".into()), version: (1, 1), headers: vec![] };
+    let request = Request { method: "POST".into(), path: "/".into(), query: Some("a+b=c+d&e&%zz=1&bad=%zz&bad=2&last=3".into()), version: (1, 1), headers: vec![] };
     let call = Call { request: &request, params: Vec::new(), body: b"", peer: None };
     let mut cx = Context::new(&call, Arc::default());
     assert_eq!(cx.query_param("a b"), Some("c d".to_string()));
     assert_eq!(cx.query_param("e"), Some(String::new()));
+    // A name that does not decode is no name asked for; a value that does not is none, whatever follows it.
+    assert_eq!((cx.query_param("last"), cx.query_param("bad"), cx.query_param("none")), (Some("3".to_string()), None, None));
     for status in [100, 199, 204, 205, 304, 600] {
         assert_eq!(cx.set_status(status), Err(BadStatus(status)));
     }
@@ -446,6 +448,63 @@ fn decoders_refuse_what_is_not_one_value() {
             assert!(format.decode(&whole[..end]).is_err(), "{format:?} took {end} bytes");
         }
     }
+}
+
+#[test]
+fn every_format_reads_as_deep_as_json_and_no_deeper() {
+    let arrays: fn(Value) -> Value = |v| Value::Array(vec![v]);
+    let objects: fn(Value) -> Value = |v| Value::Object(vec![("k".to_string(), v)].into());
+    for format in Format::ALL {
+        for wrap in [arrays, objects] {
+            // Empty, so nothing is ever read below the innermost one.
+            for innermost in [Value::Array(vec![]), Value::Object(vec![].into())] {
+                let deepest = (1..json::MAX_DEPTH).fold(innermost, |v, _| wrap(v));
+                assert_eq!(format.decode(&format.encode(&deepest)), Ok(deepest.clone()), "{format:?}");
+                let deeper = format.encode(&wrap(deepest));
+                assert_eq!(format.decode(&deeper).map_err(|m| m.why), Err("nested too deep"), "{format:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_transport_keeps_a_cookie_as_its_field_says() {
+    // Each call answers one Set-Cookie field; then the jar it leaves.
+    const STEPS: [(&str, &[(&str, &str)]); 9] = [
+        ("a=1; Path=/; HttpOnly", &[("a", "1")]),
+        ("b=2; Max-Age=60", &[("a", "1"), ("b", "2")]),
+        ("a=3", &[("a", "3"), ("b", "2")]),
+        ("c=4; SECURE", &[("a", "3"), ("b", "2")]),
+        ("a=5; secure", &[("a", "3"), ("b", "2")]),
+        ("d=6; max-age=0", &[("a", "3"), ("b", "2")]),
+        ("a=; Max-Age = -1 ", &[("b", "2")]),
+        ("b=7; max-age=soon", &[("b", "7")]),
+        ("b=8; max-age=1; max-age=0", &[]),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = server::Server::new(listener).unwrap();
+    let stopper = server.stopper();
+    let sent: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+    let (seen, next) = (sent.clone(), AtomicUsize::new(0));
+    let handler: server::Handler = Box::new(move |call: &Call| {
+        let cookies = call.request.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+        seen.lock().unwrap().push(cookies.map(|(_, value)| value.to_string()).collect());
+        Response::text(200, "").header("SET-COOKIE", STEPS[next.fetch_add(1, Ordering::SeqCst)].0).unwrap()
+    });
+    let serving = std::thread::spawn(move || server.serve(Router::new().route("POST", "/c", handler)));
+    let transport = HttpTransport::new(&format!("http://{address}//"));
+    let pairs = |jar: &[(&str, &str)]| jar.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+    for (field, jar) in STEPS {
+        assert_eq!(transport.post("/c", "text/plain", Vec::new()).unwrap().status, 200);
+        assert_eq!(transport.cookies(), pairs(jar), "{field}");
+    }
+    stopper.stop(Duration::from_secs(5));
+    serving.join().unwrap().unwrap();
+    // What was kept is sent on the next call, in one field; none when there is none.
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent[0], Vec::<String>::new());
+    assert_eq!((&sent[1][..], &sent[2][..]), (&["a=1".to_string()][..], &["a=1; b=2".to_string()][..]));
 }
 
 #[test]

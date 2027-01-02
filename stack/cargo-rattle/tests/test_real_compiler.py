@@ -42,15 +42,18 @@ class WhatCounts(unittest.TestCase):
 
 
 class Package(unittest.TestCase):
-    """A stand-in compiler that writes the outputs it is asked for, and refuses an input that is not there."""
+    """A stand-in compiler that writes the outputs it is asked for, and refuses an input that is not there or that was
+    made for the other kind of panic."""
 
     STAND_IN = r"""#!/bin/bash
 set -eu
-[ "$1 $5" != "$FAIL" ] || exit 3
+[ "$1 $5 $7" != "$FAIL" ] || exit 3
+panic=$7
 while [ $# -gt 0 ]; do
   case $1 in
-    --output | --codegen-output | --export-output) echo made > "$2"; shift ;;
-    *.rti | *.rtc | *.rtb | *.rtg | *.rt) [ -f "$1" ] || { echo "no $1" >&2; exit 4; } ;;
+    --output | --codegen-output | --export-output) echo "$panic" > "$2"; shift ;;
+    *.rti | *.rtc | *.rtb | *.rtg) [ "$(cat "$1")" = "$panic" ] || { echo "no $1 for $panic" >&2; exit 4; } ;;
+    *.rt) [ -f "$1" ] || { echo "no $1" >&2; exit 4; } ;;
   esac
   shift
 done
@@ -67,16 +70,18 @@ done
             real_compiler.build_package(compiler, made)
         return made
 
-    def test_it_has_the_compiler_and_every_file_of_each_library_crate(self):
+    def test_it_has_the_compiler_and_every_file_of_each_library_crate_for_each_kind_of_panic(self):
         made = self.package()
         self.assertTrue((made / "rattle").is_file())
         crates = ("core", "os", "access", "heap", "global", "alloc", "std")
-        self.assertEqual({p.name for p in (made / "std").iterdir()},
-                         {c + "." + kind for c in crates for kind in ("rti", "rtc", "rtb", "rtg", "rts")})
+        for panic, std in (("abort", "std"), ("unwind", "std-unwind")):
+            self.assertEqual({p.name: p.read_text(encoding="utf-8").strip() for p in (made / std).iterdir()},
+                             {c + "." + kind: panic for c in crates for kind in ("rti", "rtc", "rtb", "rtg", "rts")})
 
     def test_a_step_that_fails_ends_the_run(self):
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.package(fail="bodies heap")
+        for panic in ("abort", "unwind"):
+            with self.subTest(panic), self.assertRaises(subprocess.CalledProcessError):
+                self.package(fail="bodies heap " + panic)
 
 
 if __name__ == "__main__":

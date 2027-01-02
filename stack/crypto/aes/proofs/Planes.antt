@@ -1,0 +1,164 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- to_planes and from_planes, bit by bit.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.aes.crate.proofs.Blocks use pos-lt, pos-pos, unslice-get, unslice-len
+from Rattle.aes.crate.proofs.Ortho use orth-bit
+from Rattle.aes.crate.proofs.Shift use bitat-test
+from Rattle.aes.specs use lane, lane_from, pos, rank, raw, unslice, orth
+from native.Bits use digit_laws, test_bit, test_bit-two-pow-sub-one, test_bit_of_lt-two-pow, zero-test_bit
+from native.Bool use eqb, leb, ltb
+from native.List use ext_get_or, get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+from RattleGenerated.Prelude use ◌≢◌
+
+-- A bit of a byte at 8 or above is clear.
+pub byte-hi : (v m : ℕ) → v < 2 ^ 8 → 8 ≤ m → test_bit v m ≡ false
+byte-hi v m h1 h2 = test_bit_of_lt-two-pow 8 v m h1 h2
+
+pub rep0 : (n b : ℕ) → get_or (replicate n zero) b zero ≡ zero
+unfolding replicate
+rep0 zero b = refl
+rep0 (suc n) zero = refl
+rep0 (suc n) (suc b) = rep0 n b
+
+-- One more byte in x.
+pub x-step : (x v r i : ℕ) (f : ℕ → ℕ) → i < 64 → r < 8 → v < 2 ^ 8 → f r ≡ v
+    → test_bit x i ≡ cond (ltb (i / 8) r) (test_bit (f (i / 8)) (i % 8)) false
+    → test_bit (bit_or x ((v * 2 ^ (8 * r)) % 2 ^ 64)) i ≡ cond (ltb (i / 8) (r + 1)) (test_bit (f (i / 8)) (i % 8)) false
+x-step x v r i f hi hr hv hb ih =
+    elim (leb (r + 1) (i / 8)) as (λ c. leb (r + 1) (i / 8) ≡ c → test_bit (bit_or x ((v * 2 ^ (8 * r)) % 2 ^ 64)) i ≡ cond (ltb (i / 8) (r + 1)) (test_bit (f (i / 8)) (i % 8)) false)
+      [ true ↦ λ e.
+          let hh : test_bit v (i - 8 * r) ≡ false = byte-hi v (i - 8 * r) hv (grind_qf only (e)) in
+          simp digit_laws (grind_qf (ih, hh, e))
+      | false ↦ λ e.
+          elim (leb r (i / 8)) as (λ c. leb r (i / 8) ≡ c → test_bit (bit_or x ((v * 2 ^ (8 * r)) % 2 ^ 64)) i ≡ cond (ltb (i / 8) (r + 1)) (test_bit (f (i / 8)) (i % 8)) false)
+            [ true ↦ λ e2.
+                let veq : i / 8 ≡ r = grind_qf only (e, e2) in
+                let hh : f (i / 8) ≡ v = ap f veq ∙ hb in
+                let iq : i - 8 * r ≡ i % 8 = grind_qf only (veq) in
+                simp digit_laws (grind_qf (ih, hh, iq, veq, e))
+            | false ↦ λ e2.
+                simp digit_laws (grind_qf (ih, e, e2)) ] refl ] refl
+
+-- ---- A byte is the sum of its bits.
+
+abbrev pub bv : ℕ → ℕ → ℕ
+bv v zero = 0
+bv v (suc n) = bv v n + cond (test_bit v n) 1 0 * 2 ^ n
+
+abbrev pub bv_ok : ℕ → Bool
+bv_ok zero = true
+bv_ok (suc v) = cond (eqb (bv v 8) v) (bv_ok v) false
+
+pub bv-all : bv_ok 256 ≡ true
+unfolding test_bit
+bv-all = refl
+
+pub bv-at : (n v : ℕ) → bv_ok n ≡ true → v < n → bv v 8 ≡ v
+bv-at zero v h hv = grind_qf only (hv)
+bv-at (suc n) v h hv =
+    elim (leb (suc v) n) as (λ c. leb (suc v) n ≡ c → bv v 8 ≡ v)
+      [ true ↦ λ e. bv-at n v (grind_qf only (h)) (grind_qf only (e))
+      | false ↦ λ e.
+          let veq : v ≡ n = grind_qf only (e, hv) in
+          grind_qf only (h, veq) ] refl
+
+pub lane-bv : (q : List ℕ) (j v : ℕ) → ((c : ℕ) → c < 8 → test_bit (get_or q c 0) j ≡ test_bit v c)
+    → (n : ℕ) → n ≤ 8 → lane_from q j n ≡ bv v n
+lane-bv q j v h zero hn = refl
+lane-bv q j v h (suc n) hn =
+    ap₂ (λ a b. a + b * 2 ^ n) (lane-bv q j v h n (grind_qf only (hn)))
+        (bitat-test (get_or q n 0) j ∙ ap (λ c. cond c 1 0) (h n (grind_qf only (hn))))
+
+pub lane-eq : (q : List ℕ) (j v : ℕ) → v < 2 ^ 8 → ((c : ℕ) → c < 8 → test_bit (get_or q c 0) j ≡ test_bit v c) → lane q j ≡ v
+lane-eq q j v hv h = lane-bv q j v h 8 omega ∙ bv-at 256 v bv-all (grind_qf only (hv))
+
+pub cond0 : (b : ℕ) (x y : Bool) → cond (ltb b 0) x y ≡ y
+cond0 b x y = grind_qf
+
+-- ---- to_planes: the words of the loop, turned by `ortho`, hold the bytes.
+
+pub raw-at : (bytes : List ℕ) (j c : ℕ) → j < 64 → c < 8 → raw bytes (pos j % 8) (8 * (pos j / 8) + c) ≡ test_bit (get_or bytes j 0) c
+raw-at bytes j c hj hc =
+    let p : ℕ = pos j in
+    let e1 : (8 * (p / 8) + c) / 8 ≡ p / 8 = omega (hc) in
+    let e2 : (8 * (p / 8) + c) % 8 ≡ c = omega (hc) in
+    let e3 : 8 * (p / 8) + p % 8 ≡ p = omega in
+    ap₂ (λ a b. test_bit (get_or bytes (pos a) 0) b) (ap (λ z. 8 * z + p % 8) e1 ∙ e3) e2
+    ∙ ap (λ z. test_bit (get_or bytes z 0) c) (pos-pos j hj)
+
+pub unslice-raw : (bytes r : List ℕ) → length bytes ≡ 64 → ((j : ℕ) → j < 64 → get_or bytes j 0 < 2 ^ 8)
+    → ((b i : ℕ) → b < 8 → i < 64 → test_bit (get_or r b 0) i ≡ raw bytes b i)
+    → unslice (orth r) ≡ bytes
+unslice-raw bytes r hl hv hr =
+    ext_get_or 0 (unslice (orth r)) bytes (unslice-len (orth r) ∙ sym hl)
+      (λ j hj.
+         let hj2 : j < 64 = omega (hj, unslice-len (orth r)) in
+         let hp : pos j < 64 = pos-lt j hj2 in
+         unslice-get (orth r) j hj2
+         ∙ lane-eq (orth r) (pos j) (get_or bytes j 0) (hv j hj2)
+             (λ c hc.
+                orth-bit r c (pos j) hc hp
+                ∙ hr (pos j % 8) (8 * (pos j / 8) + c) (omega) (omega (hp, hc))
+                ∙ raw-at bytes j c hj2 hc))
+
+-- ---- from_planes: one byte of a turned word, one step, and the end.
+
+pub byte-of : (w m c : ℕ) → c < 8 → test_bit ((bit_and (w / 2 ^ (8 * m)) 255) % 2 ^ 8) c ≡ test_bit w (8 * m + c)
+byte-of w m c hc =
+    let h255 : test_bit 255 c ≡ ltb c 8 = test_bit-two-pow-sub-one 8 c in
+    simp digit_laws (grind_qf (h255, hc))
+
+pub byte-orth : (q : List ℕ) (w n m c : ℕ) → n < 8 → m < 8 → c < 8 → w ≡ get_or (orth q) n 0
+    → test_bit ((bit_and (w / 2 ^ (8 * m)) 255) % 2 ^ 8) c ≡ test_bit (get_or q c 0) (8 * m + n)
+byte-orth q w n m c hn hm hc hw =
+    let h : 8 * m + c < 64 = omega (hm, hc) in
+    let e1 : (8 * m + c) % 8 ≡ c = omega (hc) in
+    let e2 : 8 * ((8 * m + c) / 8) + n ≡ 8 * m + n = omega (hc) in
+    byte-of w m c hc ∙ ap (λ z. test_bit z (8 * m + c)) hw ∙ orth-bit q n (8 * m + c) hn h
+    ∙ ap₂ (λ a i. test_bit (get_or q a 0) i) e1 e2
+
+pub put-step : (q bytes : List ℕ) (n m v : ℕ) → n < 8 → m < 8 → length bytes ≡ 64
+    → ((c : ℕ) → c < 8 → test_bit v c ≡ test_bit (get_or q c 0) (8 * m + n))
+    → ((p c : ℕ) → p < 64 → c < 8 → test_bit (get_or bytes p 0) c ≡ cond (ltb (rank (pos p)) (8 * n + m)) (test_bit (get_or q c 0) (pos p)) false)
+    → (p c : ℕ) → p < 64 → c < 8
+    → test_bit (get_or (set bytes (pos (8 * m + n)) v) p 0) c ≡ cond (ltb (rank (pos p)) (8 * n + (m + 1))) (test_bit (get_or q c 0) (pos p)) false
+put-step q bytes n m v hn hm hl hv h p c hp hc =
+    let j : ℕ = 8 * m + n in
+    let hj : j < 64 = omega (hn, hm) in
+    let ht : pos j < length bytes = omega (hl, pos-lt j hj) in
+    elim (eqb p (pos j)) as (λ e3. eqb p (pos j) ≡ e3 → test_bit (get_or (set bytes (pos j) v) p 0) c ≡ cond (ltb (rank (pos p)) (8 * n + (m + 1))) (test_bit (get_or q c 0) (pos p)) false)
+      [ true ↦ λ e.
+          let veq : p ≡ pos j = grind_qf only (e) in
+          let ep : pos p ≡ j = ap pos veq ∙ pos-pos j hj in
+          let er : rank j ≡ 8 * n + m = omega (hn, hm) in
+          let lt : ltb (rank (pos p)) (8 * n + (m + 1)) ≡ true = ap (λ z. ltb (rank z) (8 * n + (m + 1))) ep ∙ ap (λ z. ltb z (8 * n + (m + 1))) er ∙ grind_qf in
+          ap (λ w. test_bit w c) (ap (λ z. get_or (set bytes (pos j) v) z 0) veq ∙ get_or-set_same bytes (pos j) v 0 ht)
+          ∙ hv c hc
+          ∙ ap (λ i. test_bit (get_or q c 0) i) (sym ep)
+          ∙ sym (ap (λ c2. cond c2 (test_bit (get_or q c 0) (pos p)) false) lt)
+      | false ↦ λ e.
+          let ne : pos j ≢ p = λ e2. grind_qf only (e2, e) in
+          let nr : rank (pos p) ≢ 8 * n + m = λ e2.
+              let p2 : ℕ = pos p in
+              let h2 : p2 < 64 = pos-lt p hp in
+              let back : p2 ≡ j = omega (e2, h2, hn, hm) in
+              ne (sym (sym (pos-pos p hp) ∙ ap pos back)) in
+          let lt : ltb (rank (pos p)) (8 * n + (m + 1)) ≡ ltb (rank (pos p)) (8 * n + m) = grind_qf only (nr) in
+          ap (λ w. test_bit w c) (get_or-set-ne bytes (pos j) p v 0 ne)
+          ∙ h p c hp hc
+          ∙ sym (ap (λ c2. cond c2 (test_bit (get_or q c 0) (pos p)) false) lt) ]  refl
+
+pub bytes-all : (q bytes : List ℕ) → length bytes ≡ 64 → ((p : ℕ) → p < 64 → get_or bytes p 0 < 2 ^ 8)
+    → ((p c : ℕ) → p < 64 → c < 8 → test_bit (get_or bytes p 0) c ≡ test_bit (get_or q c 0) (pos p))
+    → bytes ≡ unslice q
+bytes-all q bytes hl hv h =
+    ext_get_or 0 bytes (unslice q) (hl ∙ sym (unslice-len q))
+      (λ p hp.
+         let hp2 : p < 64 = omega (hp, hl) in
+         sym (unslice-get q p hp2 ∙ lane-eq q (pos p) (get_or bytes p 0) (hv p hp2) (λ c hc. sym (h p c hp2 hc))))

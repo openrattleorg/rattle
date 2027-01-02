@@ -5,7 +5,7 @@ use http::response::Response;
 use http::router::Router;
 use server::Call;
 use std::net::TcpListener;
-#[cfg(panic = "unwind")]
+#[cfg(all(panic = "unwind", panic = "abort"))]
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -71,10 +71,10 @@ fn browser_body(boundary: &str) -> Vec<u8> {
 }
 
 // A build with Rattle leaves out the test of the script and its helper: its std has no `std::process::Command`, and there is no Node.js to run.
-// Rattle's `panic` is "abort", so the attribute keeps it out until a panic can be caught (stack/rattle.sh).
+// The attribute is never true, which keeps it out until then (stack/rattle.sh).
 /// Sends `profile()` from Node's own `FormData` and `fetch`, through
 /// `form.js`'s `send`: the bytes a browser with the script sends.
-#[cfg(panic = "unwind")]
+#[cfg(all(panic = "unwind", panic = "abort"))]
 fn send_from_script(url: &str) -> String {
     let form = profile();
     let script = format!(
@@ -104,7 +104,7 @@ fn send_from_script(url: &str) -> String {
 }
 
 #[test]
-#[cfg(panic = "unwind")]
+#[cfg(all(panic = "unwind", panic = "abort"))]
 fn a_form_with_a_file_reaches_the_function_the_same_with_or_without_a_script() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     SAVED.lock().unwrap().clear();

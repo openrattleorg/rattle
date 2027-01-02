@@ -1,0 +1,113 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `GHash::finish` of src/ghash.rt needs: the last block of GHASH after the padded additional data and ciphertext.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.gcm.crate.proofs.Padded use length-zeros
+from Rattle.gcm.specs use be_bytes, be_num, block, ghash, ghash_blocks, ghash_input, ghash_run, ghash_step, zero_pad
+from native.List use drop, drop-append, drop-append_of_le, drop_left, drop_of_length-le, length, length-append, length-drop, take, take-append_of_le, take_of_length-le
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub big-be : (n : ℕ) → big_endian 8 n ≡ be_bytes 8 n
+big-be n = grind_qf
+
+pub be-num-bytes : (n : ℕ) → n < 2 ^ 128 → be_num (be_bytes 16 n) ≡ n
+be-num-bytes n h = grind_qf
+
+pub gb-run : (h : ℕ) (x : List ℕ) (i : ℕ) → ghash_blocks h x i ≡ ghash_run h 0 x i
+gb-run h x zero = refl
+gb-run h x (suc i) = ap (λ t. ghash_step h t (be_num (block x i))) (gb-run h x i)
+
+-- Blocks that lie inside the first part do not see what is appended.
+pub block-append : (x l : List ℕ) (i : ℕ) → 16 * i + 16 ≤ length x → block (x ++ l) i ≡ block x i
+block-append x l i h =
+    let m : length (drop (16 * i) x) ≡ length x - 16 * i = length-drop (16 * i) x in
+    ap (take 16) (drop-append_of_le (16 * i) x l omega) ∙ take-append_of_le 16 (drop (16 * i) x) l omega
+
+pub run-append : (h y : ℕ) (x l : List ℕ) (i : ℕ) → 16 * i ≤ length x → ghash_run h y (x ++ l) i ≡ ghash_run h y x i
+run-append h y x l zero hl = refl
+run-append h y x l (suc i) hl =
+    ap₂ (λ t b. ghash_step h t (be_num b)) (run-append h y x l i omega) (block-append x l i omega)
+
+-- The last block of GHASH is the block of the two lengths.
+pub block-last : (x l : List ℕ) (i : ℕ) → length x ≡ 16 * i → length l ≡ 16 → block (x ++ l) i ≡ l
+block-last x l i hx hl =
+    ap (λ k. take 16 (drop k (x ++ l))) (sym hx) ∙ ap (take 16) (drop_left x l) ∙ take_of_length-le l {i = 16} omega
+
+pub length-be : (c n : ℕ) → length (be_bytes c n) ≡ c
+length-be zero n = refl
+length-be (suc c) n = ap suc (length-be c n)
+
+pub pad-len : (d : List ℕ) → (length d + length (zero_pad d)) % 16 ≡ 0
+pad-len d =
+    let z : length (zero_pad d) ≡ (16 - length d % 16) % 16 = length-zeros _ in
+    omega
+
+pub ghash-final : (h y : ℕ) (aad ct : List ℕ) → h < 2 ^ 128
+    → y ≡ ghash_run h 0 (aad ++ zero_pad aad ++ ct ++ zero_pad ct) (length (aad ++ zero_pad aad ++ ct ++ zero_pad ct) / 16)
+    → be_bytes 16 (ghash_step h y (be_num (be_bytes 8 (8 * length aad) ++ be_bytes 8 (8 * length ct))))
+      ≡ ghash (be_bytes 16 h) aad ct
+ghash-final h y aad ct hh hy =
+    let l1 = be_bytes 8 (8 * length aad) in
+    let l2 = be_bytes 8 (8 * length ct) in
+    let l = l1 ++ l2 in
+    let x = aad ++ zero_pad aad ++ ct ++ zero_pad ct in
+    let ll : length l ≡ 16 = length-append l1 l2 ∙ ap₂ ◌+◌ (length-be 8 (8 * length aad)) (length-be 8 (8 * length ct)) in
+    let e1 : length x ≡ length (aad ++ zero_pad aad ++ ct) + length (zero_pad ct) = length-append (aad ++ zero_pad aad ++ ct) _ in
+    let e2 : length (aad ++ zero_pad aad ++ ct) ≡ length (aad ++ zero_pad aad) + length ct = length-append (aad ++ zero_pad aad) _ in
+    let e3 : length (aad ++ zero_pad aad) ≡ length aad + length (zero_pad aad) = length-append aad _ in
+    let hn : length x ≡ 16 * (length x / 16) = omega (e1, e2, e3, pad-len aad, pad-len ct) in
+    let g1 : ghash_blocks h (x ++ l) (length x / 16) ≡ y =
+      gb-run h (x ++ l) _ ∙ run-append h 0 x l _ omega ∙ sym hy in
+    let g2 : be_num (block (x ++ l) (length x / 16)) ≡ be_num l = ap be_num (block-last x l _ hn ll) in
+    let m : length (x ++ l) / 16 ≡ suc (length x / 16) = ap (λ k. k / 16) (length-append x l ∙ ap (λ k. length x + k) ll) ∙ omega in
+    let ins : ghash_input aad ct ≡ x ++ l = append_assoc x l1 l2 in
+    ap (be_bytes 16) (sym (ap₂ (ghash_step h) g1 g2))
+      ∙ ap (be_bytes 16) (ap (λ k. ghash_blocks h (x ++ l) k) (sym m))
+      ∙ ap (be_bytes 16) (ap₂ (λ a b. ghash_blocks a b (length b / 16)) (sym (be-num-bytes h hh)) (sym ins))
+
+-- A block of what is appended is a block of the whole, when the first part is whole blocks.
+pub block-shift : (x z : List ℕ) (m n : ℕ) → length x ≡ 16 * m → block (x ++ z) (m + n) ≡ block z n
+block-shift x z m n h =
+    let k : 16 * (m + n) ≡ length x + 16 * n = omega in
+    let d : drop (length x + 16 * n) x ≡ [] = drop_of_length-le x {i = length x + 16 * n} omega in
+    let e : length x + 16 * n - length x ≡ 16 * n = omega in
+    ap (λ j. take 16 (drop j (x ++ z))) k
+      ∙ ap (take 16) (drop-append (length x + 16 * n) x z ∙ ap₂ ◌++◌ d (ap (λ j. drop j z) e))
+
+-- GHASH goes on from the state that the blocks before left: the blocks of a first part, then of a second.
+pub run-chain : (h y : ℕ) (x z : List ℕ) (m n : ℕ) → length x ≡ 16 * m
+    → ghash_run h y (x ++ z) (m + n) ≡ ghash_run h (ghash_run h y x m) z n
+run-chain h y x z m zero hx =
+    let e : m + 0 ≡ m = omega in
+    ap (λ k. ghash_run h y (x ++ z) k) e ∙ run-append h y x z m omega
+run-chain h y x z m (suc n) hx =
+    let e : m + suc n ≡ suc (m + n) = omega in
+    ap (λ k. ghash_run h y (x ++ z) k) e
+      ∙ ap₂ (λ t b. ghash_step h t (be_num b)) (run-chain h y x z m n hx) (block-shift x z m n hx)
+
+-- The additional data and then the ciphertext, each padded, are the padded input as `finish` has it.
+pub zp-len : (d : List ℕ) → length (zero_pad d) ≡ (16 - length d % 16) % 16
+zp-len d = length-zeros _
+
+pub chain-all : (h : ℕ) (aad ct : List ℕ)
+    → ghash_run h (ghash_run h 0 (aad ++ zero_pad aad) ((length aad + 15) / 16)) (ct ++ zero_pad ct) ((length ct + 15) / 16)
+      ≡ ghash_run h 0 (aad ++ zero_pad aad ++ ct ++ zero_pad ct) (length (aad ++ zero_pad aad ++ ct ++ zero_pad ct) / 16)
+chain-all h aad ct =
+    let a = aad ++ zero_pad aad in
+    let c = ct ++ zero_pad ct in
+    let e1 : length a ≡ length aad + length (zero_pad aad) = length-append aad _ in
+    let e2 : length c ≡ length ct + length (zero_pad ct) = length-append ct _ in
+    let e3 : length (a ++ c) ≡ length a + length c = length-append a c in
+    let e4 : length (a ++ ct ++ zero_pad ct) ≡ length (a ++ c) = ap length (append_assoc a ct (zero_pad ct)) in
+    let la : length a ≡ 16 * ((length aad + 15) / 16) = omega (e1, zp-len aad) in
+    let k : length (a ++ ct ++ zero_pad ct) / 16 ≡ (length aad + 15) / 16 + (length ct + 15) / 16 = omega (e1, e2, e3, e4, zp-len aad, zp-len ct) in
+    sym (run-chain h 0 a c _ _ la)
+      ∙ ap₂ (λ t j. ghash_run h 0 t j) (sym (append_assoc a ct (zero_pad ct))) (sym k)
+
+pub ghash-key : (hb aad ct : List ℕ) → be_num hb < 2 ^ 128 → ghash (be_bytes 16 (be_num hb)) aad ct ≡ ghash hb aad ct
+ghash-key hb aad ct h =
+    ap (λ k. be_bytes 16 (ghash_blocks k (ghash_input aad ct) (length (ghash_input aad ct) / 16))) (be-num-bytes _ h)

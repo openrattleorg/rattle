@@ -1,0 +1,147 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! An `Rc`'s block goes back to the allocator that it came from, whichever pointer is the last one.
+
+use std::alloc::{AllocError, Allocator, Global};
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+
+/// How many bytes are on loan. It fails once `room` more were lent.
+#[derive(Clone, Copy)]
+struct Counted<'a> {
+    on_loan: &'a Cell<usize>,
+    room: &'a Cell<usize>,
+}
+
+unsafe impl Allocator for Counted<'_> {
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let Some(room) = self.room.get().checked_sub(size) else { return Err(AllocError) };
+        self.room.set(room);
+        self.on_loan.set(self.on_loan.get() + size);
+        Global.allocate(size, align)
+    }
+
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
+        self.on_loan.set(self.on_loan.get() - size);
+        unsafe { Global.deallocate(block, size, align) }
+    }
+}
+
+/// It can't be copied, so it has to come back from its one pointer.
+struct Handle<'a> {
+    handles: &'a Cell<usize>,
+    alloc: Counted<'a>,
+}
+
+impl<'a> Handle<'a> {
+    fn new(handles: &'a Cell<usize>, alloc: Counted<'a>) -> Handle<'a> {
+        handles.set(handles.get() + 1);
+        Handle { handles, alloc }
+    }
+}
+
+impl Drop for Handle<'_> {
+    fn drop(&mut self) {
+        self.handles.set(self.handles.get() - 1);
+    }
+}
+
+unsafe impl Allocator for Handle<'_> {
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        self.alloc.allocate(size, align)
+    }
+
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
+        unsafe { self.alloc.deallocate(block, size, align) }
+    }
+}
+
+struct Loud(&'static str);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        println!("{} ends", self.0);
+    }
+}
+
+/// A child knows its parent, and keeps no parent alive.
+#[derive(Drop)]
+struct Node<'a> {
+    name: Loud,
+    parent: RefCell<Weak<Node<'a>, Counted<'a>>>,
+    children: RefCell<Vec<Rc<Node<'a>, Counted<'a>>>>,
+}
+
+fn node<'a>(name: &'static str, alloc: Counted<'a>) -> Rc<Node<'a>, Counted<'a>> {
+    Rc::new_in(
+        Node { name: Loud(name), parent: RefCell::new(Weak::new_in(alloc)), children: RefCell::new(Vec::new()) },
+        alloc,
+    )
+}
+
+fn main() {
+    let (first, second) = (Cell::new(0), Cell::new(0));
+    let (room, more_room) = (Cell::new(1000), Cell::new(1000));
+    let one = Counted { on_loan: &first, room: &room };
+    let other = Counted { on_loan: &second, room: &more_room };
+
+    // Clones and weak pointers share the block, and the last of them all frees it.
+    let shared = Rc::new_in(7u64, one);
+    let twin = shared.clone();
+    let elsewhere = Rc::new_in(7u64, other);
+    println!("{} {} {}", first.get(), second.get(), shared == elsewhere);
+    println!("{} {}", Rc::ptr_eq(&shared, &twin), Rc::ptr_eq(&shared, &elsewhere));
+    let weak = Rc::downgrade(&shared);
+    println!("{} {} {:?}", Rc::strong_count(&shared), Rc::weak_count(&shared), weak.upgrade());
+    drop(shared);
+    println!("{} {:?}", first.get(), Rc::try_unwrap(twin));
+    println!("{} {:?} {}", first.get(), weak.upgrade(), weak.weak_count());
+    let last = weak.clone();
+    drop(weak);
+    println!("{}", first.get());
+    drop(last);
+    println!("{} {}", first.get(), second.get());
+
+    // A write to a shared value moves this owner to a block of the same allocator's.
+    let mut mine = Rc::new_in(1u32, one);
+    let theirs = mine.clone();
+    *Rc::make_mut(&mut mine) += 1;
+    println!("{} {} {}", mine, theirs, first.get());
+    let watcher = Rc::downgrade(&mine);
+    *Rc::make_mut(&mut mine) += 1;
+    println!("{:?} {:?} {}", mine, watcher.upgrade(), Rc::weak_count(&mine));
+    drop((mine, theirs, watcher));
+    println!("{}", first.get());
+
+    // Parent and child point to each other, and one way is weak.
+    let parent = node("parent", one);
+    let child = node("child", one);
+    *child.parent.borrow_mut() = Rc::downgrade(&parent);
+    parent.children.borrow_mut().push(child.clone());
+    let above = child.parent.borrow().upgrade();
+    println!("{:?}", above.map(|found| found.name.0));
+    let two_nodes = first.get();
+    drop(parent);
+    println!("{} {}", first.get() == two_nodes, child.parent.borrow().upgrade().is_none());
+    drop(child);
+    println!("{} {}", first.get(), Rc::allocator(&elsewhere).on_loan.get());
+
+    // Each way to give up a pointer drops its handle, once.
+    let handles = Cell::new(0);
+    let mut only = Rc::new_in(1u8, Handle::new(&handles, one));
+    *Rc::get_mut(&mut only).unwrap() += 1;
+    println!("{} {} {}", only, handles.get(), Rc::allocator(&only).handles.get());
+    println!("{} {}", Rc::try_unwrap(only).is_ok(), handles.get());
+    println!("{:?} {}", Rc::into_inner(Rc::new_in(3u8, Handle::new(&handles, one))), handles.get());
+    drop(Rc::new_in(4u8, Handle::new(&handles, one)));
+    drop(Weak::<u8, _>::new_in(Handle::new(&handles, one)));
+    println!("{} {}", handles.get(), first.get());
+
+    room.set(0);
+    println!("{} {}", Rc::try_new_in(5u8, Handle::new(&handles, one)).is_err(), handles.get());
+    println!("{:?} {:?}", Rc::try_new_in(5u8, one), Weak::<u8, _>::new_in(one).upgrade());
+    drop(elsewhere);
+    println!("{} {}", first.get(), second.get());
+    println!("{}", size_of::<Rc<u8>>() == size_of::<usize>() && size_of::<Option<Weak<u8>>>() == size_of::<usize>());
+}

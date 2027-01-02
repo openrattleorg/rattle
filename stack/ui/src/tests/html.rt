@@ -53,3 +53,88 @@ fn html_nested_past_the_limit_stands_side_by_side() {
     assert_eq!(out.code.matches("div {").count(), 100_000);
     assert!(out.code.lines().all(|line| line.len() < 4 * MAX_DEPTH + 40));
 }
+
+/// What the HTML becomes, with nothing flagged.
+fn clean(html: &str) -> String {
+    let translation = to_markup(html);
+    assert_eq!(translation.flags, [], "{html}");
+    translation.code
+}
+
+#[test]
+fn entities_are_read_and_unknown_ones_stay() {
+    assert_eq!(
+        clean("<p>&amp;&lt;&gt;&quot;&apos;&copy;&reg;&hellip;&mdash;&ndash;&#65;&#x42;&#X43;&nbsp;</p>"),
+        "markup!(p { \"&<>\\\"'©®…—–ABC\\u{a0}\" })\n"
+    );
+    // An ampersand that begins no entity is only an ampersand.
+    assert_eq!(clean("<p title='a & b'>x & y; &; &a b;</p>"), "markup!(p { title: \"a & b\", \"x & y; &; &a b;\" })\n");
+    let t = to_markup("<p>&#x; &#1114112;</p>");
+    assert_eq!(t.flags, [Flag::UnknownEntity("&#x;".into()), Flag::UnknownEntity("&#1114112;".into())]);
+    assert_eq!(t.code, "markup!(p { \"&#x; &#1114112;\" })\n");
+}
+
+#[test]
+fn attributes_are_read_in_each_way_html_writes_them() {
+    assert_eq!(
+        clean("<input type=checkbox checked data-x='1' value=\"a &amp; b\"/><p>x</p>"),
+        "markup!(input { r#type: \"checkbox\", checked: true, \"data-x\": \"1\", value: \"a & b\" })\nmarkup!(p { \"x\" })\n"
+    );
+    assert_eq!(
+        clean("<a href=x/y?a=1&amp;b title = \"t>'\" viewbox=0 aria-label=''>q</a>"),
+        "markup!(a { href: \"x/y?a=1&b\", title: \"t>'\", viewBox: \"0\", aria_label: \"\", \"q\" })\n"
+    );
+    assert_eq!(clean("<div/><use xlink:href='#a'></use>"), "markup!(div {})\nmarkup!(r#use { \"xlink:href\": \"#a\" })\n");
+}
+
+#[test]
+fn elements_that_hold_text_are_read_to_their_end_tag() {
+    assert_eq!(
+        clean("<title>a &amp; <i>b</title><style>a &amp; <i>b</style><script src=a.js></script><textarea>\n</textarea>"),
+        "markup!(title { \"a & <i>b\" })\nmarkup!(style { \"a &amp; <i>b\" })\nmarkup!(script { src: \"a.js\" })\nmarkup!(textarea { \"\\n\" })\n"
+    );
+    assert_eq!(clean("<p>1 < 2<br>3 <4</p>"), "markup!(p {\n    \"1 < 2\"\n    br {}\n    \"3 <4\"\n})\n");
+}
+
+#[test]
+fn an_element_left_open_ends_with_its_parent() {
+    let t = to_markup("<ul><li>one<li>two</ul><p>x");
+    assert_eq!(t.flags, [Flag::Unclosed("li".into()), Flag::Unclosed("li".into()), Flag::Unclosed("p".into())]);
+    assert_eq!(
+        t.code,
+        "markup!(ul {\n    li {\n        \"one\"\n        li { \"two\" }\n    }\n})\nmarkup!(p { \"x\" })\n"
+    );
+}
+
+#[test]
+fn comments_become_comments_of_one_line() {
+    let t = to_markup("<!-- a\n   b --><p><!--c--></p><!--d");
+    assert_eq!(t.flags, [Flag::Comment, Flag::Comment, Flag::Comment]);
+    assert_eq!(t.code, "// <!-- a b -->\nmarkup!(p {\n    // <!-- c -->\n})\n// <!-- d -->\n");
+}
+
+#[test]
+fn only_the_indentation_of_the_page_is_dropped() {
+    assert_eq!(
+        clean("<p>\n  <b>a</b> <i>b</i>\n</p>"),
+        "markup!(p {\n    b { \"a\" }\n    \" \"\n    i { \"b\" }\n})\n"
+    );
+    let t = to_markup("<div>\n  <my-box>\n    <b>x</b>\n  </my-box>\n</div>");
+    assert_eq!(
+        t.code,
+        "markup!(div {\n    // <my-box> is not a known tag; its children follow\n    b { \"x\" }\n})\n",
+        "also inside a tag that is not known"
+    );
+    let t = to_markup("<pre><b>\n</b><my-x>\n</my-x></pre>");
+    assert_eq!(
+        t.code,
+        "markup!(pre {\n    b { \"\\n\" }\n    // <my-x> is not a known tag; its children follow\n    \"\\n\"\n})\n",
+        "but nowhere inside pre"
+    );
+    let t = to_markup("<my-app>loose<b>x</b>\n<other-one><i>y</i></other-one></my-app>");
+    assert_eq!(
+        t.flags,
+        [Flag::UnknownTag("my-app".into()), Flag::TextOutsideElement("loose".into()), Flag::UnknownTag("other-one".into())]
+    );
+    assert_eq!(t.code, "markup!(b { \"x\" })\nmarkup!(i { \"y\" })\n");
+}
