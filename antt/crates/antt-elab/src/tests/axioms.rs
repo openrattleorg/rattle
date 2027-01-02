@@ -1568,4 +1568,20 @@ fn choice_sensitive_axiom_cone_enforces_layer3a_guard_rule() {
         "words: {}",
         err.words()
     );
+
+    // 9. Two-abbreviation chain inside a `mod _` block with an unused parameter:
+    //    an axiom unfolding the second abbreviation still reaches the first abbreviation's twin mark.
+    let twin_chain_tainted = check(
+        "mod _ (unused : Type 0) where\n  abbrev first_ty : ℕ → Type 0\n  first_ty n = let x : ℕ = assumption in ℕ\n\n  abbrev second_ty : ℕ → Type 0\n  second_ty n = first_ty n\n\n  axiom bad_twin_chain : Id (second_ty zero) zero zero\n",
+    );
+    let err = decl(&twin_chain_tainted, "bad_twin_chain")
+        .errors
+        .first()
+        .expect("bad_twin_chain must be rejected");
+    assert_eq!(
+        err.message.matter().map(|it| it.code()),
+        Some("choice-sensitive-axiom-cone"),
+        "words: {}",
+        err.words()
+    );
 }

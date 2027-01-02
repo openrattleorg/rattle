@@ -547,6 +547,73 @@ impl Table {
         (self.about_item(item)).find_map(|part| part.rows_of_other_items.get(&item).copied())
     }
 
+    /// In-memory C116 Layer 3a lookup of choice marks by kernel item.
+    /// Reads raw rows directly without calling `looks_at`, `whether_it_waits_or_not`, or `Table::get`,
+    /// so it neither triggers `row_missed` nor records a cache read before Layer 3b.
+    pub(crate) fn choice_marks_for(
+        &self,
+        wanted: &[KernelRef],
+    ) -> Option<(GlobalId, antt_tree::made::ChoiceMarks)> {
+        for w in wanted {
+            let Some(key) = w.key() else {
+                continue;
+            };
+            let g = match key {
+                (0, d, _) => self
+                    .rows_of_definitions
+                    .get(d)
+                    .or_else(|| self.common.rows_of_definitions.get(d).map(GlobalId)),
+                item => self.row_of_another_item(item),
+            };
+            let Some(g) = g else {
+                continue;
+            };
+            if self.cut.is_some()
+                && self
+                    .came
+                    .get(self.at(g))
+                    .is_some_and(|came| self.was_there(*came) != [true; 2])
+            {
+                continue;
+            }
+            let (part, at) = self.part(g);
+            let Some(marks) = part.choice_marks.get(&g) else {
+                continue;
+            };
+            let Some(row) = part.rows.get(at).and_then(|c| c.get()) else {
+                continue;
+            };
+            if row.kernel == marks.0 && wanted.contains(&row.kernel) {
+                return Some((g, marks.1.clone()));
+            }
+        }
+        None
+    }
+
+    /// In-memory C116 Layer 3a lookup of choice marks for a specific row `g` without triggering `row_missed`.
+    pub(crate) fn choice_marks_at(&self, g: GlobalId) -> antt_tree::made::ChoiceMarks {
+        if self.cut.is_some()
+            && self
+                .came
+                .get(self.at(g))
+                .is_some_and(|came| self.was_there(*came) != [true; 2])
+        {
+            return antt_tree::made::ChoiceMarks::default();
+        }
+        let (part, at) = self.part(g);
+        let Some(marks) = part.choice_marks.get(&g) else {
+            return antt_tree::made::ChoiceMarks::default();
+        };
+        let Some(row) = part.rows.get(at).and_then(|c| c.get()) else {
+            return antt_tree::made::ChoiceMarks::default();
+        };
+        if row.kernel == marks.0 {
+            marks.1.clone()
+        } else {
+            antt_tree::made::ChoiceMarks::default()
+        }
+    }
+
     /// The row that stands for one of `wanted`, which are forms of one item. It is noted as a row from [`Table::get`] is.
     #[track_caller]
     pub(crate) fn row_that_is(&self, wanted: &[KernelRef]) -> Option<(GlobalId, &Global)> {
