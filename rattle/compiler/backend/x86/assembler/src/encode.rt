@@ -352,6 +352,8 @@ fn ucomis(out: &mut Vec<u8>, precision: Precision, x: Xmm, y: Xmm)
     }
 }
 
+/// Writes a relative instruction: the opcode that [`relative_opcode`] writes, and then the
+/// distance in four bytes.
 fn relative(out: &mut Vec<u8>, op: RelativeOp, distance: u32)
     ensures { out.new ≡ out.old ++ spec.relative op distance }
 {
@@ -376,6 +378,7 @@ pub fn relative_opcode(out: &mut Vec<u8>, op: RelativeOp)
     }
 }
 
+/// Writes `prefix` first, and then the instruction as [`direct`] writes it.
 fn prefixed(out: &mut Vec<u8>, prefix: u8, rex: u8, opcode: u16, reg: u8, rm: u8)
     requires { (rex ≤ 0x48) × (reg < 16) × (rm < 16) }
     ensures { out.new ≡ out.old ++ spec.prefixed prefix rex opcode reg rm }
@@ -384,6 +387,8 @@ fn prefixed(out: &mut Vec<u8>, prefix: u8, rex: u8, opcode: u16, reg: u8, rm: u8
     direct(out, rex, opcode, reg, rm);
 }
 
+/// Writes an instruction whose operands are registers: the head, and then a ModRM in mode 3,
+/// which names the two registers.
 fn direct(out: &mut Vec<u8>, rex: u8, opcode: u16, reg: u8, rm: u8)
     requires { (rex ≤ 0x48) × (reg < 16) × (rm < 16) }
     ensures { out.new ≡ out.old ++ spec.direct rex opcode reg rm }
@@ -392,6 +397,8 @@ fn direct(out: &mut Vec<u8>, rex: u8, opcode: u16, reg: u8, rm: u8)
     out.push(modrm(3, reg, rm));
 }
 
+/// Writes an instruction whose operand stands at `[base + offset]`: the head, and then the
+/// address as [`memory`] writes it.
 #[inline(always)]
 fn indirect(out: &mut Vec<u8>, rex: u8, opcode: u16, reg: u8, address: Address)
     requires { (rex ≤ 0x48) × (reg < 16) }
@@ -401,6 +408,9 @@ fn indirect(out: &mut Vec<u8>, rex: u8, opcode: u16, reg: u8, address: Address)
     memory(out, reg, number(address.base), low_bits(address.offset));
 }
 
+/// Writes the ModRM of `[base + offset]` and its displacement: none when the offset is 0 and the
+/// base is not `rbp` or `r13`, which have no form without one; one byte when the offset is
+/// short; and four otherwise.
 #[inline(always)]
 fn memory(out: &mut Vec<u8>, reg: u8, base: u8, offset: u32)
     ensures { out.new ≡ out.old ++ spec.memory reg base offset }
@@ -416,6 +426,8 @@ fn memory(out: &mut Vec<u8>, reg: u8, base: u8, offset: u32)
     }
 }
 
+/// Writes the ModRM byte in `mode`, and then a SIB byte that names no index when the base is
+/// `rsp` or `r12`, which have no form without one.
 #[inline(always)]
 fn based(out: &mut Vec<u8>, mode: u8, reg: u8, base: u8)
     requires { mode < 4 }
@@ -428,6 +440,7 @@ fn based(out: &mut Vec<u8>, mode: u8, reg: u8, base: u8)
     }
 }
 
+/// Writes the REX prefix and the opcode bytes.
 #[inline(always)]
 fn head(out: &mut Vec<u8>, rex: u8, opcode: u16, reg: u8, rm: u8)
     requires { (rex ≤ 0x48) × (reg < 16) × (rm < 16) }
@@ -437,6 +450,8 @@ fn head(out: &mut Vec<u8>, rex: u8, opcode: u16, reg: u8, rm: u8)
     opcode_bytes(out, opcode);
 }
 
+/// Writes the REX byte when there is one: `rex` with the high bits, or `REX` with them alone
+/// when the high bits reach a register above 7.
 #[inline(always)]
 fn rex_prefix(out: &mut Vec<u8>, rex: u8, high_bits: u8)
     requires { (rex ≤ 0x48) × (high_bits < 8) }
@@ -449,6 +464,7 @@ fn rex_prefix(out: &mut Vec<u8>, rex: u8, high_bits: u8)
     }
 }
 
+/// Writes the opcode: one byte, or `0x0F` before it when it does not fit in one.
 #[inline(always)]
 fn opcode_bytes(out: &mut Vec<u8>, opcode: u16)
     ensures { out.new ≡ out.old ++ spec.opcode_bytes opcode }
@@ -460,6 +476,7 @@ fn opcode_bytes(out: &mut Vec<u8>, opcode: u16)
     }
 }
 
+/// Writes `n` to `out` as 4 bytes, least significant first.
 #[inline(always)]
 pub fn four_bytes(out: &mut Vec<u8>, n: u32)
     ensures { out.new ≡ out.old ++ little_endian 4 n }
