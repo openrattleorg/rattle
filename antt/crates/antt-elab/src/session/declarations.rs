@@ -114,6 +114,7 @@ impl Elaborating {
             figs,
             mut built,
             admitted: by_the_core,
+            choices,
         } = e;
         let owners = Owners::of(&specs, tk);
         // (A refusal of the kernel's that stands in a limit's place was put there after the task, which had named the first member for the limit.)
@@ -177,8 +178,12 @@ impl Elaborating {
                         .find_map(|((n, ..), w)| w.then(|| crate::names::shown(tk.text(*n))))
                 };
                 let mut outs = outs.into_iter();
+                let mut choices = choices.into_iter();
                 for (j, (name, ..)) in specs.iter().enumerate() {
                     let out = outs.next();
+                    let mut choice = choices.next().unwrap_or_default();
+                    // Only the signatures stand when bodies have holes; discard body marks.
+                    choice.body_choice = None;
                     let (gs, us) = (
                         std::mem::take(&mut goals_by[j]),
                         std::mem::take(&mut unsolved_by[j]),
@@ -245,7 +250,7 @@ impl Elaborating {
                     };
                     let (skeleton, determined) =
                         out.map_or((Vec::new(), Vec::new()), |o| (o.skeleton, o.determined));
-                    enter(
+                    let g = enter(
                         scope,
                         &mut self.table,
                         *name,
@@ -254,6 +259,13 @@ impl Elaborating {
                         skeleton,
                         determined,
                     );
+                    if choice.is_any() && kref != KernelRef::Unadmitted {
+                        #[expect(
+                            clippy::disallowed_fields,
+                            reason = "it writes the group's own entry, as the group is admitted"
+                        )]
+                        self.table.choice_marks.insert(g, (kref, choice));
+                    }
                 }
             }
             Ok(outs) => {
@@ -274,9 +286,10 @@ impl Elaborating {
                     rep.note_each(with_what_is_shown(mine, &waiting, (&[], &[], None)));
                     reports.push(rep.settled());
                 }
+                let mut choices = choices.into_iter();
                 for (((name, ..), out), kref) in specs.iter().zip(outs).zip(by_the_core) {
                     let (table, kind) = (&mut self.table, GlobalKind::Def);
-                    enter(
+                    let g = enter(
                         scope,
                         table,
                         *name,
@@ -285,6 +298,14 @@ impl Elaborating {
                         out.skeleton,
                         out.determined,
                     );
+                    let choice = choices.next().unwrap_or_default();
+                    if choice.is_any() && kref != KernelRef::Unadmitted {
+                        #[expect(
+                            clippy::disallowed_fields,
+                            reason = "it writes the group's own entry, as the group is admitted"
+                        )]
+                        self.table.choice_marks.insert(g, (kref, choice));
+                    }
                 }
                 self.decls.extend(reports.into_iter().rev());
             }

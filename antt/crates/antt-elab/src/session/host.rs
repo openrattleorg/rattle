@@ -331,6 +331,20 @@ impl Looks for Host<'_> {
         &self.around
     }
 
+    fn choice_marks(&self, g: Item) -> antt_tree::made::ChoiceMarks {
+        self.seen(|seen| seen.choice_marks(GlobalId(g.0)))
+    }
+
+    fn choice_marks_of(&self, it: Kernel) -> Option<(Item, antt_tree::made::ChoiceMarks)> {
+        let forms = match rows::old_kernel(it) {
+            KernelRef::Def(d) | KernelRef::Sealed(d) | KernelRef::Field(d) => {
+                &[KernelRef::Def(d), KernelRef::Sealed(d), KernelRef::Field(d)][..]
+            }
+            it => &[it],
+        };
+        self.seen(|seen| seen.choice_marks_of(forms).map(|(g, m)| (Item(g.0), m)))
+    }
+
     fn row(&self, g: Item) -> &Row {
         #[cfg(test)]
         self.a_tests_fault(&[FaultAt::Signature, FaultAt::Open]);

@@ -21,7 +21,7 @@ const NOT_FOR_A_HAND: &str = "
 /// Of a part of the rows, what the next part has anew.
 const NOT_FOR_A_PART: &str = "
     first is_a_part is_a_walks rows memo came promised out_of_turn promised_names came_lately assumed reaches_a_hole
-    axioms derived fields data_sigs data_dir entered entered_as in_blocks rows_of_definitions rows_of_other_items reach around
+    axioms choice_marks derived fields data_sigs data_dir entered entered_as in_blocks rows_of_definitions rows_of_other_items reach around
     declared_parts opened declared_here";
 
 fn between(text: &'static str, from: &str, to: &str) -> &'static str {

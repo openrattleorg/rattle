@@ -210,6 +210,7 @@ impl World {
             mode: Mode {
                 ask: Ask::Whole,
                 allow_holes: false,
+                signature_recovery: false,
                 hovers: false,
                 asked: Default::default(),
                 advice: true,

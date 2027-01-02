@@ -591,6 +591,40 @@ impl<'a> Seen<'a> {
         Row::of(row)
     }
 
+    /// In-memory C116 Layer 3a choice-sensitivity marks for `g`, guarded by its current kernel identity
+    /// without triggering `row_missed` or recording a cache read.
+    pub fn choice_marks(&self, g: GlobalId) -> antt_tree::made::ChoiceMarks {
+        self.table.choice_marks_at(g)
+    }
+
+    /// Look up in-memory C116 Layer 3a choice-sensitivity marks by kernel identity without triggering
+    /// `row_missed` or recording a cache read (Layer 3b adds persisted marks and taint-read tracking).
+    /// Resolves generated `Made::Abbrev` twins back to their owning declaration by name, including
+    /// twins reached through earlier abbreviations.
+    pub fn choice_marks_of(
+        &self,
+        wanted: &[KernelRef],
+    ) -> Option<(GlobalId, antt_tree::made::ChoiceMarks)> {
+        if let Some(hit) = self.table.choice_marks_for(wanted) {
+            return Some(hit);
+        }
+        for w in wanted {
+            if let KernelRef::Def(d) | KernelRef::Sealed(d) | KernelRef::Field(d) = *w
+                && let Some(def) = self.globals.def(d)
+                && let Some(owner_name) = super::twin::wrapper_name(&def.name)
+                && let Some(owner) = self.globals.lookup(owner_name)
+                && let Some(hit) = self.table.choice_marks_for(&[
+                    KernelRef::Def(owner),
+                    KernelRef::Sealed(owner),
+                    KernelRef::Field(owner),
+                ])
+            {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
     /// Keep a direct line after leaving anonymous blocks only if none of its
     /// arguments uses a parameter from the blocks just left.
     pub(crate) fn line_after_block(

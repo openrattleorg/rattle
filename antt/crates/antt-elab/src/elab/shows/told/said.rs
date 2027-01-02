@@ -2891,6 +2891,27 @@ fn scope(t: &mut T<'_, '_, '_, '_>, it: &f::Scope) -> sc::Finding {
             tactic: t.bare(tactic),
         },
         S::UnfoldInAxiomStatement => F::UnfoldInAxiomStatement,
+        S::ChoiceSensitiveAxiomCone {
+            axiom,
+            dep,
+            cause,
+            from_body,
+        } => {
+            use crate::matter::scope::ChoiceCause as To;
+            use antt_tree::finding::parts::ChoiceCause as From;
+            let cause = match cause {
+                From::Tactic => To::Tactic,
+                From::HeuristicCutoff => To::HeuristicCutoff,
+                From::UnfoldIn => To::UnfoldIn,
+                From::InstanceLookup => To::InstanceLookup,
+            };
+            F::ChoiceSensitiveAxiomCone {
+                axiom: t.of_the_module(axiom),
+                dep: t.of_the_module(dep),
+                cause,
+                from_body,
+            }
+        }
         S::MutualBlockOfDataAndDefinitions { first_function } => {
             F::MutualBlockOfDataAndDefinitions {
                 first_function: t.of_the_module(first_function),

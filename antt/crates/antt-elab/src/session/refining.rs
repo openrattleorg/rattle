@@ -221,6 +221,7 @@ fn probes_round_a_member(tree: &antt_tree::Tree) -> Vec<Span> {
 /// A run that the core has decided.
 struct Ran {
     rows: Vec<(KernelRef, crate::elab::decl::FormerSkeleton)>,
+    choices: Vec<antt_tree::made::ChoiceMarks>,
     derived: Vec<crate::elab::derived::SortDerived>,
     opened: Option<crate::scope::FieldsOpened>,
     /// where a bare hole was refused, since no type is known there
@@ -1008,7 +1009,8 @@ impl Elaborating {
         if let ScopedKind::Function { clauses, .. } = &mut alone.kind {
             clauses.clear();
         }
-        self.function_by_the_core(tk, &alone)
+        let ran = self.run_as(tk, &alone, Ask::Whole, false, true);
+        self.outcome(tk, &alone, ran)
     }
 
     /// The run in which each probe but `filled` is a bare hole, unless no type is known there: then its contents are part of the text.
@@ -1134,9 +1136,20 @@ impl Elaborating {
 
     /// One run, told. What it has put stays unless it was refused. A panic in it refuses the group.
     fn run(&mut self, tk: Toks<'_>, group: &Scoped, ask: Ask, allow_holes: bool) -> Ran {
+        self.run_as(tk, group, ask, allow_holes, false)
+    }
+
+    fn run_as(
+        &mut self,
+        tk: Toks<'_>,
+        group: &Scoped,
+        ask: Ask,
+        allow_holes: bool,
+        signature_recovery: bool,
+    ) -> Ran {
         let around = std::mem::take(&mut self.door);
         self.door.holds_calls = around.holds_calls;
-        let run = || self.run_or_break(tk, group, ask, allow_holes);
+        let run = || self.run_or_break(tk, group, ask, allow_holes, signature_recovery);
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
         let ran = ran.unwrap_or_else(|unwound| {
             let stopped = self.stopped_by_unwinding(unwound);
@@ -1150,9 +1163,10 @@ impl Elaborating {
             let (mut figs, at) = (Figures::default(), first_place(tk, group));
             figs.pending.kind = kind_of(group);
             let told = telling::broke_down(tk, at, stopped, telling::nothing());
-            let (rows, derived, opened, no_type_at, hold_calls, door) = Default::default();
+            let (rows, choices, derived, opened, no_type_at, hold_calls, door) = Default::default();
             Ran {
                 rows,
+                choices,
                 derived,
                 opened,
                 no_type_at,
@@ -1189,7 +1203,14 @@ impl Elaborating {
         }
     }
 
-    fn run_or_break(&mut self, tk: Toks<'_>, group: &Scoped, ask: Ask, allow_holes: bool) -> Ran {
+    fn run_or_break(
+        &mut self,
+        tk: Toks<'_>,
+        group: &Scoped,
+        ask: Ask,
+        allow_holes: bool,
+        signature_recovery: bool,
+    ) -> Ran {
         let caught_before = self.caught.borrow().len();
         let fillings = match self.gather {
             // (a group that may have a record does not touch it)
@@ -1208,6 +1229,7 @@ impl Elaborating {
         let mut mode = Mode {
             ask,
             allow_holes,
+            signature_recovery,
             hovers: shown && ask == Ask::Whole,
             asked: antt_tree::made::Asked {
                 within: self.table.types_within.map(lower::place),
@@ -1527,10 +1549,23 @@ impl Elaborating {
             let former = (rows::old_telescope(it.telescope), determined);
             (rows::old_kernel(it.kernel), former)
         };
+        let mut choices = Vec::with_capacity(made.rows.len());
+        let rows = made
+            .rows
+            .into_iter()
+            .map(|it| {
+                choices.push(it.choice);
+                row(antt_tree::made::Declared {
+                    choice: antt_tree::made::ChoiceMarks::default(),
+                    ..it
+                })
+            })
+            .collect();
         Ran {
             no_type_at,
             hold_calls: probes(true).filter(|at| hold_calls.contains(at)).collect(),
-            rows: made.rows.into_iter().map(row).collect(),
+            rows,
+            choices,
             derived: made.derived.into_iter().map(rows::old_derived).collect(),
             opened: fields_opened(made.opened),
             door,
@@ -1644,6 +1679,12 @@ impl Elaborating {
         let (name, built, mut figs) = (group.declared_names()[0], ran.told, ran.figs);
         let none = (KernelRef::Unadmitted, Default::default());
         let row = ran.rows.into_iter().next().filter(|_| built.result.is_ok());
+        let choice = ran
+            .choices
+            .into_iter()
+            .next()
+            .filter(|_| built.result.is_ok())
+            .unwrap_or_default();
         let (mut kernel, (skeleton, determined)) = row.unwrap_or(none);
         let (text, axiom) = (tk.text(name).to_string(), group.sealing.axiom);
         let whole = built.goals.is_empty() && built.unsolved.is_empty();
@@ -1690,6 +1731,7 @@ impl Elaborating {
             skeleton,
             determined,
             assumed,
+            choice,
         }
     }
 
@@ -1733,10 +1775,12 @@ impl Elaborating {
         self.decls.push(rep.settled());
         let others = members[1..].iter().map(named);
         (self.decls).extend(others.map(|(name, at)| figs.sibling_report(name, at, status)));
-        let (mut rows, mut sorts) = (ran.rows.into_iter(), Vec::new());
+        let (mut rows, mut choices, mut sorts) =
+            (ran.rows.into_iter(), ran.choices.into_iter(), Vec::new());
         let mut record = None;
         group.declares(&mut |tok, kind| {
             let (kernel, (telescope, mut determined)) = rows.next().expect("its row");
+            let choice = choices.next().unwrap_or_default();
             if let KernelRef::Con(_) = kernel {
                 determined = to_the_last(determined);
             }
@@ -1749,6 +1793,9 @@ impl Elaborating {
                 telescope,
                 determined,
             );
+            if choice.is_any() && kernel != KernelRef::Unadmitted {
+                self.table.choice_marks.insert(g, (kernel, choice));
+            }
             match (kind, kernel, record) {
                 (_, KernelRef::Sort(sort), _) => sorts.push(sort),
                 (_, KernelRef::Record(id), _) => record = Some((id, tok)),
@@ -1816,6 +1863,7 @@ impl Elaborating {
         let mode = Mode {
             ask: Ask::Derived(data.0),
             allow_holes: false,
+            signature_recovery: false,
             hovers: false,
             asked: Default::default(),
             advice: true,
@@ -1882,6 +1930,7 @@ impl Elaborating {
             ScopedKind::Function { .. } if a_block => {
                 let specs = member_specs(&Vec::from_iter(members));
                 let (admitted, formers): (Vec<_>, Vec<_>) = ran.rows.into_iter().unzip();
+                let choices = ran.choices;
                 let out = |(skeleton, determined)| MemberOut {
                     skeleton,
                     determined,
@@ -1906,6 +1955,7 @@ impl Elaborating {
                     figs: ran.figs,
                     built,
                     admitted,
+                    choices,
                 };
                 self.finish_function_group(tk, scope, e, enter);
                 for (rep, it) in self.decls[from + 1..]

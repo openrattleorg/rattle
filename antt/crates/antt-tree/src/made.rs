@@ -18,6 +18,8 @@ pub struct Mode {
     pub ask: Ask,
     /// a declaration with holes stands by its signature
     pub allow_holes: bool,
+    /// internal `--allow-holes` signature-only recovery (`signature_by_the_core`), distinct from a user-written `axiom`
+    pub signature_recovery: bool,
     /// [`Made::hovers`] are wanted
     pub hovers: bool,
     /// a tactic that refuses may try more, to add advice to its words
@@ -255,6 +257,56 @@ pub enum Phase {
     Zonking,
 }
 
+/// What caused a declaration's type or body to be marked choice-sensitive (C116 Layer 3a).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChoiceKind {
+    /// A tactic call (excluding the cubical language primitive `cap`).
+    Tactic(String),
+    /// A tactic cutoff or choice-sensitive combinator (such as `first_of`).
+    HeuristicCutoff(String),
+    /// An `unfold … in` expression.
+    UnfoldIn,
+    /// A synthesized instance lookup.
+    InstanceLookup,
+}
+
+impl ChoiceKind {
+    /// Human-readable description for provenance diagnostics.
+    pub fn describe(&self) -> String {
+        match self {
+            ChoiceKind::Tactic(name) => format!("tactic `{name}`"),
+            ChoiceKind::HeuristicCutoff(name) => format!("heuristic choice in `{name}`"),
+            ChoiceKind::UnfoldIn => "`unfold … in`".to_string(),
+            ChoiceKind::InstanceLookup => "synthesized instance lookup".to_string(),
+        }
+    }
+}
+
+/// Required provenance witness whenever a choice-sensitivity mark is set (C116 Layer 3a).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceWitness {
+    pub kind: ChoiceKind,
+    pub place: Place,
+    /// Dependency through which this mark propagated, if indirect.
+    pub through: Option<Item>,
+    /// True when the mark propagated from a dependency's unfolded body under §4.14;
+    /// false when it came from a signature/type.
+    pub from_body: bool,
+}
+
+/// Separate type and body choice-sensitivity marks for a declaration (C116 Layer 3a).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChoiceMarks {
+    pub type_choice: Option<ChoiceWitness>,
+    pub body_choice: Option<ChoiceWitness>,
+}
+
+impl ChoiceMarks {
+    pub fn is_any(&self) -> bool {
+        self.type_choice.is_some() || self.body_choice.is_some()
+    }
+}
+
 /// The part of a new row that elaboration decides; the session adds what the text says. Of a constructor, `telescope` has its fields, and
 /// `determined` its fields and then its type's parameters.
 #[derive(Clone, Debug, PartialEq)]
@@ -264,6 +316,8 @@ pub struct Declared {
     pub kernel: Kernel,
     pub telescope: Vec<Option<Implicit>>,
     pub determined: Vec<Option<How>>,
+    /// In-memory C116 Layer 3a choice-sensitivity marks (not persisted until Layer 3b).
+    pub choice: ChoiceMarks,
 }
 
 #[derive(Clone, Debug, PartialEq)]

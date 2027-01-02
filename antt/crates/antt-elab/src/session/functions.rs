@@ -235,6 +235,7 @@ impl Elaborating {
         if stands.report.status == Status::Axiom {
             (outcome.kernel, outcome.assumed) = (stands.kernel, stands.assumed);
             (outcome.skeleton, outcome.determined) = (stands.skeleton, stands.determined);
+            outcome.choice = stands.choice;
             outcome.report.auxiliary = stands.report.auxiliary;
             outcome.report.assumed = true;
             let whole = format!("{}{}", self.kernel_prefix, outcome.report.name);
@@ -260,6 +261,7 @@ impl Elaborating {
             skeleton,
             determined,
             assumed,
+            choice,
         } = outcome;
         self.info.append(&mut info);
         self.filled.append(&mut filled);
@@ -278,7 +280,7 @@ impl Elaborating {
             }
         }
         self.decls.push(report);
-        enter(
+        let g = enter(
             scope,
             &mut self.table,
             name,
@@ -287,6 +289,13 @@ impl Elaborating {
             skeleton,
             determined,
         );
+        if choice.is_any() && kernel != KernelRef::Unadmitted {
+            #[expect(
+                clippy::disallowed_fields,
+                reason = "it writes the group's own entry, as the group is admitted"
+            )]
+            self.table.choice_marks.insert(g, (kernel, choice));
+        }
     }
 }
 

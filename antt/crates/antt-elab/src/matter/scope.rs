@@ -664,6 +664,8 @@ pub enum Finding in Scope {
     TacticInAxiomStatement = "tactic-in-axiom-statement" { tactic: NamedItem },
     /// An `unfold … in` expression appears directly inside an `axiom` statement.
     UnfoldInAxiomStatement = "unfold-in-axiom-statement",
+    /// An `axiom` statement references a choice-sensitive signature or actually unfolds a choice-sensitive body under §4.14.
+    ChoiceSensitiveAxiomCone = "choice-sensitive-axiom-cone" { axiom: NamedItem, dep: NamedItem, cause: ChoiceCause, from_body: bool },
     // found by the core
     /// A record's pattern takes apart a value of a declared record, and the file may not name some of the record's fields.
     PatternOfARecordWithPrivateFields = "pattern-of-a-record-with-private-fields" {
@@ -1383,6 +1385,20 @@ pub struct OperatorInScope {
     pub operator: NamedItem,
     /// its fixity there; none, where none is in scope for it
     pub fixity: Option<Fixity>,
+}
+}
+
+shaped! {
+/// What caused a declaration's type or body to be marked choice-sensitive (C116 Layer 3a).
+pub enum ChoiceCause {
+    /// a tactic call (excluding `cap`)
+    Tactic,
+    /// a heuristic choice (such as `first_of`)
+    HeuristicCutoff,
+    /// an `unfold … in` expression
+    UnfoldIn,
+    /// a synthesized instance lookup
+    InstanceLookup,
 }
 }
 
@@ -4517,6 +4533,37 @@ impl Worded for Finding {
                 to.words("`unfold … in` cannot appear directly in an `axiom` statement")
                     .advice()
                     .words("write the term out directly");
+            }
+            Finding::ChoiceSensitiveAxiomCone {
+                axiom,
+                dep,
+                cause,
+                from_body,
+            } => {
+                let what = match cause {
+                    ChoiceCause::Tactic => "a tactic call",
+                    ChoiceCause::HeuristicCutoff => "a heuristic choice",
+                    ChoiceCause::UnfoldIn => "`unfold … in`",
+                    ChoiceCause::InstanceLookup => "a synthesized instance lookup",
+                };
+                to.words("axiom ");
+                ticked(to, axiom);
+                to.words(" depends on choice-sensitive ");
+                to.words(if *from_body {
+                    "body of "
+                } else {
+                    "signature of "
+                });
+                ticked(to, dep);
+                to.words(" (");
+                to.words(what);
+                to.words(")")
+                    .advice()
+                    .words(if *from_body {
+                        "replace the choice-sensitive construct with an explicit term, make a plain `abbrev` abstract, or remove the `unfolding` entry or `unfold … in` that opens its body"
+                    } else {
+                        "clean the choice-sensitive construct in the dependency's signature; sealing a declaration does not clear a mark from its own signature"
+                    });
             }
             Finding::ModuleCouldNotBeLoaded { module, why } => {
                 to.words("module ");

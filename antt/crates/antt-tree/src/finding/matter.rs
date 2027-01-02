@@ -533,10 +533,12 @@ super::matters! {
         UnfoldingOfNoDefinition = "unfolding-of-no-definition" { item: Thing },
         /// An `unfolding` line, or an `unfold … in`, names a definition of another module that is not marked `unfoldable`.
         UnfoldingOfWhatDoesNotUnfoldHere = "unfolding-of-what-does-not-unfold-here" { definition: Thing },
-        /// A tactic call appears directly inside an `axiom` statement.
+        /// A tactic call appears directly inside an `axiom` statement or the parameters of a `mod _` block that leads one.
         TacticInAxiomStatement = "tactic-in-axiom-statement" { tactic: Thing },
         /// An `unfold … in` expression appears directly inside an `axiom` statement.
         UnfoldInAxiomStatement = "unfold-in-axiom-statement",
+        /// An `axiom` statement references a choice-sensitive signature or actually unfolds a choice-sensitive body under §4.14.
+        ChoiceSensitiveAxiomCone = "choice-sensitive-axiom-cone" { axiom: Thing, dep: Thing, cause: ChoiceCause, from_body: bool },
     }
     ScrutineeInCase {
         /// A recursive call stands in a case of an `elim` that names a hypothesis, on a variable that is bound outside the function.
