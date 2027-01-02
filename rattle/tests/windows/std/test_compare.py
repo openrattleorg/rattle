@@ -68,33 +68,119 @@ class Compare(unittest.TestCase):
 
     def test_legacy_known_rejects_fatal_and_empty_failures(self):
         """Legacy KNOWN tuples must fail on build/link failure, timeout, unexpected crash, or empty output."""
-        expected = {"vectored.stdout": b"abcd"}
-        cases = [
-            ("link_failed", dict(key="library_io__vectored", folder=".", name="vectored", status=132,
-                                 output="vectored.stdout", build_failed="link_failed"), "", "link_failed"),
-            ("build_failed", dict(key="library_io__vectored", folder=".", name="vectored", status=132,
-                                  output="vectored.stdout", build_failed="build_failed"), "", "build_failed"),
-            ("timeout", dict(key="library_io__vectored", folder=".", name="vectored", status=132,
-                             output="vectored.stdout"), encode_result("library_io__vectored", "TIMEOUT"), "timeout"),
-            ("crash", dict(key="library_io__vectored", folder=".", name="vectored", status=132,
-                           output="vectored.stdout"), encode_result("library_io__vectored", -1073741819), "unexpected crash"),
-            ("empty_output", dict(key="library_io__vectored", folder=".", name="vectored", status=132,
-                                  output="vectored.stdout"), encode_result("library_io__vectored", -1073741795, b""), "empty output"),
-        ]
-        for label, entry, result, needle in cases:
-            with self.subTest(case=label):
-                run = self.run_compare([entry], result, diffs_path=DIFFERENCES, expected_files=expected)
-                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-                self.assertIn(needle, run.stdout)
+        expected = {"sample.stdout": b"abcd"}
+        with tempfile.TemporaryDirectory() as folder:
+            diffs = Path(folder) / "legacy_diffs.py"
+            diffs.write_text(
+                "STATUS = {132: -1073741795}\n"
+                "DIFFERENT = {}\n"
+                "KNOWN = {'legacy_sample': ('by design', 'pending Windows run')}\n",
+                encoding="utf-8",
+            )
+            cases = [
+                ("link_failed", dict(key="legacy_sample", folder=".", name="sample", status=132,
+                                     output="sample.stdout", build_failed="link_failed"), "", "link_failed"),
+                ("build_failed", dict(key="legacy_sample", folder=".", name="sample", status=132,
+                                      output="sample.stdout", build_failed="build_failed"), "", "build_failed"),
+                ("timeout", dict(key="legacy_sample", folder=".", name="sample", status=132,
+                                 output="sample.stdout"), encode_result("legacy_sample", "TIMEOUT"), "timeout"),
+                ("crash", dict(key="legacy_sample", folder=".", name="sample", status=132,
+                               output="sample.stdout"), encode_result("legacy_sample", -1073741819), "unexpected crash"),
+                ("empty_output", dict(key="legacy_sample", folder=".", name="sample", status=132,
+                                      output="sample.stdout"), encode_result("legacy_sample", -1073741795, b""), "empty output"),
+            ]
+            for label, entry, result, needle in cases:
+                with self.subTest(case=label):
+                    run = self.run_compare([entry], result, diffs_path=diffs, expected_files=expected)
+                    self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                    self.assertIn(needle, run.stdout)
 
-        # Non-fatal, non-empty diff with expected panic status still counts as known until exact output is recorded.
+            # Non-fatal, non-empty diff with expected panic status still counts as known until exact output is recorded.
+            run = self.run_compare(
+                [dict(key="legacy_sample", folder=".", name="sample", status=132, output="sample.stdout")],
+                encode_result("legacy_sample", -1073741795, b"ab"),
+                diffs_path=diffs, expected_files=expected)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("1 known to fail", run.stdout)
+            self.assertIn("exact output not yet recorded", run.stdout)
+
+    def test_recorded_differences_match_exact_windows_outputs(self):
+        """Converted entries in programs/differences.py reject altered stdout, wrong status, and fatal outcomes."""
+        scope = {}
+        exec(compile(DIFFERENCES.read_text(encoding="utf-8"), str(DIFFERENCES), "exec"), scope)
+        known = scope["KNOWN"]
+        for key in ("programs_linux_options__options", "programs_linux_tcp__tcp",
+                    "library_io__vectored", "library_net__sockets"):
+            self.assertIsInstance(known[key], dict, key)
+        for key in ("library_paths__attributes", "library_paths__copies"):
+            self.assertIsInstance(known[key], tuple, key)
+
+        expected = {
+            "vectored.stdout": (
+                b"a pipe gave 4: [[], [97, 98], [99, 100]]\n"
+                b"a file gave 4: [[], [10, 97], [98, 99]]\n"
+            ),
+            "sockets.output": (
+                b"pair: true\n"
+                b'closed: Err(Os { code: 32, kind: BrokenPipe, message: "Broken pipe" })\n'
+            ),
+        }
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("differences", DIFFERENCES)
+        diffs_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(diffs_mod)
+        options_win = diffs_mod.KNOWN["programs_linux_options__options"]["output"]
+        tcp_win = diffs_mod.KNOWN["programs_linux_tcp__tcp"]["output"]
+        self.assertIn(b"(-92, 128, 0) -92 (-92, 128, 0)\n", options_win)
+        self.assertIn(b"(0, 4, 0) (0, 4, 0)\n", options_win)
+        self.assertIn(b"-92 state 0, received 0, whole false\n", tcp_win)
+        self.assertIn(b"WouldBlock false\n", tcp_win)
+        self.assertIn(b"-38 -38 false\n", tcp_win)
+        self.assertEqual(diffs_mod.KNOWN["programs_linux_tcp__tcp"]["category"], "by design, and missing")
+
+        vectored_win = (
+            b"a pipe gave 2: [[], [97, 98], [0, 0]]\n"
+            b"a file gave 2: [[], [99, 100], [0, 0]]\n"
+        )
+        sockets_win = b"pair: true\nclosed: Ok(1)\n"
         run = self.run_compare(
-            [dict(key="library_io__vectored", folder=".", name="vectored", status=132, output="vectored.stdout")],
-            encode_result("library_io__vectored", -1073741795, b"ab"),
-            diffs_path=DIFFERENCES, expected_files=expected)
+            [
+                dict(key="programs_linux_options__options", folder=".", name="options", status=0, output=None),
+                dict(key="programs_linux_tcp__tcp", folder=".", name="tcp", status=0, output=None),
+                dict(key="library_io__vectored", folder=".", name="vectored", status=132, output="vectored.stdout"),
+                dict(key="library_net__sockets", folder=".", name="sockets", status=0, output="sockets.output"),
+            ],
+            encode_result("programs_linux_options__options", 0, options_win)
+            + encode_result("programs_linux_tcp__tcp", 0, tcp_win)
+            + encode_result("library_io__vectored", -1073741795, vectored_win)
+            + encode_result("library_net__sockets", 0, sockets_win),
+            diffs_path=DIFFERENCES,
+            expected_files=expected,
+        )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn("1 known to fail", run.stdout)
-        self.assertIn("exact output not yet recorded", run.stdout)
+        self.assertIn("4 known to fail, 0 not as they should be", run.stdout)
+
+        # Altered output, wrong exit status, or unexpected crash must fail on structured entries.
+        for label, entry, result in (
+            ("vectored_wrong_out",
+             dict(key="library_io__vectored", folder=".", name="vectored", status=132, output="vectored.stdout"),
+             encode_result("library_io__vectored", -1073741795, b"wrong\n")),
+            ("vectored_wrong_status",
+             dict(key="library_io__vectored", folder=".", name="vectored", status=132, output="vectored.stdout"),
+             encode_result("library_io__vectored", 0, vectored_win)),
+            ("sockets_wrong_out",
+             dict(key="library_net__sockets", folder=".", name="sockets", status=0, output="sockets.output"),
+             encode_result("library_net__sockets", 0, b"pair: true\nclosed: Ok(2)\n")),
+            ("options_wrong_out",
+             dict(key="programs_linux_options__options", folder=".", name="options", status=0, output=None),
+             encode_result("programs_linux_options__options", 0, b"wrong\n")),
+            ("tcp_crash",
+             dict(key="programs_linux_tcp__tcp", folder=".", name="tcp", status=0, output=None),
+             encode_result("programs_linux_tcp__tcp", -1073741819, b"")),
+        ):
+            with self.subTest(case=label):
+                bad = self.run_compare([entry], result, diffs_path=DIFFERENCES, expected_files=expected)
+                self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
 
     def test_structured_known_requires_exact_match(self):
         """Structured KNOWN entries accept only the exact recorded status, output/transform, or build_failed."""
