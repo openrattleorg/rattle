@@ -53,7 +53,7 @@ Open Rattle သည် Rattle ၏ open source community fork ဖြစ်သည�
 
 - **ကုဒ် -** [`rattle/`](../../rattle/README.md) တွင် ဘာသာစကား၊ compiler နှင့် standard library ရှိသည်၊ [`antt/`](../../antt/README.md) သည် proof checker၊ [`stack/`](../../stack/README.md) သည် web application stack ဖြစ်သည်။ ၎င်း၏ crate index က crate တစ်ခုစီ ဘာလုပ်ပြီး ဘာပေါ်မူတည်သည်ကို ပြသည်။
 - **စာရွက်စာတမ်း -** [ဘာသာစကား လမ်းညွှန်](../../rattle/docs/GUIDE.md) သည် `rattle/docs/` အောက်တွင် ရှိသည်။ root [`docs/`](../../docs/templates/project-yaml/README.md) တွင် project YAML template များ ရှိပြီး [`stack/docs/`](../../stack/docs/README.md) သည် API စာမျက်နှာ ထုတ်သော tool ဖြစ်သည်။
-- **အခြေအနေ -** ယခု ဘာအလုပ်လုပ်သည်ကို သိရန် [crate index](../../stack/README.md) သို့မဟုတ် [platform ပံ့ပိုးမှု](../../README.md#platform-support) မှ စပါ။ [PLAN](../../PLAN.yaml) တွင် လက်ရှိ ရည်မှန်းချက်၊ [TODO](../../TODO.yaml) တွင် တိကျသော လုပ်ငန်း၊ [ROADMAP](../../ROADMAP.yaml) တွင် ရေရှည် platform ပစ်မှတ်များ ရှိသည်။
+- **အခြေအနေ -** ယခု ဘာအလုပ်လုပ်သည်ကို သိရန် [crate index](../../stack/README.md) သို့မဟုတ် [platform ပံ့ပိုးမှု](../STATUS.md#platform-support) မှ စပါ။ [PLAN](../../PLAN.yaml) တွင် လက်ရှိ ရည်မှန်းချက်၊ [TODO](../../TODO.yaml) တွင် တိကျသော လုပ်ငန်း၊ [ROADMAP](../../ROADMAP.yaml) တွင် ရေရှည် platform ပစ်မှတ်များ ရှိသည်။
 
 ## ဆယ်မိနစ်အတွင်း စမ်းပါ
 
@@ -1218,7 +1218,7 @@ TPU, Trainium နှင့် Inferentia က instruction set မထုတ်ပ�
 | Mac | AnTT သည် Apple silicon တွင် build နှင့် cache - [နည်း](../../antt/docs/building-on-macos.md) | မလို |
 | သက်သေနှင့် ဥပမာ | [ဥပမာများ](../../rattle/examples) ထဲ စစ်ဆေးပြီး ပရိုဂရမ်အသစ် | လို |
 | Compiler နှင့် library | diagnostic, contract ပါသော library function | လို |
-| သုတေသန | အောက်ပါ [ဖွင့်ထားသော မေးခွန်း](../../README.md#open-questions) | အရင် issue ဖွင့်ပါ |
+| သုတေသန | အောက်ပါ [ဖွင့်ထားသော မေးခွန်း](../ABOUT.md#open-questions) | အရင် issue ဖွင့်ပါ |
 
 Mac တွင် [AnTT](../../antt/docs/building-on-macos.md) မှ စပါ - ဆယ်မိနစ်ခန့်ဖြင့် build ရသည်။ Rattle compiler အပြည့်ကို x86-64 Linux တွင် build ရပြီး နာရီများကြာသည်၊ Mac တွင် x86-64 Linux VM အလုပ်လုပ်သည်။ ရည်မှန်းချက်မှာ Linux, macOS, Windows, iOS, Android, ဝဘ်, ARM64, RISC-V နှင့် GPU ဖြစ်သည်။ [လမ်းပြမြေပုံ](../../ROADMAP.yaml) တွင် တစ်ခုစီအတွက် tracking issue ရှိသည်။
 

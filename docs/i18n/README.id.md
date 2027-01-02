@@ -53,7 +53,7 @@ Silakan kirim issue dan pull request apa pun. Kami tidak pernah mem-ban kesalaha
 
 - **Kode:** [`rattle/`](../../rattle/README.md) berisi bahasa, kompiler, dan pustaka standar; [`antt/`](../../antt/README.md) pemeriksa bukti; [`stack/`](../../stack/README.md) tumpukan aplikasi web. Indeks crate-nya menunjukkan fungsi tiap crate dan ketergantungannya.
 - **Dokumentasi:** [panduan bahasa](../../rattle/docs/GUIDE.md) ada di `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) di akar berisi templat YAML proyek; [`stack/docs/`](../../stack/docs/README.md) adalah alat pembuat halaman API.
-- **Status:** untuk yang sudah berfungsi, lihat [indeks crate](../../stack/README.md) atau [dukungan platform](../../README.md#platform-support). [PLAN](../../PLAN.yaml) memuat tujuan saat ini, [TODO](../../TODO.yaml) pekerjaan terbuka yang konkret, [ROADMAP](../../ROADMAP.yaml) tujuan platform jangka panjang.
+- **Status:** untuk yang sudah berfungsi, lihat [indeks crate](../../stack/README.md) atau [dukungan platform](../STATUS.md#platform-support). [PLAN](../../PLAN.yaml) memuat tujuan saat ini, [TODO](../../TODO.yaml) pekerjaan terbuka yang konkret, [ROADMAP](../../ROADMAP.yaml) tujuan platform jangka panjang.
 
 ## Coba dalam sepuluh menit
 
@@ -1218,7 +1218,7 @@ Kompiler, driver, dan cip pembuatnya dipercaya, tidak dibuktikan.
 | Mac | AnTT dibangun dan di-cache di Apple silicon: [caranya](../../antt/docs/building-on-macos.md) | Tidak |
 | Bukti dan contoh | Program terverifikasi baru di antara [contoh](../../rattle/examples) | Ya |
 | Kompiler dan pustaka | Diagnostik, fungsi pustaka berkontrak | Ya |
-| Riset | [Masalah terbuka](../../README.md#open-questions) di bawah | Buka issue dulu |
+| Riset | [Masalah terbuka](../ABOUT.md#open-questions) di bawah | Buka issue dulu |
 
 Di Mac, mulai dengan [AnTT](../../antt/docs/building-on-macos.md): dibangun dalam sekitar sepuluh menit. Kompiler Rattle lengkap dibangun di x86-64 Linux dan butuh berjam-jam; di Mac, mesin virtual x86-64 Linux bisa dipakai. Tujuannya Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V, dan GPU. [Peta jalan](../../ROADMAP.yaml) punya issue pelacak untuk masing-masing.
 

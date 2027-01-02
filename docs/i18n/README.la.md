@@ -53,7 +53,7 @@ Libere quamlibet relationem vel petitionem tractionis mitte. Neminem ob erratum 
 
 - **Codex:** lingua, compilator et bibliotheca principalis in [`rattle/`](../../rattle/README.md) sunt; examinator probationum in [`antt/`](../../antt/README.md); acervus applicationum telae in [`stack/`](../../stack/README.md). Eius index crates monstrat quid quaeque faciat et a quo pendeat.
 - **Documenta:** [dux linguae](../../rattle/docs/GUIDE.md) in `rattle/docs/` est. Radix [`docs/`](../../docs/templates/project-yaml/README.md) exemplaria YAML incepti habet; [`stack/docs/`](../../stack/docs/README.md) instrumentum est quod paginas API generat.
-- **Status:** incipe ab [indice crates](../../stack/README.md) vel [sustentatione suggestuum](../../README.md#platform-support) pro eis quae nunc operantur. [PLAN](../../PLAN.yaml) proposita praesentia enumerat, [TODO](../../TODO.yaml) opera aperta definita, et [ROADMAP](../../ROADMAP.yaml) scopos suggestuum longi temporis.
+- **Status:** incipe ab [indice crates](../../stack/README.md) vel [sustentatione suggestuum](../STATUS.md#platform-support) pro eis quae nunc operantur. [PLAN](../../PLAN.yaml) proposita praesentia enumerat, [TODO](../../TODO.yaml) opera aperta definita, et [ROADMAP](../../ROADMAP.yaml) scopos suggestuum longi temporis.
 
 ## Intra decem minuta proba
 
@@ -1218,7 +1218,7 @@ Compilatori, gubernatori et microplagulae fabricatoris creditur, non probantur.
 | Mac | AnTT in Apple silicon aedifica et in cache serva: [quomodo](../../antt/docs/building-on-macos.md) | Non |
 | Probationes et exempla | Nova programmata examinata in [exemplis](../../rattle/examples) | Ita |
 | Compilator et bibliotheca | Diagnoses errorum, functiones bibliothecae cum pactis | Ita |
-| Investigatio | [Quaestiones apertae](../../README.md#open-questions) infra | Primum relationem aperi |
+| Investigatio | [Quaestiones apertae](../ABOUT.md#open-questions) infra | Primum relationem aperi |
 
 In Mac ab [AnTT](../../antt/docs/building-on-macos.md) incipe: intra decem minuta aedificatur. Compilator plenus Rattle in x86-64 Linux aedificatur et horas requirit; in Mac x86-64 Linux in machina virtuali operatur. Scopi sunt Linux, macOS, Windows, iOS, Android, tela, ARM64, RISC-V et GPU. [Tabula itineris](../../ROADMAP.yaml) relationem vestigandi pro quoque habet.
 

@@ -53,7 +53,7 @@ Open Rattle бол Rattle-ийн нээлттэй эхийн олон нийти
 
 - **Код:** [`rattle/`](../../rattle/README.md) хэл, хөрвүүлэгч, standard library-г агуулна; [`antt/`](../../antt/README.md) бол proof checker; [`stack/`](../../stack/README.md) бол вэб апп-ын stack. Түүний crate индекс crate бүр юу хийж, юунаас хамаарахыг харуулна.
 - **Баримт:** [хэлний гарын авлага](../../rattle/docs/GUIDE.md) `rattle/docs/` дор. Үндэс дэх [`docs/`](../../docs/templates/project-yaml/README.md) төслийн YAML загварыг хадгална; [`stack/docs/`](../../stack/docs/README.md) бол API хуудас үүсгэгч.
-- **Төлөв:** одоо юу ажилладгийг [crate индекс](../../stack/README.md) эсвэл [платформын дэмжлэг](../../README.md#platform-support)-ээс эхэлж үз. [PLAN](../../PLAN.yaml) одоогийн зорилт, [TODO](../../TODO.yaml) тодорхой нээлттэй даалгавар, [ROADMAP](../../ROADMAP.yaml) урт хугацааны платформын зорилтыг жагсаана.
+- **Төлөв:** одоо юу ажилладгийг [crate индекс](../../stack/README.md) эсвэл [платформын дэмжлэг](../STATUS.md#platform-support)-ээс эхэлж үз. [PLAN](../../PLAN.yaml) одоогийн зорилт, [TODO](../../TODO.yaml) тодорхой нээлттэй даалгавар, [ROADMAP](../../ROADMAP.yaml) урт хугацааны платформын зорилтыг жагсаана.
 
 ## Арван минутад туршаад үз
 
@@ -1218,7 +1218,7 @@ TPU, Trainium, Inferentia зааврын багцаа нийтэлдэггүй �
 | Mac | AnTT Apple silicon дээр бүтэж, кэшлэгдэнэ: [хэрхэн](../../antt/docs/building-on-macos.md) | Үгүй |
 | Баталгаа ба жишээ | [Жишээ](../../rattle/examples)-д шинэ шалгасан програм | Тийм |
 | Хөрвүүлэгч ба сан | Оношилгоо, гэрээтэй сангийн функц | Тийм |
-| Судалгаа | Доорх [нээлттэй асуулт](../../README.md#open-questions) | Эхлээд issue нээ |
+| Судалгаа | Доорх [нээлттэй асуулт](../ABOUT.md#open-questions) | Эхлээд issue нээ |
 
 Mac дээр [AnTT](../../antt/docs/building-on-macos.md)-ээс эхэл: арван минутын дотор бүтнэ. Бүрэн Rattle хөрвүүлэгч x86-64 Linux дээр бүтэж, хэдэн цаг авна; Mac дээр x86-64 Linux VM болно. Зорилт нь Linux, macOS, Windows, iOS, Android, вэб, ARM64, RISC-V, GPU. [Замын зураг](../../ROADMAP.yaml) тус бүрийн tracking issue-тэй.
 

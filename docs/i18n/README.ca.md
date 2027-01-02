@@ -53,7 +53,7 @@ No dubtis a enviar qualsevol issue o pull request. No bloquegem ningú per un er
 
 - **Codi:** el llenguatge, el compilador i la biblioteca estàndard són a [`rattle/`](../../rattle/README.md); el verificador de demostracions a [`antt/`](../../antt/README.md); la pila d'aplicacions web a [`stack/`](../../stack/README.md). El seu índex de crates mostra què fa cada crate i de què depèn.
 - **Documentació:** la [guia del llenguatge](../../rattle/docs/GUIDE.md) és a `rattle/docs/`. El [`docs/`](../../docs/templates/project-yaml/README.md) de l'arrel conté les plantilles YAML del projecte; [`stack/docs/`](../../stack/docs/README.md) és l'eina que genera les pàgines de l'API.
-- **Estat:** comença per l'[índex de crates](../../stack/README.md) o la [compatibilitat de plataformes](../../README.md#platform-support) per veure què funciona ara. [PLAN](../../PLAN.yaml) llista els objectius actuals, [TODO](../../TODO.yaml) les tasques obertes concretes, i [ROADMAP](../../ROADMAP.yaml) els objectius de plataforma a llarg termini.
+- **Estat:** comença per l'[índex de crates](../../stack/README.md) o la [compatibilitat de plataformes](../STATUS.md#platform-support) per veure què funciona ara. [PLAN](../../PLAN.yaml) llista els objectius actuals, [TODO](../../TODO.yaml) les tasques obertes concretes, i [ROADMAP](../../ROADMAP.yaml) els objectius de plataforma a llarg termini.
 
 ## Prova-ho en deu minuts
 
@@ -1218,7 +1218,7 @@ El compilador, el controlador i el xip del fabricant es donen per fiables, no s'
 | Mac | Construir AnTT i desar-lo a la memòria cau a Apple silicon: [com](../../antt/docs/building-on-macos.md) | No |
 | Demostracions i exemples | Nous programes verificats als [exemples](../../rattle/examples) | Sí |
 | Compilador i biblioteca | Diagnòstics, funcions de biblioteca amb contractes | Sí |
-| Recerca | Les [preguntes obertes](../../README.md#open-questions) de sota | Obre primer una issue |
+| Recerca | Les [preguntes obertes](../ABOUT.md#open-questions) de sota | Obre primer una issue |
 
 En un Mac, comença per [AnTT](../../antt/docs/building-on-macos.md): es construeix en menys de deu minuts. El compilador Rattle complet es construeix a x86-64 Linux i triga hores; en un Mac serveix una màquina virtual x86-64 Linux. L'objectiu és Linux, macOS, Windows, iOS, Android, el web, ARM64, RISC-V i GPU. El [full de ruta](../../ROADMAP.yaml) té una issue de seguiment per a cadascun.
 

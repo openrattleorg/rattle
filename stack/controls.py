@@ -2582,6 +2582,165 @@ CONTROLS = [
      "        self.done = true;\n", "",
      ("an_answer_gives_its_head_its_messages_and_its_end",
       "a_message_that_is_cut_off_or_refused_is_no_success")),
+    # grpc-client (#2327): one unary call at a time on an HTTP/2 connection.
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "        if self.http.is_over() {\n            self.wire.take();\n        }\n        result",
+     "        self.wire.take();\n        result",
+     ("two_calls_share_a_connection_and_keep_metadata_and_timeouts",
+      "no_error_after_an_early_complete_answer_keeps_the_answer",
+      "a_refused_or_reset_stream_produces_one_status_without_a_retry",
+      "ready_idle_control_frames_are_handled_before_a_new_request")),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "timeout: Some(timeout), metadata: metadata.clone()", "timeout: None, metadata: metadata.clone()",
+     "two_calls_share_a_connection_and_keep_metadata_and_timeouts"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "            return expired();\n        }\n        self.wire.take();",
+     '            return Failure::new(Code::Cancelled, "the call ran out of time");\n        }\n        self.wire.take();',
+     ("a_server_that_never_answers_gives_a_deadline_status",
+      "an_expired_open_stream_sends_cancel_and_leaves_the_connection_usable")),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "self.http.reset(stream, ErrorCode::CANCEL);", "self.http.reset(stream, ErrorCode::NO_ERROR);",
+     "an_expired_open_stream_sends_cancel_and_leaves_the_connection_usable"),
+    ("grpc-client", "grpc-client/src/transport.rt",
+     "let left = time_left(deadline)?;", "let left = Duration::from_secs(1);",
+     "an_expired_write_emits_no_bytes"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "            wire.abort();\n            return Err(error);",
+     "            self.wire = Some(wire);\n            return Err(error);",
+     "failed_output_discards_the_connection"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "if stream == self.stream => self.reader.reset(code),",
+     "if stream == self.stream => self.reader.reset(ErrorCode::INTERNAL_ERROR),",
+     "a_refused_or_reset_stream_produces_one_status_without_a_retry"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "if self.stream > last_stream => self.reader.reset(ErrorCode::REFUSED_STREAM),",
+     "if self.stream > last_stream => self.reader.reset(ErrorCode::CANCEL),",
+     "goaway_above_and_within_its_last_stream"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "        result\n    }\n\n    /// Sends the request while reading control frames and the answer.\n    fn exchange",
+     """        if matches!(&result, Err(failure) if failure.status.code == Code::Unavailable) && !self.is_over() {
+            return self.call(method, metadata, message, Some(timeout));
+        }
+        result
+    }
+
+    /// Sends the request while reading control frames and the answer.
+    fn exchange""",
+     "a_refused_or_reset_stream_produces_one_status_without_a_retry"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "return Err(if failure.status.code == Code::DeadlineExceeded { failure } else { unavailable() });",
+     "return Err(failure);",
+     "idle_eof_refuses_the_next_call_before_sending_any_request"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     'Failure::new(Code::Unavailable, "the connection ended before the answer was complete")',
+     'Failure::new(Code::Unknown, "the connection ended before the answer was complete")',
+     "eof_before_status_ends_the_call_and_the_connection"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     'Failure::new(Code::Internal, "the connection broke the protocol")',
+     'Failure::new(Code::Unknown, "the connection broke the protocol")',
+     ("broken_http2_ends_the_call_and_writes_goaway", "incoming_header_blocks_are_bounded")),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     'None => Err(Failure { status: Status::new(Code::Internal, "the unary answer omitted its message"), trailers }),',
+     "None => Ok(Answer { head: Metadata::new(), message: Vec::new(), trailers }),",
+     "ok_without_a_message_is_internal_and_keeps_the_trailers"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     'Status::new(Code::Internal, "the unary answer has more than one message")',
+     'Status::new(Code::Unknown, "the unary answer has more than one message")',
+     "a_second_message_resets_the_unfinished_answer"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "            Err(Failure { status, trailers })",
+     "            Err(Failure { status, trailers: Metadata::new() })",
+     ("an_early_failure_keeps_its_trailers_and_stops_the_request_body",
+      "a_failure_carries_metadata_from_separate_trailers")),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "self.http.reset(active.stream, ErrorCode::CANCEL);", "self.http.reset(active.stream, ErrorCode::NO_ERROR);",
+     ("an_early_failure_keeps_its_trailers_and_stops_the_request_body",
+      "a_second_message_resets_the_unfinished_answer", "message_limits_apply_in_both_directions")),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "            if sent < body.len() {\n                self.drain_ready(deadline, Some(&mut *reply))?;",
+     """            if sent < body.len() {
+                if sent >= http2::stream::DEFAULT_WINDOW as usize {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                self.drain_ready(deadline, Some(&mut *reply))?;""",
+     ("a_large_request_keeps_reading_when_both_windows_are_shut",
+      "an_early_failure_keeps_its_trailers_and_stops_the_request_body",
+      "no_error_after_an_early_complete_answer_keeps_the_answer")),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "        if self.result.is_some() {\n            return;\n        }",
+     """        if self.result.is_some() {
+            if matches!(event, Event::Reset { code: ErrorCode::NO_ERROR, .. }) {
+                self.result = Some(Err(Failure::new(Code::Internal, "the stream reset after its answer")));
+            }
+            return;
+        }""",
+     "no_error_after_an_early_complete_answer_keeps_the_answer"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "if self.http.release(stream, data.len() as u32).is_err() {",
+     "if self.http.release(stream, 0).is_err() {",
+     "even_the_last_response_bytes_go_back_to_the_connection_window"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "        let handled = self.handle(events, reply);\n        let written = self.write_output(Some(deadline));",
+     """        let control_only = events.is_empty() && !ready_only;
+        let handled = self.handle(events, reply);
+        let written = if control_only { Ok(()) } else { self.write_output(Some(deadline)) };""",
+     ("settings_and_ping_are_answered_while_waiting_for_status", "broken_http2_ends_the_call_and_writes_goaway")),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "if let Err(error) = self.drain_ready(deadline, None) {",
+     "if let Err(error) = time_left(deadline) {",
+     ("ready_idle_control_frames_are_handled_before_a_new_request", "idle_eof_refuses_the_next_call_before_sending_any_request")),
+    ("grpc-client", "grpc-client/src/transport.rt",
+     "        let config = if url.secure { Some(secure_config(url, options)?) } else { None };\n"
+     "        let socket = connect_to(url, deadline).map_err(ConnectError::io)?;",
+     "        let socket = connect_to(url, deadline).map_err(ConnectError::io)?;\n"
+     "        let config = if url.secure { Some(secure_config(url, options)?) } else { None };",
+     "https_requires_roots_before_a_socket_is_opened"),
+    ("grpc-client", "grpc-client/src/transport.rt",
+     'config.alpn = vec![b"h2".to_vec()];', 'config.alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];',
+     ("tls_offers_only_h2", "a_trusted_h2_server_can_answer_over_tls")),
+    ("grpc-client", "grpc-client/src/transport.rt",
+     'if tls.alpn().as_deref() != Some(b"h2".as_slice()) {',
+     'if tls.alpn().is_some() && tls.alpn().as_deref() != Some(b"h2".as_slice()) {',
+     "tls_without_h2_sends_no_http2_preface"),
+    ("grpc-client", "grpc-client/src/transport.rt",
+     "ServerName::parse(&url.host)", 'ServerName::parse("localhost")',
+     "tls_checks_the_host_of_the_url"),
+    ("grpc-client", "grpc-client/src/transport.rt",
+     "Ok(Transport::Plain(socket))", "Err(ConnectError::Alpn)",
+     ("two_calls_share_a_connection_and_keep_metadata_and_timeouts",
+      "a_large_request_keeps_reading_when_both_windows_are_shut",
+      "even_the_last_response_bytes_go_back_to_the_connection_window",
+      "an_early_failure_keeps_its_trailers_and_stops_the_request_body",
+      "no_error_after_an_early_complete_answer_keeps_the_answer",
+      "a_failure_carries_metadata_from_separate_trailers",
+      "ok_without_a_message_is_internal_and_keeps_the_trailers",
+      "a_second_message_resets_the_unfinished_answer",
+      "a_server_that_never_answers_gives_a_deadline_status",
+      "an_expired_open_stream_sends_cancel_and_leaves_the_connection_usable",
+      "failed_output_discards_the_connection",
+      "a_refused_or_reset_stream_produces_one_status_without_a_retry",
+      "goaway_above_and_within_its_last_stream", "eof_before_status_ends_the_call_and_the_connection",
+      "idle_eof_refuses_the_next_call_before_sending_any_request", "broken_http2_ends_the_call_and_writes_goaway", "ready_idle_control_frames_are_handled_before_a_new_request",
+      "settings_and_ping_are_answered_while_waiting_for_status",
+      "message_limits_apply_in_both_directions", "incoming_header_blocks_are_bounded")),
+    ("grpc-client", "grpc-client/src/transport.rt",
+     "if authority.contains(['/', '?', '#']) {", "if false {",
+     "endpoint_urls_have_only_a_scheme_host_and_explicit_port"),
+    ("grpc-client", "grpc-client/src/transport.rt",
+     "if !port.is_some_and(|port: &str| !port.is_empty()) {", "if false {",
+     "endpoint_urls_have_only_a_scheme_host_and_explicit_port"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "if message.len() > self.options.max_message || !grpc::put(message, &mut body) {",
+     "if !grpc::put(message, &mut body) {",
+     "message_limits_apply_in_both_directions"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "let mut reply = Exchange::new(stream, self.options.max_message);",
+     "let mut reply = Exchange::new(stream, grpc::DEFAULT_LIMIT);",
+     "message_limits_apply_in_both_directions"),
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "h2::Connection::new(h2::Config::default())",
+     "h2::Connection::new(h2::Config { max_header_list_size: 128 << 10, ..h2::Config::default() })",
+     "incoming_header_blocks_are_bounded"),
     ("json", "json/src/decode.rt",
      "0..=0x1f) {", "0..=0x1e) {",
      "string_runs_stop_at_escapes_controls_and_end_of_input"),
@@ -3009,7 +3168,7 @@ CONTROLS = [
      "a_check_that_hangs_fails_alone_within_its_time_and_is_started_once"),
     ("metrics", "metrics/src/instrument.rt",
      "me.record(&call.request.method, &pattern,", "me.record(&call.request.method, if pattern.is_empty() { \"\" } else { &call.request.path },",
-     "requests_are_counted_and_timed_by_method_route_pattern_and_status"),
+     ("requests_are_counted_and_timed_by_method_route_pattern_and_status", "wrap_counts_times_and_handles_edge_case_route_patterns")),
     ("client", "client/src/url.rt",
      "if authority.contains('@') {", "if false {",
      "urls_that_are_not_http_or_https_are_refused"),
@@ -6522,13 +6681,16 @@ CONTROLS = [
       "cron_seconds_are_opt_in_and_use_the_same_field_rules")),
     ("jobs", "jobs/src/queue.rt",
      "waiting.job.backoff.saturating_mul(1 << doublings)", "waiting.job.backoff.saturating_mul(1 + doublings)",
-     "a_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully"),
+     ("a_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully",
+      "?an_async_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully")),
     ("jobs", "jobs/src/queue.rt",
      "if runs < waiting.job.tries {", "if runs <= waiting.job.tries {",
-     "a_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully"),
+     ("a_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully",
+      "an_async_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully")),
     ("jobs", "jobs/src/queue.rt",
      "left.sort_by_key(|w| (w.ready, w.order));", "left.sort_by_key(|w| std::cmp::Reverse(w.order));",
-     "a_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully"),
+     ("a_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully",
+      "an_async_queue_retries_failures_with_doubling_waits_and_shuts_down_gracefully")),
     ("jobs", "jobs/src/schedule.rt",
      "entry.next = entry.cron.next_after(now, &self.zone);", "entry.next = entry.cron.next_after(entry.next.unwrap_or(now), &self.zone);",
      ("a_scheduler_hands_each_due_task_to_the_queue_once",
@@ -7985,11 +8147,23 @@ CONTROLS = [
      "the_windows_call_is_made_once_not_for_nothing_and_a_no_leaves_zeros"),
     ("crypto", "crypto/src/hmac.rt",
      "let h = sha256(key);", "let h = sha256(&key[..BLOCK]);",
-     "hmac_known_answers"),
+     ("hmac_known_answers", "hmac_pieces_of_a_thousand_bytes_and_more_in_several_splits")),
     ("crypto", "crypto/src/hmac.rt",
      "ipad[i] = k[i] ^ 0x36;\n            outer_pad[i] = k[i] ^ 0x5c;",
      "ipad[i] = k[i] ^ 0x5c;\n            outer_pad[i] = k[i] ^ 0x36;",
-     "hmac_known_answers"),
+     ("hmac_known_answers", "hmac_pieces_of_a_thousand_bytes_and_more_in_several_splits")),
+    ("crypto", "crypto/src/hmac.rt",
+     "    pub fn update(&mut self, data: &[u8]) {\n        self.inner.update(data);\n    }\n\n    /// The tag of everything given to `update`.\n    pub fn finish(self) -> [u8; TAG_LEN] {",
+     "    pub fn update(&mut self, data: &[u8]) {\n        self.inner.update(data);\n        if data.len() > 1000 {\n            self.inner.update(data);\n        }\n    }\n\n    /// The tag of everything given to `update`.\n    pub fn finish(self) -> [u8; TAG_LEN] {",
+     "hmac_pieces_of_a_thousand_bytes_and_more_in_several_splits"),
+    ("crypto", "crypto/src/hmac.rt",
+     "        let mut outer = Sha256::new();\n        outer.update(&outer_pad);\n        HmacSha256 { inner, outer }",
+     "        let mut outer = Sha256::new();\n        outer.update(&ipad);\n        HmacSha256 { inner, outer }",
+     ("hmac_known_answers", "hmac_pieces_of_a_thousand_bytes_and_more_in_several_splits")),
+    ("crypto", "crypto/src/hmac.rt",
+     "        let mut outer = self.outer;\n        outer.update(&inner_hash);",
+     "        let mut outer = self.outer;\n        outer.update(&inner_hash[..31]);",
+     ("hmac_known_answers", "hmac_pieces_of_a_thousand_bytes_and_more_in_several_splits")),
     ("crypto", "crypto/src/hmac.rt",
      "{\n        ct::eq(&self.finish(), tag)",
      "{\n        ct::eq(&self.finish()[..tag.len().min(TAG_LEN)], &tag[..tag.len().min(TAG_LEN)])",
@@ -14317,13 +14491,13 @@ CONTROLS = [
      "if !ct::eq(&expected, given) {", "if !ct::eq(&expected[..15], &given[..15]) {",
      ("the_whole_tag_is_compared_and_a_short_message_is_too_short", "every_single_flipped_bit_of_the_tag_ciphertext_additional_data_nonce_and_key_is_refused", "wycheproof_aes_gcm_valid_cases_are_accepted_and_invalid_ones_refused")),
     ("crypto", "crypto/src/gcm.rt",
-     "counter = counter.wrapping_add(1);", "counter = (counter & !0xff) | (counter.wrapping_add(1) & 0xff);",
+     "counter = counter.wrapping_add(4);", "counter = (counter & !0xff) | (counter.wrapping_add(4) & 0xff);",
      "the_counter_goes_on_past_255_blocks_and_every_block_gets_its_own"),
     ("crypto", "crypto/src/gcm.rt",
      "let mut counter = 2u32;", "let mut counter = 1u32;",
      ("the_gcm_spec_test_cases_for_aes_128_and_aes_256", "wycheproof_aes_gcm_valid_cases_are_accepted_and_invalid_ones_refused", "the_counter_goes_on_past_255_blocks_and_every_block_gets_its_own")),
     ("crypto", "crypto/src/gcm.rt",
-     "j0[15] = 1;", "j0[15] = 2;",
+     "let j0 = counter_block(nonce, 1);", "let j0 = counter_block(nonce, 2);",
      ("the_gcm_spec_test_cases_for_aes_128_and_aes_256", "wycheproof_aes_gcm_valid_cases_are_accepted_and_invalid_ones_refused")),
     ("crypto", "crypto/src/ghash.rt",
      "lengths[..8].copy_from_slice(&(aad_len * 8).to_be_bytes());\n        lengths[8..].copy_from_slice(&(text_len * 8).to_be_bytes());", "lengths[..8].copy_from_slice(&(text_len * 8).to_be_bytes());\n        lengths[8..].copy_from_slice(&(aad_len * 8).to_be_bytes());",
@@ -14332,28 +14506,28 @@ CONTROLS = [
      "&(text_len * 8).to_be_bytes()", "&text_len.to_be_bytes()",
      "padded_updates_and_the_length_block_follow_the_standard"),
     ("crypto", "crypto/src/ghash.rt",
-     "if !rest.is_empty() {", "if false {",
+     "if i < data.len() {", "if false {",
      "padded_updates_and_the_length_block_follow_the_standard"),
     ("crypto", "crypto/src/ghash.rt",
      "(r3 >> 57)", "(r3 >> 58)",
      ("the_reduction_handles_every_bit_of_the_high_half", "padded_updates_and_the_length_block_follow_the_standard", "the_product_in_the_field_agrees_with_the_bitwise_algorithm_of_the_standard")),
     ("crypto", "crypto/src/aes.rt",
-     "        } else if nk > 6 && i % nk == 4 {\n            t = sub_word(t);", "        } else if false {\n            t = sub_word(t);",
+     "} else if nk > 6 && i % nk == 4 {\n        sub_word(prev)", "} else if false {\n        sub_word(prev)",
      ("fips_197_key_schedule_words", "fips_197_block_vectors", "four_blocks_at_once_agree_with_a_plain_aes_on_random_keys_and_blocks")),
     ("crypto", "crypto/src/aes.rt",
-     "rcon = xtime(rcon);", "rcon = xtime(rcon) & 0x7f;",
+     "9 => 0x1b,", "9 => 0x1a,",
      ("fips_197_key_schedule_words", "fips_197_block_vectors", "four_blocks_at_once_agree_with_a_plain_aes_on_random_keys_and_blocks")),
     ("crypto", "crypto/src/aes.rt",
-     "sub_word([t[1], t[2], t[3], t[0]])", "sub_word([t[0], t[1], t[2], t[3]])",
+     "sub_word([prev[1], prev[2], prev[3], prev[0]])", "sub_word([prev[0], prev[1], prev[2], prev[3]])",
      ("fips_197_key_schedule_words", "fips_197_block_vectors", "four_blocks_at_once_agree_with_a_plain_aes_on_random_keys_and_blocks")),
     ("crypto", "crypto/src/aes.rt",
      "(x >> 8) & ROW2_STAY", "(x >> 4) & ROW2_STAY",
      ("mix_columns_and_shift_rows_match_the_worked_examples", "fips_197_block_vectors", "four_blocks_at_once_agree_with_a_plain_aes_on_random_keys_and_blocks")),
     ("crypto", "crypto/src/aes.rt",
-     "q[3] = t[2] ^ t[7] ^ rest[3];", "q[3] = t[2] ^ rest[3];",
+     "q[3] = t2 ^ t7 ^ r3;", "q[3] = t2 ^ r3;",
      ("mix_columns_and_shift_rows_match_the_worked_examples", "fips_197_block_vectors", "four_blocks_at_once_agree_with_a_plain_aes_on_random_keys_and_blocks")),
     ("crypto", "crypto/src/aes.rt",
-     "if (0x63u8 >> b) & 1 == 1 {", "if (0x62u8 >> b) & 1 == 1 {",
+     "let s7 = t48 ^ t60 ^ 0xffff_ffff_ffff_ffff;", "let s7 = t48 ^ t60;",
      ("the_bitsliced_sbox_is_the_s_box_of_the_standard_for_every_byte", "fips_197_key_schedule_words", "fips_197_block_vectors", "four_blocks_at_once_agree_with_a_plain_aes_on_random_keys_and_blocks")),
     # Retry packets and tokens (#273): RFC 9000 section 8.1
     ("http3", "http3/src/quic/connection.rt",
@@ -22152,7 +22326,7 @@ CONTROLS = [
     ('rpc', 'rpc/src/format.rt', 'use std::collections::BTreeSet;', 'use std::collections::HashSet as BTreeSet;', 'keys_from_the_wire_are_kept_in_no_set_with_a_fixed_hash'),
     ('ui-live', 'ui-live/src/session.rt', 'Some(_) => return Opened::Moved,', 'Some(_) => {}', 'connections_that_race_for_one_session_never_get_an_empty_one'),
     ('ui-live', 'ui-live/src/session.rt', 'if matches!(event, Event::Custom { .. }) {', 'if false {', 'an_event_that_the_client_never_sends_does_not_run'),
-    ('ui-live', 'ui-live/src/session.rt', '        let Ok(result) = catch_unwind(', '        let _map = lock(&self.sessions);\n        let Ok(result) = catch_unwind(', 'a_handler_that_waits_holds_up_only_its_own_visitor'),
+    ('ui-live', 'ui-live/src/session.rt', '|| session.runtime.event_at(&path, event))', '|| { let _map = lock(&self.sessions); session.runtime.event_at(&path, event) })', 'a_handler_that_waits_holds_up_only_its_own_visitor'),
     ('ui-live', 'ui-live/src/session.rt', '        let session = Session { runtime: Runtime::new((self.start)()), seq: 0 };', '        let map = lock(&self.sessions);\n        let session = Session { runtime: Runtime::new((self.start)()), seq: 0 };\n        drop(map);', 'an_app_that_starts_slowly_holds_up_only_its_own_session'),
     ('ui-live', 'ui-live/src/session.rt', '        drop(sessions);\n        // Each on its own', '        // Each on its own', 'a_state_may_ask_for_the_sessions_while_it_is_dropped'),
     ('object-store', 'object-store/src/sigv4.rt', 'canonical_headers.push_str(&one_space(&sorted[i].value));\n        i += 1;', 'canonical_headers.push_str(&sorted[i].value);\n        i += 1;', 'a_run_of_spaces_counts_as_one_and_a_header_given_twice_is_signed_once'),
@@ -23762,7 +23936,7 @@ def as_named(control, failed):
 
 class Waiting:
     """The tests that say nothing with Rattle yet, by crate: those of the crates that rattle.sh lists as not building,
-    those that it lists as failing, and those under cfg(panic = "unwind"), which Rattle leaves out of a build."""
+    those that it lists as failing, and those under cfg(all(panic = "unwind", panic = "abort")), which are in no build."""
 
     def __init__(self, stack=STACK):
         self.stack, self.found = stack, {}
@@ -23780,13 +23954,14 @@ class Waiting:
         return re.findall(r'^  "([^|"]+)\|', rows[1], re.M)
 
     def left_out(self, folder):
-        """The functions of FOLDER under cfg(panic = "unwind"), and the tests of its modules under it."""
+        """The functions of FOLDER under cfg(all(panic = "unwind", panic = "abort")) or a mark for abort alone, and the tests of its modules
+        under it."""
         names = set()
         for path in sorted(glob.glob(os.path.join(self.stack, folder, "src", "**", "*.r[st]"), recursive=True)):
             with open(path, encoding="utf-8") as f:
                 text = f.read()
             for kind, name in re.findall(
-                    r'^ *#\[cfg\((?!not)[^\n]*panic = "unwind"[^\n]*\n(?: *(?:#\[|//)[^\n]*\n)* *(?:pub )?(fn|mod) (\w+)', text, re.M):
+                    r'^ *#\[cfg\((?:(?!not)[^\n]*panic = "(?:unwind|abort)"|not\(panic = "unwind")[^\n]*\n(?: *(?:#\[|//)[^\n]*\n)* *(?:pub )?(fn|mod) (\w+)', text, re.M):
                 if kind == "fn":
                     names.add(name)
                     continue
@@ -23957,7 +24132,7 @@ HARNESS = os.path.join("rattle", "bazel", "harness")
 def package_of(setting):
     """The absolute path of the package of the Rattle compiler that SETTING names, or None when it is none."""
     package = os.path.abspath(setting)
-    there = os.access(os.path.join(package, "rattle"), os.X_OK) and os.path.isfile(os.path.join(package, "std", "std.rti"))
+    there = os.access(os.path.join(package, "rattle"), os.X_OK) and os.path.isfile(os.path.join(package, "std-unwind", "std.rti"))
     return package if there else None
 
 

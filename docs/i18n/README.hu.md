@@ -53,7 +53,7 @@ Küldj be nyugodtan bármilyen issue-t vagy pull requestet. Becsületes hibáér
 
 - **Kód:** a [`rattle/`](../../rattle/README.md) a nyelv, a fordító és a standard könyvtár; az [`antt/`](../../antt/README.md) a bizonyításellenőrző; a [`stack/`](../../stack/README.md) a webalkalmazások stackje. A crate-indexe megmondja, melyik crate mit csinál és mitől függ.
 - **Dokumentáció:** a [nyelvi útmutató](../../rattle/docs/GUIDE.md) a `rattle/docs/` mappában van. A gyökér [`docs/`](../../docs/templates/project-yaml/README.md) a projekt YAML-sablonjait tartalmazza; a [`stack/docs/`](../../stack/docs/README.md) az API-oldalak generátora.
-- **Állapot:** hogy ma mi működik, azt a [crate-index](../../stack/README.md) vagy a [platformtámogatás](../../README.md#platform-support) mutatja. A [PLAN](../../PLAN.yaml) a jelenlegi célokat, a [TODO](../../TODO.yaml) a körülhatárolt nyitott munkát, a [ROADMAP](../../ROADMAP.yaml) a tágabb platformcélokat tartalmazza.
+- **Állapot:** hogy ma mi működik, azt a [crate-index](../../stack/README.md) vagy a [platformtámogatás](../STATUS.md#platform-support) mutatja. A [PLAN](../../PLAN.yaml) a jelenlegi célokat, a [TODO](../../TODO.yaml) a körülhatárolt nyitott munkát, a [ROADMAP](../../ROADMAP.yaml) a tágabb platformcélokat tartalmazza.
 
 ## Próbáld ki tíz perc alatt
 
@@ -1218,7 +1218,7 @@ A gyártó fordítójában, illesztőprogramjában és chipjében megbízunk, ne
 | Mac | Az AnTT Apple siliconon épül és gyorsítótárazódik: [hogyan](../../antt/docs/building-on-macos.md) | Nem |
 | Bizonyítások, példák | Új ellenőrzött programok a [példákban](../../rattle/examples) | Igen |
 | Fordító, könyvtár | Diagnosztika, könyvtári függvények szerződéssel | Igen |
-| Kutatás | Az alábbi [nyitott problémák](../../README.md#open-questions) | Előbb nyiss issue-t |
+| Kutatás | Az alábbi [nyitott problémák](../ABOUT.md#open-questions) | Előbb nyiss issue-t |
 
 Macen kezdd az [AnTT](../../antt/docs/building-on-macos.md)-vel: körülbelül tíz perc alatt felépül. A teljes Rattle-fordító x86-64 Linuxon épül és órákig tart; Macen elég egy x86-64 Linux virtuális gép. A cél Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V és GPU-k. Az [útiterv](../../ROADMAP.yaml) mindegyikhez tartalmaz követő issue-t.
 

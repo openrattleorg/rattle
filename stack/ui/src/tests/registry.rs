@@ -22,7 +22,6 @@ fn fixture(registry: &Path) {
 }
 
 /// Makes a folder link without requiring Windows' symbolic-link privilege.
-#[cfg(panic = "unwind")]
 fn make_folder_link(target: &Path, link: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
@@ -87,7 +86,6 @@ fn a_local_registry_lists_only_components_and_rejects_bad_names() {
 }
 
 #[test]
-#[cfg(panic = "unwind")]
 fn a_source_link_outside_the_registry_is_refused() {
     let work = folder("source-link");
     let registry = work.join("registry");
@@ -110,7 +108,6 @@ fn a_source_link_outside_the_registry_is_refused() {
 }
 
 #[test]
-#[cfg(panic = "unwind")]
 fn a_components_link_outside_the_project_is_refused() {
     let work = folder("components-link");
     let registry = work.join("registry");
@@ -129,7 +126,6 @@ fn a_components_link_outside_the_project_is_refused() {
 }
 
 #[test]
-#[cfg(panic = "unwind")]
 fn a_destination_link_outside_the_project_is_refused() {
     let work = folder("destination-link");
     let registry = work.join("registry");

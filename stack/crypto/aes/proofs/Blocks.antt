@@ -1,0 +1,71 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The 64 bytes of the lanes (`unslice`) and the 16-byte states in them (`block`): a byte of a list is `get_or`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.aes.specs use lanes, lanes_from, pos, lane, unslice, unslice_from
+from Rattle.gcm.specs use block
+from native.Bool use leb
+from native.List use drop, ext_get_or, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length, length-append, length-drop, length-take_of_le, take
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub lanes-from-len : (q : List ℕ) (n : ℕ) → length (lanes_from q n) ≡ n
+lanes-from-len q zero = refl
+lanes-from-len q (suc n) = length-append (lanes_from q n) [ lane q n ] ∙ grind_qf (lanes-from-len q n)
+
+pub lanes-from-get : (q : List ℕ) (n k : ℕ) → k < n → get_or (lanes_from q n) k 0 ≡ lane q k
+lanes-from-get q zero k h = grind_qf only (h)
+lanes-from-get q (suc n) k h =
+    elim (leb (suc k) n) as (λ c. leb (suc k) n ≡ c → get_or (lanes_from q (suc n)) k 0 ≡ lane q k)
+      [ true ↦ λ e. get_or-append (lanes_from q n) [ lane q n ] 0 k (grind_qf only (e, lanes-from-len q n)) ∙ lanes-from-get q n k (grind_qf only (e))
+      | false ↦ λ e.
+          let veq : k ≡ n = grind_qf only (e, h) in
+          get_or-append_right (lanes_from q n) [ lane q n ] 0 k (grind_qf only (veq, lanes-from-len q n))
+          ∙ grind_qf only (veq, lanes-from-len q n) ] refl
+
+pub lanes-len : (q : List ℕ) → length (lanes q) ≡ 64
+lanes-len q = lanes-from-len q 64
+
+pub lanes-get : (q : List ℕ) (k : ℕ) → k < 64 → get_or (lanes q) k 0 ≡ lane q k
+lanes-get q k h = lanes-from-get q 64 k h
+
+pub unslice-from-len : (q : List ℕ) (n : ℕ) → length (unslice_from q n) ≡ n
+unslice-from-len q zero = refl
+unslice-from-len q (suc n) = length-append (unslice_from q n) [ lane q (pos n) ] ∙ grind_qf (unslice-from-len q n)
+
+pub unslice-from-get : (q : List ℕ) (n k : ℕ) → k < n → get_or (unslice_from q n) k 0 ≡ lane q (pos k)
+unslice-from-get q zero k h = grind_qf only (h)
+unslice-from-get q (suc n) k h =
+    elim (leb (suc k) n) as (λ c. leb (suc k) n ≡ c → get_or (unslice_from q (suc n)) k 0 ≡ lane q (pos k))
+      [ true ↦ λ e. get_or-append (unslice_from q n) [ lane q (pos n) ] 0 k (grind_qf only (e, unslice-from-len q n)) ∙ unslice-from-get q n k (grind_qf only (e))
+      | false ↦ λ e.
+          let veq : k ≡ n = grind_qf only (e, h) in
+          get_or-append_right (unslice_from q n) [ lane q (pos n) ] 0 k (grind_qf only (veq, unslice-from-len q n))
+          ∙ grind_qf only (veq, unslice-from-len q n) ] refl
+
+pub unslice-len : (q : List ℕ) → length (unslice q) ≡ 64
+unslice-len q = unslice-from-len q 64
+
+pub unslice-get : (q : List ℕ) (k : ℕ) → k < 64 → get_or (unslice q) k 0 ≡ lane q (pos k)
+unslice-get q k h = unslice-from-get q 64 k h
+
+-- A byte goes to its other place and comes back.
+pub pos-lt : (k : ℕ) → k < 64 → pos k < 64
+pos-lt k h = omega (h)
+
+pub pos-pos : (k : ℕ) → k < 64 → pos (pos k) ≡ k
+pos-pos k h = omega (h)
+
+-- Block b of a list that has it: 16 bytes, the byte i of them the byte 16 b + i.
+pub block-len : (x : List ℕ) (b : ℕ) → 16 * b + 16 ≤ length x → length (block x b) ≡ 16
+block-len x b h = length-take_of_le 16 (drop (16 * b) x) (grind_qf only (h, length-drop (16 * b) x))
+
+pub block-get : (x : List ℕ) (b i : ℕ) → i < 16 → get_or (block x b) i 0 ≡ get_or x (16 * b + i) 0
+block-get x b i h = get_or-take 16 (drop (16 * b) x) i 0 h ∙ get_or-drop (16 * b) x i 0
+
+-- Two lists of 16 bytes are the same if their bytes are.
+pub ext16 : (x y : List ℕ) → length x ≡ 16 → length y ≡ 16 → ((i : ℕ) → i < 16 → get_or x i 0 ≡ get_or y i 0) → x ≡ y
+ext16 x y hx hy h = ext_get_or 0 x y (hx ∙ sym hy) (λ i hi. h i (grind_qf only (hi, hx)))

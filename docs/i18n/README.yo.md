@@ -53,7 +53,7 @@ Má ṣe ṣiyèméjì láti fi issue tàbí ìbéèrè pull èyíkéyìí rán�
 
 - **Kóòdù:** èdè, compiler àti ibi ìkówèésí àjẹmọ́ wà nínú [`rattle/`](../../rattle/README.md); ayẹ̀wò ẹ̀rí nínú [`antt/`](../../antt/README.md); àkójọ ìlò wẹ́ẹ̀bù nínú [`stack/`](../../stack/README.md). Atọ́ka crate rẹ̀ ń fi ohun tí crate kọ̀ọ̀kan ń ṣe hàn àti ohun tó gbára lé.
 - **Àwọn ìwé:** [ìtọ́sọ́nà èdè](../../rattle/docs/GUIDE.md) wà nínú `rattle/docs/`. Gbòǹgbò [`docs/`](../../docs/templates/project-yaml/README.md) ní àwọn àwòṣe YAML ti iṣẹ́ àkànṣe; [`stack/docs/`](../../stack/docs/README.md) ni irinṣẹ́ tó ń ṣẹ̀dá àwọn ojú-ìwé API.
-- **Ipò:** bẹ̀rẹ̀ pẹ̀lú [atọ́ka crate](../../stack/README.md) tàbí [ìtìlẹ́yìn pẹpẹ](../../README.md#platform-support) fún ohun tó ń ṣiṣẹ́ báyìí. [PLAN](../../PLAN.yaml) to àwọn ìfojúsùn lọ́wọ́lọ́wọ́, [TODO](../../TODO.yaml) àwọn iṣẹ́ pàtó tó ṣí, àti [ROADMAP](../../ROADMAP.yaml) àwọn ìfojúsùn pẹpẹ ìgbà pípẹ́.
+- **Ipò:** bẹ̀rẹ̀ pẹ̀lú [atọ́ka crate](../../stack/README.md) tàbí [ìtìlẹ́yìn pẹpẹ](../STATUS.md#platform-support) fún ohun tó ń ṣiṣẹ́ báyìí. [PLAN](../../PLAN.yaml) to àwọn ìfojúsùn lọ́wọ́lọ́wọ́, [TODO](../../TODO.yaml) àwọn iṣẹ́ pàtó tó ṣí, àti [ROADMAP](../../ROADMAP.yaml) àwọn ìfojúsùn pẹpẹ ìgbà pípẹ́.
 
 ## Gbìyànjú rẹ̀ ní ìṣẹ́jú mẹ́wàá
 
@@ -1218,7 +1218,7 @@ A gbẹ́kẹ̀lé compiler, driver àti chip olùṣẹ̀dá, a kò ṣàfihàn
 | Mac | Kọ́ kí o sì fi AnTT pamọ́ sí cache lórí Apple silicon: [báwo](../../antt/docs/building-on-macos.md) | Rárá |
 | Ẹ̀rí àti àpẹẹrẹ | Àwọn ètò tuntun tí a yẹ̀wò nínú [àpẹẹrẹ](../../rattle/examples) | Bẹ́ẹ̀ni |
 | Compiler àti ibi ìkówèésí | Ìwádìí àṣìṣe, iṣẹ́ ibi ìkówèésí pẹ̀lú àdéhùn | Bẹ́ẹ̀ni |
-| Ìwádìí | [Àwọn ìbéèrè tó ṣí](../../README.md#open-questions) nísàlẹ̀ | Kọ́kọ́ ṣí issue |
+| Ìwádìí | [Àwọn ìbéèrè tó ṣí](../ABOUT.md#open-questions) nísàlẹ̀ | Kọ́kọ́ ṣí issue |
 
 Lórí Mac, bẹ̀rẹ̀ pẹ̀lú [AnTT](../../antt/docs/building-on-macos.md): ó ń kọ́ ní ìsàlẹ̀ ìṣẹ́jú mẹ́wàá. Compiler Rattle kíkún ń kọ́ lórí x86-64 Linux ó sì ń gba wákàtí; lórí Mac, VM x86-64 Linux ń ṣiṣẹ́. Ìfojúsùn ni Linux, macOS, Windows, iOS, Android, wẹ́ẹ̀bù, ARM64, RISC-V àti GPU. [Máàpù ọ̀nà](../../ROADMAP.yaml) ní issue ìtọpinpin fún ọ̀kọ̀ọ̀kan.
 

@@ -53,7 +53,7 @@ Lähetä vapaasti mikä tahansa issue tai pull request. Emme koskaan anna portti
 
 - **Koodi:** [`rattle/`](../../rattle/README.md) sisältää kielen, kääntäjän ja standardikirjaston; [`antt/`](../../antt/README.md) on todistustarkistin; [`stack/`](../../stack/README.md) on verkkosovelluspino. Sen crate-hakemisto kertoo, mitä kukin crate tekee ja mistä se riippuu.
 - **Dokumentaatio:** [Kieliopas](../../rattle/docs/GUIDE.md) on kansiossa `rattle/docs/`. Juuren [`docs/`](../../docs/templates/project-yaml/README.md) sisältää projektin YAML-pohjat; [`stack/docs/`](../../stack/docs/README.md) on työkalu, joka tuottaa API-sivut.
-- **Tila:** Katso [crate-hakemistosta](../../stack/README.md) tai [alustatuesta](../../README.md#platform-support), mikä toimii nyt. [PLAN](../../PLAN.yaml) luettelee nykyiset tavoitteet, [TODO](../../TODO.yaml) yksittäiset avoimet tehtävät ja [ROADMAP](../../ROADMAP.yaml) pidemmän aikavälin kohdealustat.
+- **Tila:** Katso [crate-hakemistosta](../../stack/README.md) tai [alustatuesta](../STATUS.md#platform-support), mikä toimii nyt. [PLAN](../../PLAN.yaml) luettelee nykyiset tavoitteet, [TODO](../../TODO.yaml) yksittäiset avoimet tehtävät ja [ROADMAP](../../ROADMAP.yaml) pidemmän aikavälin kohdealustat.
 
 ## Kokeile kymmenessä minuutissa
 
@@ -1218,7 +1218,7 @@ Valmistajan kääntäjään, ajuriin ja siruun luotetaan, niitä ei ole todistet
 | Mac | AnTT kääntyy ja välimuistittaa Apple siliconilla: [näin](../../antt/docs/building-on-macos.md) | Ei |
 | Todistukset ja esimerkit | Uusia varmennettuja ohjelmia [esimerkkien](../../rattle/examples) joukkoon | Kyllä |
 | Kääntäjä ja kirjasto | Diagnostiikka, kirjastofunktiot sopimuksineen | Kyllä |
-| Tutkimus | Alla olevat [avoimet kysymykset](../../README.md#open-questions) | Avaa ensin issue |
+| Tutkimus | Alla olevat [avoimet kysymykset](../ABOUT.md#open-questions) | Avaa ensin issue |
 
 Aloita Macilla [AnTT:stä](../../antt/docs/building-on-macos.md): se kääntyy noin kymmenessä minuutissa. Koko Rattle-kääntäjä kääntyy x86-64-Linuxilla ja kestää tunteja; Macilla x86-64-Linux-virtuaalikone toimii. Tavoitteena ovat Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V ja GPU:t. [Tiekartassa](../../ROADMAP.yaml) on seurantaissue jokaiselle.
 

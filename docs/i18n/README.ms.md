@@ -53,7 +53,7 @@ Jangan segan menghantar sebarang isu atau pull request. Kami tidak pernah menyek
 
 - **Kod:** [`rattle/`](../../rattle/README.md) mengandungi bahasa, penyusun dan pustaka standard; [`antt/`](../../antt/README.md) ialah penyemak bukti; [`stack/`](../../stack/README.md) ialah tindanan aplikasi web. Indeks cratesnya menunjukkan fungsi setiap satu dan kebergantungannya.
 - **Dokumentasi:** [Panduan bahasa](../../rattle/docs/GUIDE.md) ada dalam `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) akar mengandungi templat YAML projek; [`stack/docs/`](../../stack/docs/README.md) ialah alat yang menjana halaman API.
-- **Status:** Mula dengan [indeks crates](../../stack/README.md) atau [sokongan platform](../../README.md#platform-support) untuk melihat apa yang berfungsi sekarang. [PLAN](../../PLAN.yaml) menyenaraikan matlamat semasa, [TODO](../../TODO.yaml) tugas terbuka yang konkrit, dan [ROADMAP](../../ROADMAP.yaml) matlamat platform jangka panjang.
+- **Status:** Mula dengan [indeks crates](../../stack/README.md) atau [sokongan platform](../STATUS.md#platform-support) untuk melihat apa yang berfungsi sekarang. [PLAN](../../PLAN.yaml) menyenaraikan matlamat semasa, [TODO](../../TODO.yaml) tugas terbuka yang konkrit, dan [ROADMAP](../../ROADMAP.yaml) matlamat platform jangka panjang.
 
 ## Cuba dalam sepuluh minit
 
@@ -1218,7 +1218,7 @@ Penyusun, pemacu dan cip pembuat dipercayai, tidak dibuktikan.
 | Mac | AnTT dibina dan dicache pada Apple silicon: [cara](../../antt/docs/building-on-macos.md) | Tidak |
 | Bukti dan contoh | Program baharu yang disahkan antara [contoh](../../rattle/examples) | Ya |
 | Penyusun dan pustaka | Diagnostik, fungsi pustaka dengan kontrak | Ya |
-| Penyelidikan | [Soalan terbuka](../../README.md#open-questions) di bawah | Buka isu dahulu |
+| Penyelidikan | [Soalan terbuka](../ABOUT.md#open-questions) di bawah | Buka isu dahulu |
 
 Pada Mac, mula dengan [AnTT](../../antt/docs/building-on-macos.md): ia dibina dalam kira-kira sepuluh minit. Penyusun Rattle penuh dibina pada x86-64 Linux dan mengambil masa berjam-jam; mesin maya x86-64 Linux membantu pada Mac. Sasarannya ialah Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V dan GPU. [Peta jalan](../../ROADMAP.yaml) mempunyai isu penjejakan untuk setiap satu.
 

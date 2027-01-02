@@ -53,7 +53,7 @@ Open Rattle គឺជា community fork ប្រភពបើកចំហរប�
 
 - **កូដ៖** [`rattle/`](../../rattle/README.md) មានភាសា compiler និង standard library; [`antt/`](../../antt/README.md) ជា proof checker; [`stack/`](../../stack/README.md) ជា web application stack។ crate index របស់វាបង្ហាញថា crate នីមួយៗធ្វើអ្វី និងពឹងលើអ្វី។
 - **ឯកសារ៖** [មគ្គុទ្ទេសក៍ភាសា](../../rattle/docs/GUIDE.md) ស្ថិតក្រោម `rattle/docs/`។ [`docs/`](../../docs/templates/project-yaml/README.md) នៅ root មាន template YAML របស់គម្រោង; [`stack/docs/`](../../stack/docs/README.md) ជាឧបករណ៍បង្កើតទំព័រ API។
-- **ស្ថានភាព៖** ចាប់ផ្ដើមពី [crate index](../../stack/README.md) ឬ [ការគាំទ្រ platform](../../README.md#platform-support) សម្រាប់អ្វីដែលដំណើរការឥឡូវ។ [PLAN](../../PLAN.yaml) រាយគោលដៅបច្ចុប្បន្ន [TODO](../../TODO.yaml) រាយកិច្ចការជាក់លាក់ដែលបើក ហើយ [ROADMAP](../../ROADMAP.yaml) គូសគោលដៅ platform រយៈពេលវែង។
+- **ស្ថានភាព៖** ចាប់ផ្ដើមពី [crate index](../../stack/README.md) ឬ [ការគាំទ្រ platform](../STATUS.md#platform-support) សម្រាប់អ្វីដែលដំណើរការឥឡូវ។ [PLAN](../../PLAN.yaml) រាយគោលដៅបច្ចុប្បន្ន [TODO](../../TODO.yaml) រាយកិច្ចការជាក់លាក់ដែលបើក ហើយ [ROADMAP](../../ROADMAP.yaml) គូសគោលដៅ platform រយៈពេលវែង។
 
 ## សាកក្នុងដប់នាទី
 
@@ -1218,7 +1218,7 @@ compiler, driver និង chip របស់អ្នកផលិតត្រូ
 | Mac | AnTT build និង cache លើ Apple silicon៖ [របៀប](../../antt/docs/building-on-macos.md) | ទេ |
 | ភស្តុតាង និងឧទាហរណ៍ | កម្មវិធីបានផ្ទៀងផ្ទាត់ថ្មីក្នុង [ឧទាហរណ៍](../../rattle/examples) | បាទ/ចាស |
 | Compiler និង library | Diagnostic, function library ជាមួយ contract | បាទ/ចាស |
-| ស្រាវជ្រាវ | [សំណួរដែលនៅបើក](../../README.md#open-questions) ខាងក្រោម | បើក issue ជាមុន |
+| ស្រាវជ្រាវ | [សំណួរដែលនៅបើក](../ABOUT.md#open-questions) ខាងក្រោម | បើក issue ជាមុន |
 
 លើ Mac ចាប់ផ្ដើមពី [AnTT](../../antt/docs/building-on-macos.md)៖ វា build ក្នុងប្រហែលដប់នាទី។ compiler Rattle ពេញលេញ build លើ x86-64 Linux ហើយចំណាយពេលច្រើនម៉ោង; លើ Mac VM x86-64 Linux ដំណើរការ។ គោលដៅគឺ Linux, macOS, Windows, iOS, Android, វេប, ARM64, RISC-V និង GPU។ [ផែនទីផ្លូវ](../../ROADMAP.yaml) មាន tracking issue សម្រាប់មួយៗ។
 

@@ -55,7 +55,7 @@ Open Rattle د Rattle د خلاصې سرچینې ټولنیز فورک دی، چ
 
 - **کوډ:** ژبه، کمپایلر او اصلي کتابتون په [`rattle/`](../../rattle/README.md) کې دي؛ د ثبوت کتونکی په [`antt/`](../../antt/README.md) کې؛ د ویب اپلیکیشن سټیک په [`stack/`](../../stack/README.md) کې. د crate فهرست یې ښيي چې هر crate څه کوي او په څه تکیه لري.
 - **اسناد:** د [ژبې لارښود](../../rattle/docs/GUIDE.md) په `rattle/docs/` کې دی. ریښه [`docs/`](../../docs/templates/project-yaml/README.md) د پروژې YAML کېنډۍ لري؛ [`stack/docs/`](../../stack/docs/README.md) هغه وسیله ده چې API پاڼې جوړوي.
-- **حالت:** له [crate فهرست](../../stack/README.md) یا [د پلاتفارم ملاتړ](../../README.md#platform-support) پیل وکړئ د هغه څه لپاره چې اوس کار کوي. [PLAN](../../PLAN.yaml) اوسنۍ موخې لیست کوي، [TODO](../../TODO.yaml) مشخص خلاص کارونه، او [ROADMAP](../../ROADMAP.yaml) اوږدمهاله پلاتفارم موخې.
+- **حالت:** له [crate فهرست](../../stack/README.md) یا [د پلاتفارم ملاتړ](../STATUS.md#platform-support) پیل وکړئ د هغه څه لپاره چې اوس کار کوي. [PLAN](../../PLAN.yaml) اوسنۍ موخې لیست کوي، [TODO](../../TODO.yaml) مشخص خلاص کارونه، او [ROADMAP](../../ROADMAP.yaml) اوږدمهاله پلاتفارم موخې.
 
 ## په لسو دقیقو کې یې وآزمایئ
 
@@ -1220,7 +1220,7 @@ TPU، Trainium او Inferentia د لارښوونو سیټ نه خپروي، نو
 | Mac | په Apple silicon کې AnTT جوړ او cache کړئ: [څنګه](../../antt/docs/building-on-macos.md) | نه |
 | ثبوتونه او بېلګې | په [بېلګو](../../rattle/examples) کې نوي کتل شوي پروګرامونه | هو |
 | کمپایلر او کتابتون | د تېروتنې تشخیص، د تړون لرونکې کتابتون دندې | هو |
-| څېړنه | لاندې [خلاصې پوښتنې](../../README.md#open-questions) | لومړی ستونزه پرانیزئ |
+| څېړنه | لاندې [خلاصې پوښتنې](../ABOUT.md#open-questions) | لومړی ستونزه پرانیزئ |
 
 په Mac کې له [AnTT](../../antt/docs/building-on-macos.md) پیل وکړئ: تر لسو دقیقو کم جوړیږي. د Rattle بشپړ کمپایلر په x86-64 Linux کې جوړیږي او ساعتونه نیسي؛ په Mac کې x86-64 Linux په مجازي ماشین کې کار کوي. موخې Linux، macOS، Windows، iOS، Android، ویب، ARM64، RISC-V او GPU دي. [لارنقشه](../../ROADMAP.yaml) د هر یوه لپاره تعقیب ستونزه لري.
 

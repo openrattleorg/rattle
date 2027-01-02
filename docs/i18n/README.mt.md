@@ -53,7 +53,7 @@ Ibgħat kwalunkwe problema jew pull request bla biża'. Qatt ma nibblokkaw lil �
 
 - **Kodiċi:** il-lingwa, il-kompilatur u l-libreriji ewlenin f'[`rattle/`](../../rattle/README.md); iċ-ċekker tal-provi f'[`antt/`](../../antt/README.md); l-istack tal-applikazzjonijiet tal-web f'[`stack/`](../../stack/README.md). L-indiċi tal-crates tiegħu juri x'jagħmel kull crate u fuq xiex jiddependi.
 - **Dokumentazzjoni:** il-[gwida tal-lingwa](../../rattle/docs/GUIDE.md) qiegħda f'`rattle/docs/`. Il-[`docs/`](../../docs/templates/project-yaml/README.md) tal-għerq fih il-formoli YAML tal-proġett; [`stack/docs/`](../../stack/docs/README.md) huwa l-għodda li tibni l-paġni tal-API.
-- **Status:** biex tara x'jaħdem issa, ibda mill-[indiċi tal-crates](../../stack/README.md) jew mill-[appoġġ tal-pjattaformi](../../README.md#platform-support). [PLAN](../../PLAN.yaml) huma l-miri attwali, [TODO](../../TODO.yaml) ix-xogħol miftuħ konkret, u [ROADMAP](../../ROADMAP.yaml) jelenka l-miri tal-pjattaformi fit-tul.
+- **Status:** biex tara x'jaħdem issa, ibda mill-[indiċi tal-crates](../../stack/README.md) jew mill-[appoġġ tal-pjattaformi](../STATUS.md#platform-support). [PLAN](../../PLAN.yaml) huma l-miri attwali, [TODO](../../TODO.yaml) ix-xogħol miftuħ konkret, u [ROADMAP](../../ROADMAP.yaml) jelenka l-miri tal-pjattaformi fit-tul.
 
 ## Ipprovah f'għaxar minuti
 
@@ -1218,7 +1218,7 @@ Il-kompilaturi, id-drivers u ċ-ċipep tal-bejjiegħ huma fdati, mhux ippruvati.
 | Mac | Ibni u żomm fil-cache AnTT fuq Apple silicon: [kif](../../antt/docs/building-on-macos.md) | le |
 | Provi u eżempji | Programmi ċċekkjati ġodda f'[eżempji](../../rattle/examples) | iva |
 | Kompilatur u libreriji | Dijanjostika, funzjonijiet tal-librerija b'kuntratti | iva |
-| Riċerka | Il-[mistoqsijiet miftuħa](../../README.md#open-questions) hawn taħt | l-ewwel iftaħ kwistjoni |
+| Riċerka | Il-[mistoqsijiet miftuħa](../ABOUT.md#open-questions) hawn taħt | l-ewwel iftaħ kwistjoni |
 
 Fuq Mac ibda b'[AnTT](../../antt/docs/building-on-macos.md): jinbena f'anqas minn għaxar minuti. Il-kompilatur sħiħ ta' Rattle jinbena fuq x86-64 Linux u jieħu sigħat; fuq Mac jaħdem x86-64 Linux f'magna virtwali. Il-miri huma Linux, macOS, Windows, iOS, Android, il-web, ARM64, RISC-V u GPUs. Kull waħda għandha kwistjoni ta' segwitu fil-[pjan direzzjonali](../../ROADMAP.yaml).
 

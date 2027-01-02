@@ -53,7 +53,7 @@ Open Rattle ହେଉଛି Rattle ର ମୁକ୍ତ ଉତ୍ସ ସମ୍ପ
 
 - **କୋଡ:** ଭାଷା, କମ୍ପାଇଲର ଓ ମୂଳ ଲାଇବ୍ରେରୀ [`rattle/`](../../rattle/README.md) ରେ; ପ୍ରମାଣ ଯାଞ୍ଚକାରୀ [`antt/`](../../antt/README.md) ରେ; ୱେବ ଆପ୍ଲିକେସନ ଷ୍ଟାକ [`stack/`](../../stack/README.md) ରେ। ଏହାର crate ସୂଚୀ ପ୍ରତ୍ୟେକ crate କ'ଣ କରେ ଓ କାହା ଉପରେ ନିର୍ଭର କରେ ଦେଖାଏ।
 - **ନଥି:** [ଭାଷା ଗାଇଡ](../../rattle/docs/GUIDE.md) `rattle/docs/` ରେ ଅଛି। ମୂଳ [`docs/`](../../docs/templates/project-yaml/README.md) ପ୍ରକଳ୍ପର YAML ଫର୍ମ ରଖେ; [`stack/docs/`](../../stack/docs/README.md) ହେଉଛି API ପୃଷ୍ଠା ନିର୍ମାଣ କରୁଥିବା ଟୁଲ।
-- **ସ୍ଥିତି:** ଏବେ କ'ଣ କାମ କରେ ଜାଣିବାକୁ [crate ସୂଚୀ](../../stack/README.md) କିମ୍ବା [ପ୍ଲାଟଫର୍ମ ସମର୍ଥନ](../../README.md#platform-support) ରୁ ଆରମ୍ଭ କରନ୍ତୁ। [PLAN](../../PLAN.yaml) ବର୍ତ୍ତମାନର ଲକ୍ଷ୍ୟ, [TODO](../../TODO.yaml) ନିର୍ଦ୍ଦିଷ୍ଟ ଖୋଲା କାମ, ଓ [ROADMAP](../../ROADMAP.yaml) ଦୀର୍ଘମିଆଦୀ ପ୍ଲାଟଫର୍ମ ଲକ୍ଷ୍ୟ ତାଲିକା କରେ।
+- **ସ୍ଥିତି:** ଏବେ କ'ଣ କାମ କରେ ଜାଣିବାକୁ [crate ସୂଚୀ](../../stack/README.md) କିମ୍ବା [ପ୍ଲାଟଫର୍ମ ସମର୍ଥନ](../STATUS.md#platform-support) ରୁ ଆରମ୍ଭ କରନ୍ତୁ। [PLAN](../../PLAN.yaml) ବର୍ତ୍ତମାନର ଲକ୍ଷ୍ୟ, [TODO](../../TODO.yaml) ନିର୍ଦ୍ଦିଷ୍ଟ ଖୋଲା କାମ, ଓ [ROADMAP](../../ROADMAP.yaml) ଦୀର୍ଘମିଆଦୀ ପ୍ଲାଟଫର୍ମ ଲକ୍ଷ୍ୟ ତାଲିକା କରେ।
 
 ## ଦଶ ମିନିଟରେ ଚେଷ୍ଟା କରନ୍ତୁ
 
@@ -1218,7 +1218,7 @@ TPU, Trainium ଓ Inferentia ନିର୍ଦ୍ଦେଶ ସେଟ ପ୍ରକ�
 | Mac | Apple silicon ରେ AnTT ନିର୍ମାଣ ଓ cache କରନ୍ତୁ: [କିପରି](../../antt/docs/building-on-macos.md) | ନା |
 | ପ୍ରମାଣ ଓ ଉଦାହରଣ | [ଉଦାହରଣ](../../rattle/examples) ରେ ନୂଆ ଯାଞ୍ଚିତ ପ୍ରୋଗ୍ରାମ | ହଁ |
 | କମ୍ପାଇଲର ଓ ଲାଇବ୍ରେରୀ | ତ୍ରୁଟି ନିଦାନ, ଚୁକ୍ତି ଥିବା ଲାଇବ୍ରେରୀ କାର୍ଯ୍ୟ | ହଁ |
-| ଗବେଷଣା | ତଳେ ଥିବା [ଖୋଲା ପ୍ରଶ୍ନ](../../README.md#open-questions) | ପ୍ରଥମେ ସମସ୍ୟା ଖୋଲନ୍ତୁ |
+| ଗବେଷଣା | ତଳେ ଥିବା [ଖୋଲା ପ୍ରଶ୍ନ](../ABOUT.md#open-questions) | ପ୍ରଥମେ ସମସ୍ୟା ଖୋଲନ୍ତୁ |
 
 Mac ରେ [AnTT](../../antt/docs/building-on-macos.md) ସହିତ ଆରମ୍ଭ କରନ୍ତୁ: ଦଶ ମିନିଟରୁ କମରେ ନିର୍ମିତ ହୁଏ। ସମ୍ପୂର୍ଣ୍ଣ Rattle କମ୍ପାଇଲର x86-64 Linux ରେ ନିର୍ମିତ ହୁଏ ଓ ଘଣ୍ଟା ଘଣ୍ଟା ନିଏ; Mac ରେ ଭର୍ଚୁଆଲ ମେସିନରେ x86-64 Linux କାମ କରେ। ଲକ୍ଷ୍ୟ Linux, macOS, Windows, iOS, Android, ୱେବ, ARM64, RISC-V ଓ GPU। ପ୍ରତ୍ୟେକ ପାଇଁ [ରୋଡମ୍ୟାପ](../../ROADMAP.yaml) ରେ ଟ୍ରାକିଂ ସମସ୍ୟା ଅଛି।
 

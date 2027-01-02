@@ -137,7 +137,6 @@ fn a_rejected_write_does_not_warn() {
 }
 
 #[test]
-#[cfg(panic = "unwind")]
 fn a_panic_restores_the_component_that_was_rendering() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 

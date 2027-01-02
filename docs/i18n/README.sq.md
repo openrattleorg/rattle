@@ -53,7 +53,7 @@ Mos ngurroni të dërgoni çdo issue ose pull request. Nuk bllokojmë askënd p�
 
 - **Kodi:** [`rattle/`](../../rattle/README.md) mban gjuhën, kompiluesin dhe standard library; [`antt/`](../../antt/README.md) proof checker-in; [`stack/`](../../stack/README.md) stack-un e aplikacioneve web. Indeksi i crate-ve tregon çfarë bën çdo crate dhe nga çfarë varet.
 - **Dokumentet:** [udhëzuesi i gjuhës](../../rattle/docs/GUIDE.md) është në `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) në rrënjë mban shabllonet YAML të projektit; [`stack/docs/`](../../stack/docs/README.md) është mjeti që gjeneron faqet API.
-- **Gjendja:** nisni te [indeksi i crate-ve](../../stack/README.md) ose [mbështetja e platformave](../../README.md#platform-support) për të ditur çfarë funksionon tani. [PLAN](../../PLAN.yaml) liston synimet aktuale, [TODO](../../TODO.yaml) detyrat konkrete të hapura dhe [ROADMAP](../../ROADMAP.yaml) synimet afatgjata të platformave.
+- **Gjendja:** nisni te [indeksi i crate-ve](../../stack/README.md) ose [mbështetja e platformave](../STATUS.md#platform-support) për të ditur çfarë funksionon tani. [PLAN](../../PLAN.yaml) liston synimet aktuale, [TODO](../../TODO.yaml) detyrat konkrete të hapura dhe [ROADMAP](../../ROADMAP.yaml) synimet afatgjata të platformave.
 
 ## Provojeni në dhjetë minuta
 
@@ -1218,7 +1218,7 @@ Kompiluesit, driver-it dhe çipit të prodhuesit u besohet, nuk janë provuar.
 | Mac | AnTT ndërtohet dhe ruhet në cache në Apple silicon: [si](../../antt/docs/building-on-macos.md) | Jo |
 | Prova dhe shembuj | Programe të reja të kontrolluara te [shembujt](../../rattle/examples) | Po |
 | Kompiluesi dhe libraria | Diagnostika, funksione librarie me kontrata | Po |
-| Kërkimi | [Pyetjet e hapura](../../README.md#open-questions) më poshtë | Hapni një issue më parë |
+| Kërkimi | [Pyetjet e hapura](../ABOUT.md#open-questions) më poshtë | Hapni një issue më parë |
 
 Në Mac, filloni me [AnTT](../../antt/docs/building-on-macos.md): ndërtohet për më pak se dhjetë minuta. Kompiluesi i plotë Rattle ndërtohet në x86-64 Linux dhe zgjat orë; në Mac shkon një VM x86-64 Linux. Synimi është Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V dhe GPU. [Udhërrëfyesi](../../ROADMAP.yaml) ka një tracking issue për secilën.
 

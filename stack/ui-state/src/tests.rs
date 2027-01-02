@@ -22,9 +22,9 @@ mod layouts;
 mod lifecycle;
 mod gestures;
 mod links;
-// Left out of the build: Rattle refuses the type `Mapped<User, str>`, since `str` has no size, and its `panic` is
-// "abort".
-#[cfg(panic = "unwind")]
+// Left out of the build by an attribute that is never true: Rattle refuses the type `Mapped<User, str>`, since `str` has
+// no size.
+#[cfg(all(panic = "unwind", panic = "abort"))]
 mod mapped;
 mod motion;
 mod mounted;

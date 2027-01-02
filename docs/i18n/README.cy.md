@@ -53,7 +53,7 @@ Peidiwch ag oedi cyn anfon unrhyw fater neu gais tynnu. Ni rwystrwn neb am gamgy
 
 - **Cod:** mae'r iaith, y casglydd a'r llyfrgell safonol yn [`rattle/`](../../rattle/README.md); y gwiriwr profion yn [`antt/`](../../antt/README.md); y pentwr apiau gwe yn [`stack/`](../../stack/README.md). Mae ei fynegai crate yn dangos beth mae pob crate yn ei wneud a beth mae'n dibynnu arno.
 - **Dogfennau:** mae'r [canllaw iaith](../../rattle/docs/GUIDE.md) yn `rattle/docs/`. Mae [`docs/`](../../docs/templates/project-yaml/README.md) y gwraidd yn dal templedi YAML y prosiect; [`stack/docs/`](../../stack/docs/README.md) yw'r offeryn sy'n cynhyrchu tudalennau'r API.
-- **Statws:** dechreuwch gyda'r [mynegai crate](../../stack/README.md) neu'r [cymorth platfform](../../README.md#platform-support) i weld beth sy'n gweithio nawr. Mae [PLAN](../../PLAN.yaml) yn rhestru'r nodau cyfredol, [TODO](../../TODO.yaml) dasgau agored penodol, a [ROADMAP](../../ROADMAP.yaml) nodau platfform tymor hir.
+- **Statws:** dechreuwch gyda'r [mynegai crate](../../stack/README.md) neu'r [cymorth platfform](../STATUS.md#platform-support) i weld beth sy'n gweithio nawr. Mae [PLAN](../../PLAN.yaml) yn rhestru'r nodau cyfredol, [TODO](../../TODO.yaml) dasgau agored penodol, a [ROADMAP](../../ROADMAP.yaml) nodau platfform tymor hir.
 
 ## Rhowch gynnig arni mewn deng munud
 
@@ -1218,7 +1218,7 @@ Ymddiriedir yng nghasglydd, gyrrwr a sglodyn y gwneuthurwr, nid ydynt wedi'u pro
 | Mac | Adeiladu a storio AnTT ar Apple silicon: [sut](../../antt/docs/building-on-macos.md) | Na |
 | Profion ac enghreifftiau | Rhaglenni newydd wedi'u gwirio yn yr [enghreifftiau](../../rattle/examples) | Oes |
 | Casglydd a llyfrgell | Diagnosteg, ffwythiannau llyfrgell gyda chontractau | Oes |
-| Ymchwil | Y [cwestiynau agored](../../README.md#open-questions) isod | Agorwch fater yn gyntaf |
+| Ymchwil | Y [cwestiynau agored](../ABOUT.md#open-questions) isod | Agorwch fater yn gyntaf |
 
 Ar Mac, dechreuwch gydag [AnTT](../../antt/docs/building-on-macos.md): mae'n adeiladu mewn llai na deng munud. Mae'r casglydd Rattle llawn yn adeiladu ar x86-64 Linux ac yn cymryd oriau; ar Mac mae VM x86-64 Linux yn gwneud y tro. Y nod yw Linux, macOS, Windows, iOS, Android, y we, ARM64, RISC-V a GPU. Mae gan y [map ffordd](../../ROADMAP.yaml) fater olrhain ar gyfer pob un.
 

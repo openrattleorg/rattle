@@ -53,7 +53,7 @@ Ná bíodh drogall ort issue nó pull request ar bith a sheoladh. Ní chuirimid 
 
 - **Cód:** tá an teanga, an tiomsaitheoir agus an standard library in [`rattle/`](../../rattle/README.md); an proof checker in [`antt/`](../../antt/README.md); stack na n-aipeanna gréasáin in [`stack/`](../../stack/README.md). Taispeánann a innéacs crate cad a dhéanann gach crate agus cad air a bhraitheann sé.
 - **Doiciméid:** tá an [treoirleabhar teanga](../../rattle/docs/GUIDE.md) in `rattle/docs/`. Coinníonn an fhréamh [`docs/`](../../docs/templates/project-yaml/README.md) teimpléid YAML an tionscadail; is é [`stack/docs/`](../../stack/docs/README.md) an uirlis a ghineann leathanaigh an API.
-- **Stádas:** tosaigh leis an [innéacs crate](../../stack/README.md) nó an [tacaíocht ardáin](../../README.md#platform-support) chun a fháil amach cad atá ag obair anois. Liostaíonn [PLAN](../../PLAN.yaml) na spriocanna reatha, [TODO](../../TODO.yaml) na tascanna oscailte sonracha, agus [ROADMAP](../../ROADMAP.yaml) na spriocanna ardáin fadtéarmacha.
+- **Stádas:** tosaigh leis an [innéacs crate](../../stack/README.md) nó an [tacaíocht ardáin](../STATUS.md#platform-support) chun a fháil amach cad atá ag obair anois. Liostaíonn [PLAN](../../PLAN.yaml) na spriocanna reatha, [TODO](../../TODO.yaml) na tascanna oscailte sonracha, agus [ROADMAP](../../ROADMAP.yaml) na spriocanna ardáin fadtéarmacha.
 
 ## Bain triail as i ndeich nóiméad
 
@@ -1218,7 +1218,7 @@ Cuirtear muinín i dtiomsaitheoir, tiománaí agus slis an déantóra, níl siad
 | Mac | Tógtar AnTT agus cuirtear i dtaisce é ar Apple silicon: [conas](../../antt/docs/building-on-macos.md) | Ní theastaíonn |
 | Cruthúnais agus samplaí | Cláir nua sheiceáilte sna [samplaí](../../rattle/examples) | Teastaíonn |
 | Tiomsaitheoir agus leabharlann | Diagnóisic, feidhmeanna leabharlainne le conarthaí | Teastaíonn |
-| Taighde | Na [ceisteanna oscailte](../../README.md#open-questions) thíos | Oscail issue ar dtús |
+| Taighde | Na [ceisteanna oscailte](../ABOUT.md#open-questions) thíos | Oscail issue ar dtús |
 
 Ar Mac, tosaigh le [AnTT](../../antt/docs/building-on-macos.md): tógtar é in níos lú ná deich nóiméad. Tógtar an tiomsaitheoir iomlán Rattle ar x86-64 Linux agus tógann sé uaireanta an chloig; ar Mac déanfaidh VM x86-64 Linux cúis. Is é an sprioc Linux, macOS, Windows, iOS, Android, an gréasán, ARM64, RISC-V agus GPU. Tá tracking issue ag an [treochlár](../../ROADMAP.yaml) do gach ceann.
 

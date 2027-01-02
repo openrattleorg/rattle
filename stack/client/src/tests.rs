@@ -1048,11 +1048,11 @@ fn looking_up_a_host_has_the_deadline_too() {
     assert_eq!(refused, Err(Error::Connect(std::io::ErrorKind::NotFound)));
 }
 mod secure;
-// The live tests start `openssl`, and Rattle's std has no `process::Child`: they are built where a panic unwinds.
+// The live tests start `openssl`, and Rattle's std has no `process::Child`: they are in no build until it does.
 // Their server listens on a Unix socket.
-#[cfg(all(unix, panic = "unwind"))]
+#[cfg(all(unix, panic = "unwind", panic = "abort"))]
 mod tls;
-#[cfg(all(unix, panic = "unwind"))]
+#[cfg(all(unix, panic = "unwind", panic = "abort"))]
 mod client_auth;
 mod expect100;
 mod cookie;

@@ -53,7 +53,7 @@ Moenie huiwer om enige issue of pull request te stuur nie. Ons blokkeer niemand 
 
 - **Kode:** die taal, samesteller en standaardbiblioteek is in [`rattle/`](../../rattle/README.md); die bewyskontroleerder in [`antt/`](../../antt/README.md); die webtoepassingstapel in [`stack/`](../../stack/README.md). Sy crate-indeks wys wat elke crate doen en waarvan dit afhang.
 - **Dokumente:** die [taalgids](../../rattle/docs/GUIDE.md) is in `rattle/docs/`. Die wortel-[`docs/`](../../docs/templates/project-yaml/README.md) bevat die projek se YAML-sjablone; [`stack/docs/`](../../stack/docs/README.md) is die nutsding wat die API-bladsye genereer.
-- **Status:** begin by die [crate-indeks](../../stack/README.md) of [platformondersteuning](../../README.md#platform-support) vir wat nou werk. [PLAN](../../PLAN.yaml) lys die huidige doelwitte, [TODO](../../TODO.yaml) spesifieke oop take, en [ROADMAP](../../ROADMAP.yaml) die langtermyn-platformdoelwitte.
+- **Status:** begin by die [crate-indeks](../../stack/README.md) of [platformondersteuning](../STATUS.md#platform-support) vir wat nou werk. [PLAN](../../PLAN.yaml) lys die huidige doelwitte, [TODO](../../TODO.yaml) spesifieke oop take, en [ROADMAP](../../ROADMAP.yaml) die langtermyn-platformdoelwitte.
 
 ## Probeer dit in tien minute
 
@@ -1218,7 +1218,7 @@ Die maker se samesteller, drywer en skyfie word vertrou, nie bewys nie.
 | Mac | Bou en kas AnTT op Apple silicon: [hoe](../../antt/docs/building-on-macos.md) | Nee |
 | Bewyse en voorbeelde | Nuwe gekontroleerde programme in [voorbeelde](../../rattle/examples) | Ja |
 | Samesteller en biblioteek | Diagnostiek, biblioteekfunksies met kontrakte | Ja |
-| Navorsing | Die [oop vrae](../../README.md#open-questions) hieronder | Maak eers 'n issue oop |
+| Navorsing | Die [oop vrae](../ABOUT.md#open-questions) hieronder | Maak eers 'n issue oop |
 
 Op 'n Mac, begin met [AnTT](../../antt/docs/building-on-macos.md): dit bou in minder as tien minute. Die volle Rattle-samesteller bou op x86-64 Linux en neem ure; op 'n Mac werk 'n x86-64 Linux VM. Die doel is Linux, macOS, Windows, iOS, Android, die web, ARM64, RISC-V en GPU. Die [padkaart](../../ROADMAP.yaml) het 'n opvolg-issue vir elk.
 

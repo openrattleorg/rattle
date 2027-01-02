@@ -6,17 +6,51 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Pad {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.sha256.crate.invariants use zeros_needed
 use Rattle.sha256.crate.needs {𝓁} as needs
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
 from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from native.Nat use add-mod-mod, add-mul-mod_self_left, div-add-mod, mod-eq_of_lt, mod-lt
 from native.List use length, length-append, replicate, replicate-append-replicate
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
-from std.Logic use inl, inr
+from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The padding does end: that many zeros bring the length to `rest` more than a multiple of `size`.
+zeros-hit : (from size rest : ℕ) → rest < size → (from + zeros_needed from size rest) % size ≡ rest
+zeros-hit from size rest fits =
+    let a = from % size in
+    let small : a < size = mod-lt from (omega fits) in
+    let whole : from ≡ size * (from / size) + a = sym (div-add-mod from size) in
+    let sum : from + (rest + size - a) ≡ rest + size * (from / size + 1) = grind_qf (whole, small) in
+    add-mod-mod from (rest + size - a) size ∙ ap (λ n. n % size) sum
+      ∙ add-mul-mod_self_left rest size (from / size + 1) ∙ mod-eq_of_lt fits
 
 mod _ where
   unfolding replicate
+
+  -- Fewer zeros than are needed are there while the loop goes on, since none of them ended the padding.
+  pub pad-loop-out-smaller : needs.pad-loop-out-smaller-goal
+  pad-loop-out-smaller known some =
+      let from = length known.args.msg.now + 1 in
+      let rest = known.args.block_len - known.args.len_bytes in
+      let z = length known.loop-out.out - length known.args.msg.now - 1 in
+      let needed = zeros_needed from known.args.block_len rest in
+      let inv = known.loop-out.invariant in
+      let hit : (from + needed) % known.args.block_len ≡ rest =
+        zeros-hit from known.args.block_len rest (omega (some, known.requires)) in
+      let len : length known.borrow-push-2.new ≡ length known.loop-out.out + 1 =
+        ap length known.push-2.ensures.value ∙ length-append known.loop-out.out [ 0 ] in
+      let cases : (z < needed) ⊎ ((needed < z) ⊎ (needed ≡ z)) = omega in
+      elim cases [
+        | inl less ↦ omega (less, len, inv.0)
+        | inr (inl past) ↦ absurd (inv.2 needed past hit)
+        | inr (inr here) ↦
+            absurd (known.loop-out-test.is
+              (ap (λ n. n % known.args.block_len)
+                (known.len.ensures.value ∙ omega (inv.0, here)) ∙ hit))
+      ]
 
   -- The vector starts as the message and the byte 0x80, with no zero yet.
   pub pad-loop-out-init : needs.pad-loop-out-init-goal

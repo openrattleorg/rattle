@@ -53,7 +53,7 @@ Ayaw pagduhaduha sa pagpadala og bisan unsang issue o pull request. Wala kami mo
 
 - **Code:** ang pinulongan, compiler ug core library anaa sa [`rattle/`](../../rattle/README.md); ang proof checker sa [`antt/`](../../antt/README.md); ang web application stack sa [`stack/`](../../stack/README.md). Ang crate index niini nagpakita kung unsa ang buhat sa matag crate ug unsa ang gisaligan niini.
 - **Dokumentasyon:** ang [giya sa pinulongan](../../rattle/docs/GUIDE.md) anaa sa `rattle/docs/`. Ang [`docs/`](../../docs/templates/project-yaml/README.md) sa gamot adunay mga YAML template sa proyekto; ang [`stack/docs/`](../../stack/docs/README.md) mao ang tool nga naghimo og mga panid sa API.
-- **Kahimtang:** sugdi sa [crate index](../../stack/README.md) o [suporta sa plataporma](../../README.md#platform-support) alang sa naglihok karon. Ang [PLAN](../../PLAN.yaml) naglista sa kasamtangang tumong, ang [TODO](../../TODO.yaml) sa kongkretong bukas nga buluhaton, ug ang [ROADMAP](../../ROADMAP.yaml) sa dugay nga tumong sa plataporma.
+- **Kahimtang:** sugdi sa [crate index](../../stack/README.md) o [suporta sa plataporma](../STATUS.md#platform-support) alang sa naglihok karon. Ang [PLAN](../../PLAN.yaml) naglista sa kasamtangang tumong, ang [TODO](../../TODO.yaml) sa kongkretong bukas nga buluhaton, ug ang [ROADMAP](../../ROADMAP.yaml) sa dugay nga tumong sa plataporma.
 
 ## Sulayi sulod sa napulo ka minuto
 
@@ -1218,7 +1218,7 @@ Ang compiler, driver ug chip sa vendor gisaligan, wala napamatud-an.
 | Mac | Tukora ug i-cache ang AnTT sa Apple silicon: [unsaon](../../antt/docs/building-on-macos.md) | Dili |
 | Pruweba ug pananglitan | Bag-ong gisusi nga programa sa [mga pananglitan](../../rattle/examples) | Oo |
 | Compiler ug library | Diagnostic sa sayop, function sa library nga may kontrata | Oo |
-| Research | Ang [bukas nga pangutana](../../README.md#open-questions) sa ubos | Abli una og issue |
+| Research | Ang [bukas nga pangutana](../ABOUT.md#open-questions) sa ubos | Abli una og issue |
 
 Sa Mac, sugdi sa [AnTT](../../antt/docs/building-on-macos.md): matukod sa ubos sa napulo ka minuto. Ang tibuok Rattle compiler matukod sa x86-64 Linux ug modugay og mga oras; sa Mac, molihok ang x86-64 Linux sa virtual machine. Ang mga tumong mao ang Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V ug GPU. Ang [roadmap](../../ROADMAP.yaml) adunay tracking issue sa matag usa.
 

@@ -1476,9 +1476,9 @@ fn a_large_reply_in_many_pieces_is_read_once() {
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// Reads one command, or `None` when the client closed the connection. The
-/// built-in `read_command` panics on end of stream, which aborts under
-/// Rattle's `panic = "abort"`, so it cannot be used in a server thread.
+/// Reads one command, or `None` when the client closed the connection.
+/// `read_command` panics there, and a script of `Many` goes on after it, to
+/// count the end.
 fn try_read_command(p: &mut Peer) -> Option<Vec<Vec<u8>>> {
     let mut chunk = [0u8; 4096];
     loop {

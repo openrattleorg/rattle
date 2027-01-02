@@ -23,17 +23,19 @@ STACK = Path(__file__).resolve().parents[2] / "stack"
 CRATE_ROW = re.compile(r'  "([^:"]+):[^:"]+:[^"]*"$')
 FAKE_RATTLE = """#!/bin/sh
 # Writes down "STEP crate_name" (with " tests" for a build of the tests), and each output file, empty.
-step=$1; shift; name=; tests=; program=
+step=$1; shift; name=; tests=; program=; panic=abort
 while [ $# -gt 0 ]; do
   case $1 in
     --tests) tests=" tests" ;;
     */early.rt) if [ -n "$BORROW_ERROR" ]; then echo "$BORROW_ERROR" >&2; exit 1; fi ;;
     --crate-name) shift; name=$1 ;;
+    --panic) shift; panic=$1 ;;
     --output) shift; : > "$1"; program=$1 ;;
     --codegen-output|--export-output) shift; : > "$1" ;;
   esac
   shift
 done
+[ "$panic" = unwind ] || { echo "error: $step of $name: a panic aborts, and unwinds in the other crates" >&2; exit 1; }
 echo "$step $name$tests" >> "$BUILT"
 # (a program of tests that is never started, unless LIST names tests)
 [ "$step" != link ] || chmod +x "$program"
@@ -99,8 +101,8 @@ class WhatRattleShBuilds(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        (root / "package" / "std").mkdir(parents=True)
-        (root / "package" / "std" / "std.rti").write_text("")
+        (root / "package" / "std-unwind").mkdir(parents=True)
+        (root / "package" / "std-unwind" / "std.rti").write_text("")
         rattle = root / "package" / "rattle"
         rattle.write_text(FAKE_RATTLE)
         rattle.chmod(rattle.stat().st_mode | stat.S_IEXEC)
@@ -144,12 +146,22 @@ class WhatRattleShBuilds(unittest.TestCase):
 
     def test_a_test_that_came_to_no_verdict_catches_no_bug(self):
         module = load_controls()
-        program = "#!/bin/sh\ncase $1 in 1) exit 132 ;; 2) exec sleep 20 ;; 3) exit 133 ;; esac\n"
-        for ids, why, caught in (("1", "panicked", [("", "t1")]), ("12", "timed out", []), ("13", "ran out of room", [])):
+        program = "#!/bin/sh\ncase $1 in 1) exit 132 ;; 2) exec sleep 20 ;; 3) exit 133 ;; 4) exit 101 ;; esac\n"
+        for ids, why, caught in (("1", "panicked", [("", "t1")]), ("4", "panicked", [("", "t4")]),
+                                 ("12", "timed out", []), ("13", "ran out of room", [])):
             listed = "".join(f"{i} http::tests::t{i} passes\n" for i in ids)
             result, _, _ = self.run_rattle_sh("http", out=self.out, LIST=listed, PROGRAM=program, STACK_TEST_TIMEOUT="1")
             self.assertIn(f"ERROR: http::tests::t{ids[-1]} fails and is not listed: {why} (see ", result.stdout)
             self.assertEqual(module.failures(result.stdout), caught, ids)
+
+    def test_a_test_that_should_panic_may_unwind_or_end_the_program(self):
+        program = "#!/bin/sh\necho 'no such row'; case $1 in 1) exit 101 ;; 2) exit 132 ;; 3) exit 50 ;; 4) exit 101 ;; esac\n"
+        texts = ["no such row"] * 3 + ["another text"]
+        listed = "".join(f"{i} http::tests::t{i} panics {text.encode().hex()}\n" for i, text in enumerate(texts, 1))
+        self.run_rattle_sh("http", out=self.out, LIST=listed, PROGRAM=program)
+        self.assertEqual((self.out / "log" / "http.results").read_text(),
+                         "ok http::tests::t1\nok http::tests::t2\n"
+                         "FAILED http::tests::t3: did not panic\nFAILED http::tests::t4: panicked\n")
 
     def test_a_test_runs_in_the_process_group_of_its_run(self):
         # controls.py counts the memory of that group and stops it as one.
@@ -388,8 +400,8 @@ class WhatRattleShSaysJudges(unittest.TestCase):
         (self.work / "ws" / "src").mkdir(parents=True)
         (self.work / "ws" / "src" / "a.rs").write_text("let a = 1;")
         self.package = self.root / "package"
-        (self.package / "std").mkdir(parents=True)
-        (self.package / "std" / "std.rti").write_text("")
+        (self.package / "std-unwind").mkdir(parents=True)
+        (self.package / "std-unwind" / "std.rti").write_text("")
         (self.package / "rattle").write_text("#!/bin/sh\n")
         (self.package / "rattle").chmod(0o755)
 
@@ -437,7 +449,7 @@ class WhatRattleShSaysJudges(unittest.TestCase):
     def test_a_package_that_is_not_there_is_an_error(self):
         module = load_controls()
         self.assertEqual(module.package_of(str(self.package)), str(self.package))
-        (self.package / "std" / "std.rti").unlink()
+        (self.package / "std-unwind" / "std.rti").unlink()
         self.assertIsNone(module.package_of(str(self.package)))
         result = subprocess.run([sys.executable, "-B", str(STACK / "controls.py"), "ws"], capture_output=True, text=True,
                                 env=dict(os.environ, STACK_RATTLE=str(self.package)))
@@ -543,9 +555,9 @@ class StopsTestsThatRunAway(unittest.TestCase):
             build = "" if broken else '[ -z "$STACK_BUILD_ONLY" ] || exit 0\n'
             script.write_text("#!/bin/sh\n" + build + test)
             script.chmod(0o755)
-            (top / "package/std").mkdir(parents=True)
+            (top / "package/std-unwind").mkdir(parents=True)
             shutil.copy("/bin/sh", top / "package/rattle")
-            (top / "package/std/std.rti").touch()
+            (top / "package/std-unwind/std.rti").touch()
             # (what a shell starts in the background ignores an interrupt, and so would this run)
             code = ("import importlib.util as util, signal, sys\n"
                     "for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(number, signal.SIG_DFL)\n"

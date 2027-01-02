@@ -55,7 +55,7 @@ Open Rattle הוא פיצול פתוח של Rattle שמנוהל בידי הקה�
 
 - **קוד:** ב-[`rattle/`](../../rattle/README.md) השפה, המהדר והספרייה התקנית; ב-[`antt/`](../../antt/README.md) בודק ההוכחות; ב-[`stack/`](../../stack/README.md) המחסנית ליישומי אינטרנט. אינדקס ה-crates שלה אומר מה עושה כל crate ובמה הוא תלוי.
 - **תיעוד:** [מדריך השפה](../../rattle/docs/GUIDE.md) ב-`rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) שבשורש מכיל את תבניות ה-YAML של הפרויקט; [`stack/docs/`](../../stack/docs/README.md) הוא מחולל עמודי ה-API.
-- **מצב:** למה שעובד היום ראו את [אינדקס ה-crates](../../stack/README.md) או את [התמיכה בפלטפורמות](../../README.md#platform-support). ב-[PLAN](../../PLAN.yaml) המטרות הנוכחיות, ב-[TODO](../../TODO.yaml) העבודה הפתוחה המתוארת, ב-[ROADMAP](../../ROADMAP.yaml) יעדי הפלטפורמות הרחבים.
+- **מצב:** למה שעובד היום ראו את [אינדקס ה-crates](../../stack/README.md) או את [התמיכה בפלטפורמות](../STATUS.md#platform-support). ב-[PLAN](../../PLAN.yaml) המטרות הנוכחיות, ב-[TODO](../../TODO.yaml) העבודה הפתוחה המתוארת, ב-[ROADMAP](../../ROADMAP.yaml) יעדי הפלטפורמות הרחבים.
 
 ## נסו בעשר דקות
 
@@ -1220,7 +1220,7 @@ TPU, Trainium ו-Inferentia אינם מפרסמים את ערכות ההוראו
 | Mac | AnTT נבנה ונשמר במטמון על Apple silicon: [איך](../../antt/docs/building-on-macos.md) | לא |
 | הוכחות ודוגמאות | תוכניות מאומתות חדשות ב[דוגמאות](../../rattle/examples) | כן |
 | מהדר וספרייה | אבחונים, פונקציות ספרייה עם חוזים | כן |
-| מחקר | [הבעיות הפתוחות](../../README.md#open-questions) בהמשך | פתחו קודם issue |
+| מחקר | [הבעיות הפתוחות](../ABOUT.md#open-questions) בהמשך | פתחו קודם issue |
 
 ב-Mac התחילו ב-[AnTT](../../antt/docs/building-on-macos.md): הוא נבנה בכעשר דקות. מהדר Rattle המלא נבנה ב-x86-64 Linux וזה אורך שעות; ב-Mac מספיקה מכונה וירטואלית של x86-64 Linux. המטרה היא Linux, macOS, Windows, iOS, Android, אינטרנט, ARM64, RISC-V ו-GPU. ב[מפת הדרכים](../../ROADMAP.yaml) יש issue מעקב לכל אחד.
 

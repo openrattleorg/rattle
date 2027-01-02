@@ -53,7 +53,7 @@ Open Rattle — fork Rattle ад супольнасці з адкрытым ко
 
 - **Код:** [`rattle/`](../../rattle/README.md) змяшчае мову, кампілятар і standard library; [`antt/`](../../antt/README.md) — proof checker; [`stack/`](../../stack/README.md) — stack вэб-праграм. Яго індэкс crate паказвае, што робіць кожны crate і ад чаго залежыць.
 - **Дакументы:** [даведнік мовы](../../rattle/docs/GUIDE.md) у `rattle/docs/`. Каранёвы [`docs/`](../../docs/templates/project-yaml/README.md) захоўвае YAML-шаблоны праекта; [`stack/docs/`](../../stack/docs/README.md) — інструмент, што генеруе старонкі API.
-- **Стан:** пачніце з [індэкса crate](../../stack/README.md) або [падтрымкі платформ](../../README.md#platform-support), каб даведацца, што працуе цяпер. [PLAN](../../PLAN.yaml) пералічвае бягучыя мэты, [TODO](../../TODO.yaml) — канкрэтныя адкрытыя задачы, а [ROADMAP](../../ROADMAP.yaml) — доўгатэрміновыя мэты па платформах.
+- **Стан:** пачніце з [індэкса crate](../../stack/README.md) або [падтрымкі платформ](../STATUS.md#platform-support), каб даведацца, што працуе цяпер. [PLAN](../../PLAN.yaml) пералічвае бягучыя мэты, [TODO](../../TODO.yaml) — канкрэтныя адкрытыя задачы, а [ROADMAP](../../ROADMAP.yaml) — доўгатэрміновыя мэты па платформах.
 
 ## Паспрабуйце за дзесяць хвілін
 
@@ -1218,7 +1218,7 @@ TPU, Trainium і Inferentia не публікуюць набор інструк�
 | Mac | AnTT збіраецца і кэшуецца на Apple silicon: [як](../../antt/docs/building-on-macos.md) | Не |
 | Доказы і прыклады | Новыя правераныя праграмы ў [прыкладах](../../rattle/examples) | Так |
 | Кампілятар і бібліятэка | Дыягностыка, бібліятэчныя функцыі з кантрактамі | Так |
-| Даследаванні | [Адкрытыя пытанні](../../README.md#open-questions) ніжэй | Спачатку адкрыйце issue |
+| Даследаванні | [Адкрытыя пытанні](../ABOUT.md#open-questions) ніжэй | Спачатку адкрыйце issue |
 
 На Mac пачніце з [AnTT](../../antt/docs/building-on-macos.md): ён збіраецца менш чым за дзесяць хвілін. Поўны кампілятар Rattle збіраецца на x86-64 Linux і займае гадзіны; на Mac падыдзе VM з x86-64 Linux. Мэта — Linux, macOS, Windows, iOS, Android, вэб, ARM64, RISC-V і GPU. [Дарожная карта](../../ROADMAP.yaml) мае tracking issue для кожнай.
 

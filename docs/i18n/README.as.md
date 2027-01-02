@@ -53,7 +53,7 @@ Open Rattle হৈছে Rattle ৰ মুক্ত উৎস সম্প্ৰ
 
 - **ক'ড:** ভাষা, কম্পাইলাৰ আৰু মূল লাইব্ৰেৰী [`rattle/`](../../rattle/README.md) ত; প্ৰমাণ পৰীক্ষক [`antt/`](../../antt/README.md) ত; ৱেব এপ্লিকেচন ষ্টেক [`stack/`](../../stack/README.md) ত। ইয়াৰ crate সূচীয়ে প্ৰতিটো crate এ কি কৰে আৰু কিহৰ ওপৰত নিৰ্ভৰ কৰে দেখুৱায়।
 - **নথি:** [ভাষা সহায়িকা](../../rattle/docs/GUIDE.md) `rattle/docs/` ত আছে। মূল [`docs/`](../../docs/templates/project-yaml/README.md) এ প্ৰকল্পৰ YAML ফৰ্ম ৰাখে; [`stack/docs/`](../../stack/docs/README.md) হৈছে API পৃষ্ঠা নিৰ্মাণ কৰা সঁজুলি।
-- **অৱস্থা:** এতিয়া কি কাম কৰে জানিবলৈ [crate সূচী](../../stack/README.md) বা [প্লেটফৰ্ম সমৰ্থন](../../README.md#platform-support) ৰ পৰা আৰম্ভ কৰক। [PLAN](../../PLAN.yaml) এ বৰ্তমানৰ লক্ষ্য, [TODO](../../TODO.yaml) এ নিৰ্দিষ্ট খোলা কাম, আৰু [ROADMAP](../../ROADMAP.yaml) এ দীৰ্ঘম্যাদী প্লেটফৰ্ম লক্ষ্য তালিকাভুক্ত কৰে।
+- **অৱস্থা:** এতিয়া কি কাম কৰে জানিবলৈ [crate সূচী](../../stack/README.md) বা [প্লেটফৰ্ম সমৰ্থন](../STATUS.md#platform-support) ৰ পৰা আৰম্ভ কৰক। [PLAN](../../PLAN.yaml) এ বৰ্তমানৰ লক্ষ্য, [TODO](../../TODO.yaml) এ নিৰ্দিষ্ট খোলা কাম, আৰু [ROADMAP](../../ROADMAP.yaml) এ দীৰ্ঘম্যাদী প্লেটফৰ্ম লক্ষ্য তালিকাভুক্ত কৰে।
 
 ## দহ মিনিটত চেষ্টা কৰক
 
@@ -1218,7 +1218,7 @@ TPU, Trainium আৰু Inferentia এ নিৰ্দেশনা গোট প
 | Mac | Apple silicon ত AnTT নিৰ্মাণ আৰু cache কৰক: [কেনেকৈ](../../antt/docs/building-on-macos.md) | নহয় |
 | প্ৰমাণ আৰু উদাহৰণ | [উদাহৰণ](../../rattle/examples) ত নতুন পৰীক্ষিত প্ৰগ্ৰেম | হয় |
 | কম্পাইলাৰ আৰু লাইব্ৰেৰী | ভুল নিৰ্ণয়, চুক্তি থকা লাইব্ৰেৰী কাৰ্য | হয় |
-| গৱেষণা | তলৰ [খোলা প্ৰশ্ন](../../README.md#open-questions) | প্ৰথমে সমস্যা খোলক |
+| গৱেষণা | তলৰ [খোলা প্ৰশ্ন](../ABOUT.md#open-questions) | প্ৰথমে সমস্যা খোলক |
 
 Mac ত [AnTT](../../antt/docs/building-on-macos.md) ৰে আৰম্ভ কৰক: দহ মিনিটতকৈ কমত নিৰ্মাণ হয়। সম্পূৰ্ণ Rattle কম্পাইলাৰ x86-64 Linux ত নিৰ্মাণ হয় আৰু ঘণ্টা লাগে; Mac ত ভাৰ্চুৱেল মেচিনত x86-64 Linux এ কাম কৰে। লক্ষ্য Linux, macOS, Windows, iOS, Android, ৱেব, ARM64, RISC-V আৰু GPU। প্ৰতিটোৰ বাবে [ৰোডমেপত](../../ROADMAP.yaml) ট্ৰেকিং সমস্যা আছে।
 

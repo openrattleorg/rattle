@@ -55,6 +55,7 @@ CRATES=(
   "https:https:http,http3,crypto,tls,server,ws"
   "metrics:metrics:http,server,no_panic"
   "client:client:http,ws,server,tls,x509,crypto"
+  "grpc-client:grpc_client:grpc,http2,client,tls,x509"
   "load:load:http,server,client"
   "games:games:foreign,json,crypto,x509,client"
   "middleware:middleware:http,server,compress,no_panic"

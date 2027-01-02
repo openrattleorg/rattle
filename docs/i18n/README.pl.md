@@ -53,7 +53,7 @@ Open Rattle to otwarty fork Rattle prowadzony przez społeczność. Rattle to po
 
 - **Kod:** [`rattle/`](../../rattle/README.md) zawiera język, kompilator i bibliotekę standardową; [`antt/`](../../antt/README.md) weryfikator dowodów; [`stack/`](../../stack/README.md) stos aplikacji webowych. Jego indeks skrzynek mówi, co robi każda i od czego zależy.
 - **Dokumentacja:** [przewodnik po języku](../../rattle/docs/GUIDE.md) jest w `rattle/docs/`. Główny [`docs/`](../../docs/templates/project-yaml/README.md) zawiera szablony YAML projektu; [`stack/docs/`](../../stack/docs/README.md) to generator stron API.
-- **Stan:** co dziś działa, pokazuje [indeks skrzynek](../../stack/README.md) lub [obsługa platform](../../README.md#platform-support). [PLAN](../../PLAN.yaml) zawiera bieżące cele, [TODO](../../TODO.yaml) zdefiniowaną otwartą pracę, [ROADMAP](../../ROADMAP.yaml) dalsze cele platformowe.
+- **Stan:** co dziś działa, pokazuje [indeks skrzynek](../../stack/README.md) lub [obsługa platform](../STATUS.md#platform-support). [PLAN](../../PLAN.yaml) zawiera bieżące cele, [TODO](../../TODO.yaml) zdefiniowaną otwartą pracę, [ROADMAP](../../ROADMAP.yaml) dalsze cele platformowe.
 
 ## Wypróbuj w dziesięć minut
 
@@ -1218,7 +1218,7 @@ Kompilatorowi, sterownikowi i układowi producenta się ufa, nie są udowodnione
 | Mac | AnTT buduje się i cachuje na Apple silicon: [jak](../../antt/docs/building-on-macos.md) | Nie |
 | Dowody i przykłady | Nowe zweryfikowane programy wśród [przykładów](../../rattle/examples) | Tak |
 | Kompilator i biblioteka | Diagnostyka, funkcje biblioteki z kontraktami | Tak |
-| Badania | [Otwarte problemy](../../README.md#open-questions) poniżej | Najpierw otwórz zgłoszenie |
+| Badania | [Otwarte problemy](../ABOUT.md#open-questions) poniżej | Najpierw otwórz zgłoszenie |
 
 Na Macu zacznij od [AnTT](../../antt/docs/building-on-macos.md): buduje się w około dziesięć minut. Pełny kompilator Rattle buduje się na x86-64 Linux i trwa to godziny; na Macu wystarczy maszyna wirtualna x86-64 Linux. Cel to Linux, macOS, Windows, iOS, Android, sieć, ARM64, RISC-V i GPU. [Plan rozwoju](../../ROADMAP.yaml) ma zgłoszenie dla każdego z nich.
 

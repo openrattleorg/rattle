@@ -63,11 +63,11 @@ Nothing limits the effects of some functions, such as `spawn`, `join` and `Box::
 No contract rules out:
 
 - a print landing in a file, if the program starts with a standard stream closed;
-- a leak in the drop of an `Arc`, a `Box` or a `Mutex`, or after a refused thread;
+- a leak in the drop of an `Rc`, an `Arc`, a `Box` or a `Mutex`, or after a refused thread;
 - an `Arc` that miscounts its owners on the safe side, so that `make_mut` always clones, `into_inner`, `try_unwrap`, `get_mut` or `upgrade` always fails, or `clone` aborts. `ptr_eq` says only that `true` means equal values, as an `Rc`'s does, and a `Weak`'s or a `dyn`'s says nothing. The counts have no contracts. A contract sees an `Arc`'s `Weak` as an `Option` of the value that the `Arc` had when it was made, `None` if it is from `Weak::new`, and `upgrade` gives an owner of that value, as in `tests/weak_values`. Nothing says that this `upgrade` ends, or which value another gives: an `Rc`'s, a `dyn`'s, or that of an `Arc`'s slice or string;
 - an allocator that refuses a request which it could have met. That includes `Heap`, whose code gives `Err` only if the host refuses or the size is too large;
 - a `try_put` that refuses a new key though the allocator has room;
-- a `Vec` with another capacity or allocator than it was given, since a contract sees only its elements;
+- a `Vec` with another capacity or allocator than it was given, since a contract sees only its elements, or an `Rc` with another allocator, since one sees only its value;
 - a spawn that gives `Err` or aborts though the host would have started the thread;
 - a `Signals::new` that fails though no thread was started, or an `available_parallelism` that gives another count than Linux did;
 - a `Mutex` with no level that never unlocks;
@@ -81,6 +81,7 @@ No contract rules out:
 - `==` on an `Rc` or an `Arc` compares the contents even if the pointers are equal, so a cyclic value overflows the stack.
 - `leak`, `Box::into_raw` and `MaybeUninit`'s `new` and `write` ask for `Drop`, so that nobody loses a linear value by mistake. Safe code can still lose one in a cycle of `Rc`s, a static, a `Slot` or `Slots`.
 - `Box::try_new_in` gives the value back when it fails. Only a box in `Global` can be cloned, turned into a raw pointer or coerced to a `dyn`.
+- The pointers of an `Rc`'s block each hold a handle of its allocator, and the last one frees the block with its own. So what makes a second pointer, such as `clone`, `downgrade`, `upgrade` or `make_mut`, asks for `A: Copy`. Only in `Global` can an `Rc` be turned into a raw pointer or back, which would lose the handle, be made by `new_cyclic`, `From` or `Default`, which get none, point to a `str`, a slice or a `dyn`, or be looked up in a map by a `&T`.
 - A full count in an `Arc` aborts, as a full heap does. There is no `increment_strong_count`. `Rc::new_cyclic` and `Arc::new_cyclic` make a value that can hold a `Weak` to itself; until the closure returns, an upgrade gives `None`. They have no proof yet, so a program that reaches them gets no verdict and needs `proved = False`. Only an `Rc` or an `Arc` of a sized type has `into_raw`, and a proof can only give that pointer back to `from_raw`, not read through it.
 - A raw copy of an `Arc` that has one owner, as from `from_raw` in a `ManuallyDrop`, aborts if it is cloned while that owner is in `get_mut` on another thread, since that locks the count. Keep a second owner for the pointer.
 - The functions of an `Rc` or `Arc` of a `dyn`, such as `downgrade`, are `RcDyn`'s or `ArcDyn`'s. The `dyn` has to list `Drop`. A contract sees the `dyn`'s value, as in a `Box`, but not after `upgrade` or for a cell, and the drop may always panic. A program gets no verdict if it can reach `downcast`, making one from a `Box`, an upcast of one, or a call through one that takes `self` in it.

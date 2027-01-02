@@ -53,7 +53,7 @@ Open Rattle е fork од заедницата со отворен код на Ra
 
 - **Код:** [`rattle/`](../../rattle/README.md) го содржи јазикот, компајлерот и standard library; [`antt/`](../../antt/README.md) proof checker; [`stack/`](../../stack/README.md) stack за веб програми. Неговиот индекс на crate-и покажува што прави секој crate и од што зависи.
 - **Документи:** [водичот за јазикот](../../rattle/docs/GUIDE.md) е во `rattle/docs/`. Коренскиот [`docs/`](../../docs/templates/project-yaml/README.md) ги чува YAML шаблоните на проектот; [`stack/docs/`](../../stack/docs/README.md) е алатката што ги генерира API страниците.
-- **Состојба:** почнете од [индексот на crate-и](../../stack/README.md) или [поддршката за платформи](../../README.md#platform-support) за да дознаете што работи сега. [PLAN](../../PLAN.yaml) ги наведува тековните цели, [TODO](../../TODO.yaml) конкретните отворени задачи, а [ROADMAP](../../ROADMAP.yaml) долгорочните цели за платформи.
+- **Состојба:** почнете од [индексот на crate-и](../../stack/README.md) или [поддршката за платформи](../STATUS.md#platform-support) за да дознаете што работи сега. [PLAN](../../PLAN.yaml) ги наведува тековните цели, [TODO](../../TODO.yaml) конкретните отворени задачи, а [ROADMAP](../../ROADMAP.yaml) долгорочните цели за платформи.
 
 ## Пробајте за десет минути
 
@@ -1218,7 +1218,7 @@ TPU, Trainium и Inferentia не објавуваат збир на инстру
 | Mac | AnTT се гради и кешира на Apple silicon: [како](../../antt/docs/building-on-macos.md) | Не |
 | Докази и примери | Нови проверени програми во [примерите](../../rattle/examples) | Да |
 | Компајлер и библиотека | Дијагностика, библиотечни функции со договори | Да |
-| Истражување | [Отворените прашања](../../README.md#open-questions) подолу | Прво отворете issue |
+| Истражување | [Отворените прашања](../ABOUT.md#open-questions) подолу | Прво отворете issue |
 
 На Mac почнете со [AnTT](../../antt/docs/building-on-macos.md): се гради за помалку од десет минути. Целосниот компајлер на Rattle се гради на x86-64 Linux и трае часови; на Mac одговара VM со x86-64 Linux. Целта е Linux, macOS, Windows, iOS, Android, веб, ARM64, RISC-V и GPU. [Патоказот](../../ROADMAP.yaml) има tracking issue за секоја.
 

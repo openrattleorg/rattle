@@ -270,7 +270,7 @@ fn a_failing_handler_gets_the_same_500_as_a_panic_and_the_connection_stays_open(
 
 #[test]
 fn a_poisoned_lock_converts_into_a_failure_so_that_a_question_mark_works() {
-    // No thread panics here (a panic aborts under Rattle): the error is made by hand.
+    // No thread panics here: the error is made by hand.
     let lock_failed: Result<(), std::sync::PoisonError<u8>> = Err(std::sync::PoisonError::new(0));
     let through = || -> Result<(), Failure> { Ok(lock_failed?) };
     assert_eq!(through(), Err(Failure("a lock was poisoned")));

@@ -37,8 +37,9 @@ input. With one worker or one chunk, a local stable sort skips the merge.
 For small inputs, starting threads and merging may cost more than sorting
 sequentially.
 
-A callback panic does not return a partial result. In the stack's Rattle
-build, it aborts the process with the panic message.
+A callback panic does not return a partial result. By default it aborts a
+program built with Rattle, with the panic message. In one built with
+`--panic unwind`, as the tests here are, the call panics.
 
 This crate does not yet provide `sum`, lazy iterator adapters or a
 persistent pool. It is tested, not proved. Run `stack/test.sh parallel` and

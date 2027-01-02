@@ -53,7 +53,7 @@ Open Rattle 是 Rattle 的開源社群分支。Rattle 是一種類似 Rust 的�
 
 - **程式碼：**[`rattle/`](../../rattle/README.md) 包含語言、編譯器和標準函式庫；[`antt/`](../../antt/README.md) 是證明檢查器；[`stack/`](../../stack/README.md) 是 Web 應用技術堆疊。其 crate 索引說明了每個 crate 的功能和相依關係。
 - **文件：**[語言指南](../../rattle/docs/GUIDE.md)位於 `rattle/docs/`。根目錄的 [`docs/`](../../docs/templates/project-yaml/README.md) 存放專案 YAML 範本；[`stack/docs/`](../../stack/docs/README.md) 是產生 API 頁面的工具。
-- **狀態：**先看 [crate 索引](../../stack/README.md)或[平台支援](../../README.md#platform-support)了解現在可用的部分。[PLAN](../../PLAN.yaml) 列出目前目標，[TODO](../../TODO.yaml) 列出具體的待辦工作，[ROADMAP](../../ROADMAP.yaml) 規劃長期的平台目標。
+- **狀態：**先看 [crate 索引](../../stack/README.md)或[平台支援](../STATUS.md#platform-support)了解現在可用的部分。[PLAN](../../PLAN.yaml) 列出目前目標，[TODO](../../TODO.yaml) 列出具體的待辦工作，[ROADMAP](../../ROADMAP.yaml) 規劃長期的平台目標。
 
 ## 十分鐘上手
 
@@ -1218,7 +1218,7 @@ TPU、Trainium 和 Inferentia 不公開指令集，因此 Rattle 透過 StableHL
 | Mac | AnTT 可在 Apple 晶片上建置和快取：[方法](../../antt/docs/building-on-macos.md) | 否 |
 | 證明和範例 | 在[範例](../../rattle/examples)中新增已驗證的程式 | 是 |
 | 編譯器和函式庫 | 診斷訊息、帶合約的函式庫函式 | 是 |
-| 研究 | 下面的[開放問題](../../README.md#open-questions) | 請先開議題討論 |
+| 研究 | 下面的[開放問題](../ABOUT.md#open-questions) | 請先開議題討論 |
 
 在 Mac 上請從 [AnTT](../../antt/docs/building-on-macos.md) 開始：約十分鐘即可建置。完整的 Rattle 編譯器在 x86-64 Linux 上建置，需要數小時；在 Mac 上可使用 x86-64 Linux 虛擬機。目標是 Linux、macOS、Windows、iOS、Android、Web、ARM64、RISC-V 和 GPU。[路線圖](../../ROADMAP.yaml)為每一項設有追蹤議題。
 

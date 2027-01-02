@@ -53,7 +53,7 @@ Open Rattle-ը Rattle-ի բաց կոդով համայնքային fork-ն է. Ra
 
 - **Կոդ.** [`rattle/`](../../rattle/README.md)-ը պարունակում է լեզուն, կոմպիլյատորը և standard library-ն, [`antt/`](../../antt/README.md)-ը proof checker-ն է, [`stack/`](../../stack/README.md)-ը՝ վեբ հավելվածի stack-ը։ Նրա crate-երի ցանկը ցույց է տալիս, թե ամեն crate ինչ է անում և ինչից է կախված։
 - **Փաստաթղթեր.** [լեզվի ուղեցույցը](../../rattle/docs/GUIDE.md) գտնվում է `rattle/docs/`-ում։ Արմատային [`docs/`](../../docs/templates/project-yaml/README.md)-ը պահում է նախագծի YAML ձևանմուշները, [`stack/docs/`](../../stack/docs/README.md)-ը API էջեր ստեղծող գործիքն է։
-- **Կարգավիճակ.** հիմա աշխատողի համար սկսեք [crate-երի ցանկից](../../stack/README.md) կամ [հարթակների աջակցությունից](../../README.md#platform-support)։ [PLAN](../../PLAN.yaml)-ը թվարկում է ընթացիկ նպատակները, [TODO](../../TODO.yaml)-ն՝ կոնկրետ բաց խնդիրները, իսկ [ROADMAP](../../ROADMAP.yaml)-ը ցույց է տալիս երկարաժամկետ հարթակային թիրախները։
+- **Կարգավիճակ.** հիմա աշխատողի համար սկսեք [crate-երի ցանկից](../../stack/README.md) կամ [հարթակների աջակցությունից](../STATUS.md#platform-support)։ [PLAN](../../PLAN.yaml)-ը թվարկում է ընթացիկ նպատակները, [TODO](../../TODO.yaml)-ն՝ կոնկրետ բաց խնդիրները, իսկ [ROADMAP](../../ROADMAP.yaml)-ը ցույց է տալիս երկարաժամկետ հարթակային թիրախները։
 
 ## Փորձեք տասը րոպեում
 
@@ -1218,7 +1218,7 @@ TPU-ն, Trainium-ը և Inferentia-ն չեն հրապարակում իրենց հ
 | Mac | AnTT-ն կառուցվում և քեշավորվում է Apple silicon-ում. [ինչպես](../../antt/docs/building-on-macos.md) | Ոչ |
 | Ապացույցներ և օրինակներ | Նոր վերիֆիկացված ծրագրեր [օրինակներում](../../rattle/examples) | Այո |
 | Կոմպիլյատոր և գրադարան | Ախտորոշումներ, գրադարանային ֆունկցիաներ պայմանագրերով | Այո |
-| Հետազոտություն | Ստորև [բաց հարցերը](../../README.md#open-questions) | Նախ բացեք issue |
+| Հետազոտություն | Ստորև [բաց հարցերը](../ABOUT.md#open-questions) | Նախ բացեք issue |
 
 Mac-ում սկսեք [AnTT](../../antt/docs/building-on-macos.md)-ից. այն կառուցվում է մոտ տասը րոպեում։ Ամբողջական Rattle կոմպիլյատորը կառուցվում է x86-64 Linux-ում և տևում ժամեր. Mac-ում աշխատում է x86-64 Linux VM-ը։ Նպատակն են Linux, macOS, Windows, iOS, Android, վեբ, ARM64, RISC-V և GPU։ [Ճանապարհային քարտեզը](../../ROADMAP.yaml) ունի tracking issue ամեն մեկի համար։
 

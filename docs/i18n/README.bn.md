@@ -53,7 +53,7 @@ Open Rattle হলো কমিউনিটি পরিচালিত Rattle-�
 
 - **কোড:** [`rattle/`](../../rattle/README.md)-এ আছে ভাষা, কম্পাইলার ও স্ট্যান্ডার্ড লাইব্রেরি; [`antt/`](../../antt/README.md)-এ প্রমাণ যাচাইকারী; [`stack/`](../../stack/README.md)-এ ওয়েব অ্যাপ স্ট্যাক। এর ক্রেট সূচি বলে প্রতিটি ক্রেট কী করে ও কীসের ওপর নির্ভর করে।
 - **ডকুমেন্টেশন:** [ভাষা গাইড](../../rattle/docs/GUIDE.md) আছে `rattle/docs/`-এ। মূলের [`docs/`](../../docs/templates/project-yaml/README.md)-এ প্রকল্পের YAML টেমপ্লেট; [`stack/docs/`](../../stack/docs/README.md) হলো API পাতার জেনারেটর।
-- **অবস্থা:** আজ কী কাজ করে জানতে [ক্রেট সূচি](../../stack/README.md) বা [প্ল্যাটফর্ম সমর্থন](../../README.md#platform-support) দেখুন। [PLAN](../../PLAN.yaml)-এ বর্তমান লক্ষ্য, [TODO](../../TODO.yaml)-তে নির্ধারিত খোলা কাজ, [ROADMAP](../../ROADMAP.yaml)-এ দূরের প্ল্যাটফর্ম লক্ষ্য।
+- **অবস্থা:** আজ কী কাজ করে জানতে [ক্রেট সূচি](../../stack/README.md) বা [প্ল্যাটফর্ম সমর্থন](../STATUS.md#platform-support) দেখুন। [PLAN](../../PLAN.yaml)-এ বর্তমান লক্ষ্য, [TODO](../../TODO.yaml)-তে নির্ধারিত খোলা কাজ, [ROADMAP](../../ROADMAP.yaml)-এ দূরের প্ল্যাটফর্ম লক্ষ্য।
 
 ## দশ মিনিটে চেষ্টা করুন
 
@@ -1218,7 +1218,7 @@ TPU, Trainium ও Inferentia তাদের ইন্সট্রাকশন �
 | Mac | Apple silicon-এ AnTT বিল্ড ও ক্যাশ হয়: [কীভাবে](../../antt/docs/building-on-macos.md) | না |
 | প্রমাণ ও উদাহরণ | [উদাহরণে](../../rattle/examples) নতুন যাচাই করা প্রোগ্রাম | হ্যাঁ |
 | কম্পাইলার ও লাইব্রেরি | ডায়াগনস্টিক, চুক্তিসহ লাইব্রেরি ফাংশন | হ্যাঁ |
-| গবেষণা | নিচের [খোলা সমস্যা](../../README.md#open-questions) | আগে ইস্যু খুলুন |
+| গবেষণা | নিচের [খোলা সমস্যা](../ABOUT.md#open-questions) | আগে ইস্যু খুলুন |
 
 Mac-এ [AnTT](../../antt/docs/building-on-macos.md) দিয়ে শুরু করুন: প্রায় দশ মিনিটে বিল্ড হয়। সম্পূর্ণ Rattle কম্পাইলার x86-64 Linux-এ বিল্ড হয় এবং কয়েক ঘণ্টা লাগে; Mac-এ x86-64 Linux ভার্চুয়াল মেশিন চলে। লক্ষ্য Linux, macOS, Windows, iOS, Android, ওয়েব, ARM64, RISC-V ও GPU। [রোডম্যাপে](../../ROADMAP.yaml) প্রতিটির ট্র্যাকিং ইস্যু আছে।
 

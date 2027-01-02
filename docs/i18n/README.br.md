@@ -53,7 +53,7 @@ Kasit ne vern peseurt kudenn pe pull request hep aon. Morse ne stankomp den evit
 
 - **Kod:** ar yezh, ar c'hempunerez hag al levraouegoù kreiz e [`rattle/`](../../rattle/README.md); ar gwirier prouennoù e [`antt/`](../../antt/README.md); ar stack arloadoù web e [`stack/`](../../stack/README.md). Meneger e crates a ziskouez petra a ra pep crate ha diouzh petra e talc'h.
 - **Teulioù:** emañ [sturlevr ar yezh](../../rattle/docs/GUIDE.md) e `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ar wrizienn en deus furmskridoù YAML ar raktres; [`stack/docs/`](../../stack/docs/README.md) eo an ostilh a sav pajennoù API.
-- **Stad:** evit gwelet petra a dro bremañ, krogit diwar [meneger ar crates](../../stack/README.md) pe [skor ar savennoù](../../README.md#platform-support). [PLAN](../../PLAN.yaml) eo palioù ar mare, [TODO](../../TODO.yaml) al labour digor resis, ha [ROADMAP](../../ROADMAP.yaml) a roll palioù savenn a-bell.
+- **Stad:** evit gwelet petra a dro bremañ, krogit diwar [meneger ar crates](../../stack/README.md) pe [skor ar savennoù](../STATUS.md#platform-support). [PLAN](../../PLAN.yaml) eo palioù ar mare, [TODO](../../TODO.yaml) al labour digor resis, ha [ROADMAP](../../ROADMAP.yaml) a roll palioù savenn a-bell.
 
 ## Esaeit anezhañ e dek munutenn
 
@@ -1218,7 +1218,7 @@ Fiziañs a reer e kempunerezioù, sturierien ha chipoù ar werzherien, n'int ket
 | Mac | Sevel ha krubuilhañ AnTT war Apple silicon: [penaos](../../antt/docs/building-on-macos.md) | ket |
 | Prouennoù ha skouerioù | Programmoù gwiriet nevez e [skouerioù](../../rattle/examples) | ya |
 | Kempunerez ha levraouegoù | Diagnostikoù, arc'hwelioù levraoueg gant kevratoù | ya |
-| Enklask | Ar [goulennoù digor](../../README.md#open-questions) amañ dindan | digorit ur gudenn da gentañ |
+| Enklask | Ar [goulennoù digor](../ABOUT.md#open-questions) amañ dindan | digorit ur gudenn da gentañ |
 
 War ur Mac krogit gant [AnTT](../../antt/docs/building-on-macos.md): savet e vez e nebeutoc'h eget dek munutenn. Kempunerez klok Rattle a vez savet war x86-64 Linux hag e pad eurvezhioù; war ur Mac e tro x86-64 Linux en un ardivink galloudel. Ar palioù eo Linux, macOS, Windows, iOS, Android, ar web, ARM64, RISC-V ha GPU. Pep hini en deus ur gudenn heuliañ er [steuñv-hent](../../ROADMAP.yaml).
 

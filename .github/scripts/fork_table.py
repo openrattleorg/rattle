@@ -18,11 +18,11 @@ place to show one is an element with data-stat. No count is typed by hand.
 These are the numbers the page starts with. In the browser,
 site/live-stats.js replaces them with newer ones (stats.json, which
 tools/site-stats writes about every six minutes, then GitHub itself when that
-file is old), and leaves them alone when it can read neither. The README
+file is old), and leaves them alone when it can read neither. docs/STATUS.md
 holds a copy of the text table the same job writes from stats.json (README.md of
 openrattleorg/stats), filled by support_matrix.py --forks. No table is a picture.
 
-Usage: fork_table.py [PAGE]   (default site/index.html; needs gh, GH_TOKEN)
+Usage: fork_table.py [PAGE]   (default site/status.html; needs gh, GH_TOKEN)
 """
 import html
 import json
@@ -206,7 +206,7 @@ def problems(rows):
 
 
 def main(argv):
-    rel = argv[0] if argv else "site/index.html"
+    rel = argv[0] if argv else "site/status.html"
     up = gh(f"repos/{UPSTREAM}")
     forks = gh(f"repos/{UPSTREAM}/forks?per_page=100")
     repo = gh(f"repos/{OURS}")

@@ -436,6 +436,7 @@ fn draft_tuple<'a>(id: ItemId, parts: Vec<Draft<'a>>) -> Draft<'a> {
 }
 
 impl<'a> Arguments<'a> {
+    /// Returns an empty set of arguments, with no regions, values, levels, or captured regions.
     pub fn none() -> Self {
         Arguments {
             regions: Vec::new(),
@@ -453,6 +454,9 @@ impl<'a> Arguments<'a> {
         inside
     }
 
+    /// Resolves `lifetime` to the region it names in these arguments.
+    ///
+    /// If that region was captured as an argument, this returns the matching argument slot instead.
     pub fn region(&self, lifetime: Lifetime) -> Result<Region, Error> {
         let region = self.written_region(lifetime)?;
         Ok(match self.taken.iter().position(|it| *it == region) {
@@ -461,6 +465,8 @@ impl<'a> Arguments<'a> {
         })
     }
 
+    /// Resolves `lifetime` to the region it names in these arguments, without remapping a captured
+    /// region to an argument slot.
     fn written_region(&self, lifetime: Lifetime) -> Result<Region, Error> {
         match lifetime {
             Lifetime::Static => Ok(Region::Static),
@@ -500,6 +506,9 @@ impl<'a> Arguments<'a> {
         levels
     }
 
+    /// Resolves a written level against the levels supplied by these arguments.
+    ///
+    /// Returns `None` when the level depends on a declared level that is not known here.
     fn level(&self, written: Level) -> Option<Level> {
         for (index, given) in self.levels.iter().enumerate() {
             if given.is_none() && written.above_declared(checked::to_u32(index)).is_some() {
@@ -518,6 +527,7 @@ impl<'a> Arguments<'a> {
         own
     }
 
+    /// Returns these argument levels as AnTT levels, using a blank level for any level that is unknown.
     pub fn describe_levels(&self) -> Vec<antt::Level> {
         self.levels
             .iter()
@@ -525,6 +535,7 @@ impl<'a> Arguments<'a> {
             .collect()
     }
 
+    /// Returns these argument regions as proof terms, in the same order they were given.
     pub fn describe_regions(&self) -> Vec<Term> {
         self.regions
             .iter()
@@ -534,6 +545,7 @@ impl<'a> Arguments<'a> {
 }
 
 impl Region {
+    /// Returns this region as the proof term used in descriptions.
     pub fn describe(&self) -> Term {
         match self {
             Region::Static | Region::Unknown => word("static"),
@@ -565,6 +577,7 @@ pub fn fixed_part<'a>(bound: TypeRef<'a>, index: usize) -> Option<TypeRef<'a>> {
     None
 }
 
+/// Returns the proof term that names a built-in scalar type.
 fn describe_scalar(scalar: Scalar) -> Term {
     let format = |it: FloatTy| {
         word(if it == FloatTy::Binary32 {
@@ -605,6 +618,8 @@ pub struct Trail {
 }
 
 impl Trail {
+    /// Creates a trail for walking implied bounds, allowing at most `items`' maximum number of
+    /// non-marker bounds to be visited across the whole walk.
     pub fn new(items: ClosedItems<'_>) -> Self {
         Trail {
             traits: Vec::new(),

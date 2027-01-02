@@ -53,7 +53,7 @@ Huwag mahiyang magpadala ng anumang issue o pull request. Wala kaming bina-ban d
 
 - **Code:** nasa [`rattle/`](../../rattle/README.md) ang wika, compiler at standard library; ang [`antt/`](../../antt/README.md) ang proof checker; ang [`stack/`](../../stack/README.md) ang web application stack. Ipinapakita ng crate index nito ang ginagawa ng bawat isa at mga dependency nito.
 - **Dokumentasyon:** ang [mga gabay sa wika](../../rattle/docs/GUIDE.md) ay nasa `rattle/docs/`. Ang [`docs/`](../../docs/templates/project-yaml/README.md) sa root ay may mga YAML template ng proyekto; ang [`stack/docs/`](../../stack/docs/README.md) ay tool na gumagawa ng mga API page.
-- **Katayuan:** Magsimula sa [crate index](../../stack/README.md) o [suporta sa platform](../../README.md#platform-support) para makita ang gumagana ngayon. Nakalista sa [PLAN](../../PLAN.yaml) ang mga kasalukuyang layunin, sa [TODO](../../TODO.yaml) ang mga tiyak na bukas na gawain, at sa [ROADMAP](../../ROADMAP.yaml) ang pangmatagalang layunin sa platform.
+- **Katayuan:** Magsimula sa [crate index](../../stack/README.md) o [suporta sa platform](../STATUS.md#platform-support) para makita ang gumagana ngayon. Nakalista sa [PLAN](../../PLAN.yaml) ang mga kasalukuyang layunin, sa [TODO](../../TODO.yaml) ang mga tiyak na bukas na gawain, at sa [ROADMAP](../../ROADMAP.yaml) ang pangmatagalang layunin sa platform.
 
 ## Subukan sa sampung minuto
 
@@ -1218,7 +1218,7 @@ Ang mga compiler, driver at chip ng mga gumawa ay pinagkakatiwalaan, hindi napat
 | Mac | Nabubuo at naka-cache ang AnTT sa Apple silicon: [paano](../../antt/docs/building-on-macos.md) | Hindi |
 | Mga patunay at halimbawa | Mga bagong beripikadong program sa mga [halimbawa](../../rattle/examples) | Oo |
 | Compiler at library | Mga diagnostic, library function na may kontrata | Oo |
-| Pananaliksik | Ang mga [bukas na tanong](../../README.md#open-questions) sa ibaba | Magbukas muna ng issue |
+| Pananaliksik | Ang mga [bukas na tanong](../ABOUT.md#open-questions) sa ibaba | Magbukas muna ng issue |
 
 Sa Mac, magsimula sa [AnTT](../../antt/docs/building-on-macos.md): nabubuo ito sa loob ng mga sampung minuto. Ang buong Rattle compiler ay binubuo sa x86-64 Linux at tumatagal ng ilang oras; nakatutulong sa Mac ang x86-64 Linux virtual machine. Ang mga target ay Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V at GPU. May tracking issue ang bawat isa sa [roadmap](../../ROADMAP.yaml).
 

@@ -53,7 +53,7 @@ Ungangabazi ukuthumela noma iyiphi i-issue noma isicelo sokudonsa. Asivimbi munt
 
 - **Ikhodi:** ulimi, umhlanganisi nomtapo ojwayelekile kuku-[`rattle/`](../../rattle/README.md); isihloli sobufakazi kuku-[`antt/`](../../antt/README.md); isitaki sezinhlelo zewebhu siku-[`stack/`](../../stack/README.md). Inkomba yaso yama-crate ibonisa ukuthi i-crate ngayinye yenzani nokuthi incike kuphi.
 - **Amadokhumenti:** [umhlahlandlela wolimi](../../rattle/docs/GUIDE.md) uku-`rattle/docs/`. Impande [`docs/`](../../docs/templates/project-yaml/README.md) iphethe izifanekiso ze-YAML zephrojekthi; [`stack/docs/`](../../stack/docs/README.md) yithuluzi elikhiqiza amakhasi e-API.
-- **Isimo:** qala [ngenkomba yama-crate](../../stack/README.md) noma [ukusekelwa kwezinkundla](../../README.md#platform-support) ukuthola okusebenza manje. [PLAN](../../PLAN.yaml) ibala izinhloso zamanje, [TODO](../../TODO.yaml) imisebenzi ethile evulekile, kanti [ROADMAP](../../ROADMAP.yaml) izinhloso zezinkundla zesikhathi eside.
+- **Isimo:** qala [ngenkomba yama-crate](../../stack/README.md) noma [ukusekelwa kwezinkundla](../STATUS.md#platform-support) ukuthola okusebenza manje. [PLAN](../../PLAN.yaml) ibala izinhloso zamanje, [TODO](../../TODO.yaml) imisebenzi ethile evulekile, kanti [ROADMAP](../../ROADMAP.yaml) izinhloso zezinkundla zesikhathi eside.
 
 ## Kuzame ngemizuzu eyishumi
 
@@ -1218,7 +1218,7 @@ Umhlanganisi, umshayeli ne-chip yomenzi kuyathenjwa, akufakazelwa.
 | Mac | Yakha futhi ugcine ku-cache i-AnTT ku-Apple silicon: [kanjani](../../antt/docs/building-on-macos.md) | Cha |
 | Ubufakazi nezibonelo | Izinhlelo ezintsha ezihloliwe [ezibonelweni](../../rattle/examples) | Yebo |
 | Umhlanganisi nomtapo | Ukuxilonga, imisebenzi yomtapo enezivumelwano | Yebo |
-| Ucwaningo | [Imibuzo evulekile](../../README.md#open-questions) engezansi | Qala uvule i-issue |
+| Ucwaningo | [Imibuzo evulekile](../ABOUT.md#open-questions) engezansi | Qala uvule i-issue |
 
 Ku-Mac, qala [nge-AnTT](../../antt/docs/building-on-macos.md): yakheka ngaphansi kwemizuzu eyishumi. Umhlanganisi ogcwele we-Rattle wakheka ku-x86-64 Linux futhi uthatha amahora; ku-Mac, i-x86-64 Linux VM iyasebenza. Inhloso yi-Linux, macOS, Windows, iOS, Android, iwebhu, ARM64, RISC-V ne-GPU. [Uhlelo lomgwaqo](../../ROADMAP.yaml) lune-issue yokulandelela ngayinye.
 

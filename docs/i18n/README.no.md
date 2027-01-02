@@ -53,7 +53,7 @@ Send gjerne inn en hvilken som helst issue eller pull request. Vi utestenger ald
 
 - **Kode:** [`rattle/`](../../rattle/README.md) inneholder språket, kompilatoren og standardbiblioteket; [`antt/`](../../antt/README.md) er bevissjekkeren; [`stack/`](../../stack/README.md) er webapplikasjonsstakken. Crate-indeksen der viser hva hver crate gjør, og hva den avhenger av.
 - **Dokumentasjon:** [Språkguiden](../../rattle/docs/GUIDE.md) ligger under `rattle/docs/`. Rotmappen [`docs/`](../../docs/templates/project-yaml/README.md) inneholder prosjektets YAML-maler; [`stack/docs/`](../../stack/docs/README.md) er verktøyet som lager API-sidene.
-- **Status:** Start med [crate-indeksen](../../stack/README.md) eller [plattformstøtten](../../README.md#platform-support) for å se hva som virker nå. [PLAN](../../PLAN.yaml) lister opp dagens mål, [TODO](../../TODO.yaml) lister opp konkrete åpne oppgaver, og [ROADMAP](../../ROADMAP.yaml) kartlegger plattformmål på lengre sikt.
+- **Status:** Start med [crate-indeksen](../../stack/README.md) eller [plattformstøtten](../STATUS.md#platform-support) for å se hva som virker nå. [PLAN](../../PLAN.yaml) lister opp dagens mål, [TODO](../../TODO.yaml) lister opp konkrete åpne oppgaver, og [ROADMAP](../../ROADMAP.yaml) kartlegger plattformmål på lengre sikt.
 
 ## Prøv det på ti minutter
 
@@ -1218,7 +1218,7 @@ Produsentens kompilator, driver og brikke stoles det på, de er ikke bevist.
 | Mac | AnTT bygges og mellomlagrer på Apple silicon: [slik](../../antt/docs/building-on-macos.md) | Nei |
 | Bevis og eksempler | Nye verifiserte programmer blant [eksemplene](../../rattle/examples) | Ja |
 | Kompilator og bibliotek | Diagnostikk, bibliotekfunksjoner med kontrakter | Ja |
-| Forskning | De [åpne spørsmålene](../../README.md#open-questions) nedenfor | Åpne en issue først |
+| Forskning | De [åpne spørsmålene](../ABOUT.md#open-questions) nedenfor | Åpne en issue først |
 
 På en Mac: start med [AnTT](../../antt/docs/building-on-macos.md): den bygges på omtrent ti minutter. Hele Rattle-kompilatoren bygges på x86-64 Linux og tar timer; på en Mac fungerer en virtuell x86-64 Linux-maskin. Målet er Linux, macOS, Windows, iOS, Android, nettet, ARM64, RISC-V og GPU-er. [Veikartet](../../ROADMAP.yaml) har en sporingsissue for hver.
 

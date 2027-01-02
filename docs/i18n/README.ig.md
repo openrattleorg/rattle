@@ -53,7 +53,7 @@ Egbula oge iziga issue ma ọ bụ arịrịọ pull ọ bụla. Anyị anaghị
 
 - **Koodu:** asụsụ, compiler na ọba akwụkwọ bụ isi dị na [`rattle/`](../../rattle/README.md); onye na-elele ihe akaebe na [`antt/`](../../antt/README.md); ngwongwo ngwa web na [`stack/`](../../stack/README.md). Ndepụta crate ya na-egosi ihe crate ọ bụla na-eme na ihe ọ dabere na ya.
 - **Akwụkwọ:** [nduzi asụsụ](../../rattle/docs/GUIDE.md) dị na `rattle/docs/`. Mgbọrọgwụ [`docs/`](../../docs/templates/project-yaml/README.md) nwere template YAML nke ọrụ ahụ; [`stack/docs/`](../../stack/docs/README.md) bụ ngwaọrụ na-emepụta ibe API.
-- **Ọnọdụ:** malite na [ndepụta crate](../../stack/README.md) ma ọ bụ [nkwado ikpo okwu](../../README.md#platform-support) maka ihe na-arụ ọrụ ugbu a. [PLAN](../../PLAN.yaml) depụtara ebumnuche ugbu a, [TODO](../../TODO.yaml) ọrụ ndị mepere emepe kpọmkwem, na [ROADMAP](../../ROADMAP.yaml) ebumnuche ikpo okwu ogologo oge.
+- **Ọnọdụ:** malite na [ndepụta crate](../../stack/README.md) ma ọ bụ [nkwado ikpo okwu](../STATUS.md#platform-support) maka ihe na-arụ ọrụ ugbu a. [PLAN](../../PLAN.yaml) depụtara ebumnuche ugbu a, [TODO](../../TODO.yaml) ọrụ ndị mepere emepe kpọmkwem, na [ROADMAP](../../ROADMAP.yaml) ebumnuche ikpo okwu ogologo oge.
 
 ## Nwaa ya n'ime nkeji iri
 
@@ -1218,7 +1218,7 @@ A na-atụkwasị compiler, driver na chip nke onye mmepụta obi, a naghị ego
 | Mac | Wuo ma debe AnTT na cache na Apple silicon: [otu](../../antt/docs/building-on-macos.md) | Mba |
 | Ihe akaebe na ihe atụ | Mmemme ọhụrụ elelere na [ihe atụ](../../rattle/examples) | Ee |
 | Compiler na ọba akwụkwọ | Nchoputa mperi, ọrụ ọba akwụkwọ nwere nkwekọrịta | Ee |
-| Nnyocha | [Ajụjụ mepere emepe](../../README.md#open-questions) n'okpuru | Buru ụzọ mepee issue |
+| Nnyocha | [Ajụjụ mepere emepe](../ABOUT.md#open-questions) n'okpuru | Buru ụzọ mepee issue |
 
 Na Mac, malite na [AnTT](../../antt/docs/building-on-macos.md): ọ na-ewu n'ihe na-erughị nkeji iri. Compiler Rattle zuru ezu na-ewu na x86-64 Linux ma na-ewe awa; na Mac, VM x86-64 Linux na-arụ ọrụ. Ebumnuche ahụ bụ Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V na GPU. [Map ụzọ](../../ROADMAP.yaml) nwere issue nsochi maka nke ọ bụla.
 

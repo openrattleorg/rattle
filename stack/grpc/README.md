@@ -28,6 +28,6 @@ assert!(grpc::put(&order.encode(), &mut body), "a message of 4 GiB");
 
 ## Not here yet
 
-- A client and a server that run calls on a connection.
+- A server that runs calls on a connection. [`grpc-client`](../grpc-client/README.md) runs unary calls on the client.
 - Compressed messages. This side says that it takes none.
 - `grpc-status-details-bin`, reading `.proto` files, gRPC-Web, and retries.

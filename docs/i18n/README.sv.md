@@ -53,7 +53,7 @@ Skicka gärna vilken issue eller pull request som helst. Vi stänger aldrig av n
 
 - **Kod:** [`rattle/`](../../rattle/README.md) har språket, kompilatorn och standardbiblioteket; [`antt/`](../../antt/README.md) beviskontrolleraren; [`stack/`](../../stack/README.md) stacken för webbappar. Dess crate-index säger vad varje crate gör och vad den beror på.
 - **Dokumentation:** [språkguiden](../../rattle/docs/GUIDE.md) finns i `rattle/docs/`. Rotens [`docs/`](../../docs/templates/project-yaml/README.md) har projektets YAML-mallar; [`stack/docs/`](../../stack/docs/README.md) är generatorn för API-sidor.
-- **Status:** vad som fungerar i dag ser du i [crate-indexet](../../stack/README.md) eller [plattformsstödet](../../README.md#platform-support). [PLAN](../../PLAN.yaml) har aktuella mål, [TODO](../../TODO.yaml) avgränsat öppet arbete, [ROADMAP](../../ROADMAP.yaml) de bredare plattformsmålen.
+- **Status:** vad som fungerar i dag ser du i [crate-indexet](../../stack/README.md) eller [plattformsstödet](../STATUS.md#platform-support). [PLAN](../../PLAN.yaml) har aktuella mål, [TODO](../../TODO.yaml) avgränsat öppet arbete, [ROADMAP](../../ROADMAP.yaml) de bredare plattformsmålen.
 
 ## Prova på tio minuter
 
@@ -1218,7 +1218,7 @@ Tillverkarens kompilator, drivrutin och krets litar man på; de är inte bevisad
 | Mac | AnTT byggs och cachas på Apple silicon: [så här](../../antt/docs/building-on-macos.md) | Nej |
 | Bevis, exempel | Nya verifierade program i [exemplen](../../rattle/examples) | Ja |
 | Kompilator, bibliotek | Diagnostik, biblioteksfunktioner med kontrakt | Ja |
-| Forskning | De [öppna problemen](../../README.md#open-questions) nedan | Öppna en issue först |
+| Forskning | De [öppna problemen](../ABOUT.md#open-questions) nedan | Öppna en issue först |
 
 På en Mac, börja med [AnTT](../../antt/docs/building-on-macos.md): det byggs på ungefär tio minuter. Hela Rattle-kompilatorn byggs på x86-64 Linux och tar timmar; på en Mac räcker en virtuell x86-64 Linux-maskin. Målet är Linux, macOS, Windows, iOS, Android, webben, ARM64, RISC-V och GPU:er. [Färdplanen](../../ROADMAP.yaml) har en spårningsissue för vart och ett.
 

@@ -53,7 +53,7 @@ Reiche gern jedes Issue und jeden Pull Request ein. Wir sperren nie jemanden fü
 
 - **Code:** [`rattle/`](../../rattle/README.md) enthält Sprache, Compiler und Standardbibliothek; [`antt/`](../../antt/README.md) ist der Beweisprüfer; [`stack/`](../../stack/README.md) ist der Webanwendungs-Stack. Sein Crate-Index zeigt, was jedes Crate tut und wovon es abhängt.
 - **Dokumentation:** Der [Sprachleitfaden](../../rattle/docs/GUIDE.md) liegt unter `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) im Wurzelverzeichnis enthält YAML-Vorlagen des Projekts; [`stack/docs/`](../../stack/docs/README.md) ist das Werkzeug, das API-Seiten erzeugt.
-- **Stand:** Was jetzt funktioniert, zeigen der [Crate-Index](../../stack/README.md) oder die [Plattformunterstützung](../../README.md#platform-support). [PLAN](../../PLAN.yaml) nennt die aktuellen Ziele, [TODO](../../TODO.yaml) konkrete offene Aufgaben und [ROADMAP](../../ROADMAP.yaml) die langfristigen Plattformziele.
+- **Stand:** Was jetzt funktioniert, zeigen der [Crate-Index](../../stack/README.md) oder die [Plattformunterstützung](../STATUS.md#platform-support). [PLAN](../../PLAN.yaml) nennt die aktuellen Ziele, [TODO](../../TODO.yaml) konkrete offene Aufgaben und [ROADMAP](../../ROADMAP.yaml) die langfristigen Plattformziele.
 
 ## In zehn Minuten ausprobieren
 
@@ -1218,7 +1218,7 @@ Compiler, Treiber und Chip des Herstellers werden vorausgesetzt, nicht bewiesen.
 | Mac | AnTT baut und cacht auf Apple Silicon: [so geht’s](../../antt/docs/building-on-macos.md) | Nein |
 | Beweise und Beispiele | Neue verifizierte Programme bei [den Beispielen](../../rattle/examples) | Ja |
 | Compiler und Bibliothek | Diagnosen, Bibliotheksfunktionen mit Verträgen | Ja |
-| Forschung | Die [offenen Fragen](../../README.md#open-questions) unten | Erst ein Issue eröffnen |
+| Forschung | Die [offenen Fragen](../ABOUT.md#open-questions) unten | Erst ein Issue eröffnen |
 
 Auf dem Mac beginne mit [AnTT](../../antt/docs/building-on-macos.md): Es baut in etwa zehn Minuten. Der vollständige Rattle-Compiler baut auf x86-64 Linux und braucht Stunden; auf dem Mac funktioniert eine x86-64-Linux-VM. Ziel sind Linux, macOS, Windows, iOS, Android, das Web, ARM64, RISC-V und GPUs. [Die Roadmap](../../ROADMAP.yaml) hat für jedes ein Tracking-Issue.
 

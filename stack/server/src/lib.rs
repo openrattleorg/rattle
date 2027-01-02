@@ -12,9 +12,10 @@
 //! passes it), and a chunked body is decoded in full, with its trailers
 //! dropped, before the handler runs; an unknown path gets 404 and
 //! a known path with another method gets 405 with `Allow`; a handler that
-//! panics gets 500 and the server keeps serving (once a panic
-//! can be caught: today it ends the program, so a handler that can fail
-//! returns `Err(Failure)` through `fallible`, which gets the same 500); past `MAX_CONNECTIONS`
+//! panics gets 500 and the server keeps serving (built with `--panic
+//! unwind`, but for the panics that README.md names: by default it ends the
+//! program, so a handler that can fail returns `Err(Failure)` through
+//! `fallible`, which gets the same 500); past `MAX_CONNECTIONS`
 //! open at once (not counting the switched ones, which have `MAX_UPGRADED` of
 //! their own), a new connection gets 503 at once; an HTTP/1.1 connection
 //! serves up to `MAX_REQUESTS` requests, one after the other, and answers
@@ -49,8 +50,8 @@
 //! a short body (or none) against its `Content-Length`, never a wrong one.
 //!
 //! A handler must return an error, not panic. What is said here of a panic
-//! holds only once a panic can be caught: today it ends the program, so
-//! one bad request would end the server (issue #1162).
+//! holds only in a program built with `--panic unwind`, as the tests are: by
+//! default it ends the program, so one bad request would end the server.
 //!
 //! A shortage of the system costs the connection that meets it, never the
 //! server: an `accept` that fails (no file descriptors left, no memory) is
@@ -177,8 +178,8 @@ impl Call<'_> {
     }
 }
 
-/// Answers one request. It must return an error (a 500, say), not panic: under
-/// Rattle a panic ends the program.
+/// Answers one request. It must return an error (a 500, say), not panic: by
+/// default a panic ends the program.
 pub type Handler = Box<dyn Fn(&Call) -> Response + Send + Sync>;
 
 mod fallible;

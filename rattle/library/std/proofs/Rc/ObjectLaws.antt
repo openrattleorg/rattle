@@ -6,13 +6,15 @@ mod ObjectLaws {𝓁} where
 from Prim.Native.Nat use suc
 from Rattle.alloc.specs.Lemmas.Blocks {𝓁} use block_defining
 from Rattle.core.specs.Cells.Counting {𝓁} use halved_times
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Kept {𝓁} use kept_defining
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Receipt {𝓁} use may_free_defining
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Trait {𝓁} use value_defining
 from Rattle.std.crate.proofs.Rc.Counting {𝓁} use as_shared, handle_twice
 from Rattle.std.crate.proofs.Shared.ObjectLaws {𝓁} use
     IsWide, WideLaws, as_wide, for_views, hidden_in, hidden_map, view_arguments
 from Rattle.std.specs.Owners.Rc {𝓁} use
-    a_lent_owner, a_view, a_view_inside, an_observer, an_owner, flasts, hidden_counts
+    a_lent_owner, a_view, a_view_inside, an_observer, an_owner, flasts, global_origin, hidden_counts
 from Rattle.std.specs.Owners.SharedObject {𝓁} use Form
-use Rattle.std.types {𝓁} as types
 from RattleAssertions.Assertion {𝓁} use Resources, ◌⊢◌
 from RattleDescriptions.DataType {𝓁} use fixed_in, parameters_in
 from RattleLanguage.Types use Declarations
@@ -20,17 +22,20 @@ from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
 from RattleOwnership.Formula {𝓁} use Definition
 from RattleOwnership.Lifetime use Lifetime
 from RattleOwnership.Meaning {𝓁} use mean, own
-from RattleOwnership.Model use Model
+from RattleOwnership.Model use Model, nil
 from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Proofs.Lifetime use ⊑_static
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
 from RattleOwnership.Stored.Setting {𝓁} use Defines, included
+from RattleOwnership.Tokens use halved
 from RattleSep.Script {𝓁} use both_twice
 from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, assoc, assoc', comm, itself, mono, second, ◌⨾◌
 from RattleSpecs.Proofs.SepDerived {𝓁} use either, on_left, on_right
 from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside
 from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Alive {𝓁} use alive_join, alive_split
 from RattleTypes.Builtin.Shared {𝓁} use both_included, some_twice
 from RattleTypes.Lifetime use ⊑_refl
 from RattleTypes.Rules.Borrows {𝓁} use borrow_open, lend_one, outlives
@@ -39,6 +44,7 @@ from RattleTypes.Rules.Ownership {𝓁} use pack, unpack
 from std.Bool use false
 from std.List use [], ◌∷◌
 from std.Path use refl
+use Rattle.std.types {𝓁} as types
 
 abbrev pub OwnerDyn : Form → Name
 OwnerDyn K = types.rc-object-counts-Owner-name K.0 K.1 K.2
@@ -52,18 +58,24 @@ CountsDyn κ K = types.rc-object-counts-Counts-name κ K.0 K.1 K.2
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
   owner_laws : WideLaws an_owner a_lent_owner
   owner_laws = record {
-    ownable = λ _ _ _. for_each λ m. choosing _ m (
+    ownable = λ _ T _. for_each λ m. choosing _ m (
         either
-          (mono itself (mono itself (mono itself (mono itself (block_defining _ _ _)))) ⨾ on_left _)
+          (mono itself
+              (mono (value_defining _ T _ _)
+                (mono (kept_defining _ _ _ nil itself) (may_free_defining _ _ _ _ _)))
+            ⨾ on_left _)
           (on_right _));
     begins = λ _ β shown T p G σ lasts _. by do
       begin [ "borrow", "alive" ]
-      update [ "borrow", "alive" ] [ "opened", "all" ] (borrow_open G σ (an_owner shown T p) lasts)
+      have [ "alive" ] [ "alive", "spare" ] (alive_split σ)
+      update [ "borrow", "alive" ] [ "opened", "all" ]
+          (borrow_open G (halved σ) (an_owner shown T p) lasts)
       (m, is) ← obtain "all" itself
-      update [ "all" ] [ "all" ] (as_shared (concrete_of T) T m p G)
+      update [ "all", "spare" ] [ "all", "spare" ]
+          (as_shared (concrete_of T) global_origin [] T m p G (halved σ) ⊑_static)
       s ← obtain "all" itself
       have [ "all" ] [ "handle", "mine", "piece" ]
-          (mono (handle_twice (concrete_of T) T m p s) itself ⨾ assoc _ _ _)
+          (mono (handle_twice (concrete_of T) global_origin [] T m p s) itself ⨾ assoc _ _ _)
       i ← obtain "piece" itself
       have [ "piece" ] [ "atom", "key" ] itself
       update [ "opened", "atom", "key", "handle" ] [ "atom", "_", "alive" ] (
@@ -73,10 +85,11 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
               ⨾ comm _ _
               ⨾ choosing _ (m, is) (choosing _ s (mono itself (choosing _ i itself)) ⨾ on_right _)))
       update [ "atom" ] [ "included" ] (outlives _ _ _ _)
+      have [ "alive", "spare" ] [ "alive" ] (alive_join σ)
       have [ "mine", "included" ] [ "all" ] itself
       finish [ "all", "alive" ] (mono (choosing _ ((m, is), s) itself) itself);
     twice = λ _ _ T p.
-        some_twice λ ((m, _), s). both_twice (handle_twice (concrete_of T) T m p s) (included_twice _ _);
+        some_twice λ ((m, _), s). both_twice (handle_twice (concrete_of T) global_origin [] T m p s) (included_twice _ _);
     shortens = λ _ _ _ _ _.
         comm _ _
         ⨾ for_each_beside _ _
@@ -91,7 +104,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
       update [ "borrow", "alive" ] [ "opened", "all" ] (borrow_open G σ (an_observer shown T p) lasts)
       (m, s) ← obtain "all" itself
       have [ "all" ] [ "handle", "mine", "piece" ]
-          (mono (handle_twice (concrete_of T) T m p s) itself ⨾ assoc _ _ _)
+          (mono (handle_twice (concrete_of T) global_origin [] T m p s) itself ⨾ assoc _ _ _)
       i ← obtain "piece" itself
       have [ "piece" ] [ "atom", "key" ] itself
       update [ "opened", "atom", "key", "handle" ] [ "atom", "_", "alive" ] (
@@ -103,7 +116,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
       finish [ "all", "alive" ] (mono (choosing _ (m, s, false) itself) itself);
     twice = λ _ _ T p.
         some_twice
-          λ (m, s, _). both_twice (handle_twice (concrete_of T) T m p s) (included_twice _ _);
+          λ (m, s, _). both_twice (handle_twice (concrete_of T) global_origin [] T m p s) (included_twice _ _);
     shortens = λ _ _ _ _ _.
         comm _ _
         ⨾ for_each_beside _ _

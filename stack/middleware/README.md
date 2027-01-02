@@ -22,7 +22,7 @@ server::serve(listener, router)?;
 
 `http` got one new function for this, `Router::fallback(handler)`: the handler for every request that no route takes. A route pattern cannot match every method and path, so there was no other way for a layer to see a 404. `server` is not changed.
 
-**A panic** in a handler skips the way back of every layer: the server answers 500 and closes the connection, as it does without layers. So that 500 has no CORS headers, and a logging layer that wants it must catch the panic itself, as `metrics::Instrument::wrap` does. All of this holds only once a panic can be caught: today [a panic aborts](../../rattle/docs/REFERENCE.md#a-panic-aborts) and nothing can catch it, so a handler or a layer must return an error, not panic ([#1162](https://github.com/openrattleorg/rattle/issues/1162)).
+**A panic** in a handler skips the way back of every layer: the server answers 500 and closes the connection (over HTTP/2 only the stream ends), as it does without layers. So that 500 has no CORS headers, and a logging layer that wants it must catch the panic itself, as `metrics::Instrument::wrap` does. All of this holds only in a program built with `--panic unwind`, but for the panics that [`server`](../server/README.md) names: by default [a panic aborts](../../rattle/docs/REFERENCE.md#a-panic-aborts) and nothing can catch it, so a handler or a layer must return an error, not panic.
 
 **Logging and metrics.** `stack/log` and `stack/metrics` fit as ordinary layers: `|inner| instrument.wrap("/users/:id", inner)` is a `Layer`. The metrics wrapper needs the route's pattern, so put it on the route (`stack.wrap(instrument.wrap(pattern, handler))`), and the layers that need no pattern on the stack.
 

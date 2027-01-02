@@ -55,7 +55,7 @@ Open Rattle، Rattle کا اوپن سورس کمیونٹی فورک ہے۔ Rattl
 
 - **کوڈ:** [`rattle/`](../../rattle/README.md) میں زبان، کمپائلر اور معیاری لائبریری ہیں؛ [`antt/`](../../antt/README.md) پروف چیکر ہے؛ [`stack/`](../../stack/README.md) ویب ایپلیکیشن اسٹیک ہے۔ اس کا crate انڈیکس دکھاتا ہے کہ ہر crate کیا کرتا ہے اور کس پر منحصر ہے۔
 - **دستاویزات:** [زبان کی رہنما](../../rattle/docs/GUIDE.md) `rattle/docs/` میں ہے۔ جڑ کا [`docs/`](../../docs/templates/project-yaml/README.md) منصوبے کے YAML ٹیمپلیٹس رکھتا ہے؛ [`stack/docs/`](../../stack/docs/README.md) وہ ٹول ہے جو API صفحات بناتا ہے۔
-- **حالت:** ابھی کیا چلتا ہے، اس کے لیے [crate انڈیکس](../../stack/README.md) یا [پلیٹ فارم سپورٹ](../../README.md#platform-support) سے شروع کریں۔ [PLAN](../../PLAN.yaml) موجودہ اہداف، [TODO](../../TODO.yaml) مخصوص کھلے کام، اور [ROADMAP](../../ROADMAP.yaml) طویل مدتی پلیٹ فارم اہداف دکھاتا ہے۔
+- **حالت:** ابھی کیا چلتا ہے، اس کے لیے [crate انڈیکس](../../stack/README.md) یا [پلیٹ فارم سپورٹ](../STATUS.md#platform-support) سے شروع کریں۔ [PLAN](../../PLAN.yaml) موجودہ اہداف، [TODO](../../TODO.yaml) مخصوص کھلے کام، اور [ROADMAP](../../ROADMAP.yaml) طویل مدتی پلیٹ فارم اہداف دکھاتا ہے۔
 
 ## دس منٹ میں آزمائیں
 
@@ -1220,7 +1220,7 @@ TPU، Trainium اور Inferentia اپنے انسٹرکشن سیٹ شائع نہ�
 | Mac | AnTT، Apple silicon پر بنتا اور کیش کرتا ہے: [طریقہ](../../antt/docs/building-on-macos.md) | نہیں |
 | ثبوت اور مثالیں | [مثالوں](../../rattle/examples) میں نئے تصدیق شدہ پروگرام | ہاں |
 | کمپائلر اور لائبریری | تشخیصی پیغامات، معاہدوں والے لائبریری فنکشنز | ہاں |
-| تحقیق | نیچے دیے [کھلے سوالات](../../README.md#open-questions) | پہلے مسئلہ کھولیں |
+| تحقیق | نیچے دیے [کھلے سوالات](../ABOUT.md#open-questions) | پہلے مسئلہ کھولیں |
 
 Mac پر [AnTT](../../antt/docs/building-on-macos.md) سے شروع کریں: یہ تقریباً دس منٹ میں بنتا ہے۔ مکمل Rattle کمپائلر x86-64 Linux پر بنتا ہے اور گھنٹے لیتا ہے؛ Mac پر x86-64 Linux VM کام کرتی ہے۔ ہدف Linux، macOS، Windows، iOS، Android، ویب، ARM64، RISC-V اور GPUs ہیں۔ [روڈ میپ](../../ROADMAP.yaml) میں ہر ایک کا ٹریکنگ مسئلہ ہے۔
 

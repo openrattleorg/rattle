@@ -73,6 +73,14 @@ poly1305_mac msg key =
 abbrev pub pad16 : List ℕ → List ℕ
 pad16 x = cond (eqb (length x % 16) 0) [] (replicate (16 - length x % 16) 0)
 
+-- A tag is 16 bytes, whatever the message and the key are.
+pub le_bytes_length : (count n : ℕ) → length (le_bytes count n) ≡ count
+le_bytes_length zero n = refl
+le_bytes_length (suc count) n = omega (le_bytes_length count (n / 256))
+
+pub poly1305_mac_length : (msg key : List ℕ) → length (poly1305_mac msg key) ≡ 16
+poly1305_mac_length msg key = le_bytes_length 16 (accumulate (key_r key) 0 msg ((length msg + 15) / 16) + key_s key)
+
 -- ---- The state of `Poly1305` in src/poly1305.rt, which RFC 8439 does not have.
 
 -- A number in five limbs of 26 bits, the lowest first (the code's `Limbs`). A limb may be larger than 2^26 - 1,
@@ -93,6 +101,18 @@ Carried h =
     (get_or h 0 0 < 2 ^ 26) × (get_or h 1 0 < 2 ^ 26 + 2 ^ 15) × (get_or h 2 0 < 2 ^ 26) × (get_or h 3 0 < 2 ^ 26)
     × (get_or h 4 0 < 2 ^ 26)
 
+-- What `block` gives to `mul`: a carried accumulator plus a block's limbs.
+abbrev pub Summed : List ℕ → Type 0
+Summed h =
+    (get_or h 0 0 < 2 ^ 28) × (get_or h 1 0 < 2 ^ 28) × (get_or h 2 0 < 2 ^ 28) × (get_or h 3 0 < 2 ^ 28)
+    × (get_or h 4 0 < 2 ^ 28)
+
+-- What `mul` leaves to `carry`: sums of products that are far from 2^64.
+abbrev pub Wide : List ℕ → Type 0
+Wide h =
+    (get_or h 0 0 < 2 ^ 60) × (get_or h 1 0 < 2 ^ 60) × (get_or h 2 0 < 2 ^ 60) × (get_or h 3 0 < 2 ^ 60)
+    × (get_or h 4 0 < 2 ^ 60)
+
 -- After a key and a message m, the state holds r, clamped, and s of the key, an accumulator equal modulo p to the
 -- RFC's after m's whole blocks, and in the first `used` bytes of `buf` the bytes after them. The tag of m is then
 -- what `finish` computes from it.
@@ -105,10 +125,10 @@ Holds key r s h buf used m =
     × (take used buf ≡ drop (16 * (length m / 16)) m)
 
 -- These evaluate `poly1305_mac` on the RFC's example and test vectors, which give the key, the text and the tag as
--- bytes, and AnTT checks each by computing both sides. All twelve of 2.5.2 and A.3 are here: vectors #5 to #11 are
+-- bytes, and AnTT checks each by computing both sides. All twelve of 2.5.2 and A.3 are here: vectors 5 to 11 are
 -- the edge cases of the final reduction modulo p and of the addition of s.
 
--- The text of A.3's test vectors #2 and #3, 375 bytes: "Any submission to the IETF intended by the Contributor for
+-- The text of A.3's test vectors 2 and 3, 375 bytes: "Any submission to the IETF intended by the Contributor for
 -- publication as all or part of an IETF Internet-Draft or RFC and any statement made within the context of an IETF
 -- activity is considered an \"IETF Contribution\". Such statements include oral statements in IETF sessions, as
 -- well as written and electronic communications made at any time or place, which are addressed to".

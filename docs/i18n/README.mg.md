@@ -53,7 +53,7 @@ Aza misalasala mandefa issue na pull request. Tsy manakana olona noho ny hadisoa
 
 - **Kaody:** ny fiteny, compiler ary tranomboky fototra dia ao amin'ny [`rattle/`](../../rattle/README.md); ny mpanamarina porofo ao amin'ny [`antt/`](../../antt/README.md); ny stack fampiharana web ao amin'ny [`stack/`](../../stack/README.md). Ny fanoroan-takelaka crate ao aminy dia mampiseho izay ataon'ny crate tsirairay sy izay iankinany.
 - **Antontan-taratasy:** ny [torolalan'ny fiteny](../../rattle/docs/GUIDE.md) dia ao amin'ny `rattle/docs/`. Ny [`docs/`](../../docs/templates/project-yaml/README.md) ao amin'ny fototra dia misy ny môdely YAML an'ny tetikasa; ny [`stack/docs/`](../../stack/docs/README.md) no fitaovana mamokatra pejy API.
-- **Sata:** atombohy amin'ny [fanoroan-takelaka crate](../../stack/README.md) na ny [fanohanana sehatra](../../README.md#platform-support) ho an'izay mandeha izao. Ny [PLAN](../../PLAN.yaml) mitanisa ny tanjona ankehitriny, ny [TODO](../../TODO.yaml) ny asa mivaingana misokatra, ary ny [ROADMAP](../../ROADMAP.yaml) ny tanjona sehatra maharitra.
+- **Sata:** atombohy amin'ny [fanoroan-takelaka crate](../../stack/README.md) na ny [fanohanana sehatra](../STATUS.md#platform-support) ho an'izay mandeha izao. Ny [PLAN](../../PLAN.yaml) mitanisa ny tanjona ankehitriny, ny [TODO](../../TODO.yaml) ny asa mivaingana misokatra, ary ny [ROADMAP](../../ROADMAP.yaml) ny tanjona sehatra maharitra.
 
 ## Andramo ao anatin'ny folo minitra
 
@@ -1218,7 +1218,7 @@ Atokisana ny compiler, driver ary chip an'ny mpanamboatra, tsy voaporofo.
 | Mac | Amboary sy tehirizo ao amin'ny cache ny AnTT amin'ny Apple silicon: [fomba](../../antt/docs/building-on-macos.md) | Tsia |
 | Porofo sy ohatra | Programa vaovao voamarina ao amin'ny [ohatra](../../rattle/examples) | Eny |
 | Compiler sy tranomboky | Fitiliana lesoka, asa tranomboky misy fifanekena | Eny |
-| Fikarohana | Ny [fanontaniana misokatra](../../README.md#open-questions) etsy ambany | Sokafy issue aloha |
+| Fikarohana | Ny [fanontaniana misokatra](../ABOUT.md#open-questions) etsy ambany | Sokafy issue aloha |
 
 Amin'ny Mac, atombohy amin'ny [AnTT](../../antt/docs/building-on-macos.md): manangana ao anatin'ny folo minitra latsaka izy. Ny compiler Rattle feno dia manangana amin'ny x86-64 Linux ary maharitra ora maro; amin'ny Mac, mandeha ny VM x86-64 Linux. Ny tanjona dia Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V ary GPU. Ny [sori-dalana](../../ROADMAP.yaml) dia manana issue fanarahana ho an'ny tsirairay.
 

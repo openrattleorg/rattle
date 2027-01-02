@@ -277,6 +277,7 @@ impl Writer {
         rest
     }
 
+    /// Reports whether `shape` is present in the shapes table with no lifetimes and no children.
     pub fn is_bare_shape(&self, shape: Ty) -> bool {
         let table = self.shapes.table();
         table.has(shape)
@@ -284,6 +285,10 @@ impl Writer {
             && table.lifetimes_at(shape).is_empty()
     }
 
+    /// Returns the head, lifetimes, and child types of `shape` as a [`Root`].
+    ///
+    /// If `shape` is missing from the shapes table, marks this writer as flawed and returns a
+    /// `Never` root with empty lifetimes and parts.
     pub fn shape_root(&mut self, shape: Ty) -> Root {
         let table = self.shapes.table();
         if !table.has(shape) {
@@ -301,6 +306,9 @@ impl Writer {
         }
     }
 
+    /// Copies `shape` from the shapes table into this writer's interner and returns the copied type.
+    ///
+    /// Returns the flawed type if `shape` is missing from the shapes table or the copy fails.
     pub fn copy_shape(&mut self, shape: Ty) -> Ty {
         let from = self.shapes.table();
         if !from.has(shape) {
@@ -315,6 +323,11 @@ impl Writer {
         std::mem::replace(&mut self.next_lifetime, first)
     }
 
+    /// Rewrites `old` lifetimes for a fresh scope.
+    ///
+    /// Higher-ranked lifetimes below `binders` are kept, and declared lifetimes below
+    /// `next_lifetime` are kept when `keeps_declared` is true. Every other lifetime is replaced
+    /// with a new declared number, which advances `next_lifetime`.
     fn numbered(
         &mut self,
         old: &[Lifetime],
@@ -407,6 +420,9 @@ impl Writer {
         entry
     }
 
+    /// Records `entry` as the erased result for both sides when `style` carries a remembered pair.
+    ///
+    /// Does nothing for other styles.
     fn remember(&mut self, style: Style, entry: Ty) {
         if let Style::Remembered { found, asked } = style {
             self.erased.set(found, entry);
@@ -457,6 +473,10 @@ impl Writer {
     }
 }
 
+/// Deep-copies `ty` from `from` into `into`, resolving parameter heads through `opened`.
+///
+/// An unmapped parameter becomes `Never` and is recorded in `opened`, so it does not make this
+/// return `None`. Returns `None` if any node cannot be copied.
 fn copy(into: &mut Interner, opened: &mut Opened, from: &Table, ty: Ty) -> Option<Ty>
     requires { InTable from.now ty }
 {
@@ -493,6 +513,10 @@ fn copy_shallow(into: &mut Interner, opened: &mut Opened, from: &Table, ty: Ty) 
     copy_top(into, opened, from, ty, parts.as_slice())
 }
 
+/// Copies one type node with already-copied `parts`.
+///
+/// Parameter heads are resolved through `opened`; other heads are inserted into `into` with the
+/// original lifetimes and levels. Returns `None` if insertion fails.
 #[inline(always)]
 fn copy_top(
     into: &mut Interner,
@@ -509,6 +533,9 @@ fn copy_top(
     }
 }
 
+/// Returns `old` with each inferred lifetime replaced by `'static`.
+///
+/// Non-inferred lifetimes are kept unchanged.
 fn made_static(old: &[Lifetime]) -> SmallVec<Lifetime> {
     let mut lifetimes = SmallVec::new();
     for &lifetime in old {

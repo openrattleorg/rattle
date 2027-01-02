@@ -53,7 +53,7 @@ Open Rattle એ Rattle નો ઓપન સોર્સ કોમ્યુનિ
 
 - **કોડ:** [`rattle/`](../../rattle/README.md) માં ભાષા, કમ્પાઇલર અને સ્ટાન્ડર્ડ લાઇબ્રેરી; [`antt/`](../../antt/README.md) પ્રૂફ ચેકર; [`stack/`](../../stack/README.md) વેબ એપ્લિકેશન સ્ટેક. તેની crates અનુક્રમણિકા દરેક શું કરે છે અને શેના પર આધારિત છે તે બતાવે છે.
 - **દસ્તાવેજો:** [ભાષા માર્ગદર્શિકા](../../rattle/docs/GUIDE.md) `rattle/docs/` માં છે. મૂળના [`docs/`](../../docs/templates/project-yaml/README.md) માં પ્રોજેક્ટનાં YAML ટેમ્પલેટ છે; [`stack/docs/`](../../stack/docs/README.md) API પેજ બનાવતું સાધન છે.
-- **સ્થિતિ:** અત્યારે શું ચાલે છે તે જોવા [crates અનુક્રમણિકા](../../stack/README.md) કે [પ્લેટફોર્મ સપોર્ટ](../../README.md#platform-support) થી શરૂ કરો. [PLAN](../../PLAN.yaml) હાલનાં લક્ષ્ય, [TODO](../../TODO.yaml) નક્કર ખુલ્લાં કામ અને [ROADMAP](../../ROADMAP.yaml) લાંબા ગાળાનાં પ્લેટફોર્મ લક્ષ્ય આપે છે.
+- **સ્થિતિ:** અત્યારે શું ચાલે છે તે જોવા [crates અનુક્રમણિકા](../../stack/README.md) કે [પ્લેટફોર્મ સપોર્ટ](../STATUS.md#platform-support) થી શરૂ કરો. [PLAN](../../PLAN.yaml) હાલનાં લક્ષ્ય, [TODO](../../TODO.yaml) નક્કર ખુલ્લાં કામ અને [ROADMAP](../../ROADMAP.yaml) લાંબા ગાળાનાં પ્લેટફોર્મ લક્ષ્ય આપે છે.
 
 ## દસ મિનિટમાં અજમાવો
 
@@ -1218,7 +1218,7 @@ TPU, Trainium અને Inferentia પોતાનો ઇન્સ્ટ્ર�
 | Mac | AnTT Apple silicon પર બિલ્ડ અને કેશ થાય છે: [કેવી રીતે](../../antt/docs/building-on-macos.md) | ના |
 | પુરાવા અને ઉદાહરણો | [ઉદાહરણોમાં](../../rattle/examples) નવા ચકાસેલા પ્રોગ્રામ | હા |
 | કમ્પાઇલર અને લાઇબ્રેરી | ડાયગ્નોસ્ટિક્સ, કરાર વાળાં લાઇબ્રેરી ફંક્શન | હા |
-| સંશોધન | નીચેના [ખુલ્લા પ્રશ્નો](../../README.md#open-questions) | પહેલાં issue ખોલો |
+| સંશોધન | નીચેના [ખુલ્લા પ્રશ્નો](../ABOUT.md#open-questions) | પહેલાં issue ખોલો |
 
 Mac પર [AnTT](../../antt/docs/building-on-macos.md) થી શરૂ કરો: તે આશરે દસ મિનિટમાં બિલ્ડ થાય છે. સંપૂર્ણ Rattle કમ્પાઇલર x86-64 Linux પર બિલ્ડ થાય છે અને કલાકો લે છે; Mac પર x86-64 Linux વર્ચ્યુઅલ મશીન કામ આવે છે. લક્ષ્ય: Linux, macOS, Windows, iOS, Android, વેબ, ARM64, RISC-V અને GPU. [રોડમેપમાં](../../ROADMAP.yaml) દરેક માટે ટ્રેકિંગ issue છે.
 

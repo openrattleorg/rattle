@@ -53,7 +53,7 @@ Cứ thoải mái gửi mọi issue và pull request. Chúng tôi không bao gi�
 
 - **Mã:** [`rattle/`](../../rattle/README.md) chứa ngôn ngữ, trình biên dịch và thư viện chuẩn; [`antt/`](../../antt/README.md) là trình kiểm tra chứng minh; [`stack/`](../../stack/README.md) là ngăn xếp ứng dụng web. Chỉ mục crate của nó cho biết mỗi crate làm gì và phụ thuộc gì.
 - **Tài liệu:** [hướng dẫn ngôn ngữ](../../rattle/docs/GUIDE.md) nằm trong `rattle/docs/`. [`docs/`](../../docs/templates/project-yaml/README.md) ở gốc chứa mẫu YAML của dự án; [`stack/docs/`](../../stack/docs/README.md) là công cụ tạo trang API.
-- **Trạng thái:** để biết cái gì đang chạy, xem [chỉ mục crate](../../stack/README.md) hoặc [hỗ trợ nền tảng](../../README.md#platform-support). [PLAN](../../PLAN.yaml) có mục tiêu hiện tại, [TODO](../../TODO.yaml) có việc mở cụ thể, [ROADMAP](../../ROADMAP.yaml) có mục tiêu nền tảng dài hạn.
+- **Trạng thái:** để biết cái gì đang chạy, xem [chỉ mục crate](../../stack/README.md) hoặc [hỗ trợ nền tảng](../STATUS.md#platform-support). [PLAN](../../PLAN.yaml) có mục tiêu hiện tại, [TODO](../../TODO.yaml) có việc mở cụ thể, [ROADMAP](../../ROADMAP.yaml) có mục tiêu nền tảng dài hạn.
 
 ## Thử trong mười phút
 
@@ -1218,7 +1218,7 @@ Trình biên dịch, trình điều khiển và chip của hãng được tin c�
 | Mac | AnTT dựng và lưu đệm trên Apple silicon: [cách làm](../../antt/docs/building-on-macos.md) | Không |
 | Chứng minh và ví dụ | Chương trình đã xác minh mới trong [ví dụ](../../rattle/examples) | Có |
 | Trình biên dịch và thư viện | Chẩn đoán, hàm thư viện có hợp đồng | Có |
-| Nghiên cứu | [Vấn đề mở](../../README.md#open-questions) bên dưới | Mở issue trước |
+| Nghiên cứu | [Vấn đề mở](../ABOUT.md#open-questions) bên dưới | Mở issue trước |
 
 Trên Mac, hãy bắt đầu với [AnTT](../../antt/docs/building-on-macos.md): dựng khoảng mười phút. Trình biên dịch Rattle đầy đủ dựng trên x86-64 Linux và mất hàng giờ; trên Mac dùng máy ảo x86-64 Linux được. Mục tiêu là Linux, macOS, Windows, iOS, Android, web, ARM64, RISC-V và GPU. [Lộ trình](../../ROADMAP.yaml) có issue theo dõi cho từng cái.
 

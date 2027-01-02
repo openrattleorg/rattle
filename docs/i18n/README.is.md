@@ -53,7 +53,7 @@ Sendu hiklaust hvaða issue eða pull request sem er. Við útilokum engan fyrir
 
 - **Kóði:** [`rattle/`](../../rattle/README.md) geymir málið, þýðandann og standard library; [`antt/`](../../antt/README.md) proof checker; [`stack/`](../../stack/README.md) vefforrita-staflann. Crate-skrá hans sýnir hvað hver crate gerir og er háður.
 - **Skjöl:** [handbók málsins](../../rattle/docs/GUIDE.md) er í `rattle/docs/`. Rótar-[`docs/`](../../docs/templates/project-yaml/README.md) geymir YAML-sniðmát verkefnisins; [`stack/docs/`](../../stack/docs/README.md) er tólið sem býr til API-síður.
-- **Staða:** byrjaðu á [crate-skránni](../../stack/README.md) eða [kerfastuðningnum](../../README.md#platform-support) til að sjá hvað virkar núna. [PLAN](../../PLAN.yaml) telur upp núverandi markmið, [TODO](../../TODO.yaml) tiltekin opin verk og [ROADMAP](../../ROADMAP.yaml) langtímamarkmið kerfa.
+- **Staða:** byrjaðu á [crate-skránni](../../stack/README.md) eða [kerfastuðningnum](../STATUS.md#platform-support) til að sjá hvað virkar núna. [PLAN](../../PLAN.yaml) telur upp núverandi markmið, [TODO](../../TODO.yaml) tiltekin opin verk og [ROADMAP](../../ROADMAP.yaml) langtímamarkmið kerfa.
 
 ## Prófaðu á tíu mínútum
 
@@ -1218,7 +1218,7 @@ TPU, Trainium og Inferentia birta ekkert skipanamengi, svo Rattle nær þeim me�
 | Mac | AnTT byggist og er skyndiminnað á Apple silicon: [hvernig](../../antt/docs/building-on-macos.md) | Nei |
 | Sannanir og dæmi | Ný yfirfarin forrit í [dæmunum](../../rattle/examples) | Já |
 | Þýðandi og safn | Greiningar, safnföll með samningum | Já |
-| Rannsóknir | [Opnu spurningarnar](../../README.md#open-questions) hér fyrir neðan | Opnaðu issue fyrst |
+| Rannsóknir | [Opnu spurningarnar](../ABOUT.md#open-questions) hér fyrir neðan | Opnaðu issue fyrst |
 
 Á Mac skaltu byrja á [AnTT](../../antt/docs/building-on-macos.md): það byggist á innan við tíu mínútum. Fullur Rattle-þýðandinn byggist á x86-64 Linux og tekur klukkustundir; á Mac dugar x86-64 Linux VM. Markmiðið er Linux, macOS, Windows, iOS, Android, vefur, ARM64, RISC-V og GPU. [Vegvísirinn](../../ROADMAP.yaml) er með tracking issue fyrir hvert.
 

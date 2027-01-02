@@ -53,7 +53,7 @@ Open Rattle යනු Rattle හි විවෘත මූලාශ්‍ර ප
 
 - **කේතය:** [`rattle/`](../../rattle/README.md) හි භාෂාව, සම්පාදකය සහ සම්මත පුස්තකාලය ඇත; [`antt/`](../../antt/README.md) සාධන පරීක්ෂකයයි; [`stack/`](../../stack/README.md) වෙබ් යෙදුම් stack එකයි. එහි crate දර්ශකය සෑම crate එකක්ම කරන දේ සහ රඳා පවතින දේ පෙන්වයි.
 - **ලේඛන:** [භාෂා මාර්ගෝපදේශය](../../rattle/docs/GUIDE.md) `rattle/docs/` යටතේ ඇත. මූල [`docs/`](../../docs/templates/project-yaml/README.md) හි ව්‍යාපෘති YAML අච්චු ඇත; [`stack/docs/`](../../stack/docs/README.md) API පිටු ජනනය කරන මෙවලමයි.
-- **තත්ත්වය:** දැන් ක්‍රියා කරන දේ දැනගැනීමට [crate දර්ශකය](../../stack/README.md) හෝ [වේදිකා සහාය](../../README.md#platform-support) වෙතින් ආරම්භ කරන්න. [PLAN](../../PLAN.yaml) වත්මන් ඉලක්ක, [TODO](../../TODO.yaml) නිශ්චිත විවෘත කාර්ය, [ROADMAP](../../ROADMAP.yaml) දිගුකාලීන වේදිකා ඉලක්ක පෙන්වයි.
+- **තත්ත්වය:** දැන් ක්‍රියා කරන දේ දැනගැනීමට [crate දර්ශකය](../../stack/README.md) හෝ [වේදිකා සහාය](../STATUS.md#platform-support) වෙතින් ආරම්භ කරන්න. [PLAN](../../PLAN.yaml) වත්මන් ඉලක්ක, [TODO](../../TODO.yaml) නිශ්චිත විවෘත කාර්ය, [ROADMAP](../../ROADMAP.yaml) දිගුකාලීන වේදිකා ඉලක්ක පෙන්වයි.
 
 ## මිනිත්තු දහයකින් අත්හදා බලන්න
 
@@ -1218,7 +1218,7 @@ TPU, Trainium සහ Inferentia තම උපදෙස් කට්ටල ප්
 | Mac | AnTT Apple silicon මත ගොඩනැගී cache කරයි: [කෙසේද](../../antt/docs/building-on-macos.md) | නැත |
 | සාධන සහ උදාහරණ | [උදාහරණ](../../rattle/examples) අතර නව තහවුරු කළ ක්‍රමලේඛ | ඔව් |
 | සම්පාදකය සහ පුස්තකාලය | රෝග විනිශ්චය පණිවිඩ, කොන්ත්‍රාත්තු සහිත පුස්තකාල ශ්‍රිත | ඔව් |
-| පර්යේෂණ | පහත [විවෘත ප්‍රශ්න](../../README.md#open-questions) | පළමුව ගැටලුවක් විවෘත කරන්න |
+| පර්යේෂණ | පහත [විවෘත ප්‍රශ්න](../ABOUT.md#open-questions) | පළමුව ගැටලුවක් විවෘත කරන්න |
 
 Mac මත [AnTT](../../antt/docs/building-on-macos.md) වෙතින් ආරම්භ කරන්න: එය මිනිත්තු දහයකින් පමණ ගොඩනැගේ. සම්පූර්ණ Rattle සම්පාදකය x86-64 Linux මත ගොඩනැගෙන අතර පැය ගණනක් ගනී; Mac එකක x86-64 Linux VM එකක් ක්‍රියා කරයි. ඉලක්කය Linux, macOS, Windows, iOS, Android, වෙබය, ARM64, RISC-V සහ GPU ය. [මාර්ග සිතියමේ](../../ROADMAP.yaml) එක් එක් සඳහා ලුහුබැඳීමේ ගැටලුවක් ඇත.
 

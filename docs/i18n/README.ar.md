@@ -55,7 +55,7 @@ Open Rattle هو التفرّع المجتمعي (fork) من Rattle، وهي ل�
 
 - **الكود:** يضم [`rattle/`](../../rattle/README.md) اللغة والمترجم البرمجي (compiler) والمكتبة القياسية؛ ويضم [`antt/`](../../antt/README.md) مدقق البراهين؛ ويضم [`stack/`](../../stack/README.md) حزمة تطبيقات الويب. يوضّح فهرس الحزم وظيفة كل حزمة واعتمادياتها.
 - **التوثيق:** يوجد [دليل اللغة](../../rattle/docs/GUIDE.md) داخل `rattle/docs/`. كما يحتوي [`docs/`](../../docs/templates/project-yaml/README.md) في الجذر على قوالب YAML للمشروع، و[`stack/docs/`](../../stack/docs/README.md) على أداة توليد صفحات توثيق الواجهات البرمجية (API).
-- **الحالة:** لمعرفة ما يعمل حاليًا، راجع [فهرس الحزم](../../stack/README.md) أو قسم [دعم المنصات](../../README.md#platform-support). يسرد [PLAN](../../PLAN.yaml) الأهداف الحالية، و[TODO](../../TODO.yaml) المهام المفتوحة المحددة، و[ROADMAP](../../ROADMAP.yaml) أهداف المنصات بعيدة المدى.
+- **الحالة:** لمعرفة ما يعمل حاليًا، راجع [فهرس الحزم](../../stack/README.md) أو قسم [دعم المنصات](../STATUS.md#platform-support). يسرد [PLAN](../../PLAN.yaml) الأهداف الحالية، و[TODO](../../TODO.yaml) المهام المفتوحة المحددة، و[ROADMAP](../../ROADMAP.yaml) أهداف المنصات بعيدة المدى.
 
 ## جرّبه في عشر دقائق
 
@@ -1220,7 +1220,7 @@ target/release/antt check lib
 | أجهزة Mac | بناء AnTT مع التخزين المؤقت (cache) على Apple silicon: [التعليمات](../../antt/docs/building-on-macos.md) | لا |
 | براهين وأمثلة | كتابة برامج مُتحقَّق منها جديدة ضمن [الأمثلة](../../rattle/examples) | نعم |
 | المترجم والمكتبة | تحسين رسائل التشخيص، وإضافة دوال مكتبة بعقود صورية | نعم |
-| البحث | [المسائل المفتوحة](../../README.md#open-questions) أدناه | افتح بلاغًا أولًا |
+| البحث | [المسائل المفتوحة](../ABOUT.md#open-questions) أدناه | افتح بلاغًا أولًا |
 
 على أجهزة Mac ابدأ بـ [AnTT](../../antt/docs/building-on-macos.md)، إذ يُبنى في نحو عشر دقائق. أما مترجم Rattle الكامل فيُبنى على x86-64 Linux ويستغرق ساعات عدة؛ وعلى Mac يمكن استخدام آلة افتراضية تعمل بـ x86-64 Linux. نستهدف دعم Linux وmacOS وWindows وiOS وAndroid والويب وARM64 وRISC-V ومعالجات GPU، ولكل منها بلاغ متابعة (issue) في [خارطة الطريق](../../ROADMAP.yaml).
 

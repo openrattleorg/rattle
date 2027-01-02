@@ -1050,7 +1050,7 @@ fn a_connection_that_agreed_on_http2_and_is_given_up_reads_the_last_frames_and_a
 // ---------------------------------------------------------------------------
 
 /// Counts what each thread holds, so that a test can ask for the most that a call held at once.
-#[cfg(panic = "unwind")]
+#[cfg(all(panic = "unwind", panic = "abort"))]
 struct Counting;
 
 thread_local! {
@@ -1065,7 +1065,7 @@ fn held(change: isize) {
 }
 
 // SAFETY: every call goes to the system's allocator unchanged; the counting allocates nothing.
-#[cfg(panic = "unwind")]
+#[cfg(all(panic = "unwind", panic = "abort"))]
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         held(layout.size() as isize);
@@ -1080,7 +1080,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 }
 
-#[cfg(panic = "unwind")]
+#[cfg(all(panic = "unwind", panic = "abort"))]
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
@@ -1191,7 +1191,7 @@ fn a_request_that_http_1_refuses_is_refused_over_http_2() {
     }
 }
 
-#[cfg(panic = "unwind")]
+#[cfg(all(panic = "unwind", panic = "abort"))]
 #[test]
 fn a_connection_that_waits_for_window_holds_no_more_for_what_the_client_goes_on_to_send() {
     let (_, router) = counted();
