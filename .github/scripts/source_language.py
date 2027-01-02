@@ -150,6 +150,7 @@ KEPT = {
     ".github/scripts/test_sandboxed.py": "tests of the shell sandbox and of who calls it",
     ".github/scripts/test_build_site.py": "tests of the shell script that builds the page",
     "stack/guide/test.py": "builds and starts the guide's programs through the shell, as a reader of the guide does",
+    "rattle/tests/ffi/python/test_python_ext.py": "pytest suite loading the hand-written RFC 0075 step 2 CPython abi3 extension on Linux x86-64",
 }
 HIDDEN = '#[cfg(all(panic = "unwind", panic = "abort"))]'
 # The same mark in each spelling, also with more conditions, and a mark for abort alone: no build of stack/ has what it marks,
