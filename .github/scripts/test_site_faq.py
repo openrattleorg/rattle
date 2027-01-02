@@ -23,6 +23,9 @@ class Faq(unittest.TestCase):
     def test_different_answer(self):
         self.assertEqual(S.problems(PAGE.replace("A1</a>", "B1</a>")), ["answers differ: Q1?"])
 
+    def test_the_page_of_questions_is_checked_with_the_home_page(self):
+        self.assertEqual(S.PAGES, ("site/index.html", "site/faq/index.html"))
+
     def test_the_real_page_matches(self):
         self.assertEqual(S.main([]), 0)
 

@@ -204,9 +204,9 @@ class ForkTable(unittest.TestCase):
             self.assertIn(n["live"], ("repo", "compare", "search", None))
             self.assertLessEqual(set(n["shown"]), {"page", "readme"})
             self.assertTrue(n["label"] and n["short"] and len(n["short"]) <= 16)
-        readme = (ft.ROOT / "docs/STATUS.md").read_text(encoding="utf-8")
+        readme = (ft.ROOT / "README.md").read_text(encoding="utf-8")
         block = readme[readme.index(ft.START):readme.index(ft.END)]
-        # The table itself stands on GitHub's status page, as text; links alone are not a table, and a picture cannot be
+        # The table itself stands on the front page, as text; links alone are not a table, and a picture cannot be
         # searched or translated.
         self.assertIn("<!-- table:forks -->\n\n| # | Fork | Its&nbsp;own&nbsp;commits | People | Stars |\n|--:|---|---|--:|--:|\n| 1 | **[openrattleorg/rattle]", block)
         self.assertNotRegex(block, r"<img|\.svg")
@@ -215,7 +215,7 @@ class ForkTable(unittest.TestCase):
 
     def test_the_committed_page_has_both_blocks_and_they_agree(self):
         import re
-        page = (ft.ROOT / "site/status.html").read_text(encoding="utf-8")
+        page = (ft.ROOT / "site/index.html").read_text(encoding="utf-8")
         for mark in (ft.START, ft.END, ft.STATS_START, ft.STATS_END):
             self.assertEqual(page.count(mark), 1, mark)
         ours = re.search(r'<tr class="ours"><td>1</td><td>.*?</td><td>(\d+)</td><td>(\d+)</td><td>(\d+)</td></tr>', page)

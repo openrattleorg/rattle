@@ -3,18 +3,14 @@
 One source, two readers, the same tables, as real text on both: selectable,
 searchable, translatable and read by screen readers. Both have the same titles,
 columns, rows and order (the owner, 22 Dec 2026: "make sure tables on github and
-website is same!"). On GitHub they stand in docs/STATUS.md and on the site in
-site/status.html: the README and the home page held them until the owner asked
-for both to be as plain as Rust's (2 Jan 2027: "too messy with too many
-checkpoint etc, confusing"). GitHub's tables were drawings until the owner
-lifted the ban on sideways scrolling (31 Dec 2026: "we need github readme to be
-text, so it can be translated and indexed properly").
+website is same!"). The README's tables were drawings until the owner lifted the
+ban on sideways scrolling (31 Dec 2026: "we need github readme to be text, so it
+can be translated and indexed properly").
 
 The page is kept current by itself: the stats job (tools/site-stats) runs this
 with --publish on main about every six minutes, site/live-tables.js puts
 tables.json into the page, and build_site.sh writes the same tables into the
-page it builds. docs/STATUS.md and the translated READMEs, which still hold the
-tables until their new text is translated, have the counts of their last
+page it builds. The README and its translations hold the counts of their last
 refresh: run this with no argument to fill every marked table anew.
 
 No table is folded away behind a click, on either. Each grid is ONE table with
@@ -36,10 +32,10 @@ One more table stands apart, in its own section and block (the owner, 23 Dec
 2026: "a seperate table, dont merge into existing one and cause confusion"): how
 much of the checklist Anthropic's Rattle had, by each row's origin, next to ours.
 
-Usage: support_matrix.py                       fill the tables of docs/STATUS.md and of the translated READMEs
+Usage: support_matrix.py                       fill the tables of the README and its translations
        support_matrix.py --forks FILE          also take the fork table from the stats repository's README.md
        support_matrix.py --check               fail if a marked table has no source
-       support_matrix.py --page FILE --as-of T [--source DIR]   put the tables into a built page
+       support_matrix.py --page FILE... --as-of T [--source DIR]   put the tables into a built page
        support_matrix.py --publish DIR --as-of T                write DIR/tables/*.json
 T is the date of the commit the tables are made from, as 2026-12-22T02:00:00Z.
 """
@@ -60,8 +56,6 @@ import functionality_checklist
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = "site/support.json"
-STATUS = "docs/STATUS.md"  # the tables on GitHub, as text
-STATUS_PAGE = "site/status.html"  # the tables on the site: build_site.sh fills them in
 ISSUES = "https://github.com/openrattleorg/rattle/issues/"
 START, END = "<!-- support:start -->", "<!-- support:end -->"
 ORIGINAL = "<!-- original:start -->", "<!-- original:end -->"  # a table of its own, in a section of its own
@@ -254,7 +248,7 @@ def marked(name, body):
     return f"<!-- table:{name} -->\n\n{body}\n\n<!-- /table -->"
 
 
-JOINER = "\N{WORD JOINER}"  # between two squares, where a line may break otherwise
+JOINER = "\N{WORD JOINER}"  # after a hyphen, where a line may break otherwise
 LINE = 44  # characters a cell holds on one line before it may break
 
 
@@ -272,30 +266,17 @@ def one_line(text):
     return " ".join(lines)
 
 
-def bar(state, text, icons):
-    """The colour before a README cell: a square for each checkpoint, or five for a longer count, else the state's one.
-
-    The owner, 31 Dec 2026: "i want my color back, green, yellow, etc". GitHub strips every style from a README, so a
-    coloured character is the only colour that text can have. Only a full count is all green, only a zero has no green.
-    """
-    count = re.match(r"(\d+)/(\d+) ", text)
-    if state not in ("yes", "dev") or not count:
-        return icons.get(state, "")
-    done, total = int(count[1]), int(count[2])
-    size = min(total, 5)
-    green = size if done == total else max(min(round(size * done / total), size - 1), min(done, 1))
-    return JOINER.join([icons["yes"]] * green + [icons["dev"]] * (size - green))
-
-
 def markdown(files, name, heads, rows, icons):
     """Put one table into files and return it: real Markdown, so it can be searched, translated and read aloud."""
     if name in files:
         raise ValueError(f"two tables are called {name}")
 
     def cell(state, text, under):
+        # One coloured square for each cell, never a row of them (the owner, 2 Jan 2027: "each status should only have
+        # 1 green or 1 yellow or 1 red"). GitHub strips every style from a README, so a character carries the colour.
         if re.fullmatch(r"\d{4}-\d\d-\d\d", text):  # a date breaks at its hyphens
             text = text.replace("-", "-" + JOINER)
-        words = one_line(" ".join(w for w in (bar(state, text, icons), text, under) if w))
+        words = one_line(" ".join(w for w in (icons.get(state, ""), text, under) if w))
         return prose(words).replace("|", "\\|").replace("\N{NO-BREAK SPACE}", "&nbsp;").replace(JOINER, "&#8288;")
 
     lines = ["| " + " | ".join(cell("", h, "") or " " for h in heads) + " |", "|" + "---|" * len(heads)]
@@ -696,9 +677,9 @@ def publish(data, folder, as_of):
 
 
 def main(argv):
-    ask = argparse.ArgumentParser(description="the support tables of docs/STATUS.md and the site")
+    ask = argparse.ArgumentParser(description="the support tables of the README and the site")
     ask.add_argument("--check", action="store_true")
-    ask.add_argument("--page", type=Path)
+    ask.add_argument("--page", type=Path, nargs="+")
     ask.add_argument("--publish", type=Path)
     ask.add_argument("--forks", type=Path)
     ask.add_argument("--as-of", default="")
@@ -710,17 +691,21 @@ def main(argv):
     if args.publish:
         publish(data, args.publish / "tables", args.as_of)
         return 0
-    path = args.page or ROOT / STATUS
+    if args.page:
+        support, both = page_block(data, args.as_of), boxed(original(data, "html"), ORIGINAL, "original-table", args.as_of)
+        for page in args.page:
+            page.write_text(splice(splice(page.read_text(encoding="utf-8"), support), both, ORIGINAL), encoding="utf-8")
+        return 0
+    path = ROOT / "README.md"
     old = path.read_text(encoding="utf-8")
     tables = {}
-    new = splice(old, page_block(data, args.as_of) if args.page else render(data, "md", tables))
-    new = splice(new, boxed(original(data, "html"), ORIGINAL, "original-table", args.as_of) if args.page else original(data, "md", tables), ORIGINAL)
-    if args.forks and not args.page:
+    new = splice(splice(old, render(data, "md", tables)), original(data, "md", tables), ORIGINAL)
+    if args.forks:
         tables["forks"] = fork_rows(args.forks.read_text(encoding="utf-8"))
         new = refill(new, tables)
-    others = [] if args.page else sorted(ROOT.glob(TRANSLATED))
+    others = sorted(ROOT.glob(TRANSLATED))
     if args.check:
-        # The counts on GitHub are those of their last refresh: a pull request that finishes a row does not
+        # The counts on a README are those of its last refresh: a pull request that finishes a row does not
         # have to rewrite a hundred pages. What it must not leave is a table that nothing fills.
         bad = 0
         for page in [path, *others]:

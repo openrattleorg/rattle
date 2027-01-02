@@ -578,6 +578,15 @@ class SharedLists(Judging):
                       "old": row.encode(), "data": new.encode()}]
             self.assertEqual(self.judge(files=files, owners=G.owner_rules("* @o\n/stack/\n")), said)
 
+    def test_a_crates_list_is_compared_by_its_rows(self):
+        row = '("csv", "csv/src/lib.rt", "a", "b", "t"),\n'
+        more = row.replace('"a"', '"c"')
+        for new, said in (("# why\n" + row + more, ("auto", [])), ('"""\n' + row + '"""\n', ("hold", ["list"])),
+                          ('"""\n' + row + '""",\n' + more, ("hold", ["list"])), (row + "(\n", ("hold", ["list"]))):
+            files = [{"path": "stack/csv/controls.txt", "status": "M", "old_mode": "100644", "new_mode": "100644",
+                      "old": row.encode(), "data": new.encode()}]
+            self.assertEqual(self.judge(files=files, owners=G.owner_rules("* @o\n/stack/\n")), said, new)
+
 
 class Conflicts(unittest.TestCase):
     """conflicts() and conflict_text(): in which files a pull request conflicts, and whose move that is."""

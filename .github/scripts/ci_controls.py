@@ -82,8 +82,10 @@ CONTROLS = [
     ("scripts/stack_scope.py", " and not OWN_LIST.fullmatch(f)]", "]",
      "test_stack_scope", "test_a_row_beside_a_crate_runs_that_crate_alone_and_opens_no_browser"),
     # A planted bug that watched a rule is taken out, and nobody looks.
-    (G, 'path in SHARED_LISTS or OWN_LIST.fullmatch(path)) and', "path in SHARED_LISTS) and",
-     "test_automerge_gate", "test_a_crates_list_that_loses_a_planted_bug_is_held"),
+    (G, "if loses_a_row(f) if OWN_LIST", "if False if OWN_LIST",
+     "test_automerge_gate", ("test_a_crates_list_is_compared_by_its_rows", "test_a_crates_list_that_loses_a_planted_bug_is_held")),
+    (G, "MemoryError, RecursionError):\n        return True", "MemoryError, RecursionError):\n        return False",
+     "test_automerge_gate", "test_a_crates_list_is_compared_by_its_rows"),
     # A planted bug of the stack may name a test that is gone, and an hour later CI says so.
     ("scripts/ci_controls.py", 'if name.split("::")[-1] ' "not in tests[crate]:", "if not tests[crate]:",
      "test_ci_controls", ("test_a_planted_bug_of_the_stack_names_a_test_of_its_crate", "test_the_rows_beside_a_crate_are_held_to_the_same")),
@@ -416,6 +418,7 @@ CONTROLS = [
     ("scripts/stack_scope.py", "if folder not in reach and deps & reach:", "if folder not in reach and deps & changed:",
      "test_stack_scope", ("test_a_crate_change_reaches_every_crate_built_on_it", "test_parts_follow_the_number_of_controls",
                           "test_a_control_adds_its_crate_and_a_crate_row_adds_its_dependents",
+                          "test_a_new_host_image_reaches_what_is_built_on_the_crate",
                           "test_a_browser_test_runs_for_its_crate_and_all_that_it_builds_on",
                           "test_embedded_ptx_reaches_gpu_and_every_crate_built_on_it")),
     # A file outside stack/ that a crate embeds changes, and the crate's tests stay out.
@@ -427,6 +430,19 @@ CONTROLS = [
     # A new control is not seen as a change, so the pull request that brings it never runs it.
     ("scripts/stack_scope.py", "rows_of(old) ^ rows_of(new)}", "rows_of(old) - rows_of(new)}",
      "test_stack_scope", "test_only_the_crates_of_changed_controls_count"),
+    # A name that goes from the list of host images is not seen, so no program without its image is tested.
+    ("scripts/stack_scope.py", "for name in before ^ after}", "for name in after - before}",
+     "test_stack_scope", ("test_only_the_changed_names_of_the_host_images_count", "test_the_real_files_can_be_compared")),
+    # A change to rattle.sh beside a new name in the list no longer counts, so a broken runner runs for one crate only.
+    ("scripts/stack_scope.py", ' or HOST_IMAGE.sub("HOST_IMAGE", old) != HOST_IMAGE.sub("HOST_IMAGE", new):', ":",
+     "test_stack_scope", "test_only_the_changed_names_of_the_host_images_count"),
+    # The list may move to another empty line, behind the code that reads it, and no planted fault runs.
+    ("scripts/stack_scope.py", 'HOST_IMAGE.sub("HOST_IMAGE", old) != HOST_IMAGE.sub("HOST_IMAGE", new)',
+     'HOST_IMAGE.sub("", old) != HOST_IMAGE.sub("", new)',
+     "test_stack_scope", "test_only_the_changed_names_of_the_host_images_count"),
+    # A name that no crate has is overlooked when both lists have it.
+    ("scripts/stack_scope.py", "if before | after <= set(folder_of)", "if before ^ after <= set(folder_of)",
+     "test_stack_scope", "test_only_the_changed_names_of_the_host_images_count"),
     # A file moved out of a crate counts only at its new path, so the old crate's controls are skipped.
     (ANTT, 'files=$(git diff --name-only --no-renames "$BASE" "$tree")', 'files=$(git diff --name-only "$BASE" "$tree")',
      "test_ci_queue", "test_a_file_moved_out_of_a_crate_still_counts_there"),
@@ -986,9 +1002,15 @@ CONTROLS = [
     # A not-planned cell shows a count, as if the work were coming.
     ("scripts/support_matrix.py", "cells.append([status, note, issue, NOT_PLANNED])", 'cells.append([status, note, issue, "0/0 features"])',
      "test_support_matrix", "test_a_not_planned_cell_says_so_and_counts_nothing"),
-    # A README cell with one feature done of many shows no green at all.
-    ("scripts/support_matrix.py", "size - 1), min(done, 1))", "size - 1), 0)",
-     "test_support_matrix", "test_a_readme_cell_shows_its_share_in_colour"),
+    # A README cell shows a row of squares for one status.
+    ("scripts/support_matrix.py", 'for w in (icons.get(state, ""), text', 'for w in (icons.get(state, "") * 2, text',
+     "test_support_matrix", ("test_a_readme_cell_has_one_coloured_square", "test_each_grid_is_one_table_like_a_spreadsheet",
+                             "test_the_page_and_the_readme_get_text_of_the_same_table")),
+    # Only the English home page gets the tables, and 98 others stay empty.
+    ("scripts/support_matrix.py", "for page in args.page:", "for page in args.page[:1]:",
+     "test_support_matrix", "test_each_page_named_gets_both_tables"),
+    ("scripts/build_site.sh", '"$out/index.html" $translated', '"$out/index.html"',
+     "test_build_site", "test_the_home_page_of_every_language_gets_the_tables"),
     # Our own work is counted as the original Rattle's.
     ("scripts/support_matrix.py", 'r["origin"] == "upstream" for r in done', 'r["origin"] != "" for r in done',
      "test_support_matrix", "test_the_original_rattle_is_counted_by_origin_in_a_table_of_its_own"),
@@ -1181,7 +1203,7 @@ CONTROLS = [
     (G, '    return packages.get(folder, False) and "tests" not in path.split("/")\n', "    return False\n",
      "test_automerge_gate", "test_a_proved_crate_is_proved_code_wherever_it_lies"),
     # A lesson loses the test that guards it, and nobody looks.
-    (G, "(path in SHARED_LISTS or", "(False or",
+    (G, "else path in SHARED_LISTS and", "else False and",
      "test_automerge_gate", "test_a_lesson_that_loses_its_guard_is_held"),
     # The gate holds only the dot names of git.
     (G, 'low.startswith(".") and path.split("/")[0] != ".github"', 'low.startswith(".git") and low != ".github"',

@@ -143,12 +143,11 @@
   const table = (doc, rows) => {
     const t = doc.querySelector("table.forks");
     if (!t) return;
-    const heads = [...t.querySelectorAll("thead th")].map((th) => th.textContent.trim());
-    const cols = ["#", "Fork", "Own commits", "Contributors", "Stars"];
-    if (heads.length !== cols.length || heads.some((h, i) => h !== cols[i])) return;
+    const cols = 5; // rank, fork, own commits, contributors, stars: counted, since each language has its own words for them
+    if (t.querySelectorAll("thead th").length !== cols) return;
     const trs = [...t.querySelectorAll("tbody tr")];
     const parts = trs.map((tr) => ({ tr, cells: [...tr.querySelectorAll("td")], link: tr.querySelector("a") }));
-    if (parts.some((p) => p.cells.length !== cols.length || !p.link)) return;
+    if (parts.some((p) => p.cells.length !== cols || !p.link)) return;
     parts.forEach(({ tr, cells, link }, i) => {
       const r = rows[i];
       tr.hidden = !r; // fewer forks than rows: the spare rows are hidden

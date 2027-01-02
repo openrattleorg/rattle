@@ -753,3 +753,32 @@ fn a_bare_path_is_in_the_folder_dot() {
     assert_eq!(folder_of(Path::new("a/x.db")), Path::new("a"));
     assert_eq!(folder_of(Path::new("/x.db")), Path::new("/"));
 }
+
+/// `engine::writes` is true for statements that can change tables and false for
+/// queries and transaction-control statements.
+#[test]
+fn writes_distinguishes_table_changing_statements() {
+    for sql in [
+        "CREATE TABLE item (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS item (id INTEGER)",
+        "DROP TABLE item",
+        "DROP TABLE IF EXISTS item",
+        "INSERT INTO item VALUES (1, 'tea')",
+        "UPDATE item SET name = 'cake' WHERE id = 1",
+        "UPDATE item SET name = 'cake' WHERE 1 = 0",
+        "DELETE FROM item WHERE id = 1",
+    ] {
+        let (statement, _) = parse::parse(sql).unwrap();
+        assert!(engine::writes(&statement), "{sql}");
+    }
+    for sql in [
+        "SELECT id, name FROM item WHERE id = 1",
+        "SELECT a.id, count(*) FROM a LEFT JOIN b ON a.id = b.id WHERE a.id > ? GROUP BY a.id HAVING count(*) > 0 ORDER BY a.id DESC LIMIT 1 OFFSET 0",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+    ] {
+        let (statement, _) = parse::parse(sql).unwrap();
+        assert!(!engine::writes(&statement), "{sql}");
+    }
+}

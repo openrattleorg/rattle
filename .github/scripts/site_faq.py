@@ -4,7 +4,7 @@ Search engines ignore (or penalize) FAQ markup that isn't on the page, so
 every Question in the JSON-LD must be a visible question with the same
 answer text, and the other way round.
 
-Usage: site_faq.py [PAGE]   (default site/faq/index.html, the page of questions)
+Usage: site_faq.py [PAGE]   (default site/index.html)
 """
 import html
 import json
@@ -14,6 +14,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 VISIBLE = re.compile(r"<tr><td><strong>(.*?)</strong></td><td>(.*?)</td></tr>")
+
+
+PAGES = ("site/index.html", "site/faq/index.html")  # the pages that hold questions
 
 
 def marked(page):
@@ -38,11 +41,12 @@ def problems(page):
 
 
 def main(argv):
-    rel = argv[0] if argv else "site/faq/index.html"
-    bad = problems((ROOT / rel).read_text(encoding="utf-8"))
-    for msg in bad:
-        print(f"::error file={rel}::FAQ {msg}")
-    return 1 if bad else 0
+    found = False
+    for rel in argv or PAGES:
+        for msg in problems((ROOT / rel).read_text(encoding="utf-8")):
+            print(f"::error file={rel}::FAQ {msg}")
+            found = True
+    return 1 if found else 0
 
 
 if __name__ == "__main__":

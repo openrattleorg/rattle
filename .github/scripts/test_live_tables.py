@@ -122,11 +122,11 @@ class LiveTables(unittest.TestCase):
         self.assertTrue(got["done"])
 
     def test_the_page_loads_the_script_and_the_built_page_says_which_tables_it_has(self):
-        page = (ROOT / sm.STATUS_PAGE).read_text(encoding="utf-8")
+        page = (ROOT / "site/index.html").read_text(encoding="utf-8")
         self.assertRegex(page, r'<script src="/live-tables\.js\?v=[0-9a-f]{10}" defer></script>')
         self.assertNotIn("<table class=\"support", page)  # the build writes them, so nobody commits an old copy
         build = (ROOT / ".github/scripts/build_site.sh").read_text(encoding="utf-8")
-        self.assertIn('support_matrix.py" --page "$out/status.html" --source "$data" --as-of "$as_of"', build)
+        self.assertIn('support_matrix.py" --page "$out/index.html" $translated --source "$data" --as-of "$as_of"', build)
 
 
 if __name__ == "__main__":
