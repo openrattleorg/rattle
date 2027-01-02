@@ -1,6 +1,6 @@
 # yaml
 
-Reads a bounded, alias-free subset of YAML 1.2 and writes the same values as
+Reads a bounded subset of YAML 1.2 and writes the same values as
 flow documents. No I/O or dependency on another crate. This is a first part of
 [#2332](https://github.com/openrattleorg/rattle/issues/2332), not a full YAML
 implementation.
@@ -19,13 +19,37 @@ assert_eq!(yaml::parse(&saved)?, value);
 | Plain, single-quoted and double-quoted scalars | Quoting keeps strings as strings. Plain scalars use [YAML 1.2.2 Core resolution](https://yaml.org/spec/1.2.2/#1032-tag-resolution): null, booleans, decimal/octal/hex `i64`, `f64`, or text. Numbers that overflow their representation are refused. |
 | A single document with optional `---` and `...` marker lines, comments, LF and CRLF | Marker lines may have a comment but no value on the same line. A document with no value is `Null`. Errors report a 1-based line and UTF-8 byte column after any initial byte order mark. Elsewhere, a byte order mark is accepted only inside quotes. |
 
-Anchors, aliases and explicit tags are refused; no expansion is attempted. The
-reader does not support multiline quoted, plain or flow values, directives,
+Explicit tags are refused. The reader does not support multiline quoted, plain or flow values, directives,
 streams of multiple documents, or complex and non-string keys. Block scalars
 are values only, not keys or flow items. Indented comment-looking text, extra
 spaces and tabs after content indentation stay in the value. The reader
 accepts at most 1 MiB of source and up to 64
 nested collections, including where indentation and flow syntax mix.
+
+### Anchors and aliases
+
+A value can carry an [anchor](https://yaml.org/spec/1.2.2/#692-node-anchors)
+to reuse it later in the same document. Aliases copy values, including their
+children, rather than sharing objects.
+
+```yaml
+defaults: &defaults
+  retries: 3
+  labels: [quiet, nightly]
+weekend: *defaults
+```
+
+Names must be nonempty and cannot contain spaces, tabs or flow punctuation.
+An alias must follow a completed anchor. Duplicate anchor names, forward
+references and references to an unfinished node are refused. Anchors and
+aliases are supported only in values, not in mapping keys; there is no
+special merge-key behavior.
+
+The reader checks the copied value's depth at the alias site. Each document
+can copy at most 65,536 value nodes and 1 MiB of UTF-8 string and mapping-key
+bytes in total, counting both the copies saved for anchors and the copies
+returned by aliases. It checks these limits before each copy. The writer emits
+the expanded value without anchor names, and its own byte limit still applies.
 
 `emit` keeps map order, quotes strings, preserves integer versus float types,
 and writes `\n` at the end. NaNs are written as `.nan`; they are not equal to

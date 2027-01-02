@@ -1,5 +1,6 @@
 //! The indentation-sensitive part of the reader, over borrowed physical lines.
 
+use crate::anchor::Anchors;
 use crate::inline::{reject_byte_order_mark, Inline};
 use crate::{Refused, Value, MAX_DEPTH, MAX_SIZE};
 use std::collections::BTreeSet;
@@ -135,7 +136,7 @@ pub(crate) fn read(text: &str) -> Result<Value, Refused> {
         }
         scan.advance(line);
     }
-    Reader { lines: Lines { rest: text, number: 1 } }.document()
+    Reader { lines: Lines { rest: text, number: 1 }, anchors: Anchors::new() }.document()
 }
 
 /// Enters one block collection without letting block and flow nesting budgets diverge.
@@ -149,6 +150,7 @@ fn inside(line: Line<'_>, depth: usize) -> Result<usize, Refused> {
 /// Reads significant lines in order; an indentation change returns to the caller.
 struct Reader<'a> {
     lines: Lines<'a>,
+    anchors: Anchors<'a>,
 }
 
 impl<'a> Reader<'a> {
@@ -200,8 +202,8 @@ impl<'a> Reader<'a> {
     /// Chooses a block collection or an inline value. A tab after a parent dash
     /// may separate an inline value but may not indent a block collection.
     fn node(&mut self, line: Line<'a>, depth: usize, tab: Option<usize>, minimum: usize) -> Result<Value, Refused> {
-        if scalar::is_header(line.text) {
-            return scalar::read(&mut self.lines, line, minimum);
+        if scalar::is_header(line.text) || line.text.starts_with('&') {
+            return self.value(line, depth, minimum);
         }
         let dash = line.dash();
         let colon = if dash { None } else { line.inline().block_colon()? };
@@ -216,7 +218,47 @@ impl<'a> Reader<'a> {
         if let Some(colon) = colon {
             return self.mapping(line, colon, inside(line, depth)?);
         }
-        line.inline().finish(depth)
+        self.value(line, depth, minimum)
+    }
+
+    /// Reads a block value's optional anchor and then the value itself.
+    fn value(&mut self, line: Line<'a>, depth: usize, minimum: usize) -> Result<Value, Refused> {
+        if !line.text.starts_with('&') {
+            return self.value_body(line, depth, minimum);
+        }
+        let (at, end) = line.inline().anchor()?;
+        self.anchors.begin(at)?;
+        let body = line.after(end);
+        let value = if body.empty()? {
+            match self.next()? {
+                Some((raw, next)) if next.indent >= minimum && !next.boundary() => {
+                    if next.text.starts_with(['&', '*']) {
+                        return Err(next.error("anchor must mark a node, not an anchor or alias"));
+                    }
+                    self.lines.advance(raw);
+                    self.node(next, depth, None, minimum)?
+                }
+                _ => Value::Null,
+            }
+        } else {
+            if body.indent == line.indent + end {
+                return Err(body.error("expected separation after anchor name"));
+            }
+            if body.text.starts_with(['&', '*']) {
+                return Err(body.error("anchor must mark a node, not an anchor or alias"));
+            }
+            self.value_body(body, depth, minimum)?
+        };
+        self.anchors.finish(at, &value)?;
+        Ok(value)
+    }
+
+    /// Reads an inline value or a block scalar with its physical indentation.
+    fn value_body(&mut self, line: Line<'a>, depth: usize, minimum: usize) -> Result<Value, Refused> {
+        if scalar::is_header(line.text) {
+            return scalar::read(&mut self.lines, line, minimum);
+        }
+        line.inline().finish(depth, &mut self.anchors)
     }
 
     /// Reads a child on a following line only if it is farther indented than its parent.
@@ -266,10 +308,8 @@ impl<'a> Reader<'a> {
             let item = line.after(colon + 1);
             let value = if item.empty()? {
                 self.child(line, depth)?
-            } else if scalar::is_header(item.text) {
-                scalar::read(&mut self.lines, item, line.indent + 1)?
             } else {
-                item.inline().finish(depth)?
+                self.value(item, depth, line.indent + 1)?
             };
             pairs.push((key, value));
             match self.next()? {

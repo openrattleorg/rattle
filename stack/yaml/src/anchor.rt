@@ -1,0 +1,136 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A document-local anchor table. Only finished nodes can be copied.
+
+use crate::{Refused, Value, MAX_DEPTH, MAX_SIZE};
+use std::collections::BTreeMap;
+
+/// A node counts once, plus its children's nodes; keys and strings also count bytes.
+const MAX_COPIED_NODES: usize = 1 << 16;
+const MAX_COPIED_BYTES: usize = MAX_SIZE;
+
+/// The position and spelling of a property or alias marker.
+#[derive(Clone, Copy)]
+pub(crate) struct Reference<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) line: usize,
+    pub(crate) column: usize,
+}
+
+impl Reference<'_> {
+    /// Points to the property or alias marker, not to the borrowed value.
+    pub(crate) fn error(self, why: &'static str) -> Refused {
+        Refused { line: self.line, column: self.column, why }
+    }
+}
+
+/// The cost of copying one tree and the deepest collection path it contains.
+#[derive(Clone, Copy)]
+struct Size {
+    nodes: usize,
+    bytes: usize,
+    depth: usize,
+}
+
+impl Size {
+    /// Counts materialized values, not the much smaller source of an alias.
+    fn of(value: &Value) -> Self {
+        let mut size = Self { nodes: 1, bytes: 0, depth: 0 };
+        match value {
+            Value::String(text) => size.bytes = text.len(),
+            Value::Sequence(items) => {
+                size.depth = 1;
+                for item in items {
+                    size.add_child(Self::of(item));
+                }
+            }
+            Value::Mapping(pairs) => {
+                size.depth = 1;
+                for (key, item) in pairs {
+                    size.bytes = size.bytes.saturating_add(key.len());
+                    size.add_child(Self::of(item));
+                }
+            }
+            _ => {}
+        }
+        size
+    }
+
+    /// Includes one child in this collection's copy cost and depth.
+    fn add_child(&mut self, child: Self) {
+        self.nodes = self.nodes.saturating_add(child.nodes);
+        self.bytes = self.bytes.saturating_add(child.bytes);
+        self.depth = self.depth.max(child.depth + 1);
+    }
+}
+
+/// A complete anchor and its measured, reusable copy cost.
+struct Saved {
+    value: Value,
+    size: Size,
+}
+
+/// Remaining copy allowances shared by every anchor and alias in the document.
+struct Budget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    /// Charges before making any copy and never refunds, even when a value goes away.
+    fn charge(&mut self, size: Size, at: Reference<'_>) -> Result<(), Refused> {
+        if size.nodes > self.nodes || size.bytes > self.bytes {
+            return Err(at.error("anchor and alias copy limit exceeded"));
+        }
+        self.nodes -= size.nodes;
+        self.bytes -= size.bytes;
+        Ok(())
+    }
+}
+
+/// Reserves open anchor names and stores copies of completed values.
+pub(crate) struct Anchors<'a> {
+    values: BTreeMap<&'a str, Option<Saved>>,
+    budget: Budget,
+}
+
+impl<'a> Anchors<'a> {
+    /// Starts a document with no anchors and a fresh copy budget.
+    pub(crate) fn new() -> Self {
+        Self {
+            values: BTreeMap::new(),
+            budget: Budget { nodes: MAX_COPIED_NODES, bytes: MAX_COPIED_BYTES },
+        }
+    }
+
+    /// Reserves a name before reading the node, so it cannot refer to itself.
+    pub(crate) fn begin(&mut self, at: Reference<'a>) -> Result<(), Refused> {
+        if self.values.insert(at.name, None).is_some() {
+            return Err(at.error("duplicate anchor name"));
+        }
+        Ok(())
+    }
+
+    /// Saves an owned copy only after the node and every child have been read.
+    pub(crate) fn finish(&mut self, at: Reference<'a>, value: &Value) -> Result<(), Refused> {
+        let size = Size::of(value);
+        self.budget.charge(size, at)?;
+        self.values.insert(at.name, Some(Saved { value: value.clone(), size }));
+        Ok(())
+    }
+
+    /// Expands an earlier value only if it still fits at this position.
+    pub(crate) fn expand(&mut self, at: Reference<'a>, depth: usize) -> Result<Value, Refused> {
+        let saved = match self.values.get(at.name) {
+            Some(Some(saved)) => saved,
+            Some(None) => return Err(at.error("alias refers to an unfinished anchor")),
+            None => return Err(at.error("alias has no preceding anchor")),
+        };
+        if depth + saved.size.depth > MAX_DEPTH {
+            return Err(at.error("collection nesting limit exceeded"));
+        }
+        self.budget.charge(saved.size, at)?;
+        Ok(saved.value.clone())
+    }
+}

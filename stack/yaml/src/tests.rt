@@ -185,12 +185,85 @@ fn duplicate_keys_and_ambiguous_types_are_refused() {
 }
 
 #[test]
-fn aliases_never_expand_and_explicit_tags_are_refused() {
-    for input in ["*not_defined", "[x, *a]", "a: &a [x, x]\nb: &b [*a, *a]\nc: [*b, *b]\n", "{&a key: value}"] {
-        assert_eq!(parse(input).unwrap_err().why, "anchors and aliases are not supported");
+fn anchor_and_alias_mapping_keys_and_explicit_tags_are_refused() {
+    for input in ["{&a key: value}", "{*a: value}"] {
+        assert_eq!(parse(input).unwrap_err().why, "anchor and alias mapping keys are not supported");
     }
     assert_eq!(parse("!!str 42").unwrap_err().why, "explicit tags are not supported");
     assert_eq!(parse("'&not-an-anchor'"), Ok(text("&not-an-anchor")));
+    assert_eq!(parse("\"*literal\""), Ok(text("*literal")));
+}
+
+#[test]
+fn aliases_copy_completed_values_in_block_and_flow_collections() {
+    let source = "defaults: &defaults\n  size: 12\n  options: [&color blue, *color]\ncopy: *defaults\ncolor: *color\n";
+    let defaults = object(vec![("size", Value::Integer(12)), ("options", Value::Sequence(vec![text("blue"), text("blue")]))]);
+    let result = object(vec![("defaults", defaults.clone()), ("copy", defaults), ("color", text("blue"))]);
+    let actual = parse(source).unwrap();
+    assert_eq!(actual, result);
+    assert_eq!(parse(&emit(&actual).unwrap()), Ok(result));
+    for (source, expanded) in [
+        ("values: [&a {name: Ada}, *a, &empty, *empty]", "values: [{name: Ada}, {name: Ada}, null, null]"),
+        ("- &a\n  key: value\n- *a", "- key: value\n- key: value"),
+        ("a: &a |\n  text\nb: *a", "a: |\n  text\nb: \"text\\n\""),
+        ("a: &é 5\nb: *é", "a: 5\nb: 5"),
+        ("a: &a [1]\nb: &b [*a, *a]\nc: *b", "a: [1]\nb: [[1], [1]]\nc: [[1], [1]]"),
+        ("&root\nanswer: 42", "answer: 42"),
+        ("a: &empty # absence\nb: *empty", "a: null\nb: null"),
+    ] {
+        assert_eq!(parse(source).unwrap(), parse(expanded).unwrap(), "{source:?}");
+    }
+}
+
+#[test]
+fn only_earlier_completed_unique_anchors_can_be_used() {
+    for (input, line, column, why) in [
+        ("*missing", 1, 1, "alias has no preceding anchor"),
+        ("[*later, &later blue]", 1, 2, "alias has no preceding anchor"),
+        ("a: &a [*a]", 1, 8, "alias refers to an unfinished anchor"),
+        ("a: &a 1\nb: &a 2", 2, 4, "duplicate anchor name"),
+        ("[*]", 1, 2, "missing anchor or alias name"),
+        ("[&]", 1, 2, "missing anchor or alias name"),
+        ("a: &a[1]", 1, 6, "expected separation after anchor name"),
+        ("a: &a 1\nb: &b *a", 2, 7, "anchor must mark a node, not an anchor or alias"),
+        ("a: &a !tag value", 1, 7, "explicit tags are not supported"),
+        ("a: &é 1\nb: *é\u{feff}", 2, 7, "unexpected byte order mark"),
+    ] {
+        assert_eq!(parse(input), Err(Refused { line, column, why }), "{input:?}");
+    }
+}
+
+#[test]
+fn alias_depth_counts_the_surrounding_collections() {
+    let nesting = MAX_DEPTH - 2;
+    let definition = format!("a: &a {}null{}\n", "[".repeat(nesting), "]".repeat(nesting));
+    assert!(parse(&format!("{definition}b: [*a]")).is_ok());
+    assert_eq!(parse(&format!("{definition}b: [[*a]]")), Err(Refused {
+        line: 2, column: 6, why: "collection nesting limit exceeded",
+    }));
+}
+
+#[test]
+fn every_saved_anchor_and_alias_copy_spend_the_node_budget() {
+    let items = "null,".repeat(255);
+    let at_limit = format!("a: &a [{items}]\nb: [*a{}]", ",*a".repeat(254));
+    assert!(parse(&at_limit).is_ok());
+    assert_eq!(parse(&format!("{at_limit}\nc: &empty []")).unwrap_err().why, "anchor and alias copy limit exceeded");
+    assert_eq!(parse(&format!("{at_limit}\nc: *a")).unwrap_err().why, "anchor and alias copy limit exceeded");
+}
+
+#[test]
+fn copy_budget_counts_string_and_mapping_key_bytes_before_expansion() {
+    let key = "a".repeat(512);
+    let value = "b".repeat(512);
+    let at_limit = format!("a: &a {{{key}: {value}}}\nb: [*a{}]", ",*a".repeat(1022));
+    assert!(parse(&at_limit).is_ok());
+    assert_eq!(parse(&format!("{at_limit}\nc: &one x")), Err(Refused {
+        line: 3, column: 4, why: "anchor and alias copy limit exceeded",
+    }));
+    assert_eq!(parse(&format!("{at_limit}\nc: *a")), Err(Refused {
+        line: 3, column: 4, why: "anchor and alias copy limit exceeded",
+    }));
 }
 
 #[test]
@@ -373,7 +446,7 @@ fn bad_block_headers_and_indentation_report_the_actual_byte() {
     ] {
         assert_eq!(parse(source), Err(Refused { line, column, why }), "{source:?}");
     }
-    for source in ["{x: |}", "[>]", "{|: x}", "x: &alias |\n  text", "x: !!str >\n  text"] {
+    for source in ["{x: |}", "[>]", "{|: x}", "x: !!str >\n  text"] {
         assert!(parse(source).is_err(), "{source:?}");
     }
 }
