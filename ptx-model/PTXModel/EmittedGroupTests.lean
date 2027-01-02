@@ -2,6 +2,9 @@
 -- SPDX-License-Identifier: Apache-2.0
 module
 
+import PTXModel.EmittedBlockSums
+meta import PTXModel.EmittedBlockSums
+
 import PTXModel.EmittedGroup
 meta import PTXModel.EmittedGroup
 
@@ -202,7 +205,7 @@ private def reduce (text entry : String) (nothing : UInt32) (join : UInt32 → U
   | 0, _ => throw "too many launches"
   | launches + 1, values => do
     let threads := 2 ^ k
-    let blocks := max 1 ((values.size + threads - 1) / threads)
+    let blocks := reductionBlocks threads values.size
     let result ← run text entry
       { blocks, threads, shared := 4 * threads, turn := turn.1, backwards := turn.2
         args := #[.u64 4096, .u64 65536, .u32 (UInt32.ofNat values.size)]
@@ -210,7 +213,8 @@ private def reduce (text entry : String) (nothing : UInt32) (join : UInt32 → U
     let full := values ++ Array.replicate (blocks * threads - values.size) nothing
     let expected := (Array.range blocks).map fun b => halve join k (full.extract (b * threads) ((b + 1) * threads))
     unless result.buffers == #[values, expected] do throw "a wrong result"
-    if blocks == 1 then return expected[0]! else reduce text entry nothing join k turn launches expected
+    let next := result.buffers[1]!
+    if blocks == 1 then return next[0]! else reduce text entry nothing join k turn launches next
 
 private def gives (result : Except String UInt32) (bits : UInt32) : Bool :=
   match result with

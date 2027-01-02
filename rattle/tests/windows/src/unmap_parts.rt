@@ -1,0 +1,129 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A mapping may be unmapped in parts, in any order, and what is left stays usable (`unmap` in `routines.rt`). Windows'
+// `MEM_RELEASE` frees a whole reservation, so a runtime that uses it for the head loses the rest, and this program
+// ends with an access violation. After each part, new mappings are made and written, which could take the place of
+// pages that were freed too soon.
+use core::operations::{map_pages, unmap_pages};
+use std::thread;
+
+const PAGE: usize = 4096;
+
+/// The head, the middle and the tail, as first page and page after the last.
+const PARTS: [(usize, usize); 3] = [(0, 20), (20, 41), (41, 64)];
+
+const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+
+fn value(at: usize, mark: usize) -> u8 {
+    ((at / PAGE * 7 + at % 251 + mark) % 256) as u8
+}
+
+unsafe fn fill(start: *mut u8, from: usize, to: usize, mark: usize) {
+    for at in from..to {
+        *start.add(at) = value(at, mark);
+    }
+}
+
+unsafe fn holds(start: *mut u8, from: usize, to: usize, mark: usize) -> bool {
+    for at in from..to {
+        if *start.add(at) != value(at, mark) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Where the part starts, and where it ends in a mapping of `size` bytes.
+fn bounds(part: usize, size: usize) -> (usize, usize) {
+    let (first, last) = PARTS[part];
+    let end = last * PAGE;
+    (first * PAGE, if end < size { end } else { size })
+}
+
+/// Unmaps the three parts of a mapping of `size` bytes in this order. 0 if all is well, else the check that failed.
+unsafe fn in_order(order: [usize; 3], size: usize) -> u8 {
+    let start = map_pages(size);
+    if start.is_null() {
+        return 1;
+    }
+    let mut mark = 1;
+    fill(start, 0, size, mark);
+    let mut others = Vec::new();
+    for done in 0..3 {
+        let (from, to) = bounds(order[done], size);
+        unmap_pages(start.add(from), to - from);
+        for _ in 0..4 {
+            let other = map_pages(to - from);
+            if other.is_null() {
+                return 2;
+            }
+            fill(other, 0, to - from, 99);
+            others.push((other, to - from));
+        }
+        // What is left has its bytes, and takes new ones.
+        for left in done + 1..3 {
+            let (from, to) = bounds(order[left], size);
+            if !holds(start, from, to, mark) {
+                return 3;
+            }
+            fill(start, from, to, mark + 1);
+        }
+        mark += 1;
+    }
+    for (other, bytes) in others {
+        if !holds(other, 0, bytes, 99) {
+            return 4;
+        }
+        unmap_pages(other, bytes);
+    }
+    0
+}
+
+/// Two threads unmap the head and the tail at the same time, while this one uses the middle.
+unsafe fn at_once(size: usize) -> u8 {
+    let start = map_pages(size);
+    if start.is_null() {
+        return 5;
+    }
+    fill(start, 0, size, 5);
+    let address = start as usize;
+    let mut handles = Vec::new();
+    for part in [0, 2] {
+        handles.push(thread::spawn(move || {
+            let (from, to) = bounds(part, size);
+            unsafe { unmap_pages((address + from) as *mut u8, to - from) };
+        }));
+    }
+    let (from, to) = bounds(1, size);
+    let before = holds(start, from, to, 5);
+    fill(start, from, to, 6);
+    for handle in handles {
+        handle.join();
+    }
+    if !before || !holds(start, from, to, 6) {
+        return 6;
+    }
+    unmap_pages(start.add(from), to - from);
+    0
+}
+
+fn main() -> u8 {
+    // The second size ends inside a page, and so does its last part.
+    for size in [64 * PAGE, 63 * PAGE + 100] {
+        for order in ORDERS {
+            let failed = unsafe { in_order(order, size) };
+            if failed != 0 {
+                return failed;
+            }
+        }
+        for _ in 0..50 {
+            let failed = unsafe { at_once(size) };
+            if failed != 0 {
+                return failed;
+            }
+        }
+    }
+    println!("unmap_parts ok");
+    0
+}

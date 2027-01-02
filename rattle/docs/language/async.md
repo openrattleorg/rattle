@@ -100,7 +100,7 @@ A future that is moved into an `await` is dropped as soon as it is ready. A temp
 ## Futures and threads
 
 r[async.send]
-A future is `Send` if its arguments, or what its block captured, are, and all that it holds across an `await`: ``error: this holds a value from `holds`, but `Rc<i32>` doesn't implement `Send` ``.
+A future is `Send` if its arguments, or what its block captured, are, and all that it holds across an `await`: ``error: this holds a value from `holds`, but `Rc<i32, Global>` doesn't implement `Send` ``.
 
 r[async.send-borrowed]
 A variable that was borrowed counts to the end of its block, even after a `drop(guard)`. The guard in `if let Some(last) = total.lock().unwrap().pop()` counts in the whole body, and the one in `wait(total.lock().unwrap().len()).await` during the `await`. An inner block, or a `let` above, cures that.

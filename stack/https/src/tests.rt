@@ -60,10 +60,7 @@ fn pki() -> Option<Pki> {
     let count = COUNT.fetch_add(1, Ordering::SeqCst);
     let random = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), count);
     let dir = std::env::temp_dir().join(format!("https-test-{}-{random:016x}", std::process::id()));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
     let pki = Pki { chain: dir.join("chain.pem"), key: dir.join("key.pem"), ca: dir.join("ca.pem"), dir };
     std::fs::write(pki.dir.join("ext.cnf"), "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n").unwrap();
     let d = &pki.dir;
@@ -440,7 +437,7 @@ fn check_interrupted_handshake_read(tls: &Tls) {
     let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (socket, _) = listener.accept().unwrap();
     let connection = ServerConnection::new(Arc::clone(&tls.config), Box::new(SystemRandom));
-    let mut stream = TlsStream { socket: Arc::new(socket), connection, unread: Vec::new(), unsent: Vec::new(), early: Vec::new(), eof: false, http2: false };
+    let mut stream = TlsStream { socket: Arc::new(socket), connection, unread: Vec::new(), unsent: Vec::new(), early: Vec::new(), eof: false, http2: false, abandoned: false, timeout_ends_writing: std::env::consts::OS == "windows", stalled: false };
     let mut waits = Vec::new();
     stream.fill_with(Some(Instant::now() + LIMIT), |socket, buf| {
         waits.push(socket.read_timeout()?.expect("each attempt has a timeout"));
@@ -1138,4 +1135,276 @@ fn the_last_answer_over_tls_arrives_whole_with_its_close_notify_while_the_client
         assert!(out.contains("closed") && !out.contains("errno"), "{alpn}: {out}");
     }
     assert_eq!(running.stop(), Report { cut_off: 0, woken: true });
+}
+
+/// A relay as `relay` is, except that each record of the client after its `Finished` goes through a byte at a time,
+/// with `pause` before each byte.
+fn relay_dribbling(target: SocketAddr, pause: Duration) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let thread = std::thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        let mut server = TcpStream::connect(target).unwrap();
+        let (mut from_server, mut to_client) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+        let back = std::thread::spawn(move || {
+            let _ = io::copy(&mut from_server, &mut to_client);
+            let _ = to_client.shutdown(std::net::Shutdown::Write);
+        });
+        // (the first record under the keys is the client's `Finished`: it goes through whole, so that the handshake is done)
+        let mut finished = false;
+        'records: loop {
+            let mut header = [0u8; 5];
+            if client.read_exact(&mut header).is_err() {
+                break;
+            }
+            let mut body = vec![0u8; u16::from_be_bytes([header[3], header[4]]) as usize];
+            if client.read_exact(&mut body).is_err() {
+                break;
+            }
+            let mut record = header.to_vec();
+            record.extend(body);
+            let dribble = header[0] == 23 && finished;
+            finished |= header[0] == 23;
+            if !dribble {
+                if server.write_all(&record).is_err() {
+                    break;
+                }
+                continue;
+            }
+            for byte in record {
+                std::thread::sleep(pause);
+                if server.write_all(&[byte]).is_err() {
+                    break 'records;
+                }
+            }
+        }
+        let _ = server.shutdown(std::net::Shutdown::Write);
+        let _ = back.join();
+    });
+    (address, thread)
+}
+
+/// `openssl s_client` that sends each of `pieces` as a record of its own, `gap` apart, and then ends its input.
+fn send_pieces(pki: &Pki, port: u16, pieces: &[&'static str], gap: Duration) -> (Child, JoinHandle<()>) {
+    let mut client = Command::new("openssl")
+        .args(["s_client", "-quiet", "-ign_eof", "-connect", &format!("127.0.0.1:{port}"), "-CAfile"])
+        .arg(&pki.ca)
+        .args(["-servername", "localhost"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = client.stdin.take().unwrap();
+    let pieces = pieces.to_vec();
+    let sender = std::thread::spawn(move || {
+        for (at, piece) in pieces.iter().enumerate() {
+            if at > 0 {
+                std::thread::sleep(gap);
+            }
+            if stdin.write_all(piece.as_bytes()).and_then(|()| stdin.flush()).is_err() {
+                return;
+            }
+        }
+        // (held open until the test is over)
+        std::thread::sleep(LIMIT);
+    });
+    (client, sender)
+}
+
+/// A server that makes one `TlsStream` of the first connection, and gives it to `then` with its socket.
+fn serving<T: Send + 'static>(pki: &Pki, then: impl FnOnce(TlsStream, Arc<TcpStream>) -> T + Send + 'static) -> (u16, JoinHandle<T>) {
+    let tls = Tls::from_pem_files(&pki.chain, &pki.key).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let thread = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let socket = Arc::new(socket);
+        let stream = tls.accept(&socket, Instant::now() + LIMIT).unwrap();
+        then(stream, socket)
+    });
+    (port, thread)
+}
+
+#[test]
+fn a_record_sent_a_byte_at_a_time_is_cut_at_the_deadline_of_the_read_and_loses_nothing() {
+    let Some(pki) = pki() else { return };
+    // 6 bytes of data, and the 17 that a record has besides: 23 bytes, 100 ms each, 2.3 s in all
+    let (port, thread) = serving(&pki, |mut stream, socket| {
+        // what the server does before each read of a request: the time that is left, as the socket's timeout
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let mut buf = [0u8; 100];
+        let error = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break ErrorKind::TimedOut.into();
+            }
+            socket.set_read_timeout(Some(left)).unwrap();
+            match stream.read(&mut buf) {
+                Ok(n) => panic!("read {n} bytes before the record was whole"),
+                Err(e) => break e,
+            }
+        };
+        let cut_after = deadline.elapsed();
+        let kind = io::Error::kind(&error);
+        // the half record is kept: with no deadline the data comes whole
+        socket.set_read_timeout(None).unwrap();
+        let n = stream.read(&mut buf).unwrap();
+        (kind, cut_after, buf[..n].to_vec())
+    });
+    let (through, relayed) = relay_dribbling(SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(100));
+    let begun = Instant::now();
+    let (mut client, sender) = send_pieces(&pki, through.port(), &["hello\n"], Duration::ZERO);
+    let (kind, late, data) = thread.join().unwrap();
+    assert!(matches!(kind, ErrorKind::TimedOut | ErrorKind::WouldBlock), "{kind:?}");
+    // (the deadline has passed by `late`, which is how long after it the read returned: well before the record was whole)
+    assert!(late < Duration::from_millis(600), "the read went on for {late:?} past its deadline");
+    assert_eq!(data, b"hello\n");
+    assert!(begun.elapsed() < Duration::from_secs(20));
+    client.kill().unwrap();
+    let _ = client.wait();
+    drop(sender);
+    let _ = relayed.join();
+}
+
+#[test]
+fn a_request_in_pieces_that_come_in_time_is_read_whole_and_the_sockets_timeout_is_kept() {
+    let Some(pki) = pki() else { return };
+    // each read is given 2 s; a record takes 0.35 s to come in, and the pieces are 0.7 s apart: the whole takes longer
+    // than a read is given, and each read is in time
+    let (port, thread) = serving(&pki, |mut stream, socket| {
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut data, mut buf, mut timeouts) = (Vec::new(), [0u8; 100], 0);
+        while data.len() < 19 {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => timeouts += 1,
+                Err(e) => panic!("{e}"),
+            }
+            // the timeout of the socket is the one that was set, not what a read left of it
+            let kept = socket.read_timeout().unwrap().expect("a timeout");
+            assert!(kept >= Duration::from_millis(1990), "the timeout is {kept:?}");
+        }
+        (data, timeouts)
+    });
+    let (through, relayed) = relay_dribbling(SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(15));
+    let (mut client, sender) = send_pieces(&pki, through.port(), &["one\n", "two\n", "three\n", "four\n"], Duration::from_millis(700));
+    let (data, timeouts) = thread.join().unwrap();
+    assert_eq!(data, b"one\ntwo\nthree\nfour\n");
+    assert_eq!(timeouts, 0, "a client that is within its time was cut");
+    client.kill().unwrap();
+    let _ = client.wait();
+    drop(sender);
+    let _ = relayed.join();
+}
+
+#[test]
+fn a_request_that_comes_in_pieces_in_time_is_answered_over_http_1_1_and_http_2() {
+    let Some(pki) = pki() else { return };
+    if !installed("curl") {
+        return;
+    }
+    let running = up(&pki);
+    // the request goes through at 15 ms a byte, about a second and a half in all, with 10 s allowed
+    let (through, relayed) = relay_dribbling(running.address, Duration::from_millis(15));
+    let port = through.port();
+    let (ok, body) = curl(&pki, port, &[&format!("https://localhost:{port}/hi")]);
+    assert!(ok, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, b"hi");
+    relayed.join().unwrap();
+    if curl_has_http2() {
+        let (through, relayed) = relay_dribbling(running.address, Duration::from_millis(10));
+        let port = through.port();
+        let (ok, body) = curl_as(&pki, port, "--http2", &[&format!("https://localhost:{port}/hi")]);
+        assert!(ok, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body, b"hi");
+        relayed.join().unwrap();
+    }
+    assert_eq!(running.stop(), Report { cut_off: 0, woken: true });
+}
+
+/// A socket that takes `part` bytes every 20 ms, and everything once `patience` is over, so that a test ends also
+/// where nothing else ends the write.
+fn slow_socket(part: usize, patience: Duration) -> impl FnMut(&TcpStream, &[u8]) -> io::Result<usize> {
+    let begun = Instant::now();
+    move |_, bytes| {
+        std::thread::sleep(Duration::from_millis(20));
+        Ok(if begun.elapsed() < patience { bytes.len().min(part) } else { bytes.len() })
+    }
+}
+
+#[test]
+fn a_write_and_a_flush_wait_no_longer_in_all_than_the_sockets_write_timeout() {
+    let Some(pki) = pki() else { return };
+    let (port, thread) = serving(&pki, |mut stream, socket| {
+        socket.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
+        // a byte at a time: each write of the socket is in time, and the whole never ends
+        let mut slow = slow_socket(1, Duration::from_secs(20));
+        let begun = Instant::now();
+        let taken = stream.write_with(&[7; 1 << 16], &mut slow).unwrap();
+        let written = begun.elapsed();
+        let error = stream.flush_with(&mut slow).unwrap_err();
+        let flushed = begun.elapsed() - written;
+        (taken, written, error.kind(), flushed, socket.write_timeout().unwrap())
+    });
+    let (mut client, sender) = send_pieces(&pki, port, &["x"], Duration::ZERO);
+    let (taken, written, kind, flushed, timeout) = thread.join().unwrap();
+    assert_eq!(taken, 1 << 16);
+    assert!(written < Duration::from_secs(5), "one write went on for {written:?}");
+    assert_eq!(kind, ErrorKind::TimedOut);
+    assert!(flushed < Duration::from_secs(5), "one flush went on for {flushed:?}");
+    assert!(timeout.expect("a timeout") >= Duration::from_millis(290), "the timeout is {timeout:?}");
+    client.kill().unwrap();
+    let _ = client.wait();
+    drop(sender);
+}
+
+#[test]
+fn a_slow_client_that_takes_each_piece_in_time_is_not_cut_however_long_the_stream() {
+    let Some(pki) = pki() else { return };
+    let (port, thread) = serving(&pki, |mut stream, socket| {
+        socket.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+        // 4 KiB every 20 ms: a piece of 64 KiB takes a third of the timeout, the eight of them several times it
+        let mut slow = slow_socket(4096, Duration::from_secs(60));
+        let begun = Instant::now();
+        for _ in 0..8 {
+            let mut rest: &[u8] = &[7; 1 << 16];
+            while !rest.is_empty() {
+                rest = &rest[stream.write_with(rest, &mut slow).unwrap()..];
+            }
+            stream.flush_with(&mut slow).unwrap();
+        }
+        begun.elapsed()
+    });
+    let (mut client, sender) = send_pieces(&pki, port, &["x"], Duration::ZERO);
+    let took = thread.join().unwrap();
+    assert!(took > Duration::from_secs(2), "{took:?}");
+    client.kill().unwrap();
+    let _ = client.wait();
+    drop(sender);
+}
+
+#[test]
+fn nothing_is_sent_again_after_a_timeout_that_ends_the_writing() {
+    let Some(pki) = pki() else { return };
+    let (port, thread) = serving(&pki, |mut stream, _| {
+        stream.timeout_ends_writing = true;
+        let mut calls = 0;
+        // as Windows may: the send goes out, and the call says that it timed out
+        let mut late = |mut socket: &TcpStream, bytes: &[u8]| {
+            calls += 1;
+            io::Write::write_all(&mut socket, bytes)?;
+            Err::<usize, io::Error>(ErrorKind::TimedOut.into())
+        };
+        let taken = stream.write_with(b"first", &mut late).unwrap();
+        let flushed = stream.flush_with(&mut late).unwrap_err().kind();
+        let again = stream.write_with(b"second", &mut late).unwrap_err().kind();
+        (taken, flushed, again, calls)
+    });
+    let (mut client, sender) = send_pieces(&pki, port, &["x"], Duration::ZERO);
+    assert_eq!(thread.join().unwrap(), (5, ErrorKind::TimedOut, ErrorKind::TimedOut, 1));
+    client.kill().unwrap();
+    let _ = client.wait();
+    drop(sender);
 }

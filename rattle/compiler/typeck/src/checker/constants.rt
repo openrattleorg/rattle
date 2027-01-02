@@ -355,7 +355,7 @@ impl Checker<'_> {
     }
 
     /// A closure may depend on the parameters of the function around it, though its type doesn't show them.
-    fn is_generic_by_closure(&mut self, expr: Expr) -> bool
+    pub(super) fn is_generic_by_closure(&mut self, expr: Expr) -> bool
         requires { HasExpr self.old.cx expr }
         ensures { self.new.cx ≡ self.old.cx }
     {
@@ -366,6 +366,17 @@ impl Checker<'_> {
             self.has_generic_closure = Some(self.find_generic_closure());
         }
         self.has_generic_closure == Some(true)
+    }
+
+    /// Anything else gives the same value whatever size its types have, as `None` does.
+    pub(super) fn may_ask_a_size(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        match self.cx.kind(expr) {
+            ExprKind::Call(callee, _) => !is_constructor(&self.cx, callee),
+            ExprKind::Const(..) | ExprKind::Function(..) | ExprKind::Table(_) => true,
+            _ => false,
+        }
     }
 
     fn involves_closure(&self, expr: Expr) -> bool
@@ -391,6 +402,16 @@ impl Checker<'_> {
             if is_in_any(self.cx.span(expr), &closures)
                 && !self.points_to_closure(expr)
                 && self.is_generic(expr, &mut searched)
+            {
+                return true;
+            }
+        }
+
+        // One that is never assigned has a place in a future, though no expression has its type.
+        for index in 0..self.cx.variables().len() {
+            if let Some(&declared) = self.cx.variables().get(index)
+                && is_in_any(declared.name(), &closures)
+                && self.has_parameter(&[declared.ty], &mut searched)
             {
                 return true;
             }

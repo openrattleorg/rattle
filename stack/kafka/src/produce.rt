@@ -1,0 +1,103 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::Error;
+use crate::messages::{ErrorCode, Request, Topic, read_topic, write_topic};
+use crate::wire::{Reader, Writer};
+
+/// Record batch bytes for a destination partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProducePartition {
+    pub partition: i32,
+    /// Concatenated encoded record batches.
+    pub records: Option<Vec<u8>>,
+}
+
+/// An append request with an acknowledgment level and timeout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProduceRequest {
+    pub acks: i16,
+    pub timeout_ms: i32,
+    pub topics: Vec<Topic<ProducePartition>>,
+}
+
+/// A broker diagnostic for an entry that could not be appended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProduceRecordError {
+    pub batch_index: i32,
+    pub message: Option<String>,
+}
+
+/// The append result and diagnostics for one partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProducePartitionResponse {
+    pub partition: i32,
+    pub error: ErrorCode,
+    pub base_offset: i64,
+    pub log_append_time_ms: i64,
+    pub log_start_offset: i64,
+    pub record_errors: Vec<ProduceRecordError>,
+    pub error_message: Option<String>,
+}
+
+/// Append results by topic and the broker throttle time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProduceResponse {
+    pub topics: Vec<Topic<ProducePartitionResponse>>,
+    pub throttle_ms: i32,
+}
+
+impl Request for ProduceRequest {
+    const API_KEY: i16 = 0;
+    const VERSION: i16 = 9;
+    type Response = ProduceResponse;
+
+    fn write_body(&self, writer: &mut Writer) -> Result<(), Error> {
+        writer.nullable_string(None)?; // Transactional id.
+        writer.i16(self.acks);
+        writer.i32(self.timeout_ms);
+        writer.array(&self.topics, |out: &mut Writer, topic: &Topic<ProducePartition>| {
+            write_topic(out, topic, write_partition)
+        })?;
+        writer.no_tags();
+        Ok(())
+    }
+
+    fn read_body(reader: &mut Reader<'_>) -> Result<ProduceResponse, Error> {
+        let topics = reader.array(3, |input: &mut Reader<'_>| read_topic(input, 33, read_partition))?;
+        let throttle_ms = reader.i32()?;
+        reader.skip_tags()?;
+        Ok(ProduceResponse { topics, throttle_ms })
+    }
+}
+
+/// Write a destination partition and its nullable batch bytes.
+fn write_partition(writer: &mut Writer, value: &ProducePartition) -> Result<(), Error> {
+    writer.i32(value.partition);
+    writer.nullable_bytes(value.records.as_deref())?;
+    writer.no_tags();
+    Ok(())
+}
+
+/// Read the offsets, timestamps and diagnostics for one append.
+fn read_partition(reader: &mut Reader<'_>) -> Result<ProducePartitionResponse, Error> {
+    let partition = reader.i32()?;
+    let error = ErrorCode(reader.i16()?);
+    let base_offset = reader.i64()?;
+    let log_append_time_ms = reader.i64()?;
+    let log_start_offset = reader.i64()?;
+    let record_errors = reader.array(6, read_record_error)?;
+    let error_message = reader.nullable_string()?.map(|message: &str| message.to_owned());
+    reader.skip_tags()?;
+    Ok(ProducePartitionResponse {
+        partition, error, base_offset, log_append_time_ms, log_start_offset, record_errors, error_message,
+    })
+}
+
+/// Read a diagnostic and its batch index.
+fn read_record_error(reader: &mut Reader<'_>) -> Result<ProduceRecordError, Error> {
+    let batch_index = reader.i32()?;
+    let message = reader.nullable_string()?.map(|text: &str| text.to_owned());
+    reader.skip_tags()?;
+    Ok(ProduceRecordError { batch_index, message })
+}

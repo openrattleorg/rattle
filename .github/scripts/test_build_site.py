@@ -44,6 +44,15 @@ class BuildSite(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertRegex((self.top / "out/sitemap.xml").read_text(), r"<lastmod>\d{4}-\d\d-\d\d</lastmod>")
 
+    def test_the_home_page_of_every_language_gets_the_tables(self):
+        for name, text in (("es", "<!-- support:start -->\n<!-- support:end -->\n"), ("learn", "no table\n")):
+            (self.repo / "site" / name).mkdir()
+            (self.repo / "site" / name / "index.html").write_text(text)
+        (self.run_dir / "support_matrix.py").write_text("import sys\nprint(*sys.argv[1:])\n")
+        said = self.build().stdout.split(" --source")[0].split()
+        out = self.top / "out"
+        self.assertEqual([Path(p).resolve() for p in said[1:]], [out / "index.html", out / "es/index.html"])
+
     def test_a_link_in_the_site_is_refused(self):
         (self.repo / "site/notes.txt").symlink_to("/etc/hosts")
         out = self.build()

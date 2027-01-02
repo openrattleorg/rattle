@@ -1,0 +1,44 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.der.specs use Reads, Refused, Valid, encode, size
+from Rattle.der.types use der-Tlv as Tlv, error-Error as Error
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use drop, length, take_left
+from std.List use List, append_assoc, ◌++◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- Equal tags and contents give equal consumed bytes, even in different buffers.
+pub unique : (xs ys : List ℕ) (i j k l tag : ℕ) (body raw raw' : List ℕ)
+    → Reads xs i j tag body raw → Reads ys k l tag body raw' → raw ≡ raw'
+unique _ _ _ _ _ _ _ _ _ _ a b = a.1 ∙ sym b.1
+
+-- The initial octet determines how many more digits to compare.
+one-size : (m n : ℕ) (xs ys : List ℕ) → m < 4294967296 → n < 4294967296
+    → size m ++ xs ≡ size n ++ ys → (m ≡ n) × (xs ≡ ys)
+one-size m n xs ys small small' eq = grind_qf
+
+one-prefix : (t u : ℕ) (a b xs ys : List ℕ) → Valid t a → Valid u b
+    → encode t a ++ xs ≡ encode u b ++ ys → (t ≡ u) × (a ≡ b)
+one-prefix t u a b xs ys va vb same =
+    let eq : (size (length a) ++ a) ++ xs ≡ (size (length b) ++ b) ++ ys = cc only (same) in
+    let p = one-size (length a) (length b) (a ++ xs) (b ++ ys) va.2 vb.2
+        (sym (append_assoc (size (length a)) a xs) ∙ eq ∙ append_assoc (size (length b)) b ys) in
+    (cc only (same), cc only (p.0, p.1, take_left a xs, take_left b ys))
+
+-- Apply the two clauses of read to an arbitrary valid prefix, with any suffix.
+pub accepts : (input : List ℕ) (i j : ℕ) (r : Result Tlv Error)
+    → ((x : Tlv) → r ≡ Ok x → Reads input i j x.tag x.content.now x.raw.now)
+    → ((e : Error) → r ≡ Err e → Refused (drop i input))
+    → (t : ℕ) (body more : List ℕ) → Valid t body → drop i input ≡ encode t body ++ more
+    → (x : Tlv) × (r ≡ Ok x) × (x.tag ≡ t) × (x.content.now ≡ body)
+      × (x.raw.now ≡ encode t body) × (j ≡ i + length (encode t body))
+accepts input i j (Err e) _ refused t body more valid starts =
+    absurd (refused e refl t body more valid starts)
+accepts input i j (Ok x) sound _ t body more valid starts =
+    let read = sound x refl in
+    let p = one-prefix x.tag t x.content.now body (drop j input) more read.0 valid
+        (cc only (read.1, read.2, starts)) in
+    let raw : x.raw.now ≡ encode t body = cc only (read.1, p.0, p.1) in
+    (x, refl, p.0, p.1, raw, cc only (read.3, raw))

@@ -637,6 +637,9 @@ impl<'a> Frame<'a> {
         self.finish_body(evaluator)
     }
 
+    /// Reads the return operand, rejects it if it does not match the frame's
+    /// declared result type, leaves every active scope, and returns the value
+    /// to the caller.
     fn return_value<level l>(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -695,6 +698,8 @@ impl<'a> Frame<'a> {
         stack::run(self, Label(label))
     }
 
+    /// Enters the next unsearched body to look for the target label. If none
+    /// remain, continues searching with the next statement of the current body.
     fn search_next<level l>(&mut self, mut untried: Untried<'a>) -> SkipStep<'a>
         logic l
         ensures { (SearchesNext {l}) self.old untried self.new result }
@@ -708,6 +713,7 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// Returns this frame's name, used to identify it in traces and diagnostics.
     pub(crate) fn name(&self) -> &'a str {
         self.name
     }
@@ -717,12 +723,15 @@ impl<'a> Frame<'a> {
         self.scopes.iter().map(|scope| scope.position).collect()
     }
 
+    /// Returns the statement currently being executed in this frame, or `None`
+    /// when execution is at a body boundary.
     pub(crate) fn statement(&self) -> Option<Statement<'a>> {
         let scope = self.scopes.last()?;
         scope.body.clone().nth(scope.position.checked_sub(1)?)
     }
 }
 
+/// Numeric identifier of a `Statement::Label` target used when resuming a frame.
 #[derive(Clone, Copy)]
 struct Label(u128);
 
@@ -762,6 +771,9 @@ impl<'a, level l> Machine<l, Label> for Frame<'a> {
     }
 }
 
+/// Returns the child bodies of a statement that may contain a resumable label,
+/// in the order they should be searched. Statements with no such bodies yield
+/// an empty list.
 fn resumable_bodies<level l>(statement: Statement<'_>) -> Vec<(ScopeKind, Body<'_>)>
     logic l
     ensures { (known : Known) → All (λ it. (CanBegin {l}) known it.0) result }

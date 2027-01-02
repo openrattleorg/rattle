@@ -6,11 +6,13 @@
 //! is no option; emptied and left, nothing is chosen. Focus stays on the
 //! box; the active option is announced through `aria-activedescendant`.
 
-use crate::part::{bool_text, open_text, Part};
+use crate::part::{self, bool_text, open_text, Part};
 use crate::roving::{first, last, step, Orientation};
 use crate::{Key, Reply, Target};
 use ui::element::{BuildError, Element};
 
+/// A text box for choosing from a list of options. Typing filters the
+/// list but does not choose an option.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Combobox {
     id: String,
@@ -39,10 +41,14 @@ impl Combobox {
         }
     }
 
+    /// The chosen option's zero-based index in the original options list,
+    /// or `None` if nothing is chosen. This need not be the active match.
     pub fn chosen(&self) -> Option<usize> {
         self.chosen
     }
 
+    /// The current input text, which may differ from the chosen label while
+    /// the user is editing.
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -147,18 +153,66 @@ impl Combobox {
         Reply::focus(Target::Trigger)
     }
 
+    /// Names the text field; the palette uses it to link the label.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The original index of the option active in this search, if any.
+    pub(crate) fn active(&self) -> Option<usize> {
+        self.active
+    }
+
+    /// The label and disabled state of a known option index from `matches`.
+    pub(crate) fn option(&self, at: usize) -> (&str, bool) {
+        (&self.labels[at], self.disabled[at])
+    }
+
+    /// The ID shared by the result list and the input's control relation.
+    pub(crate) fn list_id(&self) -> String {
+        part::list_id(&self.id)
+    }
+
+    /// The stable ID for an option at its original index.
+    pub(crate) fn option_id(&self, at: usize) -> String {
+        part::option_id(&self.id, at)
+    }
+
+    /// Ends the current search and forgets the choice before a new dialog opens.
+    pub(crate) fn reset(&mut self) {
+        self.chosen = None;
+        self.put_back();
+    }
+
+    /// The text input for this list, also used by the command palette.
+    pub(crate) fn input(&self, placeholder: &str, open: bool, active: Option<usize>) -> Result<Element, BuildError> {
+        let option_id = |at| self.option_id(at);
+        Part::new("input", "trigger")
+            .attr("type", "text")
+            .attr("role", "combobox")
+            .attr("id", &self.id)
+            .attr("value", &self.text)
+            .attr("placeholder", placeholder)
+            .attr("autocomplete", "off")
+            .attr("aria-autocomplete", "list")
+            .attr("aria-expanded", bool_text(open))
+            .attr("aria-controls", self.list_id())
+            .attr_if(active.is_some(), "aria-activedescendant", active.map(option_id).unwrap_or_default())
+            .attr("data-state", open_text(open))
+            .build()
+    }
+
     /// The box named `label`, its button and the list, `hidden` while
     /// closed. `nothing_found` is said, and shown, when no option matches.
     pub fn view(&self, label: &str, placeholder: &str, nothing_found: &str) -> Result<Element, BuildError> {
-        let list_id = format!("{}-list", self.id);
-        let option_id = |at: usize| format!("{}-option-{at}", self.id);
+        let list_id = self.list_id();
         let matches = self.matches();
         let open = self.is_open();
         let active = self.active.filter(|_| open);
         let options = matches.iter().map(|&at| {
             Part::new("li", "option")
                 .attr("role", "option")
-                .attr("id", option_id(at))
+                .attr("id", self.option_id(at))
                 .attr("aria-selected", bool_text(self.chosen == Some(at)))
                 .attr_if(self.disabled[at], "aria-disabled", "true")
                 .attr_if(active == Some(at), "data-state", "active")
@@ -167,21 +221,7 @@ impl Combobox {
         });
         Part::new("div", "root")
             .child(Part::new("label", "label").attr("for", &self.id).text(label).build())
-            .child(
-                Part::new("input", "trigger")
-                    .attr("type", "text")
-                    .attr("role", "combobox")
-                    .attr("id", &self.id)
-                    .attr("value", &self.text)
-                    .attr("placeholder", placeholder)
-                    .attr("autocomplete", "off")
-                    .attr("aria-autocomplete", "list")
-                    .attr("aria-expanded", bool_text(open))
-                    .attr("aria-controls", &list_id)
-                    .attr_if(active.is_some(), "aria-activedescendant", active.map(option_id).unwrap_or_default())
-                    .attr("data-state", open_text(open))
-                    .build(),
-            )
+            .child(self.input(placeholder, open, active))
             .child(
                 // Not a Tab stop: Down does the same from the box.
                 Part::new("button", "button")

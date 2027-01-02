@@ -32,6 +32,8 @@
 //! Status: plain Rust, tested on the Wycheproof vectors (see the README), not proved, no
 //! outside review.
 
+use std::sync::LazyLock;
+
 use crate::rsa::Hash;
 
 /// Why a key or a signature was refused.
@@ -252,6 +254,9 @@ struct Curve {
     g: Point,
 }
 
+/// The curve, made when it is first needed: its constants take 1,536 additions.
+static CURVE: LazyLock<Curve> = LazyLock::new(Curve::new);
+
 impl Curve {
     fn new() -> Curve {
         let p = Field::new(from_hex(P));
@@ -344,19 +349,18 @@ impl Curve {
         Point { x: x3, y: y3, z: z3 }
     }
 
-    /// `u1 * G + u2 * Q` by Shamir's trick: one pass over the bits of both scalars.
+    /// `u1 * G + u2 * Q` by Shamir's trick: one pass over both scalars, two bits of each at a time.
     fn double_scalar_mul(&self, u1: &Limbs, u2: &Limbs, q: &Point) -> Point {
-        let both = self.add(&self.g, q);
+        // `i * G + j * Q` at `i + 4 * j`.
+        let mut sums = [self.infinity(); 16];
+        for k in 1..16 {
+            sums[k] = if k < 4 { self.add(&sums[k - 1], &self.g) } else { self.add(&sums[k - 4], q) };
+        }
         let mut acc = self.infinity();
-        for bit in (0..384).rev() {
-            acc = self.double(&acc);
-            let (b1, b2) = ((u1[bit / 64] >> (bit % 64)) & 1, (u2[bit / 64] >> (bit % 64)) & 1);
-            acc = match (b1, b2) {
-                (1, 1) => self.add(&acc, &both),
-                (1, 0) => self.add(&acc, &self.g),
-                (0, 1) => self.add(&acc, q),
-                _ => acc,
-            };
+        for bit in (0..384).step_by(2).rev() {
+            acc = self.double(&self.double(&acc));
+            let (d1, d2) = ((u1[bit / 64] >> (bit % 64)) & 3, (u2[bit / 64] >> (bit % 64)) & 3);
+            acc = self.add(&acc, &sums[(d1 + 4 * d2) as usize]);
         }
         acc
     }
@@ -378,7 +382,7 @@ impl VerifyingKey {
         }
         let x = from_be(rest[..48].try_into().map_err(|_| Error::InvalidPublicKey)?);
         let y = from_be(rest[48..].try_into().map_err(|_| Error::InvalidPublicKey)?);
-        let curve = Curve::new();
+        let curve = &*CURVE;
         let p = from_hex(P);
         if !less(&x, &p) || !less(&y, &p) {
             return Err(Error::InvalidPublicKey);
@@ -392,7 +396,7 @@ impl VerifyingKey {
     /// Checks `signature`, a strict DER `ECDSA-Sig-Value`, over `message` hashed with `hash`.
     pub fn verify(&self, hash: Hash, message: &[u8], signature: &[u8]) -> Result<(), Error> {
         let (r, s) = parse_signature(signature)?;
-        let curve = Curve::new();
+        let curve = &*CURVE;
         let n = from_hex(N);
         if is_zero(&r) || is_zero(&s) || !less(&r, &n) || !less(&s, &n) {
             return Err(Error::ScalarOutOfRange);

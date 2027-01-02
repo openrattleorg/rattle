@@ -1,0 +1,111 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the model lets a crash do. A model that is too kind would make any program safe, and fails
+-- here.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDisk.Disk use
+    Bytes, Disk, File, SomeVersion, Survives, create, read, run, same, settled, sync_file,
+    sync_folder, unlink, write
+from RattleDisk.Lemmas use crash_with_all, crash_with_none
+from native.List use get_or, replicate
+from std.Bool use cond
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- One folder, where the name 1 is a file with the byte 7. The name 2 is free.
+abbrev pub start : Disk
+start = record {
+  files = λ _. settled [ 7 ];
+  folders = λ _. record { synced = λ name. cond (same [ 1 ] name) (some 0) none; later = [] };
+  next = 1;
+}
+
+-- A write with no `fsync` may be lost whole, though the call returned.
+pub a_write_may_be_lost :
+    read (crash_with_none (run start [ write 0 0 [ 8 ] ])) 0 [ 1 ] ≡ some [ 7 ]
+unfolding crash_with_none replicate
+a_write_may_be_lost = refl
+
+-- It may also stay, so the model isn't one where every write is lost.
+pub a_write_may_stay : read (crash_with_all (run start [ write 0 0 [ 8 ] ])) 0 [ 1 ] ≡ some [ 8 ]
+unfolding crash_with_all replicate
+a_write_may_stay = refl
+
+-- After an `fsync` of the file even the worst crash keeps it.
+pub a_flushed_write_stays :
+    read (crash_with_none (run start [ write 0 0 [ 8 ], sync_file 0 ])) 0 [ 1 ] ≡ some [ 8 ]
+unfolding crash_with_none replicate
+a_flushed_write_stays = refl
+
+-- An `fsync` of the folder does nothing for a file's bytes.
+pub a_folder_flushes_no_bytes :
+    read (crash_with_none (run start [ write 0 0 [ 8 ], sync_folder 0 ])) 0 [ 1 ] ≡ some [ 7 ]
+unfolding crash_with_none replicate
+a_folder_flushes_no_bytes = refl
+
+-- An `fsync` of a new file does nothing for its name.
+pub a_file_flushes_no_name :
+    read (crash_with_none (run start [ create 0 [ 2 ], write 1 0 [ 8 ], sync_file 1 ])) 0 [ 2 ]
+    ≡ none
+unfolding crash_with_none replicate
+a_file_flushes_no_name = refl
+
+pub an_unlink_may_be_lost :
+    read (crash_with_none (run start [ unlink 0 [ 1 ] ])) 0 [ 1 ] ≡ some [ 7 ]
+unfolding crash_with_none replicate
+an_unlink_may_be_lost = refl
+
+-- An append of 8 and 9 whose size stayed, with the first byte or the second one alone.
+abbrev appended : File
+appended = (run start [ write 0 1 [ 8, 9 ] ]).files 0
+
+abbrev Byte : File → Bytes → ℕ → Type 0
+Byte file left i = SomeVersion (λ version. get_or left i 0 ≡ get_or version i 0) file
+
+pub a_tear_may_end_in_zeros : Survives appended [ 7, 8, 0 ]
+unfolding replicate
+a_tear_may_end_in_zeros = record {
+  no_shorter = inr omega;
+  no_longer = inl omega;
+  bytes = λ i _. bytes i;
+}
+  where
+    bytes : (i : ℕ) → Byte appended [ 7, 8, 0 ] i
+    bytes zero = inl refl
+    bytes (suc zero) = inl refl
+    bytes (suc (suc zero)) = inr refl
+    bytes (suc (suc (suc i))) = inr refl
+
+pub a_tear_may_start_with_zeros : Survives appended [ 7, 0, 9 ]
+unfolding replicate
+a_tear_may_start_with_zeros = record {
+  no_shorter = inr omega;
+  no_longer = inl omega;
+  bytes = λ i _. bytes i;
+}
+  where
+    bytes : (i : ℕ) → Byte appended [ 7, 0, 9 ] i
+    bytes zero = inl refl
+    bytes (suc zero) = inr refl
+    bytes (suc (suc i)) = inl refl
+
+-- A later write may reach the disk and an earlier one not.
+abbrev written_twice : File
+written_twice =
+    (run start [ write 0 0 [ 8, 8 ], sync_file 0, write 0 0 [ 1 ], write 0 1 [ 2 ] ]).files 0
+
+pub writes_have_no_order : Survives written_twice [ 8, 2 ]
+unfolding replicate
+writes_have_no_order = record {
+  no_shorter = inl omega;
+  no_longer = inl omega;
+  bytes = λ i _. bytes i;
+}
+  where
+    bytes : (i : ℕ) → Byte written_twice [ 8, 2 ] i
+    bytes zero = inr (inr refl)
+    bytes (suc i) = inl refl

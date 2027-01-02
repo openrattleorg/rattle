@@ -279,6 +279,17 @@ fn malformed_requests_are_refused() {
         ":method=GET|:scheme=https|:authority=a|:path=/|host=b",
         ":method=GET|:scheme=https|:path=/|host=a|host=a",
         ":method=GET|:scheme=https|:path=/|host=",
+        // What is not a host and a port, as for HTTP/1.1 and HTTP/2.
+        ":method=GET|:scheme=https|:authority=a:1:2|:path=/",
+        ":method=GET|:scheme=https|:authority=[[|:path=/",
+        ":method=GET|:scheme=https|:authority=a,b|:path=/",
+        ":method=GET|:scheme=https|:authority=a:b|:path=/",
+        ":method=GET|:scheme=https|:path=/|host=a;b",
+        // CONNECT needs a port.
+        ":method=CONNECT|:authority=a.example",
+        ":method=CONNECT|:authority=a.example:",
+        ":method=CONNECT|:authority=:443",
+        ":method=CONNECT|:authority=[2001:db8::1]",
         // CONNECT has a host and nothing else.
         ":method=CONNECT",
         ":method=CONNECT|:authority=a:1|:path=/",

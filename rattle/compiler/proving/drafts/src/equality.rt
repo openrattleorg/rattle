@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The description and the statement of a derived comparison must agree on
+//! the compared values and on the order of the trait witnesses.
+
+use types::{FunctionRef, HeadRef, Implementation, LangItem, OwnerRef};
+
+/// The first witness binds `inner`. A second witness, when present, comes
+/// with its own local name in the condition.
+#[derive(Drop)]
+pub struct PayloadEq {
+    pub first: &'static str,
+    pub second: Option<(&'static str, &'static str)>,
+    pub condition: &'static str,
+    pub defaults: &'static str,
+}
+
+const ONE_BOUND: &str = "record { ends = λ bounds x y _ _. (bounds.0).0 (record { now = x }) (record { now = y }); panics = λ cause. cause }";
+const TWO_BOUNDS: &str = "record { ends = λ bounds. ((λ x y _ _. (bounds.0).0 (record { now = x }) (record { now = y })), (λ x y _ _. ((bounds.1).0).0 (record { now = x }) (record { now = y }))); panics = λ cause. cause }";
+
+/// Only derived PartialEq::eq on these library types has this contract.
+pub fn payload_eq(function: FunctionRef<'_>) -> Option<PayloadEq> {
+    let (OwnerRef::Impl(owner), Implementation::Derived) = (
+        function.owner(),
+        function.get().implementation(),
+    ) else {
+        return None;
+    };
+    let HeadRef::Named(ty) = owner.self_ty().head_ref() else {
+        return None;
+    };
+    if function.item().name() != "eq"
+        || owner.trait_of()?.item().lang()? != LangItem::PartialEq
+    {
+        return None;
+    }
+    // Bound has no language item. Match its defining path, including the
+    // crate, rather than its public re-export or a user's type of the same name.
+    if ty.item().path().as_str() == "core::ops::bounds::Bound" {
+        // Both variants compare T, so both defaults use the same witness.
+        return Some(PayloadEq {
+            first: "T-PartialEq",
+            second: None,
+            condition: "((x y : _) → left.now ≡ specs.bound.Included x → right.now ≡ specs.bound.Included y → inner (record { now = x }) (record { now = y })) × ((x y : _) → left.now ≡ specs.bound.Excluded x → right.now ≡ specs.bound.Excluded y → inner (record { now = x }) (record { now = y }))",
+            defaults: "record { ends = λ bounds. ((λ x y _ _. (bounds.0).0 (record { now = x }) (record { now = y })), (λ x y _ _. (bounds.0).0 (record { now = x }) (record { now = y }))); panics = λ cause. cause }",
+        });
+    }
+    match ty.item().lang()? {
+        // Compare the ends only after equal starts. RangeInclusive also compares
+        // is_exhausted, a bool whose equality needs no guarantee from T.
+        LangItem::Range | LangItem::RangeInclusive => Some(PayloadEq {
+            first: "T-PartialEq",
+            second: None,
+            condition: "inner (record { now = left.now.start }) (record { now = right.now.start }) × (T-PartialEq.eq left.now.start right.now.start ≡ true → inner (record { now = left.now.end }) (record { now = right.now.end }))",
+            defaults: "record { ends = λ bounds. ((bounds.0).0 (record { now = left.now.start }) (record { now = right.now.start }), (λ _. (bounds.0).0 (record { now = left.now.end }) (record { now = right.now.end }))); panics = λ cause. cause }",
+        }),
+        LangItem::RangeFrom => Some(PayloadEq {
+            first: "T-PartialEq",
+            second: None,
+            condition: "inner (record { now = left.now.start }) (record { now = right.now.start })",
+            defaults: "record { ends = λ bounds. (bounds.0).0 (record { now = left.now.start }) (record { now = right.now.start }); panics = λ cause. cause }",
+        }),
+        LangItem::RangeTo | LangItem::RangeToInclusive => Some(PayloadEq {
+            first: "T-PartialEq",
+            second: None,
+            condition: "inner (record { now = left.now.end }) (record { now = right.now.end })",
+            defaults: "record { ends = λ bounds. (bounds.0).0 (record { now = left.now.end }) (record { now = right.now.end }); panics = λ cause. cause }",
+        }),
+        LangItem::ManuallyDrop => Some(PayloadEq {
+            first: "T-PartialEq",
+            second: None,
+            condition: "inner (record { now = left.now.value }) (record { now = right.now.value })",
+            defaults: "record { ends = λ bounds. (bounds.0).0 (record { now = left.now.value }) (record { now = right.now.value }); panics = λ cause. cause }",
+        }),
+        LangItem::Option => Some(PayloadEq {
+            first: "T-PartialEq",
+            second: None,
+            condition: "(x y : _) → left.now ≡ Some x → right.now ≡ Some y → inner (record { now = x }) (record { now = y })",
+            defaults: ONE_BOUND,
+        }),
+        LangItem::Poll => Some(PayloadEq {
+            first: "T-PartialEq",
+            second: None,
+            condition: "(x y : _) → left.now ≡ Poll.Ready x → right.now ≡ Poll.Ready y → inner (record { now = x }) (record { now = y })",
+            defaults: ONE_BOUND,
+        }),
+        LangItem::Result => Some(PayloadEq {
+            first: "T-PartialEq",
+            second: Some(("E-PartialEq", "error-eq")),
+            condition: "((x y : _) → left.now ≡ Ok x → right.now ≡ Ok y → inner (record { now = x }) (record { now = y })) × ((x y : _) → left.now ≡ Err x → right.now ≡ Err y → error-eq (record { now = x }) (record { now = y }))",
+            defaults: TWO_BOUNDS,
+        }),
+        // Generic order is B, C even though Continue is declared first.
+        LangItem::ControlFlow => Some(PayloadEq {
+            first: "B-PartialEq",
+            second: Some(("C-PartialEq", "continue-eq")),
+            condition: "((x y : _) → left.now ≡ types.Break x → right.now ≡ types.Break y → inner (record { now = x }) (record { now = y })) × ((x y : _) → left.now ≡ types.Continue x → right.now ≡ types.Continue y → continue-eq (record { now = x }) (record { now = y }))",
+            defaults: TWO_BOUNDS,
+        }),
+        _ => None,
+    }
+}

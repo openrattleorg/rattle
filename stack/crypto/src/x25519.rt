@@ -47,7 +47,7 @@
 //! `h = h0 + h1*2^51 + h2*2^102 + h3*2^153 + h4*2^204`. Because
 //! `2^255 = 19 (mod p)`, whatever goes above limb 4 comes back to limb 0
 //! multiplied by 19. Products are made in `u128`. Each step is one small
-//! function that can later be proved equal to arithmetic mod `p`:
+//! function, proved equal to arithmetic mod `p`:
 //!
 //! | function | does |
 //! |---|---|
@@ -111,9 +111,20 @@
 //!   `h + 19 - 2^255 = h - p`. That is the one number in `0..p`.
 //!
 //! The sums in `u64` stay below `2^54`, which is `2^10` under the limit, and
-//! the sums in `u128` stay below `2^111`, which is `2^17` under it. The tests run
-//! with overflow checks on (`test.sh` builds without `-O`) and would stop at any
-//! sum or product that overflowed.
+//! the sums in `u128` stay below `2^111`, which is `2^17` under it. That no sum or
+//! product overflows is proved (see "What is proved"); the tests run with
+//! overflow checks on too.
+//!
+//! # What is proved
+//!
+//! The text between the marks `BEGIN x25519/src/x25519.rt` and `END
+//! x25519/src/x25519.rt` is that of `x25519/src/x25519.rt` without its contracts
+//! (`.github/scripts/proved_text.py` compares them). There it is proved that `x25519(k, u)` is the function
+//! of RFC 7748 section 5 as `x25519/specs/Lib.antt` writes it down, for every `k`
+//! and `u`, and that it never panics, never overflows and always ends.
+//! [`public_key`] and [`shared_secret`] are outside the marks and only tested. That
+//! the ladder of the RFC computes a scalar multiple on the curve is proved on its own, in
+//! `antt/mathlib/x25519`. Nothing is proved about timing.
 //!
 //! # Timing
 //!
@@ -139,12 +150,8 @@
 //! for any value on current x86-64 and 64-bit Arm cores because of the
 //! processor, not because of this code. Rattle cannot state timing properties
 //! yet. The secret and the intermediate numbers are not wiped from memory.
-//! Plain Rust, tested against RFC 7748 and other implementations, and not proved.
-
+//!
 use crate::ct;
-
-/// Bytes in a secret, a public key and a shared secret.
-pub const KEY_LEN: usize = 32;
 
 /// Why no shared secret was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,101 +178,120 @@ const BASE_POINT: [u8; KEY_LEN] = {
     b
 };
 
+// BEGIN x25519/src/x25519.rt, without its clauses. .github/scripts/proved_text.py checks it.
+/// Bytes in a secret, a public key and a shared secret.
+pub const KEY_LEN: usize = 32;
+
 /// `(486662 - 2) / 4`, the constant of the ladder (RFC 7748 section 5).
 const A24: u64 = 121_665;
 
 const M: u64 = (1 << 51) - 1;
-/// Every limb passed between the functions below is under this.
-#[cfg(test)]
-const LIMIT: u64 = 1 << 52;
 
-/// A number mod `p` in five limbs of 51 bits (see the module doc).
+/// A number mod `p` in five limbs of 51 bits.
 type Fe = [u64; 5];
 
 const ZERO: Fe = [0; 5];
 const ONE: Fe = [1, 0, 0, 0, 0];
 
-/// The 32 bytes as a number. The top bit (bit 255) is dropped, as RFC 7748
-/// section 5 says. A value from `p` to 2^255 - 1 is kept as it is: it is the same
-/// number mod `p`, and every limb is at most `M`.
+/// Eight bytes as a little-endian word.
+#[inline(always)]
+fn word(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8) -> u64 {
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+}
+
+/// The 32 bytes as a number. The top bit (bit 255) is dropped.
 fn from_bytes(b: &[u8; 32]) -> Fe {
-    let w = |i: usize| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap());
+    let w0 = word(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+    let w1 = word(b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    let w2 = word(b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]);
+    let w3 = word(b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]);
     [
-        w(0) & M,
-        ((w(0) >> 51) | (w(1) << 13)) & M,
-        ((w(1) >> 38) | (w(2) << 26)) & M,
-        ((w(2) >> 25) | (w(3) << 39)) & M,
-        (w(3) >> 12) & M,
+        w0 & M,
+        ((w0 >> 51) | (w1 << 13)) & M,
+        ((w1 >> 38) | (w2 << 26)) & M,
+        ((w2 >> 25) | (w3 << 39)) & M,
+        (w3 >> 12) & M,
     ]
 }
 
 /// One carry pass: moves the bits above 51 of each limb up, and the bits above
-/// 2^255 (times 19, since `2^255 = 19 mod p`) to limb 0. The number mod `p` is
-/// unchanged. Takes limbs below 2^54 and leaves them below 2^52.
-fn carry(h: &mut Fe) {
-    let mut c = 0;
-    for limb in h.iter_mut() {
-        *limb += c;
-        c = *limb >> 51;
-        *limb &= M;
-    }
-    h[0] += 19 * c;
-    c = h[0] >> 51;
-    h[0] &= M;
-    h[1] += c;
+/// 2^255 (times 19, since `2^255 = 19 mod p`) to limb 0.
+#[inline(always)]
+fn carry(h: Fe) -> Fe {
+    let v0 = h[0];
+    let o0 = v0 & M;
+    let v1 = h[1] + (v0 >> 51);
+    let o1 = v1 & M;
+    let v2 = h[2] + (v1 >> 51);
+    let o2 = v2 & M;
+    let v3 = h[3] + (v2 >> 51);
+    let o3 = v3 & M;
+    let v4 = h[4] + (v3 >> 51);
+    let o4 = v4 & M;
+    let low = o0 + 19 * (v4 >> 51);
+    [low & M, o1 + (low >> 51), o2, o3, o4]
 }
 
 /// `a + b`.
 fn add(a: &Fe, b: &Fe) -> Fe {
-    let mut h = [0u64; 5];
-    for i in 0..5 {
-        h[i] = a[i] + b[i];
-    }
-    carry(&mut h);
-    h
+    carry([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]])
 }
 
 /// `a - b`, as `a + 4p - b` so that no limb goes below 0.
 fn sub(a: &Fe, b: &Fe) -> Fe {
     // 4p = 4 * (2^255 - 19), limb by limb.
-    const FOUR_P: Fe = [(M - 18) * 4, M * 4, M * 4, M * 4, M * 4];
-    let mut h = [0u64; 5];
-    for i in 0..5 {
-        h[i] = a[i] + FOUR_P[i] - b[i];
-    }
-    carry(&mut h);
-    h
+    carry([
+        a[0] + (M - 18) * 4 - b[0],
+        a[1] + M * 4 - b[1],
+        a[2] + M * 4 - b[2],
+        a[3] + M * 4 - b[3],
+        a[4] + M * 4 - b[4],
+    ])
 }
 
-/// Takes the five sums of products (each below 2^112) to limbs below 2^52.
-fn reduce(t: [u128; 5]) -> Fe {
-    let mut h = [0u64; 5];
-    let mut c = 0u128;
-    for i in 0..5 {
-        let v = t[i] + c;
-        h[i] = (v & u128::from(M)) as u64;
-        c = v >> 51;
-    }
-    // The carry out of limb 4 is above 2^255: times 19 into limb 0, in u128
-    // since it can be 2^62.
-    let v = u128::from(h[0]) + 19 * c;
-    h[0] = (v & u128::from(M)) as u64;
-    h[1] += (v >> 51) as u64;
-    h
+/// Takes the five sums of products to limbs below 2^52.
+#[inline(always)]
+fn reduce(t0: u128, t1: u128, t2: u128, t3: u128, t4: u128) -> Fe {
+    let h0 = (t0 & M as u128) as u64;
+    let v1 = t1 + (t0 >> 51);
+    let h1 = (v1 & M as u128) as u64;
+    let v2 = t2 + (v1 >> 51);
+    let h2 = (v2 & M as u128) as u64;
+    let v3 = t3 + (v2 >> 51);
+    let h3 = (v3 & M as u128) as u64;
+    let v4 = t4 + (v3 >> 51);
+    let h4 = (v4 & M as u128) as u64;
+    // The carry out of limb 4 is above 2^255: times 19 into limb 0.
+    let v = h0 as u128 + 19 * (v4 >> 51);
+    [(v & M as u128) as u64, h1 + (v >> 51) as u64, h2, h3, h4]
+}
+
+/// The product of two limbs.
+#[inline(always)]
+fn wide(x: u64, y: u64) -> u128 {
+    (x as u128) * (y as u128)
+}
+
+/// The sum of five products: one limb of a product.
+#[inline(always)]
+fn dot(x0: u64, y0: u64, x1: u64, y1: u64, x2: u64, y2: u64, x3: u64, y3: u64, x4: u64, y4: u64) -> u128 {
+    wide(x0, y0) + wide(x1, y1) + wide(x2, y2) + wide(x3, y3) + wide(x4, y4)
 }
 
 /// `a * b`.
 fn mul(a: &Fe, b: &Fe) -> Fe {
     // 19 * b_j, for the terms that pass 2^255.
-    let s = [0, 19 * b[1], 19 * b[2], 19 * b[3], 19 * b[4]];
-    let m = |x: u64, y: u64| u128::from(x) * u128::from(y);
-    reduce([
-        m(a[0], b[0]) + m(a[1], s[4]) + m(a[2], s[3]) + m(a[3], s[2]) + m(a[4], s[1]),
-        m(a[0], b[1]) + m(a[1], b[0]) + m(a[2], s[4]) + m(a[3], s[3]) + m(a[4], s[2]),
-        m(a[0], b[2]) + m(a[1], b[1]) + m(a[2], b[0]) + m(a[3], s[4]) + m(a[4], s[3]),
-        m(a[0], b[3]) + m(a[1], b[2]) + m(a[2], b[1]) + m(a[3], b[0]) + m(a[4], s[4]),
-        m(a[0], b[4]) + m(a[1], b[3]) + m(a[2], b[2]) + m(a[3], b[1]) + m(a[4], b[0]),
-    ])
+    let s1 = 19 * b[1];
+    let s2 = 19 * b[2];
+    let s3 = 19 * b[3];
+    let s4 = 19 * b[4];
+    reduce(
+        dot(a[0], b[0], a[1], s4, a[2], s3, a[3], s2, a[4], s1),
+        dot(a[0], b[1], a[1], b[0], a[2], s4, a[3], s3, a[4], s2),
+        dot(a[0], b[2], a[1], b[1], a[2], b[0], a[3], s4, a[4], s3),
+        dot(a[0], b[3], a[1], b[2], a[2], b[1], a[3], b[0], a[4], s4),
+        dot(a[0], b[4], a[1], b[3], a[2], b[2], a[3], b[1], a[4], b[0]),
+    )
 }
 
 /// `a * a`.
@@ -275,26 +301,22 @@ fn square(a: &Fe) -> Fe {
 
 /// `a * k` for a `k` below 2^17.
 fn mul_small(a: &Fe, k: u64) -> Fe {
-    let mut t = [0u128; 5];
-    for i in 0..5 {
-        t[i] = u128::from(a[i]) * u128::from(k);
-    }
-    reduce(t)
+    reduce(wide(a[0], k), wide(a[1], k), wide(a[2], k), wide(a[3], k), wide(a[4], k))
 }
 
 /// `a` squared `n` times, so `a^(2^n)`.
 fn square_n(a: &Fe, n: u32) -> Fe {
     let mut h = *a;
-    for _ in 0..n {
+    let mut i = 0;
+    while i < n {
         h = square(&h);
+        i += 1;
     }
     h
 }
 
-/// `z^(p-2)`, which is `1/z` for `z` other than 0 (Fermat), and 0 for 0. `p - 2 =
-/// 2^255 - 21`, written in binary as 250 ones, then 0, 1, 0, 1, 1: the chain builds
-/// `z^(2^k - 1)` for k = 5, 10, 20, 40, 50, 100, 200, 250 and then adds the end.
-/// The same fixed sequence runs for every `z`.
+/// `z^(p-2)`, which is `1/z` for `z` other than 0 (Fermat), and 0 for 0. The same
+/// fixed sequence of squarings and multiplications runs for every `z`.
 fn invert(z: &Fe) -> Fe {
     let z2 = square(z);
     let z9 = mul(&square_n(&z2, 2), z);
@@ -310,60 +332,80 @@ fn invert(z: &Fe) -> Fe {
     mul(&square_n(&z_250_0, 5), &z11) // z^(2^255 - 21)
 }
 
-/// The one number in `0..p` that equals `h` mod `p`, as limbs at most `M`, without
-/// a branch on `h`. Takes limbs below 2^52.
+/// The one number in `0..p` that equals `h` mod `p`, without a branch on `h`.
 fn freeze(h: &Fe) -> Fe {
-    let mut h = *h;
-    carry(&mut h);
-    carry(&mut h);
+    let h = carry(carry(*h));
     // Now h < 2^255. g = h + 19: if h >= p then g >= 2^255 and the carry out of
     // limb 4 is 1; then h - p is g without that bit. Otherwise h stays. The 0 or
     // 1 is turned into a mask, never into a branch.
-    let mut g = [0u64; 5];
-    let mut c = 19;
-    for i in 0..5 {
-        g[i] = h[i] + c;
-        c = g[i] >> 51;
-        g[i] &= M;
-    }
-    let mask = 0u64.wrapping_sub(c);
-    let mut out = [0u64; 5];
-    for i in 0..5 {
-        out[i] = (h[i] & !mask) | (g[i] & mask);
-    }
-    out
+    let v0 = h[0] + 19;
+    let v1 = h[1] + (v0 >> 51);
+    let v2 = h[2] + (v1 >> 51);
+    let v3 = h[3] + (v2 >> 51);
+    let v4 = h[4] + (v3 >> 51);
+    let mask = 0u64.wrapping_sub(v4 >> 51);
+    [
+        (h[0] & !mask) | ((v0 & M) & mask),
+        (h[1] & !mask) | ((v1 & M) & mask),
+        (h[2] & !mask) | ((v2 & M) & mask),
+        (h[3] & !mask) | ((v3 & M) & mask),
+        (h[4] & !mask) | ((v4 & M) & mask),
+    ]
 }
 
 /// The number as 32 little-endian bytes, always the one below `p`.
 fn to_bytes(h: &Fe) -> [u8; 32] {
     let h = freeze(h);
-    let w = [
-        h[0] | (h[1] << 51),
-        (h[1] >> 13) | (h[2] << 38),
-        (h[2] >> 26) | (h[3] << 25),
-        (h[3] >> 39) | (h[4] << 12),
-    ];
-    let mut out = [0u8; 32];
-    for i in 0..4 {
-        out[8 * i..8 * i + 8].copy_from_slice(&w[i].to_le_bytes());
-    }
-    out
+    let a = (h[0] | (h[1] << 51)).to_le_bytes();
+    let b = ((h[1] >> 13) | (h[2] << 38)).to_le_bytes();
+    let c = ((h[2] >> 26) | (h[3] << 25)).to_le_bytes();
+    let d = ((h[3] >> 39) | (h[4] << 12)).to_le_bytes();
+    [
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+    ]
 }
 
-/// Swaps `a` and `b` if `bit` is 1 and leaves them if it is 0, with a mask and
-/// the same operations in both cases.
-fn cswap(bit: u64, a: &mut Fe, b: &mut Fe) {
+/// `x` if `mask` is 0, `y` if it is all ones.
+#[inline(always)]
+fn pick(mask: u64, x: u64, y: u64) -> u64 {
+    x ^ (mask & (x ^ y))
+}
+
+/// `(b, a)` if `bit` is 1 and `(a, b)` if it is 0, with a mask and the same
+/// operations in both cases.
+fn cswap(bit: u64, a: &Fe, b: &Fe) -> (Fe, Fe) {
     let mask = 0u64.wrapping_sub(bit);
-    for i in 0..5 {
-        let t = mask & (a[i] ^ b[i]);
-        a[i] ^= t;
-        b[i] ^= t;
-    }
+    (
+        [pick(mask, a[0], b[0]), pick(mask, a[1], b[1]), pick(mask, a[2], b[2]), pick(mask, a[3], b[3]), pick(mask, a[4], b[4])],
+        [pick(mask, b[0], a[0]), pick(mask, b[1], a[1]), pick(mask, b[2], a[2]), pick(mask, b[3], a[3]), pick(mask, b[4], a[4])],
+    )
+}
+
+/// One step of the ladder after the swap: the new `(x_2, z_2, x_3, z_3)`.
+fn ladder_step(x1: &Fe, x2: &Fe, z2: &Fe, x3: &Fe, z3: &Fe) -> (Fe, Fe, Fe, Fe) {
+    let a = add(x2, z2);
+    let aa = square(&a);
+    let b = sub(x2, z2);
+    let bb = square(&b);
+    let e = sub(&aa, &bb);
+    let c = add(x3, z3);
+    let d = sub(x3, z3);
+    let da = mul(&d, &a);
+    let cb = mul(&c, &b);
+    (
+        mul(&aa, &bb),
+        mul(&e, &add(&aa, &mul_small(&e, A24))),
+        square(&add(&da, &cb)),
+        mul(x1, &square(&sub(&da, &cb))),
+    )
 }
 
 /// `X25519(k, u)` of RFC 7748 section 5: the Montgomery ladder, with the scalar
-/// clamped and the top bit of `u` ignored. Not public; see the module doc.
-fn x25519(k: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
+/// clamped and the top bit of `u` ignored.
+pub(crate) fn x25519(k: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
     let mut k = *k;
     k[0] &= 248;
     k[31] &= 127;
@@ -372,30 +414,21 @@ fn x25519(k: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
     let (mut x2, mut z2) = (ONE, ZERO);
     let (mut x3, mut z3) = (x1, ONE);
     let mut swap = 0u64;
-    for t in (0..255).rev() {
-        let bit = u64::from((k[t / 8] >> (t % 8)) & 1);
+    let mut t = 255usize;
+    while t > 0 {
+        t -= 1;
+        let bit = ((k[t / 8] >> (t % 8)) & 1) as u64;
         swap ^= bit;
-        cswap(swap, &mut x2, &mut x3);
-        cswap(swap, &mut z2, &mut z3);
+        let (a, b) = cswap(swap, &x2, &x3);
+        let (c, d) = cswap(swap, &z2, &z3);
         swap = bit;
-        let a = add(&x2, &z2);
-        let aa = square(&a);
-        let b = sub(&x2, &z2);
-        let bb = square(&b);
-        let e = sub(&aa, &bb);
-        let c = add(&x3, &z3);
-        let d = sub(&x3, &z3);
-        let da = mul(&d, &a);
-        let cb = mul(&c, &b);
-        x3 = square(&add(&da, &cb));
-        z3 = mul(&x1, &square(&sub(&da, &cb)));
-        x2 = mul(&aa, &bb);
-        z2 = mul(&e, &add(&aa, &mul_small(&e, A24)));
+        (x2, z2, x3, z3) = ladder_step(&x1, &a, &c, &b, &d);
     }
-    cswap(swap, &mut x2, &mut x3);
-    cswap(swap, &mut z2, &mut z3);
-    to_bytes(&mul(&x2, &invert(&z2)))
+    let (a, _) = cswap(swap, &x2, &x3);
+    let (c, _) = cswap(swap, &z2, &z3);
+    to_bytes(&mul(&a, &invert(&c)))
 }
+// END x25519/src/x25519.rt
 
 /// The public key for a secret: `X25519(secret, 9)`. The secret is 32 random
 /// bytes, fresh for every connection. Any 32 bytes are a valid secret (the
@@ -421,6 +454,9 @@ mod tests {
     use super::*;
     use crate::rfc8439_vectors::{arr, unhex};
     use std::cmp::Ordering;
+
+    /// Every limb passed between the field functions is under this.
+    const LIMIT: u64 = 1 << 52;
 
     // A plain reference: numbers are `Vec<u32>` (little-endian words) with
     // schoolbook arithmetic, and the reduction mod 2^255 - 19 is done by folding
@@ -854,11 +890,8 @@ mod tests {
         // The swap: 0 leaves both as they are, 1 exchanges them.
         for _ in 0..200 {
             let (a, b) = (rng.fe(), rng.fe());
-            let (mut x, mut y) = (a, b);
-            cswap(0, &mut x, &mut y);
-            assert_eq!((x, y), (a, b));
-            cswap(1, &mut x, &mut y);
-            assert_eq!((x, y), (b, a));
+            assert_eq!(cswap(0, &a, &b), (a, b));
+            assert_eq!(cswap(1, &a, &b), (b, a));
         }
     }
 

@@ -5,7 +5,6 @@
 -- Owning a `pointer_cell`, and looking at one through a `&`.
 mod PointerCell {𝓁} where
 from Prim.Native.Nat use ℕ
-use Rattle.core.mir as core_mir
 from Rattle.core.specs.Lemmas.Steps.Wrappers {𝓁} use Means, look_at, owned_in, owned_out
 from Rattle.core.specs.Lemmas.Threads.Cells {𝓁} use
     cell_content, in_cell, lent_longer, struct_fields
@@ -13,6 +12,7 @@ from Rattle.core.specs.Threads.PointerCell {𝓁} use cell_at, pointer_cell
 use Rattle.core.types {𝓁} as core_types
 from RattleAssertions.Assertion {𝓁} use Resources, ◌∗◌, ◌⊢◌
 from RattleContracts.Threads.Cells {𝓁} use thread_cell_new, thread_cell_twice
+from RattleLanguage.Syntax use TypeDefinition, default_repr
 from RattleLanguage.Types use Concrete, instance_of, to_args
 from RattleLanguage.Value use Pointer, Value, ptr
 from RattleOwnership.Alive {𝓁} use alive
@@ -32,7 +32,7 @@ from RattleSep.Obtaining use learn
 from RattleSep.Places.Fields {𝓁} use lent_in, lent_out
 from RattleSep.Places.Laws {𝓁} use lent_typed
 from RattleSep.Places.Offsets {𝓁} use first_field
-from RattleSep.Places.Typing use declared_variants, the_variant
+from RattleSep.Places.Typing use the_variant
 from RattleSep.Statements.Scalars use typed_raw
 from RattleSpecs.Proofs.SepAssertion {𝓁} use along, applied, first, itself, mono, same, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
@@ -62,17 +62,19 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄
       → mean (held m p) ⊢ own (item Self id a) m (cell_value (ptr p))
   pointer_in it m p = held_in m p ⨾ owned_in it Self m (cell_value (ptr p))
 
-  pub look_pointer : {id : ℕ} {a : Name}
+  -- Its caller knows how core declares an UnsafeCell. This module doesn't name core's generated module mir, since
+  -- specs are also checked without one (compiler/proving/statements/tests/check).
+  pub look_pointer : {id : ℕ} {a : Name} {definition : TypeDefinition}
       → Means id a (pointer_cell held Self)
       → HasVariants Self false [ [ CellType ] ]
-      → S.declarations.types core_types.cell-UnsafeCell-head.id ≡ some core_mir.cell-UnsafeCell
+      → S.declarations.types core_types.cell-UnsafeCell-head.id ≡ some definition
+      → HasVariants CellType true [ [ raw_pointer_type ] ]
+      → definition.repr ≡ default_repr
       → {κ : Lifetime} (τ : Token) (m : Model) (l : Pointer)
       → τ.lifetime ⊑ κ
       → shared (item Self id a) κ m l ∗ alive τ
         ⇛ lent_longer (pointer_cell held Self) κ m l ∗ alive τ
-  look_pointer {id} it outer has_cell τ m l lasts =
-      let inner : HasVariants CellType true [ [ raw_pointer_type ] ] =
-        declared_variants has_cell (to_args [ raw_pointer_type ]) refl in
+  look_pointer {id} it outer has_cell inner is_plain τ m l lasts =
       let content = cell_at held m (field_pointer Self 0 0 l) in
       look_at it Self τ m l _ lasts λ b β below. record {
         begins = λ r G σ live _. by do
@@ -92,7 +94,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄
               ⨾ mono itself (owned_out below Self m (cell_value (ptr p))))
           have [ "place" ] [ "place", "rest" ] (lent_out _ _ only (in_cell CellType (ptr p), tt))
           have [ "place" ] [ "place", "back" ]
-              (cell_content inner (λ laid. first_field laid inner has_cell refl) _ _ (ptr p))
+              (cell_content inner (λ laid. first_field laid inner has_cell is_plain) _ _ (ptr p))
           have [ "place", "held" ] [ "content" ] (choosing _ p itself ⨾ same (mean content))
           update [ "opened", "content", "back", "rest" ] [ "content", "_", "alive" ] (
               lend_one G _ σ (flent_place name r m l) content (⊑_refl {α = β}) (

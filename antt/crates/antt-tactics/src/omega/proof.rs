@@ -5,6 +5,7 @@
 
 use super::Call;
 use super::atoms::Atom;
+use super::compare::CompareInfo;
 use super::kit::{K, Numerals};
 use super::write::{self, Asked, Ex, Plan, Says, Shared};
 use crate::int::Int;
@@ -56,6 +57,9 @@ pub enum Node {
     Ends(Option<End>, Pf),
     End,
     Closes(Pf),
+    /// Turns a `compare`/Boolean comparison hypothesis into an arithmetic fact, or proves a comparison goal from one.
+    CompareForward(Rc<CompareInfo>, Pf),
+    CompareBackward(Rc<CompareInfo>),
 }
 
 /// An order, the name of its denial, and what it says if the denial is used.
@@ -80,6 +84,12 @@ pub struct Proofs {
     /// What is proved once and used often: its name, type and proof. [`Call::written`] binds those that the term uses, in this order.
     shared: Vec<(Own, Pf, Pf)>,
     numbers: Map<Val, Pf>,
+}
+
+impl Proofs {
+    pub fn is_compare_backward(&self, p: Pf) -> bool {
+        matches!(self.nodes[p.0 as usize], Node::CompareBackward(_))
+    }
 }
 
 /// The writing of one proof: its context, the level of each name, and the terms of what names none, by depth.
@@ -130,6 +140,8 @@ impl Node {
             Node::Cases(_, goal, [a, b], on) => vec![*goal, a.1, b.1, *on],
             Node::Times(a, b) | Node::Equal([a, b]) => vec![*a, *b],
             Node::Refuted(it) => it.facts.iter().map(|it| it.2).collect(),
+            Node::CompareForward(_, it) => vec![*it],
+            Node::CompareBackward(_) => Vec::new(),
         }
     }
 }
@@ -513,6 +525,17 @@ impl Call<'_, '_, '_> {
                 });
                 w.plans.insert(proof, (Some(plan), true));
                 no
+            }
+            Node::CompareForward(info, it) => {
+                let a = self.value(w, info.a, depth);
+                let b = self.value(w, info.b, depth);
+                let h_tm = self.term(w, it, depth);
+                self.write_compare_forward(&info, a, b, h_tm)
+            }
+            Node::CompareBackward(info) => {
+                let a = self.value(w, info.a, depth);
+                let b = self.value(w, info.b, depth);
+                self.write_compare_backward(&info, a, b)
             }
         }
     }

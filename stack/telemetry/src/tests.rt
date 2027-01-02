@@ -6,8 +6,8 @@
 //! The properties the module docs claim, with a collector on this machine that keeps what it receives.
 
 use crate::queue::BATCH;
-use crate::send::{judge, Sent};
-use crate::{otlp, Error, Exporter, Settings, MAX_LINE, MAX_LINES, MAX_QUEUE};
+use crate::send::{judge, pause, Sent, MAX_ASKED};
+use crate::{otlp, Error, Exporter, Settings, MAX_ANSWER, MAX_LINE, MAX_LINES, MAX_QUEUE};
 use client::Response;
 use http::request::{parse, Parsed};
 use json::Value;
@@ -15,6 +15,7 @@ use log::{field, Level, Logger, Requests, Routed, Secret, Sink};
 use metrics::Registry;
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,12 +25,14 @@ const TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
 
 /// One request that the collector received.
 struct Got {
+    at: Instant,
     path: String,
     head: String,
     body: Value,
 }
 
-/// A collector that takes metrics, and gives these answers to the rest in turn, and then the last one for good.
+/// A collector that takes metrics, and gives these answers to the rest in turn, and then the last one for good. With 429
+/// it asks for two seconds.
 fn collector(answers: &'static [(u16, &'static str)]) -> (String, Receiver<Got>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (address, (send, got)) = (format!("http://{}", listener.local_addr().unwrap()), channel());
@@ -55,10 +58,12 @@ fn collector(answers: &'static [(u16, &'static str)]) -> (String, Receiver<Got>)
             let (status, answer) = reply;
             let body = json::decode(std::str::from_utf8(&body).unwrap()).unwrap();
             // Before the answer, so that a test that waits for the exporter finds it.
-            if send.send(Got { path, head, body }).is_err() {
+            if send.send(Got { at: Instant::now(), path, head, body }).is_err() {
                 break;
             }
-            write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).unwrap();
+            let asks = if status == 429 { "Retry-After: 2\r\n" } else { "" };
+            // The other side may have gone.
+            let _ = write!(stream, "HTTP/1.1 {status} X\r\n{asks}Content-Length: {}\r\n\r\n{answer}", answer.len());
         }
     });
     (address, got)
@@ -248,12 +253,21 @@ fn a_refusal_is_not_tried_again() {
 fn an_answer_is_judged_as_the_protocol_says() {
     let answer = |status, headers: &[(&str, &str)], body: &str| {
         let headers = headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
-        judge(&Response { status, headers, body: body.as_bytes().to_vec() })
+        // Thu, 24 Dec 2026 10:00:00 GMT
+        judge(&Response { status, headers, body: body.as_bytes().to_vec() }, UNIX_EPOCH + Duration::from_secs(1_798_106_400))
     };
     for status in [408, 429, 502, 503, 504] {
         assert_eq!(answer(status, &[], ""), Sent::Later(None), "{status}");
     }
     assert_eq!(answer(429, &[("retry-after", "7")], ""), Sent::Later(Some(Duration::from_secs(7))));
+    for (value, seconds) in [
+        ("Thu, 24 Dec 2026 10:02:00 GMT", Some(120)),
+        ("Thu, 24 Dec 2026 09:00:00 GMT", Some(0)),
+        ("soon", None),
+        ("-1", None),
+    ] {
+        assert_eq!(answer(503, &[("retry-after", value)], ""), Sent::Later(seconds.map(Duration::from_secs)), "{value}");
+    }
     for status in [301, 400, 401, 404, 413, 500, 501] {
         assert_eq!(answer(status, &[], ""), Sent::Never, "{status}");
     }
@@ -267,6 +281,84 @@ fn an_answer_is_judged_as_the_protocol_says() {
     ] {
         assert_eq!(answer(200, &[], body), Sent::Taken(refused), "{body}");
     }
+}
+
+#[test]
+fn an_answer_over_the_limit_is_not_tried_again() {
+    let long: &'static str = "x".repeat(MAX_ANSWER + 1).leak();
+    // Not 200, so that the end does not cut another try short.
+    assert_eq!(tries(Box::leak(Box::new([(202, long)])), 1), (1, [1, 0, 0]));
+}
+
+#[test]
+fn the_service_says_how_long_to_wait() {
+    let (address, got) = collector(&[(429, ""), (200, "")]);
+    let registry = Registry::new();
+    let exporter = Exporter::start(Settings { interval: Duration::from_millis(1), ..settings(&address) }, &registry).unwrap();
+    // Metrics go out all the time, but not now.
+    got.recv_timeout(LONG).unwrap();
+    Sink::new(exporter.copy(io::sink())).write_line(r#"{"time":"2026-12-23T09:30:00.125Z","level":"info","msg":"a"}"#);
+    // The collector's own clock: this thread may be late.
+    let first = got.iter().find(|got| got.path == "/v1/logs").unwrap();
+    let second = got.recv_timeout(LONG).unwrap();
+    let wait = second.at - first.at;
+    assert_eq!(second.path, "/v1/logs");
+    assert!(wait > Duration::from_millis(1500), "{wait:?}");
+    assert!(exporter.shutdown(LONG));
+    assert_eq!(dropped(&registry), [0, 0, 0]);
+}
+
+#[test]
+fn the_wait_is_random_or_the_one_that_is_asked_for() {
+    let second = Duration::from_secs(1);
+    let all: Vec<Duration> = (0..50).map(|_| pause(None, second)).collect();
+    assert!(all.iter().all(|wait| (second / 2..=second).contains(wait)), "{all:?}");
+    assert!(all.iter().any(|wait| *wait != all[0]));
+    assert_eq!(pause(Some(120 * second), second), 120 * second);
+    assert_eq!(pause(Some(Duration::MAX), second), MAX_ASKED);
+}
+
+#[test]
+fn a_request_has_a_time_limit() {
+    // It takes connections and never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let registry = Registry::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let sign = Arc::new(move |_: &str, _: &[u8]| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+    });
+    let settings = Settings { sign, timeout: Duration::from_millis(50), ..settings(&address) };
+    let exporter = Exporter::start(settings, &registry).unwrap();
+    Sink::new(exporter.copy(io::sink())).write_line(r#"{"time":"2026-12-23T09:30:00.125Z","level":"info","msg":"a"}"#);
+    assert!(exporter.shutdown(Duration::from_secs(5)));
+    // At the end there is one try for the line and one for the metrics.
+    assert_eq!((dropped(&registry)[0], calls.load(Ordering::SeqCst)), (1, 2));
+}
+
+#[test]
+fn a_header_that_cannot_be_sent_is_not_shown() {
+    let ((address, got), registry, shelf) = (collector(&[(200, "")]), Registry::new(), Shelf::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let sign = Arc::new(move |url: &str, _: &[u8]| {
+        counted.fetch_add(usize::from(url.ends_with("/v1/logs")), Ordering::SeqCst);
+        vec![("Authorization".to_string(), "Bearer EXAMPLE-TOKEN\r\n".to_string())]
+    });
+    let exporter = Exporter::start(Settings { sign, interval: Duration::from_millis(1), ..settings(&address) }, &registry).unwrap();
+    let logger = Logger::new(Sink::new(exporter.copy(shelf.clone())), Level::Info);
+    logger.log(Level::Info, "a", Vec::new);
+    let start = Instant::now();
+    while dropped(&registry)[0] == 0 && start.elapsed() < LONG {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(exporter.shutdown(LONG));
+    // Another try would be no better.
+    assert_eq!((calls.load(Ordering::SeqCst), got.try_iter().count(), dropped(&registry)[0]), (1, 0, 1));
+    let shown = registry.render() + &String::from_utf8(shelf.0.lock().unwrap().clone()).unwrap();
+    assert!(!shown.contains("EXAMPLE-TOKEN"), "{shown}");
 }
 
 #[test]

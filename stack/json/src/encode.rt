@@ -8,8 +8,11 @@
 use crate::Value;
 use std::fmt::Write;
 
+/// Below 2^53 every integer is an f64 of its own.
+const EXACT: f64 = 9_007_199_254_740_992.0;
+
 pub fn encode(value: &Value) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(128);
     write(value, &mut out);
     out
 }
@@ -19,6 +22,11 @@ fn write(value: &Value, out: &mut String) {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) if !n.is_finite() => out.push_str("null"),
+        // An integer that an f64 holds exactly prints the same as an i64, in a
+        // fraction of the time. -0 is not one: it prints its sign.
+        Value::Number(n) if n.abs() < EXACT && n.fract() == 0.0 && !(*n == 0.0 && n.is_sign_negative()) => {
+            write!(out, "{}", *n as i64).expect("String")
+        }
         // Rust prints the shortest text that reads back to the same f64.
         Value::Number(n) => write!(out, "{n}").expect("String"),
         Value::String(s) => quote(s, out),
@@ -52,16 +60,24 @@ fn write(value: &Value, out: &mut String) {
 /// that `encode` needs, which is most of a small browser app's encoder.
 pub fn quote(s: &str, out: &mut String) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32).expect("String"),
-            c => out.push(c),
+    // The text between two characters to escape is copied at once. All of them
+    // are ASCII, so each run starts and ends at a character's edge.
+    let mut run = 0;
+    for (at, b) in s.bytes().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        out.push_str(&s[run..at]);
+        run = at + 1;
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b => write!(out, "\\u{b:04x}").expect("String"),
         }
     }
+    out.push_str(&s[run..]);
     out.push('"');
 }

@@ -5,6 +5,7 @@ import json
 import re
 import tempfile
 import unittest
+from unittest import mock
 
 import support_matrix as sm
 
@@ -47,24 +48,42 @@ class SupportMatrix(unittest.TestCase):
         files = {}
         md, page = sm.render(d, "md", files), sm.render(d, "html")
         self.assertEqual(list(files), ["g"])
-        self.assertIn("\n<!-- table:g -->\n\n|   | A | B |\n|---|---|---|\n| Runs | Y&#8288;Y&#8288;D&#8288;D&#8288;D&nbsp;4/8&nbsp;features&nbsp;·&nbsp;native | D&#8288;D&#8288;D&#8288;D&#8288;D&nbsp;0/8&nbsp;features |\n\n<!-- /table -->", md)
+        self.assertIn("\n<!-- table:g -->\n\n|   | A | B |\n|---|---|---|\n| Runs | Y&nbsp;4/8&nbsp;features&nbsp;·&nbsp;native | D&nbsp;0/8&nbsp;features |\n\n<!-- /table -->", md)
         wide = ('<td class="s-yes" data-label="A"><a href="https://github.com/openrattleorg/rattle/issues/15">'
                 'Y 4/8 features, native</a></td><td class="s-dev" data-label="B">D 0/8 features</td>')
         self.assertIn(wide, page)
 
-    def test_a_readme_cell_shows_its_share_in_colour(self):
-        # The owner, 31 Dec 2026, once the drawings were text: "i want my color back, green, yellow, etc".
+    def test_a_readme_cell_has_one_coloured_square(self):
+        # The owner, 31 Dec 2026: "i want my color back, green, yellow, etc", and 2 Jan 2027, when a count had a
+        # row of five squares: "each status should only have 1 green or 1 yellow or 1 red".
         icons = {"yes": "Y", "dev": "D", "no": "N", "na": "-"}
-        for state, text, want in (("yes", "3/3 checkpoints", "YYY"), ("dev", "1/3 checkpoints", "YDD"), ("dev", "0/2 checkpoints", "DD"),
-                                  ("dev", "1/178 features", "YDDDD"), ("dev", "177/178 features", "YYYYD"), ("dev", "0/146 features", "DDDDD"),
-                                  ("yes", "152/152 features", "YYYYY"), ("no", "Not planned", "N"), ("na", "n/a", "-"), ("", "Rattle", "")):
-            self.assertEqual(sm.bar(state, text, icons), sm.JOINER.join(want), text)
+        for state, text, want in (("yes", "3/3 checkpoints", "Y 3/3 checkpoints"), ("dev", "1/3 checkpoints", "D 1/3 checkpoints"),
+                                  ("dev", "0/146 features", "D 0/146 features"), ("no", "Not planned", "N Not planned"),
+                                  ("na", "n/a", "- n/a"), ("", "Rattle", "Rattle")):
+            shown = sm.markdown({}, "t", ["A"], [[(state, text, "")]], icons)
+            self.assertIn("\n| " + want.replace(" ", "&nbsp;") + " |\n", shown)
         data, _, _, tables = real()
         files = dict(tables)
         sm.original(data, "md", files)
         for name, table in files.items():
             for line in table.splitlines()[4:-2]:
                 self.assertRegex(line, "[🟩🟨🟥⬜]|" + sm.EMPTY.replace(" ", "&nbsp;"), name)
+                for cell in line.split(" | "):
+                    self.assertLessEqual(len(re.findall("[🟩🟨🟥⬜]", cell)), 1, f"{name}: {cell}")
+
+    def test_each_page_named_gets_both_tables(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pages = [Path(folder) / name for name in ("en.html", "es.html")]
+            for page in pages:
+                page.write_text("\n".join((page.stem, sm.START, sm.END, *sm.ORIGINAL)), encoding="utf-8")
+            with mock.patch.object(sm, "build", lambda source: data([["yes", "", 0, "8/8 features"], ["dev", "", 0, "0/8 features"]])), \
+                    mock.patch.object(sm, "original", lambda made, fmt: "\n".join((sm.ORIGINAL[0], "both", sm.ORIGINAL[1]))):
+                self.assertEqual(sm.main(["--page", *map(str, pages), "--as-of", "2027-01-02T09:00:00Z"]), 0)
+            for page in pages:
+                text = page.read_text(encoding="utf-8")
+                self.assertTrue(text.startswith(page.stem))
+                self.assertIn('<div id="tables"', text)
+                self.assertIn('<div id="original-table"', text)
 
     def test_a_wide_readme_table_scrolls_and_its_cells_stay_on_their_lines(self):
         # The owner, 31 Dec 2026: "i allow left right scrolling, put the proper table in?" GitHub scrolls a table only
@@ -155,14 +174,14 @@ class SupportMatrix(unittest.TestCase):
         self.assertNotIn("narrow", page)
         files = {}
         self.assertEqual(sm.render(d, "md", files).count("<!-- table:"), 1)
-        self.assertIn(f"ABRunsY{sm.JOINER}D1/2", words_of(files["g"]))
+        self.assertIn(f"ABRunsY1/2", words_of(files["g"]))
         # many columns: still upright, as on the site, never turned on its side
         grid["columns"] = [f"P{n}" for n in range(9)]
         for row in grid["rows"]:
             row["cells"] = [["yes", "", 0, "1/2 features"]] * 9
         files = {}
         self.assertEqual(sm.render(d, "md", files).count("<!-- table:"), 1)
-        self.assertTrue(words_of(files["g"]).startswith(f"P0P1P2P3P4P5P6P7P8RunsY{sm.JOINER}D1/2features"))
+        self.assertTrue(words_of(files["g"]).startswith(f"P0P1P2P3P4P5P6P7P8RunsY1/2features"))
 
     def test_the_infra_grid_names_every_provider(self):
         root = Path(__file__).resolve().parents[2]

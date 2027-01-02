@@ -31,13 +31,9 @@ export const day = (stamp) => {
   return `${Number(d)} ${MONTHS[Number(m) - 1]} ${y}, ${hh}:${mm} UTC`;
 };
 
-// Ten squares, filled by a fork's share of the most commits any fork has: green
-// for ours, yellow for the others. GitHub strips styles, so a coloured character
-// is the only colour text can have there. A fork with any commit has one square.
-const bar = (n, most, ours) => {
-  const full = Math.max(1, Math.round((10 * Number(n)) / Math.max(1, Number(most))));
-  return [...(ours ? "🟩" : "🟨").repeat(full), ..."⬜".repeat(10 - full)].join("&#8288;"); // a joiner: a line may break between two squares
-};
+// One square for each fork: green for ours, yellow for the others. GitHub strips styles, so a coloured
+// character is the only colour text can have there. Never a row of them (the owner, 2 Jan 2027).
+const square = (ours) => (ours ? "🟩" : "🟨");
 
 const fork = (name) => {
   if (!NAME.test(name)) return esc(clip(String(name), 60));
@@ -51,7 +47,6 @@ export const readme = (doc, numbers) => {
   const shown = numbers.filter((n) => n.shown.includes("readme") && Number.isSafeInteger(doc.repo[n.key]));
   if (!shown.length) return null;
   const rows = doc.forks && doc.forks.complete === true ? doc.forks.rows : [];
-  const most = Math.max(...rows.map((r) => Number(r.ahead)));
   const out = [
     "# Open Rattle in numbers",
     "",
@@ -68,7 +63,7 @@ export const readme = (doc, numbers) => {
       "",
       "| # | Fork | Its&nbsp;own&nbsp;commits | People | Stars |",
       "|--:|---|---|--:|--:|",
-      ...rows.map((r, i) => `| ${i + 1} | ${fork(r.name)} | ${bar(r.ahead, most, r.name === OURS)}&nbsp;${FORMATS.grouped(Number(r.ahead))} | ${Number(r.contributors)} | ${Number(r.stars)} |`),
+      ...rows.map((r, i) => `| ${i + 1} | ${fork(r.name)} | ${square(r.name === OURS)}&nbsp;${FORMATS.grouped(Number(r.ahead))} | ${Number(r.contributors)} | ${Number(r.stars)} |`),
       "",
       "Commits: for Open Rattle, the commits upstream does not have; for any other fork, the commits neither upstream nor Open Rattle has, so a fork that merged our work is not credited with it. People: who wrote those commits, bots left out.",
       "",

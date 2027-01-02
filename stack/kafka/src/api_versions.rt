@@ -1,0 +1,100 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::Error;
+use crate::messages::{ErrorCode, Request};
+use crate::wire::{Reader, Writer};
+
+/// Client software identification for broker version discovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiVersionsRequest {
+    pub software_name: String,
+    pub software_version: String,
+}
+
+/// The inclusive version range for one broker API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApiVersion {
+    pub api_key: i16,
+    pub min_version: i16,
+    pub max_version: i16,
+}
+
+/// The broker's supported API versions and throttle time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiVersionsResponse {
+    pub error: ErrorCode,
+    pub api_versions: Vec<ApiVersion>,
+    pub throttle_ms: i32,
+}
+
+impl Request for ApiVersionsRequest {
+    const API_KEY: i16 = 18;
+    const VERSION: i16 = 3;
+    const FLEXIBLE_RESPONSE_HEADER: bool = false;
+    type Response = ApiVersionsResponse;
+
+    fn write_body(&self, writer: &mut Writer) -> Result<(), Error> {
+        writer.string(&self.software_name)?;
+        writer.string(&self.software_version)?;
+        writer.no_tags();
+        Ok(())
+    }
+
+    fn read_body(reader: &mut Reader<'_>) -> Result<ApiVersionsResponse, Error> {
+        let error = ErrorCode(reader.i16()?);
+        if error == ErrorCode::UNSUPPORTED_VERSION {
+            // Try both layouts from the same bounded bytes and element budget.
+            let bytes = reader.take(reader.remaining())?;
+            let flexible = reader.within(bytes, |body: &mut Reader<'_>| {
+                read_flexible(body, error)
+            });
+            match flexible {
+                Ok(response) => Ok(response),
+                Err(flexible_error) => {
+                    match reader.within(bytes, |body: &mut Reader<'_>| read_legacy(body, error)) {
+                        Ok(response) => Ok(response),
+                        Err(_) => Err(flexible_error),
+                    }
+                }
+            }
+        } else {
+            read_flexible(reader, error)
+        }
+    }
+}
+
+/// Read a version entry's three fixed-width fields.
+fn read_version(reader: &mut Reader<'_>) -> Result<ApiVersion, Error> {
+    Ok(ApiVersion {
+        api_key: reader.i16()?,
+        min_version: reader.i16()?,
+        max_version: reader.i16()?,
+    })
+}
+
+/// Read a flexible version entry including its tag buffer.
+fn read_tagged_version(reader: &mut Reader<'_>) -> Result<ApiVersion, Error> {
+    let version = read_version(reader)?;
+    reader.skip_tags()?;
+    Ok(version)
+}
+
+/// Read the version 3 body after the error code.
+fn read_flexible(reader: &mut Reader<'_>, error: ErrorCode) -> Result<ApiVersionsResponse, Error> {
+    let api_versions = reader.array(7, read_tagged_version)?;
+    let throttle_ms = reader.i32()?;
+    reader.skip_tags()?;
+    Ok(ApiVersionsResponse { error, api_versions, throttle_ms })
+}
+
+/// Read the version 0 error body with its fixed-width array count.
+fn read_legacy(reader: &mut Reader<'_>, error: ErrorCode) -> Result<ApiVersionsResponse, Error> {
+    let count = usize::try_from(reader.i32()?).map_err(|_: std::num::TryFromIntError| Error::InvalidLength)?;
+    reader.count(count, 6)?;
+    let mut api_versions = Vec::new();
+    for _ in 0..count {
+        api_versions.push(read_version(reader)?);
+    }
+    Ok(ApiVersionsResponse { error, api_versions, throttle_ms: 0 })
+}

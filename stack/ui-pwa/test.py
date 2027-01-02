@@ -87,7 +87,7 @@ class Quiet(SimpleHTTPRequestHandler):
 
 
 def write_worker(program, site):
-    subprocess.run([program, str(site), "Open Rattle PWA test", "index.html",
+    subprocess.run([program, "--scheme", "web+notes", str(site), "Open Rattle PWA test", "index.html",
                     "index.html", "app.js", "pwa.js"], check=True, stdout=subprocess.DEVNULL)
 
 
@@ -252,6 +252,12 @@ def main():
             chrome.wait("window.stay === true", True, "no reload on the first install")
             print("ok installed and controlling")
 
+            read = chrome.page("Page.getAppManifest")
+            assert not read["errors"], read["errors"]
+            assert read["manifest"]["protocolHandlers"] == [
+                {"protocol": "web+notes", "url": f"{origin}/open?link=%s"}], read["manifest"]
+            print("ok the browser takes the app's scheme")
+
             server.stop()
             chrome.page("Page.reload")
             chrome.wait("document.getElementById('out')?.textContent", "v1", "offline reload")
@@ -298,9 +304,6 @@ def main():
                 raise SystemExit(f"FAIL redirected shell offline: {nav['errorText']}")
             chrome.wait("document.getElementById('out')?.textContent", "v3", "redirected shell offline")
             print("ok offline fallback to a redirected shell")
-            # Let Chrome finish its profile writes before TemporaryDirectory removes it.
-            chrome.send("Browser.close")
-            chrome.process.wait(timeout=5)
         finally:
             chrome.close()
             server.stop()

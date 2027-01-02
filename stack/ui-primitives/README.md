@@ -11,6 +11,7 @@ Each component is a plain state value, with a `key` method for the keyboard on t
 | [`src/alert_dialog.rt`](src/alert_dialog.rt) | A question that must be answered: starts on the cancel button, Tab stays on the buttons, Escape cancels only if there is a cancel button, a click outside leaves it open |
 | [`src/popover.rt`](src/popover.rt) | A button and a panel; Escape or a click outside closes it |
 | [`src/menu.rt`](src/menu.rt) | A menu button: arrows go round the items, Home/End, typeahead, Enter chooses, Escape and Tab close, even with every item disabled |
+| [`src/menubar.rt`](src/menubar.rt) | A named row of menus: Left/Right move between names or open the next menu, Down opens at the first item, Up at the last |
 | [`src/context_menu.rt`](src/context_menu.rt) | The menu of an area: opens by right click, a long press, the menu key or Shift+F10, and stays inside the window |
 | [`src/tabs.rt`](src/tabs.rt) | Tabs: Left/Right select and go round, only the selected tab takes Tab, other panels hidden |
 | [`src/accordion.rt`](src/accordion.rt) | Headings with buttons that show or hide named regions, one or several open |
@@ -24,6 +25,7 @@ Each component is a plain state value, with a `key` method for the keyboard on t
 | [`src/select.rt`](src/select.rt) | A combobox over a listbox: opens on the choice, Up/Down, typeahead, Enter chooses, Escape cancels |
 | [`src/listbox.rt`](src/listbox.rt) | A multi-select list box: Up/Down and typeahead move focus, Space and Shift+arrows toggle choices, Control+A selects all enabled options |
 | [`src/combobox.rt`](src/combobox.rt) | A text box that filters a list: matches any part of a label, arrows go round the matches, Enter chooses, Escape or leaving puts the choice back |
+| [`src/command_palette.rt`](src/command_palette.rt) | A modal search for commands: named groups, a live match count, arrows move and Enter runs, Escape returns focus |
 | [`src/number_field.rt`](src/number_field.rt) | A whole number typed or stepped by arrows and buttons: kept within its limits, half-typed text left alone until the user is done |
 | [`src/search_field.rt`](src/search_field.rt) | A search box with a clear button that appears once there is text: Escape clears it, and clearing returns focus to the box |
 | [`src/tags_input.rt`](src/tags_input.rt) | A field for tags: Enter or a comma adds one, empty and repeated ones are refused with a message, and Backspace selects the last tag before removing it |
@@ -180,6 +182,64 @@ The components hold state and markup; the app passes them what happened. For tho
 | Lightbox | The page and where it sits, the picture to show and the path of each small picture (`open`); `key` for Tab, Shift+Tab, Escape and arrows; `previous`, `next` or `show` for the buttons |
 | Tree view | A click on a name (`click`) or beside it, where the stylesheet draws the open or closed mark (`toggle`) |
 | Tags input | The text of the box after each edit (`type_text`); `leave` when focus leaves the whole field (not when it moves from the box to a tag); keys pressed on a tag (Backspace removes it) |
+
+## Command palette
+
+Pass the groups to `CommandPalette::new` in display order. Each group
+gives its name and a list of (command label, disabled) pairs. The
+returned command number is its zero-based index across all the groups,
+before filtering, so keep the caller's actions in the same order.
+
+Open it from a button or the app's chosen shortcut with `open`, render,
+then move focus to the returned search field path. The app supplies
+translated labels and a match-count formatter. While the palette is
+open, make the rest of the app inert, pass the whole input value after
+each edit to `type_text`, and pass unmodified keys (and Shift+Tab) to
+`key`. Leave composition keys to the input method and pass modified
+text editing keys to the renderer. Prevent the native action when
+`Reply::handled` is true. Put DOM focus where `Reply::focus` says after
+rendering and keep the active option in view; the input uses
+`aria-activedescendant` for that option. If a click on a non-focusable
+part leaves focus on the dialog, Up and Down return it to the input and
+move the active option; Enter only returns focus. The count is in a
+polite live region; a screen reader may not announce the initial count
+when the dialog first appears.
+
+Pass clicks on options to `click` with the original command index from
+`data-command`; tie the close button's activation to `close`. Render
+the closed state before restoring focus and running the returned
+command, if any. If it opens another view or removes the opener, focus
+may go to a suitable element there instead.
+
+The [rendering example](examples/command_palette.rt) shows the whole
+list with no argument, the filtered list with an argument such as
+`open`, and the empty state with a query matching nothing.
+
+## Menu bar
+
+`Menubar::new` takes an ID prefix and the names of the menus, each with
+its own list of (label, disabled) commands. Give `view` a name for the
+whole bar. This is a widget in the app's view, not a platform menu bar.
+
+Pass each key with the renderer's actual `Focus` (menu title or command)
+and cancel the default key action when `Reply::handled` is true. In a
+right-to-left view, swap the horizontal keys with `Key::in_direction`
+before passing them on. Send title clicks to `click_menu` and command
+clicks to `click_item`. Render before applying a returned focus target;
+if `chose` is set, run the command at that zero-based (menu, item) pair.
+Disabled commands can receive focus but cannot be chosen.
+
+Tab and Shift+Tab use the renderer's default focus movement. The bar
+keeps one Tab stop: the active command in an open popup, or the current
+title when no command has focus. If focus lands on a title other than
+the current Tab stop, Tab makes that title the stop and closes any
+old popup. Report focus leaving the bar to `leave`. From a popup
+command, the popup must stay open until focus moves, rather than
+closing between keydown and the default action.
+If a terminal page has no other Tab stop, focus may wrap to the same
+command without a focus event. Escape then closes the popup and
+returns focus to its title. Also call `leave` on an outside click.
+Hovering over another title does not switch the open menu.
 
 ## Feed
 

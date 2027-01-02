@@ -1,6 +1,6 @@
 //! UUIDs against the RFC 9562 layout: the canonical text form and the
 //! braced and URN forms, the nil and max UUIDs, version and variant,
-//! version 4 and version 7 from known inputs, malformed text, byte-order
+//! versions 4, 6, 7 and 8 from known inputs, malformed text, byte-order
 //! comparison, the monotonicity of `GeneratorV7`, and the random-source
 //! error paths.
 
@@ -547,4 +547,41 @@ fn the_generator_compares_times_on_48_bits() {
     let second = generator.next_with((1 << 48) + 999, must_not_be_called).unwrap();
     assert_eq!(&second.as_bytes()[..6], &first.as_bytes()[..6]);
     assert!(second > first);
+}
+
+/// RFC 9562 appendix A.5, and the truncation of the timestamp and the
+/// clock sequence.
+#[test]
+fn version6_from_known_values() {
+    let node = [0x9F, 0x6B, 0xDE, 0xCE, 0xD8, 0x46];
+    let u = Uuid::new_v6(0x1EC9414C232AB00, 0x33C8, node);
+    assert_eq!(u.to_string(), "1ec9414c-232a-6b00-b3c8-9f6bdeced846");
+    assert_eq!(u.version(), 6);
+    assert_eq!(u.variant(), Variant::Rfc9562);
+    assert_eq!(Uuid::new_v6(0xF1EC9414C232AB00, 0xF3C8, node), u);
+    let max = Uuid::new_v6(u64::MAX, u16::MAX, [0xFF; 6]);
+    assert_eq!(max.to_string(), "ffffffff-ffff-6fff-bfff-ffffffffffff");
+}
+
+/// Later timestamps give greater UUIDs, across the borders of the three
+/// timestamp fields, whatever the clock sequence and node.
+#[test]
+fn version6_sorts_by_timestamp() {
+    for border in [1u64 << 12, 1 << 28, 1 << 59] {
+        let before = Uuid::new_v6(border - 1, u16::MAX, [0xFF; 6]);
+        let after = Uuid::new_v6(border, 0, [0; 6]);
+        assert!(before < after, "{before} {after}");
+    }
+}
+
+/// RFC 9562 appendix B.1, and that only six bits change.
+#[test]
+fn version8_keeps_the_other_122_bits() {
+    let bytes = [0x24, 0x89, 0xE9, 0xAD, 0x2E, 0xE2, 0x0E, 0x00, 0x0E, 0xC9, 0x32, 0xD5, 0xF6, 0x91, 0x81, 0xC0];
+    let u = Uuid::new_v8(bytes);
+    assert_eq!(u.to_string(), "2489e9ad-2ee2-8e00-8ec9-32d5f69181c0");
+    assert_eq!(u.version(), 8);
+    assert_eq!(u.variant(), Variant::Rfc9562);
+    assert_eq!(Uuid::new_v8([0; 16]).to_string(), "00000000-0000-8000-8000-000000000000");
+    assert_eq!(Uuid::new_v8([0xFF; 16]).to_string(), "ffffffff-ffff-8fff-bfff-ffffffffffff");
 }

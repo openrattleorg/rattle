@@ -118,6 +118,8 @@ fn doc_lines(inside: &str) -> String {
 }
 
 pub fn read(source: &str) -> Result<Vec<Token>, String> {
+    // Some editors write this mark first.
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let text: Vec<char> = source.chars().collect();
     let mut tokens = Vec::new();
     let mut at = 0;

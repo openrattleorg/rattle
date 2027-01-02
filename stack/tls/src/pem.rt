@@ -113,8 +113,12 @@ fn blocks(text: &str) -> Result<Vec<Block<'_>>, PemError> {
         let begin = bound.strip_prefix("-----BEGIN ").and_then(|rest| rest.strip_suffix("-----"));
         let end = bound.strip_prefix("-----END ").and_then(|rest| rest.strip_suffix("-----"));
         if begin.is_none() && end.is_none() {
-            let start = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-            if start.starts_with("-----BEGIN") || start.starts_with("-----END") {
+            // (a line that ends in CR alone is not one of the two kinds that are read, but a block may follow it)
+            let looks = line.split('\r').any(|line| {
+                let start = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+                start.starts_with("-----BEGIN") || start.starts_with("-----END")
+            });
+            if looks {
                 return Err(PemError::BadBlock("a line that looks like the edge of a block is not one"));
             }
         }
@@ -769,6 +773,8 @@ mod tests {
         assert_eq!(certificates(&middle).unwrap_err(), PemError::BadBlock("a line that looks like the edge of a block is not one"));
         // lines that start like a boundary and are not one, in front of, between and after the blocks, and inside one
         let edge = PemError::BadBlock("a line that looks like the edge of a block is not one");
+        // a comment that ends in CR alone, and then a block
+        assert_eq!(certificates(&format!("{chain}note\r{chain}")).unwrap_err(), edge);
         for bad in [" -----BEGIN CERTIFICATE-----", "\t-----BEGIN CERTIFICATE-----", "-----BEGIN CERTIFICATE----", "-----BEGIN CERTIFICATE-----x", "-----BEGIN CERTIFICATE", "-----BEGIN", "-----END CERTIFICATE-----x", "-----END", "-----END CERTIFICATE----"] {
             for text in [format!("{bad}\n{LEAF}"), format!("{LEAF}{bad}\n{CA}"), format!("{chain}{bad}\n"), LEAF.replacen("\n", &format!("\n{bad}\n"), 1)] {
                 assert_eq!(certificates(&text).unwrap_err(), edge, "{bad:?}");

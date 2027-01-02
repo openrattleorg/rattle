@@ -8,6 +8,9 @@ use std::fmt;
 /// The largest error body read from a server response, in bytes.
 pub const MAX_ERROR_BODY: usize = 64 * 1024;
 
+/// The longest name of an error that is kept.
+const MAX_CODE: usize = 64;
+
 /// What a cloud monitoring endpoint said when it refused a request. Its `Debug`
 /// leaves out the message, in which a service may repeat what was sent.
 #[derive(Clone, PartialEq, Eq)]
@@ -50,6 +53,8 @@ pub enum Error {
     BadInput(&'static str),
     /// A header name or value is invalid.
     BadHeader(&'static str),
+    /// The keys of a container's role on AWS could not be had. Nothing was sent.
+    Keys(object_store::role::Error),
     /// The signing date given by the caller does not exist.
     BadDate(&'static str),
     /// A name, message, batch or request body is over its size limit.
@@ -69,6 +74,7 @@ impl fmt::Display for Error {
         match self {
             Error::BadInput(w) => write!(f, "bad input: {w}"),
             Error::BadHeader(w) => write!(f, "bad header: {w}"),
+            Error::Keys(e) => e.fmt(f),
             Error::BadDate(w) => write!(f, "bad date: {w}"),
             Error::TooLarge(w) => write!(f, "too large: {w}"),
             Error::Server(e) => e.fmt(f),
@@ -97,7 +103,52 @@ pub(crate) fn map_client_error(e: client::Error) -> Error {
     })
 }
 
-/// Parses a JSON or plain error response into `Error::Server`.
+/// The text of the first `<tag>` element of `text`.
+fn element(text: &str, tag: &str) -> Option<String> {
+    let (_, rest) = text.split_once(&format!("<{tag}>"))?;
+    rest.split_once(&format!("</{tag}>")).map(|(inside, _)| unescape(inside))
+}
+
+/// `text` with the characters that XML's own five names and numbers stand for. Another `&` stays as it is.
+fn unescape(text: &str) -> String {
+    let mut parts = text.split('&');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        match part.split_once(';').and_then(|(name, rest)| Some((character(name)?, rest))) {
+            Some((c, rest)) => {
+                out.push(c);
+                out.push_str(rest);
+            }
+            None => {
+                out.push('&');
+                out.push_str(part);
+            }
+        }
+    }
+    out
+}
+
+/// The character that the entity `name` stands for: one of the five of XML, or a number.
+fn character(name: &str) -> Option<char> {
+    match name {
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "amp" => Some('&'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let number = name.strip_prefix('#')?;
+            let number = match number.strip_prefix('x') {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => number.parse(),
+            };
+            char::from_u32(number.ok()?)
+        }
+    }
+}
+
+/// Parses an error response into `Error::Server`: JSON, or the XML that CloudWatch answers to `PutMetricData`. In
+/// Google's JSON `status` has the name and `code` repeats the HTTP status as a number, so only text is a code.
 pub(crate) fn parse_server_error(response: &client::Response) -> Error {
     let slice = &response.body[..response.body.len().min(MAX_ERROR_BODY)];
     let text = String::from_utf8_lossy(slice);
@@ -105,16 +156,19 @@ pub(crate) fn parse_server_error(response: &client::Response) -> Error {
     let mut message = String::new();
     if let Ok(value) = json::decode(&text) {
         let obj = value.get("error").unwrap_or(&value);
-        if let Some(c) = obj.get("code").or_else(|| obj.get("status")).or_else(|| obj.get("__type")) {
-            if let Some(s) = c.as_str() {
-                code = s.to_string();
-            } else if let Some(n) = c.as_f64() {
-                code = format!("{n}");
-            }
+        if let Some(name) = ["status", "code", "__type"].iter().find_map(|field| obj.get(field)?.as_str()) {
+            code = name.to_string();
         }
         if let Some(m) = obj.get("message").or_else(|| obj.get("Message")).and_then(|v| v.as_str()) {
             message = m.to_string();
         }
+    } else {
+        code = element(&text, "Code").unwrap_or_default();
+        message = element(&text, "Message").unwrap_or_default();
     }
+    // AWS may put a namespace and `#` before the name, and `:` and an address after it. The code is printed, so it
+    // keeps only what a name is made of.
+    let name = code.split(':').next().and_then(|name| name.rsplit('#').next()).unwrap_or_default();
+    let code = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.')).take(MAX_CODE).collect();
     Error::Server(ServerError { status: response.status, code, message })
 }

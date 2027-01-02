@@ -1,0 +1,47 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What counter mode of src/gcm.rt needs: the counter blocks of the nonce, and counter mode as a whole.
+
+from Prim.Native.Nat use bit_xor, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.gcm.specs use be_bytes, counter_block
+from native.List use take-take, drop, drop-append, drop-drop, drop_of_length-le, length, take, take-append_of_le, take_of_length-le
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- The first `n` items of a list that begins with `n` items.
+pub take-n : (u w : List ℕ) (n : ℕ) → length u ≡ n → take n (u ++ w) ≡ u
+take-n u w n h = take-append_of_le n u w omega ∙ take_of_length-le u {i = n} omega
+
+-- The four bytes of a counter below 2^32.
+pub big-be4 : (c : ℕ) → c < 2 ^ 32 → big_endian 4 c ≡ be_bytes 4 (c % 2 ^ 32)
+big-be4 c h = grind_qf
+
+-- One more block written into the part of a list that follows what is written already.
+pub write-step : (p r c z : List ℕ) (o : ℕ) → length p ≡ o → length c ≡ 16 → r ≡ drop o z
+    → take o (p ++ r) ++ c ++ drop (o + 16) (p ++ r) ≡ (p ++ c) ++ drop (o + 16) z
+write-step p r c z o hp hc hr =
+    let d : drop (o + 16) p ≡ [] = drop_of_length-le p {i = o + 16} omega in
+    let e : o + 16 - length p ≡ 16 = omega in
+    ap₂ (λ u v. u ++ c ++ v) (take-n p r o hp)
+      (drop-append (o + 16) p r ∙ ap₂ ◌++◌ d (ap (λ k. drop k r) e ∙ ap (drop 16) hr ∙ drop-drop 16 o z))
+    ∙ ap (λ u. u ++ drop (o + 16) z) (ap (λ u. u) refl)
+
+pub write-mid : (p r c z : List ℕ) (o : ℕ) → length p ≡ o → length c ≡ 16 → r ≡ drop o z
+    → take o (take (o + 16) (p ++ r)) ++ c ++ drop (o + 16) (p ++ r) ≡ (p ++ c) ++ drop (o + 16) z
+write-mid p r c z o hp hc hr =
+    let m : min o (o + 16) ≡ o = omega in
+    ap (λ u. u ++ c ++ drop (o + 16) (p ++ r)) (take-take o (o + 16) (p ++ r) ∙ ap (λ k. take k (p ++ r)) m)
+      ∙ write-step p r c z o hp hc hr
+
+-- The last block of the nonce and a counter that wrapped.
+pub cb-wrap : (nonce : List ℕ) (w x : ℕ) → w ≡ x % 2 ^ 32 → counter_block nonce w ≡ counter_block nonce x
+cb-wrap nonce w x h =
+    let m : x % 2 ^ 32 % 2 ^ 32 ≡ x % 2 ^ 32 = omega in
+    ap (λ t. nonce ++ be_bytes 4 (t % 2 ^ 32)) h ∙ ap (λ t. nonce ++ be_bytes 4 t) m
+
+-- Below the longest message that `gcm.rt` takes, the counter of counter mode never wraps: every block that is used has
+-- the counter 2 + j with j below the number of blocks, and that is below 2^32.
+pub counter-no-wrap : (len j : ℕ) → len ≤ 2 ^ 36 - 32 → j < (len + 15) / 16 → (2 + j) % 2 ^ 32 ≡ 2 + j
+counter-no-wrap len j h hj = omega

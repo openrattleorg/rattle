@@ -114,6 +114,7 @@ impl Tables {
         self.assumed.push(row);
     }
 
+    /// The associated type at `index` among those that had to outlive something, or `None` past the last.
     #[inline]
     pub fn required(&self, index: u32) -> Option<Projection>
         ensures valid { IfSome result (IsProjection self.now) }
@@ -122,6 +123,7 @@ impl Tables {
         self.required.find(Id::new(index))
     }
 
+    /// Records an associated type that has to outlive something.
     #[inline]
     pub fn push_required(&mut self, row: Projection)
         requires { IsProjection self.old row }
@@ -130,6 +132,7 @@ impl Tables {
         self.required.push(row);
     }
 
+    /// Queues an origin that the current search has yet to give.
     #[inline]
     pub fn push_pending(&mut self, row: OriginId)
         requires { HasOrigin self.old row }
@@ -138,6 +141,7 @@ impl Tables {
         self.pending.push(row);
     }
 
+    /// Takes the origin that was queued last for the current search.
     #[inline]
     pub fn pop_pending(&mut self) -> Option<OriginId>
         ensures grows { KeepsOrigins self.old self.new }
@@ -146,6 +150,7 @@ impl Tables {
         self.pending.pop()
     }
 
+    /// Notes two regions that the current step relates inside a function's type or a bound.
     #[inline]
     pub fn push_in_code(&mut self, from: RegionId, to: RegionId)
         requires { HasRegion self.old from × HasRegion self.old to }
@@ -155,11 +160,13 @@ impl Tables {
         self.in_code.push((from, to, step));
     }
 
+    /// Whether any pair that `push_in_code` noted has yet to be popped.
     #[inline]
     pub fn has_in_code(&self) -> bool {
         self.in_code.len() > 0
     }
 
+    /// Takes the pair that `push_in_code` noted last, with the step that related it.
     #[inline]
     pub fn pop_in_code(&mut self) -> Option<(RegionId, RegionId, StepId)>
         ensures grows { Grows self.old self.new }
@@ -169,6 +176,7 @@ impl Tables {
         self.in_code.pop()
     }
 
+    /// Notes a region of a `dyn` that the current step makes, with the `dyn`'s own lifetime.
     #[inline]
     pub fn push_in_object(&mut self, region: RegionId, own: OriginId)
         requires { HasRegion self.old region × HasOrigin self.old own }
@@ -178,6 +186,7 @@ impl Tables {
         self.in_objects.push((region, own, step));
     }
 
+    /// Takes the region that `push_in_object` noted last, with the `dyn`'s lifetime and the step that made it.
     #[inline]
     pub fn pop_in_object(&mut self) -> Option<(RegionId, OriginId, StepId)>
         ensures grows { Grows self.old self.new }
@@ -187,6 +196,7 @@ impl Tables {
         self.in_objects.pop()
     }
 
+    /// Keeps what was found for a part of a witness that an item stores, and gives its row for `stored`.
     pub fn push_stored(&mut self, row: Found) -> Id<key::Row>
         requires { HasEvidence self.old row.evidence × (row.subject.end ≤ self.old.regions) }
         ensures { Grows self.old self.new }
@@ -194,6 +204,7 @@ impl Tables {
         self.stored.push(row)
     }
 
+    /// What `push_stored` kept in this row, or `None` if the table has no such row.
     pub fn stored(&self, row: Id<key::Row>) -> Option<Found>
         ensures {
             IfSome result
@@ -203,6 +214,7 @@ impl Tables {
         self.stored.find(row)
     }
 
+    /// Keeps an associated type whose flows have to wait for the others, with the step at which to add them.
     #[inline]
     pub fn push_undecided(&mut self, row: (Projection, StepId))
         requires { IsProjection self.old row.0 × IsReached self.old row.1 }
@@ -211,6 +223,7 @@ impl Tables {
         self.undecided.push(row);
     }
 
+    /// Takes the associated type that `push_undecided` kept last, with its step.
     #[inline]
     pub fn pop_undecided(&mut self) -> Option<(Projection, StepId)>
         ensures grows { Grows self.old self.new }
@@ -219,16 +232,19 @@ impl Tables {
         self.undecided.pop()
     }
 
+    /// The errors so far, each with the step at which it was recorded.
     pub fn errors(&self) -> &Table<key::Row, (StepId, Error)>
         ensures { Each result.now (λ it. IsReached self.now it.0) }
     {
         &self.errors
     }
 
+    /// Whether any error has been recorded. A refusal of the program isn't one: `fault` reports that.
     pub fn has_errors(&self) -> bool {
         self.errors.len() > 0
     }
 
+    /// Records `error` at the current step. Unlike `Relations::report`, it doesn't mark the step as one to keep.
     pub fn push_error(&mut self, error: Error)
         ensures grows { Grows self.old self.new }
         ensures regions { self.new.regions ≡ self.old.regions }
@@ -237,6 +253,7 @@ impl Tables {
         self.errors.push((step, error));
     }
 
+    /// Drops what is left of the search before.
     #[inline]
     pub fn clear_pending(&mut self)
         ensures { KeepsOrigins self.old self.new }
@@ -244,6 +261,7 @@ impl Tables {
         self.pending.clear();
     }
 
+    /// Forgets the tied origins, so that the next step gets new ones.
     #[inline]
     pub fn clear_tied(&mut self)
         ensures { Grows self.old self.new }

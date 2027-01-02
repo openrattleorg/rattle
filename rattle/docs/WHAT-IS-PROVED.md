@@ -1,10 +1,10 @@
 # What "proved" means
 
-In short: when a proved build of your program ends with a verdict, your program's contracts hold of its MIR (the compiler's intermediate code, the last step before machine code), and no run of that MIR has undefined behavior ([the threat model](THREAT_MODEL.md#what-a-verified-build-guarantees)). A second theorem, proved once about the compiler and not by your build, says that an executable built with a verdict does only what that MIR allows, on a model of x86-64 and Linux. This page goes from what you get, to what you have to trust, to the formal statement. Where a line number is named, a number may drift, so search for the name.
+In short: when a proved build of your program ends with a verdict, `main`'s contract holds of its MIR (the compiler's intermediate code, the last step before machine code), and no run of that MIR has undefined behavior ([the threat model](THREAT_MODEL.md#what-a-verified-build-guarantees)). A second theorem, proved once about the compiler and not by your build, says that an executable built with a verdict does only what that MIR allows, on a model of x86-64 and Linux. It doesn't cover a program with [foreign code](THREAT_MODEL.md#with-foreign-code). For such a program the first promise rests on the contracts of its foreign functions too: each is an axiom, and one that is wrong voids it. This page goes from what you get, to what you have to trust, to the formal statement. Where a line number is named, a number may drift, so search for the name.
 
 ## What you get
 
-For an executable that comes with a verdict, if everything under "What you have to trust" is right, then:
+For an executable that comes with a verdict and has no foreign code, if everything under "What you have to trust" is right, then:
 
 - **No undefined behavior,** for any arguments and environment that the loader accepts (at most 6 MiB) and any schedule of threads.
 - **`main`'s contract holds:** `ensures`, "never panics" if the contract says so, and "ends" if `main` is `#[total]` and no thread is starved.
@@ -14,14 +14,17 @@ The second theorem is [`IsCompiledFrom`](../compiler/backend/refinement/linux/sp
 
 ## What you have to trust
 
+The threat model has [the full list](THREAT_MODEL.md#what-is-trusted). In short:
+
 - **The checker.** AnTT's kernel and elaborator are not themselves verified ([threat model](THREAT_MODEL.md#what-is-trusted), [AnTT overview](../../antt/docs/overview.md)). If you tell Bazel to take prechecked proofs, you also trust whatever produced them.
 - **The front end.** A wrong step from source to MIR gives a proof of another program ([details](THREAT_MODEL_DETAILS.md), lines 7 to 8).
 - **The compiler binary.** The backend's source has the theorem, and the `rattle` you run is built without a verdict ([lines 8 and 49](THREAT_MODEL_DETAILS.md)).
+- **The driver and the build.** The code that asks AnTT and acts on its answer, Bazel, the build rules, and their caches as well as AnTT's ([threat model](THREAT_MODEL.md#what-is-trusted)).
 - **The definitions.** MIR's semantics ([README](../logic/semantics/README.md)), the claims ([README](../logic/guarantees/README.md)) and the statement below are read, not proved.
 - **The processor and system model.** The host needs eleven features (SSE3 to SSE4.2, POPCNT, LZCNT, BMI1, BMI2, AVX, AVX2, FMA), OS support for AVX, and AVX-512 if the build asks. [`CLAIM.md`](../../x86-model/x86-user/docs/CLAIM.md) says how the model is tested: its Lean twin against builds of Linux 6.18, often on an emulated processor, with the AnTT model assumed equal. It is not proved, and it misses some rare runs.
-- **The environment.** The world sends only `SIGPIPE`, signals the program subscribed to, and fatal ones; no seccomp filter refuses a usual use of a call the program needs; no open file is the process's own memory (`/proc/self/mem`); descriptors 0, 1 and 2 are open. [`DETAILS.md`](../compiler/backend/refinement/DETAILS.md#what-is-assumed) lists most of it, and `CLAIM.md` the rest.
+- **The environment.** No debugger is attached, and no other process changes the program's memory, registers or executable ([threat model](THREAT_MODEL.md#the-machine)). The world sends only `SIGPIPE`, signals the program subscribed to, and fatal ones; no seccomp filter refuses a usual use of a call the program needs; no open file is the process's own memory (`/proc/self/mem`); descriptors 0, 1 and 2 are open. [`DETAILS.md`](../compiler/backend/refinement/DETAILS.md#what-is-assumed) lists most of it, and `CLAIM.md` the rest.
 - **Fairness.** `Run-Fair` asks that no thread is starved and no step is held up forever. That is assumed of the real machine ([`CLAIM.md`](../../x86-model/x86-user/docs/CLAIM.md#fairness)). Under a real-time or deadline scheduling policy one thread can starve another, and then only safety holds.
-- **Axioms.** A crate may opt into some, and every verified build prints them ([threat model](THREAT_MODEL.md#with-axioms-in-proofs)).
+- **Axioms.** A crate may opt into some ([threat model](THREAT_MODEL.md#with-axioms-in-proofs)), and the contract of every foreign function that the program calls is one. Every verified build prints them.
 
 ## What it does not say
 

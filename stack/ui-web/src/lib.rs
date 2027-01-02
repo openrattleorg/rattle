@@ -22,8 +22,12 @@ pub mod hydration;
 pub mod js;
 pub mod languages;
 pub mod lazy;
+pub mod media;
 pub mod notify;
+pub mod opened;
+pub mod passkey;
 pub mod print;
+pub mod safe_area;
 pub mod script;
 pub mod share;
 #[cfg(not(target_arch = "wasm32"))]

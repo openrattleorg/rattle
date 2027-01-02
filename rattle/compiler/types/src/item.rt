@@ -402,21 +402,27 @@ impl Item {
         if table.has(ty) { Some(ty) } else { None }
     }
 
+    /// Sets the stage that `stage` reads. A copy carries its stage over with this.
     pub fn set_stage(&mut self, stage: u64) {
         let own = Arc::make_mut(&mut self.shared);
         own.set_stage(stage);
     }
 
+    /// Sets the linked item whose body or meaning this is, as `defines` reads it.
     fn set_defines(&mut self, linked: Option<ItemId>) {
         let own = Arc::make_mut(&mut self.shared);
         own.set_defines(linked);
     }
 
+    /// Sets how widely the item is visible: publicly, or within a module and those
+    /// inside it. For a closure's item the scope is the function or static that
+    /// holds it, which `enclosing_function` reads.
     pub fn set_visibility(&mut self, visibility: Visibility) {
         let own = Arc::make_mut(&mut self.shared);
         own.header.visibility = visibility;
     }
 
+    /// Sets the owner and initializer of a constant, as `constant` reads them.
     pub fn set_constant(&mut self, owner: Owner, initializer: Initializer) {
         let own = Arc::make_mut(&mut self.shared);
         own.header.constant = Some((owner, initializer));
@@ -468,6 +474,7 @@ impl Item {
         }
     }
 
+    /// Sets the variant a constant is written as, as `variant` reads it.
     pub fn set_variant(&mut self, variant: Option<(u32, u32)>) {
         let own = Arc::make_mut(&mut self.shared);
         own.header.variant = variant;
@@ -516,6 +523,9 @@ impl Item {
         Some(copy)
     }
 
+    /// Sets the outlives bounds, when the table has the type each `Outlives::Type`
+    /// bound names; `None` when it has not. Lifetime references are not checked, so
+    /// a lifetime-only bound is set even when it names an undeclared lifetime.
     pub fn try_set_outlives(&mut self, outlives: Vec<Outlives>) -> Option<()>
         ensures { HasOutlives self.old.table outlives → IsSome result }
     {
@@ -550,10 +560,17 @@ impl Encode for Item {
     }
 }
 
+/// How widely an item is visible: to all, or within a module and those inside it.
+/// The scope is not always a module: a closure's item and a promoted static name the
+/// function or static that encloses them, and an opaque type's hidden field names the
+/// type's own ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
     Public,
-    /// In this module and those inside it.
+    /// In this module and those inside it. The ID can also name the function or
+    /// static that encloses a closure's item or a promoted static, or an opaque
+    /// type's own ID for its hidden field. `enclosing_function` reads the scope
+    /// of a closure's item.
     Within(ItemId),
 }
 
@@ -583,6 +600,8 @@ impl Encode for Visibility {
     }
 }
 
+/// What an item is: a type, a trait, an impl or a function, or an alias, constant,
+/// static or thread local, which each name a type of the table.
 #[derive(Clone, Drop, PartialEq)]
 pub enum ItemKind {
     Type(Definition),
@@ -856,6 +875,8 @@ impl Encode for GhostMembers {
     }
 }
 
+/// What a trait declares: its parts, methods, constants and final methods, and whether
+/// it is a marker, unsafe, or has ghost members or contracts.
 #[derive(Clone, Drop, PartialEq)]
 pub struct Trait {
     is_marker: bool,
@@ -903,6 +924,8 @@ impl Encode for Trait {
     }
 }
 
+/// A part of a trait: `Self` or an associated type by name, a witness for a supertrait
+/// or a bound, or a family.
 #[derive(Drop, PartialEq)]
 pub enum Part {
     Type(Name),

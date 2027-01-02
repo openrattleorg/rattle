@@ -1,155 +1,253 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- The functions that take a `&mut` to an `Rc`.
-
 from RattleGenerated.Prelude use ThisTarget
 mod Unique {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.alloc.contracts {𝓁} as alloc_contracts
+use Rattle.alloc.mir as alloc_mir
+use Rattle.alloc.types {𝓁} as alloc_types
+use Rattle.core.contracts {𝓁} as core_contracts
+from Rattle.core.specs.Lemmas.Steps.Allocating {𝓁} use asking_less
+from Rattle.core.specs.Lemmas.Steps.Allowances {𝓁} use by_listed
 from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use
-    calls_down, naming_latest_pointer, naming_pointer, passing_in, scalar_owned, starred_part,
-    with_plain
+    calls_down, naming_pointer, never_returns, nth_pointer, passing_in, rewriting_latest,
+    scalar_owned, scalars, the_callee, with_plain
+from Rattle.core.specs.Lemmas.Steps.Calling {𝓁} use calling_at
 from Rattle.core.specs.Lemmas.Steps.Entering {𝓁} use entered, passed_on
 from Rattle.core.specs.Lemmas.Steps.Invoking use invoking
-from Rattle.core.specs.Lemmas.Steps.Listed {𝓁} use asking_listed, implementing_listed
-from Rattle.core.specs.Lemmas.Tokens {𝓁} use bounded_callee
-from Rattle.core.specs.Lemmas.Written use to_clause
-use Rattle.std.contracts {𝓁} as contracts
-use Rattle.std.crate.contracts {𝓁} as private_contracts
-use Rattle.std.crate.goals {𝓁} as goals
+from Rattle.core.specs.Lemmas.Steps.Listed {𝓁} use implementing_listed, may_allocate
+from Rattle.core.specs.Lemmas.Steps.Wrappers {𝓁} use as_tuple, tuple_in, tuple_parts
+from Rattle.core.specs.Lemmas.Tokens {𝓁} use bounded_callee, live_inside
+from Rattle.core.specs.Lemmas.Unsafe.Allocator.Trait {𝓁} use value_out
+from Rattle.core.specs.Lemmas.Written use fact_among, fact_of, to_clause
+from Rattle.core.specs.Unsafe.Allocator.Trait use life_of
 from Rattle.std.crate.proofs.Rc.Counting {𝓁} use
-    as_shared, both_counts, close_counts, open_as_owner, takes_all
-from Rattle.std.crate.proofs.Rc.Laws {𝓁} use Rc, rc_in, rc_out
-from Rattle.std.crate.proofs.Shared.ArcParts {𝓁} use its_pointer, none_in, option_type, some_in
-use Rattle.std.crate.src
-from Rattle.std.specs.Owners.Arc {𝓁} use arc_to, is_new, value_in
+    as_shared, both_counts, close_counts, just_made, open_as_owner, takes_all
+from Rattle.std.crate.proofs.Rc.Laws {𝓁} use Rc, look_rc, rc_fields, rc_in, rc_of, rc_out
+from Rattle.std.crate.proofs.Shared.Allocating {𝓁} use members, the_only, to_allocate
+from Rattle.std.crate.proofs.Shared.ArcParts {𝓁} use none_in, option_type, some_in
+from Rattle.std.crate.proofs.Shared.Blocks {𝓁} use inner_shape, room_to_fill
+from Rattle.std.crate.proofs.Shared.Handles {𝓁} use lend_value
+from Rattle.std.specs.Owners.Arc {𝓁} use funique as arc_unique, value_in
+from Rattle.std.specs.Owners.Handles {𝓁} use handle_to
+from Rattle.std.specs.Owners.Rc {𝓁} use origin_of
 from RattleAssertions.Assertion {𝓁} use Resources, emp
 from RattleAssertions.Shares use whole
 from RattleContracts.Steps use implementing
 from RattleContracts.Steps {𝓁, 𝓁} use leaving
-from RattleDescriptions.DataType {𝓁} use fields_use
-from RattleLanguage.Value use Value, ptr
+from RattleDescriptions.Callable {𝓁} use callable
+from RattleDescriptions.DataType {𝓁} use fields_use, structure_in
+from RattleDescriptions.Use {𝓁} use mir_type
+from RattleFloats.Tracking use result
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
 from RattleOwnership.Builtin {𝓁} use Mut
-from RattleOwnership.Meaning {𝓁} use mean, own, place
+from RattleOwnership.Lifetime use ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use own, place
 from RattleOwnership.Model use left_of, nil, number, pair, right_of
 from RattleOwnership.Name {𝓁} use concrete_of
 from RattleOwnership.Place {𝓁} use points
-from RattleOwnership.Proofs.Lifetime use ⊑_trans
-from RattleOwnership.References use mut, mut_name, mut_now, reference
+from RattleOwnership.Proofs.Lifetime use ⊑_parent, ⊑_static, ⊑_trans
+from RattleOwnership.References use mut, mut_name, mut_now, variant
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
 from RattleOwnership.Tokens use halved
-from RattleOwnership.Values use first_value, other_values, pointer_of
+from RattleOwnership.Values use field_pointer, first_value, other_values, pointer_of
 from RattleSep.Obtaining use learn
+from RattleSep.Places.Fields {𝓁} use fields_points, points_fields
 from RattleSep.Places.Laws {𝓁} use points_place, points_room
-from RattleSep.Statements.Accesses {𝓁} use loading, loading_from, storing
+from RattleSep.Script {𝓁} use refute, ◌▸◌
+from RattleSep.Statements.Accesses {𝓁} use loading, releasing, reserving, storing
 from RattleSep.Statements.Copies {𝓁} use converting, past_copies
-from RattleSep.Statements.Effects {𝓁} use addressing, known_variant
+from RattleSep.Statements.Effects {𝓁} use addressing
 from RattleSep.Statements.Scalars use as_raw
-from RattleSep.Statements.Steps {𝓁} use assigning, branching, returning
+from RattleSep.Statements.Steps {𝓁} use assigning, branching, returning, switching
+from RattleSep.Statements.Symbolic use directly
 from RattleSpecs.Contract {𝓁} use the_logic
 from RattleSpecs.Proofs.SepAssertion {𝓁} use
-    add_emp, alone, along, assoc, first, itself, mono, rotate, same, ◌⨾◌
+    add_emp, alone, along, assoc, assoc', first, itself, mono, same, ◌⨾◌
 from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right
 from RattleSpecs.Proofs.SepObtaining use obtain
-from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each
-from RattleSpecs.Proofs.SepScript {𝓁} use have, update, ◌>>=◌, ◌>>◌
-from RattleStatements.Goal {𝓁} use at_height
-from RattleStatements.Proofs.Calls {𝓁} use
-    all_met_above, called, declared_at, goal_contract, known_by, while_it_lasts
-from RattleStatements.Proofs.Floors {𝓁} use may_call_at, to_height
+from RattleSpecs.Proofs.SepQuantifiers use choosing
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    by, cases, entailed, exact, from, have, update, ◌>>=◌, ◌>>◌
+from RattleStatements.Proofs.Calls {𝓁} use goal_contract, known_by, while_it_lasts
 from RattleStatements.Use {𝓁} use calls_function
 from RattleTypes.Alive {𝓁} use alive_join, alive_split
 from RattleTypes.Builtin.Mutable {𝓁} use mut_close, mut_drop, mut_open, mut_shape
-from RattleTypes.Lifetime use meet_left, meet_right, ⊑_refl
-from RattleTypes.Observing use observed_both, observed_mono
-from RattleTypes.Slice.References {𝓁} use mut_onto
+from RattleTypes.Builtin.Owned {𝓁} use data_in
+from RattleTypes.Builtin.Shared {𝓁} use lend_shared, ref_in, ref_out, shared_back
+from RattleTypes.Lifetime use meet_left, meet_right, ⊑_meet, ⊑_refl
+from RattleTypes.Observing use observed_both, observed_mono, observed_possible, observed_twice
+from RattleTypes.Rules.Borrows {𝓁} use begin_lifetime, end_lifetime, within
+from RattleTypes.Rules.Inclusion {𝓁} use included_shorter, included_twice
 from RattleTypes.Tracking {𝓁} use tracks_ends
-from RattleTyping.Givens use use_among
+from RattleTyping.Givens {𝓁} use use_among
+from RattleTyping.Holders.Objects {𝓁} use Unique
 from std.List use [], ◌∷◌
+from std.Logic use inl
 from std.Option use none
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+use Rattle.std.contracts {𝓁} as contracts
+use Rattle.std.crate.contracts {𝓁} as private_contracts
+use Rattle.std.crate.goals {𝓁} as goals
+use Rattle.std.crate.src
+use Rattle.std.mir
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
-  pub rc-impl-Rc-T-get_mut-by_hand : goals.rc-impl-Rc-T-get_mut
-  rc-impl-Rc-T-get_mut-by_hand G B x uses _ _ =
-      let used = use_among G B.callees goals.rc-impl-Rc-T-get_mut-uses uses in
-      let K = known_by G B.callees goals.rc-impl-Rc-T-get_mut-uses uses in
-      let rcs = used contracts.rc-Rc-ownership refl in
-      let options = used (fields_use option_type) refl in
-      let instance globals = G.runtime.globals in
-      implementing src.rc-impl-Rc-T-get_mut [ concrete_of x.T.name ]
-        (goal_contract contracts.rc-impl-Rc-T-get_mut-contract none B x) K refl refl
+  pub rc-impl-Rc-T-A-allocator-by_hand : goals.rc-impl-Rc-T-A-allocator
+  rc-impl-Rc-T-A-allocator-by_hand G B x uses met _ =
+      let listed = goals.rc-impl-Rc-T-A-allocator-uses in
+      let used = use_among G B.callees listed uses in
+      let K = known_by G B.callees listed uses in
+      let (_, (lasting, (outlived, _))) = met in
+      implementing src.rc-impl-Rc-T-A-allocator
+        [ concrete_of x.T.name, concrete_of x.A.name, x.A-Allocator-witness ]
+        (goal_contract contracts.rc-impl-Rc-T-A-allocator-contract none B x) K refl refl
         λ g τ t lasts suits. do
-          let T = x.T.name
-          let c = concrete_of T
           let instance builtins = G.runtime.builtins
-          let Self = concrete_of (Rc T)
+          let T = x.T.name
+          let A = x.A.name
+          let X = members x.A-Allocator
+          let c' = rc_of T A x.A-Allocator-witness
+          let fields = rc_fields T A x.A-Allocator-witness
+              (fact_among G B.callees listed uses (mir_type _ mir.rc-Rc) refl)
+          let rcs = used contracts.rc-Rc-ownership refl
+          let m = left_of g.0.models
+          let κ = g.0.ghost.0 0
+          let self = nth_pointer g.0.values 0
+          let is_alive : τ.lifetime ⊑ κ = ⊑_trans lasts (meet_left κ _)
+          let inside = ⊑_trans (⊑_trans lasts (meet_right κ _))
+            (⊑_trans (fact_of lasting.satisfied) (fact_of outlived.satisfied))
+          naming_pointer 0 refl as_raw
+          have [ "pre" ] [ "self" ]
+              (first _ ⨾ first _ ⨾ ref_out κ (Rc c' X T A) m (first_value g.0.values))
+          update [ "self", "alive" ] [ "self", "alive" ]
+              (look_rc rcs c' X T A m τ self fields is_alive inside)
+          (_, a, in_place) ← obtain "self" itself
+          have [ "self" ] [ "_", "alloc", "_" ] itself
+          addressing refl in_place
+          returning refl
+          leaving [ "alloc" ] refl
+              (choosing _ a (ref_in κ A a (ptr (field_pointer c' 0 1 self)) ⨾ with_plain λ _. tt))
+
+  pub rc-impl-Rc-T-A-get_mut-by_hand : goals.rc-impl-Rc-T-A-get_mut
+  rc-impl-Rc-T-A-get_mut-by_hand G B x uses met _ =
+      let listed = goals.rc-impl-Rc-T-A-get_mut-uses in
+      let used = use_among G B.callees listed uses in
+      let K = known_by G B.callees listed uses in
+      let (alive, (_, (lasting, (outlived, _)))) = met in
+      let instance globals = G.runtime.globals in
+      implementing src.rc-impl-Rc-T-A-get_mut
+        [ concrete_of x.T.name, concrete_of x.A.name, x.A-Allocator-witness ]
+        (goal_contract contracts.rc-impl-Rc-T-A-get_mut-contract none B x) K refl refl
+        λ g τ t lasts suits. do
+          let instance builtins = G.runtime.builtins
+          let T = x.T.name
+          let A = x.A.name
+          let X = members x.A-Allocator
+          let c = concrete_of T
+          let c' = rc_of T A x.A-Allocator-witness
+          let fields = rc_fields T A x.A-Allocator-witness
+              (fact_among G B.callees listed uses (mir_type _ mir.rc-Rc) refl)
+          let rcs = used contracts.rc-Rc-ownership refl
+          let options = used (fields_use option_type) refl
+          let Self = Rc c' X T A
           let m = left_of g.0.models
           let now = mut_now m
           let argument = first_value g.0.values
           let self = pointer_of argument
-          let κ = g.0.ghost.0 0
+          let κ = x.lifetime-a
+          let one = halved τ
+          let two = halved one
+          let is_alive : τ.lifetime ⊑ κ = ⊑_trans lasts (fact_of alive.satisfied)
+          let inside = ⊑_trans lasts (⊑_trans (fact_of lasting.satisfied) (fact_of outlived.satisfied))
           naming_pointer 0 refl as_raw
-          have [ "pre" ] [ "self" ] (first _ ⨾ first _ ⨾ same (own (Mut κ (Rc T)) m argument))
-          is_mut ← learn [ "self" ] (mut_shape κ (Rc T) m argument)
-          have [ "self" ] [ "self" ] (along (λ y. own (Mut κ (Rc T)) y argument) is_mut)
-          update [ "self", "alive" ] [ "opened", "self" ] (
-              mut_open _ τ (Rc T) (mut_name m) now argument
-                (⊑_trans lasts (meet_left κ B.witnesses.during)))
+          have [ "pre" ] [ "self", "requires" ]
+              (mono (first _ ⨾ same (own (Mut κ Self) m argument)) itself)
+          asked ← learn [ "requires" ] (observed_possible _)
+          let implied : κ ⊑ life_of A = ⊑_trans (asked.1).3.1.0 (fact_of outlived.satisfied)
+          is_mut ← learn [ "self" ] (mut_shape κ Self m argument)
+          have [ "self" ] [ "self" ] (along (λ y. own (Mut κ Self) y argument) is_mut)
+          have [ "alive" ] [ "outer", "alive" ] (alive_split τ)
+          have [ "alive" ] [ "alive", "spare" ] (alive_split one)
+          update [ "self", "outer" ] [ "opened", "self" ]
+              (mut_open emp one Self (mut_name m) now argument is_alive)
           v ← obtain "self" itself
           have [ "self" ] [ "self", "rc" ] itself
-          z ← obtain "rc" (rc_out rcs T now v)
+          z ← obtain "rc" (rc_out rcs c' X T A now v)
           let p = z.0
-          update [ "rc" ] [ "rc" ] (as_shared c T now p emp)
+          let a = z.1
+          let o = origin_of X a
+          let ν = life_of A
+          have [ "rc" ] [ "alloc", "rc" ] itself
+          is_place ← obtain "rc" itself
+          update [ "rc", "alive" ] [ "rc", "alive" ] (as_shared c o ν T now p emp two inside)
           s ← obtain "rc" itself
-          have [ "rc" ] [ "handle", "piece" ] itself
-          update [ "handle", "piece", "thread" ] [ "all" ] (open_as_owner c T now p s t)
-          (a, b) ← obtain "all" itself
+          have [ "rc" ] [ "mine", "piece" ] itself
+          update [ "mine", "piece", "alive", "thread" ] [ "all" ]
+              (open_as_owner c o ν T now p s t two inside)
+          (n, b) ← obtain "all" itself
           have [ "all" ] [ "piece", "owners", "observers", "held" ] itself
-          have [ "self" ] [ "self" ] (along (points Self whole self) (sym z.2))
-          loading_from _ _ _ "self" refl
-              (its_pointer Self whole self p (known_variant {types = [ reference ]} K Self 0 refl))
+          have [ "self" ] [ "cell", "handle", "rest" ] (
+              along (points c' whole self) (sym z.3)
+              ⨾ points_fields whole self fields (ptr p, (z.2, tt)))
+          loading _ _ "cell" refl itself
           converting refl as_raw refl
           loading _ _ "owners" refl itself
           assigning refl
           loading _ _ "observers" refl itself
           assigning refl
           assigning refl
+          let again = fields_points whole self fields (ptr p, (z.2, tt))
           is_alone ← branching refl (λ _. do
-            update [ "owners", "observers", "held" ] [ "handle", "thread" ]
-                (close_counts c T now p s t a b)
-            have [ "self", "handle", "piece" ] [ "self" ] (
-                choosing _ (arc_to Self p)
-                  (mono itself (choosing _ s itself ⨾ on_right _ ⨾ rc_in rcs T now p z.1))
-                ⨾ same (place (Rc T) now self))
-            update [ "opened", "self" ] [ "self", "alive" ]
-                (mut_close emp κ τ (Rc T) (mut_name m) now argument)
+            update [ "owners", "observers", "held" ] [ "mine", "thread", "alive" ]
+                (close_counts c o ν T now p s t two n b)
+            have [ "cell", "handle", "rest" ] [ "self" ] again
+            have [ "self", "alloc", "mine", "piece" ] [ "self" ] (
+                choosing _ (handle_to c' p z.2) (
+                  mono itself (
+                    mono itself (choosing _ s itself ⨾ on_right _)
+                    ⨾ rc_in rcs c' X T A now a p z.2 is_place))
+                ⨾ same (place Self now self))
+            update [ "opened", "self" ] [ "self", "outer" ]
+                (mut_close emp κ one Self (mut_name m) now argument)
+            have [ "alive", "spare" ] [ "alive" ] (alive_join one)
+            have [ "outer", "alive" ] [ "alive" ] (alive_join τ)
             assigning refl
-            past_copies refl
             returning refl
             leaving [ "self" ] refl (
                 choosing _ (pair (number 0) nil) (
-                  mut_drop κ (Rc T) (mut_name m) now argument
+                  mut_drop κ Self (mut_name m) now argument
                   ⨾ tracks_ends (mut_name m) now
                   ⨾ add_emp
-                  ⨾ mono (none_in G options (Mut κ T))
-                      (to_clause λ π e. ap (x.T.decode π) e))))
-          let one_owner : a ≡ 1 = grind only is_alone
+                  ⨾ mono (none_in G options (Mut κ T)) (to_clause λ π e. ap (x.T.decode π) e))))
+          let one_owner : n ≡ 1 = grind only is_alone
           let one_observer : b ≡ 1 = grind only is_alone
-          have [ "owners", "observers", "held" ] [ "owners", "observers", "held" ] (
-              along (λ n. both_counts c T now p s t n b) one_owner
-              ⨾ along (both_counts c T now p s t 1) one_observer)
-          update [ "held", "piece" ] [ "value", "rest", "thread" ] (takes_all c T now p s t)
-          addressing refl z.1
-          update [ "opened", "value", "self", "owners", "observers", "rest" ] [ "all" ] (
-              mut_onto _ _ _ _ _ _ _ T _ _ (λ w. w)
-                λ w.
-                  rotate _ _ _
-                  ⨾ choosing _ (arc_to Self p) (mono itself (on_left _ ⨾ rc_in rcs T w p z.1)))
+          have [ "owners", "observers", "held" ] [ "counts" ] (
+              along (λ k. both_counts c o ν T now p s t two k b) one_owner
+              ⨾ along (both_counts c o ν T now p s t two 1) one_observer)
+          update [ "counts", "piece", "spare" ] [ "parts", "thread", "alive" ]
+              (takes_all c o ν T now p s t two two inside)
+          have [ "parts" ] [ "within", "words", "value", "bytes", "right" ] itself
+          have [ "within" ] [ "within", "shorter" ]
+              (included_twice _ _ ⨾ mono itself (included_shorter _ implied))
+          addressing refl is_place
+          have [ "cell", "handle", "rest", "alloc", "within", "words", "right" ] [ "rest" ] itself
+          update [ "opened", "rest", "shorter", "value", "bytes" ] [ "all" ] (
+              lend_value κ o.heap.life one two T Self (mut_name m) argument now (value_in c p) _ is_alive
+                λ w. by do
+                  from [ "value", "cell", "handle", "rest", "alloc", "within", "words", "right" ]
+                  have [ "cell", "handle", "rest" ] [ "self" ] again
+                  exact [ "self", "alloc", "within", "value", "words", "right" ] (
+                      choosing _ (handle_to c' p z.2) (
+                        mono itself (
+                          mono itself (on_left _) ⨾ rc_in rcs c' X T A w a p z.2 is_place))
+                      ⨾ same (place Self w self)))
           ε ← obtain "all" itself
-          have [ "all" ] [ "result", "ends", "alive" ] itself
+          have [ "all" ] [ "result", "ends", "outer", "spare" ] itself
+          have [ "alive", "spare" ] [ "alive" ] (alive_join one)
+          have [ "outer", "alive" ] [ "alive" ] (alive_join τ)
           assigning refl
-          past_copies refl
           returning refl
           leaving [ "result", "ends" ] refl (
               choosing _ (pair (number 1) (pair (mut ε now) nil)) (
@@ -158,20 +256,22 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
 
   pub rc-detach-by_hand : goals.rc-detach
   rc-detach-by_hand G B x uses met _ =
-      let used = use_among G B.callees goals.rc-detach-uses uses in
-      let K = known_by G B.callees goals.rc-detach-uses uses in
-      implementing_listed src.rc-detach [ concrete_of x.T.name ] private_contracts.rc-detach-contract
-        none B x K refl refl
-        λ permitted g τ t lasts suits. do
+      let listed = goals.rc-detach-uses in
+      let used = use_among G B.callees listed uses in
+      let K = known_by G B.callees listed uses in
+      implementing src.rc-detach
+        [ concrete_of x.T.name, concrete_of x.A.name, x.A-Allocator-witness ]
+        (goal_contract private_contracts.rc-detach-contract none B x) K refl refl
+        λ g τ t lasts suits. do
           let instance calm = entered B t suits
           let instance builtins = G.runtime.builtins
-          let Self = Rc x.T.name
+          let Self = Rc (rc_of x.T.name x.A.name x.A-Allocator-witness) (members x.A-Allocator) x.T.name x.A.name
           let m = left_of g.0.models
           let argument = first_value g.0.values
           let κ = g.0.ghost.0 0
           let detached = private_contracts.rc-detached-contract
           naming_pointer 0 refl as_raw
-          have [ "pre" ] [ "self" ] (first _ ⨾ first _ ⨾ same (own (Mut κ Self) m argument))
+          have [ "pre" ] [ "self", "requires" ] (mono (first _ ⨾ same (own (Mut κ Self) m argument)) itself)
           is_mut ← learn [ "self" ] (mut_shape κ Self m argument)
           have [ "self" ] [ "self" ] (along (λ y. own (Mut κ Self) y argument) is_mut)
           have [ "alive" ] [ "alive", "spare" ] (alive_split τ)
@@ -185,12 +285,19 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
           loading _ _ "self" refl itself
           v ←
               invoking (halved τ) t
-                (bounded_callee G B detached (record { T = x.T })
+                (bounded_callee G B detached
+                  (record {
+                    T = x.T;
+                    A = x.A;
+                    A-Allocator-witness = x.A-Allocator-witness;
+                    A-lives = x.A-lives;
+                    A-Allocator = x.A-Allocator;
+                  })
                   (used (calls_function detached) refl) (tt, met))
-                (passing_in [] [ mut_now m ] [ old ]) [ "rc" ] "rc" refl
+                (passing_in [] [ mut_now m ] [ old ]) [ "rc", "requires" ] "rc" refl
                 (⊑_trans lasts (meet_right κ B.witnesses.during))
                 (passed_on B t _ suits) (calls_down B 1)
-                (alone ⨾ with_plain λ _. asking_listed B.wanted permitted refl tt)
+                (mono alone (observed_mono λ π h. (tt, h.1, by_listed B.wanted.may h.2 refl (λ cause. cause) (λ _ does. does), tt)))
           new ← obtain "rc" itself
           have [ "rc", "alive" ] [ "rc", "same", "spare" ] (assoc _ _ _)
           have [ "self" ] [ "self" ] (points_room _ _ _)
@@ -211,91 +318,170 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                 ⨾ mono (scalar_owned G _ Value.unit)
                     (to_clause λ π e. ap (x.T.decode π) e.0 ∙ e.1.lower)))
 
-  pub rc-reset-by_hand : goals.rc-reset
-  rc-reset-by_hand G B x uses met _ =
-      let used = use_among G B.callees goals.rc-reset-uses uses in
-      let K = known_by G B.callees goals.rc-reset-uses uses in
-      let rcs = used contracts.rc-Rc-ownership refl in
-      implementing_listed src.rc-reset [ concrete_of x.T.name, x.T-Drop-witness ]
-        private_contracts.rc-reset-contract none B x K refl refl
+  pub rc-renewed-by_hand : goals.rc-renewed
+  rc-renewed-by_hand G B x uses met _ =
+      let listed = goals.rc-renewed-uses in
+      let used = use_among G B.callees listed uses in
+      let fact = fact_among G B.callees listed uses in
+      let (alive, (present, (lasting, (outlived, (parts, (allocates, (frees, (zeroes, (grows, (copies, (content, its))))))))))) = met in
+      let instance globals = G.runtime.globals in
+      implementing_listed src.rc-renewed
+        [ concrete_of x.T.name, concrete_of x.A.name, x.A-Allocator-witness ]
+        private_contracts.rc-renewed-contract none B x (known_by G B.callees listed uses) refl refl
         λ permitted g τ t lasts suits. do
+          let instance allocating = may_allocate B.wanted permitted refl
           let instance calm = entered B t suits
           let instance builtins = G.runtime.builtins
           let T = x.T.name
+          let A = x.A.name
+          let X = members x.A-Allocator
           let c = concrete_of T
-          let Self = concrete_of (Rc T)
+          let c' = rc_of T A x.A-Allocator-witness
+          let fields = rc_fields T A x.A-Allocator-witness (fact (mir_type _ mir.rc-Rc) refl)
+          let inner = inner_shape c (fact (mir_type _ mir.sync-arc-ArcInner) refl)
+          let rcs = used contracts.rc-Rc-ownership refl
+          let copy = G.laws.copy A (fact_of copies.satisfied)
+          let Self = Rc c' X T A
+          let Result =
+              ((private_contracts.rc-renewed-contract.at_generics S.declarations x).callable.stated g.0.ghost).result
           let m = left_of g.0.models
           let now = mut_now m
-          let argument = first_value g.0.values
-          let self = pointer_of argument
-          let κ = g.0.ghost.0 0
-          let during = B.witnesses.during
-          naming_pointer 0 refl as_raw
           let new = left_of (right_of g.0.models)
+          let argument = first_value g.0.values
           let value = first_value (other_values g.0.values)
-          let height = at_height B during B.witnesses.level
-          let (lasting, (has_dropped, (has_drop, (has_answer, (_, heap))))) =
-              all_met_above G B.wanted.is_total
-                (private_contracts.rc-reset-contract.at_generics S.declarations x).constraints
-                (to_height B during 0 ⊑_refl) met
-          have [ "pre" ] [ "self", "value", "to drop" ]
-              (mono (mono (same (own (Mut κ (Rc T)) m argument)) (first _)) itself ⨾ assoc _ _ _)
-          is_mut ← learn [ "self" ] (mut_shape κ (Rc T) m argument)
-          have [ "self" ] [ "self" ] (along (λ y. own (Mut κ (Rc T)) y argument) is_mut)
-          have [ "alive" ] [ "alive", "spare" ] (alive_split τ)
-          update [ "self", "alive" ] [ "opened", "self" ] (
-              mut_open _ (halved τ) (Rc T) (mut_name m) now argument
-                (⊑_trans lasts (meet_left κ during)))
-          have [ "spare" ] [ "alive" ] itself
-          self_place ← learn [ "self" ] (for_each λ v. first _ ⨾ points_place Self whole self v)
-          v ←
-              invoking (halved τ) t
-                (bounded_callee G B private_contracts.sync-arc-with_one_owner-contract
-                  (record { T = x.T })
-                  (used (calls_function private_contracts.sync-arc-with_one_owner-contract) refl)
-                  (tt, (while_it_lasts met.0 met.1.1.1.1.0, met.1.1.1.1.1)))
-                (passing_in [] [ new ] [ value ]) [ "value" ] "new" refl
-                (⊑_trans lasts (meet_right κ during))
-                (passed_on B t _ suits) (calls_down B 1)
-                (alone ⨾ with_plain (λ _. asking_listed B.wanted permitted refl tt) ⨾ mono itself alone)
-          is_place ← obtain "new" (starred_part _ _ (λ q. mean (is_new T new q)) v)
-          naming_latest_pointer refl as_raw
-          assigning refl
-          addressing refl self_place
-          let its_drop = contracts.rc-impl-Drop-for-Rc-T-drop-contract
+          let self = pointer_of argument
+          let κ = x.lifetime-a
+          let one = halved τ
+          let two = halved one
+          let is_alive : τ.lifetime ⊑ κ = ⊑_trans lasts (fact_of alive.satisfied)
+          let inside = ⊑_trans lasts (⊑_trans (fact_of lasting.satisfied) (fact_of outlived.satisfied))
+          naming_pointer 0 refl as_raw
+          have [ "pre" ] [ "arguments", "asked", "requires" ] (mono itself (observed_twice _))
+          have [ "arguments" ] [ "self", "value" ]
+              (mono (same (own (Mut κ Self) m argument)) (first _))
+          asked ← learn [ "requires" ] (observed_possible _)
+          let implied : κ ⊑ life_of A = ⊑_trans (asked.1).3.1.0 (fact_of outlived.satisfied)
+          is_mut ← learn [ "self" ] (mut_shape κ Self m argument)
+          have [ "self" ] [ "self" ] (along (λ y. own (Mut κ Self) y argument) is_mut)
+          have [ "alive" ] [ "outer", "alive" ] (alive_split τ)
+          update [ "self", "outer" ] [ "opened", "self" ]
+              (mut_open emp one Self (mut_name m) now argument is_alive)
+          v ← obtain "self" itself
+          have [ "self" ] [ "self", "rc" ] itself
+          z ← obtain "rc" (rc_out rcs c' X T A now v)
+          let a = z.1
+          have [ "rc" ] [ "alloc", "rc" ] itself
+          was_place ← obtain "rc" itself
+          have [ "alloc" ] [ "alloc", "copy" ] (copy.twice a z.2)
+          have [ "alloc", "rc" ] [ "old" ] (rc_in rcs c' X T A now a z.0 z.2 was_place)
+          let parted = points_fields whole self fields (ptr z.0, (z.2, tt))
+          let again = λ (q : Pointer). fields_points whole self fields (ptr q, (z.2, tt))
+          have [ "self" ] [ "cell", "handle", "rest" ] (along (points c' whole self) (sym z.3) ⨾ parted)
+          store ← reserving "store" "storage" refl
+          loading _ _ "handle" refl itself
+          have [ "cell", "handle", "rest" ] [ "self" ] (again z.0)
+          storing "store" refl itself
+          store_place ← learn [ "store" ] (points_place _ _ _ _)
+          addressing refl store_place
+          update [ "alive" ] [ "alive" ] (begin_lifetime _ one)
+          k ← obtain "alive" itself
+          let σ = within k one
+          update [ "store", "copy" ] [ "store", "lender" ]
+              (entailed (choosing _ z.2 itself) ▸ lend_shared _ a store σ.lifetime A)
           _ ←
-              invoking (halved τ) t
-                (declared_at B.wanted (
-                  called G its_drop
-                    (record {
-                      T = x.T;
-                      T-Drop-witness = x.T-Drop-witness;
-                      T-Drop = x.T-Drop;
-                    })
-                    (height 0) (used (calls_function its_drop) refl) tt
-                    (has_dropped, (while_it_lasts lasting has_drop,
-                      (while_it_lasts lasting has_answer, heap)))))
-                (passing_in κ [ now ] [ ptr self ]) [ "self", "to drop" ] "dropped" refl lasts
-                (passed_on B t _ suits) (may_call_at B during B.witnesses.level 1)
-                (mono (on_left _ ⨾ alone) (observed_mono λ _ it. (tt, it.1, it.2, tt)))
-          _ ← obtain "dropped" itself
-          have [ "dropped", "alive" ] [ "self", "spare" ] (mono (first _ ⨾ first _) itself)
-          storing "self" refl itself
-          converting refl as_raw refl
-          past_copies refl
-          addressing refl is_place
-          have [ "new" ] [ "value", "rest" ] itself
-          update [ "opened", "value", "self", "rest" ] [ "all" ] (
-              mut_onto _ _ _ _ _ _ _ T _ _ (λ w. w)
-                λ w.
-                  rotate _ _ _
-                  ⨾ choosing _ (arc_to Self (pointer_of v))
-                      (mono itself (on_left _ ⨾ rc_in rcs T w (pointer_of v) is_place)))
-          ε ← obtain "all" itself
-          have [ "all" ] [ "result", "ends", "alive" ] itself
-          have [ "alive", "spare" ] [ "alive" ] (alive_join τ)
-          returning refl
-          leaving [ "result", "ends" ] refl (
-              choosing _ (mut ε new) (
-                mono itself (
-                  to_clause λ π e. record { value = refl; unnamed-2 = ap (x.T.decode π) e })))
+              calling_at directly
+                (to_allocate G B σ t suits listed uses
+                  (record {
+                    T = contracts.sync-arc-ArcInner-source S.declarations x.T;
+                    A = x.A;
+                    A-Allocator-witness = x.A-Allocator-witness;
+                    A-lives = x.A-lives;
+                    A-Allocator = x.A-Allocator;
+                  })
+                  σ.lifetime a store refl refl (⊑_meet ⊑_refl (⊑_trans ⊑_parent lasts))
+                  (lasting, (outlived, (parts, (allocates, (frees, (zeroes, (grows, (live_inside G B _ (while_it_lasts present content), its)))))))))
+                [ "store", "asked" ] "block" refl
+                (mono (ref_in _ _ _ (ptr store) ⨾ alone) (
+                  observed_mono (λ π h. (tt, λ e. ((h.1 e).0, tt),
+                    by_listed B.wanted.may h.2 refl (λ cause. inl (the_only cause)) (λ _ does. inl (the_only does)), tt))
+                  ⨾ alone))
+          update [ "alive" ] [ "alive", "dead" ] (end_lifetime k one)
+          update [ "lender", "dead" ] [ "store", "_" ] (shared_back _ σ.lifetime A a store)
+          cases "block" itself do
+            y ← obtain "block" itself
+            let p = y.0
+            let o = origin_of X a
+            have [ "block" ] [ "place", "within", "block", "right" ] itself
+            is_place ← obtain "place" itself
+            have [ "within" ] [ "within", "again" ] (included_twice _ _)
+            update [ "again", "block", "alive" ] [ "room", "shell", "bytes" ]
+                (room_to_fill c p inner is_place o.heap.life one inside)
+            alloc ← obtain "store" itself
+            have [ "store" ] [ "store", "alloc" ] itself
+            rewriting_latest refl y.1
+            assigning refl
+            switching refl
+            assigning refl
+            converting refl as_raw refl
+            assigning refl
+            storing "room" refl itself
+            update [ "room", "value", "shell", "bytes", "within", "right" ] [ "made", "alive" ]
+                (just_made c o (life_of A) T new p inner value one refl)
+            have [ "made" ] [ "within", "place", "words", "right" ] itself
+            have [ "within" ] [ "within", "again" ] (included_twice _ _)
+            have [ "again" ] [ "again", "shorter" ]
+                (included_twice _ _ ⨾ mono itself (included_shorter _ implied))
+            update [ "again", "place", "alive" ] [ "bytes", "place" ]
+                (value_out emp o.heap.life T (value_in c p) new one inside)
+            assigning refl
+            converting refl as_raw refl
+            past_copies refl
+            loading _ _ "self" refl itself
+            loading _ _ "store" refl itself
+            assigning refl
+            have [ "self" ] [ "self" ] (points_room _ _ _)
+            storing "self" refl itself
+            assigning refl
+            assigning refl
+            addressing refl is_place
+            assigning refl
+            have [ "self", "alloc", "within", "words", "right" ] [ "rest" ] itself
+            update [ "opened", "rest", "shorter", "place", "bytes" ] [ "all" ] (
+                lend_value κ o.heap.life one one T Self (mut_name m) argument new (value_in c p) _ is_alive
+                  λ w. by do
+                    from [ "value", "self", "alloc", "within", "words", "right" ]
+                    exact [ "self", "alloc", "within", "value", "words", "right" ] (
+                        choosing _ (handle_to c' p alloc) (
+                          mono itself (
+                            mono itself (on_left _) ⨾ rc_in rcs c' X T A w a p alloc is_place))
+                        ⨾ same (place Self w self)))
+            ε ← obtain "all" itself
+            have [ "all" ] [ "result", "ends", "outer", "alive" ] itself
+            have [ "outer", "alive" ] [ "alive" ] (alive_join τ)
+            releasing "store" "storage" refl (mono (points_room _ _ _) itself)
+            returning refl
+            let models = variant 0 [ now, mut ε new ]
+            leaving [ "old", "result", "ends" ] refl (
+                choosing _ models (
+                  assoc' _ _ _
+                  ⨾ mono
+                      (mono itself alone
+                        ⨾ data_in (structure_in (as_tuple Result 2) S.declarations (tuple_parts Result).1)
+                          models
+                          (aggregate (concrete_of Result) 0
+                            (to_values [ handle_to c' z.0 z.2, ptr (value_in c p) ]))
+                          refl
+                        ⨾ tuple_in Result 2 (used (fields_use (as_tuple Result 2)) refl) models _)
+                      (to_clause λ π e. ((refl, refl), ap (x.T.decode π) e))))
+          refused ← obtain "block" itself
+          rewriting_latest refl refused.1
+          assigning refl
+          switching refl
+          let give_up = alloc_contracts.alloc-out_of_memory-contract
+          _ ←
+              invoking one t
+                (the_callee G B give_up (record {})
+                  (used (calls_function give_up) refl) (tt, tt))
+                (scalars []) [] "never" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
+                (with_plain λ _. asking_less refl B.wanted)
+          refute [ "never" ] (never_returns _)

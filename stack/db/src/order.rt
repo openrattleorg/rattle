@@ -1,0 +1,146 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What `ORDER BY` may name besides an expression over the table's columns: a
+//! column of the answer, by its name or by its number. Pure.
+//!
+//! The rules are PostgreSQL's for names and positions: a term that is a name alone is first looked for
+//! among the names of the answer, so in `SELECT 0 - n AS n FROM t ORDER BY n`
+//! it is the number shown that is sorted, and a name that two different columns
+//! of the answer have is an error; a term that is a number alone is the
+//! position of a column of the answer, from 1. Inside a longer expression a
+//! name is a column of the table and a number is a number. The name that an
+//! expression without one gets here (`column2`) isn't looked for, and neither is
+//! the one that PostgreSQL gives an aggregate (`sum`).
+//!
+//! `take` sets such terms aside before the columns' names are looked up, and
+//! `put` gives each the expression of its column once that is done, so the
+//! engine sees expressions only. A column that is named again decides nothing
+//! and is left out: no expression of the SELECT list is copied twice, whatever
+//! the number of terms.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::engine::Table;
+use crate::parse::{Expr, Pick};
+use crate::value::Value;
+
+/// One term of `ORDER BY`, as it was written.
+enum Term {
+    Name(String),
+    Number(i64),
+    /// The next of the terms that stay where they are.
+    Other,
+}
+
+/// The terms of an `ORDER BY` in their order, each with whether it descends.
+pub struct Terms(Vec<(Term, bool)>);
+
+/// Takes the names and the numbers of columns of the answer out of `order`.
+pub fn take(picks: &[Pick], order: &mut Vec<(Expr, bool)>) -> Terms {
+    let names: BTreeSet<&str> = if order.is_empty() { BTreeSet::new() } else { picks.iter().filter_map(name).collect() };
+    let mut terms = Vec::with_capacity(order.len());
+    order.retain_mut(|(expr, descending)| {
+        let term = match expr {
+            Expr::Column(name) if names.contains(name.as_str()) => Term::Name(std::mem::take(name)),
+            Expr::Value(Value::Int(number)) => Term::Number(*number),
+            _ => Term::Other,
+        };
+        let stays = matches!(term, Term::Other);
+        terms.push((term, *descending));
+        stays
+    });
+    Terms(terms)
+}
+
+/// Puts the terms back, each as an expression over the columns of `table`.
+/// `picks` and what is left in `order` have those names already.
+pub fn put(terms: Terms, picks: &[Pick], order: &mut Vec<(Expr, bool)>, table: &Table) -> Result<(), String> {
+    if order.len() == terms.0.len() {
+        return Ok(());
+    }
+    let answer = Answer::new(picks, table);
+    let mut others = std::mem::take(order).into_iter();
+    let mut used = BTreeSet::new();
+    for (term, descending) in terms.0 {
+        let place = match term {
+            Term::Other => {
+                order.extend(others.next());
+                continue;
+            }
+            Term::Name(name) => answer.named(&name)?,
+            Term::Number(number) => answer.numbered(number)?,
+        };
+        if used.insert(place) {
+            order.push((answer.expr(place), descending));
+        }
+    }
+    Ok(())
+}
+
+/// A column of the answer: the pick it comes from, and which of that pick's
+/// columns it is when the pick is `*`.
+type Place = (usize, usize);
+
+/// The columns of an answer, for an `ORDER BY` that names or numbers one of them.
+struct Answer<'a> {
+    picks: &'a [Pick],
+    table: &'a Table,
+    /// How many columns come before each pick.
+    starts: Vec<usize>,
+    width: usize,
+    /// Each name with its pick, or `None` when two different columns have it.
+    names: BTreeMap<&'a str, Option<usize>>,
+}
+
+impl<'a> Answer<'a> {
+    fn new(picks: &'a [Pick], table: &'a Table) -> Answer<'a> {
+        let mut starts = Vec::with_capacity(picks.len());
+        let mut width = 0usize;
+        let mut names: BTreeMap<&str, Option<usize>> = BTreeMap::new();
+        for (at, pick) in picks.iter().enumerate() {
+            starts.push(width);
+            width = width.saturating_add(if *pick == Pick::All { table.columns.len() } else { 1 });
+            if let Some(name) = name(pick) {
+                names.entry(name).and_modify(|first| *first = first.filter(|first| picks[*first] == *pick)).or_insert(Some(at));
+            }
+        }
+        if picks.contains(&Pick::All) {
+            for column in &table.columns {
+                if let Some(found) = names.get_mut(column.name.rsplit('.').next().unwrap_or_default()) {
+                    *found = found.filter(|at| matches!(&picks[*at], Pick::Expr(Expr::Column(name), _) if *name == column.name));
+                }
+            }
+        }
+        Answer { picks, table, starts, width, names }
+    }
+
+    /// The column with this name; an error when two different columns have it.
+    fn named(&self, name: &str) -> Result<Place, String> {
+        self.names.get(name).copied().flatten().map(|at| (at, 0)).ok_or_else(|| format!("column {name} is ambiguous"))
+    }
+
+    /// The column with this number, the first being 1.
+    fn numbered(&self, number: i64) -> Result<Place, String> {
+        let place = usize::try_from(number).ok().and_then(|n| n.checked_sub(1)).filter(|place| *place < self.width);
+        let place = place.ok_or_else(|| format!("ORDER BY {number}: the answer has columns 1 to {}", self.width))?;
+        // The last pick that starts at or before it: one of no columns can start there too.
+        let at = self.starts.partition_point(|start| *start <= place) - 1;
+        Ok((at, place - self.starts[at]))
+    }
+
+    fn expr(&self, (at, column): Place) -> Expr {
+        match &self.picks[at] {
+            Pick::All => Expr::Column(self.table.columns[column].name.clone()),
+            Pick::Expr(expr, _) => expr.clone(),
+        }
+    }
+}
+
+/// The name that a pick gives its column, if it has one.
+fn name(pick: &Pick) -> Option<&str> {
+    match pick {
+        Pick::All => None,
+        Pick::Expr(_, label) => Some(label.as_str()).filter(|label| !label.is_empty()),
+    }
+}

@@ -1,0 +1,134 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Typed requests and responses for fixed versions of five Kafka APIs.
+
+use crate::{Error, Limits};
+use crate::wire::{Reader, Writer};
+
+pub use crate::api_versions::{ApiVersion, ApiVersionsRequest, ApiVersionsResponse};
+pub use crate::fetch::{FetchPartition, FetchPartitionResponse, FetchRequest, FetchResponse};
+pub use crate::list_offsets::{
+    EARLIEST, LATEST, ListOffsetsPartition, ListOffsetsPartitionResponse, ListOffsetsRequest,
+    ListOffsetsResponse,
+};
+pub use crate::metadata::{Broker, MetadataPartition, MetadataRequest, MetadataResponse, MetadataTopic};
+pub use crate::produce::{
+    ProducePartition, ProducePartitionResponse, ProduceRecordError, ProduceRequest, ProduceResponse,
+};
+
+/// A broker error code, including codes that this crate does not recognize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorCode(pub i16);
+
+impl ErrorCode {
+    pub const NONE: Self = Self(0);
+    pub const UNKNOWN_TOPIC_OR_PARTITION: Self = Self(3);
+    pub const NOT_LEADER_OR_FOLLOWER: Self = Self(6);
+    pub const REQUEST_TIMED_OUT: Self = Self(7);
+    pub const UNSUPPORTED_VERSION: Self = Self(35);
+
+    /// Classifies known transient broker conditions. A retry still depends on the
+    /// operation, particularly when the outcome of a produce request is uncertain.
+    pub fn retriable(self) -> bool {
+        matches!(
+            self.0,
+            2 | 3 | 5 | 6 | 7 | 9 | 13 | 14 | 15 | 16 | 19 | 20 | 41 | 56 |
+            70 | 71 | 72 | 74 | 75 | 78 | 80 | 83 | 88 | 89 | 100 | 103 | 106
+        )
+    }
+}
+
+/// A named topic and its partition data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Topic<T> {
+    pub name: String,
+    pub partitions: Vec<T>,
+}
+
+/// The body codec for one fixed request version and its response.
+pub trait Request {
+    const API_KEY: i16;
+    const VERSION: i16;
+    const FLEXIBLE_RESPONSE_HEADER: bool = true;
+    type Response;
+
+    /// Write the request fields and body tags.
+    fn write_body(&self, writer: &mut Writer) -> Result<(), Error>;
+
+    /// Read response fields after the response header.
+    fn read_body(reader: &mut Reader<'_>) -> Result<Self::Response, Error>;
+}
+
+/// Write the length, request header v2 and typed request body.
+pub fn encode_request<R: Request>(
+    request: &R,
+    correlation: i32,
+    client_id: Option<&str>,
+) -> Result<Vec<u8>, Error> {
+    let mut writer = Writer::new();
+    writer.i32(0); // Replaced after writing the payload.
+    writer.i16(R::API_KEY);
+    writer.i16(R::VERSION);
+    writer.i32(correlation);
+    // ClientId is a legacy nullable STRING even in request header v2.
+    match client_id {
+        Some(client) => {
+            let length = i16::try_from(client.len()).map_err(|_: std::num::TryFromIntError| Error::LengthOverflow)?;
+            writer.i16(length);
+            writer.raw(client.as_bytes());
+        }
+        None => writer.i16(-1),
+    }
+    writer.no_tags();
+    request.write_body(&mut writer)?;
+    let length = i32::try_from(writer.data.len() - 4).map_err(|_: std::num::TryFromIntError| Error::LengthOverflow)?;
+    writer.data[..4].copy_from_slice(&length.to_be_bytes());
+    Ok(writer.into_bytes())
+}
+
+/// Read a complete response payload from `FrameReader` for the given request type.
+pub fn decode_response<R: Request>(
+    payload: &[u8],
+    correlation: i32,
+    limits: &Limits,
+) -> Result<R::Response, Error> {
+    if payload.len() > limits.frame_bytes {
+        return Err(Error::FrameLimit);
+    }
+    let mut reader = Reader::new(payload, limits.elements);
+    let actual = reader.i32()?;
+    if actual != correlation {
+        return Err(Error::Correlation { expected: correlation, actual });
+    }
+    if R::FLEXIBLE_RESPONSE_HEADER {
+        reader.skip_tags()?;
+    }
+    let response = R::read_body(&mut reader)?;
+    reader.finish()?;
+    Ok(response)
+}
+
+/// Write a topic name, its partition values and the topic tags.
+pub(crate) fn write_topic<T>(
+    writer: &mut Writer,
+    topic: &Topic<T>,
+    write_partition: impl FnMut(&mut Writer, &T) -> Result<(), Error>,
+) -> Result<(), Error> {
+    writer.string(&topic.name)?;
+    writer.array(&topic.partitions, write_partition)?;
+    writer.no_tags();
+    Ok(())
+}
+
+/// Read a topic's name and partitions within the response budget.
+pub(crate) fn read_topic<T>(
+    reader: &mut Reader<'_>,
+    partition_min: usize,
+    read_partition: impl FnMut(&mut Reader<'_>) -> Result<T, Error>,
+) -> Result<Topic<T>, Error> {
+    let name = reader.string()?.to_owned();
+    let partitions = reader.array(partition_min, read_partition)?;
+    reader.skip_tags()?;
+    Ok(Topic { name, partitions })
+}

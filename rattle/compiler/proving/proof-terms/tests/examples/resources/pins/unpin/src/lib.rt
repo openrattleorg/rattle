@@ -1,7 +1,7 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The bound `T: Unpin`, and the types that meet it.
+//! The bound `T: Unpin`, the types that meet it, and `pin` fields that are `Copy` instead.
 
 use core::future::Ready;
 use core::marker::Unpin;
@@ -71,4 +71,63 @@ pub fn modeled(place: &mut String, new: String) -> String {
 
 pub fn share_array<T: Unpin>(all: &pin mut [T; 2]) -> &[T; 2] {
     &*all
+}
+
+#[derive(Drop)]
+pub struct Counted<T> {
+    pin inner: T,
+    count: u8,
+}
+
+/// `T` may not be `Unpin`, but pinning a `Copy` type changes nothing.
+pub fn overwrite<T: Copy>(counted: &pin mut Counted<T>, inner: T)
+    ensures { (counted.new.inner ≡ inner) × (counted.new.count ≡ counted.old.count) }
+{
+    counted.inner = inner;
+}
+
+pub fn overwrite_twice<T: Copy>(counted: &pin mut Counted<T>, first: T, second: T)
+    ensures { counted.new.inner ≡ second }
+{
+    overwrite(&pin mut *counted, first);
+    counted.inner = second;
+}
+
+pub fn overwrite_behind<T: Copy>(place: &pin mut T, new: T)
+    ensures { place.new ≡ new }
+{
+    *place = new;
+}
+
+pub enum Slot<T, U> {
+    Full { pin inner: T, other: U },
+    Empty,
+}
+
+pub fn refill<T: Copy, U>(slot: &pin mut Slot<T, U>, new: T) {
+    if let Slot::Full { inner, .. } = slot {
+        overwrite_behind(inner, new);
+    }
+}
+
+pub trait Source {
+    type Item;
+}
+
+pub struct Feed<S: Source> {
+    pub pin source: S,
+    pub last: S::Item,
+}
+
+/// It overwrites nothing, so it needs no proof about the fields.
+pub fn share_feed<S: Source + Copy>(feed: &pin mut Feed<S>) -> &Feed<S> {
+    &*feed
+}
+
+async fn pause() {}
+
+/// Its parameter stays a `&pin mut` in the future's frame.
+pub async fn count_later<T: Copy>(counted: &pin mut Counted<T>) {
+    pause().await;
+    counted.count = 1;
 }

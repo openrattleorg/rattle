@@ -207,6 +207,13 @@ class LiveStats(unittest.TestCase):
         self.assertEqual([r["hidden"] for r in got["rows"]], [False] * 3 + [True] * (len(got["rows"]) - 3))
         self.assertEqual(got["claims"], [c["text"] for c in self.page["claims"]])  # we lead: the claim stands
 
+    def test_the_table_of_a_page_in_another_language_is_updated_too(self):
+        english = self.play(self.doc())
+        self.page["heads"] = ["#", "Bifurcación", "Commits propios", "Colaboradores", "Estrellas"]
+        self.assertEqual(self.play(self.doc())["rows"], english["rows"])
+        self.page["heads"] = self.page["heads"][:4]  # another table: left as it is
+        self.assertEqual(self.play(self.doc())["rows"][1:], self.built_page()["rows"][1:])
+
     def test_a_fresh_file_is_all_it_reads_and_it_sends_nothing(self):
         for age in (0, 3, 15):
             got = self.play(self.doc(age_min=age), api=github())

@@ -62,6 +62,8 @@ pub struct Tag {
     /// How C writes it, if C can.
     pub in_c: Option<String>,
     pub body: Body,
+    /// How many structs and unions one inside another it holds by value, itself included; 0 until it has fields.
+    pub depth: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -136,9 +138,12 @@ struct Declared {
     name: Option<String>,
     kind: Type,
     constant: bool,
+    noreturn: bool,
 }
 
 pub struct Parser {
+    /// `Source::has_tagged_members`.
+    has_tagged_members: bool,
     tokens: Vec<Placed>,
     at: usize,
     depth: usize,
@@ -150,8 +155,13 @@ pub struct Parser {
 /// Deeper nesting than this is refused, so that no header can overflow the stack.
 const MAX_DEPTH: usize = 100;
 
+/// The most pointers, or array lengths, of one declarator. Each is a level of a type, and a type is walked
+/// by recursion.
+const MAX_SUFFIXES: usize = 100;
+
 pub fn read(source: &Source) -> Header {
     let mut parser = Parser {
+        has_tagged_members: source.has_tagged_members,
         tokens: source.tokens.clone(),
         at: 0,
         depth: 0,
@@ -182,12 +192,21 @@ pub fn read(source: &Source) -> Header {
 /// The value of a macro's tokens, or of an array's length.
 pub fn evaluate(tokens: Vec<Token>, header: Header) -> (Option<Value>, Header) {
     let tokens = tokens.into_iter().map(|token| Placed { token, file: 0, line: 0, packed: false }).collect();
-    let mut parser = Parser { tokens, at: 0, depth: 0, by_tag: BTreeMap::new(), seen: BTreeSet::new(), header };
+    let mut parser = Parser { has_tagged_members: false, tokens, at: 0, depth: 0, by_tag: BTreeMap::new(), seen: BTreeSet::new(), header };
     let value = parser.expression(0).ok().filter(|_| parser.at == parser.tokens.len());
     (value, parser.header)
 }
 
 impl Header {
+    /// How many structs and unions deep `kind` holds one in another.
+    fn nesting(&self, kind: &Type) -> usize {
+        match self.resolve(kind) {
+            Type::Array(of, _) => self.nesting(of),
+            Type::Tag(index) => self.tags[*index].depth,
+            _ => 0,
+        }
+    }
+
     /// A type with the typedefs at its top taken away (bounded against typedef cycles).
     pub fn resolve<'a>(&'a self, mut kind: &'a Type) -> &'a Type {
         let mut seen: Vec<&'a str> = Vec::new();
@@ -406,6 +425,7 @@ impl Parser {
         let mut found = Specifiers::default();
         let mut kind: Option<Type> = None;
         let mut words: Vec<String> = Vec::new();
+        let mut atomic = false;
         loop {
             self.attributes(&mut found.attributes)?;
             let Some(word) = self.word() else { break };
@@ -419,11 +439,13 @@ impl Parser {
                 "const" | "__const" | "__const__" => found.constant = true,
                 "_Thread_local" | "__thread" | "thread_local" => {}
                 "_Atomic" => {
+                    // `_Atomic(int)` is a whole type, and `_Atomic int` a qualified one.
                     self.at += 1;
                     if self.is("(") {
                         self.skip_group()?;
+                        kind = Some(Type::Void);
                     }
-                    kind = Some(Type::Refused("an `_Atomic` type".to_string()));
+                    atomic = true;
                     continue;
                 }
                 "_Alignas" | "alignas" => {
@@ -461,6 +483,7 @@ impl Parser {
             None if words.is_empty() => return Err(format!("expected a type, and found {}", self.found())),
             None => number_type(&words)?,
         };
+        let kind = if atomic { Type::Refused("an `_Atomic` type".to_string()) } else { kind };
         Ok((found, kind))
     }
 
@@ -497,7 +520,7 @@ impl Parser {
             Some(index) => index,
             None => {
                 let in_c = name.as_ref().map(|name| format!("{keyword} {name}"));
-                self.header.tags.push(Tag { kind, name: name.clone(), in_c, body: Body::Unknown });
+                self.header.tags.push(Tag { kind, name: name.clone(), in_c, body: Body::Unknown, depth: 0 });
                 let index = self.header.tags.len() - 1;
                 if let Some(name) = name {
                     self.by_tag.insert(name, index);
@@ -508,12 +531,23 @@ impl Parser {
         if self.is("{") {
             let body = if kind == Kind::Enum { self.constants(of) } else { self.fields() }?;
             self.attributes(&mut attributes)?;
-            self.header.tags[index].body = match (body, attributes.changes) {
+            let mut body = match (body, attributes.changes) {
                 (Body::Refused(reason), _) => Body::Refused(reason),
                 (_, Some(reason)) => Body::Refused(reason),
                 (Body::Fields(_), None) if packed => Body::Refused("a `#pragma pack`".to_string()),
                 (body, None) => body,
             };
+            let mut depth = 0;
+            if let Body::Fields(fields) = &body {
+                // The layout, the writing and the checks walk a struct's fields by recursion. None of them loops:
+                // `fields` refuses a field whose struct isn't defined yet, as the one that is read now isn't.
+                depth = 1 + fields.iter().map(|(_, field)| self.header.nesting(field)).max().unwrap_or(0);
+                if depth > MAX_DEPTH {
+                    body = Body::Refused("structs inside structs more deeply than it reads".to_string());
+                }
+            }
+            self.header.tags[index].depth = if matches!(body, Body::Fields(_)) { depth } else { 0 };
+            self.header.tags[index].body = body;
             self.item(Item::Tag(index), file);
         } else if self.header.tags[index].name.is_none() {
             return Err(format!("expected `{{`, and found {}", self.found()));
@@ -545,8 +579,7 @@ impl Parser {
             }
             let (specifiers, base) = self.specifiers()?;
             let mut attributes = specifiers.attributes;
-            if self.is(";") {
-                // An anonymous struct or union, whose fields are used as the outer one's.
+            if self.is(";") && self.is_anonymous(&base) {
                 fields.push((None, base.clone()));
             }
             while !self.is(";") {
@@ -558,6 +591,9 @@ impl Parser {
                 self.attributes(&mut attributes)?;
                 if let Type::Refused(reason) = &field.kind {
                     refused.get_or_insert(reason.clone());
+                }
+                if self.is_unfinished(&field.kind) {
+                    refused.get_or_insert("a field whose type isn't defined before it".to_string());
                 }
                 fields.push((field.name, field.kind));
                 if !self.take(",") {
@@ -575,6 +611,24 @@ impl Parser {
         })
     }
 
+    /// Whether `kind;` in a struct is a struct or union whose fields are used as the outer one's.
+    /// C ignores one with a tag there, unless the compiler was told otherwise, and an enum only declares its constants.
+    fn is_anonymous(&self, kind: &Type) -> bool {
+        let Type::Tag(index) = self.header.resolve(kind) else { return false };
+        let tag = &self.header.tags[*index];
+        tag.kind != Kind::Enum && (tag.name.is_none() || self.has_tagged_members && tag.body != Body::Unknown)
+    }
+
+    /// Whether a value of this type would hold a struct or union that is only declared so far.
+    /// The struct that is being read is one, so none holds itself. (C takes an enum there only if its type is known.)
+    fn is_unfinished(&self, kind: &Type) -> bool {
+        match self.header.resolve(kind) {
+            Type::Array(of, _) => self.is_unfinished(of),
+            Type::Tag(index) => self.header.tags[*index].kind != Kind::Enum && self.header.tags[*index].body == Body::Unknown,
+            _ => false,
+        }
+    }
+
     fn constants(&mut self, of: Option<Type>) -> Result<Body, String> {
         self.expect("{")?;
         let mut names = Vec::new();
@@ -589,7 +643,9 @@ impl Parser {
             let Some(value) = next else { return Err(format!("the value of `{name}` is too large")) };
             self.header.constants.insert(name.clone(), value);
             names.push((name, value));
-            next = value::binary("+", value, Value::int(1)).or_else(|| Value::of(value.number + 1, false, true));
+            // One that would wrap or overflow gets the next wider type.
+            let more = value::binary("+", value, Value::int(1)).filter(|more| more.number > value.number);
+            next = more.or_else(|| Value::of(value.number + 1, false, true));
             if !self.take(",") && !self.is("}") {
                 return Err(format!("expected `,` or `}}`, and found {}", self.found()));
             }
@@ -621,9 +677,18 @@ impl Parser {
         self.deeper()?;
         let (mut kind, mut constant) = (base, constant);
         let mut attributes = Attributes::default();
+        let mut pointers = 0;
         loop {
             self.attributes(&mut attributes)?;
+            // After the `*` of a pointer to a function, it is that function which never returns.
+            if matches!(&kind, Type::Pointer { to, .. } if matches!(self.header.resolve(to), Type::Function(_))) {
+                attributes.noreturn = false;
+            }
             if self.take("*") {
+                pointers += 1;
+                if pointers > MAX_SUFFIXES {
+                    return Err("it has more pointers in a row than it reads".to_string());
+                }
                 kind = Type::Pointer { to: Box::new(kind), constant };
                 constant = false;
             } else if self.take("^") {
@@ -656,6 +721,9 @@ impl Parser {
         self.attributes(&mut attributes)?;
         let mut suffixes = Vec::new();
         loop {
+            if suffixes.len() > MAX_SUFFIXES {
+                return Err("it has more array lengths and parameter lists in a row than it reads".to_string());
+            }
             if self.take("[") {
                 while self.word().is_some_and(|word| QUALIFIERS.contains(&word.as_str()) || is_const(&word) || word == "static") {
                     self.at += 1;
@@ -703,14 +771,15 @@ impl Parser {
         if let Some(start) = inner {
             let end = self.at;
             self.at = start + 1;
-            let declared = self.declarator(kind, constant)?;
+            let mut declared = self.declarator(kind, constant)?;
             self.expect(")")?;
             self.at = end;
             self.depth -= 1;
+            declared.noreturn |= attributes.noreturn;
             return Ok(declared);
         }
         self.depth -= 1;
-        Ok(Declared { name, kind, constant })
+        Ok(Declared { name, kind, constant, noreturn: attributes.noreturn })
     }
 
     /// `(int count, ...)`, as a function whose result isn't known yet.
@@ -763,6 +832,7 @@ impl Parser {
         loop {
             let declared = self.declarator(base.clone(), specifiers.constant)?;
             let mut attributes = specifiers.attributes.clone();
+            attributes.noreturn |= declared.noreturn;
             let mut label = None;
             if self.word().is_some_and(|word| matches!(word.as_str(), "__asm__" | "__asm" | "asm")) {
                 self.at += 1;
@@ -829,6 +899,14 @@ impl Parser {
                 tag.name = Some(name.clone());
                 tag.in_c = Some(name.clone());
             }
+        }
+        // C11 lets a typedef be written again for the type that it already is, as in `typedef A B; typedef B A;`.
+        // Keeping the first meaning keeps `resolve` from going round. C refuses one that is written again as
+        // another type, but only when the check runs, after the module is written: so only a type that names no
+        // other takes the first one's place, or `typedef int A; typedef A *A;` would be walked without end.
+        if self.header.typedefs.contains_key(&name) && (!matches!(kind, Type::Scalar(_) | Type::Void | Type::Refused(_)) || self.header.resolve(&kind) == self.header.resolve(&Type::Named(name.clone()))) {
+            self.item(Item::Typedef(name), file);
+            return;
         }
         self.header.typedefs.insert(name.clone(), kind);
         self.item(Item::Typedef(name), file);

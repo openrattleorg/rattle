@@ -5,7 +5,10 @@
 //!
 //! Both databases run one statement at a time, and a migration is easier
 //! to read as a file with several. A `;` ends a statement unless it sits in
-//! `'...'` or `"..."` (a doubled quote stays inside) or in a comment.
+//! `'...'` or `"..."` (a doubled quote stays inside) or in a comment, in
+//! parentheses (`CREATE RULE ... DO (...; ...)`), or in the `BEGIN ATOMIC ...
+//! END` of a `CREATE FUNCTION` or `CREATE PROCEDURE`, where psql does not
+//! end a statement either.
 //! Comments are taken out, so they work on both databases. A `-- ...` comment
 //! ends at a line feed or a carriage return, and that character stays; at the
 //! end of the input a space is put for it. A `/* ... */` comment, which nests
@@ -16,7 +19,8 @@
 //!
 //! What it refuses, because it cannot see the end of the statement there:
 //! `$` (dollar quoting) outside a quote or comment, `E'...'` strings (they
-//! escape with a backslash), and a quote or `/*` that never closes.
+//! escape with a backslash), and a quote, `/*`, `(` or `BEGIN ATOMIC` that
+//! never closes.
 
 /// What may stand beside a comment between two strings. PostgreSQL 16 refuses the vertical tab, 17 takes it as a blank.
 const BLANKS: [char; 6] = [' ', '\t', '\n', '\r', '\x0b', '\x0c'];
@@ -27,6 +31,8 @@ pub fn statements(sql: &str) -> Result<Vec<String>, String> {
     let mut current = String::new();
     // Whether the blanks and comments just before this character have a `/*` comment in them.
     let mut block_comment = false;
+    // How many `(` are open, and how many of `BEGIN ATOMIC` and the `CASE`s in it: each has an `END`.
+    let (mut parens, mut blocks) = (0_usize, 0_usize);
     let mut chars = sql.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -79,7 +85,7 @@ pub fn statements(sql: &str) -> Result<Vec<String>, String> {
                 current.push(' ');
                 block_comment = true;
             }
-            ';' => {
+            ';' if parens == 0 && blocks == 0 => {
                 block_comment = false;
                 finish(&mut current, &mut out);
             }
@@ -87,14 +93,58 @@ pub fn statements(sql: &str) -> Result<Vec<String>, String> {
             'e' | 'E' if chars.peek() == Some(&'\'') && !current.chars().next_back().is_some_and(is_word) => {
                 return Err("E'...' strings are not supported".into());
             }
+            word if is_word(word) => {
+                block_comment = false;
+                let start = current.len();
+                current.push(word);
+                while let Some(more) = chars.next_if(|&c| is_word(c)) {
+                    current.push(more);
+                }
+                let (before, word) = current.split_at(start);
+                let is = |keyword: &str| parens == 0 && word.eq_ignore_ascii_case(keyword);
+                if blocks == 0 {
+                    blocks = usize::from(is("atomic") && begins_body(before));
+                } else if is("case") {
+                    blocks += 1;
+                } else if is("end") {
+                    blocks -= 1;
+                }
+            }
             other => {
+                match other {
+                    '(' => parens += 1,
+                    ')' => parens = parens.saturating_sub(1),
+                    _ => {}
+                }
                 block_comment &= BLANKS.contains(&other);
                 current.push(other);
             }
         }
     }
+    if parens > 0 {
+        return Err("a ( is never closed".into());
+    }
+    if blocks > 0 {
+        return Err("a BEGIN ATOMIC has no END".into());
+    }
     finish(&mut current, &mut out);
     Ok(out)
+}
+
+/// Whether an `ATOMIC` after `before` starts the body of a function: `before`
+/// is `CREATE [OR REPLACE] FUNCTION` or `PROCEDURE`, up to and with `BEGIN`.
+fn begins_body(before: &str) -> bool {
+    // Not split at blanks: `FUNCTION"f"()` needs none.
+    let mut words = before.split(|c| !is_word(c)).filter(|word| !word.is_empty()).map(str::to_ascii_lowercase);
+    let mut next = || words.next().unwrap_or_default();
+    let create = next() == "create";
+    let mut kind = next();
+    if kind == "or" {
+        next();
+        kind = next();
+    }
+    let last = before.trim_end().rsplit(|c| !is_word(c)).next();
+    create && matches!(kind.as_str(), "function" | "procedure") && last.is_some_and(|word| word.eq_ignore_ascii_case("begin"))
 }
 
 fn is_word(c: char) -> bool {

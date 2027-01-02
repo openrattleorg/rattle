@@ -27,7 +27,7 @@
 use crate::context::Context;
 use crate::signals::Reader;
 use std::any::{Any, TypeId, type_name};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use ui::element::{Element, Node};
@@ -40,17 +40,39 @@ const INSTANCE: &str = "data-rattle-instance";
 type Run = Rc<dyn Fn(&dyn Any, &mut Scope) -> Element>;
 
 /// Where a child sits among its parent's child calls.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Slot {
     Key(String),
     Index(usize),
+}
+
+/// The children of an instance's last render, by what names them, so that
+/// each child call finds its own without a look at the others. The number is
+/// the place in the list: it tells two children of one name apart.
+#[derive(Default)]
+struct Old(BTreeMap<(TypeId, Slot, usize), u64>);
+
+impl Old {
+    /// The first child of this name that no call has taken yet.
+    fn take(&mut self, kind: TypeId, slot: &Slot) -> Option<u64> {
+        let named = (kind, slot.clone(), 0)..=(kind, slot.clone(), usize::MAX);
+        let name = self.0.range(named).next()?.0.clone();
+        self.0.remove(&name)
+    }
+
+    /// Those that no call has taken, in the order of the list.
+    fn left(self) -> Vec<u64> {
+        let mut left: Vec<(usize, u64)> = self.0.into_iter().map(|((_, _, place), id)| (place, id)).collect();
+        left.sort_unstable();
+        left.into_iter().map(|(_, id)| id).collect()
+    }
 }
 
 struct Instance {
     kind: TypeId,
     slot: Slot,
     path: String,
-    props: Box<dyn Any>,
+    props: Rc<dyn Any>,
     run: Run,
     hooks: Vec<Box<dyn Any>>,
     children: Vec<u64>,
@@ -130,7 +152,7 @@ pub struct Scope<'t> {
     hooks: Vec<Box<dyn Any>>,
     hook: usize,
     unkeyed: usize,
-    old: Vec<u64>,
+    old: Old,
     children: Vec<u64>,
 }
 
@@ -152,12 +174,15 @@ impl Tree {
         P: PartialEq + Any,
         F: Fn(&P, &mut Scope) -> Element + Any,
     {
-        let mut old: Vec<u64> = self.root.into_iter().collect();
+        // What a render that panicked reran is no part of this one.
+        self.reran.clear();
+        let mut old = self.named(self.root.into_iter().collect());
         let id = self.place(&mut old, "", Slot::Index(0), root, props);
-        for gone in old {
+        self.root = Some(id);
+        for gone in old.left() {
             self.drop_instance(gone);
         }
-        self.root = Some(id);
+        self.visit(id);
         let view = self.assemble_instance(id);
         Rendered {
             view,
@@ -229,9 +254,21 @@ impl Tree {
         out
     }
 
-    /// Find or make the instance for one child call, give it its props,
-    /// and bring its output up to date.
-    fn place<P, F>(&mut self, old: &mut Vec<u64>, parent: &str, slot: Slot, render: F, props: P) -> u64
+    /// The children `ids`, by what names them.
+    fn named(&self, ids: Vec<u64>) -> Old {
+        let mut old = Old::default();
+        for (place, id) in ids.into_iter().enumerate() {
+            if let Some(instance) = self.instances.get(&id) {
+                old.0.insert((instance.kind, instance.slot.clone(), place), id);
+            }
+        }
+        old
+    }
+
+    /// Find or make the instance for one child call and give it its props.
+    /// The caller writes the id down before it calls `visit`, so that the
+    /// instance has a parent also when it panics.
+    fn place<P, F>(&mut self, old: &mut Old, parent: &str, slot: Slot, render: F, props: P) -> u64
     where
         P: PartialEq + Any,
         F: Fn(&P, &mut Scope) -> Element + Any,
@@ -240,15 +277,11 @@ impl Tree {
         let run: Run = Rc::new(move |props: &dyn Any, cx: &mut Scope| {
             render(props.downcast_ref::<P>().expect("an instance keeps the props type of its function"), cx)
         });
-        let found = old.iter().position(|id| {
-            self.instances.get(id).is_some_and(|instance| instance.kind == kind && instance.slot == slot)
-        });
-        let id = match found {
-            Some(at) => {
-                let id = old.remove(at);
-                let instance = self.instances.get_mut(&id).expect("found above");
+        match old.take(kind, &slot) {
+            Some(id) => {
+                let instance = self.instances.get_mut(&id).expect("only live instances are named");
                 if instance.props.downcast_ref::<P>() != Some(&props) {
-                    instance.props = Box::new(props);
+                    instance.props = Rc::new(props);
                     instance.dirty = true;
                 }
                 instance.run = run;
@@ -269,7 +302,7 @@ impl Tree {
                         kind,
                         slot,
                         path,
-                        props: Box::new(props),
+                        props: Rc::new(props),
                         run,
                         hooks: Vec::new(),
                         children: Vec::new(),
@@ -279,47 +312,35 @@ impl Tree {
                 );
                 id
             }
-        };
-        self.visit(id);
-        id
+        }
     }
 
     /// Rerun the instance if it must; either way, reach its children.
     fn visit(&mut self, id: u64) {
-        let instance = self.instances.get(&id).expect("visited instances are alive");
+        let instance = self.instances.get_mut(&id).expect("visited instances are alive");
         if !instance.dirty {
             for child in instance.children.clone() {
                 self.visit(child);
             }
             return;
         }
-        let mut instance = self.instances.remove(&id).expect("checked above");
-        self.reran.push(instance.path.clone());
-        let run = Rc::clone(&instance.run);
-        let mut scope = Scope {
-            tree: self,
-            id,
-            path: instance.path.clone(),
-            hooks: std::mem::take(&mut instance.hooks),
-            hook: 0,
-            unkeyed: 0,
-            old: std::mem::take(&mut instance.children),
-            children: Vec::new(),
-        };
+        let (run, props, path) = (Rc::clone(&instance.run), Rc::clone(&instance.props), instance.path.clone());
+        let (hooks, children) = (std::mem::take(&mut instance.hooks), std::mem::take(&mut instance.children));
+        self.reran.push(path.clone());
+        let old = self.named(children);
         #[cfg(debug_assertions)]
-        let rendering = crate::render_writes::enter(&instance.path);
-        let output = run(instance.props.as_ref(), &mut scope);
+        let rendering = crate::render_writes::enter(&path);
+        let mut scope = Scope { tree: self, id, path, hooks, hook: 0, unkeyed: 0, old, children: Vec::new() };
+        let output = run(props.as_ref(), &mut scope);
         #[cfg(debug_assertions)]
         drop(rendering);
-        let Scope { hooks, old, children, .. } = scope;
-        for gone in old {
-            self.drop_instance(gone);
+        for gone in std::mem::take(&mut scope.old).left() {
+            scope.tree.drop_instance(gone);
         }
-        instance.hooks = hooks;
-        instance.children = children;
+        drop(scope);
+        let instance = self.instances.get_mut(&id).expect("an instance outlives its render");
         instance.output = output;
         instance.dirty = false;
-        self.instances.insert(id, instance);
     }
 
     fn drop_instance(&mut self, id: u64) {
@@ -361,19 +382,41 @@ impl Tree {
         {
             return self.assemble_instance_inner(id, visiting);
         }
-        let children: Vec<Element> = node.children().iter().map(|child| self.assemble_inner(child, visiting)).collect();
+        let mut children: Vec<Element> = node.children().iter().map(|child| self.assemble_inner(child, visiting)).collect();
         if children == node.children() {
             return element.clone();
         }
-        let mut rebuilt = Node::new(node.tag()).expect("the tag was valid when built");
-        if let Some(key) = node.key_of() {
-            rebuilt = rebuilt.key(key);
+        // The key on a component's own root counts, but the parent that built
+        // this list doesn't know it, and two may be the same. Then each child
+        // has the key that the parent gave it, or none.
+        if repeats_a_key(&children) {
+            for (child, given) in children.iter_mut().zip(node.children()) {
+                if let (Element::Node(view), Element::Node(given)) = (&*child, given)
+                    && view.key_of() != given.key_of()
+                {
+                    *child = rebuild(view, given.key_of(), view.children().to_vec());
+                }
+            }
         }
-        for (name, value) in node.attrs() {
-            rebuilt = rebuilt.attr(name, value).expect("the attributes were valid when built");
-        }
-        Element::node(rebuilt.with_children(children).expect("the children were valid when built"))
+        rebuild(node, node.key_of(), children)
     }
+}
+
+/// `node` with this key and these children, which no two share a key of.
+fn rebuild(node: &Node, key: Option<&str>, children: Vec<Element>) -> Element {
+    let mut rebuilt = Node::new(node.tag()).expect("the tag was valid when built");
+    if let Some(key) = key {
+        rebuilt = rebuilt.key(key);
+    }
+    for (name, value) in node.attrs() {
+        rebuilt = rebuilt.attr(name, value).expect("the attributes were valid when built");
+    }
+    Element::node(rebuilt.with_children(children).expect("no key is repeated"))
+}
+
+fn repeats_a_key(children: &[Element]) -> bool {
+    let mut keys = BTreeSet::new();
+    children.iter().any(|child| matches!(child, Element::Node(node) if node.key_of().is_some_and(|key| !keys.insert(key))))
 }
 
 fn placeholder_id(node: &Node) -> Option<u64> {
@@ -435,10 +478,25 @@ impl Scope<'_> {
         };
         let id = self.tree.place(&mut self.old, &self.path, slot, render, props);
         self.children.push(id);
+        self.tree.visit(id);
         let mut stand_in = Node::new(PLACEHOLDER).expect("a valid tag");
         if let Some(key) = key {
             stand_in = stand_in.key(key);
         }
         Element::node(stand_in.attr(INSTANCE, &id.to_string()).expect("a valid attribute"))
+    }
+}
+
+impl Drop for Scope<'_> {
+    /// Gives the instance back its state and its children. A component that
+    /// panicked ends here too: its instance is still marked to rerun and has
+    /// the children it had, so a program that caught the panic can render
+    /// again.
+    fn drop(&mut self) {
+        if let Some(instance) = self.tree.instances.get_mut(&self.id) {
+            instance.hooks = std::mem::take(&mut self.hooks);
+            instance.children = std::mem::take(&mut self.children);
+            instance.children.extend(std::mem::take(&mut self.old).left());
+        }
     }
 }

@@ -1,0 +1,121 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! One match after the other.
+
+use crate::program::Program;
+use crate::search::Search;
+use crate::{Captures, Match};
+
+/// The matches that are still to come.
+#[derive(Debug)]
+struct Rest<'a> {
+    search: Search<'a>,
+    text: &'a str,
+    /// Where the next search starts. `None` when the text is used up.
+    at: Option<usize>,
+    /// Where the last match ended.
+    last: Option<usize>,
+}
+
+impl<'a> Rest<'a> {
+    /// All matches in the text, with this many places each.
+    fn new(program: &'a Program, text: &'a str, kept: usize) -> Rest<'a> {
+        Rest { search: Search::new(program, kept), text, at: Some(0), last: None }
+    }
+
+    /// The places and the end of the next match.
+    fn next(&mut self) -> Option<(Vec<usize>, usize)> {
+        while let Some(at) = self.at {
+            let Some((places, end)) = self.search.run(self.text, at, false) else {
+                self.at = None;
+                break;
+            };
+            if places[0] == end && self.last == Some(end) {
+                // Nothing was read since the last match, so the next one starts a character later.
+                self.at = self.text[end..].chars().next().map(|next: char| end + next.len_utf8());
+                continue;
+            }
+            self.at = Some(end);
+            self.last = Some(end);
+            return Some((places, end));
+        }
+        None
+    }
+}
+
+/// The iterator of `Regex::find_all`.
+#[derive(Debug)]
+pub struct FindAll<'a>(Rest<'a>);
+
+impl<'a> FindAll<'a> {
+    /// All matches in the text.
+    pub(crate) fn new(program: &'a Program, text: &'a str) -> FindAll<'a> {
+        FindAll(Rest::new(program, text, 1))
+    }
+}
+
+impl Iterator for FindAll<'_> {
+    type Item = Match;
+
+    fn next(&mut self) -> Option<Match> {
+        let (places, end) = self.0.next()?;
+        Some(Match { start: places[0], end })
+    }
+}
+
+/// The iterator of `Regex::captures_all`.
+#[derive(Debug)]
+pub struct CapturesAll<'a>(Rest<'a>);
+
+impl<'a> CapturesAll<'a> {
+    /// All matches in the text, with their groups.
+    pub(crate) fn new(program: &'a Program, text: &'a str) -> CapturesAll<'a> {
+        CapturesAll(Rest::new(program, text, 1 + 2 * program.names.len()))
+    }
+}
+
+impl<'a> Iterator for CapturesAll<'a> {
+    type Item = Captures<'a>;
+
+    fn next(&mut self) -> Option<Captures<'a>> {
+        let (places, end) = self.0.next()?;
+        Some(Captures { program: self.0.search.program(), text: self.0.text, places, end })
+    }
+}
+
+/// The iterator of `Regex::split`.
+#[derive(Debug)]
+pub struct Split<'a> {
+    matches: FindAll<'a>,
+    /// Where the next piece starts. `None` after the last one.
+    from: Option<usize>,
+}
+
+impl<'a> Split<'a> {
+    /// All pieces of the text.
+    pub(crate) fn new(program: &'a Program, text: &'a str) -> Split<'a> {
+        Split { matches: FindAll::new(program, text), from: Some(0) }
+    }
+}
+
+impl<'a> Iterator for Split<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let from = self.from?;
+        let text = self.matches.0.text;
+        match self.matches.next() {
+            Some(found) => {
+                self.from = Some(found.end);
+                Some(&text[from..found.start])
+            }
+            None => {
+                self.from = None;
+                Some(&text[from..])
+            }
+        }
+    }
+}

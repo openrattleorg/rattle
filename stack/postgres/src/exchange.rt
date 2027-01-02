@@ -24,7 +24,8 @@
 //!   error ends at once: the server closes the connection.
 //! - Notices and parameter changes are ignored in any state. `Connection`
 //!   intercepts notifications before they reach this machine.
-//! - The number of rows and the bytes of their values are limited.
+//! - The number of rows and the bytes of their values are limited, each value counting as its bytes and
+//!   `CELL_BYTES` more.
 //! - COPY is refused here (the COPY operations have their own calls in
 //!   `copy`) and `PortalSuspended` (we never ask for a row limit) is refused.
 //! - It counts the `CloseComplete`s, notes `ParseComplete`, and says which
@@ -38,7 +39,8 @@ use crate::row::{Row, Rows};
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub max_rows: usize,
-    /// The sum of the sizes of all values in one result.
+    /// The sum of the sizes of all values in one result, each value counted as its bytes and `CELL_BYTES` more:
+    /// what a NULL or an empty value costs, which is not nothing.
     pub max_bytes: usize,
 }
 
@@ -55,6 +57,11 @@ pub enum Stage {
     /// After `BindComplete`: the statement ran, in part or in whole.
     Run,
 }
+
+/// What a value costs besides its bytes: an `Option<Vec<u8>>` is 24 bytes whatever it holds. Without it a row
+/// of 4,000 NULLs, 16 KB on the wire, is 96 KB in memory and counts as nothing, and a million of them fill
+/// the memory of the machine before any limit is reached.
+pub const CELL_BYTES: usize = std::mem::size_of::<Option<Vec<u8>>>();
 
 enum State {
     /// `CloseComplete`s are still to come.
@@ -233,7 +240,7 @@ impl Exchange {
                 if self.rows.len() >= self.limits.max_rows {
                     return Err(Error::TooLarge("the number of rows"));
                 }
-                let size: usize = values.iter().map(|v| v.as_ref().map_or(0, Vec::len)).sum();
+                let size: usize = values.iter().map(|v| CELL_BYTES + v.as_ref().map_or(0, Vec::len)).sum();
                 self.bytes = self.bytes.checked_add(size).filter(|&b| b <= self.limits.max_bytes).ok_or(Error::TooLarge("the size of the result"))?;
                 // Use the format we requested in Bind. For a reused statement the
                 // Describe(S) row description reports text because Bind has not

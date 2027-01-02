@@ -44,7 +44,10 @@ data=$(mktemp -d)
 trap 'rm -rf "$data"' EXIT
 git archive "$ref" site/support.json FUNCTIONALITY-CHECKLIST.yaml | tar -x -C "$data"
 as_of=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd "$ref")
-python3 -I -B "$here/support_matrix.py" --page "$out/index.html" --source "$data" --as-of "$as_of"
+# The home pages in other languages hold the same two places for the tables.
+translated=$(grep -lF '<!-- support:start -->' "$out"/*/index.html || true)
+# shellcheck disable=SC2086 # one plain path each, made from a language's code
+python3 -I -B "$here/support_matrix.py" --page "$out/index.html" $translated --source "$data" --as-of "$as_of"
 
 # Ranks every fork of upstream and fails if we are not first: the page's
 # own numbers are the first row's (fork_table.py).

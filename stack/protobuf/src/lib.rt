@@ -1,0 +1,77 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! Protocol Buffers messages as bytes, with no I/O.
+
+use std::fmt;
+
+#[doc(hidden)]
+pub mod field;
+mod message;
+#[cfg(test)]
+mod tests;
+#[doc(hidden)]
+pub mod wire;
+
+#[doc(hidden)]
+pub use message::valid_numbers;
+
+/// Limits shared by all parts of one decoded message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Nesting below the root, including map entries and skipped groups.
+    pub depth: usize,
+    /// Known values read, including repeated items and map entries.
+    pub elements: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { depth: 100, elements: 1_000_000 }
+    }
+}
+
+/// A refused input and its zero-based byte offset from the start of the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub offset: usize,
+    pub kind: ErrorKind,
+}
+
+/// Why a message was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    Truncated,
+    VarintOverflow,
+    FieldNumber,
+    WireType,
+    UnexpectedEndGroup,
+    WrongEndGroup,
+    LengthPastEnd,
+    Utf8,
+    TruncatedPacked,
+    DepthLimit,
+    ElementLimit,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let why = match self.kind {
+            ErrorKind::Truncated => "the input ends in the middle of a field",
+            ErrorKind::VarintOverflow => "a varint doesn't fit in 64 bits",
+            ErrorKind::FieldNumber => "a field number isn't in 1..=536870911",
+            ErrorKind::WireType => "wire types 6 and 7 don't exist",
+            ErrorKind::UnexpectedEndGroup => "a group ends that isn't open",
+            ErrorKind::WrongEndGroup => "a group ends with the number of another one",
+            ErrorKind::LengthPastEnd => "a length goes past the end",
+            ErrorKind::Utf8 => "a string isn't UTF-8",
+            ErrorKind::TruncatedPacked => "a packed field ends in the middle of a number",
+            ErrorKind::DepthLimit => "nested deeper than the limit",
+            ErrorKind::ElementLimit => "more values than the limit",
+        };
+        write!(f, "byte {}: {why}", self.offset)
+    }
+}
+
+impl std::error::Error for Error {}

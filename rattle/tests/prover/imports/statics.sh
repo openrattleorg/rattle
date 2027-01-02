@@ -78,7 +78,7 @@ echo 'mod proofs {𝓁} where' > "$work/Lib.antt"
 described=(--antt "Lib.antt=$work/Lib.antt" --antt "Invariants.antt=$work/Invariants.antt")
 
 # Its own crate leaves out a static of this size, so nothing shows its invariant.
-state_lib 65537 pub
+state_lib 1048577 pub
 proving_step theorem lib --contracts "$work/lib.contracts"
 echo "pub fn part() -> &'static lib::Impossible { &lib::TABLE.part }" > "$work/app.rt"
 refused 'so long a string, constant or static' prove_app "${described[@]}"

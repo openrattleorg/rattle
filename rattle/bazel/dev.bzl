@@ -9,7 +9,7 @@ It is a trial, so it doesn't link the proofs, check the starts of statics or ass
 Its arguments go to the theorem step, such as `--only PREFIX`.
 """
 
-load(":proofs.bzl", "ProofInfo", "antt_name", "axiom_words", "contracts_below", "crate_name", "crate_words", "limits_for", "logic_for", "read_by_contracts", "selection")
+load(":proofs.bzl", "ProofInfo", "antt_word", "axiom_words", "contracts_below", "crate_name", "crate_words", "limits_for", "logic_for", "read_by_contracts", "selection")
 
 # The state lies beside the script, so `bazel clean` removes it. Only one check may use a cache at a time.
 _SCRIPT = """#!/bin/bash
@@ -36,7 +36,7 @@ def _each(option, files):
     return [word for file in files for word in [option, file.short_path]]
 
 def _antt_files(ctx, option, folder, files):
-    pairs = ["%s=%s" % (antt_name(ctx, folder, file), file.short_path) for file in files]
+    pairs = [antt_word(ctx, folder, file, file.short_path) for file in files]
     return _quoted([word for pair in pairs for word in [option, pair]])
 
 def dev_script(ctx, interfaces, codegen_interfaces):

@@ -4,8 +4,8 @@
 //! Owns `Offscreen`, `Key`, which key each character is, and the order of the input. Never absorbs a call to the system, which
 //! `foreign::webview::offscreen` makes, nor what the page is answered, which is `crate::host`.
 
-// The input is only sent on macOS; its order and its keys are tested everywhere.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// macOS and Linux deliver input. Its order and keys are tested everywhere.
+#![cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 
 use crate::{Config, Error};
 use std::collections::VecDeque;
@@ -118,7 +118,7 @@ impl Line {
 }
 
 /// How far the page is.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Loading,
@@ -133,14 +133,14 @@ enum Page {
 /// The app runs only while the host waits in `render`, or runs the main thread's run loop itself. The input reaches
 /// it in the order it was given, some of it only after a few more calls of `render`. So what a click changes is in
 /// one of the next pictures, not always in the first.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub struct Offscreen {
     view: crate::webview::offscreen::Offscreen,
     page: std::rc::Rc<std::cell::Cell<Page>>,
     line: Line,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Offscreen {
     /// Starts `A` with nothing on the screen, whatever `Config::visible` says, one pixel for each point of
     /// `Config::size`. Only from the main thread, and while no window and no other `Offscreen` is open. The host's own
@@ -153,9 +153,14 @@ impl Offscreen {
         let page = std::rc::Rc::new(std::cell::Cell::new(Page::Loading));
         let now = page.clone();
         let told = move |_, ready| now.set(if ready { Page::Ready } else { Page::Failed });
-        let program = Box::new(crate::Told { program, told });
-        let view = webview::offscreen::Offscreen::open(&crate::app(&config), config.size, program).map_err(crate::error)?;
-        Ok(Self { view, page, line: Line::default() })
+        let first = program.0.first();
+        let program = Box::new(crate::Told { program, first, told });
+        let app = crate::app(&config);
+        #[cfg(target_os = "macos")]
+        let view = webview::offscreen::Offscreen::open(&app, config.size, config.see_through, program);
+        #[cfg(target_os = "linux")]
+        let view = webview::offscreen::Offscreen::open(&app, config.size, program);
+        Ok(Self { view: view.map_err(crate::error)?, page, line: Line::default() })
     }
 
     /// The width and height in pixels.
@@ -170,16 +175,40 @@ impl Offscreen {
 
     /// Writes what the app looks like now over `rgba`, the host's own memory: four bytes for each pixel (red, green,
     /// blue and opacity, in sRGB), from the top left, row by row. The first call waits until the app has drawn itself
-    /// and its images and fonts are there.
+    /// and its images and fonts are there. With `Config::see_through` the colours are already multiplied by the opacity,
+    /// so the host shows `panel + picture * (1 - opacity)`.
     ///
     /// `Err(NoPicture)` leaves `rgba` as it was: it has another length, the app quit or could not start, the page
     /// gave no answer for 10 seconds, or one of the app's own handlers called this.
     pub fn render(&mut self, rgba: &mut [u8]) -> Result<(), Error> {
+        self.drawn(|view| view.draw(rgba))
+    }
+
+    /// As `render`, into memory that the graphics card reads too: the `IOSurface` of the host with this number
+    /// (`IOSurfaceGetID`). A Metal texture that the host made from it then shows the app, with nothing to copy.
+    ///
+    /// The surface has the panel's `size`, and `BGRA` or `RGBA` pixels with eight bits for each colour; any other is
+    /// `Err(NoSurface)` and stays as it was. The card should not be reading it meanwhile, so a host that is still
+    /// showing the last picture gives a second surface, and takes turns. On Linux every surface is `Err(NoSurface)`.
+    pub fn render_to(&mut self, surface: u32) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        return self.drawn(|view| view.draw_to(surface));
+        #[cfg(target_os = "linux")]
+        {
+            let _ = surface;
+            Err(Error::NoSurface)
+        }
+    }
+
+    /// Waits until the app has drawn itself, has its picture taken by `draw`, and passes on what was said meanwhile.
+    fn drawn(
+        &mut self, draw: impl FnOnce(&mut crate::webview::offscreen::Offscreen) -> Result<(), crate::webview::Error>,
+    ) -> Result<(), Error> {
         let settled = self.view.wait(&|| self.page.get() != Page::Loading || !self.view.is_open());
         if !settled || self.page.get() != Page::Ready {
             return Err(Error::NoPicture);
         }
-        self.view.draw(rgba).map_err(crate::error)?;
+        draw(&mut self.view).map_err(crate::error)?;
         self.line.drawn();
         self.pass_on();
         Ok(())
@@ -195,7 +224,8 @@ impl Offscreen {
         self.send(Input::Press(x, y));
     }
 
-    /// The main mouse button comes up.
+    /// The main mouse button comes up. On GTK, if this position is unusable during a press,
+    /// release is delivered at the last accepted position.
     pub fn release(&mut self, x: f64, y: f64) {
         self.send(Input::Release(x, y));
     }
@@ -234,10 +264,10 @@ impl Offscreen {
 }
 
 /// No renderer here yet, so there is never one: `open` always answers `Err(Error::Unsupported)`.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub struct Offscreen(std::convert::Infallible);
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl Offscreen {
     pub fn open<A: App + 'static>(_: &Config, _: impl Fn() -> A::State + 'static) -> Result<Self, Error> {
         Err(Error::Unsupported)
@@ -252,6 +282,11 @@ impl Offscreen {
     }
 
     pub fn render(&mut self, _: &mut [u8]) -> Result<(), Error> {
+        match self.0 {}
+    }
+
+    /// As on macOS, for a panel that this system can't open.
+    pub fn render_to(&mut self, _: u32) -> Result<(), Error> {
         match self.0 {}
     }
 

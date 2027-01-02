@@ -811,8 +811,28 @@ fn a_folder_and_a_prefix_are_checked_when_files_are_made() {
     assert!(Files::new(&dir.0, "").is_ok() && Files::new(&dir.0, "/static").is_ok() && Files::new(&dir.0, "/a/b").is_ok());
     assert!(Files::new(&file, "").is_err(), "a file is not a folder");
     assert!(Files::new(dir.0.join("missing"), "").is_err());
-    for prefix in ["static", "/static/", "/", "/a%20b", "/a?b", "/a#b", "/c:"] {
+    for prefix in ["static", "/static/", "/", "/a%20b", "/a?b", "/a#b", "/c:", "/*a"] {
         assert!(Files::new(&dir.0, prefix).is_err(), "{prefix}");
+    }
+}
+
+#[test]
+fn a_mounted_folder_is_served_at_any_depth() {
+    let dir = Dir::new();
+    let deep = "d/".repeat(20);
+    dir.write(&format!("site/{deep}file.txt"), b"deep");
+    dir.write(&format!("site/{deep}index.html"), b"<p>deep</p>");
+    for prefix in ["", "/static"] {
+        let address = start(Files::new(dir.0.join("site"), prefix).unwrap());
+        for (path, body) in [("file.txt", &b"deep"[..]), ("", &b"<p>deep</p>"[..])] {
+            let (head, got) = fetch(address, "GET", &format!("{prefix}/{deep}{path}"), "");
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{prefix}: {head}");
+            assert_eq!(got, body, "{prefix}");
+        }
+        // Still no empty name, and only `GET` is routed.
+        assert!(fetch(address, "GET", &format!("{prefix}/d//file.txt"), "").0.starts_with("HTTP/1.1 404"));
+        let (head, _) = fetch(address, "POST", &format!("{prefix}/{deep}file.txt"), "Content-Length: 0\r\n");
+        assert!(head.starts_with("HTTP/1.1 405") && header(&head, "Allow") == Some("GET"), "{head}");
     }
 }
 

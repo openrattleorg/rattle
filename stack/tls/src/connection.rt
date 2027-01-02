@@ -347,6 +347,28 @@ fn unexpected(reason: &'static str) -> Error {
     Error::new(AlertDescription::UnexpectedMessage, reason)
 }
 
+// Both ends can read across the wrap in the queue. Take exactly the bytes
+// copied, whether the caller wants a new Vec or already has a buffer.
+/// Takes at most `max` bytes off the front of `queue` and gives them to `copy` in two parts.
+pub(crate) fn take_queued<T>(queue: &mut VecDeque<u8>, max: usize, copy: impl FnOnce(&[u8], &[u8]) -> T) -> T {
+    let n = max.min(queue.len());
+    let (front, back) = queue.as_slices();
+    let first = n.min(front.len());
+    let result = copy(&front[..first], &back[..n - first]);
+    queue.drain(..n);
+    result
+}
+
+/// Moves bytes from the front of `queue` into `buf`, and says how many.
+pub(crate) fn copy_queued(queue: &mut VecDeque<u8>, buf: &mut [u8]) -> usize {
+    take_queued(queue, buf.len(), |front, back| {
+        let n = front.len() + back.len();
+        buf[..front.len()].copy_from_slice(front);
+        buf[front.len()..n].copy_from_slice(back);
+        n
+    })
+}
+
 impl ServerConnection {
     pub fn new(config: Arc<ServerConfig>, random: Box<dyn Random>) -> ServerConnection {
         let layer = Layer::Records(RecordLayer::new(config.limits.max_message));
@@ -439,13 +461,12 @@ impl ServerConnection {
 
     /// Application data that has arrived, up to `max` bytes.
     pub fn read(&mut self, max: usize) -> Vec<u8> {
-        let n = max.min(self.queue.len());
-        // Copied a slice at a time: draining into a Vec goes byte by byte, about 20 us for a whole record.
-        let (front, back) = self.queue.as_slices();
-        let first = n.min(front.len());
-        let data = [&front[..first], &back[..n - first]].concat();
-        self.queue.drain(..n);
-        data
+        take_queued(&mut self.queue, max, |front, back| [front, back].concat())
+    }
+
+    /// Like `read`, into the caller's buffer. Zero means no bytes were copied, not necessarily EOF.
+    pub fn read_into(&mut self, buf: &mut [u8]) -> usize {
+        copy_queued(&mut self.queue, buf)
     }
 
     /// Application data to send. Takes what fits under the write bound and says how many bytes (none before

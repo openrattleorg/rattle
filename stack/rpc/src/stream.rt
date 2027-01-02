@@ -156,6 +156,31 @@ impl<T: Wire, E: Wire> Subscription<'_, T, E> {
         Some(Err(error))
     }
 
+    /// Returns the next queued message or error. An end event sets `done`.
+    fn next_queued(&mut self) -> Option<Result<T, Error<E>>> {
+        while let Some(event) = self.queue.pop_front() {
+            if event.id.is_some() {
+                self.last_id = event.id;
+            }
+            match event.event.as_deref() {
+                None | Some("message") => {
+                    self.failures = 0;
+                    let value = json::decode(&event.data).map_err(|_| Error::Malformed("an event that is not JSON"));
+                    return match value.and_then(|v| T::from_value(&v).map_err(|m| Error::Malformed(m.why))) {
+                        Ok(value) => Some(Ok(value)),
+                        Err(e) => self.end(e),
+                    };
+                }
+                Some("end") => {
+                    self.done = true;
+                    return None;
+                }
+                Some(_) => continue,
+            }
+        }
+        None
+    }
+
     /// Calls the function again. `Err(None)` is a call that failed and
     /// counts as one; `Err(Some(_))` ends the subscription.
     fn connect(&mut self) -> Result<(), Option<Error<E>>> {
@@ -214,31 +239,16 @@ impl<T: Wire, E: Wire> Iterator for Subscription<'_, T, E> {
     type Item = Result<T, Error<E>>;
 
     fn next(&mut self) -> Option<Result<T, Error<E>>> {
+        if self.done {
+            return None;
+        }
+        // One read can bring many messages. Prepare the buffer only for another read.
+        let item = self.next_queued();
+        if item.is_some() || self.done {
+            return item;
+        }
         let mut buf = [0u8; 8192];
-        loop {
-            if self.done {
-                return None;
-            }
-            if let Some(event) = self.queue.pop_front() {
-                if event.id.is_some() {
-                    self.last_id = event.id;
-                }
-                match event.event.as_deref() {
-                    None | Some("message") => {
-                        self.failures = 0;
-                        let value = json::decode(&event.data).map_err(|_| Error::Malformed("an event that is not JSON"));
-                        return match value.and_then(|v| T::from_value(&v).map_err(|m| Error::Malformed(m.why))) {
-                            Ok(value) => Some(Ok(value)),
-                            Err(e) => self.end(e),
-                        };
-                    }
-                    Some("end") => {
-                        self.done = true;
-                        return None;
-                    }
-                    Some(_) => continue,
-                }
-            }
+        while !self.done {
             let Some((reader, parser)) = self.reader.as_mut() else {
                 match self.connect() {
                     Ok(()) | Err(None) => continue,
@@ -252,8 +262,12 @@ impl<T: Wire, E: Wire> Iterator for Subscription<'_, T, E> {
                         self.retry = Duration::from_millis(ms).min(MAX_RETRY);
                     }
                     match events {
+                        Ok(events) if events.is_empty() => continue,
                         Ok(events) => self.queue.extend(events),
                         Err(_) => return self.end(Error::Malformed("a line or an event over its limit")),
+                    }
+                    if let Some(item) = self.next_queued() {
+                        return Some(item);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -266,6 +280,7 @@ impl<T: Wire, E: Wire> Iterator for Subscription<'_, T, E> {
                 }
             }
         }
+        None
     }
 }
 

@@ -47,6 +47,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use image::Format;
@@ -70,6 +71,8 @@ pub enum AssetError {
     BadPath { path: String },
     /// A folder reached through a link, which could lead in a circle.
     LinkedFolder { path: String },
+    /// A link to a file, which could lead to one that is not of the site.
+    LinkedFile { path: String },
     /// The output folder is the source folder, or one holds the other.
     Overlap,
     /// A file could not be read.
@@ -143,6 +146,16 @@ impl Manifest {
     /// Every name and its hashed path, in order of the names.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.names.iter().map(|(name, hashed)| (name.as_str(), hashed.as_str()))
+    }
+
+    /// Writes one line for each file: its name and its hashed path. A reader
+    /// that has gone, such as `head` when it has its lines, has what it
+    /// wanted: that is no error.
+    pub fn print(&self, out: &mut impl Write) -> io::Result<()> {
+        match self.iter().try_for_each(|(name, hashed)| writeln!(out, "{name} {hashed}")).and_then(|()| out.flush()) {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            written => written,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -274,6 +287,8 @@ fn gather(source: &Path) -> Result<BTreeMap<String, Vec<u8>>, AssetError> {
                     return Err(AssetError::LinkedFolder { path });
                 }
                 folders.push((full, path));
+            } else if kind.is_symlink() {
+                return Err(AssetError::LinkedFile { path });
             } else if meta.is_file() {
                 let bytes = fs::read(&full).map_err(error)?;
                 found.insert(path, bytes);

@@ -327,6 +327,25 @@ impl Drop for PooledConnection {
             conn.refresh_listening();
         }
         conn.drop_notifications();
+        // What the last caller set in the session (a tenant in `set_config`, a role, a temporary table, an
+        // advisory lock) must not reach the next one: `DISCARD ALL`, outside the lock because it writes to the
+        // socket. A connection that is not going to be kept is not reset, and one that cannot be reset is closed.
+        let keep = conn.is_usable()
+            && !conn.is_listening()
+            && conn.tx_status() == TxStatus::Idle
+            && !shared.lock().closed
+            && !reuse::reached_lifetime(&shared.pool, self.born, Instant::now());
+        if keep {
+            if conn.reset().is_err() {
+                let mut state = shared.lock();
+                state.open -= 1;
+                drop(state);
+                shared.free.notify_one();
+                return;
+            }
+            // A notification that was on its way arrives with the answer of the reset.
+            conn.drop_notifications();
+        }
         let mut state = shared.lock();
         let now = Instant::now();
         let doomed = if conn.is_listening() {

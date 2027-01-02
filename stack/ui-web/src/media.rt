@@ -1,0 +1,268 @@
+#![dialect(Rust)]
+
+//! The camera and the microphone, over `script`: `open` them for one element
+//! of the app, take a `photo`, `record`, and `close`. Issue #1461.
+//!
+//! Owns: the snippet that holds the devices, and reading what it answers.
+//! Never absorbs: the channel rules and running a snippet, which stay
+//! `script`'s, asking for permission, which the browser does itself when the
+//! devices are opened, or sending the picture or the sound to anyone.
+//!
+//! The property it keeps, tried in Chrome when it was written: the devices run only while
+//! the element they were opened for is on the page. Every other end (a
+//! refusal, `close`, another snippet on the channel, the end of the app, one of
+//! the devices taken back) stops all of them too.
+
+use crate::js::Answer;
+use crate::script::{ScriptError, post, run};
+use json::{Value, encode};
+
+/// Which camera to prefer. A device with one camera gives that one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Camera {
+    Any,
+    /// The one that looks at the person.
+    Front,
+    /// The one that looks away from the person.
+    Back,
+}
+
+/// What to open, and for which element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Devices<'a> {
+    /// The `id` of an element of the app. The devices stop when it leaves the
+    /// page. A `<video>` shows the picture, without the sound, so that nobody
+    /// hears themselves.
+    pub element: &'a str,
+    pub camera: Option<Camera>,
+    pub microphone: bool,
+}
+
+/// A still picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Photo {
+    /// The whole JPEG as a `data:` address, which an `<img>` can show.
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What came back on the channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Update {
+    /// The devices run.
+    Open { camera: bool, microphone: bool },
+    Photo(Photo),
+    /// The whole recording as a `data:` address, which an `<audio>` or a
+    /// `<video>` can play. The browser chooses the format.
+    Recording(String),
+    /// The last `photo` or `record` cannot be done: nothing is open yet, there
+    /// is no camera, a recording is running, or this browser cannot record.
+    NotNow,
+    /// The person, or the page's policy, said no.
+    Denied,
+    /// There is no such device.
+    NoDevice,
+    /// The device is there, but something else holds it.
+    Busy,
+    /// This browser has none, or the page is not on HTTPS or loopback.
+    Unsupported,
+    /// The person took the permission back, or a device was unplugged.
+    TakenBack,
+    /// After `close`, or because the element left the page.
+    Closed,
+    /// It could not be opened, with the browser's reason.
+    Failed(String),
+}
+
+impl Update {
+    /// Reads the detail of a custom event on the channel. `None` when it is
+    /// not one that these snippets send.
+    pub fn read(detail: &str) -> Option<Update> {
+        match Answer::read(detail)? {
+            Answer::Message(value) => message(&value),
+            Answer::Done(value) => match value.as_str()? {
+                "denied" => Some(Update::Denied),
+                "no device" => Some(Update::NoDevice),
+                "busy" => Some(Update::Busy),
+                "unsupported" => Some(Update::Unsupported),
+                "taken back" => Some(Update::TakenBack),
+                "closed" => Some(Update::Closed),
+                _ => None,
+            },
+            Answer::Failed(why) => Some(Update::Failed(why)),
+        }
+    }
+}
+
+/// What a message of the snippet says.
+fn message(value: &Value) -> Option<Update> {
+    if value.as_str() == Some("not now") {
+        return Some(Update::NotNow);
+    }
+    let address = |key: &str, kinds: &[&str]| {
+        let url = value.get(key)?.as_str()?;
+        kinds.iter().any(|kind| url.starts_with(kind)).then(|| url.to_owned())
+    };
+    if let Some(url) = address("photo", &["data:image/jpeg;base64,"]) {
+        let side = |key: &str| value.get(key)?.as_f64().filter(|n| (1.0..=65535.0).contains(n)).map(|n| n as u32);
+        return Some(Update::Photo(Photo { url, width: side("width")?, height: side("height")? }));
+    }
+    if let Some(url) = address("recording", &["data:audio/", "data:video/"]) {
+        return Some(Update::Recording(url));
+    }
+    let runs = |key: &str| match value.get(key)? {
+        Value::Bool(runs) => Some(*runs),
+        _ => None,
+    };
+    Some(Update::Open { camera: runs("camera")?, microphone: runs("microphone")? })
+}
+
+/// The snippet `open` sends.
+pub(crate) fn open_snippet(devices: &Devices<'_>) -> String {
+    let facing = |side: &str| Value::Object([("facingMode".to_owned(), Value::String(side.to_owned()))].into_iter().collect());
+    let video = match devices.camera {
+        None => Value::Bool(false),
+        Some(Camera::Any) => Value::Bool(true),
+        Some(Camera::Front) => facing("user"),
+        Some(Camera::Back) => facing("environment"),
+    };
+    let wanted = [("video".to_owned(), video), ("audio".to_owned(), Value::Bool(devices.microphone))];
+    format!(
+        "const id = {};\nconst wanted = {};\n{HOLD}",
+        encode(&Value::String(devices.element.to_owned())),
+        encode(&Value::Object(wanted.into_iter().collect()))
+    )
+}
+
+// The element is watched before the browser asks the person, who can take
+// their time: an answer that comes after the element left stops at once.
+// An element can also be reused for another component, with another id.
+const HOLD: &str = r##"const element = channel.host.querySelector("#" + CSS.escape(id));
+if (!element) throw new Error("the app has no element with the id " + id);
+if (!element.isConnected) return "closed";
+const devices = navigator.mediaDevices;
+if (!devices?.getUserMedia) return "unsupported";
+const {signal} = channel;
+return await new Promise((done, fail) => {
+    if (signal.aborted) return;
+    const view = element.localName === "video" ? element : document.createElement("video");
+    let stream = null, recorder = null, saved = null, over = false;
+    const end = async (answer, error) => {
+        if (over) return;
+        over = true;
+        watch.disconnect();
+        // This ends a recording too.
+        for (const track of stream?.getTracks() ?? []) track.stop();
+        if (stream && view.srcObject === stream) view.srcObject = null;
+        await saved;
+        if (error) fail(error);
+        else if (answer) done(answer);
+    };
+    const watch = new MutationObserver(() => {
+        if (!element.isConnected || element.id !== id) end("closed");
+        else look();
+    });
+    // Again after each change, since the element may have moved to another root.
+    const look = () => {
+        watch.disconnect();
+        for (let part = element; part; part = part.host) {
+            part = part.getRootNode();
+            watch.observe(part, {childList: true, subtree: true, attributeFilter: ["id"]});
+        }
+    };
+    look();
+    signal.addEventListener("abort", () => end());
+
+    const photo = async () => {
+        if (!stream?.getVideoTracks().length) return channel.send("not now");
+        if (view.readyState < 2) await new Promise(ready => view.addEventListener("loadeddata", ready, {once: true}));
+        if (over) return;
+        const {videoWidth: width, videoHeight: height} = view;
+        const canvas = Object.assign(document.createElement("canvas"), {width, height});
+        canvas.getContext("2d").drawImage(view, 0, 0);
+        channel.send({photo: canvas.toDataURL("image/jpeg"), width, height});
+    };
+    const finish = () => {
+        if (recorder?.state === "recording") recorder.stop();
+    };
+    const record = most => {
+        if (!stream || recorder || !globalThis.MediaRecorder) return channel.send("not now");
+        const mine = new MediaRecorder(stream), parts = [];
+        mine.ondataavailable = event => parts.push(event.data);
+        try {
+            mine.start();
+        } catch {
+            return channel.send("not now");
+        }
+        recorder = mine;
+        const limit = setTimeout(finish, most);
+        saved = new Promise(ready => mine.onstop = () => {
+            clearTimeout(limit);
+            const reader = new FileReader();
+            reader.onloadend = () => {
+                // Only now, or the next recording could come before this one.
+                recorder = null;
+                if (!signal.aborted) channel.send(reader.result ? {recording: reader.result} : "not now");
+                ready();
+            };
+            // The recorder forgets its own type when it stops; its parts keep theirs.
+            // A list of codecs has a comma, which would end the address too soon.
+            reader.readAsDataURL(new Blob(parts, {type: (parts[0]?.type ?? "").split(";")[0]}));
+        });
+    };
+    channel.onmessage = asked => {
+        if (asked === "photo") photo();
+        else if (asked === "finish") finish();
+        else if (asked === "close") end("closed");
+        else record(asked);
+    };
+    // The same event may have asked to close.
+    if (over) return;
+
+    devices.getUserMedia(wanted).then(given => {
+        if (over) return given.getTracks().forEach(track => track.stop());
+        stream = given;
+        for (const track of stream.getTracks()) track.onended = () => end("taken back");
+        view.muted = view.playsInline = true;
+        view.srcObject = stream;
+        view.play().catch(() => {});
+        channel.send({camera: stream.getVideoTracks().length > 0, microphone: stream.getAudioTracks().length > 0});
+    }).catch(error => {
+        const answer = {NotAllowedError: "denied", SecurityError: "denied", NotFoundError: "no device", NotReadableError: "busy"}[error.name];
+        end(answer, answer ? null : error);
+    });
+});"##;
+
+/// Opens the devices once this event is handled. The browser may first ask
+/// the person, so call it when they want to use them, not before. What
+/// happens comes back on `channel`.
+pub fn open(channel: &str, devices: &Devices<'_>) -> Result<(), ScriptError> {
+    run(channel, &open_snippet(devices))
+}
+
+/// Takes a still from the camera that is open on `channel`.
+pub fn photo(channel: &str) -> Result<(), ScriptError> {
+    post(channel, Value::String("photo".to_owned()))
+}
+
+/// Records what is open on `channel`, until `finish`, the end of the devices or
+/// `most_ms`. The recording is kept in memory, so choose no more than you need.
+pub fn record(channel: &str, most_ms: u32) -> Result<(), ScriptError> {
+    post(channel, limit(most_ms))
+}
+
+/// A browser's timer takes no more than 31 bits, and runs at once beyond.
+pub(crate) fn limit(most_ms: u32) -> Value {
+    Value::Number(most_ms.min(i32::MAX as u32).into())
+}
+
+/// Ends the recording on `channel`, which answers `Recording`.
+pub fn finish(channel: &str) -> Result<(), ScriptError> {
+    post(channel, Value::String("finish".to_owned()))
+}
+
+/// Stops the devices on `channel`, which answers `Closed`.
+pub fn close(channel: &str) -> Result<(), ScriptError> {
+    post(channel, Value::String("close".to_owned()))
+}

@@ -27,6 +27,7 @@ pub const MAX_VREGS: usize = 1 << ID_BITS;
 
 const RANGES: usize = wide_limits::LIVE_RANGES;
 
+/// A virtual register. Ids below `gprs` are general, and the rest are vector ones.
 #[derive(Clone, Copy)]
 pub struct VReg {
     pub id: u32,
@@ -60,6 +61,8 @@ pub struct LiveRange {
     pub next: Link,
 }
 
+/// Where a bundle stands while allocation runs: in a register's bit, nowhere
+/// yet, or in a spill slot.
 #[derive(Clone, Copy)]
 pub enum Assignment {
     Reg { bit: u32 },
@@ -91,6 +94,8 @@ pub struct Files {
     pub reserved: u64,
 }
 
+/// The registers of the machine, with the callee-saved ones marked and
+/// `spared` left out of `all`.
 fn files_of<M: Machine>(spared: u64) -> Files
     ensures { result.first ≤ 32 }
 {
@@ -111,6 +116,8 @@ fn files_of<M: Machine>(spared: u64) -> Files
     }
 }
 
+/// The allocator's state: one row per virtual register, indexed by id. After
+/// coalescing, a bundle's rows are read at its root.
 #[derive(Drop)]
 pub struct VRegs {
     /// General registers have the ids below this, and vector registers follow.
@@ -157,6 +164,8 @@ impl VRegs {
         }
     }
 
+    /// What a location of the input is: a physical register, a virtual one, or a
+    /// stack slot. A number that the function did not declare reads as a stack slot.
     pub fn kind_of(&self, loc: Loc) -> Kind
         requires {
             (self.now.gprs ≤ self.now.count)
@@ -217,6 +226,8 @@ impl VRegs {
         kind
     }
 
+    /// Whether the location's virtual register belongs to the bundle `b`. A
+    /// physical or stack location never does.
     pub fn is_in(&self, loc: Loc, b: VReg) -> bool
         requires { Ranged self.now }
     {
@@ -236,6 +247,8 @@ impl VRegs {
         }
     }
 
+    /// Whether the bundle is live at the entry of the function: its first range
+    /// starts at point 0.
     fn is_live_at_entry(&self, b: VReg) -> bool {
         match self.firsts[b.id as usize % MAX_VREGS] {
             Link::To { row } => self.ranges[row as usize % RANGES].start == 0,
@@ -261,6 +274,8 @@ impl VRegs {
         self.constant(b).is_some()
     }
 
+    /// The constant that the location's bundle always holds, or None when it
+    /// varies, is not virtual, or is live at the entry.
     pub fn constant_at(&self, loc: Loc) -> Option<u64>
         requires { Ranged self.now }
     {
@@ -291,6 +306,7 @@ impl VRegs {
         }
     }
 
+    /// The register's class: general below `gprs`, vector from there on.
     pub fn class(&self, v: VReg) -> Class {
         if v.id < self.gprs {
             Class::Int
@@ -299,6 +315,8 @@ impl VRegs {
         }
     }
 
+    /// Adds a range as the register's first, in a new row of the table. When no row
+    /// is left it sets `full` and adds nothing.
     fn add_first(&mut self, v: VReg, start: u32, end: u32, origin: Origin)
         requires {
             Ranged self.old

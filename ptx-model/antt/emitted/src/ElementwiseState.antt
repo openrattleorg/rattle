@@ -1,7 +1,7 @@
 -- Copyright 2026 Open Rattle contributors
 -- SPDX-License-Identifier: Apache-2.0
 
-from PTXEmitted.Emitted use Env, Special, Thread, Wide, set, word32, word64
+from PTXEmitted.Emitted use Env, Floats, Special, Thread, Wide, set, word32, word64
 from PTXEmitted.Emitted.Special use ctaid, ntid, tid
 from PTXEmitted.Emitted.Wide use loc, num
 from PTXEmitted.EmittedVectorAdd use Mem
@@ -27,6 +27,8 @@ pub data Address : Type 0 where
 pub data Expr : Type 0 where
   input : ℕ → Expr
   sum : Expr → Expr → Expr
+  product : Expr → Expr → Expr
+  param : ℕ → Expr
 
 pub record Registers : Type 0 where
   -- `some true` marks a predicate computed from the index and length.
@@ -50,7 +52,7 @@ pub record World (F : Type 0) : Type 0 where
   pub env : Env
   pub initial : F
   pub memory : Mem F
-  pub add : F → F → F
+  pub floats : Floats F
 
 abbrev pub block-index : Env → ℕ
 block-index env = word32 (word32 env.block-x * word32 env.width-x)
@@ -84,7 +86,9 @@ eval-address env (element slot) = num (address env slot)
 
 abbrev pub eval-expr : {F : Type 0} → World F → Expr → F
 eval-expr w (input slot) = w.memory (address w.env slot)
-eval-expr w (sum left right) = w.add (eval-expr w left) (eval-expr w right)
+eval-expr w (sum left right) = w.floats.add (eval-expr w left) (eval-expr w right)
+eval-expr w (product left right) = w.floats.mul (eval-expr w left) (eval-expr w right)
+eval-expr w (param slot) = w.floats.param slot
 
 abbrev pub get : {A B : Type 0} → B → (A → B) → Option A → B
 get fallback f none = fallback

@@ -645,12 +645,22 @@ fn a_permission_without_a_reason_in_the_metadata_is_undeclared_whatever_the_syst
     assert_eq!(access_of(true, None), Access::Unsupported);
 }
 
+#[test]
+fn notices_need_an_app_and_the_users_yes() {
+    use native::{Access, notice_access_of};
+    let read = [None, Some(0), Some(1), Some(2), Some(3), Some(4)].map(|status| notice_access_of(true, status));
+    let expected = [Access::Unsupported, Access::NotAsked, Access::Refused, Access::Allowed, Access::Allowed, Access::Blocked];
+    assert_eq!(read, expected);
+    assert_eq!(notice_access_of(false, None), Access::Undeclared);
+    assert_eq!(notice_access_of(false, Some(2)), Access::Undeclared);
+}
+
 /// This test program is not in an app, so nothing is declared; asking must not stop it, and shows nothing.
 #[test]
 fn outside_an_app_nothing_is_asked_and_a_plugin_says_why() {
-    use native::{Access, Badge, Permission, access, ask, call};
+    use native::{Access, Badge, Notice, Permission, access, ask, call};
     let expected = if cfg!(target_os = "macos") { Access::Undeclared } else { Access::Unsupported };
-    for permission in [Permission::Camera, Permission::Microphone] {
+    for permission in [Permission::Camera, Permission::Microphone, Permission::Notices] {
         ask(permission);
         assert_eq!(access(permission), expected);
     }
@@ -658,6 +668,10 @@ fn outside_an_app_nothing_is_asked_and_a_plugin_says_why() {
     assert_eq!((denied.permission, denied.access), (Permission::Camera, expected));
     let said = denied.to_string();
     assert!(said.starts_with("camera: ") && (said.contains("app.json") || !cfg!(target_os = "macos")), "{said}");
+    let denied = call(Notice { name: "order".into(), title: "Ready".into(), body: "Table 4".into() }).unwrap_err();
+    assert_eq!((denied.permission, denied.access), (Permission::Notices, expected));
+    let said = denied.to_string();
+    assert!(said.starts_with("notices: ") && (said.ends_with("not in an app") || !cfg!(target_os = "macos")), "{said}");
     assert_eq!(call(Badge("3".into())), Ok(None), "no window is open");
 }
 
@@ -710,11 +724,19 @@ fn a_dot_before_an_extension_is_left_out_and_an_empty_one_is_no_extension() {
     assert_ne!(expected, dialog::OpenFile::new("opened"));
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn a_picture_that_cannot_be_taken_is_an_error() {
     let taken = std::thread::spawn(|| picture::<Counter>(&Config::new("Counter"), || 0)).join().unwrap();
-    let expected = if cfg!(target_os = "macos") { Error::NotMainThread } else { Error::Unsupported };
-    assert_eq!(taken, Err(expected));
+    assert_eq!(taken, Err(Error::Unsupported));
+}
+
+/// Checks that picture capture reports the main-thread requirement.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_picture_refuses_a_worker_thread() {
+    let taken = std::thread::spawn(|| picture::<Counter>(&Config::new("Counter"), || 0)).join().unwrap();
+    assert_eq!(taken, Err(Error::NotMainThread));
 }
 
 /// `picture.js` builds these two paths from the names it holds.
@@ -765,11 +787,19 @@ fn a_png_holds_every_row_with_its_check_sums() {
     assert_eq!(u16::from_be_bytes([data[0], data[1]]) % 31, 0);
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn an_offscreen_app_that_cannot_open_is_an_error() {
     let opened = std::thread::spawn(|| offscreen::Offscreen::open::<Counter>(&Config::new("Counter"), || 0).err());
-    let expected = if cfg!(target_os = "macos") { Error::NotMainThread } else { Error::Unsupported };
-    assert_eq!(opened.join().unwrap(), Some(expected));
+    assert_eq!(opened.join().unwrap(), Some(Error::Unsupported));
+}
+
+/// Checks that offscreen startup reports the main-thread requirement.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn an_offscreen_app_refuses_a_worker_thread() {
+    let opened = std::thread::spawn(|| offscreen::Offscreen::open::<Counter>(&Config::new("Counter"), || 0).err());
+    assert_eq!(opened.join().unwrap(), Some(Error::NotMainThread));
 }
 
 #[test]

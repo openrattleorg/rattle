@@ -11,13 +11,18 @@ use client::request::Request;
 use client::{Options, Response};
 use json::Value;
 use metrics::{Counter, Registry};
+use std::cell::Cell;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often one request is tried.
 const TRIES: u32 = 5;
-/// The longest wait between two tries, also if the service asks for more.
-const MAX_WAIT: Duration = Duration::from_secs(30);
+/// The longest wait between two tries when the service names no time.
+pub(crate) const MAX_WAIT: Duration = Duration::from_secs(30);
+/// The longest wait that the service can ask for.
+pub(crate) const MAX_ASKED: Duration = Duration::from_secs(60 * 60);
 
 pub(crate) struct Worker {
     pub(crate) address: String,
@@ -27,6 +32,8 @@ pub(crate) struct Worker {
     pub(crate) queue: Arc<Queue>,
     pub(crate) dropped: Dropped,
     pub(crate) started: SystemTime,
+    /// Nothing is sent before this, of any kind.
+    pub(crate) resume: Cell<Instant>,
 }
 
 /// What came of one try.
@@ -95,16 +102,18 @@ impl Worker {
         }
         let (count, body, mut wait) = (count as u64, json::encode(body), self.settings.retry);
         for left in (0..tries).rev() {
+            // The end cuts this short. What was never tried has its one try then, and the rest is given up.
+            self.queue.pause(self.resume.get().saturating_duration_since(Instant::now()));
+            if left + 1 < tries && self.queue.closing() {
+                break;
+            }
             match self.post(path, body.as_bytes()) {
                 Sent::Taken(refused) => return dropped.add(refused.min(count)),
-                Sent::Later(asked) if left > 0 && !self.queue.closing() => {
-                    self.queue.pause(asked.unwrap_or(wait).min(MAX_WAIT));
-                    if self.queue.closing() {
-                        break;
-                    }
-                    wait *= 2;
+                Sent::Later(asked) => {
+                    self.resume.set(Instant::now() + pause(asked, wait));
+                    wait = (wait * 2).min(MAX_WAIT);
                 }
-                _ => break,
+                Sent::Never => break,
             }
         }
         dropped.add(count);
@@ -117,16 +126,38 @@ impl Worker {
             (self.settings.sign)(&url, body).iter().try_fold(request, |request, (name, value)| request.header(name, value))
         });
         let Ok(request) = request else { return Sent::Never };
-        client::send(&request, &self.options).map_or(Sent::Later(None), |response| judge(&response))
+        match client::send(&request, &self.options) {
+            Ok(response) => judge(&response, SystemTime::now()),
+            // By the protocol, an answer over the limit is final too.
+            Err(client::Error::TooLarge(_) | client::Error::BadUrl(_) | client::Error::BadRequest(_)) => Sent::Never,
+            Err(_) => Sent::Later(None),
+        }
     }
 }
 
+/// How long nothing is sent: the time that the service asks for, or else a random one from half of `wait` to all of it,
+/// so that the servers of an app do not all come back at once.
+pub(crate) fn pause(asked: Option<Duration>, wait: Duration) -> Duration {
+    let part = (RandomState::new().build_hasher().finish() % 1024) as u32;
+    asked.map_or(wait / 2 + wait / 2 * part / 1024, |asked| asked.min(MAX_ASKED))
+}
+
+/// The value of `Retry-After`: seconds, or a date.
+fn asked(value: &str, now: SystemTime) -> Option<Duration> {
+    let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let seconds = value.parse().ok().or_else(|| {
+        let date = datetime::http::parse(value, i64::try_from(now).ok()?)?;
+        Some(u64::try_from(date).ok()?.saturating_sub(now))
+    });
+    seconds.map(Duration::from_secs)
+}
+
 /// By the protocol: these five are worth another try, and the rest is not.
-pub(crate) fn judge(response: &Response) -> Sent {
+pub(crate) fn judge(response: &Response, now: SystemTime) -> Sent {
     match response.status {
         200..=299 => Sent::Taken(refused(&response.body).unwrap_or(0)),
         408 | 429 | 502 | 503 | 504 => {
-            Sent::Later(response.header("Retry-After").and_then(|s| s.parse().ok()).map(Duration::from_secs))
+            Sent::Later(response.header("Retry-After").and_then(|value| asked(value, now)))
         }
         _ => Sent::Never,
     }

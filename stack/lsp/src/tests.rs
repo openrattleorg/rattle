@@ -4,19 +4,19 @@
 #[cfg(unix)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, io, process};
 
 use json::Value;
 
-use crate::check::PAUSE;
+use crate::check::{launch, PAUSE};
 use crate::lexer::{is_word, lex, Kind};
 use crate::lookup::{completions, definitions, Found};
 use crate::place::{path_of, uri_of, Lines};
 use crate::report::{problems, Place};
-#[cfg(unix)]
 use crate::shadow::Shadow;
+use crate::signature::{signature, Signature};
 use crate::source::Source;
 use crate::symbols::{symbols, Symbol};
 use crate::uses::{references, rename};
@@ -25,6 +25,10 @@ use crate::{frame, run, Server};
 
 /// Where the cursor is in a test's text.
 const CURSOR: &str = "<|>";
+
+/// How long a test waits for a copy or a command to start.
+#[cfg(unix)]
+const LONGEST_START: Duration = Duration::from_secs(60);
 
 /// A folder that is deleted at the end of its test.
 struct Folder(PathBuf);
@@ -155,9 +159,54 @@ fn columns_count_utf_16_units() {
     assert_eq!(lines.place(text, z), (1, 3));
     assert_eq!(lines.offset(text, 1, 3), z);
     assert_eq!(lines.line(text, 0), "a");
+    // Both bytes of CRLF are at the end of the same line.
+    assert_eq!(lines.place(text, 2), (0, 1));
     // Past the end of a line, and of the file.
     assert_eq!(lines.offset(text, 0, 99), 1);
     assert_eq!(lines.offset(text, 99, 0), text.len());
+}
+
+#[test]
+fn line_endings_keep_comments_and_positions_on_the_same_line() {
+    let text = "// heading\rfn f() {}\r\né𝄞z\n\r";
+    let lines = Lines::new(text);
+    let z = text.find('z').unwrap();
+    assert_eq!(lines.place(text, z), (2, 3));
+    assert_eq!(lines.offset(text, 2, 3), z);
+    assert_eq!(lines.line(text, 1), "fn f() {}");
+    assert_eq!(lines.offset(text, 3, 1), text.len() - 1);
+    assert_eq!(lines.place(text, text.len()), (4, 0));
+    let source = "// old file\rstruct P {\r    a: u8,\r}\rfn f() { <|>P; }";
+    let matches = found(&[("src/lib.rt", source)]);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].code, "struct P {\n    a: u8,\n}");
+}
+
+#[test]
+fn an_incomplete_escape_stops_at_the_end_of_its_line() {
+    for end in ["\r", "\n", "\r\n"] {
+        for start in ["'\\x", "'\\"] {
+            let text = format!("{start}{end}struct P;");
+            let lexed = lex(&text);
+            let words: Vec<&str> = lexed.tokens.iter().filter(|t| t.kind == Kind::Word).map(|t| &text[t.start..t.end]).collect();
+            assert_eq!(words, ["struct", "P"], "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn a_hover_counts_lines_separated_by_cr() {
+    for fields in [38, 39] {
+        let mut item = String::from("struct P {\r");
+        for i in 0..fields {
+            item.push_str(&format!("    field{i}: u8,\r"));
+        }
+        item.push('}');
+        let text = format!("{item}\rfn f() {{ <|>P; }}");
+        let matches = found(&[("src/lib.rt", &text)]);
+        let wanted = if fields == 38 { item.replace('\r', "\n") } else { String::from("struct P") };
+        assert_eq!(matches[0].code, wanted);
+    }
 }
 
 #[test]
@@ -377,6 +426,8 @@ fn a_rename_changes_each_place_and_no_other() {
         ("fn f(<|>x: u8) requires { x.now } { x; let x = x; x }", "fn f(n: u8) requires { n.now } { n; let x = n; x }"),
         ("fn f(x: u8) { P { x: <|>x }; a.x; x::y; }", "fn f(n: u8) { P { x: n }; a.x; x::y; }"),
         ("fn f(<|>b: u8) { b == b'b' && b != b'\\''; b }", "fn f(n: u8) { n == b'b' && n != b'\\''; n }"),
+        // None of these strings prints the variable.
+        ("fn f(<|>x: u8) { p!(\"x {y:?} x$ {:ax$} {y:x} {xy}\", x); }", "fn f(n: u8) { p!(\"x {y:?} x$ {:ax$} {y:x} {xy}\", n); }"),
         ("struct <|>P; use std::a::{P as Q}; fn f(p: std::a::P) { P; }", "struct n; use std::a::{P as Q}; fn f(p: std::a::P) { n; }"),
         ("struct P; impl P { fn <|>go() { std::a::P::go(); P::go(); } }", "struct P; impl P { fn n() { std::a::P::go(); P::n(); } }"),
         ("mod std { pub fn <|>go() {} } fn f() { std::go(); }", "mod std { pub fn n() {} } fn f() { std::n(); }"),
@@ -394,6 +445,30 @@ fn a_rename_changes_each_place_and_no_other() {
 }
 
 #[test]
+fn a_rename_in_a_file_that_is_not_read_whole_is_refused() {
+    // The macro's words use up what may be spent on looking ahead, and from there on no variable is known:
+    // the parameter of `g` would keep its name, and its use would not.
+    let after = "fn target() {}\nfn g(_: u8, target: u8) -> u8 { target }\nfn h(own: u8) -> u8 { own }\n";
+    let text = format!("m! {{ {} }}\n{after}", "let ".repeat(2_000));
+    // (deeper than the items of a file are read)
+    let deep = format!("{}{}\n{after}", "mod a { ".repeat(40), "} ".repeat(40));
+    for text in [text, deep] {
+        for (asked, name) in [("fn target", "target"), ("fn h(own", "own")] {
+            let at = text.find(asked).unwrap() + asked.len() - name.len();
+            let asked = format!("{}<|>{}", &text[..at], &text[at..]);
+            let error = renamed(&[("src/lib.rt", &asked)], "n").expect_err(name);
+            // (a variable that was not read is not known at all)
+            let unread = name == "own" && error.contains("is not declared in this workspace");
+            assert!(unread || error.contains("too intricate to be read whole"), "{error}");
+        }
+    }
+    // A file without the name takes no part.
+    let other = format!("m! {{ {} }}", "let ".repeat(2_000));
+    let files = [("src/lib.rt", "mod a;\nfn <|>target() {}"), ("src/a.rt", other.as_str())];
+    assert!(renamed(&files, "n").is_ok());
+}
+
+#[test]
 fn a_rename_that_is_not_sure_is_refused() {
     for (text, why) in [
         ("fn f(<|>x: u8) { let n = 1; x }", "already used"),
@@ -403,6 +478,10 @@ fn a_rename_that_is_not_sure_is_refused() {
         ("struct P { <|>x: u8 } fn f(p: P) { p.x; }", "only the types"),
         ("fn f(<|>x: u8) { p!(\"{x:?}\"); }", "a string"),
         ("const <|>X: u8 = 1; fn f() { p!(\"{X}\"); }", "a string"),
+        ("fn f(<|>x: u8) { p!(\"{x }\"); }", "a string"),
+        ("fn f(<|>x: u8) { p!(\"{:x$}\", 1); }", "a string"),
+        ("fn f(<|>x: u8) { p!(\"{0:>2$.x$}\", 1); }", "a string"),
+        ("fn f(<|>x: u8) { p!(\"{a:0x$}\"); }", "a string"),
         ("fn f() { match a { A(<|>x) | B(x) => x } }", "a second pattern"),
         ("fn f(<|>x: u8) ensures { (x : Nat) } {}", "of its own"),
         ("fn f(<|>x: u8) ensures { x-new } {}", "a contract"),
@@ -423,7 +502,7 @@ fn a_rename_that_is_not_sure_is_refused() {
         let error = renamed(&[("src/lib.rt", text)], "n").expect_err(text);
         assert!(error.contains(why), "{text}: {error}");
     }
-    for new in ["", "_", "1a", "a b", "a-b", "fn", "Self"] {
+    for new in ["", "_", "1a", "a b", "a-b", "fn", "Self", "try", "yield"] {
         assert!(renamed(&[("src/lib.rt", "fn <|>f() {}")], new).unwrap_err().contains("can't be a name"), "{new}");
     }
 
@@ -903,6 +982,26 @@ fn a_crate_comes_before_the_rest_of_the_workspace() {
 }
 
 #[test]
+fn a_module_in_braces_is_a_folder_of_the_files_below_it() {
+    for (first, inside) in [("src/lib.rt", "src/a/b/c.rt"), ("src/part.rt", "src/part/a/b/c.rt")] {
+        let files = [(first, "mod a { mod b { mod <|>c; } }\nmod other {}"), (inside, ""), ("src/c.rt", ""), ("src/part/c.rt", "")];
+        let found = at_cursor(&files, |workspace, path, offset| {
+            let found = definitions(workspace, path, offset);
+            found.iter().map(|f| f.path.strip_prefix(&workspace.root).unwrap().to_owned()).collect::<Vec<_>>()
+        });
+        assert_eq!(found, [Path::new(inside)], "{first}");
+    }
+    for (first, wanted) in [("src/lib.rt", "src/a/c.rs"), ("src/lib.rs", "src/lib.rs")] {
+        let files = [(first, "#[path = \".\"]\nmod a { mod <|>c; }"), ("src/a/c.rs", ""), ("src/c.rs", "")];
+        let found = at_cursor(&files, |workspace, path, offset| {
+            let found = definitions(workspace, path, offset);
+            found.iter().map(|f| f.path.strip_prefix(&workspace.root).unwrap().to_owned()).collect::<Vec<_>>()
+        });
+        assert_eq!(found, [Path::new(wanted)], "{first}");
+    }
+}
+
+#[test]
 fn hover_has_the_declaration_and_its_docs() {
     let text = "/// Not this.\nfn a() {}\n\n/// Adds.\n#[inline]\n/// Twice.\npub fn add(\n    x: u8,\n) -> u8 { <|>add(x) }";
     let found = found(&[("src/lib.rt", text)]);
@@ -932,6 +1031,203 @@ fn completion_offers_what_can_be_named_there() {
     }
 }
 
+/// The label at the cursor, with the parameter that it is in between `[ ]`.
+fn call_at(files: &[(&str, &str)]) -> Option<String> {
+    let Signature { label, parameters, active, .. } = at_cursor(files, signature)?;
+    let Some(active) = parameters.get(active) else {
+        return Some(label);
+    };
+    assert_eq!(label.matches(active.as_str()).count(), 1, "{label}");
+    Some(label.replace(active.as_str(), &format!("[{active}]")))
+}
+
+#[test]
+fn a_call_shows_its_parameters() {
+    let text = "/// Adds.\nfn add(\n    a: Map<u8, u8>, // one\n    r#b: fn(u8, u8) -> u8,\n) -> u8\nrequires { a }\n{}\nfn none() {}\n";
+    for (code, shown) in [
+        ("add(<|>)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(1<|>, 2)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(1,<|> 2)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add::<u8, u8>(1, <|>", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        // Which commas are the call's own.
+        ("add((1, 2), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add((1, <|>2), 3)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(|x, y| x, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(&mut |x, y| x, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(|x, <|>y| x)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(x | y, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x || y, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(M::<A, B>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x < y, <|>z > 1)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x<y, <|>z>(1))", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(M:: <A, B>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(make::<A, <|>B>(), 2)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(make::<A, <|>", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(<A as Tr<B, C>>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(<Map<A, B>>::new(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(x as m::Map<A, B>, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(|x| -> Map<A, B> { x }, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(1 << 2, <|>3 >> 1)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add::<u8, Map<u8, u8>>(<|>)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(&|x, y| x, <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("add(\", <|>\", 1)", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+        ("add(none(<|>), 2)", "fn none()"),
+        ("add(none(), <|>)", "fn add(a: Map<u8, u8>, [r#b: fn(u8, u8) -> u8]) -> u8"),
+        ("println!(\"{}\", add(<|>))", "fn add([a: Map<u8, u8>], r#b: fn(u8, u8) -> u8) -> u8"),
+    ] {
+        let text = format!("{text}fn main() {{ {code}; }}");
+        assert_eq!(call_at(&[("src/lib.rt", &text)]).as_deref(), Some(shown), "{code}");
+    }
+    let text = format!("{text}fn main() {{ add(<|>) }}");
+    assert_eq!(at_cursor(&[("src/lib.rt", &text)], signature).unwrap().docs, "Adds.");
+    for code in [
+        "add<|>(1)", "add(1)<|>", "add(1, 2, <|>)", "add(1\nlet x = <|>1", "add(make::<A, 1\nlet x = <|>1", "add({ <|> }, 1)", "(<|>1, 2)", "add(1)(<|>)", "other(<|>)",
+        "add(other(<|>))", "if (<|>add) {}", "println!(<|>)", "add(println!(<|>), 1)", "mine!(add(<|>))", "macro_rules! m { () => { add(<|>) } }",
+        "let add = 1; add(<|>)", "fn inner(<|>) {}", "fn inner<T>() -> (<|>T, T) {}", "match x { _ if add::<u8, u8>(1, 2) => (<|>1, 2) }", "std::add(<|>)", "x.add(<|>)", "#[add(<|>)] let x = 1", "prove! { add(<|>) }",
+    ] {
+        let text = text.replace("add(<|>) }", &format!("{code}; }}"));
+        assert_eq!(call_at(&[("src/lib.rt", &text)]), None, "{code}");
+    }
+    // A macro of the crate's own can have the name of one that is known.
+    for own in ["macro_rules! println { ($($t:tt)*) => {} }", "use other::{a, b as println};"] {
+        let text = text.replace("add(<|>) }", "println!(add(<|>)) }");
+        assert!(call_at(&[("src/lib.rt", &text)]).is_some());
+        assert_eq!(call_at(&[("src/lib.rt", &text), ("src/own.rt", own)]), None, "{own}");
+    }
+}
+
+#[test]
+fn a_call_means_the_function_that_is_in_scope() {
+    let other = ("src/geo.rt", "pub fn go(geo: u8) {} fn hidden(geo: u8) {} pub mod deep { pub fn go(deep: u8) {} pub fn up() { super::go(1) } }\n\
+                                pub use self::deep::go as down;");
+    for (text, shown) in [
+        // The closest one, and none that a module hides.
+        ("fn go(a: u8) {} fn f() { fn go(b: u8) {} go(<|>) }", Some("fn go([b: u8])")),
+        ("fn go(a: u8) {} fn f() { fn go(b: u8) {} } fn g() { go(<|>) }", Some("fn go([a: u8])")),
+        ("fn go(a: u8) {} mod m { fn f() { go(<|>) } }", None),
+        ("fn go(a: u8) {} mod m { fn go(b: u8) {} } fn f() { m::go(<|>) }", Some("fn go([b: u8])")),
+        ("fn go(a: u8) {} mod m { fn f() { super::go(<|>) } }", Some("fn go([a: u8])")),
+        ("fn go(a: u8) {} mod m { use super::*; fn f() { go(<|>) } }", Some("fn go([a: u8])")),
+        ("fn go(a: u8) {} mod m { mod n { use crate::*; fn f() { go(<|>) } } }", Some("fn go([a: u8])")),
+        ("extern \"C\" { pub fn go(c: u8); } fn f() { go(<|>) }", Some("pub fn go([c: u8])")),
+        // An import, also in a block, comes before what is around it.
+        ("mod geo; use geo::go; fn f() { go(<|>) }", Some("pub fn go([geo: u8])")),
+        ("mod geo; use crate::geo::{deep::{self, go as gone}, go}; fn f() { gone(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; use crate::geo::{deep::{self}, go}; fn f() { deep::go(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; fn go(a: u8) {} fn f() { use geo::go; go(<|>) }", Some("pub fn go([geo: u8])")),
+        ("mod geo; fn go(a: u8) {} fn f() { use geo::*; go(<|>) }", Some("pub fn go([geo: u8])")),
+        ("mod geo; fn f() { geo::deep::go(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; fn f() { geo::down(<|>) }", Some("pub fn go([deep: u8])")),
+        ("mod geo; use geo::*; fn f() { hidden(<|>) }", None),
+        ("mod geo; fn f() { go(<|>) }", None),
+        // What is not read here could be another one.
+        ("fn go(a: u8) {} fn f() { use std::fs::go; go(<|>) }", None),
+        ("fn go(a: u8) {} fn f() { use std::fs::*; go(<|>) }", None),
+        ("fn go(a: u8) {} fn f() { if x { fn go(b: u8) {} go(<|>) } }", None),
+        ("mod geo; use geo::*; cfg_if! { if a { fn go(b: u8) {} } } fn f() { go(<|>) }", None),
+        ("mod geo; use geo::*; cfg_if! { if a { use b::go; } } fn f() { go(<|>) }", None),
+        ("fn go(a: u8) {} macro_rules! m { () => { use geo::*; } } fn f() { m!(); go(<|>) }", None),
+        ("#[path = \"other.rt\"] mod geo; fn f() { geo::go(<|>) }", None),
+        ("#[a] fn go(a: u8) {} #[b] fn go(b: u8) {} fn f() { go(<|>) }", None),
+        ("#[a] fn go(a: u8) {} #[b] fn go(a: u8) {} fn f() { go(<|>) }", Some("fn go([a: u8])")),
+        ("use go::go; fn f() { go(<|>) }", None),
+        ("const go: fn(u8) = a; fn f() { go(<|>) }", None),
+        ("struct go(u8); fn f() { go(<|>) }", None),
+    ] {
+        assert_eq!(call_at(&[("src/lib.rt", text), other]).as_deref(), shown, "{text}");
+    }
+    let sides = "enum Side { go(u8) } use Side::*; mod m { pub fn go(a: u8) {} } use m::*; fn f() { go(<|>) }";
+    assert_eq!(call_at(&[("src/lib.rt", sides)]).as_deref(), Some("pub fn go([a: u8])"));
+
+    // From a module's own file up, if it has one place in the crate.
+    let part = ("src/part.rt", "fn f() { super::go(crate::go(<|>)) }");
+    let lib = ("src/lib.rt", "mod part; fn go(lib: u8) {}");
+    assert_eq!(call_at(&[part, lib]).as_deref(), Some("fn go([lib: u8])"));
+    assert_eq!(call_at(&[part, lib, ("src/main.rt", "mod part; fn go(main: u8) {}")]), None);
+    assert_eq!(call_at(&[part, ("src/lib.rt", "fn go(lib: u8) {}")]), None);
+    // Beside a file outside the workspace, nothing is read.
+    let files = [("a/lib.rt", "mod geo; fn f() { geo::go(<|>) }"), ("a/geo.rt", "pub fn go(a: u8) {}")];
+    assert!(at_cursor(&files, signature).is_some());
+    let outside = at_cursor(&files, |workspace, path, offset| {
+        workspace.root.push("b");
+        signature(workspace, path, offset)
+    });
+    assert_eq!(outside, None);
+    assert_eq!(call_at(&[("src/part.rt", "fn go(a: u8) {} fn f() { crate::go(<|>) }"), ("src/lib.rt", "")]), None);
+}
+
+#[test]
+fn a_method_is_the_one_of_the_type_that_is_written() {
+    let types = "struct P; impl P { fn new(p: u8) {} fn len(&self, p: u8) { } fn own(self: Rc<Self>, p: u8) {} }\n\
+                 struct Q<T>(T); impl<T> Q<T> { fn new(q: u8) {} fn len(&self, q: u8) {} }\n\
+                 trait Tr { fn area(&self, tr: u8); fn twice(&self) { self.area(1) } }\n\
+                 impl Tr for P { fn area(&self, p: u8) {} fn new(tr: u8) {} }\nimpl Tr for &P { fn odd(self, p: u8) {} }\n\
+                 enum E { new(u8) } impl E { fn new(e: u8) {} }\ntype Alias = P;\n";
+    for (code, shown) in [
+        ("fn f() { P::new(<|>) }", Some("fn new([p: u8])")),
+        ("fn f() { Q::new(<|>) }", Some("fn new([q: u8])")),
+        ("fn f(x: P) { x.len(<|>) }", Some("fn len(&self, [p: u8])")),
+        ("fn f(x: &'a mut Q<Map<u8, P>>) { x.len(<|>) }", Some("fn len(&self, [q: u8])")),
+        ("fn f() { let x: crate::Q<u8> = y; x.len(<|>) }", Some("fn len(&self, [q: u8])")),
+        ("fn f() { g(|x: P| x.len(<|>)) }", Some("fn len(&self, [p: u8])")),
+        ("fn f() { g(&mut |x: P| x.len(<|>)) }", Some("fn len(&self, [p: u8])")),
+        ("fn f() { g(&|x: P| x.len(<|>)) }", Some("fn len(&self, [p: u8])")),
+        ("fn f() { P::len(<|>) }", Some("fn len([&self], p: u8)")),
+        ("fn f(x: P) { x.area(<|>) }", Some("fn area(&self, [p: u8])")),
+        ("fn f() { Tr::area(x, <|>) }", Some("fn area(&self, [tr: u8])")),
+        ("impl P { fn f(&self) { self.len(<|>) } }", Some("fn len(&self, [p: u8])")),
+        ("impl P { fn f() { Self::new(<|>) } }", Some("fn new([p: u8])")),
+        ("mod m { struct P; impl P { fn new(m: u8) {} } fn f() { P::new(<|>) } }", Some("fn new([m: u8])")),
+        ("mod m { struct P; impl P { fn new(m: u8) {} } fn f() { super::P::new(<|>) } }", Some("fn new([p: u8])")),
+        // Its type is not written, or not one whose methods are all known.
+        ("fn f() { let x = P; x.len(<|>) }", None),
+        ("fn f(x: P) { x.y.len(<|>) }", None),
+        ("fn f(x: P) { y().len(<|>) }", None),
+        ("fn f(x: Rc<P>) { x.len(<|>) }", None),
+        ("fn f(x: [P]) { x.len(<|>) }", None),
+        ("fn f(x: P + Q) { x.len(<|>) }", None),
+        ("fn f(x: Alias) { x.len(<|>) }", None),
+        ("fn f(x: &P) { x.odd(<|>) }", None),
+        ("fn f(x: P) { x.new(<|>) }", None),
+        ("fn f() { E::new(<|>) }", None),
+        ("fn f() { P::area::new(<|>) }", None),
+        ("fn f<P: Tr>(x: P) { x.len(<|>) }", None),
+        ("impl<P> Tr for Vec<P> { fn f(x: P) { x.len(<|>) } }", None),
+        ("impl P { fn f(self: Rc<Self>) { self.len(<|>) } }", None),
+        ("fn f(x: P) { use std::fs::P; let x: P = y; x.len(<|>) }", None),
+        ("impl<T> Other for T { fn len(&self, t: u8) {} } fn f(x: P) { x.len(<|>) }", None),
+        ("impl<T> Other for T { fn new(t: u8) {} } fn f() { P::new(<|>) }", Some("fn new([p: u8])")),
+        ("impl Other for Alias { fn len(&self, o: bool) {} } fn f(mut x: P) { x.len(<|>) }", None),
+        ("impl Q<u8> { fn len(&self, b: u8) {} } fn f(x: Q<u8>) { x.len(<|>) }", None),
+        // A method that the trait brings can come first, as with `&self` before the type's own `&mut self`.
+        ("trait Len { fn len(&self, b: bool) {} } impl Len for P {} fn f(x: P) { x.len(<|>) }", None),
+        ("trait Len { fn len(&self, b: bool) {} } impl<T> Len for T {} fn f(x: P) { x.len(<|>) }", None),
+        ("trait Len { fn len(&self, b: bool) {} } use Len as L; impl L for P {} fn f(x: P) { x.len(<|>) }", None),
+        ("trait Len { fn len(&self, b: bool); } impl Len for P {} fn f(x: P) { x.len(<|>) }", Some("fn len(&self, [p: u8])")),
+        ("trait Len { fn len(&self, b: bool) {} } impl Len for Q<u8> {} fn f(x: P) { x.len(<|>) }", Some("fn len(&self, [p: u8])")),
+        ("trait Len { fn len(&self, b: bool) {} } impl Len for P {} fn f() { P::len(<|>) }", Some("fn len([&self], p: u8)")),
+        // The type's own constant can hold another function than the trait's.
+        ("trait Go { fn go(b: bool); } impl Go for P { fn go(b: bool) {} } fn f() { P::go(<|>) }", Some("fn go([b: bool])")),
+        ("fn t(a: u8) {} trait Go { fn go(b: bool); } impl Go for P { fn go(b: bool) {} } impl P { const go: fn(u8) = t; } fn f() { P::go(<|>) }", None),
+    ] {
+        assert_eq!(call_at(&[("src/lib.rt", &format!("{types}{code}"))]).as_deref(), shown, "{code}");
+    }
+    // The type and its methods can each have a file.
+    let files = [
+        ("src/lib.rt", "mod a; mod b; use a::P as R; fn f(x: &R) { x.len(<|>) }"),
+        ("src/a.rt", "pub struct P;"),
+        ("src/b.rt", "struct P; impl P { fn len(&self, b: u8) {} } impl super::a::P { pub fn len(&self, a: u8) {} }"),
+    ];
+    assert_eq!(call_at(&files).as_deref(), Some("pub fn len(&self, [a: u8])"));
+    // So can the trait and its empty impl.
+    let files = [
+        ("src/lib.rt", "mod a; mod b; struct P; impl P { fn len(&mut self, p: u8) {} } fn f(mut x: P) { x.len(<|>) }"),
+        ("src/a.rt", "pub trait Len { fn len(&self, a: bool) {} }"),
+        ("src/b.rt", "impl super::a::Len for super::P {}"),
+    ];
+    assert_eq!(call_at(&files), None);
+}
+
 #[test]
 fn any_text_can_be_read() {
     let text = include_str!("source.rt");
@@ -944,6 +1240,19 @@ fn any_text_can_be_read() {
                 let source = crate::source::Source::new(part.to_owned());
                 assert!(source.binds.iter().all(|b| b.live.start <= b.live.end && b.live.end <= part.len()));
                 assert!(source.decls.iter().all(|d| part[d.shown.clone()].contains(&d.name)), "{part}");
+            }
+        }
+    }
+    let calls = "use a::{b, c::*}; impl<T> P<T> { fn go(&self, x: P) { x.go(Self::go(|a, b| <c>::go::<T>(1, ), !m!(go(";
+    let mut workspace = Workspace::default();
+    workspace.root = PathBuf::from("/no such folder");
+    let path = workspace.root.join("lib.rt");
+    for (at, _) in calls.char_indices() {
+        for part in [&calls[..at], &calls[at..]] {
+            let open = crate::workspace::Open { uri: String::new(), version: Value::Null, source: Source::new(part.to_owned()).into() };
+            workspace.open.insert(path.clone(), open);
+            for offset in 0..=part.len() {
+                signature(&mut workspace, &path, offset);
             }
         }
     }
@@ -992,9 +1301,9 @@ fn a_report_gives_each_problem_with_its_place() {
 #[test]
 fn the_copy_has_the_open_text_and_leaves_the_workspace_alone() {
     let folder = Folder::new(&[("src/lib.rt", "old"), ("src/a.rt", "a"), ("specs/Lib.antt", "spec")]);
-    let texts = [("src/lib.rt", "new"), ("src/b.rt", "b"), ("gone/c.rt", "c")];
+    let texts = [("src/lib.rt", "new"), ("src/b.rt", "b"), ("gone/c.rt", "c"), ("src/a.rt/was-a-folder.rt", "d")];
     let texts: HashMap<PathBuf, String> = texts.iter().map(|(p, t)| (folder.0.join(p), (*t).to_owned())).collect();
-    let shadow = Shadow::new(&folder.0, &texts).unwrap();
+    let shadow = copied(&folder.0, &texts).unwrap();
     let root = shadow.root();
     for (path, text) in [("src/lib.rt", "new"), ("src/a.rt", "a"), ("src/b.rt", "b"), ("specs/Lib.antt", "spec")] {
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text, "{path}");
@@ -1012,6 +1321,393 @@ fn the_copy_has_the_open_text_and_leaves_the_workspace_alone() {
     assert_eq!(fs::read_to_string(folder.0.join("src/lib.rt")).unwrap(), "old");
     assert_eq!(fs::read_to_string(folder.0.join("specs/Lib.antt")).unwrap(), "spec");
     assert!(!folder.0.join("src/b.rt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_open_file_whose_place_a_folder_took_keeps_its_text() {
+    let folder = Folder::new(&[("src/a.rt/mod.rt", "m"), ("docs/b.rt/mod.rt", "m"), ("docs/inner/mod.rt", "m")]);
+    std::os::unix::fs::symlink("inner", folder.0.join("docs/c.rt")).unwrap();
+    let open = ["src/a.rt", "docs/b.rt", "docs/c.rt"];
+    let texts = open.iter().map(|p| (folder.0.join(p), "new".to_owned())).collect();
+    // First a folder of links, and then a package, whose sources are copied.
+    for manifest in [None, Some(r#"{"crates":{"a":{}}}"#)] {
+        if let Some(text) = manifest {
+            fs::write(folder.0.join("Rattle.json"), text).unwrap();
+        }
+        let shadow = copied(&folder.0, &texts).unwrap();
+        for path in open {
+            assert_eq!(fs::read_to_string(shadow.root().join(path)).unwrap(), "new", "{path} {manifest:?}");
+        }
+        assert_eq!(shadow.only_links, None);
+        assert_eq!(fs::read_to_string(folder.0.join("src/a.rt/mod.rt")).unwrap(), "m");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_copy_of_a_package_has_an_empty_target_of_its_own() {
+    use std::os::unix::fs::symlink;
+    let other = Folder::new(&[("keep", "mine"), ("packages/keep", "mine")]);
+    let folder = Folder::new(&[
+        ("Rattle.json", "{}"), ("src/main.rt", ""), ("target/check/keep", "mine"), ("src/target/mod.rt", "a module"),
+        ("member/Rattle.json", "{}"), ("member/src/lib.rt", ""), ("member/target/keep", "mine"),
+        ("linked/Rattle.json", "{}"), ("linked/src/lib.rt", ""), ("file/Rattle.json", "{}"), ("file/src/lib.rt", ""), ("file/target", "mine"),
+        ("fresh/Rattle.json", "{}"), ("fresh/src/lib.rt", ""), ("plain/src/lib.rt", ""), ("plain/target/keep", "mine"),
+    ]);
+    // A link in a project that is cloned can lead to a folder of any size, so nothing is copied through one.
+    symlink(&other.0, folder.0.join("linked/target")).unwrap();
+    symlink(&other.0, folder.0.join("member/target/packages")).unwrap();
+    // One of them is a file that a build made.
+    let open = ["src/main.rt", "target/check/made.rt", "member/src/lib.rt", "linked/src/lib.rt", "file/src/lib.rt", "fresh/src/lib.rt", "plain/src/lib.rt"];
+    let texts: HashMap<PathBuf, String> = open.iter().map(|p| (folder.0.join(p), "new".to_owned())).collect();
+    let shadow = copied(&folder.0, &texts).unwrap();
+    for package in ["", "member", "linked", "file", "fresh"] {
+        let target = shadow.root().join(package).join("target");
+        assert!(target.symlink_metadata().unwrap().is_dir(), "{package}: a folder, and not a link");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0, "{package}");
+        fs::write(target.join("keep"), "the check's").unwrap();
+    }
+    // A folder of that name which is not beside a Rattle.json stays.
+    for (path, text) in [("plain/target/keep", "mine"), ("src/target/mod.rt", "a module")] {
+        assert_eq!(fs::read_to_string(shadow.root().join(path)).unwrap(), text, "{path}");
+    }
+    drop(shadow);
+    for path in ["target/check/keep", "member/target/keep", "linked/target/keep", "file/target", "plain/target/keep"] {
+        assert_eq!(fs::read_to_string(folder.0.join(path)).unwrap(), "mine", "{path}");
+    }
+    assert!(!folder.0.join("fresh/target").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_target_in_other_letters_is_not_linked_over_the_empty_one() {
+    let folder = Folder::new(&[("Rattle.json", "{}"), ("a.rt", ""), ("Target/keep", "mine")]);
+    let shadow = copied(&folder.0, &HashMap::new()).unwrap();
+    assert!(shadow.root().join("target").symlink_metadata().unwrap().is_dir());
+    // Two folders where the disk tells the letters apart, and one where it does not.
+    let is_one = folder.0.join("target").exists();
+    assert_eq!(shadow.root().join("Target/keep").exists(), !is_one);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_sources_of_a_package_are_files_and_not_links() {
+    use std::os::unix::fs::symlink;
+    let secret = Folder::new(&[("key", "secret")]);
+    let crates = r#"{"crates":{"app":{"deps":["util"]},"util":{"path":"crates/./util"},"back":{"path":"crates/../back"},"far":{"path":"crates/far"},"out":{"path":"../out"}}}"#;
+    let folder = Folder::new(&[
+        ("Rattle.json", crates), ("src/main.rt", "old"), ("src/a.rt", "a"), ("src/b/c.rt", "c"), ("docs/x", "x"),
+        ("crates/util/src/lib.rt", "util"), ("back/src/lib.rt", "back"), ("crates/util/notes", "n"), ("crates/far/notes", "n"), ("target/packages/http-1.0.0/src/lib.rt", "http"),
+    ]);
+    symlink("a.rt", folder.0.join("src/inner.rt")).unwrap();
+    symlink(secret.0.join("key"), folder.0.join("src/outer.rt")).unwrap();
+    symlink(&secret.0, folder.0.join("src/outer")).unwrap();
+    symlink(&secret.0, folder.0.join("crates/far/src")).unwrap();
+    assert!(process::Command::new("mkfifo").arg(folder.0.join("src/pipe")).status().unwrap().success());
+    // The pipe never ends, and this file can't be read: neither stops the check.
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(folder.0.join("src/locked.rt"), "").unwrap();
+    fs::set_permissions(folder.0.join("src/locked.rt"), fs::Permissions::from_mode(0)).unwrap();
+    // Nothing is open below `crates`, and the open file of the downloaded package is not what was downloaded.
+    let open = ["src/main.rt", "src/b/new.rt", "target/packages/http-1.0.0/src/lib.rt"];
+    let texts = open.iter().map(|p| (folder.0.join(p), "new".to_owned())).collect();
+    let shadow = copied(&folder.0, &texts).unwrap();
+    let is_link = |path: &str| shadow.root().join(path).symlink_metadata().unwrap().is_symlink();
+    for (path, text) in [
+        ("src/main.rt", "new"), ("src/a.rt", "a"), ("src/b/c.rt", "c"), ("src/b/new.rt", "new"),
+        ("crates/util/src/lib.rt", "util"), ("back/src/lib.rt", "back"), ("target/packages/http-1.0.0/src/lib.rt", "http"),
+    ] {
+        let real = shadow.root().join(path).canonicalize().unwrap();
+        assert!(real.starts_with(shadow.root()), "{path} leads to {}", real.display());
+        assert_eq!(fs::read_to_string(real).unwrap(), text, "{path}");
+    }
+    // What is no source costs nothing.
+    assert!(is_link("docs") && is_link("crates/util/notes"));
+    // A link is still one, so a command sees whether it leads out of the package.
+    assert!(is_link("src/inner.rt") && is_link("src/outer.rt") && is_link("src/outer") && is_link("crates/far/src"));
+    assert_eq!(shadow.root().join("src/inner.rt").canonicalize().unwrap(), shadow.root().join("src/a.rt"));
+    fs::write(shadow.root().join("src/a.rt"), "the check's").unwrap();
+    assert_eq!(fs::read_to_string(folder.0.join("src/a.rt")).unwrap(), "a");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_behind_a_link_is_not_copied_for_its_sources() {
+    use std::os::unix::fs::symlink;
+    let manifest = r#"{"crates":{"dep":{}}}"#;
+    let inner = [("in/Rattle.json", manifest), ("in/src/lib.rt", "out"), ("in/src/b.rt", "")];
+    let out = Folder::new(&[&[("Rattle.json", manifest), ("src/lib.rt", "out"), ("src/b.rt", "")][..], &inner].concat());
+    let crates = r#"{"crates":{"app":{},"l":{"path":"l"},"m":{"path":"m"},"dep":{"path":"dep"},"deep":{"path":"l/m/l"}}}"#;
+    let folder = Folder::new(&[("Rattle.json", crates), ("src/main.rt", "old")]);
+    // Followed, these two would branch without end.
+    symlink(".", folder.0.join("l")).unwrap();
+    symlink(".", folder.0.join("m")).unwrap();
+    symlink(&out.0, folder.0.join("dep")).unwrap();
+    for open in ["src/main.rt", "dep/src/lib.rt", "dep/in/src/lib.rt", "l/src/main.rt"] {
+        let texts = HashMap::from([(folder.0.join(open), "new".to_owned())]);
+        let shadow = copied(&folder.0, &texts).unwrap();
+        let is_link = |path: &str| shadow.root().join(path).symlink_metadata().unwrap().is_symlink();
+        assert_eq!(shadow.only_links, None);
+        assert_eq!(["l", "m", "dep"].map(is_link), ["l", "m", "dep"].map(|name| !open.starts_with(name)), "{open}");
+        assert_eq!(fs::read_to_string(shadow.root().join(open)).unwrap(), "new");
+        // With a file open behind it, the rest there is still a link out of the package.
+        assert!(!open.starts_with("dep") || is_link(&open.replace("lib.rt", "b.rt")));
+        assert!(!open.starts_with("l/") || is_link("l/m") && is_link("l/Rattle.json"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn what_is_removed_during_the_copy_is_left_out() {
+    fn links(folder: &Path) -> Vec<PathBuf> {
+        let inside = |entry: fs::DirEntry| if entry.file_type().unwrap().is_symlink() { vec![entry.path()] } else { links(&entry.path()) };
+        fs::read_dir(folder).into_iter().flatten().flatten().flat_map(inside).filter(|path| !path.ends_with("link")).collect()
+    }
+    let crates: String = (0..6).map(|i| format!(r#","c{i}":{{"path":"lib/{i}"}}"#)).collect();
+    let folder = Folder::new(&[("Rattle.json", &format!(r#"{{"crates":{{"a":{{}}{crates}}}}}"#)), ("src/main.rt", "old")]);
+    let texts = HashMap::from([(folder.0.join("src/main.rt"), "new".to_owned())]);
+    let is_done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in (0..6).cycle().take_while(|_| !is_done.load(Ordering::Relaxed)) {
+                for (place, inner) in [("src", "in"), ("target/packages", "in"), ("lib", "src")] {
+                    let (new, old) = (folder.0.join(place).join(i.to_string()), folder.0.join(place).join(((i + 3) % 6).to_string()));
+                    let _ = fs::create_dir_all(new.join(inner)).and_then(|()| std::os::unix::fs::symlink("x", new.join("link")));
+                    (0..8).for_each(|file| drop(fs::write(new.join(file.to_string()), "")));
+                    let _ = fs::remove_dir_all(old);
+                }
+            }
+        });
+        let found = |copy: Shadow| (copy.only_links.clone(), links(&copy.root().join("src")), fs::read_to_string(copy.root().join("src/main.rt")).ok());
+        let copies: Vec<_> = (0..100).map(|_| copied(&folder.0, &texts).map(found)).collect();
+        is_done.store(true, Ordering::Relaxed);
+        for copy in copies {
+            // A link to what is gone would be refused as one out of the package.
+            assert_eq!(copy.unwrap(), (None, vec![], Some("new".to_owned())));
+        }
+    });
+}
+
+#[test]
+fn a_copy_that_never_ends_does_not_stop_the_server() {
+    use crate::check::Copying;
+    use std::sync::mpsc::channel;
+    let (_open, never) = channel::<()>();
+    let copying = Copying::start(move |_| Err(io::Error::other(never.recv().unwrap_err())));
+    let (say, dropped) = channel();
+    std::thread::spawn(move || {
+        drop(copying);
+        say.send(())
+    });
+    dropped.recv_timeout(Duration::from_secs(20)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_opened_through_a_link_in_the_sources_has_the_editors_text() {
+    let folder = Folder::new(&[("Rattle.json", r#"{"crates":{"a":{}}}"#), ("src/real/a.rt", "old"), ("src/real/b.rt", "old")]);
+    std::os::unix::fs::symlink("real", folder.0.join("src/link")).unwrap();
+    std::os::unix::fs::symlink(".", folder.0.join("here")).unwrap();
+    // `new.rt` is not on the disk yet, and `b.rt` is open under both names.
+    let open = [("src/link/a.rt", "new"), ("src/link/new.rt", "new"), ("src/link/b.rt", "link"), ("src/real/b.rt", "real")];
+    // The folder that the editor opened can be a link too.
+    for root in [folder.0.clone(), folder.0.join("here")] {
+        let shadow = copied(&root, &open.iter().map(|(name, text)| (root.join(name), (*text).to_owned())).collect()).unwrap();
+        let link = shadow.root().join("src/link");
+        assert_eq!(fs::read_link(&link).unwrap().to_str(), Some("real"));
+        assert_eq!(["a.rt", "new.rt", "b.rt"].map(|name| fs::read_to_string(link.join(name)).unwrap()), ["new", "new", "real"]);
+    }
+    assert_eq!(fs::read_to_string(folder.0.join("src/real/a.rt")).unwrap(), "old");
+}
+
+#[cfg(unix)]
+#[test]
+fn of_two_links_to_an_open_file_the_same_one_counts_at_each_check() {
+    let folder = Folder::new(&[("Rattle.json", r#"{"crates":{"a":{}}}"#), ("src/real/a.rt", "old")]);
+    for link in ["a", "b"] {
+        std::os::unix::fs::symlink("real", folder.0.join("src").join(link)).unwrap();
+    }
+    // Each map has an order of its own.
+    for _ in 0..16 {
+        let open = ["b", "a"].map(|link| (folder.0.join("src").join(link).join("a.rt"), link.to_owned()));
+        let shadow = copied(&folder.0, &HashMap::from(open)).unwrap();
+        assert_eq!(fs::read_to_string(shadow.root().join("src/real/a.rt")).unwrap(), "a");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn folders_far_in_each_other_are_not_copied() {
+    use crate::shadow::MAX_DEPTH;
+    // `src` is the first of them.
+    for (folders, linked) in [(MAX_DEPTH - 1, false), (MAX_DEPTH, true)] {
+        let folder = Folder::new(&[("Rattle.json", r#"{"crates":{"a":{}}}"#), ("src/main.rt", "")]);
+        fs::create_dir_all(folder.0.join("src").join("d/".repeat(folders))).unwrap();
+        let shadow = copied(&folder.0, &HashMap::new()).unwrap();
+        assert_eq!(shadow.only_links.as_deref(), linked.then_some("there are more than 128 folders in each other to copy"));
+    }
+    // The folders that a crate or an open file is in count too, also where no `src` is.
+    for (folders, linked) in [(MAX_DEPTH, false), (MAX_DEPTH + 1, true)] {
+        let deep = "d/".repeat(folders);
+        let folder = Folder::new(&[("Rattle.json", &format!(r#"{{"crates":{{"a":{{"path":"{deep}"}}}}}}"#)), (&format!("{deep}a.rt"), "")]);
+        assert_eq!(copied(&folder.0, &HashMap::new()).unwrap().only_links.is_some(), linked);
+        let open = HashMap::from([(folder.0.join(&deep).join("a.rt"), "new".to_owned())]);
+        assert_eq!(copied(&folder.0, &open).is_err(), linked);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn packages_that_can_not_be_read_are_a_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new(&[("Rattle.json", r#"{"crates":{"a":{}}}"#), ("src/main.rt", ""), ("target/packages/a/b", "")]);
+    let packages = folder.0.join("target/packages");
+    fs::set_permissions(&packages, fs::Permissions::from_mode(0)).unwrap();
+    // Root can read it all the same.
+    let refused = fs::read_dir(&packages).is_err();
+    let shadow = copied(&folder.0, &HashMap::new());
+    fs::set_permissions(&packages, fs::Permissions::from_mode(0o700)).unwrap();
+    let shadow = shadow.unwrap();
+    assert!(shadow.only_links.is_none() && refused == shadow.root().join("target/packages").symlink_metadata().unwrap().is_symlink());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_copy_with_a_locked_file_is_deleted() {
+    let folder = Folder::new(&[("Rattle.json", r#"{"crates":{"a":{}}}"#), ("src/main.rt", "old"), ("src/a.rt", "a")]);
+    let chflags = |flag| assert!(process::Command::new("chflags").args(["-R", flag]).arg(folder.0.join("src")).status().unwrap().success());
+    chflags("uchg");
+    let shadow = copied(&folder.0, &HashMap::from([(folder.0.join("src/main.rt"), "new".to_owned())]));
+    chflags("nouchg");
+    let root = shadow.as_ref().unwrap().root();
+    assert_eq!(["main.rt", "a.rt"].map(|name| fs::read_to_string(root.join("src").join(name)).unwrap()), ["new", "a"]);
+    drop(shadow);
+    assert!(!root.parent().unwrap().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_server_answers_while_it_copies_and_a_change_stops_the_copy() {
+    let (many, main) = ("target/packages/many-of-this-test", "src/main.rt");
+    let files = [("Rattle.json", r#"{"crates":{"a":{}}}"#), (main, ""), (&format!("{many}/a"), "")];
+    let mut editor = Editor::new(&["/no/such/program"], &files);
+    (0..4000).for_each(|i| fs::write(editor.folder.0.join(many).join(i.to_string()), "").unwrap());
+    let begin = Instant::now();
+    drop(copied(&editor.folder.0, &HashMap::new()).unwrap());
+    let whole = begin.elapsed();
+    // Only those of this process: another run of the tests can be in the same folder.
+    let ours = format!("rattle-lsp-{}-", process::id());
+    let is_copy = |entry: &fs::DirEntry| {
+        entry.file_name().to_string_lossy().starts_with(&ours) && entry.path().join("workspace").join(many).exists()
+    };
+    let copies = || fs::read_dir(env::temp_dir()).unwrap().flatten().filter(is_copy).count();
+
+    editor.open(main, "old");
+    // Were the copy made by the server itself, this would say at once that there is no such program.
+    assert_eq!(editor.server.tick(editor.now + PAUSE * 2), []);
+    assert!(!editor.server.is_idle());
+    let limit = Instant::now() + LONGEST_START;
+    while copies() == 0 {
+        assert!(Instant::now() < limit, "no copy was seen");
+        if !editor.server.tick(editor.now).is_empty() {
+            // It had ended before this looked.
+            editor.change(main, "old");
+            editor.server.tick(editor.now + PAUSE * 2);
+        }
+    }
+    let begin = Instant::now();
+    editor.change(main, "new");
+    assert!(begin.elapsed() < whole * 3 / 4, "{:?} of {whole:?}", begin.elapsed());
+    assert_eq!(copies(), 0);
+    // Nothing comes of the old text. By `begin` no new check is due, however long the change took.
+    while begin.elapsed() < whole * 2 {
+        assert_eq!(editor.server.tick(begin), []);
+    }
+    assert!(editor.check()[0].contains("could not run"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_package_that_is_too_large_is_checked_with_links() {
+    use crate::shadow::{MAX_BYTES, MAX_ENTRIES};
+    let manifest = r#"{"crates":{"a":{},"b":{"path":"lib/b"}}}"#;
+    let most = MAX_BYTES - manifest.len() as u64;
+    for (bytes, files, is_large) in [(most, 0, false), (most + 1, 0, true), (0, MAX_ENTRIES, true)] {
+        let say = "test -L target -o -L src/large -o -L lib && echo error: linked || echo error: real; echo ' --> src/main.rt:1:1'; exit 1";
+        for place in ["src", "target/packages", "lib"] {
+            // Of what is beside a crate only the links count.
+            let is_large = is_large && (place != "lib" || files > 0);
+            let (large, main) = (format!("{place}/large"), "src/main.rt");
+            let mut editor = Editor::new(&["sh", "-c", say], &[
+                ("Rattle.json", manifest), (main, ""), (&large, ""), ("lib/b/src/lib.rt", ""),
+            ]);
+            // It takes no space on the disk.
+            let file = fs::OpenOptions::new().write(true).open(editor.folder.0.join(&large)).unwrap();
+            file.set_len(bytes).unwrap();
+            (0..files).for_each(|i| fs::write(editor.folder.0.join(place).join(i.to_string()), "").unwrap());
+            editor.open(main, "new");
+            let said = editor.check().concat();
+            assert_eq!(said.contains("more than 5000 files or 64 MiB to copy"), is_large, "{place} {bytes} {files}: {said}");
+            assert!(said.contains(if is_large { r#""linked""# } else { r#""real""# }), "{said}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_manifest_is_read_up_to_the_limit() {
+    use crate::shadow::MAX_MANIFEST;
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new(&[("Rattle.json", ""), ("src/main.rt", ""), ("src/a.rt", "")]);
+    let (manifest, main) = (folder.0.join("Rattle.json"), folder.0.join("src/main.rt"));
+    let texts = HashMap::from([(main, "new".to_owned())]);
+    let crates = "{\"crates\":{\"a\":{}}}";
+    for (start, more, is_link) in [("", 0, false), ("\u{feff}", 0, false), ("", 1, true)] {
+        let spaces = MAX_MANIFEST as usize + more - start.len() - crates.len();
+        let text = format!("{start}{crates}{}", " ".repeat(spaces));
+        fs::write(&manifest, &text).unwrap();
+        for texts in [texts.clone(), texts.clone().into_iter().chain([(manifest.clone(), text)]).collect()] {
+            let shadow = copied(&folder.0, &texts).unwrap();
+            assert_eq!(shadow.only_links, None);
+            let source = shadow.root().join("src/a.rt").symlink_metadata().unwrap();
+            assert_eq!(source.is_symlink(), is_link, "{more}");
+        }
+    }
+    // One that can't be read is no failure here. It stays in the copy, for the check to say so.
+    fs::write(&manifest, b"{\"crates\":{\"a\":{}},\"name\":\"\xff\"}").unwrap();
+    for mode in [0o600, 0] {
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(mode)).unwrap();
+        let shadow = copied(&folder.0, &texts).unwrap();
+        assert_eq!(shadow.only_links, None);
+        assert_eq!(fs::read_link(shadow.root().join("Rattle.json")).unwrap(), manifest);
+        assert_eq!(fs::read_to_string(shadow.root().join("src/main.rt")).unwrap(), "new");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn files_outside_a_package_do_not_count() {
+    let folder = Folder::new(&[("src/main.rt", "old")]);
+    (0..=crate::shadow::MAX_ENTRIES).for_each(|i| fs::write(folder.0.join("src").join(i.to_string()), "").unwrap());
+    let shadow = copied(&folder.0, &HashMap::from([(folder.0.join("src/main.rt"), "new".to_owned())])).unwrap();
+    assert_eq!(shadow.only_links, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_crates_are_those_of_the_manifest_in_the_editor() {
+    let folder = Folder::new(&[("Rattle.json", "{}"), ("new/src/lib.rt", "")]);
+    for (manifest, is_link) in [(r#"{"crates":{"new":{"path":"new"}}}"#, false), (r#"{"crates":{"new":{"path":"ne"#, true), ("[]", true)] {
+        let texts = HashMap::from([(folder.0.join("Rattle.json"), manifest.to_owned())]);
+        let shadow = copied(&folder.0, &texts).unwrap();
+        assert_eq!(shadow.root().join("new").symlink_metadata().unwrap().is_symlink(), is_link, "{manifest}");
+    }
+}
+
+#[cfg(unix)]
+fn copied(root: &Path, texts: &HashMap<PathBuf, String>) -> io::Result<Shadow> {
+    Shadow::new(root, texts, &AtomicBool::new(false))
 }
 
 /// An editor that speaks to a server.
@@ -1076,7 +1772,8 @@ impl Editor {
     }
 
     fn wait(&mut self) -> Vec<Value> {
-        let end = Instant::now() + Duration::from_secs(30);
+        // A busy machine takes its time for thousands of files.
+        let end = Instant::now() + Duration::from_secs(120);
         while Instant::now() < end {
             let messages = self.server.tick(self.now);
             if !messages.is_empty() {
@@ -1135,6 +1832,55 @@ fn location_starts(answer: &str) -> Vec<(usize, usize)> {
         let read = |key| start.get(key).unwrap().as_f64().unwrap() as usize;
         (read("line"), read("character"))
     }).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn type_hints_follow_the_checked_bindings_in_the_requested_range() {
+    let text = "/* 𝄞 */ let x = 1u8 + 1;\nlet mut y = x;\nlet z: u8 = y;\nlet n = 0;";
+    let mut report = String::new();
+    for (name, ty) in [("x", "u8"), ("y", "u8"), ("z", "u8"), ("n", "u8"), ("n", "i32")] {
+        let start = text.find(name).unwrap();
+        let end = start + name.len();
+        report.push_str(&format!("binding\tsrc/lib.rt\t{start}\t{end}\t{ty}\n"));
+    }
+    let script = format!("printf '%s' '{report}' > \"$1\"
+        printf 'warning: checked\\n --> src/lib.rt:1:1\\n'
+        ! grep -q bad src/lib.rt");
+    let mut editor = Editor::new(&["sh", "-c", &script, "check", "{analysis}"], &[("src/lib.rt", "")]);
+    let uri = editor.folder.uri("src/lib.rt");
+    let ask = |editor: &mut Editor, first: usize, line: usize, last: usize| {
+        let range = format!(r#"{{"start":{{"line":0,"character":{first}}},"end":{{"line":{line},"character":{last}}}}}"#);
+        let params = format!(r#"{{"textDocument":{{"uri":"{uri}"}},"range":{range}}}"#);
+        let answer = json::decode(&editor.ask("textDocument/inlayHint", &params)).unwrap();
+        let Value::Array(hints) = answer.get("result").unwrap() else { panic!("{answer:?}") };
+        hints.iter().map(|hint| {
+            assert_eq!(hint.get("kind").unwrap().as_f64(), Some(1.0));
+            assert_eq!(hint.get("label").unwrap().as_str(), Some(": u8"));
+            let at = hint.get("position").unwrap();
+            let read = |key| at.get(key).unwrap().as_f64().unwrap() as usize;
+            (read("line"), read("character"))
+        }).collect::<Vec<_>>()
+    };
+    let all = |editor: &mut Editor| ask(editor, 0, 4, 0);
+    // The compiler strips the BOM and counts bytes. The editor counts UTF-16 units.
+    let text = format!("\u{feff}{text}");
+    let x = text[..text.find("x =").unwrap() + 1].encode_utf16().count();
+    editor.open("src/lib.rt", &text);
+    assert!(all(&mut editor).is_empty());
+    assert_eq!(editor.check().len(), 1);
+    assert_eq!(ask(&mut editor, x, 1, 9), [(0, x)]);
+    assert_eq!(ask(&mut editor, x + 1, 1, 10), [(1, 9)]);
+    // Neither the annotated z nor the conflicting records for n give a hint.
+    assert_eq!(all(&mut editor), [(0, x), (1, 9)]);
+    fs::write(editor.folder.0.join("src/other.rt"), "type T = bool;").unwrap();
+    assert!(all(&mut editor).is_empty());
+    editor.check();
+    assert_eq!(all(&mut editor).len(), 2);
+    editor.change("src/lib.rt", &format!("{text} bad"));
+    assert!(all(&mut editor).is_empty());
+    editor.check();
+    assert!(all(&mut editor).is_empty());
 }
 
 #[cfg(unix)]
@@ -1351,13 +2097,43 @@ fn a_change_on_disk_invalidates_method_answers() {
 
 #[cfg(unix)]
 #[test]
+fn a_command_that_refuses_a_linked_target_checks_a_package_that_was_built() {
+    // As `cargo rattle check` does: it refuses a link, and deletes what an earlier run left.
+    let check = ["sh", "-c", "if test -L target; then echo 'target is a link'; exit 1; fi
+        rm -rf target/check; mkdir -p target/check; echo \"error: $(cat src/main.rt)\"; echo ' --> src/main.rt:1:1'; exit 1"];
+    let mut editor = Editor::new(&check, &[("Rattle.json", "{}"), ("src/main.rt", "old"), ("target/check/keep", "mine")]);
+    editor.open("src/main.rt", "new");
+    let messages = editor.check();
+    assert!(messages[0].contains(r#""message":"new""#), "{messages:?}");
+    assert_eq!(fs::read_to_string(editor.folder.0.join("target/check/keep")).unwrap(), "mine");
+}
+
+#[test]
+fn a_change_at_the_end_of_the_copy_starts_no_command() {
+    let start = |stop| launch(&["/no/such/program".to_owned()], Shadow::bare().unwrap(), &AtomicBool::new(stop));
+    // The second one gets as far as its start, which fails here.
+    assert_eq!(start(true).err().unwrap().kind(), io::ErrorKind::Interrupted);
+    assert_ne!(start(false).err().unwrap().kind(), io::ErrorKind::Interrupted);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_change_stops_the_check_of_the_old_text() {
-    let check = ["sh", "-c", "grep -q slow src/lib.rt && sleep 30; echo \"error: $(cat src/lib.rt)\"; echo ' --> src/lib.rt:1:1'; exit 1"];
-    let mut editor = Editor::new(&check, &[("src/lib.rt", "")]);
+    let folder = Folder::new(&[]);
+    let began = folder.0.join("began");
+    let slow = format!("grep -q slow src/lib.rt && echo $$ > '{}' && sleep 30; echo \"error: $(cat src/lib.rt)\"; echo ' --> src/lib.rt:1:1'; exit 1", began.display());
+    let mut editor = Editor::new(&["sh", "-c", &slow], &[("src/lib.rt", "")]);
     editor.open("src/lib.rt", "slow");
     editor.start();
+    let program = || fs::read_to_string(&began).unwrap_or_default();
+    let limit = Instant::now() + LONGEST_START;
+    while !program().ends_with('\n') {
+        assert!(Instant::now() < limit, "the command did not start");
+        assert_eq!(editor.server.tick(editor.now), []);
+    }
     let begin = Instant::now();
     editor.change("src/lib.rt", "quick");
+    assert!(!process::Command::new("sh").args(["-c", &format!("kill -0 {}", program())]).output().unwrap().status.success());
     let messages = editor.check();
     assert!(messages[0].contains(r#""message":"quick""#), "{messages:?}");
     assert!(begin.elapsed() < Duration::from_secs(20));
@@ -1651,6 +2427,12 @@ fn a_session_answers_each_request() {
     let answer = editor.ask("textDocument/completion", &place);
     assert!(answer.contains(r#"{"label":"go","kind":3,"sortText":"1go","detail":"fn go()"}"#), "{answer}");
 
+    let call = |character: usize| place.replace(r#""character":10"#, &format!(r#""character":{character}"#));
+    assert!(editor.ask("textDocument/signatureHelp", &call(12)).contains(
+        r##""result":{"signatures":[{"label":"fn go()","parameters":[],"documentation":{"kind":"markdown","value":"Doc."}}],"activeSignature":0,"activeParameter":0}"##
+    ));
+    assert!(editor.ask("textDocument/signatureHelp", &call(8)).contains(r#""result":null"#));
+
     assert!(editor.ask("textDocument/hover", "{}").contains(r#""result":null"#));
     let asked = |more: &str| format!("{},{more}}}", place.strip_suffix('}').unwrap());
     let used = r#""range":{"start":{"line":2,"character":9},"end":{"line":2,"character":11}}"#;
@@ -1694,13 +2476,13 @@ fn a_copy_never_writes_to_the_workspace() {
     // for the same.
     for name in ["src/lib.rt", "src/LIB.rt"] {
         let texts = HashMap::from([(folder.0.join(name), "new".to_owned())]);
-        let shadow = Shadow::new(&folder.0, &texts).unwrap();
+        let shadow = copied(&folder.0, &texts).unwrap();
         assert_eq!(fs::read_to_string(shadow.root().join(name)).unwrap(), "new");
         assert_eq!(fs::read_to_string(folder.0.join("src/lib.rt")).unwrap(), "old");
         // Many at once each get a folder of their own.
         std::thread::scope(|scope| {
             for _ in 0..8 {
-                scope.spawn(|| (0..50).for_each(|_| drop(Shadow::new(&folder.0, &texts).unwrap())));
+                scope.spawn(|| (0..50).for_each(|_| drop(copied(&folder.0, &texts).unwrap())));
             }
         });
     }
@@ -1901,7 +2683,11 @@ fn the_editor_extension_shows_what_the_server_says() {
         for stream in listener.incoming() {
             let stream = stream.unwrap();
             let input = io::BufReader::new(stream.try_clone().unwrap());
-            let server = Server::new(COMPILER.iter().map(|w| (*w).to_owned()).collect());
+            let script = format!("if grep -q 'let x =' src/lib.rt; then
+                printf 'binding\\tsrc/lib.rt\\t13\\t14\\tu8\\n' > \"$1\"
+            fi\n{}", COMPILER[2]);
+            let command = ["sh", "-c", &script, "check", "{analysis}"];
+            let server = Server::new(command.iter().map(|w| (*w).to_owned()).collect());
             sender.send(run(input, stream, server).unwrap()).unwrap();
         }
     });
@@ -1939,4 +2725,37 @@ fn the_server_ends_as_the_editor_asks() {
         assert_eq!(output.matches("Content-Length").count(), answers, "{output}");
         assert_eq!(output.contains("-32002"), answers == 3);
     }
+}
+
+#[test]
+fn hover_over_a_declaration_with_wide_blanks_does_not_cut_one() {
+    // The first line is indented by one byte, the second starts with a blank of three: moving the text
+    // left by one byte cut that blank in two, and the server stopped.
+    let text = "struct P {\n x: Map<u8,\n\u{3000}u8>,\n}\nfn f() { p.<|>x; }";
+    let hovered = found(&[("src/lib.rt", text)]);
+    assert_eq!(hovered.len(), 1);
+    assert_eq!(hovered[0].code, "x: Map<u8,\n\u{3000}u8>");
+    let text = "struct P {\n\tx: Map<u8,\n\u{a0}\u{a0}u8>,\n}\nfn f() { p.<|>x; }";
+    assert_eq!(found(&[("src/lib.rt", text)])[0].code, "x: Map<u8,\n\u{a0}\u{a0}u8>");
+}
+
+#[test]
+fn text_that_looks_ahead_from_each_word_is_read_in_one_pass() {
+    // Each of these makes every word look for the end of a statement, an arm or a pattern, which is not
+    // there: n words cost n * n steps, and a file of a megabyte kept the server busy for minutes.
+    let n = 40_000;
+    for word in ["fn ", "let ", "for ", "=> ", "a => ", "where ", "if let "] {
+        let text = word.repeat(n);
+        let (tell, hear) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let source = crate::source::Source::new(text);
+            let _ = tell.send(source.tokens.len());
+        });
+        let tokens = hear.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(tokens.is_ok(), "{word:?} repeated {n} times was not read in 20 seconds");
+    }
+    // Code that someone wrote is nowhere near the limit.
+    let code = "fn f(x: u8) {\nlet y = 1;\nfor z in x { match z { A(w) => w, _ => y } }\n}\n".repeat(2_000);
+    let source = crate::source::Source::new(code);
+    assert_eq!(source.binds.len(), 2_000 * 4, "x, y, z and w of each copy are found");
 }

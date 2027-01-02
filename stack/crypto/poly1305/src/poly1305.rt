@@ -7,9 +7,9 @@
 // `BEGIN poly1305/src/poly1305.rt` and `END poly1305/src/poly1305.rt`, once the clauses are taken
 // out; .github/scripts/proved_text.py checks that. Change both together.
 //
-// The code is in Rust's dialect, where an arithmetic overflow stops the program. So each contract
-// says what holds if the function returns, and none needs the bounds on the limbs that the module
-// doc of poly1305.rt gives: those bounds are why the code never stops, which is not proved here.
+// The code is in Rust's dialect, where an arithmetic overflow stops the program. It never does: the
+// bounds on the limbs that the module doc of poly1305.rt gives are proved here, and the state keeps
+// them as its invariant.
 
 ghost { from std.List use [], ◌++◌ };
 
@@ -30,6 +30,7 @@ const CLAMP: u128 = 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
 type Limbs = [u64; 5];
 
 /// Splits a number below 2^130 into limbs of 26 bits.
+#[total]
 fn limbs(t: u128) -> Limbs
     ensures { specs.value result ≡ t }
     ensures bounds { specs.Reduced result }
@@ -46,6 +47,9 @@ fn limbs(t: u128) -> Limbs
 /// `a * r mod p`, not yet carried. `r` limbs must be below 2^26.
 fn mul(a: &Limbs, r: &Limbs) -> Limbs
     ensures { specs.value result % specs.P ≡ specs.value a.now * specs.value r.now % specs.P }
+    ensures small { specs.Summed a.now → specs.Reduced r.now → specs.Wide result }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.Summed a.now × specs.Reduced r.now) }
 {
     // 5 * r_j, for the terms that pass 2^130.
     let s = [0, 5 * r[1], 5 * r[2], 5 * r[3], 5 * r[4]];
@@ -64,6 +68,8 @@ fn carry(h: &mut Limbs)
     ensures { specs.value h.new % specs.P ≡ specs.value h.old % specs.P }
     ensures bounds { specs.Carried h.new }
     ensures again { specs.Carried h.old → specs.Reduced h.new }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.Wide h.old) }
 {
     let mut c = 0;
     for limb in h.iter_mut() {
@@ -82,6 +88,8 @@ fn carry(h: &mut Limbs)
 fn freeze(mut h: Limbs) -> Limbs
     ensures { specs.value result ≡ specs.value h % specs.P }
     ensures bounds { specs.Reduced result }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.Wide h) }
 {
     // The first pass leaves all limbs at most M, except limb 1 which may be one
     // more. The second ends all limbs at most M: a wrap past 2^130 can only
@@ -117,10 +125,12 @@ pub struct Poly1305 {
     h: Limbs,
     buf: [u8; BLOCK],
     used: usize,
+    ghost fits: { specs.Reduced r × specs.Carried h × (used ≤ 16) },
 }
 
 impl Poly1305 {
     /// Starts a computation with a one-time key (`r` then `s`). `r` is clamped here.
+    #[total]
     pub fn new(key: &[u8; KEY_LEN]) -> Poly1305
         ensures { specs.Holds key.now result.r result.s result.h result.buf result.used [] }
     {
@@ -145,6 +155,8 @@ impl Poly1305 {
             × (specs.value self.new.h % specs.P
                 ≡ (specs.value self.old.h + specs.le_bytes_to_num m.now + top * 2 ^ 104) * specs.value self.old.r % specs.P)
         }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ 26 < top }
     {
         let mut a = limbs(u128::from_le_bytes(*m));
         a[4] += top;
@@ -156,6 +168,7 @@ impl Poly1305 {
     }
 
     /// Adds `data` to the message.
+    #[total]
     pub fn update(&mut self, mut data: &[u8])
         ensures {
             (key m : List ℕ) → specs.Holds key self.old.r self.old.s self.old.h self.old.buf self.old.used m
@@ -188,6 +201,7 @@ impl Poly1305 {
     /// Ends the message with zeros up to the next multiple of 16 bytes, as the
     /// AEAD construction does (RFC 8439 section 2.8). The zeros are part of the
     /// message here: they make a full block. Does nothing at a block boundary.
+    #[total]
     pub fn pad_to_block(&mut self)
         ensures {
             (key m : List ℕ) → specs.Holds key self.old.r self.old.s self.old.h self.old.buf self.old.used m
@@ -206,6 +220,8 @@ impl Poly1305 {
             (key m : List ℕ) → specs.Holds key self.r self.s self.h self.buf self.used m
             → result ≡ specs.poly1305_mac m key
         }
+        total_if { ⊤ }
+        panics_only_if { 16 ≤ self.used }
     {
         if self.used > 0 {
             // The last, short block: a 1 byte after the data, zeros after that,
@@ -227,6 +243,7 @@ impl Poly1305 {
 }
 
 /// The tag of `msg` under a one-time `key`.
+#[total]
 pub fn mac(key: &[u8; KEY_LEN], msg: &[u8]) -> [u8; TAG_LEN]
     ensures { result ≡ specs.poly1305_mac msg.now key.now }
 {

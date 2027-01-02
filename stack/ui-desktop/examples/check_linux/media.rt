@@ -1,0 +1,205 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Real WebKit capture requests with that library's mock audio and video devices.
+
+use super::node;
+use std::cell::RefCell;
+use std::ffi::{CString, c_char, c_int, c_void};
+use ui::element::Element;
+use ui_desktop::native::{self, Access, MediaRequest, Permission};
+use ui_desktop::{Config, WindowEvent, open, quit, this};
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+
+unsafe extern "C" { fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void; }
+
+thread_local! {
+    static PENDING: RefCell<Option<MediaRequest>> = const { RefCell::new(None) };
+}
+
+/// Selects the devices and expected outcome for a mock capture check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Camera, Microphone, Both, Refuse, NoAnswer, NoHandler, Timeout, Close, Quit }
+
+impl Mode {
+    /// Returns the camera and microphone flags the selected case should ask for.
+    fn devices(self) -> (bool, bool) {
+        let camera = !matches!(self, Self::Microphone | Self::Refuse);
+        let microphone = matches!(self, Self::Microphone | Self::Both | Self::Refuse | Self::NoHandler);
+        (camera, microphone)
+    }
+
+    /// Says whether the selected case expects the page to receive capture tracks.
+    fn allowed(self) -> bool { matches!(self, Self::Camera | Self::Microphone | Self::Both) }
+}
+
+/// Hosts a mock capture page or observes the close of the requesting window.
+struct Check;
+
+/// Tracks the selected case and whether this page observes another window.
+struct State {
+    mode: Mode,
+    observer: bool,
+    replacement: bool,
+}
+
+/// Builds the test window and installs the case's media request handler.
+fn config(mode: Mode) -> Config {
+    let config = Config::new("Linux media loading").size(340.0, 170.0).head(HEAD);
+    if mode == Mode::NoHandler { return config; }
+    config.on_media_request(move |window, request| {
+        assert_eq!((request.camera(), request.microphone()), mode.devices());
+        assert_eq!(native::access(Permission::Camera), Access::NotAsked);
+        assert_eq!(native::access(Permission::Microphone), Access::NotAsked);
+        println!("asked camera={} microphone={}", request.camera(), request.microphone());
+        match mode {
+            Mode::Camera | Mode::Microphone | Mode::Both => assert!(request.allow()),
+            Mode::Refuse => assert!(request.refuse()),
+            Mode::NoAnswer => drop(request),
+            Mode::NoHandler => unreachable!(),
+            Mode::Timeout => {
+                PENDING.with_borrow_mut(|pending| *pending = Some(request));
+                window.set_title("Linux media pending");
+            }
+            Mode::Close => {
+                PENDING.with_borrow_mut(|pending| *pending = Some(request));
+                window.close();
+            }
+            Mode::Quit => {
+                PENDING.with_borrow_mut(|pending| *pending = Some(request));
+                quit();
+            }
+        }
+    })
+}
+
+/// Verifies that an expired or canceled request refuses a late answer.
+fn ended_request() {
+    let request = PENDING.with_borrow_mut(Option::take).unwrap();
+    assert!(!request.allow(), "an ended media request still accepted a reply");
+}
+
+impl App for Check {
+    type State = State;
+    type Msg = ();
+
+    fn update(_: &mut State, _: (), _: &mut Outbox<()>) {}
+    fn message(_: &str) -> Option<()> { None }
+
+    fn on_event(state: &mut State, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        let window = this().unwrap();
+        match name {
+            "ready" if state.observer => {
+                window.set_title("Linux media observer");
+                open::<Check>(&config(Mode::Close).position(470.0, 100.0), || State {
+                    mode: Mode::Close, observer: false, replacement: false,
+                }).unwrap();
+            }
+            "ready" => {
+                let access = if state.mode == Mode::NoHandler { Access::Unsupported } else { Access::NotAsked };
+                assert_eq!(native::access(Permission::Camera), access);
+                assert_eq!(native::access(Permission::Microphone), access);
+                window.set_title(if state.replacement { "Linux media replacement ready" } else { "Linux media ready" });
+            }
+            "allowed" | "refused" => {
+                assert_eq!(name == "allowed", state.mode.allowed());
+                if state.mode == Mode::Timeout { ended_request(); }
+                let (camera, microphone) = state.mode.devices();
+                let answer = if state.mode.allowed() { Access::Allowed } else { Access::Refused };
+                for (permission, requested) in [(Permission::Camera, camera), (Permission::Microphone, microphone)] {
+                    let expected = if state.mode == Mode::NoHandler {
+                        Access::Unsupported
+                    } else if requested {
+                        answer
+                    } else {
+                        Access::NotAsked
+                    };
+                    assert_eq!(native::access(permission), expected);
+                }
+                println!("media {name}");
+                quit();
+            }
+            "closed" => {
+                assert!(matches!(WindowEvent::read(&event), Some(WindowEvent::Closed { .. })));
+                ended_request();
+                assert_eq!(native::access(Permission::Camera), Access::Unsupported);
+                println!("media closed with request pending");
+                open::<Check>(&config(Mode::Camera).position(470.0, 100.0), || State {
+                    mode: Mode::Camera, observer: false, replacement: true,
+                }).unwrap();
+            }
+            "unexpected" => {
+                if let Event::Custom { detail, .. } = event { panic!("unexpected media result: {detail}"); }
+                panic!("unexpected media result");
+            }
+            _ => {}
+        }
+    }
+
+    fn view(state: &State) -> Element {
+        let (camera, microphone) = state.mode.devices();
+        node("main", &[
+            ("data-camera", if camera { "yes" } else { "no" }),
+            ("data-microphone", if microphone { "yes" } else { "no" }),
+            ("data-no-handler", if state.mode == Mode::NoHandler { "yes" } else { "no" }),
+            ("data-on-ready", "ready"), ("data-on-allowed", "allowed"), ("data-on-refused", "refused"),
+            ("data-on-unexpected", "unexpected"), ("data-on-window-closed", "closed"),
+        ], vec![])
+    }
+}
+
+const HEAD: &str = r#"
+<script>
+  const report = (name, detail = {}) => globalThis.__app(name, detail, false);
+  addEventListener('DOMContentLoaded', () => report('ready'), {once: true});
+  addEventListener('keydown', async event => {
+    if (event.key !== 'g') return;
+    const settings = document.querySelector('main').dataset;
+    const video = settings.camera === 'yes', audio = settings.microphone === 'yes';
+    const noHandler = settings.noHandler === 'yes';
+    if (noHandler && typeof navigator.mediaDevices?.getUserMedia !== 'function') {
+      report('refused');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({video, audio});
+      const tracks = [stream.getVideoTracks().length, stream.getAudioTracks().length];
+      stream.getTracks().forEach(track => track.stop());
+      if (tracks[0] === Number(video) && tracks[1] === Number(audio)) report('allowed');
+      else report('unexpected', {tracks});
+    } catch (error) {
+      if (error.name === 'NotAllowedError' || (noHandler && error.name === 'NotSupportedError')) report('refused');
+      else report('unexpected', {name: error.name, message: error.message});
+    }
+  });
+</script>"#;
+
+/// Loads the mock device fixture and runs the selected capture case.
+pub(crate) fn run(mode: &str, library: &str) {
+    let library = CString::new(library).unwrap();
+    // SAFETY: the runner provides its own test library. Its constructor adds a process-lifetime emission hook.
+    assert!(!unsafe { dlopen(library.as_ptr(), 2) }.is_null(), "could not load the mock-device fixture");
+    let mode = match mode {
+        "camera" => Mode::Camera,
+        "microphone" => Mode::Microphone,
+        "both" => Mode::Both,
+        "refuse" => Mode::Refuse,
+        "no-answer" => Mode::NoAnswer,
+        "no-handler" => Mode::NoHandler,
+        "timeout" => Mode::Timeout,
+        "close" => Mode::Close,
+        "quit" => Mode::Quit,
+        _ => panic!("unknown media case"),
+    };
+    let observer = mode == Mode::Close;
+    let config = if observer { Config::new("Linux media observer loading").head(HEAD) } else { config(mode) };
+    ui_desktop::run::<Check>(&config, move || State { mode, observer, replacement: false }).unwrap();
+    if mode == Mode::Quit {
+        ended_request();
+        println!("media quit with request pending");
+    }
+    println!("media run returned");
+}

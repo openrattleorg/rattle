@@ -42,9 +42,12 @@ pub struct Config {
     visible: bool,
     title_bar: bool,
     child: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    see_through: bool,
     position: Option<(f64, f64)>,
     head: String,
     assets: Vec<(String, String, Vec<u8>)>,
+    media: Option<native::MediaHandler>,
 }
 
 impl Config {
@@ -58,9 +61,11 @@ impl Config {
             visible: true,
             title_bar: true,
             child: false,
+            see_through: false,
             position: None,
             head: String::new(),
             assets: Vec::new(),
+            media: None,
         }
     }
 
@@ -101,6 +106,14 @@ impl Config {
         self
     }
 
+    /// `true` lets the host program's own picture show through an `Offscreen` where the app's page has no background,
+    /// or one that is not opaque. A window and a `picture` stay white there, and on Linux
+    /// a panel does too.
+    pub fn see_through(mut self, see_through: bool) -> Self {
+        self.see_through = see_through;
+        self
+    }
+
     /// Where the window opens, as in `Window::set_position`. Without it, near the middle of the screen on macOS;
     /// Windows chooses the place itself.
     pub fn position(mut self, x: f64, y: f64) -> Self {
@@ -121,6 +134,16 @@ impl Config {
     pub fn asset(mut self, path: &str, content_type: &str, bytes: &[u8]) -> Self {
         self.assets.retain(|(at, ..)| at != path);
         self.assets.push((path.to_owned(), content_type.to_owned(), bytes.to_vec()));
+        self
+    }
+
+    /// On Linux, asks `handler` when the window's app document requests its camera or microphone. The handler
+    /// can ask the user before answering. Dropping the request refuses it. Only visible desktop windows ask.
+    pub fn on_media_request(
+        mut self,
+        handler: impl Fn(Window, native::MediaRequest) + Send + Sync + 'static,
+    ) -> Self {
+        self.media = Some(native::MediaHandler(std::sync::Arc::new(handler)));
         self
     }
 }
@@ -151,6 +174,8 @@ pub enum Error {
     NoSandbox,
     /// The page has no picture: it stopped or the app quit first, or a side is over 16,384 points.
     NoPicture,
+    /// `Offscreen::render_to` found no surface with this number, or one of another size or with other pixels.
+    NoSurface,
 }
 
 impl std::fmt::Display for Error {
@@ -168,6 +193,7 @@ impl std::fmt::Display for Error {
             Self::NoDisplay => "GTK could not open an X11 or Wayland display; check DISPLAY or WAYLAND_DISPLAY",
             Self::NoSandbox => "WebKitGTK startup requires sandboxing to be enabled",
             Self::NoPicture => "no picture of the page could be taken",
+            Self::NoSurface => "there is no such surface of the page's size with BGRA or RGBA pixels",
         })
     }
 }
@@ -189,18 +215,19 @@ pub fn run<A: App + 'static>(config: &Config, state: impl Fn() -> A::State + 'st
 /// while no window is open. A window that the app opens meanwhile stays off the screen too, and closes with it.
 ///
 /// Text is drawn by the system, so its exact pixels can differ between two versions of macOS or two screens.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn picture<A: App + 'static>(config: &Config, state: impl Fn() -> A::State + 'static) -> Result<Picture, Error> {
     use crate::webview;
     let config = told_when_ready(config);
     let program = Program(windows::Windows::new(&config, host::Host::new::<A>(&config, state)));
+    let first = program.0.first();
     let told = |window, ready| if ready { webview::take(window) } else { webview::quit() };
-    let taken = webview::picture(&app(&config), config.size, Box::new(Told { program, told })).map_err(error)?;
+    let taken = webview::picture(&app(&config), config.size, Box::new(Told { program, first, told })).map_err(error)?;
     Ok(Picture { width: taken.width, height: taken.height, rgba: taken.rgba })
 }
 
 /// With the script that posts to `host::READY` or `host::FAILED`, and of the size of its picture.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn told_when_ready(config: &Config) -> Config {
     let (width, height) = config.size;
     let config = config.clone().size(width.ceil(), height.ceil()).min_size(0.0, 0.0);
@@ -233,30 +260,33 @@ fn error(from: crate::webview::Error) -> Error {
         webview::Error::NoDisplay => Error::NoDisplay,
         webview::Error::NoSandbox => Error::NoSandbox,
         webview::Error::NoPicture => Error::NoPicture,
+        webview::Error::NoSurface => Error::NoSurface,
     }
 }
 
 fn shortcut_unavailable() -> bool {
     #[cfg(target_os = "linux")]
-    { crate::webview::running() }
+    { crate::webview::running() && !crate::webview::supports_shortcuts() }
     #[cfg(not(target_os = "linux"))]
     { false }
 }
 
 /// A program whose page says when there is something to see: `told` hears which window, and whether it is ready
 /// or never will be.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct Told<T> {
     program: Program,
+    first: u64,
     told: T,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl<T: Fn(u64, bool)> crate::webview::Program for Told<T> {
     fn serve(&mut self, window: u64, request: &crate::webview::Request<'_>) -> crate::webview::Response {
         match (request.method, request.url) {
-            ("POST", host::READY) => (self.told)(window, true),
-            ("POST", host::FAILED) => (self.told)(window, false),
+            ("POST", host::READY) if window == self.first => (self.told)(window, true),
+            ("POST", host::FAILED) if window == self.first => (self.told)(window, false),
+            ("POST", host::READY | host::FAILED) => {},
             _ => return self.program.serve(window, request),
         }
         crate::webview::Response { status: 200, content_type: "text/plain".to_owned(), body: Vec::new() }
@@ -290,7 +320,7 @@ pub fn run<A: App + 'static>(_: &Config, _: impl Fn() -> A::State + 'static) -> 
 }
 
 /// No renderer here yet: always `Err(Error::Unsupported)`.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn picture<A: App + 'static>(_: &Config, _: impl Fn() -> A::State + 'static) -> Result<Picture, Error> {
     Err(Error::Unsupported)
 }

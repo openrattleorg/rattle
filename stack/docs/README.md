@@ -28,6 +28,8 @@ docs stack/http site/api     # or to a folder you name
   variant have the same name, `Type::name()` selects the method and
   `variant@Type::name` selects the variant. `field@` selects a field.
 - `[text](https://...)` and `http://` are links. No other scheme is.
+  A label of more than 300 characters, or an address of more than 1,000, is no link and stays text: a
+  text of a million `[` is read in one pass.
 - Every page has a search box (press `/`). It finds the modules and items
   whose path has every word you type, the best name first. It works on
   pages opened as files. `search-index.js` is the list and `search.js` the

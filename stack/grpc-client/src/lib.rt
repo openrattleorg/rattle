@@ -1,0 +1,380 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! A blocking unary gRPC client. One thread uses a connection for one call at a time.
+
+mod transport;
+#[cfg(test)]
+mod tests;
+
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use client::url::Url;
+use grpc::{Call, Code, Event as ReplyEvent, Metadata, Method, Reply, Status};
+use http2::client::{self as h2, Event};
+use http2::frame::{ErrorCode, DEFAULT_MAX_FRAME_SIZE};
+
+use transport::{time_left, timed_out, Transport};
+
+pub use x509::trust::Roots;
+
+/// Limits and trust for one connection and its calls.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub connect_timeout: Duration,
+    pub timeout: Duration,
+    /// The limit, in bytes, of each request and response message.
+    pub max_message: usize,
+    /// Required for HTTPS. The certificate must be valid for the endpoint's host.
+    pub tls: Option<Arc<Roots>>,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            connect_timeout: Duration::from_secs(30),
+            timeout: Duration::from_secs(30),
+            max_message: grpc::DEFAULT_LIMIT,
+            tls: None,
+        }
+    }
+}
+
+/// Why an HTTP/2 connection could not be opened.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConnectError {
+    BadUrl(&'static str),
+    BadTimeout,
+    Timeout,
+    Io(io::ErrorKind),
+    Tls(tls::stream::Error),
+    Alpn,
+}
+
+impl ConnectError {
+    /// Classifies errors from connecting, handshaking or writing the preface.
+    fn io(error: io::Error) -> ConnectError {
+        if timed_out(&error) { ConnectError::Timeout } else { ConnectError::Io(error.kind()) }
+    }
+}
+
+/// The metadata and single message of a successful unary call.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub head: Metadata,
+    pub message: Vec<u8>,
+    pub trailers: Metadata,
+}
+
+/// How a call failed, with any trailers it received.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub status: Status,
+    pub trailers: Metadata,
+}
+
+impl Failure {
+    /// Records a failure that has no trailers.
+    fn new(code: Code, message: &str) -> Failure {
+        Failure { status: Status::new(code, message), trailers: Metadata::new() }
+    }
+}
+
+/// An open HTTP/2 connection. Calls are never sent again by this client.
+pub struct Client {
+    url: Url,
+    options: Options,
+    http: h2::Connection,
+    wire: Option<Transport>,
+}
+
+impl Client {
+    /// Opens a connection, and sends the HTTP/2 preface and settings.
+    pub fn connect(address: &str, options: &Options) -> Result<Client, ConnectError> {
+        let deadline = Instant::now().checked_add(options.connect_timeout).ok_or(ConnectError::BadTimeout)?;
+        let url = transport::endpoint(address)?;
+        let wire = Transport::connect(&url, options, deadline)?;
+        let http = h2::Connection::new(h2::Config::default()).expect("valid HTTP/2 defaults");
+        let mut client = Client { url, options: options.clone(), http, wire: Some(wire) };
+        client.write_output(Some(deadline), None).map_err(ConnectError::io)?;
+        time_left(deadline).map_err(ConnectError::io)?;
+        Ok(client)
+    }
+
+    /// Whether the connection is known to take no further calls.
+    pub fn is_over(&self) -> bool {
+        self.wire.is_none() || self.http.is_over()
+    }
+
+    /// Makes a unary call. A missing timeout uses the connection's default.
+    pub fn call(&mut self, method: &Method, metadata: &Metadata, message: &[u8], timeout: Option<Duration>) -> Result<Answer, Failure> {
+        if self.is_over() {
+            return Err(unavailable());
+        }
+        let timeout = timeout.unwrap_or(self.options.timeout);
+        let deadline = Instant::now().checked_add(timeout)
+            .ok_or(Failure::new(Code::InvalidArgument, "the timeout is too long"))?;
+        // Drain already available frames before opening a stream. In particular,
+        // a GOAWAY received while idle must keep a request from going out.
+        if let Err(error) = self.drain_ready(deadline, None) {
+            let failure = self.io_failure(error, None, deadline);
+            return Err(if failure.status.code == Code::DeadlineExceeded { failure } else { unavailable() });
+        }
+        if self.is_over() {
+            self.wire.take();
+            return Err(unavailable());
+        }
+
+        let mut body = Vec::new();
+        if message.len() > self.options.max_message || !grpc::put(message, &mut body) {
+            return Err(Failure::new(Code::ResourceExhausted, "the request message is over its limit"));
+        }
+        let call = Call { method: method.clone(), timeout: Some(timeout), metadata: metadata.clone() };
+        let headers = call.head(&self.url.authority(), self.url.secure);
+        if time_left(deadline).is_err() {
+            return Err(expired());
+        }
+        let stream = self.http.request(&headers, false).ok_or_else(unavailable)?;
+        let mut reply = Exchange::new(stream, self.options.max_message);
+
+        let exchanged = self.exchange(&mut reply, &body, deadline);
+        let result = match exchanged {
+            Ok(()) => reply.result.expect("an exchange ended with a result"),
+            Err(error) => {
+                let failure = self.io_failure(error, Some(stream), deadline);
+                match reply.result {
+                    Some(result) if failure.status.code != Code::DeadlineExceeded => result,
+                    _ => Err(failure),
+                }
+            }
+        };
+        if self.http.is_over() {
+            self.wire.take();
+        }
+        result
+    }
+
+    /// Sends the request while reading control frames and the answer.
+    fn exchange(&mut self, reply: &mut Exchange, body: &[u8], deadline: Instant) -> io::Result<()> {
+        self.write_output(Some(deadline), Some(&mut *reply))?;
+        let mut sent = 0;
+        while reply.result.is_none() {
+            time_left(deadline)?;
+            if sent < body.len() {
+                self.drain_ready(deadline, Some(&mut *reply))?;
+                if reply.result.is_some() {
+                    break;
+                }
+                // Between pieces look for an answer even if there is send credit.
+                let end = sent + (body.len() - sent).min(DEFAULT_MAX_FRAME_SIZE as usize);
+                let n = self.http.send_data(reply.stream, &body[sent..end], end == body.len())
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                self.write_output(Some(deadline), Some(&mut *reply))?;
+                sent += n;
+                if n != 0 {
+                    continue;
+                }
+            }
+            // The body is sent or the server's window is shut. The next
+            // read can carry either a window update or part of the answer.
+            self.receive(deadline, false, Some(&mut *reply))?;
+        }
+        Ok(())
+    }
+
+    /// Processes all currently readable input without waiting for a new frame.
+    fn drain_ready(&mut self, deadline: Instant, mut reply: Option<&mut Exchange>) -> io::Result<()> {
+        while !self.http.is_closed() {
+            if let Some(active) = reply.as_deref() {
+                if active.result.is_some() {
+                    break;
+                }
+            }
+            if !self.receive(deadline, true, reply.as_deref_mut())? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads one batch and writes any control frames or resets it produced.
+    fn receive(&mut self, deadline: Instant, ready_only: bool, mut reply: Option<&mut Exchange>) -> io::Result<bool> {
+        let mut buf = [0; 16 * 1024];
+        let wire = self.wire.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        let Some(n) = wire.read(&mut buf, deadline, ready_only)? else { return Ok(false) };
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let events = self.http.recv(&buf[..n]);
+        let handled = self.handle(events, reply.as_deref_mut());
+        let written = self.write_output(Some(deadline), reply);
+        handled.and(written)?;
+        time_left(deadline)?;
+        Ok(true)
+    }
+
+    /// Processes events in wire order and accounts for all their data.
+    fn handle(&mut self, events: Vec<Event>, mut reply: Option<&mut Exchange>) -> io::Result<()> {
+        let mut bad_flow = false;
+        for event in events {
+            if let Event::Data { stream, ref data, .. } = event {
+                // Even data after a terminal result in this batch used the window.
+                if self.http.release(stream, data.len() as u32).is_err() {
+                    bad_flow = true;
+                }
+            }
+            if let Some(active) = reply.as_deref_mut() {
+                active.handle(event);
+            }
+        }
+        if let Some(active) = reply {
+            if active.result.is_none() && active.duplicate {
+                active.finish(duplicate_message(), Metadata::new());
+            }
+            if active.result.is_some() && !self.http.is_closed() {
+                // An early or invalid answer can leave our half open.
+                self.http.reset(active.stream, ErrorCode::CANCEL);
+            }
+        }
+        if bad_flow || self.http.is_closed() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    /// Writes the queued frames and retires the transport if a write fails. An answer that came in before the
+    /// failure still counts.
+    fn write_output(&mut self, deadline: Option<Instant>, reply: Option<&mut Exchange>) -> io::Result<()> {
+        let output = self.http.take_output();
+        if output.is_empty() {
+            return Ok(());
+        }
+        // The HTTP/2 state already includes the queued frames. A failed write
+        // can leave a partial frame or TLS record, so it cannot be reused.
+        let mut wire = self.wire.take().ok_or(io::ErrorKind::NotConnected)?;
+        if let Err(error) = wire.write(&output, deadline) {
+            if let (Some(reply), Some(deadline)) = (reply, deadline) {
+                self.read_last(&mut wire, deadline, reply);
+            }
+            wire.abort();
+            return Err(error);
+        }
+        self.wire = Some(wire);
+        Ok(())
+    }
+
+    /// Takes what already arrived on a connection that can't be written to, until the answer is whole.
+    fn read_last(&mut self, wire: &mut Transport, deadline: Instant, reply: &mut Exchange) {
+        let mut buf = [0; 16 * 1024];
+        while reply.result.is_none() && !self.http.is_closed() {
+            let Ok(Some(n)) = wire.read(&mut buf, deadline, true) else { return };
+            if n == 0 {
+                return;
+            }
+            let events = self.http.recv(&buf[..n]);
+            if self.handle(events, Some(&mut *reply)).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Cancels an expired call or disposes of a connection that failed.
+    fn io_failure(&mut self, error: io::Error, stream: Option<u32>, deadline: Instant) -> Failure {
+        if timed_out(&error) {
+            if let Some(stream) = stream {
+                if self.wire.is_some() && !self.http.is_closed() {
+                    self.http.reset(stream, ErrorCode::CANCEL);
+                    let _ = self.write_output(None, None);
+                }
+            }
+            return expired();
+        }
+        self.wire.take();
+        if Instant::now() >= deadline {
+            return expired();
+        }
+        if error.kind() == io::ErrorKind::InvalidData {
+            Failure::new(Code::Internal, "the connection broke the protocol")
+        } else {
+            Failure::new(Code::Unavailable, "the connection ended before the answer was complete")
+        }
+    }
+}
+
+/// The bounded state of the current unary answer.
+struct Exchange {
+    stream: u32,
+    reader: Reply,
+    head: Metadata,
+    message: Option<Vec<u8>>,
+    duplicate: bool,
+    result: Option<Result<Answer, Failure>>,
+}
+
+impl Exchange {
+    /// Starts collecting the answer on this stream.
+    fn new(stream: u32, limit: usize) -> Exchange {
+        Exchange { stream, reader: Reply::new(limit), head: Metadata::new(), message: None, duplicate: false, result: None }
+    }
+
+    /// Feeds events from this stream into the gRPC parser.
+    fn handle(&mut self, event: Event) {
+        if self.result.is_some() {
+            return;
+        }
+        let received = match event {
+            Event::Response { stream, headers, end_stream } if stream == self.stream => self.reader.response(&headers, end_stream),
+            Event::Data { stream, data, end_stream } if stream == self.stream && !self.duplicate => self.reader.data(&data, end_stream),
+            Event::Trailers { stream, headers } if stream == self.stream => self.reader.trailers(&headers),
+            Event::Reset { stream, code } if stream == self.stream => self.reader.reset(code),
+            Event::GoAway { last_stream, .. } if self.stream > last_stream => self.reader.reset(ErrorCode::REFUSED_STREAM),
+            _ => return,
+        };
+        for event in received {
+            match event {
+                ReplyEvent::Head(head) => self.head = head,
+                ReplyEvent::Message(message) => {
+                    if self.message.is_some() {
+                        self.duplicate = true;
+                    } else {
+                        self.message = Some(message);
+                    }
+                }
+                ReplyEvent::End(status, trailers) => self.finish(status, trailers),
+            }
+        }
+    }
+
+    /// Keeps the terminal status and checks the message count on success.
+    fn finish(&mut self, mut status: Status, trailers: Metadata) {
+        if status.is_ok() && self.duplicate {
+            status = duplicate_message();
+        }
+        self.result = Some(if status.is_ok() {
+            match self.message.take() {
+                Some(message) => Ok(Answer { head: std::mem::take(&mut self.head), message, trailers }),
+                None => Err(Failure { status: Status::new(Code::Internal, "the unary answer omitted its message"), trailers }),
+            }
+        } else {
+            Err(Failure { status, trailers })
+        });
+    }
+}
+
+/// The status for a unary response with multiple messages.
+fn duplicate_message() -> Status {
+    Status::new(Code::Internal, "the unary answer has more than one message")
+}
+
+/// The status for a request that the connection will never send.
+fn unavailable() -> Failure {
+    Failure::new(Code::Unavailable, "the connection takes no further request")
+}
+
+/// The status for a call whose deadline expired.
+fn expired() -> Failure {
+    Failure::new(Code::DeadlineExceeded, "the call deadline passed")
+}

@@ -1,6 +1,7 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 """stack_scope.py: a pull request runs the stack controls its change can break, and no fewer."""
+import os
 import re
 import subprocess
 import sys
@@ -38,6 +39,19 @@ class Graph(unittest.TestCase):
             self.assertLessEqual(deps, set(graph), folder)
         self.assertLessEqual(set(S.counts(S.load_controls(ROOT / "stack/controls.py"))), set(graph))
 
+    def test_the_links_out_of_stack_are_the_external_inputs(self):
+        # Read from the folder, since the copy in which bugs are planted is no Git checkout. Build output may be in a
+        # hidden folder and has links of its own.
+        targets = set()
+        for folder, folders, files in os.walk(ROOT / "stack"):
+            folders[:] = [name for name in folders if not name.startswith(".")]
+            for link in (Path(folder, name) for name in folders + files):
+                if link.is_symlink():
+                    target = os.path.relpath(os.path.normpath(link.parent / os.readlink(link)), ROOT).replace(os.sep, "/")
+                    if target.split("/")[0] != "stack":
+                        targets.add(target)
+        self.assertEqual(targets, set(S.EXTERNAL_INPUTS))
+
 
 class Scope(unittest.TestCase):
     def test_a_crate_change_reaches_every_crate_built_on_it(self):
@@ -55,6 +69,12 @@ class Scope(unittest.TestCase):
 
     def test_files_outside_stack_reach_nothing(self):
         self.assertEqual(S.scope(["antt/src/lib.rs", "README.md"], GRAPH), set())
+
+    def test_embedded_ptx_reaches_gpu_and_every_crate_built_on_it(self):
+        target = next(path for path, folder in S.EXTERNAL_INPUTS.items() if folder == "gpu")
+        graph = {"gpu-core": set(), "gpu": {"gpu-core"}, "app": {"gpu"}, "shell": {"app"}}
+        self.assertEqual(S.scope([target], graph), {"gpu", "app", "shell"})
+        self.assertEqual(S.scope([Path(target).with_name("group.ptx").as_posix()], graph), set())
 
     def test_shared_files_and_the_runner_run_everything(self):
         for f in ("stack/test.sh", "stack/controls.py", "stack/rattle.sh", "stack/assets/x.css",
@@ -116,6 +136,30 @@ class SharedFiles(unittest.TestCase):
         self.assertIsNone(S.changed_crates(TEST_SH, TEST_SH + "echo\n"))
         self.assertIsNone(S.changed_crates(TEST_SH, TEST_SH.replace(row, row + "  $(ls)\n")))
 
+    def test_only_the_changed_names_of_the_host_images_count(self):
+        old = 'set -u\nHOST_IMAGE="rattle_log rattle_tls"\n\nCRATES=()\n'
+        self.assertEqual(S.changed_images(old, old, TEST_SH), set())
+        # The list has names of crates and the answer has their folders.
+        self.assertEqual(S.changed_images(old, old.replace(" rattle_tls", ""), TEST_SH), {"tls"})
+        self.assertEqual(S.changed_images(old.replace(" rattle_tls", ""), old, TEST_SH), {"tls"})
+        self.assertIsNone(S.changed_images(old, old.replace("rattle_log", "rattle_log unknown"), TEST_SH))
+        self.assertIsNone(S.changed_images(old, old.replace(" rattle_tls", "") + "echo\n", TEST_SH))
+        # A name that no crate has, though it is in both.
+        unknown = old.replace("rattle_log", "unknown")
+        self.assertIsNone(S.changed_images(unknown, unknown.replace(" rattle_tls", ""), TEST_SH))
+        # The list moved to the empty line below it, so what stands between may read it too early.
+        self.assertIsNone(S.changed_images(old, 'set -u\n\nHOST_IMAGE="rattle_log rattle_tls"\nCRATES=()\n', TEST_SH))
+        # No list on one side, a second one, or one that the shell would work out.
+        self.assertIsNone(S.changed_images("set -u\nCRATES=()\n", old, TEST_SH))
+        self.assertIsNone(S.changed_images(old, old + 'HOST_IMAGE="rattle_log"\n', TEST_SH))
+        self.assertIsNone(S.changed_images(old, old.replace("rattle_log", "$(ls)"), TEST_SH))
+
+    def test_a_new_host_image_reaches_what_is_built_on_the_crate(self):
+        files = ["stack/log/a.rs", "stack/rattle.sh"]
+        self.assertEqual(S.scope(["stack/rattle.sh"], GRAPH, {"stack/rattle.sh": {"http"}}), {"http", "ws", "server"})
+        self.assertIsNone(S.scope(files, GRAPH, {"stack/rattle.sh": None}))
+        self.assertIsNone(S.scope(files, GRAPH))
+
     def test_a_control_adds_its_crate_and_a_crate_row_adds_its_dependents(self):
         files = ["stack/tls/src/lib.rs", "stack/controls.py", "stack/test.sh"]
         self.assertEqual(S.scope(files, GRAPH, {"stack/controls.py": {"http"}, "stack/test.sh": set()}), {"tls", "http"})
@@ -126,14 +170,16 @@ class SharedFiles(unittest.TestCase):
 
     def test_a_base_that_cannot_be_read_runs_everything(self):
         with mock.patch("sys.stderr"):
-            found = S.compare("no-such-commit", ["stack/controls.py", "stack/test.sh", "stack/log/a.rs"])
-        self.assertEqual(found, {"stack/controls.py": None, "stack/test.sh": None})
+            found = S.compare("no-such-commit", ["stack/controls.py", "stack/test.sh", "stack/rattle.sh", "stack/log/a.rs"])
+        self.assertEqual(found, {"stack/controls.py": None, "stack/test.sh": None, "stack/rattle.sh": None})
 
     def test_the_real_files_can_be_compared(self):
         controls = (ROOT / "stack/controls.py").read_text(encoding="utf-8")
         self.assertEqual(S.changed_controls(controls, controls), set())
         test_sh = (ROOT / "stack/test.sh").read_text(encoding="utf-8")
         self.assertEqual(S.changed_crates(test_sh, test_sh), set())
+        rattle_sh = (ROOT / "stack/rattle.sh").read_text(encoding="utf-8")
+        self.assertEqual(S.changed_images(rattle_sh, rattle_sh.replace(" linux\"\n", "\"\n"), test_sh), {"linux"})
 
     def test_no_crate_reads_what_no_control_can_notice(self):
         self.assertEqual(S.scope(["stack/cargo-rattle/cargo-rattle", "stack/db-proofs/BUILD.bazel", "stack/README.md"], GRAPH), set())
@@ -187,6 +233,14 @@ class Browser(unittest.TestCase):
         shared = {"stack/controls.py": {"ws"}}
         self.assertEqual(self.picked("stack/controls.py", shared=shared), [])
         self.assertEqual(self.picked("stack/controls.py", "stack/docs/a.rs", shared=shared), ["docs/test.py"])
+
+    def test_a_row_beside_a_crate_runs_that_crate_alone_and_opens_no_browser(self):
+        own = "stack/log/controls.txt"
+        self.assertEqual(S.scope([own], GRAPH), {"log"})
+        self.assertEqual(S.scope([own, "stack/ws/src/lib.rt"], GRAPH), {"log", "ws", "server"})
+        self.assertIsNone(S.scope(["stack/controls.txt"], GRAPH))
+        self.assertEqual(self.picked("stack/ws/controls.txt", "stack/docs/controls.txt"), [])
+        self.assertEqual(self.picked(own, "stack/docs/a.rs"), ["docs/test.py"])
 
     def test_the_browser_tests_are_found_by_what_they_say(self):
         texts = {"ws/test.py": "from chrome import Chrome\n", "ws/build.py": 'for folder in ["log", "nothing"]: pass\n',

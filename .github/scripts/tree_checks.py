@@ -60,6 +60,7 @@ CHECKS = (
     Check("test ports", script("free_ports.py")),
     Check("tight clocks and shared folders in tests", script("flaky_tests.py")),
     Check("reference copy of the compiler's types", ("bash", "rattle/reference/mounts/generate.sh", "--check")),
+    Check("shell syntax", (*PY, "tools/check.py", "--shell-syntax")),
     Check("names in Rattle's build files", script("rattle_refs.py")),
     Check("the Windows model's functions", (*PY, "win-model/win-user/docs/check_lists.py")),
     Check("every statement of the language reference has a test", script("language_reference.py")),

@@ -150,8 +150,8 @@ class Code(unittest.TestCase):
     def test_the_scripts_load_no_code_from_elsewhere(self):
         """The merge bot takes T.CODE from main; code that is not named there would run as a pull request wrote it."""
         self.assertEqual(self.watched(T.CODE), [])
-        # The watch sees what it looks for.
-        self.assertEqual(len(self.watched(T.CODE[:1])), 3)
+        # The watch sees what it looks for. (How many scripts it sees depends on the files there are: a planted bug's copy has few.)
+        self.assertTrue(self.watched(T.CODE[:1]))
 
 
 class Merged(unittest.TestCase):

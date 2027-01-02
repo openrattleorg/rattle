@@ -4237,6 +4237,23 @@ none = (zero , zero)
     );
 }
 
+/// A refusal that names a field a record type does not have cuts a type of kilobytes before the field list, so the list is reached without scrolling.
+#[test]
+fn a_refusal_about_a_missing_field_cuts_a_monster_record_type() {
+    let fields: Vec<String> = (0..150).map(|i| format!("f{i} : ℕ")).collect();
+    let record = format!("record {{{}}}", fields.join(" ; "));
+    let c = check(&format!(
+        "mod _ (r : {record}) where\n  bad : ℕ\n  bad = r.zzz\n"
+    ));
+    let said = decl(&c, "bad").errors[0].words().into_owned();
+    assert!(said.contains("has no field `zzz`"), "{said}");
+    assert!(
+        said.contains("its fields are `f0`, `f1`, `f2`") && said.contains("and 110 more"),
+        "{said}"
+    );
+    assert!(said.len() < 1200, "{}: {said}", said.len());
+}
+
 /// A refusal that quotes one long type shows it computed, whichever rule refuses, the compiler of matches among them. Of two wrong parts the first keeps its own type. A short type stays, and
 /// what it computes to is told after it.
 #[test]

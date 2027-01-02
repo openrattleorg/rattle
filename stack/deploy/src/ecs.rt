@@ -21,7 +21,7 @@ const SIZES: [(u32, u32, u32); 7] = [
 
 /// The smallest of Fargate's sizes that has `mb` of memory, as CPU units and
 /// MB, or `None` when there is none.
-fn size(mb: u32) -> Option<(u32, u32)> {
+pub(crate) fn size(mb: u32) -> Option<(u32, u32)> {
     let (cpu, _, step) = *SIZES.iter().find(|(_, most, _)| mb <= *most)?;
     Some((cpu, mb.next_multiple_of(step)))
 }

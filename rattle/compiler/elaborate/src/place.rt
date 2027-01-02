@@ -311,6 +311,8 @@ impl Places {
         entry.ty = ty;
     }
 
+    /// How `place` came to be: `Origin::Variable` with its `Local` for a variable of its own, or
+    /// `Origin::Inside` with the parent place and the `Step` from it for a part of another place.
     #[inline]
     pub fn origin(&self, place: Place) -> Origin
         requires { Holds self.now place }
@@ -319,6 +321,8 @@ impl Places {
         self.entries[place.index()].origin
     }
 
+    /// The `Step` from `place`'s parent to it, or `None` when `place` is a variable of its own,
+    /// which has no parent to step from.
     pub fn step(&self, place: Place) -> Option<Step>
         requires { Holds self.now place }
     {
@@ -328,6 +332,8 @@ impl Places {
         }
     }
 
+    /// The variable at the top of `place`'s chain of parents, following `Origin::Inside` parents
+    /// until a `Variable`. `place` itself when it is already a variable.
     pub fn root(&self, place: Place) -> Place
         requires { Holds self.now place }
         ensures { Holds self.now result }
@@ -353,6 +359,8 @@ impl Places {
         whole
     }
 
+    /// Whether `place` is `whole` itself or nested inside it, following parent places upward.
+    /// A place is within itself.
     pub fn is_within(&self, place: Place, whole: Place) -> bool
         requires { Holds self.now place }
     {
@@ -377,6 +385,8 @@ impl Places {
         None
     }
 
+    /// The span of the variable at the top of an origin's chain of parents. `None` when the chain
+    /// crosses a `Step::Deref`: contents reached through a pointer have no owning variable.
     fn variable_holding(&self, origin: Origin) -> Option<Span>
         requires { origin_end origin ≤ self.now.count }
     {
@@ -390,6 +400,8 @@ impl Places {
         }
     }
 
+    /// Whether any step on the way from `place` up to its root is a `Step::Payload`, that is, the
+    /// place is inside an enum variant's payload.
     pub fn is_in_payload(&self, place: Place) -> bool
         requires { Holds self.now place }
     {
@@ -403,6 +415,9 @@ impl Places {
         false
     }
 
+    /// The child of `parent` reached by `step`, if the draft has given that part a place of its
+    /// own. Uses the children index when one has been built, and a scan of the children otherwise.
+    /// For a parent whose parts have been moved away, the result may belong to another parent.
     #[inline(always)]
     pub fn find(&self, parent: Place, step: Step) -> Option<Place>
         requires { Holds self.now parent }
@@ -414,6 +429,9 @@ impl Places {
         }
     }
 
+    /// The index-backed half of `find`. The index is keyed by parent and step, but another child
+    /// may share the key, so the candidate's origin is checked against `parent` and `step` before
+    /// it is returned; a mismatch falls back to `search`.
     #[cold]
     fn look_up(&self, children: &ItemIndex, parent: Place, step: Step) -> Option<Place>
         requires parent { Holds self.now parent }
@@ -428,6 +446,9 @@ impl Places {
         }
     }
 
+    /// The scanning half of `find`: walks `parent`'s children from the most recently attached
+    /// through `earlier_sibling`, and returns the first whose step is `step`. Siblings of a parent
+    /// that has not had its parts moved away share that parent, so only the step is checked.
     #[inline(always)]
     fn search(&self, parent: Place, step: Step) -> Option<Place>
         requires { Holds self.now parent }
@@ -452,6 +473,8 @@ impl Places {
         self.entries[parent.index()].last_child
     }
 
+    /// The child attached to the same parent just before `child`, in the most-recent-first chain
+    /// headed by `last_child`. `None` for the first child attached, or a place with no siblings.
     #[inline]
     pub fn earlier_sibling(&self, child: Place) -> Option<Place>
         requires { Holds self.now child }

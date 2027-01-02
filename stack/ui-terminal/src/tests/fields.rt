@@ -1,5 +1,5 @@
 use super::{el, t};
-use crate::fields::{Draft, Edit, Edited, Held, checked, options, value};
+use crate::fields::{Draft, Edit, Edited, Held, Kind, checked, kind, options, value};
 use ui::element::{Element, Node};
 
 fn node(element: Element) -> Node {
@@ -30,6 +30,46 @@ fn a_select_holds_its_selected_option_or_the_first_enabled_one() {
     assert_eq!(options(&pick).iter().map(|option| option.disabled).collect::<Vec<_>>(), [true, true, false]);
     let picked = node(el("select", &[], vec![first, option(&[("value", "b"), ("selected", "")], "B")]));
     assert_eq!(value(&picked, None), "b");
+    // Of two that are selected, the last counts.
+    let selected = |name: &str| option(&[("selected", ""), ("label", "shown")], name);
+    let both = node(el("select", &[], vec![selected("a"), selected("b")]));
+    assert_eq!(value(&both, None), "b");
+    assert_eq!(options(&both)[0].label, "shown");
+    assert_eq!(value(&node(el("select", &[], vec![])), None), "");
+}
+
+#[test]
+fn a_control_has_the_kind_of_its_tag_and_type() {
+    let input = |name: &str| kind(&node(el("input", &[("type", name)], vec![])));
+    for (name, wanted) in [
+        ("hidden", None),
+        ("CheckBox", Some(Kind::Check)),
+        ("radio", Some(Kind::Radio)),
+        ("submit", Some(Kind::Button)),
+        ("reset", Some(Kind::Button)),
+        ("button", Some(Kind::Button)),
+        ("image", Some(Kind::Button)),
+        ("file", Some(Kind::File)),
+        ("number", Some(Kind::Number)),
+    ] {
+        assert_eq!(input(name), wanted, "{name}");
+    }
+    let plain = |tag: &str| kind(&node(el(tag, &[], vec![])));
+    assert_eq!([plain("input"), plain("textarea"), plain("select"), plain("button"), plain("div")], [
+        Some(Kind::Text), Some(Kind::Area), Some(Kind::Select), Some(Kind::Button), None,
+    ]);
+}
+
+#[test]
+fn a_control_holds_what_the_app_gave_it() {
+    let area = node(el("textarea", &[("value", "not this")], vec![t("a "), el("b", &[], vec![t("b")])]));
+    assert_eq!(value(&area, None), "a b");
+    // A box sends its value, whether it is checked or not.
+    let radio = |attrs: &[(&str, &str)]| node(el("input", attrs, vec![]));
+    assert_eq!(value(&radio(&[("type", "radio")]), None), "on");
+    assert_eq!(value(&radio(&[("type", "radio"), ("value", "v")]), None), "v");
+    assert!(checked(&radio(&[("type", "radio"), ("checked", "")]), None));
+    assert!(!checked(&radio(&[("value", "true")]), None));
 }
 
 #[test]
@@ -45,6 +85,10 @@ fn keys_move_and_delete_whole_characters() {
     assert_eq!(edit.key("Backspace", false, true), Edited::Moved);
     assert_eq!(edit.value, "a");
     assert_eq!(edit.key("F5", false, false), Edited::No);
+    let mut start = Edit::new("ab".into(), 0);
+    assert_eq!(start.key("Backspace", false, false), Edited::Moved);
+    start.key("ArrowRight", false, false);
+    assert_eq!((start.value.as_str(), start.caret), ("ab", 1));
     // A caret inside a character is moved before it.
     assert_eq!(Edit::new("\u{4e16}".into(), 2).caret, 0);
 }
@@ -63,6 +107,25 @@ fn up_and_down_keep_the_column_in_a_text_area() {
     edit.key("ArrowDown", true, false);
     assert_eq!(edit.caret, 5);
     assert_eq!(edit.key("ArrowDown", false, false), Edited::No);
+    assert_eq!(edit.key("ArrowDown", true, false), Edited::No);
+    edit.key("ArrowRight", true, false);
+    edit.key("Home", true, false);
+    assert_eq!(edit.caret, 5);
+    // Down from the middle of a line that is not the first.
+    let mut middle = Edit::new("a\nbcd\nefg".into(), 4);
+    middle.key("ArrowDown", true, false);
+    assert_eq!(middle.caret, 8);
+}
+
+#[test]
+fn up_and_down_never_part_a_character_from_its_marks() {
+    let mut edit = Edit::new("ab\ne\u{301}e\u{301}\nab".into(), 1);
+    edit.key("ArrowDown", true, false);
+    assert_eq!(edit.caret, 6);
+    edit.key("ArrowDown", true, false);
+    assert_eq!(edit.caret, 11);
+    edit.key("ArrowUp", true, false);
+    assert_eq!(edit.caret, 6);
 }
 
 #[test]

@@ -8,6 +8,7 @@ use Rattle.goal_lemmas.specs.Bridge {𝓁} as bridge
 use Rattle.goal_lemmas.specs.Loops as loops
 use Rattle.syntax.crate.needs {𝓁} as goal
 from Rattle.syntax.crate.proofs.Tags {𝓁} use same_kinds
+from Rattle.syntax.specs.Input use size
 from Rattle.syntax.specs.Internal.Nesting use nested_rule, unlimited
 from Rattle.syntax.specs.Internal.Productions use
     access, angle_comma, annotation, any_type, array_length, array_type, binder, borrow_access,
@@ -18,13 +19,13 @@ from Rattle.syntax.specs.Internal.Productions use
 from Rattle.syntax.specs.Internal.State use state_of
 from Rattle.syntax.specs.Internal.Steps use Nested, Rule, State, comma, repeat, skip, token, ◌>>◌
 from Rattle.syntax.specs.Internal.Tasks use resume
-from Rattle.syntax.specs.Internal.Tests use at_angle_end, at_plus_bound
+from Rattle.syntax.specs.Internal.Tests use at_angle_end, at_further_segment, at_plus_bound
 from Rattle.syntax.specs.Lemmas.Grammar.Fuel use unlimited_unfolds
 from Rattle.syntax.specs.Lemmas.Loops use repeat_down, repeat_step
 from Rattle.syntax.specs.Lemmas.Progress use at_nonempty, empty_is_at_end
 from Rattle.syntax.specs.Lemmas.Tokens use end_is_no_sign
 from Rattle.syntax.specs.Lookahead use Test, at, at_list_end, at_word, non, same_kind, second_is
-from Rattle.syntax.types use CloseParen, ColonColon, Lifetime, Lt, Shl
+from Rattle.syntax.types use CloseParen, ColonColon, End, Lifetime, Lt, Shl
 from std.Bool use false, true
 from std.List use [], ◌∷◌
 from std.Logic use inl, inr
@@ -147,12 +148,28 @@ pub parser-types-fn_type-returns : goal.parser-types-fn_type-returns-goal
 unfolding fn_type
 parser-types-fn_type-returns known = (grind_qf steps 10000000, grind steps 10000000)
 
+end_is_no_path_sign : same_kind End ColonColon ≡ false
+unfolding same_kind
+end_is_no_path_sign = refl
+
 pub parser-types-further_segments-returns : goal.parser-types-further_segments-returns-goal
 parser-types-further_segments-returns known =
-    (grind_qf (
-        repeat_down known.args.limit (non (at ColonColon)) (skip >> segment known.args.is_type)
-          (state_of known.args.parser.old)),
-      grind)
+  let one_more =
+    repeat_down known.args.limit (non at_further_segment) (skip >> segment known.args.is_type)
+      (state_of known.args.parser.old) in
+  elim known.after-if-allows.branch [
+  | inl way ↦
+      let rest = known.borrow-allows.new.tokens.rest in
+      let starts : at ColonColon rest ≡ true =
+        grind_qf only (way.at_further_segment.ensures.value, way.if-at_further_segment.is) in
+      let is_left : 0 < size rest =
+        at_nonempty ColonColon rest end_is_no_path_sign starts in
+      (grind_qf (one_more, is_left), grind)
+  | inr way ↦ elim way.not-then-allows.branch [
+    | inl way_2 ↦ (grind_qf one_more, grind)
+    | inr way_2 ↦ (grind_qf one_more, grind)
+  ]
+]
 
 pub parser-types-generic_argument-returns : goal.parser-types-generic_argument-returns-goal
 unfolding generic_argument

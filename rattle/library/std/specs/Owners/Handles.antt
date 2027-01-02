@@ -1,0 +1,39 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a pointer means that has an allocator's handle beside its address. Own is what the pointer has of
+-- its block, and View what a `&` to it has. Both know the handle's model, which says whose the block is.
+mod Handles {𝓁} where
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Builtin {𝓁} use freadable
+from RattleOwnership.Formula {𝓁} use Definition, Formula, fown, fshared, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use Name
+from RattleOwnership.References use reference
+from RattleOwnership.Values use IsPlace, field_pointer
+from std.List use [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+abbrev pub handle_to : (Self : Concrete) → Pointer → (alloc : Value) → Value
+handle_to Self p alloc = aggregate Self 0 (to_values [ ptr p, alloc ])
+
+-- The address, and the handle with its model.
+abbrev pub Parts : (Self : Concrete) → Value → Type 0
+Parts Self v = (p : Pointer) × Model × (alloc : Value) × (handle_to Self p alloc ≡ v)
+
+abbrev pub pointer_meaning :
+    ⦃D : Declarations⦄ (Self : Concrete) (A : Name) (Own : (handle value : Model) → Pointer → Formula)
+    (View : (handle : Model) → Lifetime → (value : Model) → Pointer → Formula)
+    → Definition
+pointer_meaning Self A Own View = record {
+  owned = λ m v. fsome (Parts Self v) λ z. fown A z.1 z.2 ⋆ Own z.1 m z.0;
+  lent = λ κ m l. fsome ((p : Pointer) × Model × IsPlace Self l) λ (p, a, _).
+      freadable reference κ (field_pointer Self 0 0 l) (ptr p)
+      ⋆ fshared A κ a (field_pointer Self 0 1 l)
+      ⋆ View a κ m p;
+  pinned = none;
+}

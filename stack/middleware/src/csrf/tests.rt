@@ -3,7 +3,7 @@
 
 use crate::csrf::{Config, Csrf, Error, Refusal};
 use crate::{Layer, Stack};
-use http::request::{parse, Parsed};
+use http::request::{parse, Parsed, Request};
 use http::response::Response;
 use http::router::Router;
 use server::{handle, serve, Call, Handler};
@@ -27,10 +27,15 @@ fn layer(config: Config) -> Csrf {
     config.build().unwrap()
 }
 
-/// What `extra` header lines do to a request that `method` makes to `app.example`.
-fn send(handler: &Handler, method: &str, path: &str, extra: &str) -> Response {
+fn req(method: &str, path: &str, extra: &str) -> Request {
     let raw = format!("{method} {path} HTTP/1.1\r\nHost: app.example\r\n{extra}\r\n");
     let Ok(Parsed::Done(request, _)) = parse(raw.as_bytes()) else { panic!("not a request: {raw:?}") };
+    request
+}
+
+/// What `extra` header lines do to a request that `method` makes to `app.example`.
+fn send(handler: &Handler, method: &str, path: &str, extra: &str) -> Response {
+    let request = req(method, path, extra);
     handler(&Call { request: &request, params: Vec::new(), body: b"", peer: None })
 }
 
@@ -48,13 +53,16 @@ const OTHER: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
 #[test]
 fn safe_methods_always_pass() {
     let ran = Arc::new(AtomicUsize::new(0));
-    let handler = layer(Config::new()).wrap(counting(&ran));
+    let csrf = layer(Config::new());
+    let handler = csrf.wrap(counting(&ran));
     let hostile = "Sec-Fetch-Site: cross-site\r\nOrigin: https://evil.example\r\n";
     for method in ["GET", "HEAD", "OPTIONS"] {
         assert!(passes(&handler, method, hostile), "{method}");
         assert!(passes(&handler, method, "Sec-Fetch-Site: bogus\r\nSec-Fetch-Site: more\r\nOrigin: null\r\n"), "{method}");
     }
     assert_eq!(ran.load(Ordering::SeqCst), 6);
+    assert_eq!(csrf.check(&req("GET", "/x", hostile)), Ok(()));
+    assert_eq!(csrf.check(&req("POST", "/x", hostile)), Err(Refusal::CrossSite));
     // The rule is for those three names, spelled so: nothing else is safe.
     for method in ["POST", "TRACE", "CONNECT", "get"] {
         assert!(refused(&handler, method, hostile), "{method}");
@@ -63,7 +71,8 @@ fn safe_methods_always_pass() {
 
 #[test]
 fn same_origin_and_none_pass_other_methods() {
-    let handler = layer(Config::new()).wrap(counting(&Arc::default()));
+    let csrf = layer(Config::new());
+    let handler = csrf.wrap(counting(&Arc::default()));
     for method in OTHER {
         assert!(passes(&handler, method, "Sec-Fetch-Site: same-origin\r\n"), "{method}");
         assert!(passes(&handler, method, "Sec-Fetch-Site: none\r\n"), "{method}");
@@ -71,12 +80,15 @@ fn same_origin_and_none_pass_other_methods() {
         assert!(passes(&handler, method, "Sec-Fetch-Site: same-origin\r\nOrigin: https://evil.example\r\n"), "{method}");
         assert!(passes(&handler, method, "Origin: https://evil.example\r\nSec-Fetch-Site: none\r\n"), "{method}");
     }
+    assert_eq!(csrf.check(&req("POST", "/x", "Sec-Fetch-Site: same-origin\r\n")), Ok(()));
+    assert_eq!(csrf.check(&req("POST", "/x", "Sec-Fetch-Site: none\r\n")), Ok(()));
 }
 
 #[test]
 fn cross_site_same_site_and_unknown_values_are_refused() {
     let ran = Arc::new(AtomicUsize::new(0));
-    let handler = layer(Config::new()).wrap(counting(&ran));
+    let csrf = layer(Config::new());
+    let handler = csrf.wrap(counting(&ran));
     // `same-site` is a sibling subdomain, which may be at another trust level.
     for value in ["cross-site", "same-site", "Same-Origin", "SAME-ORIGIN", "NONE", "same-origin, none", "bogus", "same-origin;x"] {
         for method in OTHER {
@@ -87,6 +99,8 @@ fn cross_site_same_site_and_unknown_values_are_refused() {
             assert!(String::from_utf8(answer.to_bytes()).unwrap().starts_with("HTTP/1.1 403 Forbidden\r\n"));
         }
     }
+    assert_eq!(csrf.check(&req("POST", "/x", "Sec-Fetch-Site: cross-site\r\n")), Err(Refusal::CrossSite));
+    assert_eq!(csrf.check(&req("POST", "/x", "Sec-Fetch-Site: same-site\r\n")), Err(Refusal::CrossSite));
     // Also with an `Origin` that matches the host: `Sec-Fetch-Site` decides.
     assert!(refused(&handler, "POST", &format!("Sec-Fetch-Site: cross-site\r\nOrigin: {SITE}\r\n")));
     // The refused requests never reached the handler.
@@ -96,13 +110,17 @@ fn cross_site_same_site_and_unknown_values_are_refused() {
 #[test]
 fn without_sec_fetch_site_the_origin_must_have_the_host() {
     let ran = Arc::new(AtomicUsize::new(0));
-    let handler = layer(Config::new()).wrap(counting(&ran));
+    let csrf = layer(Config::new());
+    let handler = csrf.wrap(counting(&ran));
     let with = |origin: &str| format!("Origin: {origin}\r\n");
     for method in OTHER {
         assert!(passes(&handler, method, &with(SITE)), "{method}");
         assert!(passes(&handler, method, &with("http://app.example")), "the scheme is not compared, as in Go");
         assert!(passes(&handler, method, &with("https://APP.EXAMPLE")), "host names have no case");
     }
+    assert_eq!(csrf.check(&req("POST", "/x", &with(SITE))), Ok(()));
+    assert_eq!(csrf.check(&req("POST", "/x", &with("https://evil.example"))), Err(Refusal::OriginMismatch));
+    assert_eq!(csrf.check(&req("POST", "/x", &with("null"))), Err(Refusal::OriginMismatch));
     let answer = send(&handler, "POST", "/x", &with("https://evil.example"));
     assert_eq!(answer.status, 403);
     assert_eq!(
@@ -157,27 +175,33 @@ fn without_sec_fetch_site_the_origin_must_have_the_host() {
 
 #[test]
 fn with_neither_header_the_request_passes() {
-    let handler = layer(Config::new()).wrap(counting(&Arc::default()));
+    let csrf = layer(Config::new());
+    let handler = csrf.wrap(counting(&Arc::default()));
     for method in OTHER {
         assert!(passes(&handler, method, ""), "{method}");
         assert!(passes(&handler, method, "Cookie: a=b\r\nContent-Type: application/json\r\n"), "{method}");
     }
+    assert_eq!(csrf.check(&req("POST", "/x", "")), Ok(()));
 }
 
 #[test]
 fn an_empty_header_counts_as_missing() {
-    let handler = layer(Config::new()).wrap(counting(&Arc::default()));
+    let csrf = layer(Config::new());
+    let handler = csrf.wrap(counting(&Arc::default()));
     assert!(passes(&handler, "POST", "Sec-Fetch-Site:\r\n"));
     assert!(passes(&handler, "POST", "Origin:\r\n"));
     assert!(passes(&handler, "POST", "Sec-Fetch-Site:\r\nOrigin:\r\n"));
     // An empty `Sec-Fetch-Site` is no answer, so `Origin` decides.
     assert!(refused(&handler, "POST", "Sec-Fetch-Site:\r\nOrigin: https://evil.example\r\n"));
     assert!(passes(&handler, "POST", &format!("Sec-Fetch-Site:\r\nOrigin: {SITE}\r\n")));
+    assert_eq!(csrf.check(&req("POST", "/x", &format!("Sec-Fetch-Site:\r\nOrigin: {SITE}\r\n"))), Ok(()));
+    assert_eq!(csrf.check(&req("POST", "/x", "Sec-Fetch-Site:\r\nOrigin: https://evil.example\r\n")), Err(Refusal::OriginMismatch));
 }
 
 #[test]
 fn two_of_a_header_are_refused() {
-    let handler = layer(Config::new().trust_origin("https://partner.example")).wrap(counting(&Arc::default()));
+    let csrf = layer(Config::new().trust_origin("https://partner.example"));
+    let handler = csrf.wrap(counting(&Arc::default()));
     // The first says it is fine, the second does not: no browser sends two.
     assert!(refused(&handler, "POST", "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n"));
     assert!(refused(&handler, "POST", "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Site: same-origin\r\n"));
@@ -194,13 +218,23 @@ fn two_of_a_header_are_refused() {
     // Even when `Sec-Fetch-Site` says the request is the app's own: two `Origin`s are still no browser's.
     assert!(refused(&handler, "POST", "Sec-Fetch-Site: same-origin\r\nOrigin: https://a.example\r\nOrigin: https://evil.example\r\n"));
     assert!(refused(&handler, "POST", "Sec-Fetch-Site: none\r\nOrigin: https://a.example\r\nOrigin: https://a.example\r\n"));
+    assert_eq!(csrf.check(&req("POST", "/x", "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n")), Err(Refusal::CrossSite));
+    assert_eq!(
+        csrf.check(&req("POST", "/x", "Sec-Fetch-Site: same-origin\r\nOrigin: https://a.example\r\nOrigin: https://evil.example\r\n")),
+        Err(Refusal::OriginMismatch),
+    );
+    assert_eq!(
+        csrf.check(&req("POST", "/x", "Sec-Fetch-Site: cross-site\r\nOrigin: https://partner.example\r\nOrigin: https://partner.example\r\n")),
+        Err(Refusal::CrossSite),
+    );
 }
 
 #[test]
 fn a_trusted_origin_passes_exactly() {
     let config = Config::new().trust_origin("https://partner.example").trust_origin("http://localhost:3000");
     let ran = Arc::new(AtomicUsize::new(0));
-    let handler = layer(config).wrap(counting(&ran));
+    let csrf = layer(config);
+    let handler = csrf.wrap(counting(&ran));
     for method in OTHER {
         // From another site, with the header that says so, or with none (an older browser).
         assert!(passes(&handler, method, "Sec-Fetch-Site: cross-site\r\nOrigin: https://partner.example\r\n"), "{method}");
@@ -227,12 +261,15 @@ fn a_trusted_origin_passes_exactly() {
     assert!(refused(&handler, "POST", "Sec-Fetch-Site: cross-site\r\n"));
     assert!(refused(&handler, "POST", "Sec-Fetch-Site: cross-site\r\nOrigin: https://evil.example\r\n"));
     assert_eq!(ran.load(Ordering::SeqCst), 12);
+    assert_eq!(csrf.check(&req("POST", "/x", "Sec-Fetch-Site: cross-site\r\nOrigin: https://partner.example\r\n")), Ok(()));
+    assert_eq!(csrf.check(&req("POST", "/x", "Sec-Fetch-Site: cross-site\r\nOrigin: https://evil.example\r\n")), Err(Refusal::CrossSite));
 }
 
 #[test]
 fn an_exempt_path_passes_exactly() {
     let ran = Arc::new(AtomicUsize::new(0));
-    let handler = layer(Config::new().exempt_path("/hooks/pay").exempt_path("/")).wrap(counting(&ran));
+    let csrf = layer(Config::new().exempt_path("/hooks/pay").exempt_path("/"));
+    let handler = csrf.wrap(counting(&ran));
     let cross = "Sec-Fetch-Site: cross-site\r\nOrigin: https://evil.example\r\n";
     let old = "Origin: https://evil.example\r\n";
     for extra in [cross, old] {
@@ -244,6 +281,12 @@ fn an_exempt_path_passes_exactly() {
         }
     }
     assert_eq!(ran.load(Ordering::SeqCst), 6);
+    assert_eq!(csrf.check(&req("POST", "/hooks/pay?x=1", cross)), Ok(()));
+    assert_eq!(
+        csrf.check(&req("POST", "/hooks/pay", "Sec-Fetch-Site: same-origin\r\nOrigin: https://a.example\r\nOrigin: https://evil.example\r\n")),
+        Ok(()),
+    );
+    assert_eq!(csrf.check(&req("POST", "/hooks", cross)), Err(Refusal::CrossSite));
 }
 
 #[test]

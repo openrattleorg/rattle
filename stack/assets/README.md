@@ -66,7 +66,7 @@ With `--minify-js` (`Options { minify_js: true }`, which `app bundle` uses too),
 | Whitespace that keeps no two tokens apart | A space between two words, or where the tokens would run together (`a+ +b`, `1 .toString()`, `a/ /re/`) |
 | A line end where no semicolon could be inserted: after `{ ; , ( [` or before `} ) ] ; ,` | Every other line end, so automatic semicolon insertion reads the script as before (`return` then a line end returns nothing) |
 
-Whether a `/` divides or starts a regular expression is read from the token before it: a value before it divides, an operator or `return`, `typeof` and the like start one, and the `)` of `if (...)`, `while`, `for` and `with` starts one. Where that does not settle it, the script is **left as it is**: a `/` after `}`, `++`, `--` or a word that is a keyword only in some places (`of`, `yield`, `await`, `let`, ...). So is a script with an HTML-like comment (`<!--`, `-->`), brackets that do not match, or a string, template, comment or regular expression that never ends. And the output is read again: if it does not give the same tokens, the script is left as it is too.
+Whether a `/` divides or starts a regular expression is read from the token before it: a value before it divides, an operator or `return`, `typeof` and the like start one, and the `)` of `if (...)`, `while`, `for` and `with` starts one. Where that does not settle it, the script is **left as it is**: a `/` after `}`, `++`, `--` or a word that is a keyword only in some places (`of`, `yield`, `await`, `let`, ...), and one that starts a line after a name or a string (after `var x` it starts a regular expression, after `y = x` it divides). So is a script with an HTML-like comment (`<!--`, `-->`), brackets that do not match, or a string, template, comment or regular expression that never ends. And the output is read again: if it does not give the same tokens, the script is left as it is too.
 
 Names are not shortened and nothing is rewritten: that needs scopes, and is a job for a later step.
 
@@ -102,7 +102,7 @@ Nothing is written when any of these holds:
 
 - A sheet names a file of the folder that is not there (`Missing`), or one above the folder (`Outside`), or has a `%` without two hex digits (`BadReference`). A broken link is found at build time, not by a visitor.
 - Sheets that name each other in a circle, a sheet that names itself included (`Circle`): no order of hashing exists.
-- A name that needs escaping in a URL (`BadPath`: anything but letters, digits and `-._~`), and a folder reached through a link (`LinkedFolder`), which could lead in a circle.
+- A name that needs escaping in a URL (`BadPath`: anything but letters, digits and `-._~`), a folder reached through a link (`LinkedFolder`), which could lead in a circle, and a link to a file (`LinkedFile`), which could put a file of yours on the site.
 - An output folder that is the source folder, or inside it, or holds it (`Overlap`).
 - With `image_widths`, a PNG or JPEG that is damaged (`Image`), and a file whose name a copy would take (`Clash`: `photo.480w.jpg` beside `photo.jpg` when 480 is asked for).
 

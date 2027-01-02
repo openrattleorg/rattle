@@ -1,7 +1,10 @@
 // Copyright 2026 Anthropic PBC
+// Modified by the Rattle Foundation contributors, 2026.
 // SPDX-License-Identifier: Apache-2.0
 
 use core::cmp;
+
+ghost { from Rattle.core.specs.Traits.Cmp use Equal, Greater };
 
 fn pick(items: &[u8; 4], index: usize) -> u8 {
     if (0..4).contains(&index) { items[index] } else { 0 }
@@ -85,6 +88,73 @@ fn by_tens(first: u8, second: u8) -> (u8, u8)
     ensures { result ≡ (first, second) }
 {
     (cmp::min_by_key(first, second, |it| *it / 10), cmp::max_by_key(first, second, |it| *it / 10))
+}
+
+fn tied_min_by_key(first: &mut u8, second: &mut u8)
+    ensures chosen { first.new ≡ 7 }
+    ensures other { second.new ≡ second.old }
+{
+    *cmp::min_by_key(first, second, |_| 0u8) = 7;
+}
+
+fn tied_max_by_key(first: &mut u8, second: &mut u8)
+    ensures chosen { second.new ≡ 7 }
+    ensures other { first.new ≡ first.old }
+{
+    *cmp::max_by_key(first, second, |_| 0u8) = 7;
+}
+
+// The two calls need not give the same key, even on equal inputs.
+fn read_max_by_key<F>(first: &mut u8, second: &mut u8, key_of: F) -> u8
+where
+    F: FnMut(&&mut u8) -> u8 + Unconditional + Drop,
+    ensures left { result ≢ first.old → first.new ≡ first.old }
+    ensures right { result ≢ second.old → second.new ≡ second.old }
+{
+    let slot = cmp::max_by_key(first, second, key_of);
+    let before = *slot;
+    *slot = 11;
+    before
+}
+
+fn choose_second(first: &mut u8, second: &mut u8)
+    ensures chosen { second.new ≡ 11 }
+    ensures other { first.new ≡ first.old }
+{
+    *cmp::min_by(first, second, |_, _| -> cmp::Ordering
+        ensures { result ≡ Greater }
+    { cmp::Ordering::Greater }) = 11;
+}
+
+// The comparator need not promise a particular answer. If the returned
+// value differs from one input, the write must have gone to the other.
+fn read_and_set<F>(first: &mut u8, second: &mut u8, compare: F) -> u8
+where
+    F: FnOnce(&&mut u8, &&mut u8) -> cmp::Ordering + Unconditional,
+    ensures left { result ≢ first.old → first.new ≡ first.old }
+    ensures right { result ≢ second.old → second.new ≡ second.old }
+{
+    let slot = cmp::min_by(first, second, compare);
+    let before = *slot;
+    *slot = 11;
+    before
+}
+fn tied_min(first: &mut u8, second: &mut u8)
+    ensures chosen { first.new ≡ 7 }
+    ensures other { second.new ≡ second.old }
+{
+    *cmp::min_by(first, second, |_, _| -> cmp::Ordering
+        ensures { result ≡ Equal }
+    { cmp::Ordering::Equal }) = 7;
+}
+
+fn tied_max(first: &mut u8, second: &mut u8)
+    ensures chosen { second.new ≡ 7 }
+    ensures other { first.new ≡ first.old }
+{
+    *cmp::max_by(first, second, |_, _| -> cmp::Ordering
+        ensures { result ≡ Equal }
+    { cmp::Ordering::Equal }) = 7;
 }
 
 fn reversed(first: u8, second: u8) -> (u8, u8)

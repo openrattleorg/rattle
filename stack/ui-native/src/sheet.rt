@@ -94,11 +94,23 @@ pub(crate) fn boundary(text: &str, delimiters: &str) -> usize {
     text.len()
 }
 
-/// Finds the next declaration boundary or the byte where the subset ends.
+/// Finds the next declaration boundary or the byte where the subset ends. A string can't be in parentheses, and
+/// brackets hold neither strings nor parentheses.
 fn declaration_end(text: &str, in_rule: bool) -> Result<usize, usize> {
     let mut open = 0i32;
+    let mut listed = false;
+    let mut quote = None;
     for (index, byte) in text.bytes().enumerate() {
+        if let Some(end) = quote {
+            if matches!(byte, b'\\' | b'\n' | b'\r' | b'\x0c' | b'\0') { return Err(index); }
+            if byte == end { quote = None; }
+            continue;
+        }
         match byte {
+            b']' if listed => listed = false,
+            b'(' | b')' | b'[' | b';' | b'}' if listed => return Err(index),
+            b'[' => listed = true,
+            b'"' | b'\'' if open == 0 && !listed => quote = Some(byte),
             b'(' => open += 1,
             b')' => {
                 open -= 1;
@@ -108,12 +120,12 @@ fn declaration_end(text: &str, in_rule: bool) -> Result<usize, usize> {
                 if open != 0 { return Err(index); }
                 return Ok(index);
             }
-            b'{' | b'}' | b'[' | b']' | b'"' | b'\'' | b'\\' | b'@' | b'\0' => return Err(index),
+            b'{' | b'}' | b']' | b'"' | b'\'' | b'\\' | b'@' | b'\0' => return Err(index),
             b'/' if text[index..].starts_with("/*") => return Err(index),
             _ => {}
         }
     }
-    if open != 0 { return Err(text.len()); }
+    if open != 0 || listed || quote.is_some() { return Err(text.len()); }
     Ok(text.len())
 }
 

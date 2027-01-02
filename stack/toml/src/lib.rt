@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! `toml`: a TOML 1.0 reader for configuration files, pure with no I/O.
+//! `toml`: a TOML 1.1 reader for configuration files, pure with no I/O.
 //!
 //! Owns: `parse` (the reader in `reader.rt`), the validation of date-time
 //! text (`datetime.rt`) and the typed getters by dotted path. Never
@@ -13,7 +13,7 @@
 //! arrays of tables, inline tables, arrays, all four string forms,
 //! integers in the four bases with underscores, floats with `inf` and
 //! `nan`, booleans and date-times kept as their text after validation; it
-//! refuses with a 1-based line and column everything TOML 1.0 forbids —
+//! refuses with a 1-based line and column everything TOML 1.1 forbids —
 //! above all a key or table defined twice, extending an inline table or a
 //! static array, and a bad escape; an input beyond `MAX_SIZE` bytes or
 //! `MAX_DEPTH` levels of nesting is refused instead of overflowing the
@@ -119,11 +119,20 @@ impl Value {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document {
     entries: Vec<(String, Value)>,
+    /// Positions in key order, empty for a small root table.
+    order: Vec<usize>,
 }
 
 impl Document {
-    pub(crate) fn new(entries: Vec<(String, Value)>) -> Document {
-        Document { entries }
+    pub(crate) fn new(entries: Vec<(String, Value)>, small: usize) -> Document {
+        // Keep just positions, not another copy of the keys. Sorting
+        // them leaves entries() in the order the user wrote the file.
+        let mut order = Vec::new();
+        if entries.len() > small {
+            order.extend(0..entries.len());
+            order.sort_unstable_by(|&a, &b| entries[a].0.cmp(&entries[b].0));
+        }
+        Document { entries, order }
     }
 
     /// The entries of the root table, in the order they were written.
@@ -140,17 +149,19 @@ impl Document {
     /// `None`. A quote later in a segment is an ordinary character, and
     /// single quotes are not special.
     pub fn get(&self, path: &str) -> Option<&Value> {
-        let mut entries: &[(String, Value)] = &self.entries;
-        let mut rest = path;
-        loop {
-            let (segment, after) = first_key(rest)?;
-            let (_, value) = entries.iter().find(|(k, _)| *k == *segment)?;
-            let Some(after) = after else {
-                return Some(value);
-            };
-            entries = value.as_table()?;
+        let (key, mut rest) = first_key(path)?;
+        let mut value = if self.order.is_empty() {
+            &self.entries.iter().find(|(k, _)| *k == *key)?.1
+        } else {
+            let at = self.order.binary_search_by(|&i| self.entries[i].0.as_str().cmp(&key)).ok()?;
+            &self.entries[self.order[at]].1
+        };
+        while let Some(path) = rest {
+            let (segment, after) = first_key(path)?;
+            value = value.get(&segment)?;
             rest = after;
         }
+        Some(value)
     }
 
     /// The string at `path`, if it is one.
@@ -207,7 +218,7 @@ fn first_key(path: &str) -> Option<(Cow<'_, str>, Option<&str>)> {
     Some((Cow::Owned(key), rest))
 }
 
-/// Read `text` as a TOML 1.0 document, refusing with a 1-based line and
+/// Read `text` as a TOML 1.1 document, refusing with a 1-based line and
 /// column everything the specification forbids.
 pub fn parse(text: &str) -> Result<Document, Refused> {
     reader::read(text)

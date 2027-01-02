@@ -89,7 +89,7 @@ The cookie is `sid=VALUE` (`__Host-sid` over TLS), `HttpOnly`, `SameSite=Lax` an
 - **No CSRF token.** `SameSite=Lax` keeps the cookie off a cross-site POST, and a request that changes something is refused when its `Origin` is not its own `Host`. A browser that sends neither is not covered.
 - **No password reset, no email, no change of password or name, no way to delete an account.**
 - **No concurrency beyond one lock.** One request at a time touches the database, and each commit writes the whole file, so it suits an app's own small data (at most `MAX_USERS` accounts and `MAX_NOTES` notes each).
-- **A panic ends the program**, and `server` cannot answer 500 for it. So nothing in this crate unwraps, indexes or asserts on request data, and two tests read the sources for those words: a scan by line, and [`no-panic`](../no-panic/README.md), which skips comments and strings and finds `unwrap_err`, `debug_assert` and the like. Both are scans, not proofs: overflow, a division by zero and a panic inside a crate that the handlers call are not found.
+- **By default a panic ends the program**, and then `server` cannot answer 500 for it. So nothing in this crate unwraps, indexes or asserts on request data, and two tests read the sources for those words: a scan by line, and [`no-panic`](../no-panic/README.md), which skips comments and strings and finds `unwrap_err`, `debug_assert` and the like. Both are scans, not proofs: overflow, a division by zero and a panic inside a crate that the handlers call are not found.
 
 ## Tests
 

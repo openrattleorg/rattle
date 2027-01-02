@@ -7,6 +7,9 @@ use ui::element::{Element, Node};
 use ui::render::render_to_string;
 use ui_native::{Kind, Layout, Page, Px, Rect, Sheet, layout};
 
+mod flex_boxes;
+mod grid_boxes;
+
 fn node(tag: &str, id: &str, css: &str, children: Vec<Element>) -> Element {
     Element::node(Node::new(tag).unwrap().attr("id", id).unwrap().attr("style", css)
         .unwrap().with_children(children).unwrap())
@@ -46,9 +49,78 @@ fn show_refused_sheet(root: Element, picks: &[(&str, &[usize])], css: &str, equi
     trace(&root, picks, css, &found);
 }
 
+/// Collects IDs and input paths of nodes that generated boxes.
+fn flex_picks<'a>(element: &'a Element, path: &mut Vec<usize>, found: &Layout<'_>,
+                  picks: &mut Vec<(&'a str, Vec<usize>)>) {
+    let Element::Node(node) = element else { return; };
+    if found.find(path).is_none() { return; }
+    let name = node.attrs().iter().find(|(name, _)| name == "id").unwrap().1.as_str();
+    picks.push((name, path.clone()));
+    for (slot, child) in node.children().iter().enumerate() {
+        path.push(slot);
+        flex_picks(child, path, found, picks);
+        path.pop();
+    }
+}
+
+/// Emits a flex fixture with all visible nodes in tree order.
+fn show_flex(root: Element, css: &str) {
+    let sheet = Sheet::parse(css).unwrap();
+    let found = layout(&Page::new(&root, Px::whole(400), Px::whole(600)).sheet(&sheet)).unwrap();
+    let mut picks = Vec::new();
+    flex_picks(&root, &mut Vec::new(), &found, &mut picks);
+    let paths: Vec<(&str, &[usize])> = picks.iter().map(|(name, path)| (*name, path.as_slice())).collect();
+    trace(&root, &paths, css, &found);
+}
+
 fn main() {
     let mode = std::env::args().nth(1);
     match mode.as_deref() {
+        Some("flex") => flex_boxes::run(std::env::args().nth(2).unwrap().parse::<usize>().unwrap()),
+        Some("flex-margins") => flex_boxes::margins(std::env::args().nth(2).unwrap().parse::<usize>().unwrap()),
+        Some("grid") => grid_boxes::show(std::env::args().nth(2).unwrap().parse::<usize>().unwrap()),
+        Some("grid-sums") => grid_boxes::sums(std::env::args().nth(2).unwrap().parse::<usize>().unwrap()),
+        Some("grid-content") => grid_boxes::content(std::env::args().nth(2).unwrap().parse::<usize>().unwrap()),
+        Some("flex-reverse") => flex_boxes::reverse(std::env::args().nth(2).unwrap().parse::<usize>().unwrap()),
+        Some("flex-lines") => flex_boxes::wrap(std::env::args().nth(2).unwrap().parse::<usize>().unwrap()),
+        Some("flex-padded-shrink") => show_flex(node("main", "page", "display:flex;width:100px;gap:10px", vec![
+            node("div", "first", "flex:0 1 80px;padding:0 5px", vec![]),
+            node("div", "second", "flex:0 1 40px;padding:0 10px", vec![]),
+        ]), ""),
+        Some("flex-hidden") => show_flex(node("main", "page", "display:flex;gap:5px", vec![
+            node("span", "first", "width:10px", vec![]),
+            node("div", "hidden", "display:none;flex:100 0 90px", vec![Element::text("hidden")]),
+            node("div", "second", "width:20px", vec![]),
+        ]), ""),
+        Some("flex-cascade") => show_flex(node("main", "page",
+            "display:flex;flex:0 0 1rem;height:40px;align-self:start;align-items:end;gap:1em;font-size:5px", vec![
+                node("div", "first", "flex:inherit;flex-basis:2em;height:10px;align-self:inherit", vec![]),
+                node("div", "second", "width:10px;flex:inherit;flex-basis:initial;height:10px;align-self:unset", vec![]),
+                node("div", "third", "width:6px;flex:none;flex-grow:1;flex:unset;height:10px;align-self:initial", vec![]),
+            ]), "#first {flex-basis:4em !important}"),
+        Some("flex-indefinite-cross-maximum") => show_flex(node("main", "page", "display:flex", vec![
+            node("div", "first", "width:20px;height:10px;max-height:1000000%", vec![]),
+            node("div", "second", "width:20px;height:200px", vec![]),
+        ]), ""),
+        Some("flex-minimum") => show_flex(node("main", "page", "display:flex", vec![
+            node("div", "first", "width:5px;flex:0 0 20px;min-width:30px;max-width:10px", vec![]),
+            node("div", "second", "width:5px;flex:0 0 20px", vec![]),
+        ]), ""),
+        Some("flex-binary32") => show_flex(node("main", "page", "display:flex;width:0.03125px", vec![
+            node("div", "first", "flex:1.2 0 0px", vec![]),
+            node("div", "second", "flex:.4 0 0px", vec![]),
+        ]), ""),
+        Some("flex-fractional-limit") => show_refused_sheet(
+            node("main", "page", "display:flex;width:0.015625px", vec![node("div", "first", "", vec![])]),
+            &[("page", &[]), ("first", &[0])], "#first{flex:.49 0 0px}", "#first{flex:0 0 0px}"),
+        Some("flex-order") => show_flex(node("main", "page", "display:flex", vec![
+            node("div", "first", "width:20px;height:10px", vec![]),
+            node("div", "second", "width:30px;height:10px", vec![]),
+        ]), "#first { order:1 }"),
+        Some("flex-wrap") => show_flex(node("main", "page", "width:100px", vec![
+            node("div", "first", "width:60px;height:10px", vec![]),
+            node("div", "second", "width:60px;height:10px", vec![]),
+        ]), "main{display:flex;flex-wrap:wrap}"),
         Some("tiny") => {
             let root = node("main", "page", "", vec![
                 node("div", "first", "height:0.99999999px", vec![]),
@@ -126,6 +198,49 @@ fn main() {
             show(root, &[("page", &[]), ("small", &[0]), ("child", &[0, 0]), ("code", &[1]), ("strong", &[2]), ("custom", &[3])],
                 "main > *{display:block} code,strong{height:1em} small > div{font-size:1em;font-size:24px;height:1em} layout-box{height:1rem}", 400);
         }
+        Some("defaults-headings") => {
+            let mut children = vec![node("p", "paragraph", "font-size:20px;height:5px", vec![])];
+            for tag in ["h1", "h2", "h3", "h4", "h5", "h6"] {
+                children.push(node(tag, tag, "height:1em", vec![]));
+            }
+            children.push(node("section", "section", "font-size:20px;padding:2px", vec![
+                node("article", "article", "padding:2px", vec![node("h1", "section-heading", "height:1em", vec![])]),
+            ]));
+            let root = node("main", "page", "padding:2px;width:140px", children);
+            show(root, &[("page", &[]), ("paragraph", &[0]), ("h1", &[1]), ("h2", &[2]),
+                ("h3", &[3]), ("h4", &[4]), ("h5", &[5]), ("h6", &[6]),
+                ("section", &[7]), ("article", &[7, 0]), ("section-heading", &[7, 0, 0])], "", 400);
+        }
+        Some("defaults-lists") => {
+            let inner = node("ol", "nested", "", vec![node("li", "nested-item", "height:8px", vec![])]);
+            let item = node("li", "outer-item", "", vec![node("div", "list-wrapper", "", vec![inner])]);
+            let root = node("main", "page", "font-size:20px;padding:2px;width:140px", vec![
+                node("ul", "outer", "", vec![item]),
+                node("menu", "menu", "", vec![node("li", "menu-item", "height:7px", vec![])]),
+            ]);
+            show(root, &[("page", &[]), ("outer", &[0]), ("outer-item", &[0, 0]),
+                ("list-wrapper", &[0, 0, 0]), ("nested", &[0, 0, 0, 0]), ("nested-item", &[0, 0, 0, 0, 0]),
+                ("menu", &[1]), ("menu-item", &[1, 0])], "ul,ol,menu{list-style:none}", 400);
+        }
+        Some("defaults-rule") => {
+            let root = node("main", "page", "font-size:20px;padding:2px;width:100px", vec![
+                node("hr", "centered", "width:60px", vec![]), node("hr", "auto", "", vec![]),
+            ]);
+            show(root, &[("page", &[]), ("centered", &[0]), ("auto", &[1])], "", 400);
+        }
+        Some("defaults-sheet") => {
+            let hidden = Element::node(Node::new("p").unwrap().attr("hidden", "").unwrap());
+            let revealed = Element::node(Node::new("div").unwrap().attr("id", "revealed").unwrap()
+                .attr("hidden", "").unwrap());
+            let root = node("main", "page", "padding:2px", vec![
+                hidden, node("h1", "heading", "height:1em", vec![]),
+                node("hr", "rule", "width:20px;height:5px", vec![]), revealed,
+                node("span", "span", "", vec![]), node("label", "label", "", vec![]),
+            ]);
+            let css = "h1{font-size:10px;margin:3px 5px} hr{margin:0;border:none;border-width:2px;border-style:solid} #revealed{display:block;height:4px}";
+            show(root, &[("page", &[]), ("heading", &[1]), ("rule", &[2]), ("revealed", &[3]),
+                ("span", &[4]), ("label", &[5])], css, 400);
+        }
         Some("media-precision") => {
             let css = "main {height:10px} @media (min-width:400.015625px){main{height:30px}} @media (max-width:399.984375px){main{width:150px}}";
             show(node("main", "page", "", vec![]), &[("page", &[])], css, 400);
@@ -159,6 +274,7 @@ fn main() {
             let css = r#"main {height:10px} main[data-mode="\fffd"] {height:30px}"#;
             show(root, &[("page", &[])], css, 400);
         }
+        Some(other) if other != "sheet" => panic!("no page is called {other}"),
         _ => {
             let hidden = Element::node(Node::new("div").unwrap().attr("hidden", "").unwrap());
             let root = node("main", "page", "padding: 4.5px 10.375px 6.125px 8.25px", vec![

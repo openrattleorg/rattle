@@ -20,7 +20,7 @@ of RFC 8439 section 2.8 written out below. It needs the `openssl` command line
 (3.x) and nothing else: no Python package, no network. A line is
 `key nonce aad message sealed valid|invalid` in hex, `-` for nothing. Then:
 
-    RATTLE_CRYPTO_CASES=cases.txt <the crypto test binary> --ignored
+    RATTLE_CRYPTO_CASES=cases.txt asked aead::tests::cases_from_another    # README.md has this function
 
 One line in four is followed by a copy with one flipped bit, which must be
 refused. None of this is part of the normal test run.
@@ -30,13 +30,13 @@ a secret) and `openssl pkeyutl -derive` (the shared secret), the keys written as
 DER by hand. A line is `secret peer shared` in hex, where `shared` is `-` if
 OpenSSL refuses because the result is all zeros (so does `shared_secret`):
 
-    RATTLE_X25519_CASES=x.txt <the crypto test binary> --ignored x25519
+    RATTLE_X25519_CASES=x.txt asked x25519::tests::cases_from_another
 
 The AES-GCM cases need the Python package `cryptography` (its AESGCM, which is OpenSSL's). A line is
 `key nonce aad message sealed valid|invalid` in hex, `-` for nothing, the key 16 or 32 bytes, messages
 from 0 to 70,000 bytes. One line in four is followed by a copy with one flipped bit, which must be refused:
 
-    RATTLE_GCM_CASES=g.txt <the crypto test binary> --ignored gcm::tests::cases
+    RATTLE_GCM_CASES=g.txt asked gcm::tests::cases_from_another
 
 The ECDSA P-256 cases need the Python package `cryptography` (OpenSSL 3.2 or later, for
 its deterministic signing). A line of `p256-random` is `secret message public_key
@@ -45,12 +45,12 @@ key is the 65 bytes `04 x y`, the first signature is OpenSSL's ECDSA with the RF
 nonce, the second one has a random nonce. Our signature has to equal the first, and
 our verifier has to accept both. Then our signatures go back to OpenSSL:
 
-    RATTLE_P256_CASES=e.txt RATTLE_P256_SIGNED=signed.txt <the crypto test binary> --ignored p256::tests::cases
+    RATTLE_P256_CASES=e.txt RATTLE_P256_SIGNED=signed.txt asked p256::tests::cases_from_another
     outside.py p256-verify signed.txt
 
 A line of `p256-wycheproof` is `public_key message signature valid|invalid der|p1363`:
 
-    RATTLE_P256_WYCHEPROOF=w.txt <the crypto test binary> --ignored wycheproof
+    RATTLE_P256_WYCHEPROOF=w.txt asked p256::tests::wycheproof
 
 (The files are `ecdsa_secp256r1_sha256_test.json` and `ecdsa_secp256r1_sha256_p1363_test.json`
 in `testvectors_v1` of https://github.com/C2SP/wycheproof; they are not in this repository.

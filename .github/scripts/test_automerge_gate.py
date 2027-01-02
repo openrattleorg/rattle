@@ -571,6 +571,22 @@ class SharedLists(Judging):
     def test_a_lesson_that_loses_its_guard_is_held(self):
         self.assertEqual(self.go("lessons:\n  a:\n    guards: []\n"), ("hold", ["list"]))
 
+    def test_a_crates_list_that_loses_a_planted_bug_is_held(self):
+        row = '("csv", "csv/src/lib.rt", "a", "b", "t"),\n'
+        for new, said in ((row + row.replace('"a"', '"c"'), ("auto", [])), ("", ("hold", ["list"]))):
+            files = [{"path": "stack/csv/controls.txt", "status": "M", "old_mode": "100644", "new_mode": "100644",
+                      "old": row.encode(), "data": new.encode()}]
+            self.assertEqual(self.judge(files=files, owners=G.owner_rules("* @o\n/stack/\n")), said)
+
+    def test_a_crates_list_is_compared_by_its_rows(self):
+        row = '("csv", "csv/src/lib.rt", "a", "b", "t"),\n'
+        more = row.replace('"a"', '"c"')
+        for new, said in (("# why\n" + row + more, ("auto", [])), ('"""\n' + row + '"""\n', ("hold", ["list"])),
+                          ('"""\n' + row + '""",\n' + more, ("hold", ["list"])), (row + "(\n", ("hold", ["list"]))):
+            files = [{"path": "stack/csv/controls.txt", "status": "M", "old_mode": "100644", "new_mode": "100644",
+                      "old": row.encode(), "data": new.encode()}]
+            self.assertEqual(self.judge(files=files, owners=G.owner_rules("* @o\n/stack/\n")), said, new)
+
 
 class Conflicts(unittest.TestCase):
     """conflicts() and conflict_text(): in which files a pull request conflicts, and whose move that is."""
@@ -856,11 +872,54 @@ class MainRed(unittest.TestCase):
         def page_of(n):
             asked.append(n)
             return pages.get(n, [])
-        runs = G.main_runs(page_of, "o/r")
+        jobs = {1: self.JOBS[1], 2: self.JOBS[2], 9: []}
+        runs = G.main_runs(page_of, "o/r", lambda i: jobs.get(i, []))
         self.assertEqual(asked, [1, 2])
         self.assertFalse(self.red(runs))
-        self.assertTrue(self.red(G.main_runs(lambda n: [run(9, "cancelled")] * 100, "o/r")))
-        self.assertEqual(G.main_runs(lambda n: [], "o/r"), [])
+        self.assertTrue(self.red(G.main_runs(lambda n: [run(9, "cancelled")] * 100, "o/r", lambda i: [])))
+        self.assertEqual(G.main_runs(lambda n: [], "o/r", lambda i: []), [])
+
+    def test_a_page_of_runs_without_a_verdict_is_read_past(self):
+        # A failure whose Mac job never got a machine says nothing about the
+        # code. It is not cancelled, but it must not stop the search before
+        # the green run on the next page.
+        pages = {1: [run(9, "cancelled")] * 99 + [run(5, "failure")], 2: [run(1)]}
+        asked = []
+
+        def page_of(n):
+            asked.append(n)
+            return pages.get(n, [])
+        jobs = {1: self.JOBS[1], 5: self.NO_MAC, 9: []}
+        runs = G.main_runs(page_of, "o/r", lambda i: jobs.get(i, []))
+        self.assertEqual(asked, [1, 2])
+        self.assertFalse(G.main_red(runs, "o/r", lambda i: jobs.get(i, [])))
+
+    def test_a_real_failure_after_a_run_without_a_verdict_is_red(self):
+        pages = {1: [run(5, "failure")], 2: [run(2, "failure")], 3: [run(1)]}
+        asked = []
+
+        def page_of(n):
+            asked.append(n)
+            return pages.get(n, [])
+        jobs = {1: self.JOBS[1], 2: self.JOBS[2], 5: self.NO_MAC}
+        runs = G.main_runs(page_of, "o/r", lambda i: jobs.get(i, []))
+        self.assertEqual(asked, [1, 2])
+        self.assertTrue(G.main_red(runs, "o/r", lambda i: jobs.get(i, [])))
+
+    def test_pages_stop_after_the_jobs_read_limit(self):
+        asked, reads = [], []
+
+        def page_of(n):
+            asked.append(n)
+            return [run(2 * n - 1, "failure"), run(2 * n, "failure")]
+
+        def jobs_of(run_id):
+            reads.append(run_id)
+            return self.NO_MAC
+        runs = G.main_runs(page_of, "o/r", jobs_of)
+        self.assertEqual(len(reads), G.VERDICT_READS)
+        self.assertEqual(asked, [1, 2, 3])
+        self.assertTrue(G.main_red(runs, "o/r", lambda i: self.NO_MAC))
 
 
 def criss_cross(dir):

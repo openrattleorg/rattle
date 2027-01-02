@@ -109,6 +109,11 @@ fn update_dependency(from: &str, to: &str) -> Option<bool> {
         "pub struct Shown; pub struct Hidden; // item",
         "pub fn f(x: a::Shown) {}",
     );
+    update_below(library, user, from, to)
+}
+
+/// The same for this text of the edited crate and of its user.
+fn update_below(library: &str, user: &str, from: &str, to: &str) -> Option<bool> {
     let old = vec![
         core(),
         Interface::new(&accepted("a", library, &[core()]), &pool::Pool::new(1)),
@@ -332,4 +337,20 @@ fn another_file_may_implement_a_trait_that_is_not_back_yet() {
         edited(&old_file),
         edited(&new_file)
     ));
+}
+
+#[test]
+fn a_method_in_a_dependency_may_end_that_another_only_passes_calls_on() {
+    let library = "pub trait Shows { fn show(&mut self); } // item";
+    let user = "pub struct Lent<'a, T>(&'a mut T);
+        impl<T: a::Shows> a::Shows for Lent<'_, T> { fn show(&mut self) { self.0.show() } }";
+    let (rival, other) = (
+        "pub trait Rival { fn show(&self); }",
+        "pub trait Rival { fn hide(&self); }",
+    );
+    assert_eq!(update_below(library, user, "// item", other), Some(false));
+    assert_eq!(update_below(library, user, "// item", rival), None);
+    assert_eq!(update_below(&library.replace("// item", rival), user, rival, ""), None);
+    let constant = "pub trait Rival { const show: u8; }";
+    assert_eq!(update_below(library, user, "// item", constant), None);
 }

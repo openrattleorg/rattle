@@ -1,11 +1,11 @@
 #![dialect(Rust)]
 
 //! The app that `native.py` packages and runs: its buttons call features of macOS. `native --show` puts the
-//! window on the screen, where the camera button makes macOS ask.
+//! window on the screen, where the buttons for the camera and for notices make macOS ask.
 
 use ui::element::{Element, Node};
 use ui_desktop::Config;
-use ui_desktop::native::{self, Badge, Permission, Plugin};
+use ui_desktop::native::{self, Badge, Notice, Permission, Plugin};
 use ui_state::events::{Control, Event};
 use ui_state::runtime::{App, Outbox};
 
@@ -53,6 +53,12 @@ impl App for Desk {
             ("access", _) => {
                 state.said = format!("{:?} {:?}", native::access(Permission::Camera), native::access(Permission::Microphone));
             }
+            ("notices", _) => state.said = format!("{:?}", native::access(Permission::Notices)),
+            ("ask", _) => native::ask(Permission::Notices),
+            ("notify", _) => {
+                let notice = Notice { name: "order".into(), title: "Ready".into(), body: "Table 4".into() };
+                state.said = native::call(notice).map_or_else(|denied| denied.to_string(), |taken| taken.to_string());
+            }
             ("camera", _) => native::ask(Permission::Camera),
             ("microphone", _) => native::ask(Permission::Microphone),
             ("scan", _) => state.said = native::call(Scan).map_or_else(|denied| denied.to_string(), str::to_owned),
@@ -71,6 +77,7 @@ impl App for Desk {
         let children = [
             button("arrive", "A message arrives"), button("read", "Read all"), button("access", "What is allowed?"),
             button("camera", "Ask for the camera"), button("microphone", "Ask for the microphone"), button("scan", "Scan"),
+            button("notices", "Are notices allowed?"), button("ask", "Ask for notices"), button("notify", "Show a notice"),
             Element::node(output), Element::node(report),
         ];
         Element::node(children.into_iter().fold(Node::new("main").unwrap(), |main, child| main.child(child).unwrap()))
@@ -81,7 +88,7 @@ impl App for Desk {
     }
 }
 
-/// Presses the buttons and reports what each said, one a line. It never asks for the camera, which would put
+/// Presses the buttons and reports what each said, one a line. It never asks for the camera or for notices, which would put
 /// a question on the screen; the microphone has no reason in the app's metadata, so asking shows nothing.
 const SCRIPT: &str = r#"
 const $ = id => document.getElementById(id);

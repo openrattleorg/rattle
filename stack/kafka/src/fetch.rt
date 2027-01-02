@@ -1,0 +1,115 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::Error;
+use crate::messages::{ErrorCode, Request, Topic, read_topic, write_topic};
+use crate::records::{RecordBatch, read_batches};
+use crate::wire::{Reader, Writer};
+
+/// A partition offset and byte ceiling for a full fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchPartition {
+    pub partition: i32,
+    pub leader_epoch: i32,
+    pub offset: i64,
+    pub max_bytes: i32,
+}
+
+/// A full read-uncommitted fetch across the requested partitions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchRequest {
+    pub max_wait_ms: i32,
+    pub min_bytes: i32,
+    pub max_bytes: i32,
+    pub topics: Vec<Topic<FetchPartition>>,
+    pub rack_id: String,
+}
+
+/// Log positions and decoded record batches for one partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchPartitionResponse {
+    pub partition: i32,
+    pub error: ErrorCode,
+    pub high_watermark: i64,
+    pub last_stable_offset: i64,
+    pub log_start_offset: i64,
+    pub preferred_replica: i32,
+    pub batches: Option<Vec<RecordBatch>>,
+}
+
+/// The broker and partition results of a full fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchResponse {
+    pub throttle_ms: i32,
+    pub error: ErrorCode,
+    pub topics: Vec<Topic<FetchPartitionResponse>>,
+}
+
+impl Request for FetchRequest {
+    const API_KEY: i16 = 1;
+    const VERSION: i16 = 12;
+    type Response = FetchResponse;
+
+    fn write_body(&self, writer: &mut Writer) -> Result<(), Error> {
+        writer.i32(-1); // Consumer replica id.
+        writer.i32(self.max_wait_ms);
+        writer.i32(self.min_bytes);
+        writer.i32(self.max_bytes);
+        writer.i8(0); // Read uncommitted.
+        writer.i32(0); // No fetch session.
+        writer.i32(-1); // Full fetch with no session creation.
+        writer.array(&self.topics, |out: &mut Writer, topic: &Topic<FetchPartition>| {
+            write_topic(out, topic, write_partition)
+        })?;
+        writer.uvarint(1); // Empty forgotten topics array.
+        writer.string(&self.rack_id)?;
+        writer.no_tags();
+        Ok(())
+    }
+
+    fn read_body(reader: &mut Reader<'_>) -> Result<FetchResponse, Error> {
+        let throttle_ms = reader.i32()?;
+        let error = ErrorCode(reader.i16()?);
+        reader.i32()?; // Session id.
+        let topics = reader.array(3, |input: &mut Reader<'_>| read_topic(input, 37, read_partition))?;
+        reader.skip_tags()?;
+        Ok(FetchResponse { throttle_ms, error, topics })
+    }
+}
+
+/// Write a consumer partition selector and its fetch bounds.
+fn write_partition(writer: &mut Writer, value: &FetchPartition) -> Result<(), Error> {
+    writer.i32(value.partition);
+    writer.i32(value.leader_epoch);
+    writer.i64(value.offset);
+    writer.i32(-1); // Last fetched epoch.
+    writer.i64(-1); // Replica log start offset.
+    writer.i32(value.max_bytes);
+    writer.no_tags();
+    Ok(())
+}
+
+/// Read one partition, including its bounded record batch set.
+fn read_partition(reader: &mut Reader<'_>) -> Result<FetchPartitionResponse, Error> {
+    let partition = reader.i32()?;
+    let error = ErrorCode(reader.i16()?);
+    let high_watermark = reader.i64()?;
+    let last_stable_offset = reader.i64()?;
+    let log_start_offset = reader.i64()?;
+    if let Some(count) = reader.compact_length()? {
+        reader.count(count, 17)?;
+        for _ in 0..count {
+            reader.take(16)?; // Aborted transaction producer id and first offset.
+            reader.skip_tags()?;
+        }
+    }
+    let preferred_replica = reader.i32()?;
+    let batches = match reader.nullable_bytes()? {
+        Some(bytes) => Some(reader.within(bytes, read_batches)?),
+        None => None,
+    };
+    reader.skip_tags()?;
+    Ok(FetchPartitionResponse {
+        partition, error, high_watermark, last_stable_offset, log_start_offset, preferred_replica, batches,
+    })
+}

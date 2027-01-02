@@ -1,0 +1,203 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::schema::{DirectiveLocation, RootOperation, SchemaDefinition, TypeDefinition, TypeKind};
+use crate::{parse, parse_schema, Argument, Error, ErrorKind, OperationKind, Type, Value};
+
+/// Returns the type definition expected by a schema fixture.
+fn type_definition<'a, 'b>(definition: &'b SchemaDefinition<'a>) -> &'b TypeDefinition<'a> {
+    let SchemaDefinition::Type(ty) = definition else { panic!("expected a type definition"); };
+    ty
+}
+
+#[test]
+fn schema_roots_and_directives_keep_their_source_order() {
+    let doc = parse_schema(r#"
+        """Catalog
+           roots"""
+        schema @first(level: 2) @second {
+            mutation: Write
+            query: Read
+            subscription: Watch
+        }
+        "An exact amount" scalar Price @unit(name: "dollar")
+    "#).unwrap();
+    assert_eq!(doc.definitions.len(), 2);
+    let SchemaDefinition::Schema { description, directives, operations } = &doc.definitions[0] else {
+        panic!("expected a schema definition");
+    };
+    assert_eq!(description.as_deref(), Some("Catalog\nroots"));
+    assert_eq!(directives.len(), 2);
+    assert_eq!(directives[0].name, "first");
+    assert_eq!(directives[0].arguments[0], Argument { name: "level", value: Value::Int("2") });
+    assert_eq!(directives[1].name, "second");
+    assert_eq!(*operations, vec![
+        RootOperation { kind: OperationKind::Mutation, name: "Write" },
+        RootOperation { kind: OperationKind::Query, name: "Read" },
+        RootOperation { kind: OperationKind::Subscription, name: "Watch" },
+    ]);
+    let scalar = type_definition(&doc.definitions[1]);
+    assert_eq!(scalar.name, "Price");
+    assert_eq!(scalar.kind, TypeKind::Scalar);
+    assert_eq!(scalar.description.as_deref(), Some("An exact amount"));
+    assert_eq!(scalar.directives[0].arguments[0].value, Value::String("dollar".to_owned()));
+}
+
+#[test]
+fn schema_object_and_interface_fields_keep_types_arguments_and_descriptions() {
+    let doc = parse_schema(r#"
+        interface Node implements Named {
+            id: ID!
+        }
+        type Read implements & Node & Named @label {
+            "Search result"
+            find("Limit" n: Int = 3 @range(min: 1), kind: Kind): [Node!]! @tag
+            name: String
+        }
+    "#).unwrap();
+    let node = type_definition(&doc.definitions[0]);
+    let TypeKind::Interface { interfaces, fields } = &node.kind else { panic!("interface"); };
+    assert_eq!(interfaces, &["Named"]);
+    assert_eq!(fields[0].name, "id");
+    assert_eq!(fields[0].ty, Type::Named { name: "ID", non_null: true });
+    let read = type_definition(&doc.definitions[1]);
+    let TypeKind::Object { interfaces, fields } = &read.kind else { panic!("object"); };
+    assert_eq!(interfaces, &["Node", "Named"]);
+    assert_eq!(read.directives[0].name, "label");
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].name, "find");
+    assert_eq!(fields[0].description.as_deref(), Some("Search result"));
+    assert_eq!(fields[0].ty, Type::List {
+        item: Box::new(Type::Named { name: "Node", non_null: true }),
+        non_null: true,
+    });
+    let args = &fields[0].arguments;
+    assert_eq!(args.len(), 2);
+    assert_eq!(args[0].name, "n");
+    assert_eq!(args[0].description.as_deref(), Some("Limit"));
+    assert_eq!(args[0].default, Some(Value::Int("3")));
+    assert_eq!(args[0].directives[0].arguments[0].value, Value::Int("1"));
+    assert_eq!(args[1].name, "kind");
+    assert_eq!(args[1].default, None);
+    assert_eq!(fields[0].directives[0].name, "tag");
+    assert_eq!(fields[1].name, "name");
+    assert!(fields[1].arguments.is_empty());
+}
+
+#[test]
+fn schema_union_enum_and_input_members_are_distinct() {
+    let doc = parse_schema(r#"
+        union Result @tag = | Article | Film
+        enum Sort { "By title" TITLE @tag NEWEST }
+        input Find @tag { "Sort choice" sort: Sort = NEWEST limit: Int! = 10 }
+    "#).unwrap();
+    let union = type_definition(&doc.definitions[0]);
+    assert_eq!(union.kind, TypeKind::Union(vec!["Article", "Film"]));
+    assert_eq!(union.directives[0].name, "tag");
+    let enumeration = type_definition(&doc.definitions[1]);
+    let TypeKind::Enum(values) = &enumeration.kind else { panic!("enum"); };
+    assert_eq!(values.len(), 2);
+    assert_eq!(values[0].name, "TITLE");
+    assert_eq!(values[0].description.as_deref(), Some("By title"));
+    assert_eq!(values[0].directives[0].name, "tag");
+    assert_eq!(values[1].name, "NEWEST");
+    let input = type_definition(&doc.definitions[2]);
+    let TypeKind::InputObject(fields) = &input.kind else { panic!("input"); };
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].description.as_deref(), Some("Sort choice"));
+    assert_eq!(fields[0].default, Some(Value::Enum("NEWEST")));
+    assert_eq!(fields[1].ty, Type::Named { name: "Int", non_null: true });
+    assert_eq!(fields[1].default, Some(Value::Int("10")));
+    assert_eq!(input.directives[0].name, "tag");
+}
+
+#[test]
+fn schema_directive_declarations_keep_repeatability_and_exact_locations() {
+    use DirectiveLocation::*;
+    let doc = parse_schema(r#"
+        "A marker" directive @mark(n: Int = 1) repeatable on | QUERY | MUTATION | SUBSCRIPTION
+            | FIELD | FRAGMENT_DEFINITION | FRAGMENT_SPREAD | INLINE_FRAGMENT | VARIABLE_DEFINITION
+            | SCHEMA | SCALAR | OBJECT | FIELD_DEFINITION | ARGUMENT_DEFINITION | INTERFACE
+            | UNION | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION
+        directive @other on FIELD
+    "#).unwrap();
+    let SchemaDefinition::Directive(mark) = &doc.definitions[0] else { panic!("directive"); };
+    assert_eq!(mark.description.as_deref(), Some("A marker"));
+    assert_eq!(mark.name, "mark");
+    assert!(mark.repeatable);
+    assert_eq!(mark.arguments[0].default, Some(Value::Int("1")));
+    assert_eq!(mark.locations, [
+        Query, Mutation, Subscription, Field, FragmentDefinition, FragmentSpread, InlineFragment,
+        VariableDefinition, Schema, Scalar, Object, FieldDefinition, ArgumentDefinition, Interface,
+        Union, Enum, EnumValue, InputObject, InputFieldDefinition,
+    ]);
+    let SchemaDefinition::Directive(other) = &doc.definitions[1] else { panic!("directive"); };
+    assert!(!other.repeatable);
+    assert!(other.arguments.is_empty());
+    assert_eq!(other.locations, [Field]);
+}
+
+#[test]
+fn schema_parsing_does_not_validate_or_resolve_names() {
+    let doc = parse_schema("type X type X { a: NotDefined a: NotDefined } interface I union U enum E input N").unwrap();
+    assert_eq!(doc.definitions.len(), 6);
+    assert_eq!(type_definition(&doc.definitions[0]).kind, TypeKind::Object { interfaces: vec![], fields: vec![] });
+    let TypeKind::Object { fields, .. } = &type_definition(&doc.definitions[1]).kind else { panic!("object"); };
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].ty, Type::Named { name: "NotDefined", non_null: false });
+    assert_eq!(type_definition(&doc.definitions[2]).kind, TypeKind::Interface { interfaces: vec![], fields: vec![] });
+    assert_eq!(type_definition(&doc.definitions[3]).kind, TypeKind::Union(vec![]));
+    assert_eq!(type_definition(&doc.definitions[4]).kind, TypeKind::Enum(vec![]));
+    assert_eq!(type_definition(&doc.definitions[5]).kind, TypeKind::InputObject(vec![]));
+}
+
+#[test]
+fn schema_rejects_malformed_and_other_document_grammar() {
+    for source in [
+        "", "# comment", "schema {}", "schema { false: Node }", "schema { query: [Node] }", "schema",
+        "type X {}", "interface X {}", "enum X {}", "input X {}", "type X { f(): X }",
+        "type X implements & { f: X }", "type X implements I & { f: X }", "union X =",
+        "union X = | I |", "directive @d() on FIELD", "directive @d on",
+        "directive @d on FIELD |", "type X { f: X!! }", "type X { f: X = 1 }",
+        "scalar", "scalar X unrelated",
+        "{ x }", "query Q { x }", "type X query Q { x }", "fragment F on X { x }",
+    ] {
+        let err = parse_schema(source).unwrap_err();
+        assert!(err.at <= source.len(), "{source}");
+    }
+    for (source, at, expected) in [
+        ("schema query: Q }", 7, "{"),
+        ("schema { query Q }", 15, ":"),
+        ("input X { f Int }", 12, ":"),
+        ("type X { f Int }", 11, ":"),
+        ("directive d on FIELD", 10, "@"),
+        ("directive @d FIELD", 13, "on"),
+        ("scalar X implements I", 9, "a type-system definition"),
+        ("enum X { true }", 9, "an enum value name other than true, false or null"),
+        ("enum X { false }", 9, "an enum value name other than true, false or null"),
+        ("enum X { null }", 9, "an enum value name other than true, false or null"),
+    ] {
+        assert_eq!(parse_schema(source).unwrap_err(), Error {
+            at, kind: ErrorKind::Expected(expected),
+        }, "{source}");
+    }
+    let source = "\"Café\" directive @d on WRONG";
+    assert_eq!(parse_schema(source).unwrap_err(), Error {
+        at: source.find("WRONG").unwrap(), kind: ErrorKind::Expected("a directive location"),
+    });
+    assert_eq!(parse_schema("extend type X { y: Int }").unwrap_err(), Error {
+        at: 0, kind: ErrorKind::Expected("a type-system definition (extensions are not supported)"),
+    });
+    assert!(parse("scalar Price").is_err());
+    assert!(parse("{ x }").is_ok());
+}
+
+#[test]
+fn schema_never_panics_on_character_prefixes_of_a_complete_definition() {
+    let source = "\"Español\" directive @mark(n: [Int!]! = [1]) repeatable on INPUT_FIELD_DEFINITION";
+    for (end, _) in source.char_indices() {
+        let err = parse_schema(&source[..end]).unwrap_err();
+        assert!(err.at <= end, "prefix ends at {end}");
+    }
+    assert!(parse_schema(source).is_ok());
+}

@@ -45,6 +45,9 @@ fn the_parser_keeps_the_specification_rules() {
     assert_eq!(parser.retry(), Some(25));
     parser.feed(b"retry: 3x\nretry: -1\nretry:\n\n").unwrap();
     assert_eq!(parser.retry(), Some(25));
+    // A number too large to hold asks for the longest wait, not for none.
+    parser.feed(b"retry: 99999999999999999999\n").unwrap();
+    assert_eq!(parser.retry(), Some(u64::MAX));
     // An unfinished event is never given.
     assert_eq!(parse(b"data: half", 1).unwrap(), vec![]);
 }

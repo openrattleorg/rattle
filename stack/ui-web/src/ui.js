@@ -602,6 +602,7 @@ export function mount(host, app, {hydrate, report, emit, log, work} = {}) {
             }
         };
         const channel = {
+            host,
             signal: end.signal,
             send: message => answer({message: message ?? null}),
             work(index, input) {

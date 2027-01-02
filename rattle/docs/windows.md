@@ -50,7 +50,7 @@ The compiler is written in Rattle, so a Windows build starts from a Linux one. T
 
    It checks its inputs, builds the Windows linker `link_windows`, compiles `std` and the compiler for `x86_64-windows`, links `build/windows/rattle.exe`, checks that every function it imports from `rattle_host.dll` is one that the DLL exports, and writes `build/windows/SHA256SUMS`. Every step is `--unproved`. Two runs write the same bytes ([the check](../tests/windows/compiler/README.md)).
 
-   `build/windows/` now holds `rattle.exe`, `rattle_host.dll`, `std\` (21 files: an interface, a codegen interface and an object for each of seven crates) and `SHA256SUMS`.
+   `build/windows/` now holds `rattle.exe`, `rattle_host.dll`, `std\` (28 files: an interface, a codegen interface, an object and a `.rtb` bodies file for each of seven crates) and `SHA256SUMS`.
 
 5. **Copy `build/windows` to the Windows machine**, and keep `rattle.exe` and `rattle_host.dll` in one folder. Windows finds the DLL beside the program. Put them in a folder that only trusted users can write to: Windows looks for the DLL beside the program first, and then in folders that others may write to ([the reference](REFERENCE.md#a-crate) says why, in its paragraph on `--image`).
 
@@ -100,16 +100,9 @@ What each option does:
 | `--target x86_64-windows` | The target. The default of every `rattle` is `x86_64-linux`. In `.rs` files `cfg(windows)` and `cfg(target_os = "windows")` hold for it |
 | `--library-crates`, `NAME=...rti` | The built standard library, as in [the Linux example](../README.md#building-without-proofs) |
 
-For `-O3`, `build` reads `NAME.rtb` in place of `NAME.rto`. `std\` has no such files, so make them once from the library's sources: `tests/windows/compiler/reference.sh` writes those as `lib\`, here `reference\lib\`.
+For `-O3`, `build` reads `NAME.rtb` in place of `NAME.rto`. Copy the prebuilt bodies from `std\` alongside the files above:
 
-    $below = @{ core = @(); global = @('core'); os = @('core'); access = @('core', 'os'); heap = @('core', 'access', 'os')
-        alloc = @('core', 'global'); std = @('core', 'access', 'alloc', 'global', 'heap', 'os') }
-    foreach ($n in $names) {
-        $options = @()
-        foreach ($d in $below[$n]) { $options += '--interface', "std\$d.interface", '--codegen-interface', "std\$d.codegen-interface" }
-        .\rattle.exe bodies --target x86_64-windows --library-crates $libraries --crate-name $n `
-            --output "lib\$n.rtb" @options "reference\lib\$n\src\lib.rt"
-    }
+    foreach ($n in $names) { Copy-Item "std\$n.rtb" "lib\$n.rtb" }
     .\rattle.exe build --unproved -O3 --whole-program --target x86_64-windows `
         --library-crates $libraries --crate-name app --output hello.exe `
         @built "app=hello.rt,$libraries"
@@ -130,7 +123,7 @@ Taken from the pages named in each row. The numbers are those of the day they we
 | Proofs | None for Windows. `--unproved` is required, and a step that makes or checks a proof refuses `--target x86_64-windows`, since nothing models Windows. A `rattle.exe` has no verdict. This is the roadmap's A2 level for a target: calls into the OS would be stated assumptions, and even that model is not written |
 | The compiler on Windows | A preview, built by cross-compiling. [A GitHub job](../../.github/workflows/windows-compiler.yml) builds it once a week and compares what it writes with what the Linux compiler writes. The checklist says `No` |
 | The standard library | Most system calls have no Windows body yet and answer `-38` (`ENOSYS`). Programs that reach one can fail to link and say which |
-| Programs | Of 441 test programs, 18 are not run on Windows (they say `#![targets("x86_64-linux")]`, or link C or Rust code, or need a signal). Of the 423 that run, 416 give the expected result and 7 are known to fail: raw socket options, `read_vectored` of a pipe, `dup2` onto descriptors 1 and 2, `TcpStream::try_clone`, `UnixStream::pair` and file attributes. Measured on `main` 54f640de4. [The list with each cause](../tests/windows/programs/README.md) |
+| Programs | Of 441 test programs, 18 are not run on Windows (they say `#![targets("x86_64-linux")]`, or link C or Rust code, or need a signal). Of the 423 that run, 416 give the expected result and 7 are known to fail: raw socket options, `read_vectored` of a pipe, `dup2` onto descriptors 1 and 2, `TcpStream::try_clone` (works since a5bc40985), `UnixStream::pair` and file attributes. Measured on `main` 54f640de4. [The list with each cause](../tests/windows/programs/README.md) |
 | Debugging | The code has no unwind data, so a Windows exception handler cannot walk its frames. A panic ends the process with `0xC000001D`, and a stack overflow or full heap with `0x80000003` |
 | Windows ARM64 | Not built. [#17](https://github.com/openrattleorg/rattle/issues/17) is folded into [#16](https://github.com/openrattleorg/rattle/issues/16) |
 | Self-rebuild | [`tests/windows/self-build`](../tests/windows/self-build/README.md) checks that the Windows compiler can rebuild itself, byte for byte. It is a test, not part of the steps above, and the same GitHub job runs it |

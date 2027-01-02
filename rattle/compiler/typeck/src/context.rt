@@ -68,6 +68,8 @@ pub struct Promoting {
     everywhere: Computing,
     /// Operators are tried in these borrows first, since another may be in dead code that fails to compute.
     blamed: Vec<Span>,
+    /// Whether the dialect's plain borrows are promoted even if nothing asks for it.
+    keeps_all: bool,
 }
 
 impl Promoting {
@@ -79,22 +81,43 @@ impl Promoting {
         Promoting {
             everywhere,
             blamed: Vec::new(),
+            keeps_all: true,
         }
+    }
+
+    /// What to try if a value can't be computed for want of a codegen interface.
+    pub fn only_needed(&self) -> Option<Self> {
+        if self.keeps_all {
+            Some(Promoting {
+                everywhere: self.everywhere,
+                blamed: self.blamed.clone(),
+                keeps_all: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Whether each plain borrowed constant of this function gets a static, as a raw pointer may lead to it.
+    pub(crate) fn keeps_all(&self) -> bool {
+        self.keeps_all
     }
 
     /// What to try once a function is refused for these borrows.
     pub fn more(&self, blamed: Vec<Span>) -> Option<Self> {
-        let everywhere = self.everywhere;
-        match everywhere {
-            Computing::Nothing => Some(Promoting::everywhere(Computing::Names)),
+        let (everywhere, blamed) = match self.everywhere {
+            Computing::Nothing => (Computing::Names, Vec::new()),
             Computing::Names if self.blamed.is_empty() && !blamed.is_empty() => {
-                Some(Promoting { everywhere, blamed })
+                (Computing::Names, blamed)
             }
-            Computing::Names | Computing::Elements => {
-                Some(Promoting::everywhere(Computing::Operators))
-            }
-            Computing::Operators => None,
-        }
+            Computing::Names | Computing::Elements => (Computing::Operators, Vec::new()),
+            Computing::Operators => return None,
+        };
+        Some(Promoting {
+            everywhere,
+            blamed,
+            keeps_all: self.keeps_all,
+        })
     }
 
     pub(crate) fn computing_at(&self, borrow: Span) -> Computing {

@@ -1,0 +1,233 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+use super::{attr, node, nodes, role_attr, text, with_role};
+use crate::command_palette::{CommandPalette, Group, Reply, Words};
+use crate::Key;
+use ui::a11y::{focus_order, Role};
+use ui::diff::Path;
+use ui::element::Element;
+
+const DIALOG: [usize; 1] = [1];
+const OPENER: [usize; 1] = [0];
+const SEARCH: [usize; 2] = [1, 2];
+const CLOSE: [usize; 2] = [1, 5];
+
+fn files() -> CommandPalette {
+    CommandPalette::new("commands", &[
+        Group { name: "Empty", commands: &[] },
+        Group { name: "Files", commands: &[("Open file", false), ("Open remote", true), ("Save file", false)] },
+        Group { name: "View", commands: &[("Open preview", false), ("Zoom in", false)] },
+    ])
+}
+
+fn count(number: usize) -> String {
+    format!("{number} results")
+}
+
+fn words() -> Words<'static> {
+    Words { title: "Command palette", search: "Find a command", placeholder: "Saisir une commande", close: "Fermer", matches: &count }
+}
+
+fn page(palette: &CommandPalette) -> Element {
+    node("div", &[], vec![
+        node("button", &[], vec![text("Commands")]),
+        palette.view(words()).unwrap(),
+        node("button", &[], vec![text("Outside")]),
+    ])
+}
+
+fn key(palette: &mut CommandPalette, path: &[usize], pressed: Key) -> Reply {
+    palette.key(&page(palette), &DIALOG.to_vec(), Some(&path.to_vec()), pressed)
+}
+
+fn open(palette: &mut CommandPalette) -> Path {
+    palette.open(&DIALOG.to_vec(), OPENER.to_vec())
+}
+
+fn active_id(page: &Element) -> Option<String> {
+    role_attr(page, Role::ComboBox, "aria-activedescendant")
+}
+
+fn assert_result_count(page: &Element, expected: &str) {
+    let statuses = with_role(page, Role::Status);
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(attr(page, &statuses[0].path, "aria-live").as_deref(), Some("polite"));
+    assert!(nodes(page).iter().any(|n| n.path.starts_with(&statuses[0].path) && n.name == expected));
+}
+
+#[test]
+fn the_dialog_starts_on_search_traps_tab_and_restores_its_opener() {
+    let mut palette = files();
+    let closed = page(&palette);
+    assert!(with_role(&closed, Role::Dialog).is_empty());
+    assert_eq!(focus_order(&closed), vec![OPENER.to_vec(), vec![2]]);
+    assert_eq!(key(&mut palette, &OPENER, Key::Tab), Reply::default());
+
+    assert_eq!(open(&mut palette), SEARCH);
+    let shown = page(&palette);
+    let dialog = &with_role(&shown, Role::Dialog)[0];
+    assert_eq!((dialog.path.as_slice(), dialog.name.as_str()), (&DIALOG[..], "Command palette"));
+    assert_eq!(attr(&shown, &dialog.path, "aria-modal").as_deref(), Some("true"));
+    assert_eq!(attr(&shown, &SEARCH.to_vec(), "placeholder").as_deref(), Some("Saisir une commande"));
+    let buttons = with_role(&shown, Role::Button);
+    let close = buttons.iter().find(|button| button.path.as_slice() == CLOSE).unwrap();
+    assert_eq!(close.name, "Fermer");
+    assert_eq!(focus_order(&shown), vec![OPENER.to_vec(), SEARCH.to_vec(), CLOSE.to_vec(), vec![2]]);
+
+    let tab = key(&mut palette, &SEARCH, Key::Tab);
+    assert_eq!(tab, Reply { handled: true, focus: Some(CLOSE.to_vec()), command: None });
+    assert_eq!(key(&mut palette, &CLOSE, Key::Tab).focus, Some(SEARCH.to_vec()));
+    assert_eq!(key(&mut palette, &SEARCH, Key::BackTab).focus, Some(CLOSE.to_vec()));
+    assert_eq!(key(&mut palette, &OPENER, Key::Tab).focus, Some(SEARCH.to_vec()));
+
+    assert_eq!(key(&mut palette, &CLOSE, Key::Enter), Reply::default(), "Enter belongs to the close button");
+    let close = key(&mut palette, &CLOSE, Key::Escape);
+    assert_eq!(close, Reply { handled: true, focus: Some(OPENER.to_vec()), command: None });
+    assert!(!palette.is_open());
+    assert!(with_role(&page(&palette), Role::Dialog).is_empty());
+    assert_eq!(palette.close(), None, "focus is returned once");
+}
+
+#[test]
+fn typing_filters_groups_and_arrows_skip_disabled_matches_then_enter_runs() {
+    let mut palette = files();
+    open(&mut palette);
+    assert_eq!(key(&mut palette, &SEARCH, Key::Enter),
+               Reply { handled: true, focus: None, command: None }, "opening is not consent to run a command");
+    palette.type_text("  PEN  ");
+    assert_eq!(active_id(&page(&palette)).as_deref(), Some("commands-search-option-0"),
+               "first enabled match becomes active after a nonempty edit");
+    let arrow = key(&mut palette, &SEARCH, Key::Down);
+    assert_eq!(arrow, Reply { handled: true, focus: None, command: None }, "the input keeps focus");
+    assert_eq!(active_id(&page(&palette)).as_deref(), Some("commands-search-option-3"), "Down skips the disabled match");
+    key(&mut palette, &SEARCH, Key::Down);
+    assert_eq!(active_id(&page(&palette)).as_deref(), Some("commands-search-option-0"), "Down wraps");
+    key(&mut palette, &SEARCH, Key::Up);
+    assert_eq!(active_id(&page(&palette)).as_deref(), Some("commands-search-option-3"), "Up wraps");
+    let chosen = key(&mut palette, &SEARCH, Key::Enter);
+    assert_eq!(chosen, Reply { handled: true, focus: Some(OPENER.to_vec()), command: Some(3) });
+    assert!(!palette.is_open());
+
+    open(&mut palette);
+    let fresh = page(&palette);
+    assert_eq!(role_attr(&fresh, Role::ComboBox, "value").as_deref(), Some(""));
+    assert_eq!(active_id(&fresh), None);
+    assert_result_count(&fresh, "5 results");
+    key(&mut palette, &SEARCH, Key::Up);
+    assert_eq!(key(&mut palette, &SEARCH, Key::Enter).command, Some(4), "Up from none finds the last command");
+}
+
+#[test]
+fn list_keys_on_the_dialog_return_focus_to_search() {
+    let mut palette = files();
+    open(&mut palette);
+    palette.type_text("open");
+    let search = Reply { handled: true, focus: Some(SEARCH.to_vec()), command: None };
+    let active = |palette: &CommandPalette| {
+        with_role(&page(palette), Role::Option).into_iter()
+            .find(|option| option.states.selected == Some(true))
+            .map(|option| option.name)
+    };
+
+    // Focus can fall on the dialog itself after a click outside its controls.
+    assert_eq!(key(&mut palette, &DIALOG, Key::Enter), search, "do not run the active command");
+    assert!(palette.is_open());
+    assert_eq!(active(&palette).as_deref(), Some("Open file"));
+
+    assert_eq!(key(&mut palette, &DIALOG, Key::Down), search);
+    assert_eq!(active(&palette).as_deref(), Some("Open preview"));
+    assert_eq!(key(&mut palette, &DIALOG, Key::Up), search);
+    assert_eq!(active(&palette).as_deref(), Some("Open file"));
+}
+
+#[test]
+fn the_view_names_the_box_links_groups_and_announces_the_count() {
+    let mut palette = files();
+    open(&mut palette);
+    let all = page(&palette);
+    let combo = &with_role(&all, Role::ComboBox)[0];
+    assert_eq!((combo.name.as_str(), combo.states.expanded), ("Find a command", Some(true)));
+    assert_eq!(attr(&all, &combo.path, "aria-autocomplete").as_deref(), Some("list"));
+    let list = &with_role(&all, Role::ListBox)[0];
+    assert_eq!(list.name, "Find a command");
+    let list_id = attr(&all, &list.path, "id").expect("the list has an ID");
+    assert!(!list_id.is_empty());
+    assert_eq!(attr(&all, &combo.path, "aria-controls").as_deref(), Some(list_id.as_str()));
+    assert_eq!(list.children.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Files", "View"]);
+    assert!(list.children.iter().all(|g| g.role == Role::Group));
+    assert_result_count(&all, "5 results");
+
+    palette.type_text("open");
+    let filtered = page(&palette);
+    let options = with_role(&filtered, Role::Option);
+    let names: Vec<_> = options.iter().map(|o| (o.name.as_str(), o.states.disabled, o.states.selected)).collect();
+    assert_eq!(names, [("Open file", false, Some(true)), ("Open remote", true, Some(false)),
+                      ("Open preview", false, Some(false))]);
+    assert_eq!(active_id(&filtered), attr(&filtered, &options[0].path, "id"));
+    assert_eq!(attr(&filtered, &options[2].path, "data-command").as_deref(), Some("3"));
+    assert_result_count(&filtered, "3 results");
+
+    palette.type_text("zoom");
+    let only_view = page(&palette);
+    let list = &with_role(&only_view, Role::ListBox)[0];
+    assert_eq!(list.children.len(), 1, "an empty group disappears from the list");
+    assert_eq!(list.children[0].name, "View");
+    assert_result_count(&only_view, "1 results");
+}
+
+#[test]
+fn no_results_or_only_disabled_results_cannot_run_a_command() {
+    let mut palette = files();
+    open(&mut palette);
+    palette.type_text("remote");
+    let disabled = page(&palette);
+    assert_eq!(with_role(&disabled, Role::ComboBox)[0].states.expanded, Some(true));
+    assert_eq!(active_id(&disabled), None);
+    key(&mut palette, &SEARCH, Key::Down);
+    assert_eq!(key(&mut palette, &SEARCH, Key::Enter).command, None);
+    assert!(palette.is_open());
+
+    palette.type_text("missing");
+    let empty = page(&palette);
+    assert_result_count(&empty, "0 results");
+    assert_eq!(with_role(&empty, Role::ComboBox)[0].states.expanded, Some(false));
+    assert!(with_role(&empty, Role::ListBox).is_empty());
+    assert_eq!(active_id(&empty), None);
+    for arrow in [Key::Up, Key::Down] {
+        assert!(key(&mut palette, &SEARCH, arrow).handled);
+    }
+    assert!(key(&mut palette, &SEARCH, Key::Enter).handled);
+    assert!(palette.is_open());
+    assert_eq!(key(&mut palette, &SEARCH, Key::Escape).focus, Some(OPENER.to_vec()));
+}
+
+#[test]
+fn clicks_refuse_hidden_disabled_and_closed_commands() {
+    let mut palette = files();
+    assert_eq!(palette.click(0), Reply::default());
+    open(&mut palette);
+    palette.type_text("open");
+    for index in [1, 2, 8] {
+        assert_eq!(palette.click(index), Reply::default(), "unused or unavailable command {index}");
+    }
+    assert_eq!(palette.click(3), Reply { handled: true, focus: Some(OPENER.to_vec()), command: Some(3) });
+    assert_eq!(palette.click(3), Reply::default(), "a late click cannot run the command again");
+}
+
+#[test]
+fn editing_keys_do_not_move_selection_and_reopening_preserves_the_original_opener() {
+    let mut palette = files();
+    palette.type_text("ignored");
+    open(&mut palette);
+    palette.type_text("file");
+    let before = page(&palette);
+    for pressed in [Key::Left, Key::Right, Key::Home, Key::End, Key::Space, Key::Char('x'), Key::Backspace] {
+        assert_eq!(key(&mut palette, &SEARCH, pressed), Reply::default(), "{pressed:?} is for the input");
+    }
+    assert_eq!(key(&mut palette, &CLOSE, Key::Down), Reply::default());
+    assert_eq!(palette.open(&DIALOG.to_vec(), vec![2]), SEARCH);
+    assert_eq!(page(&palette), before);
+    assert_eq!(palette.close(), Some(OPENER.to_vec()));
+}

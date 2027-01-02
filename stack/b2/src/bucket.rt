@@ -1,0 +1,206 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The files of one bucket.
+
+use crate::account::{named, Account, Key};
+use crate::upload::Places;
+use crate::{json, text, texts, Error};
+use ::json::Value;
+use client::request::Request;
+use client::Options;
+use crypto::sha1::sha1;
+
+const SERVICE: &str = "https://api.backblazeb2.com";
+
+/// The most files that one `list` asks for. The service counts each thousand as a request of its own.
+const PAGE: f64 = 1000.0;
+
+/// What the service says of one version of a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub name: String,
+    /// Of this version. Another upload under the same name makes another version beside it.
+    pub id: String,
+    /// In bytes.
+    pub size: u64,
+    pub content_type: String,
+    /// 40 digits, or `None` for a file that was uploaded in parts: the service has no checksum of those.
+    pub sha1: Option<String>,
+    /// Milliseconds since 1970.
+    pub uploaded: u64,
+}
+
+/// A file's data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Object {
+    pub data: Vec<u8>,
+    pub content_type: String,
+    /// Of the version that this is.
+    pub id: String,
+    /// Whether `data` was compared with a checksum. A file that was uploaded in parts has none.
+    pub checked: bool,
+}
+
+/// Some files, by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    pub files: Vec<File>,
+    /// Give it to `list` for the next files. `None` after the last.
+    pub next: Option<String>,
+}
+
+/// One bucket, for an application key.
+pub struct Bucket {
+    name: String,
+    account: Account,
+    places: Places,
+    options: Options,
+}
+
+impl Bucket {
+    /// `options.tls` has to name the certificates to trust, and `options.max_body` is the largest file, to read or to
+    /// write. Nothing is sent yet: the first call signs in.
+    pub fn new(name: &str, key: Key, options: Options) -> Result<Bucket, Error> {
+        Bucket::at(SERVICE, name, key, options)
+    }
+
+    /// The same at another address: a test server on this machine. A plain `http` address of another machine is
+    /// refused, since the key would cross the network for all to read.
+    pub fn at(address: &str, name: &str, key: Key, options: Options) -> Result<Bucket, Error> {
+        let known = |b: u8| b.is_ascii_alphanumeric() || b"-.".contains(&b);
+        let dots = name.starts_with('.') || name.ends_with('.') || name.contains("..");
+        if !(1..=100).contains(&name.len()) || !name.bytes().all(known) || dots {
+            return Err(Error::BadName("not the name of a bucket"));
+        }
+        let account = Account::new(address, key, name, options.clone())?;
+        Ok(Bucket { name: name.to_string(), account, places: Places::new(), options })
+    }
+
+    /// Uploads the file. If there is one of this name, this is its new version, and the old ones stay until they are
+    /// deleted or the bucket's own rules delete them.
+    ///
+    /// The SHA-1 of `data` goes along, for the service to refuse data that arrives changed. Whether it did is not taken
+    /// on trust: `Damaged` if its answer names another size or checksum.
+    ///
+    /// An upload whose connection broke is sent again. If only the answer was lost, the bucket then has two equal
+    /// versions.
+    pub fn put(&self, file: &str, data: &[u8], content_type: &str) -> Result<File, Error> {
+        if data.len() > self.options.max_body {
+            return Err(Error::TooLarge);
+        }
+        let name = encoded_name(file)?;
+        let sum = hex(&sha1(data));
+        let response = self.places.send(&self.account, &|url| {
+            let request = Request::new("POST", url)?.header("X-Bz-File-Name", &name)?.header("Content-Type", content_type)?;
+            Ok(request.header("X-Bz-Content-Sha1", &sum)?.body(data))
+        })?;
+        let written = json(&response.body).as_ref().and_then(read_file).ok_or(Error::Unreadable)?;
+        let same = written.sha1.as_ref() == Some(&sum) && written.size == data.len() as u64 && written.name == file;
+        if same { Ok(written) } else { Err(Error::Damaged) }
+    }
+
+    /// The data of the file's newest version.
+    pub fn get(&self, file: &str) -> Result<Object, Error> {
+        let name = encoded_name(file)?;
+        let response = self.account.send(&self.options, &|session| {
+            named(Request::new("GET", &format!("{}/file/{}/{name}", session.download, self.name))?)
+        })?;
+        let field = |name: &str| response.header(name).unwrap_or("").to_string();
+        let sum = response.header("X-Bz-Content-Sha1").and_then(checksum);
+        if sum.as_ref().is_some_and(|sum| *sum != hex(&sha1(&response.body))) {
+            return Err(Error::Damaged);
+        }
+        let (content_type, id) = (field("Content-Type"), field("X-Bz-File-Id"));
+        // Without it this version cannot be deleted, and the service sends it with every file.
+        if id.is_empty() {
+            return Err(Error::Unreadable);
+        }
+        Ok(Object { content_type, id, checked: sum.is_some(), data: response.body })
+    }
+
+    /// Files whose names start with `prefix`, in the order of their names, at most a thousand, each with its newest
+    /// version. `from` is `None` at first, and then the `next` of the page before.
+    pub fn list(&self, prefix: &str, from: Option<&str>) -> Result<Page, Error> {
+        let answer = self.account.call("b2_list_file_names", &|session| {
+            let mut fields = texts(&[("bucketId", &session.bucket_id), ("prefix", prefix)]);
+            fields.push(("maxFileCount".to_string(), Value::Number(PAGE)));
+            fields.extend(from.map(|from| ("startFileName".to_string(), Value::String(from.to_string()))));
+            fields
+        })?;
+        let Some(Value::Array(files)) = answer.get("files") else { return Err(Error::Unreadable) };
+        // An entry that does not say what it is could be a file that the list would lack.
+        if files.iter().any(|file| text(file, "action").is_none()) {
+            return Err(Error::Unreadable);
+        }
+        let uploaded = files.iter().filter(|file| text(file, "action") == Some("upload"));
+        let files = uploaded.map(read_file).collect::<Option<Vec<File>>>().ok_or(Error::Unreadable)?;
+        let next = match answer.get("nextFileName") {
+            Some(Value::String(next)) => Some(next.clone()),
+            Some(Value::Null) => None,
+            _ => return Err(Error::Unreadable),
+        };
+        Ok(Page { files, next })
+    }
+
+    /// Deletes one version of a file, for ever. `id` is the one of `File` or `Object`. If the file has an older version, that
+    /// is the newest then, and `get` finds it.
+    pub fn delete(&self, file: &str, id: &str) -> Result<(), Error> {
+        encoded_name(file)?;
+        self.account.call("b2_delete_file_version", &|_| texts(&[("fileName", file), ("fileId", id)])).map(|_| ())
+    }
+}
+
+/// The name as the end of a path or as the value of a field. A `/` stays, since names have them.
+fn encoded_name(file: &str) -> Result<String, Error> {
+    if !(1..=1024).contains(&file.len()) || file.bytes().any(|b| b < 32 || b == 127) {
+        return Err(Error::BadName("a file's name has 1 to 1024 bytes and no control character"));
+    }
+    // Whoever reads the path on its way may take these for steps, and would then ask for another file or call.
+    if file.split('/').any(|part| part == "." || part == "..") {
+        return Err(Error::BadName("no part of a file's name is . or .."));
+    }
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.~/".contains(&b);
+    Ok(file.bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect())
+}
+
+/// What the service says of a file. `None` if a field is missing or is not what it should be.
+fn read_file(answer: &Value) -> Option<File> {
+    Some(File {
+        name: text(answer, "fileName")?.to_string(),
+        id: text(answer, "fileId")?.to_string(),
+        size: number(answer.get("contentLength")?)?,
+        content_type: text(answer, "contentType").unwrap_or("").to_string(),
+        sha1: match answer.get("contentSha1") {
+            None | Some(Value::Null) => None,
+            Some(field) => match checksum(field.as_str()?) {
+                Some(sum) if sum.len() != 40 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) => return None,
+                sum => sum,
+            },
+        },
+        uploaded: number(answer.get("uploadTimestamp")?)?,
+    })
+}
+
+/// The SHA-1 that the service names, if it has one.
+fn checksum(field: &str) -> Option<String> {
+    // Said of a sum that the sender gave and that the service did not compare. It is the data's all the same.
+    let sum = field.strip_prefix("unverified:").unwrap_or(field);
+    if sum == "none" { None } else { Some(sum.to_ascii_lowercase()) }
+}
+
+/// A whole number. The service documents these as numbers and shows some as texts.
+fn number(value: &Value) -> Option<u64> {
+    match value {
+        Value::String(digits) => digits.parse().ok(),
+        Value::Number(n) if (0.0..=::json::wire::EXACT as f64).contains(n) && n.fract() == 0.0 => Some(*n as u64),
+        _ => None,
+    }
+}
+
+/// The bytes in small hexadecimal letters.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}

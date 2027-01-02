@@ -6,9 +6,14 @@
 //!
 //! A commit writes the new file next to the old one, flushes it to the
 //! disk, and renames it over the old one, so after a crash the file is the
-//! old one or the new one, never a mix. Outside BEGIN each statement that
-//! changes something commits on its own; inside, COMMIT writes them all
-//! at once and ROLLBACK (or dropping the `Database`) forgets them.
+//! old one or the new one, never a mix. When `execute` returns `Ok` the change
+//! is durable; on Windows, which can't flush a folder, a power cut may still
+//! bring back the file from before it. An error that says that the change may
+//! not be durable came after the rename: the file has the change, this
+//! `Database` has it too, and the transaction is over, so ROLLBACK can't
+//! take it back. Outside BEGIN each statement that changes something commits
+//! on its own; inside, COMMIT writes them all at once and ROLLBACK (or
+//! dropping the `Database`) forgets them.
 //!
 //! One process at a time: two that open the same file each keep their own
 //! copy, and the last commit wins.
@@ -83,11 +88,10 @@ impl Database {
             Statement::Commit => {
                 let working = self.working.take().ok_or("no transaction is open")?;
                 if working != self.tables {
-                    if let Err(e) = self.save(&working) {
-                        self.working = Some(working);
+                    if let Err((e, not_saved)) = self.save(working) {
+                        self.working = not_saved;
                         return Err(e);
                     }
-                    self.tables = working;
                 }
                 Ok(Output::default())
             }
@@ -106,15 +110,36 @@ impl Database {
                 let mut next = self.tables.clone();
                 let output = engine::run(&mut next, &statement, params)?;
                 if next != self.tables {
-                    self.save(&next)?;
-                    self.tables = next;
+                    self.save(next).map_err(|(e, _)| e)?;
                 }
                 Ok(output)
             }
         }
     }
 
-    fn save(&self, tables: &Tables) -> Result<(), String> {
+    /// Makes `tables` the database, in the file and in here. An error comes with the tables if the file doesn't have
+    /// them. Without them it came after the rename: the file has the change, so this `Database` has it as well.
+    fn save(&mut self, tables: Tables) -> Result<(), (String, Option<Tables>)> {
+        match self.write(&tables) {
+            Ok(folder) => self.take_written(tables, folder.map_or(Ok(()), |folder| folder.sync_all())),
+            Err(e) => Err((e, Some(tables))),
+        }
+    }
+
+    /// The file has `tables` now, and `flushed` says whether its folder could be flushed.
+    pub(crate) fn take_written(&mut self, tables: Tables, flushed: std::io::Result<()>) -> Result<(), (String, Option<Tables>)> {
+        self.tables = tables;
+        flushed.map_err(|e| (format!("{}: {e} (the change is in the file, but may not be durable)", self.path.display()), None))
+    }
+
+    /// Writes the tables to the file. An error leaves the old file. `Ok` is the
+    /// file's folder: once that is flushed, the change is there after any later
+    /// crash, as far as the disk keeps what it has flushed. Until then a crash
+    /// leaves the new file or the old one, whole.
+    ///
+    /// Windows has no flush of a folder, so there is none in `Ok`. The new file
+    /// is flushed and in place, and a power cut may still bring the old one back.
+    fn write(&self, tables: &Tables) -> Result<Option<fs::File>, String> {
         let shown = |e: std::io::Error| format!("{}: {e}", self.path.display());
         let mut partial = self.path.clone().into_os_string();
         partial.push(".partial");
@@ -137,7 +162,7 @@ impl Database {
         // cannot prove ownership against hash collisions or a sibling database
         // literally opened under that name.
         const MAX_TRIES: usize = 64;
-        let folder = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let folder = folder_of(&self.path);
         let me = std::process::id();
         let tag = stage_tag(&self.path);
         let prefix = format!(".rattle.{tag:08x}.");
@@ -165,23 +190,23 @@ impl Database {
             }
         };
         let encoded = file::encode(tables);
-        let result = (|| -> std::io::Result<()> {
+        let result = (|| -> std::io::Result<Option<fs::File>> {
             out.write_all(&encoded)?;
             out.sync_all()?;
             drop(out);
-            fs::rename(&stage, &self.path)
+            // Before the rename, so that a folder which can't be opened leaves the old file. Windows can't open one.
+            let folder = if std::env::consts::OS == "windows" { None } else { Some(fs::File::open(folder)?) };
+            fs::rename(&stage, &self.path)?;
+            Ok(folder)
         })();
-        if let Err(e) = result {
+        result.map_err(|e| {
             let _ = fs::remove_file(&stage);
-            return Err(shown(e));
-        }
-        // Make the rename itself last; a folder can't be opened to flush on
-        // every system, and the data is already on the disk.
-        if let Some(folder) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Ok(dir) = fs::File::open(folder) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok(())
+            shown(e)
+        })
     }
+}
+
+/// The folder that holds `path`.
+pub(crate) fn folder_of(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }

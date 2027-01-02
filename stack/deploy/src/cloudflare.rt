@@ -1,0 +1,92 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! Cloudflare Containers: the `wrangler.json` of the app and the `index.js` beside it.
+//!
+//! Owns: those two texts. A container there has no address of its own: a Durable Object holds it, and a Worker
+//! sends each request to one of them. Never absorbs: an app that is itself a Worker.
+
+use crate::{App, DeployError};
+
+/// The named sizes that Cloudflare has, each with its memory in MiB, the smallest first.
+const SIZES: [(&str, u32); 6] = [
+    ("lite", 256),
+    ("basic", 1024),
+    ("standard-1", 4096),
+    ("standard-2", 6144),
+    ("standard-3", 8192),
+    ("standard-4", 12288),
+];
+
+/// Whether `image` is one that a Durable Object can start: in Cloudflare's own registry, as
+/// `registry.cloudflare.com/ACCOUNT/NAME@sha256:` and the 64 hex digits of its digest. A tag is refused there.
+fn can_start(image: &str) -> bool {
+    let Some((path, digest)) = image.strip_prefix("registry.cloudflare.com/").and_then(|rest| rest.split_once("@sha256:"))
+    else {
+        return false;
+    };
+    let inner = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let part = |part: &str| {
+        let bytes = part.as_bytes();
+        bytes.first().is_some_and(|b| inner(*b))
+            && bytes.last().is_some_and(|b| inner(*b))
+            && bytes.iter().all(|b| inner(*b) || b"._-".contains(b))
+    };
+    path.contains('/')
+        && path.split('/').all(part)
+        && digest.len() == 64
+        && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The name of the smallest size that has the memory of `app`, once `app` is something that can run there.
+fn size(app: &App) -> Result<&'static str, DeployError> {
+    if !can_start(&app.image) {
+        return Err(DeployError::BadImage(app.image.clone()));
+    }
+    if app.min != 0 {
+        return Err(DeployError::BadNumber("instances"));
+    }
+    SIZES.iter().find(|size| size.1 >= app.memory_mb).map(|size| size.0).ok_or(DeployError::BadNumber("memory"))
+}
+
+/// `wrangler.json` for `app`: the Worker, its Durable Object and the image that this one starts.
+///
+/// Refused when the image isn't in Cloudflare's registry with its digest, when the app asks for more than 12 GB,
+/// and when `min` isn't 0: no container runs there before a request comes.
+pub fn wrangler_json(app: &App) -> Result<String, DeployError> {
+    size(app)?;
+    Ok(format!(
+        r#"{{
+  "name": "{name}",
+  "main": "index.js",
+  "compatibility_date": "2026-12-01",
+  "containers": [
+    {{
+      "class_name": "App",
+      "scheduling_policy": "durable_object",
+      "images": {{"app": {{"image": "{image}"}}}}
+    }}
+  ],
+  "durable_objects": {{"bindings": [{{"name": "APP", "class_name": "App"}}]}},
+  "migrations": [{{"tag": "v1", "new_sqlite_classes": ["App"]}}]
+}}
+"#,
+        name = app.name,
+        image = app.image,
+    ))
+}
+
+/// `index.js` for `app`: the Worker that sends a request to one of `max` containers, chosen at random, and starts
+/// it in the smallest size that has the memory when it doesn't run. A request waits until the health path answers
+/// 200. Refused as `wrangler_json` is.
+pub fn worker_js(app: &App) -> Result<String, DeployError> {
+    Ok(format!(
+        "const PORT = {port};\nconst HEALTH = \"{health}\";\nconst INSTANCES = {max};\nconst SIZE = \"{size}\";\n\n{rest}",
+        port = app.port,
+        health = app.health,
+        max = app.max,
+        size = size(app)?,
+        rest = include_str!("cloudflare.js"),
+    ))
+}

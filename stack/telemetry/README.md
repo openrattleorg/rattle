@@ -2,7 +2,8 @@
 
 Sends an app's logs, request spans and metrics to a collector or to a cloud's
 monitoring, with the OpenTelemetry protocol: OTLP over HTTP, in its JSON form
-([#1428](https://github.com/openrattleorg/rattle/issues/1428)).
+([#1428](https://github.com/openrattleorg/rattle/issues/1428)). It was written by version
+1.12.0 of the [OTLP specification](https://opentelemetry.io/docs/specs/otlp/).
 
 ## Read this first
 
@@ -42,9 +43,18 @@ Tested in `src/tests.rt`:
   What does not fit, or does not arrive, is counted in
   `telemetry_dropped_total`, by `kind`, which `/metrics` shows too.
 - A request that fails for now (no answer, or 408, 429, 502, 503 or 504) is
-  tried five times, with a wait that doubles from one second or the one that
-  the service asks for, at most 30 seconds. Any other refusal is final.
-  Metrics are tried once, since the next report has the same counts.
+  tried five times, with a wait that doubles from one second to at most 30,
+  less a random part of up to a half. Any other refusal is final, and so is an
+  answer of more than 4 MiB. Metrics are tried once, since the next report has
+  the same counts.
+- **If the service asks for a time** (`Retry-After`, in seconds or as a date),
+  nothing of any kind is sent before it, for at most an hour. Lines wait in the
+  queue meanwhile. Only `shutdown` does not wait: what was never tried goes
+  out once, and a further try that waits is given up.
+- A request ends after `Settings::timeout`, ten seconds if you set nothing.
+- What the service took only in part is counted by the number it gives, and is
+  not sent again. Its text is not shown anywhere.
+- Nothing that `sign` returns is printed, also when it cannot be sent.
 - Data leaves this machine over https only.
 
 ## Limits

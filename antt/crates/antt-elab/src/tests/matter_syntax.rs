@@ -238,11 +238,11 @@ const ROWS: &[(&str, &str)] = &[
     ),
     (
         "t : Type 1\nt = (Type 0 }\n",
-        r#"{"closer":{"form":"right-parenthesis"},"code":"group-closed-by-another-closer","found":{"form":"right-brace"}}"#,
+        r#"{"closer":{"form":"right-parenthesis"},"code":"group-closed-by-another-closer","found":{"form":"right-brace"},"opened_at":"(","opener":{"form":"left-parenthesis"}}"#,
     ),
     (
         "t : Type 1\nt = {! f {x !} !}\n",
-        r#"{"closer":{"form":"right-brace"},"code":"group-closed-by-another-closer","found":{"form":"hole-close"}}"#,
+        r#"{"closer":{"form":"right-brace"},"code":"group-closed-by-another-closer","found":{"form":"hole-close"},"opened_at":"{","opener":{"form":"left-brace"}}"#,
     ),
     (
         "t : Type 1\nt = (\n",
@@ -691,8 +691,8 @@ const SAYS: &[&str] = &[
     "a field declares no level parameters of its own: it takes the record's (`record R {ℓ} … where`), so its line is `f : T`",
     "tab character (U+0009): write spaces",
     "tab character (U+0009): write spaces",
-    "expected `)` here, found `}`",
-    "expected `}` here, found `!}` (`!}` closes a hole `{! !}`; put a space between a name ending in `!` and `}`)",
+    "expected `)` to close the `(` at 2:5, found `}`",
+    "expected `}` to close the `{` at 2:10, found `!}` (`!}` closes a hole `{! !}`; put a space between a name ending in `!` and `}`)",
     "the `(` at 2:5 is never closed (reached end of file)",
     "expected `)` to close the `(` at 2:5, found `in`; this `in` belongs to no `let` and no `unfold`",
     "a dot with a brace right after it, `f.{x, y}`, cannot stand here; if the dot ends a binder, put a space after it: `x. {…}`",

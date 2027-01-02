@@ -7,10 +7,11 @@ use ui::{element::{Element, Node}, utility};
 use ui_native::{Page, Px, Sheet, layout};
 use ui_primitives::{
     avatar::Avatar, badge::Badge, breadcrumb::Breadcrumb, loading::{Skeleton, Spinner},
-    pagination::Pagination, progress::Progress, separator::{Orientation, Separator}, tabs::Tabs,
+    pagination::{Pagination, Words}, progress::Progress, separator::{Orientation, Separator}, tabs::Tabs,
 };
 
 fn main() {
+    let words = Words { previous: "Previous", next: "Next", page: &|page| format!("Page {page}") };
     let views = [
         ("spinner", Spinner::new().view("Loading"), true),
         ("skeleton", Skeleton::new(3).view("Loading"), true),
@@ -20,26 +21,31 @@ fn main() {
         ("badge", Badge::new(7).view(), false),
         ("avatar", Avatar::new("/photo.png", "Alex").view(), false),
         ("breadcrumb", Breadcrumb::new(&[("Home", Some("/")), ("Account", None)]).view("Location"), false),
-        ("pagination", Pagination::new(9, 4).view("Pages"), false),
+        ("pagination", Pagination::new(9, 4).view("Pages", &words), false),
         ("tabs", Tabs::new("account", &[("Profile", false)]).view("Account", vec![Element::text("Profile")]), false),
     ];
     let total = views.len();
-    let mut accepted = 0;
-    for (name, view, expected) in views {
-        let page = Element::node(Node::new("main").unwrap().attr("class", "block p-1 md:p-2 bg-blue focus:bg-red")
-            .unwrap().child(view.unwrap()).unwrap());
-        let sheet = Sheet::parse(&utility::sheet(&page)).unwrap();
-        let result = layout(&Page::new(&page, Px::whole(768), Px::whole(600)).sheet(&sheet));
-        assert_eq!(result.is_ok(), expected, "{name}: {result:?}");
-        match result {
-            Ok(boxes) => {
-                let root = boxes.find(&[]).unwrap();
-                assert_eq!(boxes.content_box(root).x, Px::whole(8), "{name}");
-                accepted += 1;
-                println!("{name}: accepted");
+    for (mode, classes) in [
+        ("block", "block p-1 md:p-2 bg-blue focus:bg-red"),
+        ("flex", "flex gap-2 items-start p-1 md:p-2 bg-blue focus:bg-red"),
+    ] {
+        let mut accepted = 0;
+        for (name, view, expected) in &views {
+            let page = Element::node(Node::new("main").unwrap().attr("class", classes)
+                .unwrap().child(view.as_ref().unwrap().clone()).unwrap());
+            let sheet = Sheet::parse(&utility::sheet(&page)).unwrap();
+            let result = layout(&Page::new(&page, Px::whole(768), Px::whole(600)).sheet(&sheet));
+            assert_eq!(result.is_ok(), *expected, "{mode} {name}: {result:?}");
+            match result {
+                Ok(boxes) => {
+                    let root = boxes.find(&[]).unwrap();
+                    assert_eq!(boxes.content_box(root).x, Px::whole(8), "{mode} {name}");
+                    accepted += 1;
+                    println!("{mode} {name}: accepted");
+                }
+                Err(error) => println!("{mode} {name}: {:?}", error.diagnostics()[0].kind),
             }
-            Err(error) => println!("{name}: {:?}", error.diagnostics()[0].kind),
         }
+        println!("{accepted} of {total} ui-primitives views accepted with a {mode} wrapper");
     }
-    println!("{accepted} of {total} ui-primitives views accepted");
 }

@@ -11,9 +11,10 @@ lists each crate's dependencies).
 
 So a pull request runs the controls of the changed crates and every crate that
 depends on them, on one runner for every PER_PART of them (at least one).
-Nearly every such change also adds its own controls to controls.py. When that
-file or test.sh differs from BASE only in its rows, the crates of those rows
-join in (controls.py: that crate; test.sh: that crate and its dependents). Any
+Nearly every such change also adds its own controls, to controls.py or to
+stack/NAME/controls.txt, and then crate NAME joins in. When controls.py or test.sh differs from BASE only in its rows, the crates of those rows
+join in (controls.py: that crate; test.sh: that crate and its dependents). The
+same goes for rattle.sh when only the names in its HOST_IMAGE differ. Any
 other change to a shared file in stack/ runs everything. A push to main is
 judged the same way, by what main changed since its last green run; after a red
 run, and in the whole run that main-whole.yml asks for once a day, every control
@@ -52,6 +53,8 @@ RUNS_ALL = {".github/workflows/antt.yml", ".github/scripts/stack_scope.py", ".gi
             ".github/scripts/rattle_compiler.py", ".github/rattle-compiler.json", ".github/scripts/subjects.py"}
 # The program that runs each test (rattle.sh): what another one said of a planted bug is no proof either.
 HARNESS = "rattle/bazel/harness/"
+# Inputs outside stack/ used by a crate. Keep antt.yml's stack filter in step.
+EXTERNAL_INPUTS = {"ptx-model/emitted/matmul.ptx": "gpu", "ptx-model/emitted/reductions.ptx": "gpu"}
 # In stack/, but no crate builds or reads them, so no control can notice them.
 # `stack/db-proofs/` is a standalone Bazel crate checked by `crypto-proofs.yml`.
 NO_CONTROL = ("stack/cargo-rattle/", "stack/db-proofs/", "stack/README.md")
@@ -60,19 +63,27 @@ OPENS_BROWSER = re.compile(r"^from chrome import|^import chrome\b|\bbrowser\(\)"
 BROWSER = "browser-wasm32"
 # Folders with a browser test and no crate.
 NO_CRATE = {"playground"}
+# The controls that a crate keeps beside its code.
+OWN_LIST = re.compile(r"stack/([^/]+)/controls\.txt")
 CRATES_BLOCK = re.compile(r"^CRATES=\(\n(.*?)^\)", re.M | re.S)
+# The names of the crates whose programs rattle.sh links with a host image.
+HOST_IMAGE = re.compile(r'^HOST_IMAGE="([\w ]*)"$', re.M)
+
+
+def crate_rows(test_sh):
+    """[(folder, name, names it depends on)] from test.sh's CRATES."""
+    return re.findall(r'^\s*"([\w-]+):(\w+):([\w,]*)"', CRATES_BLOCK.search(test_sh)[1], re.M)
 
 
 def crates(test_sh):
     """{folder: {folders it depends on}} from test.sh's CRATES."""
-    block = CRATES_BLOCK.search(test_sh)[1]
-    rows = re.findall(r'^\s*"([\w-]+):(\w+):([\w,]*)"', block, re.M)
+    rows = crate_rows(test_sh)
     folder_of = {name: folder for folder, name, _ in rows}
     return {folder: {folder_of[d] for d in deps.split(",") if d} for folder, _, deps in rows}
 
 
 def counts(controls):
-    """{crate folder: number of controls} from controls.py's CONTROLS rows."""
+    """{crate folder: number of controls} from the rows of controls.py and of the lists beside the crates."""
     out = {}
     for control in controls:
         out[control[0]] = out.get(control[0], 0) + 1
@@ -124,6 +135,16 @@ def changed_crates(old, new):
     return {row[1] for row in rows} if all(rows) else None
 
 
+def changed_images(old, new, test_sh):
+    """The crates that only one of two texts of rattle.sh links with a host image; None when anything else differs."""
+    lists = [HOST_IMAGE.findall(text) for text in (old, new)]
+    if [len(found) for found in lists] != [1, 1] or HOST_IMAGE.sub("HOST_IMAGE", old) != HOST_IMAGE.sub("HOST_IMAGE", new):
+        return None
+    folder_of = {name: folder for folder, name, _ in crate_rows(test_sh)}
+    before, after = (set(found[0].split()) for found in lists)
+    return {folder_of[name] for name in before ^ after} if before | after <= set(folder_of) else None
+
+
 def text_at(commit, name):
     return subprocess.run(["git", "show", f"{commit}:{name}"], cwd=ROOT, capture_output=True, check=True).stdout.decode("utf-8")
 
@@ -131,13 +152,19 @@ def text_at(commit, name):
 def compare(base, files, new=None):
     """What the shared files changed from the commit `base` to `new` (the files here when None):
     {file: crates, or None for everything}."""
+    def now(name):
+        return text_at(new, name) if new else (ROOT / name).read_text(encoding="utf-8")
+
+    def images(old, text):
+        return changed_images(old, text, now("stack/test.sh"))
+
     out = {}
-    for name, differ in (("stack/controls.py", changed_controls), ("stack/test.sh", changed_crates)):
+    for name, differ in (("stack/controls.py", changed_controls), ("stack/test.sh", changed_crates),
+                         ("stack/rattle.sh", images)):
         if name not in files:
             continue
         try:
-            now = text_at(new, name) if new else (ROOT / name).read_text(encoding="utf-8")
-            out[name] = differ(text_at(base, name), now)
+            out[name] = differ(text_at(base, name), now(name))
         except Exception as e:  # a text that cannot be read or compared: run everything
             print(f"stack_scope.py: {name} cannot be compared with {base}: {e}", file=sys.stderr)
             out[name] = None
@@ -152,11 +179,18 @@ def scope(files, graph, shared=None):
     for f in files:
         if f in RUNS_ALL or f.startswith(HARNESS):
             return None
+        if f in EXTERNAL_INPUTS:
+            changed.add(EXTERNAL_INPUTS[f])
+            continue
         if not f.startswith("stack/") or f.startswith(NO_CONTROL):
             continue
         if shared.get(f) is not None:
             # A control runs in its own crate alone; a crate's row also decides what is built on it.
             (own if f == "stack/controls.py" else changed).update(shared[f])
+            continue
+        beside = OWN_LIST.fullmatch(f)
+        if beside and beside[1] in graph:
+            own.add(beside[1])
             continue
         parts = f.split("/")
         if len(parts) < 3 or parts[1] not in graph and parts[1] not in NO_CRATE:
@@ -235,8 +269,8 @@ def browser_waits(rows):
 
 
 def browser_plan(files, graph, tests, everything=False, shared=None):
-    """The browser tests that a change can break. No test reads controls.py."""
-    reach = None if everything else scope([f for f in files if f != "stack/controls.py"], graph, shared)
+    """The browser tests that a change can break. No test reads a list of controls."""
+    reach = None if everything else scope([f for f in files if f != "stack/controls.py" and not OWN_LIST.fullmatch(f)], graph, shared)
     return [name for name, uses in tests.items() if reach is None or uses & reach]
 
 

@@ -13,6 +13,21 @@
 //!
 //! Every argument is evaluated before any is shown. Where nothing could tell, each is written at its hole,
 //! which is less to check and compile.
+//!
+//! The value of `format_args!` can be kept by a `let`. So that its temporaries are kept too, as in Rust, it is
+//! written with nothing around an argument but constructors, wherever these can evaluate all in order:
+//!
+//! ```text
+//! fmt::Arguments {
+//!     pieces: fmt::Hole {
+//!         before: fmt::Start { text: "a" },
+//!         value: fmt::ByDisplay { value: &(x) },
+//!         options: (),
+//!         after: "b"
+//!     },
+//!     options: ()
+//! }
+//! ```
 
 use super::template::{self, Argument, Count, Hole};
 use super::{BuiltIn, push_string};
@@ -27,7 +42,8 @@ pub(super) enum Mode {
     Plain,
     /// With a line break at the end.
     Line,
-    /// With no hole it calls nothing, so that a borrow of it can last for the whole program.
+    /// With no hole it calls nothing, so that a borrow of it can last for the whole program. With holes
+    /// it calls nothing around an argument, so that a `let` keeps its temporaries.
     Value,
     /// The calls pass along a reference to a temporary, so they have to end inside the `match`.
     Print,
@@ -78,6 +94,13 @@ pub(super) fn write(
         out: TokenBuf::new(),
     };
     // A proof names the steps of its function, so those stay as they are.
+    if is_in_rs
+        && mode == Mode::Value
+        && let Some(places) = writer.places(&template.holes)
+    {
+        writer.kept(&template.start, &template.holes, &places)?;
+        return writer.finish();
+    }
     writer.is_in_place = is_in_rs
         && mode != Mode::Silent
         && writer.may_be_in_place(&template.holes);
@@ -243,12 +266,104 @@ impl Writer<'_> {
         self.quote("}, options: () }")
     }
 
+    /// For each hole, whether its argument is evaluated after those of the holes before it, or else before all
+    /// of them. The written ones have to be evaluated in order, and then the captured ones, each once: any of these
+    /// may be a constant, whose temporary has a drop. It is `None` if nested constructors can't do that.
+    fn places(&self, holes: &[(Hole, String)]) -> Option<Vec<bool>> {
+        let mut places = Vec::new();
+        let (mut least, mut most) = (usize::MAX, 0);
+        let mut is_used: Vec<bool> = self.given.iter().map(|_| false).collect();
+        for (index, (hole, _)) in holes.iter().enumerate() {
+            if hole.reads_count() {
+                return None;
+            }
+            let position = match &hole.argument {
+                Argument::Position(position) => Some(*position),
+                Argument::Name(name) => self.position_of(name),
+            };
+            let turn = match position {
+                Some(position) => {
+                    let is_used = is_used.get_mut(position)?;
+                    if *is_used {
+                        return None;
+                    }
+                    *is_used = true;
+                    position
+                }
+                None => self.given.len().saturating_add(index),
+            };
+            let is_last = least == usize::MAX || turn > most;
+            if !is_last && turn > least {
+                return None;
+            }
+            places.push(is_last);
+            least = least.min(turn);
+            most = most.max(turn);
+        }
+        (is_used.iter().all(|it| *it) && !self.repeats_name).then_some(places)
+    }
+
+    /// The pieces as nested constructors, so that the temporaries of the arguments live as long as the whole.
+    /// `places` says for each hole which constructor shows its argument: the one after the text, or the one before.
+    fn kept(
+        &mut self,
+        start: &str,
+        holes: &[(Hole, String)],
+        places: &[bool],
+    ) -> Result<(), Error> {
+        self.is_in_place = true;
+        self.quote("$::Arguments { pieces:")?;
+        for ((hole, _), is_last) in holes.iter().zip(places).rev() {
+            self.quote("$::Hole {")?;
+            if !*is_last {
+                self.shown(hole)?;
+            }
+            self.quote("before:")?;
+        }
+        self.quote("$::Start { text:")?;
+        push_string(start, &mut self.out)?;
+        self.quote("}")?;
+        for ((hole, after), is_last) in holes.iter().zip(places) {
+            self.quote(",")?;
+            if *is_last {
+                self.shown(hole)?;
+            }
+            self.quote("options:")?;
+            if hole.has_options() {
+                self.quote("$::Arguments::new(\"\")")?;
+                self.options(hole)?;
+                self.quote(".options")?;
+            } else {
+                self.quote("()")?;
+            }
+            self.quote(", after:")?;
+            push_string(after, &mut self.out)?;
+            self.quote("}")?;
+        }
+        self.quote(", options: () }")
+    }
+
+    /// The field of a `Hole` that has the argument. Its type asks for the trait that shows it.
+    fn shown(&mut self, hole: &Hole) -> Result<(), Error> {
+        let showing = BuiltIn {
+            trace: self.trace_of(&hole.argument),
+            ..self.built_in
+        };
+        showing.quote(
+            &format!("value: $::{} {{ value:", hole.wrapper()),
+            &mut self.out,
+        )?;
+        self.reference(&hole.argument)?;
+        self.quote("},")
+    }
+
     fn silence(&mut self) -> Result<(), Error> {
         self.out = TokenBuf::new();
         self.quote("()")
     }
 
-    fn hole(&mut self, hole: &Hole, after: &str) -> Result<(), Error> {
+    /// Calls the methods that set the options of the next hole.
+    fn options(&mut self, hole: &Hole) -> Result<(), Error> {
         if let Some((fill, side)) = hole.alignment {
             self.quote(&format!(".align({fill:?}, $::Alignment::{side})"))?;
         }
@@ -260,7 +375,14 @@ impl Writer<'_> {
         }
         self.count("width", &hole.width)?;
         self.count("precision", &hole.precision)?;
+        if let Some(radix) = hole.radix {
+            self.quote(&format!(".{radix}()"))?;
+        }
+        Ok(())
+    }
 
+    fn hole(&mut self, hole: &Hole, after: &str) -> Result<(), Error> {
+        self.options(hole)?;
         // An argument that can't be shown is an error at the method, so that stands for the argument.
         let showing = BuiltIn {
             trace: self.trace_of(&hole.argument),

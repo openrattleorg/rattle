@@ -233,6 +233,19 @@ fn a_colour_space_that_is_not_srgb_is_unsupported_unless_srgb_or_iccp_comes_firs
 }
 
 #[test]
+fn samples_as_the_file_has_them_are_not_read_from_an_animated_picture() {
+    let deep = |extra: &[(&[u8; 4], Vec<u8>)]| {
+        let mut chunks = vec![(b"IHDR", ihdr(1, 1, 16, 2))];
+        chunks.extend(extra.iter().cloned());
+        chunks.push((b"IDAT", compress::zlib(&[0, 1, 2, 3, 4, 5, 6])));
+        chunks.push((b"IEND", Vec::new()));
+        file(&chunks)
+    };
+    assert!(decode_native(&deep(&[])).is_ok());
+    assert!(matches!(decode_native(&deep(&[(b"acTL", actl(1, 0))])), Err(Error::Unsupported(_))));
+}
+
+#[test]
 fn an_unknown_critical_chunk_is_unsupported_and_an_unknown_ancillary_one_is_skipped() {
     assert!(matches!(decode(&small(&[(b"ABCD", vec![1])])), Err(Error::Unsupported(_))));
     assert!(decode(&small(&[(b"abCD", vec![1, 2, 3]), (b"tEXt", b"Comment\0hello".to_vec())])).is_ok());
@@ -948,3 +961,11 @@ const ALL: &[(&str, Fixture)] = &[
     ("ADAM7_TINY", ADAM7_TINY),
 ];
 // END GENERATED FIXTURES
+
+#[test]
+fn the_widest_rows_are_sized_without_overflow() {
+    // 2^26 pixels of 64 bits are 2^32 bits, one more than a 32-bit `usize` holds.
+    let chunks =
+        [(b"IHDR", ihdr(1 << 26, 1, 16, 6)), (b"IDAT", compress::zlib(&[0])), (b"IEND", Vec::new())];
+    assert!(matches!(decode(&file(&chunks)), Err(Error::Invalid(_))));
+}

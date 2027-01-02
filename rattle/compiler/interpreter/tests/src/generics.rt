@@ -456,6 +456,44 @@ fn reading_constant(name: &str, index: u32) -> Program {
     program
 }
 
+/// What the constant that this program reads is computed as.
+fn computed(program: &mut Program) -> Result<u128, Outcome> {
+    let (entry, value) = (id("main"), id("VALUE"));
+    let declaration = program.compute(entry, value, false, &Options::new()).value?;
+    match declaration.get() {
+        Declaration::Static(Static {
+            initial: Constant::Scalar(_, bits),
+            ..
+        }) => Ok(bits),
+        _ => panic!("a computed value is a static"),
+    }
+}
+
+#[test]
+fn a_forgotten_statics_id_can_go_to_another() {
+    let mut program = reading_constant("Wrapper", 0);
+    assert!(matches!(computed(&mut program), Ok(5)));
+
+    declare_static(&mut program, "FIVE", U64, Constant::Scalar(U64, 6), false);
+    assert!(matches!(
+        computed(&mut program),
+        Err(Outcome::Faulted(Fault::DuplicateStatic(_)))
+    ));
+
+    // Another id has two statics as well. Forgetting that one leaves the first conflict.
+    declare_static(&mut program, "OTHER", U64, Constant::Scalar(U64, 1), false);
+    declare_static(&mut program, "OTHER", U64, Constant::Scalar(U64, 2), false);
+    program.forget_static(id("OTHER"));
+    assert!(matches!(
+        computed(&mut program),
+        Err(Outcome::Faulted(Fault::DuplicateStatic(_)))
+    ));
+
+    program.forget_static(id("FIVE"));
+    declare_static(&mut program, "FIVE", U64, Constant::Scalar(U64, 6), false);
+    assert!(matches!(computed(&mut program), Ok(6)));
+}
+
 /// The impl's trait has the same name.
 fn declare_constants(
     program: &mut Program,
@@ -557,6 +595,7 @@ fn declare_static(
         ty,
         initial,
         writable,
+        used: false,
     };
     declare(program, name, Declaration::Static(item));
 }
@@ -619,6 +658,7 @@ fn a_static_may_be_too_large() {
         ty: Ty::Term(0),
         initial: Constant::Scalar(U8, 0),
         writable: false,
+        used: false,
     };
     let mut program = linked(start());
     declare(&mut program, "HUGE", Declaration::Static(item));
@@ -640,6 +680,7 @@ fn with_zeros(element: Ty, count: u64) -> Program {
             ty: Ty::Term(0),
             initial,
             writable: false,
+        used: false,
         };
         declare(&mut program, "ZEROS", Declaration::Static(item));
     }

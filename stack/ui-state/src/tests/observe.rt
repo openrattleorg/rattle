@@ -128,3 +128,39 @@ fn a_fractionally_clipped_element_never_reports_full_visibility() {
     let share = shown(element, viewport);
     assert!(share > 0.99 && share < 1.0, "{share}");
 }
+
+#[test]
+fn a_watch_whose_callback_owns_another_watch_ends_both() {
+    let observers = Observers::new();
+    let calls = Rc::new(RefCell::new(0));
+    let log = Rc::clone(&calls);
+    let inner = observers.on_resize(ElementId(1), move |_| *log.borrow_mut() += 1);
+    let outer = observers.on_resize(ElementId(2), move |_| {
+        let _kept = &inner;
+    });
+    observers.layout(ElementId(1), rect(0.0, 0.0, 1.0, 1.0));
+    drop(outer);
+    assert_eq!(observers.flush(), 0);
+    assert_eq!(*calls.borrow(), 0);
+}
+
+#[test]
+fn a_threshold_outside_0_to_1_is_the_nearest_end() {
+    let observers = Observers::new();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let item = ElementId(1);
+    let watch = |threshold, name| {
+        let log = Rc::clone(&seen);
+        observers.on_visibility(item, threshold, move |event| log.borrow_mut().push((name, event.visible)))
+    };
+    let _all = watch(7.0, "all");
+    let _any = watch(-7.0, "any");
+    observers.viewport(rect(0.0, 0.0, 100.0, 100.0));
+    observers.layout(item, rect(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(observers.flush(), 2);
+    observers.layout(item, rect(0.0, 50.0, 100.0, 100.0));
+    assert_eq!(observers.flush(), 1, "half of it is not all of it");
+    observers.layout(item, rect(0.0, 200.0, 100.0, 100.0));
+    assert_eq!(observers.flush(), 1);
+    assert_eq!(*seen.borrow(), [("all", true), ("any", true), ("all", false), ("any", false)]);
+}

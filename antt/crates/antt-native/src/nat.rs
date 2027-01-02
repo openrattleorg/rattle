@@ -12,6 +12,7 @@
 //! below 2⁶⁴, nearly all of them, take the machine path here and never reach the library.
 
 use antt_terms::native::{Field, NativeExtension, NativeModule, Peeled, Produced, ScalarLiterals};
+use antt_terms::{Error, ErrorKind};
 use num_bigint::BigUint;
 
 /// The `nat` extension. Programs outside antt may name this item, [`MODULE_NAME`] and [`MODULE`]: their owners are told
@@ -150,6 +151,15 @@ impl NativeExtension for Nat {
     }
 }
 
+/// How many arguments an operation of [`OPS`] takes; `None` for a number that is none of them.
+fn arity(op: usize) -> Option<usize> {
+    match op {
+        LOG2 => Some(1),
+        _ if op < OPS.len() => Some(2),
+        _ => None,
+    }
+}
+
 impl ScalarLiterals for Nat {
     fn sort(&self) -> &'static str {
         SORT
@@ -224,51 +234,70 @@ impl ScalarLiterals for Nat {
         &OPS
     }
     /// [`OPS`] on numerals: by machine words when both fit and the result does, else [`in_one_pass`] or by `BigUint`.
-    fn reduce(&self, op: usize, args: &[&[u8]]) -> Produced {
-        let [a, b] = args else {
-            if let (LOG2, [a]) = (op, args) {
-                return Produced::Lit(encode_u64(bits(a).saturating_sub(1)));
-            }
-            panic!(
-                "nat: operation #{op} takes two arguments, got {}",
-                args.len()
-            );
+    fn reduce(&self, op: usize, args: &[&[u8]]) -> Result<Produced, Error> {
+        let Some(arity) = arity(op) else {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                format!("nat: no operation #{op}"),
+            ));
         };
+        if args.len() != arity {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                format!(
+                    "nat: operation #{op} takes {arity} argument(s), got {}",
+                    args.len()
+                ),
+            ));
+        }
+        if let Some(at) = args.iter().position(|a| !self.is_canonical(a)) {
+            return Err(Error::new(
+                ErrorKind::InvalidLiteral,
+                format!(
+                    "nat: operation #{op} got a non-canonical payload as argument {}",
+                    at + 1
+                ),
+            ));
+        }
+        if op == LOG2 {
+            return Ok(Produced::Lit(encode_u64(bits(args[0]).saturating_sub(1))));
+        }
+        let (a, b) = (args[0], args[1]);
         if let (Some(x), Some(y)) = (small(a), small(b)) {
             match op {
                 ADD => {
                     if let Some(s) = x.checked_add(y) {
-                        return Produced::Lit(encode_u64(s));
+                        return Ok(Produced::Lit(encode_u64(s)));
                     }
                 }
                 MUL => {
                     if let Some(p) = x.checked_mul(y) {
-                        return Produced::Lit(encode_u64(p));
+                        return Ok(Produced::Lit(encode_u64(p)));
                     }
                 }
-                MONUS => return Produced::Lit(encode_u64(x.saturating_sub(y))),
+                MONUS => return Ok(Produced::Lit(encode_u64(x.saturating_sub(y)))),
                 // by zero: quotient 0, remainder the dividend (the module's first clauses)
-                DIV => return Produced::Lit(encode_u64(x.checked_div(y).unwrap_or(0))),
-                MOD => return Produced::Lit(encode_u64(x.checked_rem(y).unwrap_or(x))),
-                COMPARE => return ord(x.cmp(&y)),
-                MIN => return Produced::Lit(encode_u64(x.min(y))),
-                MAX => return Produced::Lit(encode_u64(x.max(y))),
-                AND => return Produced::Lit(encode_u64(x & y)),
-                OR => return Produced::Lit(encode_u64(x | y)),
-                XOR => return Produced::Lit(encode_u64(x ^ y)),
+                DIV => return Ok(Produced::Lit(encode_u64(x.checked_div(y).unwrap_or(0)))),
+                MOD => return Ok(Produced::Lit(encode_u64(x.checked_rem(y).unwrap_or(x)))),
+                COMPARE => return Ok(ord(x.cmp(&y))),
+                MIN => return Ok(Produced::Lit(encode_u64(x.min(y)))),
+                MAX => return Ok(Produced::Lit(encode_u64(x.max(y)))),
+                AND => return Ok(Produced::Lit(encode_u64(x & y))),
+                OR => return Ok(Produced::Lit(encode_u64(x | y))),
+                XOR => return Ok(Produced::Lit(encode_u64(x ^ y))),
                 POW => {
                     if let Some(p) = u32::try_from(y).ok().and_then(|y| x.checked_pow(y)) {
-                        return Produced::Lit(encode_u64(p));
+                        return Ok(Produced::Lit(encode_u64(p)));
                     }
                 }
                 _ => {}
             }
         }
         if let Some(answer) = in_one_pass(op, a, b) {
-            return answer;
+            return Ok(answer);
         }
         let (x, y) = (decode(a), decode(b));
-        match op {
+        Ok(match op {
             MUL => Produced::Lit(encode(&(x * y))),
             DIV if b.is_empty() => Produced::Lit(Vec::new()),
             MOD if b.is_empty() => Produced::Lit(a.to_vec()),
@@ -277,18 +306,37 @@ impl ScalarLiterals for Nat {
             POW if b.is_empty() || *a == [1] => Produced::Lit(encode_u64(1)),
             POW if a.is_empty() => Produced::Lit(Vec::new()),
             POW => {
-                // (a panic unwinds and is caught at the task's edge)
-                assert!(
-                    power_bits(a, b).is_some(),
-                    "nat: a power of more than 2^30 bits, which `cost` puts past every step limit"
-                );
-                let y = u32::try_from(y).expect("within the bound, so below 2^30");
+                if power_bits(a, b).is_none() {
+                    return Err(Error::new(
+                        ErrorKind::ResourceLimit,
+                        "nat: a power of more than 2^30 bits, which `cost` puts past every step limit",
+                    ));
+                }
+                let y = u32::try_from(y).map_err(|_| {
+                    Error::new(
+                        ErrorKind::ResourceLimit,
+                        "nat: an exponent past the bound that `cost` charges for",
+                    )
+                })?;
                 // (the factors of two come back as a shift, as `cost` charges them)
-                let twos = x.trailing_zeros().expect("the base is not 0");
+                let twos = x.trailing_zeros().ok_or_else(|| {
+                    Error::new(ErrorKind::Internal, "nat: the base of a power is zero")
+                })?;
                 Produced::Lit(encode(&((x >> twos).pow(y) << (twos * u64::from(y)))))
             }
-            _ => panic!("nat: no operation #{op}"),
-        }
+            SHIFT_LEFT => {
+                return Err(Error::new(
+                    ErrorKind::ResourceLimit,
+                    "nat: a shift to more than 2^30 bits, which `cost` puts past every step limit",
+                ));
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    format!("nat: no operation #{op}"),
+                ));
+            }
+        })
     }
     /// Steps charged: one per 8 bytes of operand (and, for multiplication and division, of the
     /// schoolbook product of the operand sizes), at least 1 — no less than the library's work
@@ -305,10 +353,14 @@ impl ScalarLiterals for Nat {
     ///
     /// The kernel charges before it calls `reduce`, so a power too dear for the step limit is never
     /// computed. A power whose bound passes [`MAX_POWER_BITS`] costs `u64::MAX`: more than any
-    /// limit leaves, since the kernel has by then counted a step for the unfolding.
+    /// limit leaves, since the kernel has by then counted a step for the unfolding. A direct
+    /// `reduce` call for such a power or shift returns [`ErrorKind::ResourceLimit`].
     ///
     /// `shift_left` is charged by the size of its result, under the same two bounds, and `log2` one step.
     fn cost(&self, op: usize, args: &[&[u8]]) -> u64 {
+        if arity(op) != Some(args.len()) || args.iter().any(|a| !self.is_canonical(a)) {
+            return 1;
+        }
         if op == LOG2 {
             return 1;
         }
@@ -397,9 +449,7 @@ fn in_one_pass(op: usize, a: &[u8], b: &[u8]) -> Option<Produced> {
         POW if power_of_two(a).is_some() => shifted_left(&[1], power_bits(a, b)?.shifted_in),
         SHIFT_LEFT if a.is_empty() => Vec::new(),
         SHIFT_LEFT => {
-            let all = bits_of_a_shift(a, b).expect(
-                "nat: a shift to more than 2^30 bits, which `cost` puts past every step limit",
-            );
+            let all = bits_of_a_shift(a, b)?;
             shifted_left(a, all - bits(a))
         }
         SHIFT_RIGHT => small(b).map_or(Vec::new(), |k| shifted_right(a, k)),
@@ -616,7 +666,9 @@ fn assert_known_answers(known: &[Calculation]) {
     for Calculation { op, args, answer } in known {
         let [a, b, answer] = [args[0], args[1], answer].map(|words| payload(words.iter().copied()));
         assert!(
-            Nat.reduce(*op, &[&a, &b]) == Produced::Lit(answer),
+            Nat.reduce(*op, &[&a, &b])
+                .expect("a known answer is an operation of nat")
+                == Produced::Lit(answer),
             "the native extension `nat` gave a wrong answer to a calculation whose answer is known (`{}` on numbers of \
              several machine words). Most likely this program was built for another kind of processor than this one. \
              No file that uses `nat` was checked. Run the program on the kind that it was built for, or build it with \
@@ -791,14 +843,23 @@ mod tests {
                 let args: [&[u8]; 2] = [&a, &b];
                 assert!(nat.cost(POW, &args) >= 1);
                 let want = Produced::Lit(encode(&x.pow(y)));
-                assert_eq!(nat.reduce(POW, &args), want, "{x} ^ {y}");
+                assert_eq!(nat.reduce(POW, &args).unwrap(), want, "{x} ^ {y}");
             }
         }
         let huge = encode(&two_to_the(200));
-        assert_eq!(nat.reduce(POW, &[&[], &huge]), Produced::Lit(vec![]));
-        assert_eq!(nat.reduce(POW, &[&[1], &huge]), Produced::Lit(vec![1]));
+        assert_eq!(
+            nat.reduce(POW, &[&[], &huge]).unwrap(),
+            Produced::Lit(vec![])
+        );
+        assert_eq!(
+            nat.reduce(POW, &[&[1], &huge]).unwrap(),
+            Produced::Lit(vec![1])
+        );
         // 0 ^ 0 is 1: the body's first clause
-        assert_eq!(nat.reduce(POW, &[&[], &[]]), Produced::Lit(vec![1]));
+        assert_eq!(
+            nat.reduce(POW, &[&[], &[]]).unwrap(),
+            Produced::Lit(vec![1])
+        );
         assert!(nat.cost(POW, &[&[1], &huge]) < 16);
         // past the bound on the result's size, whether or not the exponent is a machine word
         assert_eq!(nat.cost(POW, &[&[2], &huge]), u64::MAX);
@@ -846,9 +907,36 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "more than 2^30 bits")]
-    fn a_power_past_the_bound_panics_before_it_is_computed() {
-        Nat.reduce(POW, &[&[2], &encode_u64(1 << 31)]);
+    fn a_power_past_the_bound_is_refused_before_it_is_computed() {
+        let err = Nat.reduce(POW, &[&[2], &encode_u64(1 << 31)]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ResourceLimit);
+        assert!(err.to_string().contains("more than 2^30 bits"), "{err}");
+    }
+
+    #[test]
+    fn wrong_operation_or_arity_and_bad_payload_are_refused() {
+        let one = encode_u64(1);
+        let one = &one[..];
+        let bad: &[u8] = &[0];
+        let cases: [(usize, Vec<&[u8]>); 4] = [
+            (OPS.len(), vec![one, one]),
+            (ADD, vec![one]),
+            (ADD, vec![one, one, one]),
+            (LOG2, vec![one, one]),
+        ];
+        for (op, args) in cases {
+            let err = Nat.reduce(op, &args).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Internal, "{op} {args:?}");
+        }
+        let err = Nat.reduce(ADD, &[one, bad]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidLiteral);
+        assert_eq!(Nat.cost(ADD, &[one]), 1);
+        assert_eq!(Nat.cost(OPS.len(), &[]), 1);
+        assert_eq!(Nat.cost(ADD, &[one, bad]), 1);
+        let err = Nat
+            .reduce(SHIFT_LEFT, &[&[1], &encode_u64(1 << 30)])
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ResourceLimit);
     }
 
     #[test]
@@ -863,11 +951,17 @@ mod tests {
                         (one() << bits) * 12_345u16 + 77u8,
                     ] {
                         let args = [&encode(&x)[..], &encode(&y)[..]];
-                        assert_eq!(Nat.reduce(DIV, &args), Produced::Lit(encode(&(&x / &y))));
-                        assert_eq!(Nat.reduce(MOD, &args), Produced::Lit(encode(&(&x % &y))));
+                        assert_eq!(
+                            Nat.reduce(DIV, &args).unwrap(),
+                            Produced::Lit(encode(&(&x / &y)))
+                        );
+                        assert_eq!(
+                            Nat.reduce(MOD, &args).unwrap(),
+                            Produced::Lit(encode(&(&x % &y)))
+                        );
                         let product = Produced::Lit(encode(&(&x * &y)));
-                        assert_eq!(Nat.reduce(MUL, &args), product);
-                        assert_eq!(Nat.reduce(MUL, &[args[1], args[0]]), product);
+                        assert_eq!(Nat.reduce(MUL, &args).unwrap(), product);
+                        assert_eq!(Nat.reduce(MUL, &[args[1], args[0]]).unwrap(), product);
                     }
                 }
             }
@@ -896,11 +990,14 @@ mod tests {
         for far in [&k(100_000_000), &k(1 << 35), &k(u64::MAX), &huge] {
             assert!(Nat.cost(SHIFT_RIGHT, &[&huge, far]) < 10);
             assert_eq!(
-                Nat.reduce(SHIFT_RIGHT, &[&huge, far]),
+                Nat.reduce(SHIFT_RIGHT, &[&huge, far]).unwrap(),
                 Produced::Lit(vec![])
             );
             assert!(Nat.cost(SHIFT_LEFT, &[&[], far]) < 10);
-            assert_eq!(Nat.reduce(SHIFT_LEFT, &[&[], far]), Produced::Lit(vec![]));
+            assert_eq!(
+                Nat.reduce(SHIFT_LEFT, &[&[], far]).unwrap(),
+                Produced::Lit(vec![])
+            );
             assert!(Nat.cost(SHIFT_LEFT, &[&[1], far]) > 5_000_000_000);
         }
         assert_eq!(Nat.cost(SHIFT_LEFT, &[&[1], &k(6_399)]), 101);
@@ -962,7 +1059,7 @@ mod tests {
                 // (the others have tests of their own, here and in `tests/nat_second_oracle`)
                 for op in (0..SHIFT_LEFT).filter(|op| *op != POW) {
                     assert!(nat.cost(op, &args) >= 1);
-                    let got = nat.reduce(op, &args);
+                    let got = nat.reduce(op, &args).unwrap();
                     let want = match op {
                         ADD => Produced::Lit(encode(&(x + y))),
                         MUL => Produced::Lit(encode(&(x * y))),

@@ -52,16 +52,34 @@ pub fn file_for(dir: &Path, link: &str, segments: &[String]) -> Result<PathBuf, 
         let bad = segment.is_empty()
             || segment == "."
             || segment == ".."
-            || segment.contains(['/', '\\', '\0'])
+            || segment.contains('/')
             || (cfg!(windows) && segment.contains(':'))
             || !single_normal;
-        if bad {
+        if bad || !is_portable(segment) {
             return Err(SiteError::BadSegment { link: link.to_owned(), segment: segment.clone() });
         }
         path.push(segment);
     }
     path.push("index.html");
     Ok(path)
+}
+
+/// Whether `name` names a folder of its own on every system. On Windows a
+/// colon makes a drive, which would replace the path before it, or a stream; a
+/// dot or a blank at the end is dropped; a device name opens the device. The
+/// same rules hold everywhere, so a site builds alike on every system.
+/// `files` refuses the same names, so it could not serve such a page either.
+fn is_portable(name: &str) -> bool {
+    if name.ends_with(['.', ' ']) || name.contains(|c: char| c.is_control() || "\\:*?\"<>|".contains(c)) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+    let port = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    let numbered = port.is_some_and(|n| {
+        let mut digits = n.chars();
+        matches!((digits.next(), digits.next()), (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None))
+    });
+    !numbered && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
 }
 
 impl Site {

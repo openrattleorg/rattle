@@ -5,7 +5,7 @@
 //! service's reference says: it hides a job that it gave out, and shows it again later. Its clock is moved by the
 //! tests.
 
-use crate::schedule::{check, Caller, Forged};
+use crate::schedule::{azure_keys, check, check_azure, check_secret, AzureCaller, Caller, Forged, MIN_SECRET, RUN};
 use crate::sqs::{Error, Outcome, Queue, MAX_BODY};
 use crate::{Job, Once, Recent};
 use auth::id_token::Failure;
@@ -21,6 +21,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+mod clouds;
 
 const ZERO: Duration = Duration::ZERO;
 
@@ -211,6 +213,12 @@ fn a_job_is_deleted_only_after_it_succeeded() {
         assert!(service.jobs.lock().unwrap().is_empty());
         assert_eq!(queue.work(ZERO, &Recent::new(10), never), Ok(None));
     });
+}
+
+#[test]
+fn a_wait_after_a_failure_is_in_whole_seconds() {
+    let waits = [1, 2, 3, 20].map(|tries| crate::wait_after(tries, (Duration::from_millis(1500), Duration::from_secs(600))));
+    assert_eq!(waits, [2, 3, 6, 600].map(Duration::from_secs));
 }
 
 #[test]
@@ -482,7 +490,7 @@ fn an_answer_that_cannot_be_read_is_an_error() {
         let error = Error::Service(400, "QueueDoesNotExist".to_string());
         assert_eq!(queue.receive(ZERO), Err(error.clone()));
         // A delete that was refused is no success.
-        let job = Job { id: "i".into(), body: "SECRET-BODY".into(), tries: 1, receipt: "r".into() };
+        let job = Job { id: "i".into(), body: "SECRET-BODY".into(), tries: 1, receipt: "r".into(), ends: None };
         assert_eq!((queue.delete(&job), queue.keep(&job, ZERO)), (Err(error.clone()), Err(error)));
         assert_eq!(format!("{job:?}"), r#"Job("i", delivered 1 times)"#);
         *service.says.lock().unwrap() = Some((200, " ".repeat(7 * 1024 * 1024 + 1)));
@@ -571,4 +579,69 @@ fn a_forged_scheduled_call_is_refused() {
     assert_eq!(with(r#""sub":"113774264463038321964""#, r#""sub":"2""#), Err(Forged::Account));
     // An old one.
     assert_eq!(call_with(&token(7, CLAIMS), 1_550_185_935 + 30), Err(Forged::Token(Failure::Expired)));
+}
+
+const TENANT: &str = "aaaabbbb-0000-cccc-1111-dddd2222eeee";
+const WORKFLOW: AzureCaller<'static> =
+    AzureCaller { tenant: TENANT, audience: "00001111-aaaa-2222-bbbb-3333cccc4444", client: "11112222-bbbb-3333-cccc-4444dddd5555" };
+/// The claims of the two versions of a token that Microsoft's reference lists, those that count here.
+const FIRST: &str = r#"{"aud":"00001111-aaaa-2222-bbbb-3333cccc4444","iss":"https://sts.windows.net/aaaabbbb-0000-cccc-1111-dddd2222eeee/","iat":1550182335,"nbf":1550182335,"exp":1550185935,"appid":"11112222-bbbb-3333-cccc-4444dddd5555","sub":"o","tid":"aaaabbbb-0000-cccc-1111-dddd2222eeee","ver":"1.0"}"#;
+const SECOND: &str = r#"{"aud":"00001111-aaaa-2222-bbbb-3333cccc4444","iss":"https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/v2.0","iat":1550182335,"nbf":1550182335,"exp":1550185935,"azp":"11112222-bbbb-3333-cccc-4444dddd5555","sub":"o","tid":"aaaabbbb-0000-cccc-1111-dddd2222eeee","ver":"2.0"}"#;
+
+fn workflow(token: &str, more: &[(&str, &str)], now: u64) -> Result<Option<String>, Forged> {
+    let field = format!("Bearer {token}");
+    let headers = [("Authorization", field.as_str())].iter().chain(more).map(|(n, v)| (n.to_string(), v.to_string())).collect();
+    let request = Request { method: "POST".to_string(), path: "/tasks/daily".to_string(), query: None, version: (1, 1), headers };
+    check_azure(&request, &keys(), now, &WORKFLOW)
+}
+
+#[test]
+fn a_call_of_an_azure_workflow_is_known_and_has_a_name() {
+    for claims in [FIRST, SECOND] {
+        assert_eq!(workflow(&token(7, claims), &[], NOW), Ok(None));
+        assert_eq!(workflow(&token(7, claims), &[(RUN, "08585")], NOW), Ok(Some("08585".to_string())));
+    }
+    assert_eq!(azure_keys(TENANT), "https://login.microsoftonline.com/aaaabbbb-0000-cccc-1111-dddd2222eeee/discovery/v2.0/keys");
+}
+
+#[test]
+fn a_forged_call_of_an_azure_workflow_is_refused() {
+    let request = Request { method: "POST".to_string(), path: "/".to_string(), query: None, version: (1, 1), headers: vec![(RUN.to_string(), "1".to_string())] };
+    assert_eq!(check_azure(&request, &keys(), NOW, &WORKFLOW), Err(Forged::NoToken));
+    for claims in [FIRST, SECOND] {
+        let with = |old: &str, new: &str| {
+            assert!(claims.contains(old));
+            workflow(&token(7, &claims.replace(old, new)), &[], NOW)
+        };
+        assert_eq!(workflow(&token(8, claims), &[], NOW), Err(Forged::Token(Failure::BadSignature)));
+        // The audience that a workflow has if nobody sets one.
+        assert_eq!(with(WORKFLOW.audience, "https://management.azure.com/"), Err(Forged::Token(Failure::Audience)));
+        // The same keys sign for all tenants.
+        assert_eq!(with(TENANT, "99999999-0000-cccc-1111-dddd2222eeee"), Err(Forged::Token(Failure::Issuer)));
+        assert_eq!(workflow(&token(7, claims), &[], 1_550_185_935 + 30), Err(Forged::Token(Failure::Expired)));
+        // Another identity of the tenant.
+        assert!(with(WORKFLOW.client, "2").is_err());
+    }
+    assert_eq!(workflow(&token(7, &FIRST.replace(WORKFLOW.client, "2")), &[], NOW), Err(Forged::Account));
+    assert_eq!(workflow(&token(7, &FIRST.replace("appid", "app")), &[], NOW), Err(Forged::Account));
+    assert_eq!(workflow(&token(7, &SECOND.replace("azp", "app")), &[], NOW), Err(Forged::Account));
+}
+
+#[test]
+fn a_call_with_a_shared_secret_needs_all_of_it() {
+    let secret = "0123456789abcdef0123456789abcdef";
+    assert_eq!(secret.len(), MIN_SECRET);
+    let with = |fields: &[(&str, &str)], secret: &str| {
+        let headers = fields.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        check_secret(&Request { method: "POST".to_string(), path: "/".to_string(), query: None, version: (1, 1), headers }, "X-Job-Key", secret)
+    };
+    assert_eq!(with(&[("x-job-key", secret)], secret), Ok(()));
+    for bad in ["", &secret[1..], &secret[..31], "0123456789abcdef0123456789abcdeF", &format!("{secret}0")] {
+        assert_eq!(with(&[("X-Job-Key", bad)], secret), Err(Forged::Secret), "{bad}");
+    }
+    assert_eq!(with(&[("X-Other", secret)], secret), Err(Forged::Secret));
+    // A setting that is missing or weak lets nobody in.
+    for weak in ["", &secret[..31]] {
+        assert_eq!((with(&[("X-Job-Key", weak)], weak), with(&[], weak)), (Err(Forged::ShortSecret), Err(Forged::ShortSecret)));
+    }
 }

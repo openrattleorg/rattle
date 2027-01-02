@@ -5,6 +5,7 @@
 //! and variables, each with where it can be named. Nothing here knows types,
 //! and a file that does not parse still gives what can be read.
 
+use std::cell::Cell;
 use std::ops::Range;
 
 use crate::lexer::{lex, Kind, Lexed, Token};
@@ -63,6 +64,8 @@ pub struct Impl {
     pub head: Range<usize>,
     pub whole: Range<usize>,
     pub is_of_trait: bool,
+    /// The token of its first brace.
+    pub open: usize,
 }
 
 #[derive(Debug)]
@@ -83,6 +86,8 @@ pub struct Source {
     attributes: Vec<Range<usize>>,
     clauses: Vec<Range<usize>>,
     pairs: Vec<usize>,
+    /// Whether some of it was not looked at, so that a variable or a declaration can be missing here.
+    pub is_partial: bool,
 }
 
 /// How deeply modules and impls are read inside one another.
@@ -116,16 +121,19 @@ impl Source {
             aliases: Vec::new(),
             closure_params: Vec::new(),
             attributes: Vec::new(),
+            steps: Cell::new(STEPS_BASE + STEPS_PER_TOKEN * lexed.tokens.len()),
+            is_partial: Cell::new(false),
         };
         reader.items(0, lexed.tokens.len(), None, 0);
         reader.bindings();
-        let Reader { decls, owners, binds, impls, imports, aliases, closure_params, attributes, .. } = reader;
+        let Reader { decls, owners, binds, impls, imports, aliases, closure_params, attributes, is_partial, .. } = reader;
         let places = |tokens: (usize, &usize)| lexed.tokens[tokens.0].start..lexed.tokens[*tokens.1].end;
         let clauses = clauses.iter().enumerate().filter(|(from, to)| from < to).map(places).collect();
         let lines = Lines::new(&text);
         let Lexed { tokens, comments, .. } = lexed;
         let mut source = Source {
             text, lines, tokens, comments, decls, binds: Vec::new(), owners, impls, imports, aliases, closure_params, attributes, clauses, pairs,
+            is_partial: is_partial.get(),
         };
         // A capitalized parameter can instead be a constructor pattern. Use
         // the same visibility check as lookup, once all the imports are known.
@@ -326,12 +334,22 @@ impl Source {
         None
     }
 
+    /// The token after this one, or after its group if it opens one.
+    pub fn after(&self, token: usize) -> usize {
+        self.pairs.get(token).map_or(token, |&pair| pair.max(token)) + 1
+    }
+
     pub fn word(&self, token: usize) -> Option<&str> {
         word(&self.text, &self.tokens, token)
     }
 
     pub fn is(&self, token: usize, marks: &str) -> bool {
         is(&self.tokens, token, marks)
+    }
+
+    /// Whether the `|` at a token starts a closure.
+    pub fn starts_closure(&self, token: usize) -> bool {
+        starts_closure(&self.text, &self.tokens, token)
     }
 
     /// The compiler strips one leading byte order mark before counting bytes.
@@ -363,6 +381,20 @@ fn is(tokens: &[Token], at: usize, marks: &str) -> bool {
         Some(token) => token.kind == Kind::Mark(mark) && (i == 0 || tokens[at + i - 1].end == token.start),
         None => false,
     })
+}
+
+/// Whether the `|` at a token starts a closure, by what stands before it.
+fn starts_closure(text: &str, tokens: &[Token], at: usize) -> bool {
+    let Some(before) = at.checked_sub(1) else {
+        return false;
+    };
+    match tokens[before].kind {
+        // Not the `>` of a type, as in `|x: Vec<u8>|`.
+        Kind::Mark(b'>') => before > 0 && is(tokens, before - 1, "=>"),
+        Kind::Mark(mark) => b"(,={;[}:&".contains(&mark),
+        Kind::Word => matches!(word(text, tokens, before), Some("move" | "mut" | "return" | "async" | "static" | "else")),
+        _ => false,
+    }
 }
 
 /// For each bracket, the other one of its pair. An opening bracket without one
@@ -481,12 +513,33 @@ struct Reader<'a> {
     aliases: Vec<(usize, Range<usize>)>,
     closure_params: Vec<Range<usize>>,
     attributes: Vec<Range<usize>>,
+    /// What is left to spend on looking ahead, for the whole file.
+    steps: Cell<usize>,
+    /// Whether there were too few of them, or the items lie deeper than `MAX_DEPTH`.
+    is_partial: Cell<bool>,
 }
+
+/// Looking ahead (for the end of a statement, of a pattern, of an arm) costs a step for each token it
+/// passes. Text like `let let let ...` or `=> => =>` makes each of its n words look ahead as far as the
+/// end of the file, which is n times n steps and keeps the server from answering for minutes. A file is
+/// given this much for each of its tokens, far more than any code that someone wrote needs. When it is
+/// spent, the rest of the file is read without looking ahead, and so has no variables, and no name that the
+/// file has is renamed.
+const STEPS_PER_TOKEN: usize = 100;
+const STEPS_BASE: usize = 100_000;
 
 /// The owner of the items that are being read, and whether it is a type or trait.
 type Owner<'a> = Option<(&'a str, bool)>;
 
 impl<'a> Reader<'a> {
+    /// Whether `n` more steps of looking ahead are left, and if so, spends them.
+    fn spend(&self, n: usize) -> bool {
+        let left = self.steps.get();
+        self.steps.set(left.saturating_sub(n));
+        self.is_partial.set(self.is_partial.get() || left < n);
+        left >= n
+    }
+
     fn word(&self, at: usize) -> Option<&'a str> {
         word(self.text, self.tokens, at)
     }
@@ -506,6 +559,9 @@ impl<'a> Reader<'a> {
     /// The first token of `at..end`, outside groups, that starts one of these.
     fn find(&self, mut at: usize, end: usize, marks: &[&str]) -> usize {
         while at < end && !marks.iter().any(|m| self.is(at, m)) {
+            if !self.spend(1) {
+                return end;
+            }
             at = self.after(at);
         }
         at.min(end)
@@ -586,6 +642,7 @@ impl<'a> Reader<'a> {
     /// Reads the items of `at..end`, which can also be statements.
     fn items(&mut self, mut at: usize, end: usize, owner: Owner, depth: usize) {
         if depth > MAX_DEPTH {
+            self.is_partial.set(self.is_partial.get() || at < end);
             return;
         }
         while at < end {
@@ -653,7 +710,7 @@ impl<'a> Reader<'a> {
         let stop = self.find(name, end, &["{", ";"]);
         let close = if self.is(stop, "{") { self.pairs[stop].min(end) } else { stop };
         let whole = matches!(what, What::Struct | What::Enum | What::Union)
-            && self.text[self.start(start)..self.end(close)].lines().count() <= MAX_SHOWN;
+            && self.text[self.start(start)..self.end(close)].lines().flat_map(|row| row.split('\r')).count() <= MAX_SHOWN;
         let shown_to = if whole && close > stop { close + 1 } else { stop };
         self.declare(what, [first, start, name, shown_to, close + 1], owner);
         let of = self.word(name).unwrap_or("");
@@ -719,6 +776,7 @@ impl<'a> Reader<'a> {
             head: self.start(start)..self.end(open - 1),
             whole: self.start(first)..self.end(close),
             is_of_trait,
+            open,
         });
         let of = of.and_then(|i| self.word(i));
         if let Some(of) = of {
@@ -802,7 +860,8 @@ impl<'a> Reader<'a> {
                 Some("let") => self.let_binding(at, block),
                 Some("for") => {
                     let stop = self.find(at + 1, block, &["{", ";"]);
-                    if let Some(inside) = (at + 1..stop).find(|&i| self.word(i) == Some("in"))
+                    if self.spend(stop.saturating_sub(at + 1))
+                        && let Some(inside) = (at + 1..stop).find(|&i| self.word(i) == Some("in"))
                         && self.is(stop, "{")
                     {
                         self.pattern(at + 1..inside, stop..self.pairs[stop]);
@@ -811,7 +870,7 @@ impl<'a> Reader<'a> {
                 Some("fn") => functions.push((at + 1, block)),
                 Some(_) => {}
                 None if self.is(at, "=>") => self.arm(at, open.last().map_or(0, |&o| o + 1), block),
-                None if self.is(at, "|") && self.starts_closure(at) => {
+                None if self.is(at, "|") && starts_closure(self.text, self.tokens, at) => {
                     let close = self.find(at + 1, block, &["|"]);
                     if close < block {
                         self.closure_params.push(at + 1..close);
@@ -832,23 +891,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn starts_closure(&self, at: usize) -> bool {
-        let Some(before) = at.checked_sub(1) else {
-            return false;
-        };
-        match self.tokens[before].kind {
-            // Not the `>` of a type, as in `|x: Vec<u8>|`.
-            Kind::Mark(b'>') => before > 0 && self.is(before - 1, "=>"),
-            Kind::Mark(mark) => b"(,={;[}:".contains(&mark),
-            Kind::Word => matches!(self.word(before), Some("move" | "return" | "async" | "static" | "else")),
-            _ => false,
-        }
-    }
-
     /// `let PATTERN: TYPE = VALUE;`, or the `let` of an `if` or `while`.
     fn let_binding(&mut self, at: usize, block: usize) {
         let mut stop = at + 1;
         while stop < block && !self.is(stop, "=") && !self.is(stop, ";") {
+            if !self.spend(1) {
+                stop = block;
+                break;
+            }
             if self.is(stop, "::") {
                 stop += 2;
             } else if self.is(stop, ":") {
@@ -888,6 +938,10 @@ impl<'a> Reader<'a> {
             let stop = self.find(at, list.end, &[","]);
             let mut colon = at;
             while colon < stop && (self.is(colon, "::") || !self.is(colon, ":")) {
+                if !self.spend(1) {
+                    colon = stop;
+                    break;
+                }
                 colon = if self.is(colon, "::") { colon + 2 } else { self.after(colon) };
             }
             if colon < stop || untyped {
@@ -903,6 +957,9 @@ impl<'a> Reader<'a> {
         // The start of the last braces that were stepped over, which can be the arm before.
         let mut braces = None;
         while start > from {
+            if !self.spend(1) {
+                return;
+            }
             let before = start - 1;
             if self.is(before, ",") {
                 break;
@@ -916,6 +973,9 @@ impl<'a> Reader<'a> {
             }
             start = self.pairs[before].min(before).max(from);
         }
+        if !self.spend(arrow - start) {
+            return;
+        }
         let guard = (start..arrow).find(|&i| self.word(i) == Some("if")).unwrap_or(arrow);
         let body = arrow + 2;
         let end = if self.is(body, "{") { self.pairs[body] } else { self.find(body, block, &[","]) };
@@ -924,6 +984,9 @@ impl<'a> Reader<'a> {
 
     /// Declares each variable of a pattern, live in the tokens `live`.
     fn pattern(&mut self, tokens: Range<usize>, live: Range<usize>) {
+        if !self.spend(tokens.len()) {
+            return;
+        }
         for at in tokens.clone() {
             let Some(name) = self.word(at) else {
                 continue;

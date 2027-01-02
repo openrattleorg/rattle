@@ -67,6 +67,10 @@ class Plan(unittest.TestCase):
         here = os.getcwd()
         self.addCleanup(os.chdir, here)
         os.chdir(clone)
+        # landing_proofs asks git in the folder of the repository that it lies in.
+        root = unittest.mock.patch.object(P.landing_proofs, "ROOT", Path.cwd())
+        root.start()
+        self.addCleanup(root.stop)
 
     def test_each_machine_has_a_name_and_its_crates(self):
         self.assertEqual(P.plan(self.ours, "compiler/cli/rattle, compiler/cli", P.MAIN),
@@ -87,6 +91,82 @@ class Plan(unittest.TestCase):
     def test_a_commit_that_is_nowhere_is_refused(self):
         with self.assertRaisesRegex(ValueError, "has no commit"):
             P.plan(ONE, "compiler/cli", P.MAIN)
+
+    def test_a_commit_that_only_adds_comments_gets_no_machine(self):
+        """Its pull request lands without a proof, and the machines are needed elsewhere."""
+        top, source = Path("rattle/compiler/cli"), "fn main() {}\n"
+
+        def commit(text, build='rattle_library(name = "cli")\n'):
+            (top / "src").mkdir(exist_ok=True)
+            (top / "src/lib.rt").write_text(text)
+            (top / "BUILD.bazel").write_text(build)
+            for words in (("add", "-A"), ("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                                         "commit", "-qm", "x")):
+                subprocess.run(["git", *words], check=True, capture_output=True)
+            return P.git("rev-parse", "HEAD").stdout.strip()
+
+        def refusal(at):
+            try:
+                P.plan(at, "compiler/cli", "refs/heads/b")
+            except ValueError as error:
+                return str(error)
+            return None
+
+        main = commit(source)
+        subprocess.run(["git", "update-ref", "refs/remotes/origin/main", main], check=True)
+        self.assertIn("nothing has to be proved", refusal(commit("/// Starts it.\n" + source)) or "no refusal")
+        for proved in (main, commit("/// Starts it.\nfn main() { go() }\n")):
+            self.assertIsNone(refusal(proved))
+
+    def test_the_whole_change_of_a_forks_commit_is_looked_at(self):
+        """A fork's commit comes with those before it, and it is the merge with main that counts, as for the landing."""
+        origin = P.git("remote", "get-url", "origin").stdout.strip().removeprefix("file://")
+        top = Path(origin, "rattle/compiler/cli")
+
+        def git(*args):
+            return subprocess.run(["git", "-C", origin, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                   "-c", "commit.gpgsign=false", *args], check=True, capture_output=True, text=True).stdout.strip()
+
+        def commit(files):
+            for name, text in files.items():
+                Path(top, name).parent.mkdir(exist_ok=True)
+                Path(top, name).write_text(text)
+            git("add", "-A")
+            git("commit", "-qm", "x")
+            return git("rev-parse", "HEAD")
+
+        def asked(at):
+            git("update-ref", "refs/pull/2/head", at)
+            git("checkout", "-q", "main")
+            P.git("fetch", "-q", "origin", "main:refs/remotes/origin/main")
+            try:
+                return len(P.plan(at, "compiler/cli", "refs/heads/b"))
+            except ValueError as error:
+                return str(error)
+
+        commit({"BUILD.bazel": 'rattle_library(name = "cli")\n', "src/lib.rt": "fn main() {}\n", "src/b.rt": "fn b() {}\n",
+                "src/d.rt": "fn d() {}\n"})
+        git("checkout", "-q", "-b", "words")
+        commit({"src/lib.rt": "/// Starts it.\nfn main() {}\n"})
+        words = commit({"src/d.rt": "/// Another.\nfn d() {}\n"})
+        self.assertIn("nothing has to be proved", str(asked(words)))
+        # Main and the branch take each other's commit, so they have two last common ones.
+        git("checkout", "-q", "-b", "code", "main")
+        code = commit({"src/b.rt": "fn b() { go() }\n"})
+        git("checkout", "-q", "main")
+        ours = commit({"src/c.rt": "fn c() {}\n"})
+        git("merge", "-q", "--no-edit", code)
+        git("checkout", "-q", "code")
+        git("merge", "-q", "--no-edit", ours)
+        both = commit({"src/lib.rt": "/// Starts it.\nfn main() {}\n"})
+        for at in (both, words):
+            self.assertIn("nothing has to be proved", str(asked(at)))
+        git("checkout", "-q", "code")
+        changed = commit({"src/lib.rt": "fn main() { go() }\n"})
+        self.assertEqual(asked(changed), 1)
+        # Main stops proving the crate. The landing goes by the branch, so it still wants the proof.
+        commit({"BUILD.bazel": 'rattle_library(name = "cli", proved = False)\n'})
+        self.assertEqual(asked(changed), 1)
 
     def test_a_run_that_no_landing_counts_says_so(self):
         for started_from, said in (("origin/main", ""), ("HEAD~0", ""), ("theirs", "start it with --ref main")):

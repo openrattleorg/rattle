@@ -1,0 +1,145 @@
+//! The client's side of one HTTP/2 connection (RFC 9113): requests go out with
+//! `request`, `send_data` and `send_trailers`, and what the server answers
+//! comes back as events.
+//!
+//! Pure, as `crate::conn` is, on which it runs: the caller writes what
+//! `take_output` returns to the socket and gives what it reads to `recv`.
+//! Frames, HPACK, windows and errors are the same code for both sides.
+//!
+//! The fields of a head are the caller's business, in both directions. Only
+//! `:status` is read here, to tell a 1xx from the answer and that from
+//! trailers. The server may not push.
+
+use crate::conn;
+use crate::frame::{ErrorCode, FrameError, DEFAULT_MAX_FRAME_SIZE};
+use crate::hpack::Header;
+use crate::stream::State;
+
+/// What this client advertises in its first SETTINGS frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// How much of an answer the server may send before `release` gives room
+    /// back, on each stream and on all of them together. At least 65,535.
+    pub initial_window_size: u32,
+    /// From 16,384 to 16,777,215.
+    pub max_frame_size: u32,
+    pub max_header_list_size: u32,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config { initial_window_size: 1 << 20, max_frame_size: DEFAULT_MAX_FRAME_SIZE, max_header_list_size: 64 << 10 }
+    }
+}
+
+/// What the server did, in the order it did it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The head of an answer. Heads with a 1xx status may come before it, each
+    /// as an event of its own.
+    Response { stream: u32, headers: Vec<Header>, end_stream: bool },
+    /// Bytes of the body. Give them back with `release` once consumed.
+    Data { stream: u32, data: Vec<u8>, end_stream: bool },
+    /// Trailers, which end the answer.
+    Trailers { stream: u32, headers: Vec<Header> },
+    /// The stream ended early: the server reset it, or broke a rule on it. With
+    /// REFUSED_STREAM the server did nothing with the request, so it can be
+    /// sent again on another connection (section 8.7).
+    /// NO_ERROR after a whole answer only says that the server wants no more
+    /// of the request's body (section 8.1).
+    Reset { stream: u32, code: ErrorCode },
+    /// The server takes no further request on this connection. The streams
+    /// above `last_stream` follow, each as a `Reset` with REFUSED_STREAM, and
+    /// the others go on.
+    GoAway { last_stream: u32, code: ErrorCode },
+}
+
+/// One connection to a server.
+pub struct Connection(conn::Connection);
+
+impl Connection {
+    /// A connection with its preface and SETTINGS already queued; requests may
+    /// follow at once. `None` when the config is out of range.
+    pub fn new(config: Config) -> Option<Connection> {
+        let Config { initial_window_size, max_frame_size, max_header_list_size } = config;
+        conn::Connection::client(conn::Config {
+            // The server opens no stream.
+            max_concurrent_streams: 0,
+            initial_window_size,
+            max_frame_size,
+            max_header_list_size,
+            enable_connect_protocol: false,
+        }).map(Connection)
+    }
+
+    /// Sends a request's head on a new stream and returns the stream. `None`,
+    /// with nothing sent, if the server takes none now. If `is_over` is false
+    /// then, as many streams are open as it allows, and one may be free later.
+    pub fn request(&mut self, headers: &[Header], end_stream: bool) -> Option<u32> {
+        self.0.open(headers, end_stream)
+    }
+
+    /// Whether this connection takes no request any more: it failed, or the
+    /// server sent a GOAWAY. (After a billion requests the identifiers run out
+    /// too, and the caller sees only that `request` gives `None`.)
+    pub fn is_over(&self) -> bool {
+        self.0.is_closed() || self.0.is_over()
+    }
+
+    /// Sends as much of a request's body as the server's windows allow and
+    /// returns how much went. `end_stream` goes with the last byte only.
+    pub fn send_data(&mut self, stream: u32, data: &[u8], end_stream: bool) -> Result<usize, FrameError> {
+        self.0.send_data(stream, data, end_stream)
+    }
+
+    /// Sends trailers, which end the request. All of the body must be sent.
+    pub fn send_trailers(&mut self, stream: u32, headers: &[Header]) -> Result<(), FrameError> {
+        self.0.send_headers(stream, headers, true)
+    }
+
+    /// Body bytes the caller has consumed: lets the server send more. Needed
+    /// for every byte of every `Data` event, also after the stream ended.
+    pub fn release(&mut self, stream: u32, n: u32) -> Result<(), FrameError> {
+        self.0.release(stream, n)
+    }
+
+    /// Gives up on a request. Nothing more comes of its stream, not even a
+    /// `Reset`. Does nothing for a stream that has ended.
+    pub fn reset(&mut self, stream: u32, code: ErrorCode) {
+        if !matches!(self.0.state(stream), State::Idle | State::Closed) {
+            self.0.reset(stream, code);
+        }
+    }
+
+    /// Tells the server that the client is about to leave.
+    pub fn go_away(&mut self) {
+        self.0.go_away();
+    }
+
+    /// The state of a stream.
+    pub fn state(&self, stream: u32) -> State {
+        self.0.state(stream)
+    }
+
+    /// True once the connection has failed and sent GOAWAY; the caller writes
+    /// the remaining output and closes the socket.
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    /// Bytes to write to the socket.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        self.0.take_output()
+    }
+
+    /// Reads what arrived from the socket and returns what the server did.
+    pub fn recv(&mut self, bytes: &[u8]) -> Vec<Event> {
+        self.0.recv(bytes).into_iter().map(|event: conn::Event| match event {
+            conn::Event::Request { stream, headers, end_stream } => Event::Response { stream, headers, end_stream },
+            conn::Event::Data { stream, data, end_stream } => Event::Data { stream, data, end_stream },
+            conn::Event::Trailers { stream, headers } => Event::Trailers { stream, headers },
+            conn::Event::Reset { stream, code } => Event::Reset { stream, code },
+            conn::Event::GoAway { last_stream, code } => Event::GoAway { last_stream, code },
+        }).collect()
+    }
+}

@@ -1,0 +1,78 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{Code, Status};
+
+/// The largest message that a `Reader` takes unless it is told otherwise: 4 MiB, as in gRPC's other libraries.
+pub const DEFAULT_LIMIT: usize = 4 << 20;
+
+/// What stands before each message: whether it is compressed, and its length in four bytes.
+const PREFIX: usize = 5;
+
+/// Appends a message with its prefix to `out`, uncompressed. False, with nothing written, for 4 GiB or more.
+#[must_use]
+pub fn put(message: &[u8], out: &mut Vec<u8>) -> bool {
+    let Ok(length) = u32::try_from(message.len()) else { return false };
+    out.push(0);
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(message);
+    true
+}
+
+/// Finds the messages in the bytes of a stream, however those are cut into frames.
+#[derive(Debug)]
+pub struct Reader {
+    limit: usize,
+    held: Vec<u8>,
+    /// How much of `held` was given out already.
+    start: usize,
+}
+
+impl Reader {
+    /// A reader that refuses a message of more than `limit` bytes as soon as it sees its length.
+    pub fn new(limit: usize) -> Reader {
+        Reader { limit, held: Vec::new(), start: 0 }
+    }
+
+    /// Takes the next bytes of the stream.
+    pub fn push(&mut self, bytes: &[u8]) {
+        if self.start > 0 {
+            self.held.drain(..self.start);
+            self.start = 0;
+        }
+        self.held.extend_from_slice(bytes);
+    }
+
+    /// The next message, or `None` until more bytes come. After an error the stream can't be read any further.
+    pub fn next(&mut self) -> Result<Option<Vec<u8>>, Status> {
+        let held = &self.held[self.start..];
+        let Some(&flag) = held.first() else { return Ok(None) };
+        match flag {
+            0 => {}
+            // This crate never offers a compression, so nobody may use one.
+            1 => return Err(Status::new(Code::Internal, "a compressed message, though no compression was agreed on")),
+            _ => return Err(Status::new(Code::Internal, "a message begins with neither 0 nor 1")),
+        }
+        let Some(length) = held.get(1..PREFIX) else { return Ok(None) };
+        let length = u32::from_be_bytes([length[0], length[1], length[2], length[3]]) as usize;
+        if length > self.limit {
+            let limit = self.limit;
+            return Err(Status {
+                code: Code::ResourceExhausted,
+                message: format!("a message of {length} bytes, and the limit is {limit}"),
+            });
+        }
+        if held.len() - PREFIX < length {
+            return Ok(None);
+        }
+        let message = held[PREFIX..PREFIX + length].to_vec();
+        self.start += PREFIX + length;
+        Ok(Some(message))
+    }
+
+    /// Whether every byte so far belonged to a message that was given out. At the end of a stream anything else means
+    /// that a message was cut off.
+    pub fn is_empty(&self) -> bool {
+        self.start == self.held.len()
+    }
+}

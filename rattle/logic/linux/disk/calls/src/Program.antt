@@ -1,0 +1,392 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The calls of a program that replaces a file, and that they ask of the disk just what
+-- `RattleDisk.Replace` is about.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use Exchange
+from RattleDisk.Disk use
+    Action, Bytes, Name, act, create, created, file_at, rename, run, sync_file, sync_folder, write
+from RattleDisk.Lemmas use run_both
+from RattleDisk.Replace use eqb_itself, replace, writes
+from RattleDiskCalls.Effect use
+    Asked, Effect, Handle, Handles, Paths, System, ask, asked_first, effect, open_in, with_handle
+from RattleIntegers.Integer use pos
+from RattleLinux.SystemCalls use has_flag, has_only
+from native.Bool use eqb
+from native.List use drop, length, length-take_of_le, take, take-append-drop
+from std.Bool use false, true
+from std.List use List, [], append_assoc, flatten, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub called : (name : String) (arguments : List ℕ) (sent : List Bytes) (result : ℕ) → Exchange
+called name arguments sent result = record {
+  request = record { name = name; arguments = arguments; sent = sent };
+  received = [];
+  result = pos result;
+}
+
+-- Each `write` is given all that is left, and takes as much as its count says.
+abbrev pub write_all : (descriptor : ℕ) (left : Bytes) (counts : List ℕ) → List Exchange
+write_all descriptor left [] = []
+write_all descriptor left (count ∷ rest) =
+    called "write" [ descriptor, length left ] [ left ] count
+    ∷ write_all descriptor (drop count left) rest
+
+abbrev pub pieces : (left : Bytes) (counts : List ℕ) → List Bytes
+pieces left [] = []
+pieces left (count ∷ rest) = take count left ∷ pieces (drop count left) rest
+
+abbrev pub unwritten : (left : Bytes) (counts : List ℕ) → Bytes
+unwritten left [] = left
+unwritten left (count ∷ rest) = unwritten (drop count left) rest
+
+pub pieces_and_the_rest :
+    (left : Bytes) (counts : List ℕ) → flatten (pieces left counts) ++ unwritten left counts ≡ left
+unfolding flatten
+pieces_and_the_rest left [] = refl
+pieces_and_the_rest left (count ∷ rest) =
+    append_assoc (take count left) (flatten (pieces (drop count left) rest)) _
+    ∙ ap (λ it. take count left ++ it) (pieces_and_the_rest (drop count left) rest)
+    ∙ take-append-drop count left
+
+-- Linux writes no more than it is given.
+abbrev pub Fit : (left : Bytes) (counts : List ℕ) → Type 0
+Fit left [] = Unit {0}
+Fit left (count ∷ rest) = (count ≤ length left) × Fit (drop count left) rest
+
+mod _ (paths : Paths) where
+  -- These calls ask for these actions, and leave the system so.
+  abbrev pub Asks : System → List Exchange → List Action → System → Type 0
+  Asks now calls actions after =
+      ask paths now calls ≡ some (record { actions = actions; after = after })
+
+  -- One call, and then the others.
+  pub then_asks :
+      (now : System) (call : Exchange) (rest : List Exchange) (first second : List Action)
+      (handles : Handles) (after : System)
+      → effect paths now call ≡ some (first, handles)
+      → Asks (record { disk = run now.disk first; handles = handles }) rest second after
+      → Asks now (call ∷ rest) (first ++ second) after
+  then_asks now call rest first second handles after e it = rw (e, it) refl
+
+  -- What these ask for, and then what the calls after them do.
+  abbrev pub behind : Option Asked → (System → Option Asked) → Option Asked
+  behind none _ = none
+  behind (some first) rest = asked_first first.actions (rest first.after)
+
+  first_of_both : (own more : List Action) (it : Option Asked)
+      → asked_first (own ++ more) it ≡ asked_first own (asked_first more it)
+  first_of_both own more none = refl
+  first_of_both own more (some it) =
+      ap (λ all. some (record it { actions = all })) (append_assoc own more it.actions)
+
+  first_behind : (own : List Action) (first : Option Asked) (rest : System → Option Asked)
+      → behind (asked_first own first) rest ≡ asked_first own (behind first rest)
+  first_behind own none rest = refl
+  first_behind own (some first) rest = first_of_both own first.actions (rest first.after)
+
+  first_none : (it : Option Asked) → asked_first [] it ≡ it
+  first_none none = refl
+  first_none (some it) = refl
+
+  abbrev after_one : System → Effect → List Exchange → Option Asked
+  after_one now none _ = none
+  after_one now (some (own, handles)) more =
+      asked_first own (ask paths (record { disk = run now.disk own; handles = handles }) more)
+
+  ask_one : (now : System) (call : Exchange) (rest : List Exchange)
+      → ask paths now (call ∷ rest) ≡ after_one now (effect paths now call) rest
+  ask_one now call rest = go (effect paths now call)
+    where
+      go : (it : Effect)
+          → Path
+              (Option Asked)
+              (elim it [
+                | none ↦ none
+                | some (own, handles) ↦
+                    asked_first own
+                      (ask paths (record { disk = run now.disk own; handles = handles }) rest)
+              ])
+              (after_one now it rest)
+      go none = refl
+      go (some _) = refl
+
+  pub ask_both : (now : System) (calls rest : List Exchange)
+      → ask paths now (calls ++ rest) ≡ behind (ask paths now calls) λ middle. ask paths middle rest
+  ask_both now [] rest = sym (first_none (ask paths now rest))
+  ask_both now (call ∷ calls) rest =
+      ask_one now call (calls ++ rest)
+      ∙ go (λ next. ask_both next calls rest) (effect paths now call)
+      ∙ ap (λ it. behind it λ middle. ask paths middle rest) (sym (ask_one now call calls))
+    where
+      go :
+          ((next : System)
+            → ask paths next (calls ++ rest)
+              ≡ behind (ask paths next calls) λ middle. ask paths middle rest)
+          → (it : Effect)
+          → after_one now it (calls ++ rest)
+            ≡ behind (after_one now it calls) λ middle. ask paths middle rest
+      go deeper none = refl
+      go deeper (some (own, handles)) =
+          let next : System = record { disk = run now.disk own; handles = handles } in
+          ap (asked_first own) (deeper next)
+          ∙ sym (first_behind own (ask paths next calls) λ middle. ask paths middle rest)
+
+  pub both_ask :
+      (now middle after : System) (calls rest : List Exchange) (first second : List Action)
+      → Asks now calls first middle
+      → Asks middle rest second after
+      → Asks now (calls ++ rest) (first ++ second) after
+  both_ask now middle after calls rest first second one two =
+      ask_both now calls rest ∙ rw (one, two) refl
+
+  -- The descriptor is still the file's afterwards.
+  pub write_all_asks : (now : System) (descriptor n at : ℕ) (left : Bytes) (counts : List ℕ)
+      → now.handles descriptor ≡ some (Handle.to_file n at false)
+      → Fit left counts
+      → (handles : Handles) × ((end_ : ℕ) × (handles descriptor
+            ≡ some (Handle.to_file n end_ false)))
+        × Asks now
+            (write_all descriptor left counts)
+            (writes n at (pieces left counts))
+            (record { disk = run now.disk (writes n at (pieces left counts)); handles = handles })
+  write_all_asks now descriptor n at left [] here fit = (now.handles, (at, here), refl)
+  write_all_asks now descriptor n at left (count ∷ counts) here fit =
+      let handles : Handles =
+        with_handle now.handles descriptor (some (Handle.to_file n (at + count) false)) in
+      let next : System = record {
+        disk = act now.disk (write n at (take count left));
+        handles = handles;
+      } in
+      let later =
+        write_all_asks next descriptor n (at + count) (drop count left) counts
+          (rw (eqb_itself descriptor) refl) fit.1 in
+      let asked : Asks next (write_all descriptor (drop count left) counts)
+          (writes n (at + length (take count left)) (pieces (drop count left) counts))
+          (record {
+            disk =
+                run next.disk
+                  (writes n (at + length (take count left)) (pieces (drop count left) counts));
+            handles = later.0;
+          }) =
+        subst
+          (λ m.
+            Asks next (write_all descriptor (drop count left) counts)
+              (writes n (at + m) (pieces (drop count left) counts))
+              (record {
+                disk = run next.disk (writes n (at + m) (pieces (drop count left) counts));
+                handles = later.0;
+              }))
+          (sym (length-take_of_le count left fit.0)) later.2 in
+      (later.0, later.1,
+        then_asks now (called "write" [ descriptor, length left ] [ left ] count)
+          (write_all descriptor (drop count left) counts) [ write n at (take count left) ]
+          (writes n (at + length (take count left)) (pieces (drop count left) counts)) handles _
+          (rw here refl) asked)
+
+  -- ---- The whole program
+
+  -- The flags of `File::create`, and maybe others that change nothing here.
+  pub record Creates (flags : ℕ) : Type 0 where
+    pub known : has_only flags 0xa_07c3 ≡ true
+    pub creates : has_flag flags 0x40 ≡ true
+    pub truncates : has_flag flags 0x200 ≡ true
+    pub takes_what_is_there : has_flag flags 0x80 ≡ false
+    pub appends_not : has_flag flags 0x400 ≡ false
+
+  abbrev pub ending_calls :
+      (partial_path path folder_path : Bytes) (folder_flags descriptor folder_descriptor : ℕ)
+      → List Exchange
+  ending_calls partial_path path folder_path folder_flags descriptor folder_descriptor =
+      [ called "fsync" [ descriptor ] [] 0, called "close" [ descriptor ] [] 0,
+        called "rename" [] [ partial_path, path ] 0,
+        called "open" [ folder_flags, 0 ] [ folder_path ] folder_descriptor,
+        called "fsync" [ folder_descriptor ] [] 0 ]
+
+  -- The calls: open the partial file, write it, flush it, close it, rename it, open the folder and
+  -- flush it. The numbers are whatever Linux gave.
+  abbrev pub replace_calls :
+      (partial_path path folder_path : Bytes) (flags folder_flags descriptor folder_descriptor : ℕ)
+      → Bytes
+      → List ℕ
+      → List Exchange
+  replace_calls partial_path path folder_path flags folder_flags descriptor folder_descriptor bytes
+        counts =
+      called "open" [ flags, 0o666 ] [ partial_path ] descriptor ∷ write_all descriptor bytes counts
+      ++ ending_calls partial_path path folder_path folder_flags descriptor folder_descriptor
+
+  ending_asks :
+      (now : System) (partial_path path folder_path : Bytes)
+      (folder_flags descriptor folder_descriptor folder n end_ : ℕ) (name partial : Name)
+      → now.handles descriptor ≡ some (Handle.to_file n end_ false)
+      → paths.folder partial_path ≡ none
+      → paths.place partial_path ≡ some (folder, partial)
+      → paths.place path ≡ some (folder, name)
+      → paths.folder folder_path ≡ some folder
+      → has_only folder_flags 0x9_0100 ≡ true
+      → Asks now
+          (ending_calls partial_path path folder_path folder_flags descriptor folder_descriptor)
+          [ sync_file n, rename folder partial name, sync_folder folder ]
+          (record {
+            disk = run now.disk [ sync_file n, rename folder partial name, sync_folder folder ];
+            handles =
+                with_handle
+                  (with_handle now.handles descriptor none)
+                  folder_descriptor
+                  (some (Handle.to_folder folder));
+          })
+  ending_asks now partial_path path folder_path folder_flags descriptor folder_descriptor folder n
+        end_ name partial here partial_isnt_folder partial_is path_is folder_is only_reads =
+      let same_folder : eqb folder folder ≡ true = eqb_itself folder in
+      let same_number : eqb folder_descriptor folder_descriptor ≡ true =
+        eqb_itself folder_descriptor in
+      let fourth : System = record {
+        disk = run now.disk [ sync_file n, rename folder partial name ];
+        handles =
+            with_handle (with_handle now.handles descriptor none) folder_descriptor
+              (some (Handle.to_folder folder));
+      } in
+      let third : System = record {
+        disk = run now.disk [ sync_file n, rename folder partial name ];
+        handles = with_handle now.handles descriptor none;
+      } in
+      let second : System = record {
+        disk = act now.disk (sync_file n);
+        handles = with_handle now.handles descriptor none;
+      } in
+      let first : System = record { disk = act now.disk (sync_file n); handles = now.handles } in
+      let end : System = record fourth { disk = act fourth.disk (sync_folder folder) } in
+      let flush_folder : Exchange = called "fsync" [ folder_descriptor ] [] 0 in
+      let open_folder : Exchange =
+        called "open" [ folder_flags, 0 ] [ folder_path ] folder_descriptor in
+      let rename_it : Exchange = called "rename" [] [ partial_path, path ] 0 in
+      let close_it : Exchange = called "close" [ descriptor ] [] 0 in
+      let renames : Action = rename folder partial name in
+      let flushes : Action = sync_folder folder in
+      then_asks now (called "fsync" [ descriptor ] [] 0)
+        [ close_it, rename_it, open_folder, flush_folder ] [ sync_file n ] [ renames, flushes ]
+        now.handles end (rw here refl)
+        (then_asks first close_it [ rename_it, open_folder, flush_folder ] [] [ renames, flushes ]
+          second.handles end refl
+          (then_asks second rename_it [ open_folder, flush_folder ] [ renames ] [ flushes ]
+            third.handles end (rw (partial_isnt_folder, partial_is, path_is, same_folder) refl)
+            (then_asks third open_folder [ flush_folder ] [] [ flushes ] fourth.handles end
+              (rw (folder_is, only_reads) refl)
+              (then_asks fourth flush_folder [] [ flushes ] [] fourth.handles end
+                (rw same_number refl) refl))))
+
+  open_creates : (now : System) (path : Bytes) (flags descriptor folder : ℕ) (name : Name)
+      → paths.folder path ≡ none
+      → paths.place path ≡ some (folder, name)
+      → Creates flags
+      → effect paths now (called "open" [ flags, 0o666 ] [ path ] descriptor)
+        ≡ some ([ create folder name ],
+            with_handle now.handles descriptor
+              (some (Handle.to_file (created now.disk folder name) 0 false)))
+  open_creates now path flags descriptor folder name isnt_folder is creates =
+      rw (isnt_folder, is, creates.known) (go (file_at now.disk folder name) refl)
+    where
+      go : (found : Option ℕ)
+          → file_at now.disk folder name ≡ found
+          → open_in paths now flags descriptor folder name
+            ≡ some ([ create folder name ],
+                with_handle now.handles descriptor
+                  (some (Handle.to_file (created now.disk folder name) 0 false)))
+      go none e = rw (e, creates.creates, creates.appends_not) refl
+      go (some n) e =
+          rw (e, creates.takes_what_is_there, creates.truncates, creates.appends_not) refl
+
+  pub replace_asks :
+      (now : System) (partial_path path folder_path : Bytes)
+      (flags folder_flags descriptor folder_descriptor folder : ℕ) (name partial : Name)
+      (bytes : Bytes) (counts : List ℕ)
+      → paths.folder partial_path ≡ none
+      → paths.place partial_path ≡ some (folder, partial)
+      → paths.place path ≡ some (folder, name)
+      → paths.folder folder_path ≡ some folder
+      → Creates flags
+      → has_only folder_flags 0x9_0100 ≡ true
+      → Fit bytes counts
+      → (after : Handles) × Asks now
+          (replace_calls partial_path path folder_path flags folder_flags descriptor
+            folder_descriptor bytes counts)
+          (replace folder name partial (created now.disk folder partial) (pieces bytes counts))
+          (record {
+            disk = run now.disk (
+                replace folder name partial
+                  (created now.disk folder partial)
+                  (pieces bytes counts));
+            handles = after;
+          })
+  replace_asks now partial_path path folder_path flags folder_flags descriptor folder_descriptor
+        folder name partial bytes counts partial_isnt_folder partial_is path_is folder_is creates
+        only_reads fit =
+      let n : ℕ = created now.disk folder partial in
+      let opened : System = record {
+        disk = act now.disk (create folder partial);
+        handles = with_handle now.handles descriptor (some (Handle.to_file n 0 false));
+      } in
+      let written =
+        write_all_asks opened descriptor n 0 bytes counts (rw (eqb_itself descriptor) refl) fit in
+      let full : System = record {
+        disk = run opened.disk (writes n 0 (pieces bytes counts));
+        handles = written.0;
+      } in
+      let after : Handles =
+        with_handle (with_handle written.0 descriptor none) folder_descriptor
+          (some (Handle.to_folder folder)) in
+      let ending : List Exchange =
+        ending_calls partial_path path folder_path folder_flags descriptor folder_descriptor in
+      let rest : List Exchange = write_all descriptor bytes counts ++ ending in
+      let last : List Action = [ sync_file n, rename folder partial name, sync_folder folder ] in
+      let flushed =
+        ending_asks full partial_path path folder_path folder_flags descriptor folder_descriptor
+          folder n written.1.0 name partial written.1.1 partial_isnt_folder partial_is path_is
+          folder_is only_reads in
+      (after,
+        then_asks now (called "open" [ flags, 0o666 ] [ partial_path ] descriptor) rest
+          [ create folder partial ] (writes n 0 (pieces bytes counts) ++ last) opened.handles _
+          (open_creates now partial_path flags descriptor folder partial partial_isnt_folder
+            partial_is creates)
+          (subst
+            (λ it.
+              Asks opened rest (writes n 0 (pieces bytes counts) ++ last)
+                (record { disk = it; handles = after }))
+            (sym (run_both opened.disk (writes n 0 (pieces bytes counts)) last))
+            (both_ask opened full _ (write_all descriptor bytes counts) ending
+              (writes n 0 (pieces bytes counts)) last written.2 flushed)))
+
+  -- The first calls alone, for a program that stops there.
+  pub writing_asks :
+      (now : System) (partial_path : Bytes) (flags descriptor folder : ℕ) (partial : Name)
+      (bytes : Bytes) (counts : List ℕ)
+      → paths.folder partial_path ≡ none
+      → paths.place partial_path ≡ some (folder, partial)
+      → Creates flags
+      → Fit bytes counts
+      → let n : ℕ = created now.disk folder partial in
+        let actions : List Action = create folder partial ∷ writes n 0 (pieces bytes counts) in
+        (handles : Handles) × Asks now
+          (called "open" [ flags, 0o666 ] [ partial_path ] descriptor
+            ∷ write_all descriptor bytes counts)
+          actions
+          (record { disk = run now.disk actions; handles = handles })
+  writing_asks now partial_path flags descriptor folder partial bytes counts isnt_folder is creates
+        fit =
+      let n : ℕ = created now.disk folder partial in
+      let opened : System = record {
+        disk = act now.disk (create folder partial);
+        handles = with_handle now.handles descriptor (some (Handle.to_file n 0 false));
+      } in
+      let written =
+        write_all_asks opened descriptor n 0 bytes counts (rw (eqb_itself descriptor) refl) fit in
+      (written.0,
+        then_asks now (called "open" [ flags, 0o666 ] [ partial_path ] descriptor)
+          (write_all descriptor bytes counts) [ create folder partial ]
+          (writes n 0 (pieces bytes counts)) opened.handles _
+          (open_creates now partial_path flags descriptor folder partial isnt_folder is creates)
+          written.2)

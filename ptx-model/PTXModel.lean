@@ -19,6 +19,8 @@ public import PTXModel.EmittedGroupTests
 public import PTXModel.EmittedGroupSteps
 public import PTXModel.EmittedBlockSums
 public import PTXModel.EmittedBlockSumsProof
+public import PTXModel.EmittedExchanges
+public import PTXModel.EmittedExchangesProof
 public import PTXModel.EmittedVectorAdd
 public import PTXModel.EmittedVectorAddAnTT
 public import PTXModel.EmittedVectorAddProof
@@ -27,6 +29,17 @@ public import PTXModel.Elementwise
 public import PTXModel.EmittedSaxpy
 public import PTXModel.EmittedSaxpyProof
 public import PTXModel.EmittedSaxpyTests
+public import PTXModel.EmittedMatmul
+public import PTXModel.EmittedMatmulThread
+public import PTXModel.EmittedMatmulProof
+public import PTXModel.EmittedMatmulRaceProof
+public import PTXModel.EmittedMatmulTests
+public import PTXModel.EmittedMatmulAny
+public import PTXModel.EmittedMatmulAnyLoops
+public import PTXModel.EmittedMatmulAnyMemory
+public import PTXModel.EmittedMatmulAnyProof
+public import PTXModel.EmittedMatmulAnyThread
+public import PTXModel.EmittedMatmulAnyTests
 public import PTXModel.EmittedAccessTrace
 public import PTXModel.EmittedConflictTests
 public import PTXModel.EmittedRaceProof

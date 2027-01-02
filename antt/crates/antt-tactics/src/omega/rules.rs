@@ -9,8 +9,9 @@ use super::read::Stated;
 use super::solve::Gives;
 use crate::list::Function;
 use crate::matcher::{Binds, Costly, Key, LooksUp, Var, Vars};
+use crate::roles::{self, TurnRole};
 use crate::tc::RIGID;
-use antt_values::{Cx, DataId, Level, Machine, Map, Ren, Tag, Tm, Val, View};
+use antt_values::{Cx, Level, Machine, Map, Ren, Tag, Tm, Val, View};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -22,8 +23,7 @@ pub struct Lemma {
     /// in the order in which the call has read them
     pub number: u32,
     pub function: Function,
-    pub forward: bool,
-    pub backward: bool,
+    pub role: TurnRole<Pattern>,
     pub at_atoms: bool,
     /// under how many variables its term stands
     depth: u32,
@@ -31,8 +31,6 @@ pub struct Lemma {
     /// the arguments that the rest of the type names as it is written: a match may note these
     vars: Vec<Var>,
     in_brackets: Vec<Key>,
-    /// of a rule, the side that is not read
-    unread: Option<Pattern>,
     /// the atoms of each statement in its result
     pub(super) atoms: Vec<Vec<Val>>,
     /// those at which it is taken first
@@ -54,8 +52,6 @@ struct Arg {
 #[derive(Clone, Copy)]
 pub struct Pattern {
     pub value: Val,
-    /// it stands for `value → ⊥`
-    denied: bool,
     /// it names no variable and no level of its lemma
     pub closed: bool,
     head: Option<Head>,
@@ -165,10 +161,8 @@ impl Call<'_, '_, '_> {
             vars: of(|it| it.named).collect(),
             in_brackets: of(|it| it.in_brackets).map(|it| it.key).collect(),
             function,
-            forward: false,
-            backward: false,
+            role: TurnRole::AtAtoms,
             at_atoms: false,
-            unread: None,
             atoms: Vec::new(),
             triggers: Vec::new(),
             to_be_turned: false,
@@ -183,12 +177,19 @@ impl Call<'_, '_, '_> {
             let read = self.is_read(cx, last, false, &mut { PARTS })
                 && !self.statements_in(cx, (proof, last)).is_empty();
             if !read && !at_hand && self.is_read(cx, result, false, &mut { PARTS }) {
-                it.unread = self.unread(cx, &it, last, true);
-                it.forward = it.unread.is_some();
-            } else if read && self.statement(cx, result).is_none() {
-                it.unread = (self.unread(cx, &it, result, false))
-                    .filter(|_| !at_hand || self.may_be_proved_by_what_is_at_hand(result));
-                it.backward = it.unread.is_some();
+                if let Some((pattern, denied)) = self.unread(cx, &it, last, true) {
+                    it.role = TurnRole::Forward {
+                        pattern,
+                        denied,
+                        target: None,
+                    };
+                }
+            } else if read
+                && self.statement(cx, result).is_none()
+                && (!at_hand || roles::may_be_proved_at_hand(self.tc, result))
+                && let Some((pattern, _)) = self.unread(cx, &it, result, false)
+            {
+                it.role = TurnRole::Backward(pattern);
             }
             let form = self.tc.m.force(result);
             it.to_be_turned = matches!(&it.args[..], [it] if !it.named)
@@ -196,7 +197,7 @@ impl Call<'_, '_, '_> {
                 && (read || at_hand)
                 && !matches!(self.tc.m.view(form), View::RecTy(..));
         }
-        if !it.forward || !it.in_brackets.is_empty() {
+        if !it.role.is_forward() || !it.in_brackets.is_empty() {
             // (the premises come last)
             let plain = it.args.iter().filter(|it| !it.in_brackets);
             let mut later = plain.skip_while(|it| it.named);
@@ -215,7 +216,7 @@ impl Call<'_, '_, '_> {
             let at_once = !stated.is_empty() && it.has_no_variable() && !it.has_levels();
             it.at_atoms = !it.triggers.is_empty() || at_once || it.to_be_turned;
         }
-        (it.forward || it.backward || it.at_atoms).then(|| it.into())
+        (it.role.is_turning() || it.at_atoms).then(|| it.into())
     }
 
     /// The statements among the parts of the type, in records and in the sides of sums.
@@ -257,19 +258,11 @@ impl Call<'_, '_, '_> {
         })
     }
 
-    /// No universe, and no data type without an index: a function at hand that ends there is more likely an operation than a proof.
-    fn may_be_proved_by_what_is_at_hand(&mut self, ty: Val) -> bool {
-        let ty = self.tc.m.force(ty);
-        match self.tc.m.view(ty) {
-            View::Type(_) => false,
-            View::Data(d, _, _, args) => args.len() > self.tc.m.data(d).params.len(),
-            _ => true,
-        }
-    }
-
-    /// The side as a rule's pattern: nothing depends on the last argument, and the side shows the others.
-    fn unread(&mut self, cx: Cx, of: &Lemma, side: Val, premise: bool) -> Option<Pattern> {
-        let denied = premise.then(|| self.denied(side)).flatten();
+    /// The side as a rule's pattern (with whether it stood under `¬`): nothing depends on the last argument, and the side shows the others.
+    fn unread(&mut self, cx: Cx, of: &Lemma, side: Val, premise: bool) -> Option<(Pattern, bool)> {
+        let denied = premise
+            .then(|| roles::denied(self.tc, &self.kit, side))
+            .flatten();
         let value = denied.unwrap_or(side);
         let form = self.tc.m.force(value);
         if matches!(self.tc.m.view(form), View::Pi(..) | View::RecTy(..)) {
@@ -278,31 +271,23 @@ impl Call<'_, '_, '_> {
         let (last, others) = of.args.split_last()?;
         let shown = self.shown_by(cx, of, value);
         let is_shown = |it: &Arg| it.in_brackets || shown.contains(&it.var.key);
-        (others.iter().all(is_shown) && self.is_a_premise(cx, last)).then(|| Pattern {
-            value,
-            denied: denied.is_some(),
-            closed: false,
-            head: self.head(value),
+        (others.iter().all(is_shown) && self.is_a_premise(cx, last)).then(|| {
+            (
+                Pattern {
+                    value,
+                    closed: false,
+                    head: self.head(value),
+                },
+                denied.is_some(),
+            )
         })
     }
 
-    /// `A`, of `A → ⊥`.
-    fn denied(&mut self, ty: Val) -> Option<Val> {
-        let (dom, pi) = self.tc.term_pi(ty)?;
-        let x = self.tc.rigid(dom).1;
-        let cod = self.tc.m.pi_cod(pi, x);
-        self.is_data(cod, self.kit.bottom.0).then_some(dom)
-    }
-
-    fn is_data(&mut self, ty: Val, d: DataId) -> bool {
-        let ty = self.tc.m.force(ty);
-        matches!(self.tc.m.view(ty), View::Data(its, ..) if its == d)
-    }
-
     fn is_a_premise(&mut self, cx: Cx, it: &Arg) -> bool {
-        let known = it.premise.get().unwrap_or_else(|| {
-            !self.is_data(it.var.ty, self.kit.nat.0) && self.tc.nothing_depends_on_it(cx, it.pi)
-        });
+        let known = it
+            .premise
+            .get()
+            .unwrap_or_else(|| roles::is_premise_like(self.tc, cx, &self.kit, it.var.ty, it.pi));
         it.premise.set(Some(known));
         known
     }
@@ -359,7 +344,6 @@ impl Call<'_, '_, '_> {
                 {
                     found.push(Pattern {
                         value,
-                        denied: false,
                         closed: !of.has_levels() && !self.tc.names_a_rigid(value),
                         head: self.head(value),
                     });
@@ -567,20 +551,29 @@ impl Call<'_, '_, '_> {
 
     /// The rule at all but its last argument, if its unread side converts with the type then.
     fn turned(&mut self, cx: Cx, rule: &Lemma, ty: Val) -> Option<Rc<Applied>> {
-        let pattern = rule.unread?;
+        let (pattern, forward, denied) = match rule.role {
+            TurnRole::Forward {
+                pattern, denied, ..
+            } => (pattern, true, denied),
+            TurnRole::Backward(pattern) => (pattern, false, false),
+            TurnRole::AtAtoms => return None,
+        };
         let key = (rule.number, ty, cx.env.list, self.lemmas.late.fired.on);
         if let Some(known) = self.lemmas.rules.turned.get(&key) {
             return known.clone();
         }
         let find = |call: &mut Self| {
-            let place = if pattern.denied { call.denied(ty)? } else { ty };
+            let place = match denied {
+                true => roles::denied(call.tc, &call.kit, ty)?,
+                false => ty,
+            };
             call.may_fit(&pattern, place).then_some(())?;
             let upto = (rule, rule.args.len() - 1);
             let it = call.applied(cx, upto, (pattern.value, place), None);
             call.lemmas.missed(rule, it.as_ref().err());
             let it = it.ok()?;
             let (dom, pi) = call.tc.term_pi(it.ty)?;
-            let side = match rule.forward {
+            let side = match forward {
                 true => dom,
                 false => {
                     let x = call.tc.rigid(dom).1;
@@ -612,7 +605,7 @@ impl Call<'_, '_, '_> {
         from: usize,
         it: Given,
     ) -> Option<(usize, Given)> {
-        let mut rules = (rules.iter().enumerate().skip(from)).filter(|it| it.1.forward);
+        let mut rules = (rules.iter().enumerate().skip(from)).filter(|it| it.1.role.is_forward());
         rules.find_map(|(k, rule)| {
             let rule = self.turned(cx, rule, it.ty)?;
             let mut made = self.with_proofs(&rule, &[], Some(it));
@@ -625,12 +618,15 @@ impl Call<'_, '_, '_> {
 
     /// The first backward rule that fits the goal: the rule at all but its last argument, and that argument's type.
     pub fn turned_backward(&mut self, cx: Cx, rules: &[Rc<Lemma>], goal: Val) -> Option<(Pf, Val)> {
-        rules.iter().filter(|it| it.backward).find_map(|rule| {
-            let rule = self.turned(cx, rule, goal)?;
-            let premise = self.tc.term_pi(rule.ty)?.0;
-            let premise = self.of_the_context(cx, premise)?;
-            Some((self.with_proofs(&rule, &[], None).proof, premise))
-        })
+        rules
+            .iter()
+            .filter(|it| it.role.is_backward())
+            .find_map(|rule| {
+                let rule = self.turned(cx, rule, goal)?;
+                let premise = self.tc.term_pi(rule.ty)?.0;
+                let premise = self.of_the_context(cx, premise)?;
+                Some((self.with_proofs(&rule, &[], None).proof, premise))
+            })
     }
 }
 

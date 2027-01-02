@@ -93,6 +93,12 @@ impl<'src> Checker<'src> {
         if let Some((at, error)) = self.first_uncomputable(purpose, span) {
             return self.report(at, error);
         }
+        if self.is_repeated(whole)
+            && !self.is_copy(ty)
+            && let Some(at) = self.first_sized_by_closure(span)
+        {
+            return self.report(at, Error::GenericConstant);
+        }
 
         self.promote_pointed(value);
         self.promote_kept(value);
@@ -116,5 +122,33 @@ impl<'src> Checker<'src> {
             let empty = self.cx.add(ExprKind::Repeat(again, length), array, span);
             self.cx.add_promoted(self.cx.own_id(), empty);
         }
+    }
+    /// Whether it is the `const { .. }` of `[const { .. }; N]`. The elements are all copies of one value.
+    fn is_repeated(&self, whole: Expr) -> bool
+        requires { HasExpr self.now.cx whole }
+    {
+        for index in 0..self.cx.len() {
+            if matches!(self.cx.kind(self.cx.nth(index)), ExprKind::Repeat(it, _) if it == whole) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Something in the block that may do another thing for a larger closure, whose size only the generic
+    /// function's callers know. The check that the block allocates nothing can't tell then.
+    fn first_sized_by_closure(&mut self, block: Span) -> Option<Span>
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if is_in(self.cx.span(expr), block)
+                && self.may_ask_a_size(expr)
+                && self.is_generic_by_closure(expr)
+            {
+                return Some(self.cx.span(expr));
+            }
+        }
+        None
     }
 }

@@ -23,6 +23,7 @@ Paths are under `antt/WinLoad/`. The files in `lean/WinLoad/` have the same name
 | Parse | The parser |
 | Loading | The process, `Documented`, `Assumed` and `WhenLoaded` |
 | Proofs | What `docs/CLAIM.md` lists as proved |
+| MappedImage | Structural properties of Rattle's five-section layout (`.ptrs`, `.rdata`, `.text`, `.data`, `.idata`), `rattle_stack_fits` (for multiples of 64 KiB; `routines.rt::stack_bytes` rounds `--stack-size` to 4 KiB pages, so non-64 KiB multiples lie outside `WinLoad`), and a hand-built sample PE file (`rattleSample`, using `routines.rt::lists()` import slots) checked against `parse`, `Checked`, `byte_at_start`, and 6 planted faults. Only in AnTT |
 | Tests | A small file that is accepted, 42 faults that are refused, each for its reason, and 3 claims that the model must not make |
 
 To trust the model, read the files before `Proofs`.

@@ -142,6 +142,9 @@ fn a_store_over_https_never_speaks_plain_http() {
         let mut first = [0; 1];
         stream.read_exact(&mut first).unwrap();
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+        // The rest of the `ClientHello` is read too. A socket closed with bytes unread resets the connection, and the
+        // client may then never see the answer.
+        let _ = stream.read_to_end(&mut Vec::new());
         first[0]
     });
     let store = Store::new(test_config(address.to_string()), certificates::roots(1));

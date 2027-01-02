@@ -6,6 +6,7 @@
 //! writes the output.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::links::Links;
@@ -44,15 +45,16 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 /// The file of module `name` declared in `parent` (a file under `src`):
-/// `NAME.rt`, `NAME.rs` or `NAME/mod.rs` in the parent's own folder, which for
-/// `lib.rt`, `main.rt` and `mod.rs` is the folder they are in, and for
-/// `a.rt` is `a/`. Exactly one of the three must be there, as for the compiler.
+/// `NAME.rt`, `NAME.rs`, `NAME/mod.rt` or `NAME/mod.rs` in the parent's own folder, which
+/// for `lib.rt`, `main.rt`, `mod.rt` and `mod.rs` is the folder they are in, and for
+/// `a.rt` is `a/`. Exactly one of the four must be there, as for the compiler.
 pub fn module_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let folder = match parent.file_name().and_then(|n| n.to_str()) {
-        Some("lib.rt" | "main.rt" | "mod.rs") => parent.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        Some("lib.rt" | "main.rt" | "mod.rt" | "mod.rs") => parent.parent().unwrap_or(Path::new(".")).to_path_buf(),
         _ => parent.with_extension(""),
     };
-    let places = [folder.join(format!("{name}.rt")), folder.join(format!("{name}.rs")), folder.join(name).join("mod.rs")];
+    let held = folder.join(name);
+    let places = [folder.join(format!("{name}.rt")), folder.join(format!("{name}.rs")), held.join("mod.rt"), held.join("mod.rs")];
     let mut there = places.iter().filter(|path| path.is_file());
     match (there.next(), there.next()) {
         (Some(file), None) => Ok(file.clone()),
@@ -130,4 +132,13 @@ pub fn generate(dir: &Path, out: &Path) -> Result<Vec<String>, String> {
         fs::rename(&partial, out.join(name)).map_err(|e| format!("{}: {e}", out.display()))?;
     }
     Ok(pages.into_iter().map(|(name, _)| name).collect())
+}
+
+/// Writes `text` to `out`. A reader that has gone, such as `head` when it has its lines, has what it
+/// wanted: that is no error.
+pub fn print(text: &str, out: &mut impl Write) -> Result<(), String> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(format!("can't write to standard output: {error}")),
+        _ => Ok(()),
+    }
 }

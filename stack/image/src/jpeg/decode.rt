@@ -16,6 +16,11 @@ use crate::{Error, Image, check_size};
 /// the limit stops a small file from making the reader pass over a large
 /// picture again and again.
 const MAX_SCANS: usize = 1000;
+/// The most work of all scans together: 32 passes over the blocks of the
+/// largest picture. A scan of a large picture can be a few bytes (runs of
+/// empty blocks), so the number of scans alone does not bound the work.
+/// A scan that refines counts for more, see `scan_work`.
+const MAX_SCAN_WORK: usize = crate::MAX_PIXELS as usize / 2;
 /// The most blocks one MCU of an interleaved scan may hold (B.2.3).
 const MAX_MCU_BLOCKS: usize = 10;
 
@@ -98,6 +103,8 @@ struct Decoder<'a> {
     scans: usize,
     /// Bitplanes already decoded per (component, zigzag coefficient) for progressive scans.
     seen_bits: [[u16; 64]; 4],
+    /// The work of those scans (`MAX_SCAN_WORK`).
+    work: usize,
 }
 
 /// The picture in `bytes`, a JPEG file.
@@ -117,6 +124,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Image, Error> {
         meta: Meta::default(),
         scans: 0,
         seen_bits: [[0u16; 64]; 4],
+        work: 0,
     };
     while decoder.segment()? {}
     decoder.finish()
@@ -356,6 +364,10 @@ impl<'a> Decoder<'a> {
                     Some(self.tables.quant[component.table].ok_or(Error::Invalid("missing quantisation table"))?);
             }
         }
+        self.work = self.work.saturating_add(scan_work(frame, &scan));
+        if self.work > MAX_SCAN_WORK {
+            return Err(Error::Invalid("too many scans"));
+        }
         let mut bits = Bits::new(self.data, self.pos);
         decode_scan(frame, &self.tables, &scan, &mut bits)?;
         self.pos = bits.pos;
@@ -463,6 +475,17 @@ fn parse_scan(frame: &Frame, tables: &Tables, body: &[u8]) -> Result<Scan, Error
         }
     }
     Ok(Scan { components, kind, start, end, shift: low })
+}
+
+/// The work of a scan: the blocks of its components, which it passes over. One
+/// that refines AC coefficients looks at its whole band in each block, also in
+/// a run of empty ones, so each 16 coefficients count like another block.
+fn scan_work(frame: &Frame, scan: &Scan) -> usize {
+    let blocks: usize = scan.components.iter().map(|&(index, ..)| frame.components[index].blocks_across * frame.components[index].blocks_down).sum();
+    match scan.kind {
+        Kind::AcRefine => blocks * (1 + (scan.end + 1 - scan.start) / 16),
+        _ => blocks,
+    }
 }
 
 /// What a scan carries from block to block: the last DC coefficient of

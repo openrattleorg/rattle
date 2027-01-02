@@ -36,7 +36,7 @@
 //! its records stay in the file until `compact`, so call it now and then.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The largest payload `enqueue` accepts: 1 MiB.
@@ -186,7 +186,9 @@ impl Durable {
     /// the file, its entries and the next id.
     fn open_locked(path: &Path) -> Result<(File, Vec<Entry>, u64), Error> {
         let mut reader = OpenOptions::new().read(true).write(true).create(true).open(path)?;
-        let (entries, next_id, kept) = replay(&mut reader)?;
+        // Use the same buffer for the records and the lookahead for a torn tail.
+        // Truncation uses the number of bytes replayed, not the file's read-ahead position.
+        let (entries, next_id, kept) = replay(&mut BufReader::new(&mut reader))?;
         // A torn record left in place would sit in front of the next one.
         if reader.metadata()?.len() > kept {
             reader.set_len(kept)?;
@@ -641,7 +643,7 @@ fn find(entries: &[Entry], id: u64) -> Option<usize> {
 
 /// Reads until `buf` is full or the file ends; returns how many bytes were
 /// read.
-fn read_up_to(file: &mut File, buf: &mut [u8]) -> Result<usize, Error> {
+fn read_up_to(file: &mut impl Read, buf: &mut [u8]) -> Result<usize, Error> {
     let mut done = 0;
     while done < buf.len() {
         match file.read(&mut buf[done..]) {
@@ -780,7 +782,7 @@ fn apply(entries: &mut Vec<Entry>, last_id: &mut u64, body: &[u8]) -> Result<(),
 /// Whether `bytes` and all the rest of the file are zeros, as a file that
 /// grew in a crash before its data was written. The tail may be any length:
 /// it is read in pieces.
-fn only_zeros_left(file: &mut File, bytes: &[u8]) -> Result<bool, Error> {
+fn only_zeros_left(file: &mut impl Read, bytes: &[u8]) -> Result<bool, Error> {
     if bytes.iter().any(|&b| b != 0) {
         return Ok(false);
     }
@@ -799,7 +801,7 @@ fn only_zeros_left(file: &mut File, bytes: &[u8]) -> Result<bool, Error> {
 /// Replays the file: the entries in id order, the next id and how many bytes
 /// the complete records take. A torn last record is left out of that count;
 /// any other damage is `Error::Corrupt`.
-fn replay(file: &mut File) -> Result<(Vec<Entry>, u64, u64), Error> {
+fn replay(file: &mut impl Read) -> Result<(Vec<Entry>, u64, u64), Error> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut last_id = 0u64;
     let mut kept = 0u64;

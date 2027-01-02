@@ -1,0 +1,505 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Whole ceremonies with a device of the test's own: its key is fixed, and each test changes one thing in what it sends.
+
+use super::*;
+use auth::passkey::{MIN_CHALLENGE, Refused};
+use crypto::p256::SigningKey;
+use crypto::sha2::sha256;
+use db::store::Database;
+use std::ops::Deref;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+const NOW: u64 = 1_800_000_000;
+const ALICE: &[u8] = b"handle of alice";
+const BOB: &[u8] = b"handle of bob";
+const ORIGIN: &str = "https://app.example.com";
+/// User present, user verified, may be backed up, is backed up.
+const PRESENT: u8 = 1;
+const VERIFIED: u8 = 4;
+const MAY_BACK_UP: u8 = 8;
+const BACKED_UP: u8 = 16;
+
+struct Device {
+    key: SigningKey,
+    id: Vec<u8>,
+    flags: u8,
+    count: u32,
+    origin: &'static str,
+    rp_id: &'static str,
+}
+
+fn device() -> Device {
+    let key = SigningKey::from_bytes(&[7; 32]).unwrap();
+    Device { key, id: b"the passkey".to_vec(), flags: PRESENT | VERIFIED | MAY_BACK_UP, count: 1, origin: ORIGIN, rp_id: "example.com" }
+}
+
+impl Device {
+    fn client_data(&self, kind: &str, challenge: &str) -> Vec<u8> {
+        format!(r#"{{"type":"webauthn.{kind}","challenge":"{challenge}","origin":"{}","crossOrigin":false}}"#, self.origin).into_bytes()
+    }
+
+    fn data(&self, flags: u8) -> Vec<u8> {
+        [&sha256(self.rp_id.as_bytes())[..], &[flags], &self.count.to_be_bytes()].concat()
+    }
+
+    fn json(&self, response: &[(&'static str, &[u8])]) -> String {
+        let response = object(response.iter().map(|(name, value)| (*name, bytes(value))));
+        json::encode(&object([("type", string("public-key")), ("id", bytes(&self.id)), ("rawId", bytes(&self.id)), ("response", response)]))
+    }
+
+    /// The answer to `navigator.credentials.create`.
+    fn create(&self, challenge: &str) -> String {
+        let point = self.key.public_key();
+        let key = [&b"\xa5\x01\x02\x03\x26\x20\x01\x21\x58\x20"[..], &point[1..33], b"\x22\x58\x20", &point[33..]].concat();
+        let data = [&self.data(self.flags | 64)[..], &[9; 16], &(self.id.len() as u16).to_be_bytes(), &self.id, &key].concat();
+        let attestation = [&b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58"[..], &[data.len() as u8], &data].concat();
+        self.json(&[("clientDataJSON", &self.client_data("create", challenge)), ("attestationObject", &attestation)])
+    }
+
+    /// The answer to `navigator.credentials.get`.
+    fn get(&self, challenge: &str, handle: &[u8]) -> String {
+        self.get_with(&self.client_data("get", challenge), handle)
+    }
+
+    /// The same with this as the browser's data.
+    fn get_with(&self, client_data: &[u8], handle: &[u8]) -> String {
+        let data = self.data(self.flags);
+        let signature = self.key.sign(&[&data[..], &sha256(client_data)].concat()).to_der();
+        self.json(&[("clientDataJSON", client_data), ("authenticatorData", &data), ("signature", &signature), ("userHandle", handle)])
+    }
+}
+
+fn site() -> Site {
+    Site { rp_id: "example.com".into(), name: "The app".into(), origins: vec![ORIGIN.into(), "https://example.com:8443".into()] }
+}
+
+/// A database file that is removed after its test.
+struct File(PathBuf);
+
+impl File {
+    fn new() -> File {
+        static FILES: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("passkeys-{}-{}.db", std::process::id(), FILES.fetch_add(1, Ordering::SeqCst));
+        File(std::env::temp_dir().join(name))
+    }
+
+    fn open(&self) -> Arc<Mutex<Database>> {
+        Arc::new(Mutex::new(Database::open(&self.0).unwrap()))
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct Served {
+    passkeys: Passkeys<Table>,
+    _file: File,
+}
+
+impl Deref for Served {
+    type Target = Passkeys<Table>;
+
+    fn deref(&self) -> &Passkeys<Table> {
+        &self.passkeys
+    }
+}
+
+fn passkeys() -> Served {
+    let file = File::new();
+    Served { passkeys: Passkeys::new(site(), Table::open(file.open()).unwrap()).unwrap(), _file: file }
+}
+
+/// A request from the browser that holds `cookie`. It names another site wherever a request can.
+fn request(cookie: Option<&str>) -> Request {
+    let mut headers = vec![
+        ("Host".to_owned(), "evil.example".to_owned()),
+        ("Origin".to_owned(), "https://evil.example".to_owned()),
+        ("Content-Type".to_owned(), "application/json".to_owned()),
+    ];
+    headers.extend(cookie.map(|value| ("Cookie".to_owned(), format!("{COOKIE}={value}"))));
+    Request { method: "POST".into(), path: "/".into(), query: None, version: (1, 1), headers }
+}
+
+fn account(handle: &[u8]) -> Account<'_> {
+    Account { handle, name: "alice@example.com", display_name: "Alice" }
+}
+
+fn body(answer: &Response) -> Value {
+    json::decode(std::str::from_utf8(&answer.body).unwrap()).unwrap()
+}
+
+/// The browser's new cookie and the challenge.
+fn started(answer: Result<Response, Error>) -> (String, String) {
+    let answer = answer.unwrap();
+    let field = answer.headers().iter().find(|(name, _)| name == "Set-Cookie").unwrap().1.clone();
+    let cookie = field.strip_prefix(COOKIE).unwrap().strip_prefix('=').unwrap().split(';').next().unwrap().to_owned();
+    (cookie, body(&answer).get("challenge").unwrap().as_str().unwrap().to_owned())
+}
+
+fn register(passkeys: &Passkeys<Table>, device: &Device, handle: &[u8]) -> Result<Passkey, Error> {
+    let (cookie, challenge) = started(passkeys.register_start(&request(None), &account(handle), NOW));
+    passkeys.register_finish(&request(Some(&cookie)), device.create(&challenge).as_bytes(), handle, NOW)
+}
+
+fn sign_in(passkeys: &Passkeys<Table>, device: &Device, handle: &[u8]) -> Result<SignedIn, Error> {
+    let (cookie, challenge) = started(passkeys.sign_in_start(&request(None), NOW));
+    passkeys.sign_in_finish(&request(Some(&cookie)), device.get(&challenge, handle).as_bytes(), NOW)
+}
+
+#[test]
+fn a_new_passkey_signs_in_and_its_state_is_kept() {
+    let (passkeys, mut device) = (passkeys(), device());
+    let made = register(&passkeys, &device, ALICE).unwrap();
+    assert_eq!((made.handle.as_slice(), &made.credential.id, made.credential.sign_count), (ALICE, &device.id, 1));
+    assert!(made.credential.backup_eligible && !made.credential.backed_up);
+    assert_eq!(passkeys.store().of(ALICE), Ok(vec![made.clone()]), "all of it is stored");
+    (device.count, device.flags) = (5, device.flags | BACKED_UP);
+    assert_eq!(sign_in(&passkeys, &device, ALICE), Ok(SignedIn { handle: ALICE.to_vec(), id: device.id.clone(), counter_stuck: false }));
+    let after = passkeys.store().find(&device.id).unwrap().unwrap();
+    assert_eq!(after, Passkey { credential: Credential { sign_count: 5, backed_up: true, ..made.credential }, ..made });
+}
+
+#[test]
+fn a_copied_passkey_stays_noticed() {
+    let (passkeys, mut device) = (passkeys(), device());
+    register(&passkeys, &device, ALICE).unwrap();
+    for (count, stuck) in [(9, false), (3, true), (4, true), (9, true), (10, false)] {
+        device.count = count;
+        assert_eq!(sign_in(&passkeys, &device, ALICE).unwrap().counter_stuck, stuck, "{count}");
+    }
+}
+
+#[test]
+fn the_page_is_asked_for_a_passkey_that_needs_no_name() {
+    let (passkeys, device) = (passkeys(), device());
+    register(&passkeys, &device, ALICE).unwrap();
+    let answer = passkeys.register_start(&request(None), &account(ALICE), NOW).unwrap();
+    let options = body(&answer);
+    let expected = r#"{"rp":{"id":"example.com","name":"The app"},
+        "user":{"id":"aGFuZGxlIG9mIGFsaWNl","name":"alice@example.com","displayName":"Alice"},
+        "pubKeyCredParams":[{"type":"public-key","alg":-7},{"type":"public-key","alg":-257}],
+        "excludeCredentials":[{"type":"public-key","id":"dGhlIHBhc3NrZXk"}],
+        "authenticatorSelection":{"residentKey":"required","requireResidentKey":true,"userVerification":"required"},
+        "attestation":"none","timeout":300000}"#;
+    let Value::Object(expected) = json::decode(expected).unwrap() else { panic!() };
+    for (name, value) in &expected {
+        assert_eq!(options.get(name), Some(value), "{name}");
+    }
+    let Value::Object(options) = options else { panic!() };
+    assert_eq!(options.len(), expected.len() + 1, "and the challenge");
+    let field = |name: &str| answer.headers().iter().find(|(n, _)| n == name).unwrap().1.clone();
+    assert_eq!(field("Cache-Control"), "no-store");
+    let cookie = field("Set-Cookie");
+    for part in ["__Host-passkeys=", "; Path=/", "; Secure", "; HttpOnly", "; SameSite=Lax", "; Max-Age=300"] {
+        assert!(cookie.contains(part), "{part} in {cookie}");
+    }
+    let answer = passkeys.sign_in_start(&request(None), NOW).unwrap();
+    let options = body(&answer);
+    let Value::Object(members) = &options else { panic!() };
+    assert_eq!(members.len(), 4, "nothing about any passkey: {members:?}");
+    assert_eq!(options.get("rpId"), Some(&string("example.com")));
+    assert_eq!(options.get("userVerification"), Some(&string("required")));
+}
+
+#[test]
+fn a_challenge_is_new_each_time_and_long_enough() {
+    let passkeys = passkeys();
+    let (cookie, first) = started(passkeys.sign_in_start(&request(None), NOW));
+    let (again, second) = started(passkeys.sign_in_start(&request(Some(&cookie)), NOW));
+    assert_ne!(first, second);
+    assert_eq!(cookie, again, "one name for each browser, so two tabs work");
+    assert!(base64url::decode(&first).unwrap().len() >= MIN_CHALLENGE.max(32));
+    for odd in ["", "short", &format!("{cookie}; {COOKIE}={cookie}")] {
+        assert_ne!(started(passkeys.sign_in_start(&request(Some(odd)), NOW)).0, odd, "a name that is not ours");
+    }
+}
+
+#[test]
+fn two_tabs_of_one_browser_work_side_by_side() {
+    let (passkeys, device) = (passkeys(), device());
+    register(&passkeys, &device, ALICE).unwrap();
+    let (cookie, first) = started(passkeys.sign_in_start(&request(None), NOW));
+    let browser = request(Some(&cookie));
+    let (_, second) = started(passkeys.sign_in_start(&browser, NOW));
+    for challenge in [second, first] {
+        assert!(passkeys.sign_in_finish(&browser, device.get(&challenge, ALICE).as_bytes(), NOW).is_ok());
+    }
+}
+
+#[test]
+fn an_answer_works_once() {
+    let (passkeys, device) = (passkeys(), device());
+    let (cookie, challenge) = started(passkeys.register_start(&request(None), &account(ALICE), NOW));
+    let (browser, sent) = (request(Some(&cookie)), device.create(&challenge));
+    assert!(passkeys.register_finish(&browser, sent.as_bytes(), ALICE, NOW).is_ok());
+    passkeys.store().remove(ALICE, &device.id).unwrap();
+    assert_eq!(passkeys.register_finish(&browser, sent.as_bytes(), ALICE, NOW), Err(Error::NotStarted));
+    register(&passkeys, &device, ALICE).unwrap();
+    let (cookie, challenge) = started(passkeys.sign_in_start(&request(None), NOW));
+    let (browser, sent) = (request(Some(&cookie)), device.get(&challenge, ALICE));
+    assert!(passkeys.sign_in_finish(&browser, sent.as_bytes(), NOW).is_ok());
+    assert_eq!(passkeys.sign_in_finish(&browser, sent.as_bytes(), NOW), Err(Error::NotStarted));
+}
+
+#[test]
+fn a_wrong_answer_uses_the_challenge_up() {
+    let (passkeys, good) = (passkeys(), device());
+    register(&passkeys, &good, ALICE).unwrap();
+    let (cookie, challenge) = started(passkeys.sign_in_start(&request(None), NOW));
+    let browser = request(Some(&cookie));
+    let wrong = Device { key: SigningKey::from_bytes(&[8; 32]).unwrap(), ..device() };
+    assert_eq!(passkeys.sign_in_finish(&browser, wrong.get(&challenge, ALICE).as_bytes(), NOW), Err(Error::Refused(Refused::BadSignature)));
+    assert_eq!(passkeys.sign_in_finish(&browser, good.get(&challenge, ALICE).as_bytes(), NOW), Err(Error::NotStarted));
+}
+
+#[test]
+fn a_challenge_expires() {
+    let (passkeys, device) = (passkeys(), device());
+    register(&passkeys, &device, ALICE).unwrap();
+    for (later, works) in [(LIFETIME, true), (LIFETIME + 1, false)] {
+        let (cookie, challenge) = started(passkeys.sign_in_start(&request(None), NOW));
+        let result = passkeys.sign_in_finish(&request(Some(&cookie)), device.get(&challenge, ALICE).as_bytes(), NOW + later);
+        assert_eq!(result.is_ok(), works, "{later}: {result:?}");
+    }
+}
+
+#[test]
+fn only_the_browser_that_asked_can_answer() {
+    let (passkeys, device) = (passkeys(), device());
+    register(&passkeys, &device, ALICE).unwrap();
+    let (cookie, challenge) = started(passkeys.sign_in_start(&request(None), NOW));
+    let (other, _) = started(passkeys.sign_in_start(&request(None), NOW));
+    let sent = device.get(&challenge, ALICE);
+    for browser in [None, Some(other.as_str())] {
+        assert_eq!(passkeys.sign_in_finish(&request(browser), sent.as_bytes(), NOW), Err(Error::NotStarted), "{browser:?}");
+    }
+    assert!(passkeys.sign_in_finish(&request(Some(&cookie)), sent.as_bytes(), NOW).is_ok(), "and nobody else can use it up");
+}
+
+#[test]
+fn a_challenge_is_for_one_ceremony_and_one_account() {
+    let (passkeys, device) = (passkeys(), device());
+    let (cookie, challenge) = started(passkeys.sign_in_start(&request(None), NOW));
+    assert_eq!(passkeys.register_finish(&request(Some(&cookie)), device.create(&challenge).as_bytes(), ALICE, NOW), Err(Error::Purpose));
+    let (cookie, challenge) = started(passkeys.register_start(&request(None), &account(ALICE), NOW));
+    assert_eq!(passkeys.register_finish(&request(Some(&cookie)), device.create(&challenge).as_bytes(), BOB, NOW), Err(Error::Purpose));
+    register(&passkeys, &device, ALICE).unwrap();
+    let (cookie, challenge) = started(passkeys.register_start(&request(None), &account(ALICE), NOW));
+    assert_eq!(passkeys.sign_in_finish(&request(Some(&cookie)), device.get(&challenge, ALICE).as_bytes(), NOW), Err(Error::Purpose));
+}
+
+#[test]
+fn the_oldest_challenge_makes_room() {
+    let waiting = Waiting::new(2);
+    let pending = |n: u8, started| Pending { browser: "b".into(), challenge: [n; RANDOM], purpose: Purpose::SignIn, started };
+    for n in 1..=3 {
+        waiting.put(pending(n, NOW), NOW);
+    }
+    assert_eq!(waiting.len(), 2);
+    assert!(waiting.take("b", &[1; RANDOM], NOW).is_none());
+    assert!(waiting.take("b", &[2; RANDOM], NOW).is_some() && waiting.take("b", &[3; RANDOM], NOW).is_some());
+    waiting.put(pending(4, NOW), NOW);
+    waiting.put(pending(5, NOW + LIFETIME + 1), NOW + LIFETIME + 1);
+    assert_eq!(waiting.len(), 1, "one that is too old is forgotten");
+}
+
+#[test]
+fn a_passkey_belongs_to_one_account() {
+    let (passkeys, device) = (passkeys(), device());
+    let made = register(&passkeys, &device, ALICE).unwrap();
+    for handle in [ALICE, BOB] {
+        assert_eq!(register(&passkeys, &device, handle), Err(Error::Taken));
+    }
+    assert_eq!(passkeys.store().find(&device.id), Ok(Some(made)), "the first one stays");
+    assert_eq!(passkeys.store().of(BOB), Ok(Vec::new()));
+    assert_eq!(sign_in(&passkeys, &device, BOB), Err(Error::Unknown), "an answer that names another account");
+    assert_eq!(passkeys.store().remove(BOB, &device.id), Ok(false));
+    assert_eq!(passkeys.store().remove(ALICE, &device.id), Ok(true));
+    assert_eq!(sign_in(&passkeys, &device, ALICE), Err(Error::Unknown));
+}
+
+#[test]
+fn every_refusal_looks_the_same() {
+    let (passkeys, good) = (passkeys(), device());
+    let mut seen = vec![sign_in(&passkeys, &good, ALICE).unwrap_err()];
+    register(&passkeys, &good, ALICE).unwrap();
+    let key = SigningKey::from_bytes(&[8; 32]).unwrap();
+    seen.push(sign_in(&passkeys, &Device { key, ..device() }, ALICE).unwrap_err());
+    seen.push(sign_in(&passkeys, &good, BOB).unwrap_err());
+    seen.push(register(&passkeys, &good, BOB).unwrap_err());
+    seen.push(passkeys.sign_in_finish(&request(None), b"{}", NOW).unwrap_err());
+    seen.push(Error::NotStarted);
+    seen.push(Error::Purpose);
+    assert_eq!(seen[..5], [Error::Unknown, Error::Refused(Refused::BadSignature), Error::Unknown, Error::Taken, Error::Malformed]);
+    let first = seen[0].answer().to_bytes();
+    assert!(first.starts_with(b"HTTP/1.1 403 "));
+    for error in &seen {
+        assert_eq!(error.answer().to_bytes(), first, "{error:?}");
+    }
+    for error in [Error::Store("disk full".into()), Error::Settings("x"), Error::Random(crypto::random::Error::Unsupported)] {
+        let answer = error.answer();
+        assert_eq!(answer.status, 500, "{error:?}");
+        assert!(!String::from_utf8_lossy(&answer.body).contains("disk"), "the reason is for the log");
+    }
+}
+
+#[test]
+fn an_unknown_passkey_costs_a_signature_check() {
+    // The decoy gets as far as the signature: everything before it holds.
+    let passkeys = passkeys();
+    for flags in [PRESENT | VERIFIED, PRESENT | VERIFIED | MAY_BACK_UP, PRESENT | VERIFIED | MAY_BACK_UP | BACKED_UP] {
+        let device = Device { flags, ..device() };
+        let challenge = base64url::encode(&[3; 32]);
+        let (data, client_data) = (device.data(flags), device.client_data("get", &challenge));
+        let signature = device.key.sign(b"another message").to_der();
+        let checked = passkeys.site.expecting(&[3; 32], |expected| passkey::sign_in(&decoy(&data), &client_data, &data, &signature, expected));
+        assert_eq!(checked, Err(Refused::BadSignature), "{flags}");
+    }
+    // Its private key is 1. Whoever signs with that is refused all the same.
+    let mut one = [0; 32];
+    one[31] = 1;
+    let known = Device { key: SigningKey::from_bytes(&one).unwrap(), ..device() };
+    assert_eq!(known.key.public_key()[1..33], decoy(&[]).public_key[10..42]);
+    assert_eq!(sign_in(&passkeys, &known, ALICE), Err(Error::Unknown));
+}
+
+#[test]
+fn only_the_sites_own_origins_and_domain_count() {
+    let passkeys = passkeys();
+    register(&passkeys, &device(), ALICE).unwrap();
+    assert!(sign_in(&passkeys, &Device { origin: "https://example.com:8443", ..device() }, ALICE).is_ok());
+    // What the request says of itself, see `request`.
+    let refused = sign_in(&passkeys, &Device { origin: "https://evil.example", ..device() }, ALICE);
+    assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
+    let refused = sign_in(&passkeys, &Device { rp_id: "evil.example", ..device() }, ALICE);
+    assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
+    let refused = sign_in(&passkeys, &Device { flags: PRESENT | MAY_BACK_UP, ..device() }, ALICE);
+    assert!(matches!(refused, Err(Error::Refused(_))), "nobody was verified: {refused:?}");
+}
+
+#[test]
+fn a_site_that_no_browser_would_take_is_refused() {
+    let new = |rp_id: &str, origins: &[&str]| {
+        let origins = origins.iter().map(|origin| origin.to_string()).collect();
+        Site { rp_id: rp_id.into(), name: String::new(), origins }.check().is_ok()
+    };
+    let (file, elsewhere) = (File::new(), Site { rp_id: "other.example".into(), ..site() });
+    assert!(matches!(Passkeys::new(elsewhere, Table::open(file.open()).unwrap()), Err(Error::Settings(_))));
+    for (rp_id, origin) in [
+        ("example.com", "https://example.com"),
+        ("example.com", "https://a.b.example.com:8443"),
+        ("localhost", "http://localhost:8000"),
+        ("localhost", "http://app.localhost"),
+        ("localhost", "https://localhost"),
+    ] {
+        assert!(new(rp_id, &[origin]), "{rp_id} {origin}");
+        assert!(!new(rp_id, &[origin, "https://other.example"]), "each origin counts");
+    }
+    assert!(!new("example.com", &[]));
+    for rp_id in ["", "com", "Example.com", "https://example.com", "example.com.", ".example.com", "example.com:443", "127.0.0.1", "exa mple.com"] {
+        assert!(!new(rp_id, &["https://example.com"]) && !new(rp_id, &[&format!("https://{rp_id}")]), "{rp_id}");
+    }
+    for origin in [
+        "example.com",
+        "http://example.com",
+        "https://example.com/",
+        "https://Example.com",
+        "https://notexample.com",
+        "https://example.com.evil.example",
+        "https://example.com:443",
+        "https://example.com:08443",
+        "https://example.com:+8443",
+        "https://example.com:",
+        "https://user@example.com",
+        "null",
+    ] {
+        assert!(!new("example.com", &[origin]), "{origin}");
+    }
+    assert!(!new("localhost", &["http://localhost:80"]));
+}
+
+#[test]
+fn only_a_browsers_json_is_read() {
+    let (passkeys, device) = (passkeys(), device());
+    register(&passkeys, &device, ALICE).unwrap();
+    let (cookie, challenge) = started(passkeys.sign_in_start(&request(None), NOW));
+    let good = device.get(&challenge, ALICE);
+    let send = |kind: Option<&str>, body: &str| {
+        let mut request = request(Some(&cookie));
+        request.headers.retain(|(name, _)| name != "Content-Type");
+        request.headers.extend(kind.map(|kind| ("Content-Type".to_owned(), kind.to_owned())));
+        passkeys.sign_in_finish(&request, body.as_bytes(), NOW)
+    };
+    for kind in [None, Some("text/plain"), Some("application/x-www-form-urlencoded"), Some("text/plain; application/json")] {
+        assert_eq!(send(kind, &good), Err(Error::Malformed), "{kind:?}");
+    }
+    let json = Some("Application/JSON; charset=utf-8");
+    let long = format!("{good}{}", " ".repeat(MAX_ANSWER + 1 - good.len()));
+    for body in ["", "[]", "{}", &good.replace("public-key", "password"), &good.replace("rawId", "raw"), &good.replace("clientDataJSON", "other"), &long] {
+        assert_eq!(send(json, body), Err(Error::Malformed), "{}", &body[..body.len().min(80)]);
+    }
+    assert!(send(json, &long[..MAX_ANSWER]).is_ok(), "none of these used the challenge up");
+    let (cookie, challenge) = started(passkeys.sign_in_start(&request(None), NOW));
+    let unnamed = device.get(&challenge, ALICE).replace("userHandle", "other");
+    assert_eq!(passkeys.sign_in_finish(&request(Some(&cookie)), unnamed.as_bytes(), NOW), Err(Error::Malformed), "no account named");
+}
+
+#[test]
+fn a_byte_order_mark_before_the_browsers_data_is_passed_over() {
+    let (passkeys, device) = (passkeys(), device());
+    register(&passkeys, &device, ALICE).unwrap();
+    let (cookie, challenge) = started(passkeys.sign_in_start(&request(None), NOW));
+    let marked = ["\u{feff}".as_bytes(), &device.client_data("get", &challenge)].concat();
+    let answer = device.get_with(&marked, ALICE);
+    assert!(passkeys.sign_in_finish(&request(Some(&cookie)), answer.as_bytes(), NOW).is_ok());
+}
+
+#[test]
+fn a_handle_fits_what_a_device_takes() {
+    let passkeys = passkeys();
+    for (length, works) in [(0, false), (1, true), (MAX_HANDLE, true), (MAX_HANDLE + 1, false)] {
+        assert_eq!(passkeys.register_start(&request(None), &account(&vec![1; length]), NOW).is_ok(), works, "{length}");
+    }
+    let (one, two) = (new_handle().unwrap(), new_handle().unwrap());
+    assert!(one.len() == 32 && one != two);
+}
+
+#[test]
+fn a_table_is_kept_with_the_apps_own() {
+    let file = File::new();
+    let db = file.open();
+    db.lock().unwrap().execute("CREATE TABLE account (name TEXT PRIMARY KEY)", &[]).unwrap();
+    let first = Passkeys::new(site(), Table::open(db).unwrap()).unwrap();
+    register(&first, &device(), ALICE).unwrap();
+    let second = Passkeys::new(site(), Table::open(file.open()).unwrap()).unwrap();
+    assert!(sign_in(&second, &device(), ALICE).is_ok(), "opened again, it still has them");
+    assert_eq!(second.store().signed_in(ALICE, b"no such passkey", 1, true), Ok(false));
+    // Another account can have got the same id since the look.
+    let id = second.store().of(ALICE).unwrap().remove(0).credential.id;
+    assert_eq!(second.store().signed_in(b"another account", &id, 9, true), Ok(false));
+    assert_eq!(second.store().signed_in(ALICE, &id, 9, true), Ok(true));
+}
+
+#[test]
+fn no_answer_can_end_the_server() {
+    // A program built with Rattle aborts on a panic.
+    for (file, source) in [
+        ("answer.rt", include_str!("answer.rt")),
+        ("lib.rt", include_str!("lib.rt")),
+        ("site.rt", include_str!("site.rt")),
+        ("table.rt", include_str!("table.rt")),
+        ("waiting.rt", include_str!("waiting.rt")),
+    ] {
+        let found = no_panic::sites(source);
+        assert!(found.is_empty(), "{file} can panic here: {found:?}");
+    }
+}

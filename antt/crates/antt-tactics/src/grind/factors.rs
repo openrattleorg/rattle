@@ -380,12 +380,27 @@ impl Search<'_, '_, '_> {
             };
             let other = |b: &&Choice| quotient && !self.same(q.x, b.x) && self.same_rest(q, b);
             let mut others = Vec::from_iter(all.iter().filter(other).cloned());
-            if let [a, b] = Vec::from_iter(others.iter().filter(|it| !it.brought))[..] {
-                let (x, at) = (self.operate(K::Add, &[a.x, b.x]), |k: usize| {
-                    &a.at[k] + &b.at[k]
-                });
-                let at = [at(0), a.at[1].clone(), at(2)];
-                others.insert(0, Choice { x, at, ..q.clone() });
+            let plain = Vec::from_iter(others.iter().filter(|it| !it.brought).cloned());
+            if plain.len() >= 2 && plain.len() <= 4 {
+                let mut sum_of = |group: &[Choice]| {
+                    let mut x = group[0].x;
+                    let mut at = group[0].at.clone();
+                    for o in &group[1..] {
+                        x = self.operate(K::Add, &[x, o.x]);
+                        at[0] = &at[0] + &o.at[0];
+                        at[2] = &at[2] + &o.at[2];
+                    }
+                    Choice { x, at, ..q.clone() }
+                };
+                if plain.len() == 3 {
+                    for i in 0..plain.len() {
+                        for j in (i + 1)..plain.len() {
+                            let pair = [plain[i].clone(), plain[j].clone()];
+                            others.insert(0, sum_of(&pair));
+                        }
+                    }
+                }
+                others.insert(0, sum_of(&plain));
             }
             for b in others.iter().chain([&none]) {
                 for (lower, upper) in [(q, b), (b, q)] {

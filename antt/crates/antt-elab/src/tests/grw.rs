@@ -346,7 +346,7 @@ axiom below : {over} (x : A) → {le} (f x) x
 /// An argument in `⦃ ⦄` that neither the place nor the statement wanted shows is looked up.
 #[test]
 fn an_instance_argument_is_looked_up() {
-    let src = of_the_class("Le")
+    let src = of_the_class("Le ⦃o = o⦄")
         + "
 declared : (x : B) → Le (g (f x)) (g x)
 declared x = grw (via, same, mono, below)

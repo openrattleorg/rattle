@@ -1,0 +1,190 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! Syntax trees for GraphQL executable and type-system documents, without I/O.
+
+mod lexer;
+mod parser;
+pub mod schema;
+#[cfg(test)]
+mod schema_tests;
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+
+/// The largest source accepted, in UTF-8 bytes.
+pub const MAX_BYTES: usize = 256 * 1024;
+/// The largest number of significant lexical tokens in one document.
+pub const MAX_TOKENS: usize = 16 * 1024;
+/// The largest number of nested selection, input value, and type containers on a path.
+pub const MAX_DEPTH: usize = 64;
+
+/// An executable document, in source order. Names and numeric spellings borrow the input.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Document<'a> {
+    pub definitions: Vec<Definition<'a>>,
+}
+
+/// Either an operation or a named fragment. Type system definitions are not accepted here.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Definition<'a> {
+    Operation(Operation<'a>),
+    Fragment(Fragment<'a>),
+}
+
+/// The operation keyword. Shorthand is represented as an unnamed query.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OperationKind {
+    Query,
+    Mutation,
+    Subscription,
+}
+
+/// An operation with its variable definitions and ordered selection set.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Operation<'a> {
+    pub description: Option<String>,
+    pub kind: OperationKind,
+    pub name: Option<&'a str>,
+    pub variables: Vec<Variable<'a>>,
+    pub directives: Vec<Directive<'a>>,
+    pub selections: Vec<Selection<'a>>,
+}
+
+/// A named fragment. The parser does not resolve or expand references to it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Fragment<'a> {
+    pub description: Option<String>,
+    pub name: &'a str,
+    pub on: &'a str,
+    pub directives: Vec<Directive<'a>>,
+    pub selections: Vec<Selection<'a>>,
+}
+
+/// One selection in a selection set.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Selection<'a> {
+    Field(Field<'a>),
+    Spread { name: &'a str, directives: Vec<Directive<'a>> },
+    Inline {
+        on: Option<&'a str>,
+        directives: Vec<Directive<'a>>,
+        selections: Vec<Selection<'a>>,
+    },
+}
+
+/// A field selection with its optional response alias and child selection set.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Field<'a> {
+    pub name: &'a str,
+    pub alias: Option<&'a str>,
+    pub arguments: Vec<Argument<'a>>,
+    pub directives: Vec<Directive<'a>>,
+    pub selections: Vec<Selection<'a>>,
+}
+
+/// An applied directive, without schema interpretation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Directive<'a> {
+    pub name: &'a str,
+    pub arguments: Vec<Argument<'a>>,
+}
+
+/// One named value; also used for members of input object literals.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Argument<'a> {
+    pub name: &'a str,
+    pub value: Value<'a>,
+}
+
+/// A variable declaration, with an optional constant default and constant directive arguments.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Variable<'a> {
+    pub description: Option<String>,
+    pub name: &'a str,
+    pub ty: Type<'a>,
+    pub default: Option<Value<'a>>,
+    pub directives: Vec<Directive<'a>>,
+}
+
+/// Type syntax. Each named or list type has its own nullability mark.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Type<'a> {
+    Named { name: &'a str, non_null: bool },
+    List { item: Box<Type<'a>>, non_null: bool },
+}
+
+/// An input value. Numbers keep their exact spelling until a scalar type interprets them.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Value<'a> {
+    Variable(&'a str),
+    Int(&'a str),
+    Float(&'a str),
+    String(String),
+    Bool(bool),
+    Null,
+    Enum(&'a str),
+    List(Vec<Value<'a>>),
+    Object(Vec<Argument<'a>>),
+}
+
+/// A refused document and the zero-based UTF-8 byte offset of the problem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub at: usize,
+    pub kind: ErrorKind,
+}
+
+/// The syntax or resource condition that caused a refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    Expected(&'static str),
+    InvalidCharacter,
+    InvalidNumber,
+    InvalidString,
+    ByteLimit,
+    TokenLimit,
+    DepthLimit,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let why = match self.kind {
+            ErrorKind::Expected(what) => return write!(out, "byte {}: expected {what}", self.at),
+            ErrorKind::InvalidCharacter => "invalid character",
+            ErrorKind::InvalidNumber => "invalid number",
+            ErrorKind::InvalidString => "invalid string",
+            ErrorKind::ByteLimit => "source exceeds the byte limit",
+            ErrorKind::TokenLimit => "source exceeds the token limit",
+            ErrorKind::DepthLimit => "source exceeds the nesting limit",
+        };
+        write!(out, "byte {}: {why}", self.at)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Parses a whole executable document. Does not perform GraphQL validation, variable
+/// coercion, fragment expansion, or operation selection.
+pub fn parse(source: &str) -> Result<Document<'_>, Error> {
+    check_source(source)?;
+    parser::parse(source)
+}
+
+/// Parses one type-system document using the same budgets as [`parse`].
+/// Does not accept extensions or executable definitions, and does not
+/// resolve names, combine definitions, or validate a schema.
+pub fn parse_schema(source: &str) -> Result<schema::SchemaDocument<'_>, Error> {
+    check_source(source)?;
+    parser::parse_schema(source)
+}
+
+/// Checks the common byte limit before either grammar scans the input.
+fn check_source(source: &str) -> Result<(), Error> {
+    if source.len() > MAX_BYTES {
+        return Err(Error { at: MAX_BYTES, kind: ErrorKind::ByteLimit });
+    }
+    Ok(())
+}

@@ -21,6 +21,10 @@
 //! at its own window and leaves the connection's window to the other streams.
 //! A tunnel that ends with bytes unreleased keeps its place among the streams
 //! the client may have open until they are released (`forget`).
+//!
+//! The client side (`crate::client`) keeps its streams here too, with the
+//! words turned around: it opens them with `open`, and what the other side
+//! sends on them is an answer (`recv_answer`).
 
 use std::collections::BTreeMap;
 
@@ -30,13 +34,16 @@ use crate::frame::{ErrorCode, Frame, FrameError, MAX_WINDOW};
 /// connection windows for good (section 6.9.2).
 pub const DEFAULT_WINDOW: u32 = 65_535;
 
+/// The highest stream identifier (section 5.1.1).
+const MAX_STREAM: u32 = 0x7fff_ffff;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Idle,
     Open,
-    /// The server has sent END_STREAM; the client may still send.
+    /// This side has sent END_STREAM; the other may still send.
     HalfClosedLocal,
-    /// The client has sent END_STREAM; the server may still send.
+    /// The other side has sent END_STREAM; this one may still send.
     HalfClosedRemote,
     Closed,
 }
@@ -76,6 +83,9 @@ struct Stream {
     unreleased: u32,
     /// Marked by `Streams::tunnel`.
     tunnel: bool,
+    /// On the client side: whether the answer's head has come (a 1xx is none).
+    /// True from the start for a stream that the client opened at a server.
+    answered: bool,
 }
 
 #[derive(Debug)]
@@ -116,6 +126,7 @@ impl Streams {
         }
     }
 
+    /// The state of `id`, whether or not it was ever opened.
     pub fn state(&self, id: u32) -> State {
         match self.streams.get(&id) {
             Some(s) => s.state,
@@ -186,6 +197,7 @@ impl Streams {
                 recv: Window(self.local_initial as i64),
                 unreleased: 0,
                 tunnel: false,
+                answered: true,
             };
             self.streams.insert(id, stream);
             return Ok(());
@@ -205,6 +217,60 @@ impl Streams {
             }
             _ => Err(self.fail(id, ErrorCode::STREAM_CLOSED)),
         }
+    }
+
+    /// The client side opens its next stream with a HEADERS frame. `None` once
+    /// every identifier is used (section 5.1.1).
+    pub(crate) fn open(&mut self, end_stream: bool) -> Option<u32> {
+        let id = if self.last_peer == 0 { 1 } else { self.last_peer + 2 };
+        if id > MAX_STREAM {
+            return None;
+        }
+        self.last_peer = id;
+        self.streams.insert(id, Stream {
+            state: if end_stream { State::HalfClosedLocal } else { State::Open },
+            send: Window(self.peer_initial as i64),
+            recv: Window(self.local_initial as i64),
+            unreleased: 0,
+            tunnel: false,
+            answered: false,
+        });
+        Some(id)
+    }
+
+    /// A header block of the server's arrived on `id`, which is not closed.
+    /// `status` is its `:status`, 0 if that is no number of three digits. True
+    /// for trailers, false for a head. Any number of 1xx heads may come before
+    /// the answer's own, and trailers must end the stream (section 8.1). There
+    /// is no 101 in HTTP/2 (section 8.6).
+    pub(crate) fn recv_answer(&mut self, id: u32, status: Option<u16>, end_stream: bool) -> Result<bool, FrameError> {
+        let Some(s) = self.streams.get_mut(&id) else {
+            return Err(FrameError::Connection(ErrorCode::PROTOCOL_ERROR));
+        };
+        if !matches!(s.state, State::Open | State::HalfClosedLocal) {
+            return Err(self.fail(id, ErrorCode::STREAM_CLOSED));
+        }
+        let trailers = s.answered;
+        match status {
+            Some(100 | 102..=199) if !trailers && !end_stream => {}
+            Some(200..=999) if !trailers => s.answered = true,
+            None if trailers && end_stream => {}
+            _ => return Err(self.fail(id, ErrorCode::PROTOCOL_ERROR)),
+        }
+        if end_stream {
+            self.end_remote(id);
+        }
+        Ok(trailers)
+    }
+
+    /// The server will not answer the client's streams above `last`: forgets
+    /// them and says which they were.
+    pub(crate) fn drop_above(&mut self, last: u32) -> Vec<u32> {
+        let above: Vec<u32> = self.streams.keys().copied().filter(|id: &u32| *id > last).collect();
+        for &id in &above {
+            self.forget(id);
+        }
+        above
     }
 
     /// A DATA frame arrived on `id`. `flow_len` is its whole payload length,
@@ -228,13 +294,16 @@ impl Streams {
             State::Open | State::HalfClosedLocal => {}
             _ => return Err(self.fail(id, ErrorCode::STREAM_CLOSED)),
         }
+        // An answer begins with its head (section 8.1).
+        if !s.answered {
+            return Err(self.fail(id, ErrorCode::PROTOCOL_ERROR));
+        }
         if !s.recv.take(flow_len) {
             return Err(self.fail(id, ErrorCode::FLOW_CONTROL_ERROR));
         }
         s.unreleased += flow_len;
         if end_stream {
-            s.state = if s.state == State::Open { State::HalfClosedRemote } else { State::Closed };
-            self.close_if_done(id);
+            self.end_remote(id);
         }
         Ok(())
     }
@@ -400,6 +469,14 @@ impl Streams {
             Some(s) if matches!(s.state, State::Open | State::HalfClosedRemote) => Ok(s),
             _ => Err(FrameError::Connection(ErrorCode::INTERNAL_ERROR)),
         }
+    }
+
+    /// The other side has sent END_STREAM on `id`.
+    fn end_remote(&mut self, id: u32) {
+        if let Some(s) = self.streams.get_mut(&id) {
+            s.state = if s.state == State::Open { State::HalfClosedRemote } else { State::Closed };
+        }
+        self.close_if_done(id);
     }
 
     fn end_local(&mut self, id: u32) {

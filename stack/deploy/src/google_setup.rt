@@ -6,7 +6,7 @@
 //! the region and the size of the database are variables of the tool, so
 //! they aren't written here.
 
-use crate::{App, DeployError};
+use crate::{template, App, DeployError};
 
 /// The longest name that still fits, with its ending, in what Google allows
 /// for a service account (30 characters) and a bucket (63, the project's own
@@ -30,29 +30,18 @@ pub fn main_tf(app: &App) -> Result<String, DeployError> {
     if app.memory_mb > MOST_MEMORY {
         return Err(DeployError::BadNumber("memory"));
     }
-    let port = app.port.to_string();
-    let memory = app.memory_mb.max(LEAST_MEMORY).to_string();
-    let (min, max) = (app.min.to_string(), app.max.to_string());
-    let values = [
-        ("@NAME@", &app.name),
-        ("@IMAGE@", &app.image),
-        ("@PORT@", &port),
-        ("@HEALTH@", &app.health),
-        ("@MEMORY@", &memory),
-        ("@MIN@", &min),
-        ("@MAX@", &max),
-    ];
-    // Piece by piece, so that a value is never searched for another mark: an
-    // image may hold an `@`.
-    let mut text = String::new();
-    let mut rest = TEMPLATE;
-    while let Some((at, mark, value)) = values.iter().filter_map(|(mark, value)| Some((rest.find(mark)?, mark, value))).min() {
-        text.push_str(&rest[..at]);
-        text.push_str(value);
-        rest = &rest[at + mark.len()..];
-    }
-    text.push_str(rest);
-    Ok(text)
+    Ok(template::filled(
+        TEMPLATE,
+        &[
+            ("@NAME@", &app.name),
+            ("@IMAGE@", &app.image),
+            ("@PORT@", &app.port.to_string()),
+            ("@HEALTH@", &app.health),
+            ("@MEMORY@", &app.memory_mb.max(LEAST_MEMORY).to_string()),
+            ("@MIN@", &app.min.to_string()),
+            ("@MAX@", &app.max.to_string()),
+        ],
+    ))
 }
 
 const TEMPLATE: &str = r#"terraform {

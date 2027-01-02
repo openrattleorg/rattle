@@ -6,6 +6,7 @@
 //! `cbindgen CRATE [-o OUTPUT] [--verify]`: writes a C header for the functions
 //! that a crate exports.
 
+use std::io::Write;
 use std::path::Path;
 
 const USAGE: &str = "usage: cbindgen CRATE [-o OUTPUT] [--verify]";
@@ -13,31 +14,31 @@ const USAGE: &str = "usage: cbindgen CRATE [-o OUTPUT] [--verify]";
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     if words.iter().any(|word| word == "-h" || word == "--help") {
-        println!("{USAGE}");
+        if let Err(error) = cbindgen::run::print(&format!("{USAGE}\n"), &mut std::io::stdout().lock()) {
+            let _ = writeln!(std::io::stderr(), "cbindgen: {error}");
+            std::process::exit(1);
+        }
         return;
     }
     let options = match cbindgen::run::arguments(&words) {
         Ok(read) => read,
         Err(error) => {
-            eprintln!("cbindgen: {error}\n{USAGE}");
+            let _ = writeln!(std::io::stderr(), "cbindgen: {error}\n{USAGE}");
             std::process::exit(2);
         }
     };
     let done = cbindgen::run::generate(Path::new(&options.place)).and_then(|written| {
         for (name, reason) in &written.left_out {
-            eprintln!("cbindgen: left out {name}: {reason}");
+            let _ = writeln!(std::io::stderr(), "cbindgen: left out {name}: {reason}");
         }
         match &options.output {
             Some(path) if options.verify => cbindgen::run::verify(path, &written.header),
             Some(path) => std::fs::write(path, &written.header).map_err(|error| format!("{path}: {error}")),
-            None => {
-                print!("{}", written.header);
-                Ok(())
-            }
+            None => cbindgen::run::print(&written.header, &mut std::io::stdout().lock()),
         }
     });
     if let Err(error) = done {
-        eprintln!("cbindgen: {error}");
+        let _ = writeln!(std::io::stderr(), "cbindgen: {error}");
         std::process::exit(1);
     }
 }

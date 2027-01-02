@@ -20,6 +20,15 @@ structure GlobalAccess where
 def GlobalAccess.touches (e : GlobalAccess) (byte : Nat) : Prop :=
   e.address.toNat ≤ byte ∧ byte < e.address.toNat + 4
 
+theorem GlobalAccess.address_eq_of_overlap (x y : GlobalAccess) (hx : isAligned x.address = true)
+    (hy : isAligned y.address = true) (overlap : ∃ byte, x.touches byte ∧ y.touches byte) :
+    x.address = y.address := by
+  obtain ⟨byte, hxbyte, hybyte⟩ := overlap
+  unfold GlobalAccess.touches at hxbyte hybyte
+  simp only [isAligned, beq_iff_eq] at hx hy
+  apply BitVec.eq_of_toNat_eq
+  omega
+
 def GlobalAccess.conflicts (x y : GlobalAccess) : Prop :=
   x.thread ≠ y.thread ∧ (∃ byte, x.touches byte ∧ y.touches byte) ∧
     (x.write = true ∨ y.write = true)

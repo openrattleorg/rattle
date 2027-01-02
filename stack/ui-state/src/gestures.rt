@@ -28,6 +28,7 @@ pub const TAP_SPREAD: f64 = 40.0;
 /// The shortest swipe.
 pub const SWIPE_LENGTH: f64 = 30.0;
 
+/// A contact change reported by the renderer, or a timer wake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Down,
@@ -56,6 +57,7 @@ pub struct Contact {
     pub at: f64,
 }
 
+/// A tracked contact's id, starting point for the gesture and latest point.
 #[derive(Clone, Copy, Debug)]
 struct Finger {
     id: i32,
@@ -63,10 +65,12 @@ struct Finger {
     to: (f64, f64),
 }
 
+/// Distance squared between two points, for comparing with squared limits.
 fn squared(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)
 }
 
+/// The midpoint of two positions, used as the center of a pinch.
 fn middle(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
     ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
 }
@@ -92,6 +96,7 @@ pub struct Gestures {
     doubled: Option<(f64, f64)>,
 }
 
+/// Make a gesture event with movement from `from` to `at`, wrapped in `Some`.
 fn gesture(kind: GestureKind, at: (f64, f64), from: (f64, f64), scale: f64, ended: bool) -> Option<Event<'static>> {
     Some(Event::Gesture(kind, Gesture { x: at.0, y: at.1, dx: at.0 - from.0, dy: at.1 - from.1, scale, ended }))
 }
@@ -178,6 +183,8 @@ impl Gestures {
         }
     }
 
+    /// If the gesture is unspent and the first contact stays within the
+    /// movement limit long enough, report a long press and mark it spent.
     fn long_press(&mut self, now: f64) -> Option<Event<'static>> {
         let finger = self.fingers[0]?;
         // A wake at exactly `next_deadline` can come out a rounding error short.
@@ -188,6 +195,8 @@ impl Gestures {
         gesture(GestureKind::LongPress, finger.to, finger.to, 1.0, true)
     }
 
+    /// Report the midpoint movement and distance ratio of two contacts, or
+    /// `None` if fewer are tracked. Both distances count at least one unit.
     fn pinch(&self, ended: bool) -> Option<Event<'static>> {
         let [Some(one), Some(two)] = &self.fingers else { return None };
         // Fingers that began at one point have no ratio; one unit apart is

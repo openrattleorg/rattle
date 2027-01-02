@@ -391,6 +391,7 @@ impl Session {
         is_any
     }
 
+    /// The batches whose last MIR reads what these changes touch, so they are stale.
     pub(crate) fn readers_of(&self, changes: &Changes) -> Vec<Arc<Batch>> {
         let mut stale = Vec::new();
         if !changes.may_touch_noted(&self.passes.scope.definitions) {
@@ -406,6 +407,7 @@ impl Session {
         stale
     }
 
+    /// Whether a file was renamed, as the built-in batch's last MIR shows if it names other paths.
     fn has_renamed_file(&self) -> bool {
         if let Some(id) = self.batches.built_ins
             && let Some(last) = self.last_value(Key::Mir(id))
@@ -428,6 +430,8 @@ impl Session {
         self.mark_moved_in(&renewed)
     }
 
+    /// Marks the batches that a line move makes stale in these modules, and says whether computing a value
+    /// may have run code that moved or was never checked.
     fn mark_moved_in(&mut self, modules: &[ItemId]) -> bool {
         let files = with_expansions(&self.passes.scope, modules);
         let mut anchors = std::mem::replace(&mut self.batches.anchors, Anchors::new());
@@ -466,6 +470,8 @@ impl Session {
         Some(has_moved(&self.passes.scope, batch, &last.mir().printed))
     }
 
+    /// Marks every batch that has a last MIR if a file was renamed, and otherwise only the built-in batch
+    /// if its MIR names other files.
     fn mark_users_of_files(&mut self) {
         let (scope, files, mut stale) = (&self.passes.scope, self.batches.built_ins, Vec::new());
         let is_renamed = self.has_renamed_file();
@@ -490,6 +496,7 @@ impl Session {
             })
     }
 
+    /// The id of each batch, of every kind, and of the built-in batch if there is one.
     pub(crate) fn all_batches(&self) -> Vec<ItemId>
         ensures { All (HasBatch self.now.engine.inputs) result }
     {
@@ -503,6 +510,7 @@ impl Session {
         ids
     }
 
+    /// Adds the built-in batch's id to these, if this crate has built-in items.
     pub(crate) fn add_built_ins(&self, ids: &mut Vec<ItemId>)
         requires { All (HasBatch self.now.engine.inputs) ids.old }
         ensures { All (HasBatch self.now.engine.inputs) ids.new }
@@ -512,6 +520,7 @@ impl Session {
         }
     }
 
+    /// Keeps a batch and sets it, raising an existing version by `increase`; a new batch starts at 0.
     fn add_batch(&mut self, batch: Arc<Batch>, increase: u64)
         ensures set { HasBatch self.new.engine.inputs (batch).id }
         ensures kept { AreInputs self.new.engine.inputs (IsInput self.old.engine.inputs) }
@@ -530,6 +539,8 @@ impl Session {
         }
     }
 
+    /// Stores a batch under its key, raising an existing version by `increase` so a query sees the change;
+    /// a new batch starts at 0.
     fn set_batch(&mut self, batch: Arc<Batch>, increase: u64)
         ensures set { HasBatch self.new.engine.inputs (batch).id }
         ensures kept { AreInputs self.new.engine.inputs (IsInput self.old.engine.inputs) }
@@ -544,6 +555,7 @@ impl Session {
         self.lasting.touch(id);
     }
 
+    /// The batches of a file, and none if it is not resolved.
     fn batches_in(&self, module: ItemId) -> &[Arc<Batch>]
         ensures { HasBatches self.now.engine.inputs result.now }
     {

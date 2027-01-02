@@ -91,7 +91,6 @@ impl Drop for Current {
 
 impl Window {
     /// The number the system's calls know it by.
-    #[cfg(target_os = "macos")]
     pub(crate) fn id(self) -> u64 {
         self.0
     }
@@ -284,6 +283,8 @@ struct Opened {
     /// Closes with its opener.
     child: bool,
     host: Host,
+    #[cfg(target_os = "linux")]
+    media: Option<crate::native::MediaHandler>,
     /// What to run in the page once its app has started, `None` from then on.
     waiting: Option<Vec<String>>,
     /// The page was asked whether the window may close and has not answered.
@@ -337,10 +338,20 @@ impl Windows {
         windows
     }
 
+    /// Identifies the initial page whose readiness controls offscreen rendering.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn first(&self) -> u64 {
+        self.open[0].window
+    }
+
     fn add(&mut self, window: u64, opener: Option<u64>, config: Box<Config>, host: Host) {
         let (child, position) = (config.child && opener.is_some(), config.position);
         let above = opener.filter(|_| child);
-        self.open.push(Opened { window, opener, child, host, waiting: Some(Vec::new()), asked: false });
+        self.open.push(Opened {
+            window, opener, child, host, waiting: Some(Vec::new()), asked: false,
+            #[cfg(target_os = "linux")]
+            media: config.media.clone(),
+        });
         self.acts.push_back((window, Act::Open { config, above }));
         if let Some((x, y)) = position {
             self.acts.push_back((window, Act::Position(x, y)));
@@ -350,6 +361,35 @@ impl Windows {
     fn find(&mut self, window: u64) -> Option<&mut Opened> {
         self.open.iter_mut().find(|open| open.window == window)
     }
+
+    /// Looks up whether this window registered a media request handler.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_enabled(&self, window: u64) -> bool {
+        self.open.iter().any(|open| open.window == window && open.media.is_some())
+    }
+
+    /// Calls the owning window's handler and collects any window actions it queues.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn media_requested(&mut self, window: u64, number: usize, devices: crate::webview::media::Devices) {
+        let request = crate::native::MediaRequest::new(number, devices);
+        let Some(handler) = self.find(window).and_then(|open| open.media.clone()) else { return };
+        let mut before = Current {
+            previous: CURRENT.replace(Some(window)),
+            pending: Some(WANTED.with_borrow(|wanted| wanted.len())),
+        };
+        (handler.0)(Window(window), request);
+        before.pending = None;
+        drop(before);
+        self.collect();
+    }
+
+    /// Reports that this backend has no desktop media request handler.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn capture_enabled(&self, _: u64) -> bool { false }
+
+    /// Accepts the shared callback signature on backends with no media requests.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn media_requested(&mut self, _: u64, _: usize, _: crate::webview::media::Devices) {}
 
     /// The answer to one request of the page in `window`.
     pub fn answer(&mut self, window: u64, method: &str, url: &str, body: &[u8]) -> Answer {

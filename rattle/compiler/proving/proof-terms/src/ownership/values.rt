@@ -273,6 +273,8 @@ impl<'a> Builder<'a> {
         self.value_in(&self.state, place)
     }
 
+    /// Returns the value of `place` in `state`, climbing to the nearest stored
+    /// value and then walking back down through each field step.
     pub(crate) fn value_in(&self, state: &State<'a>, place: Place<'a>) -> Value<'a> {
         let mut climb = Climb::at(self.function.places(), place);
         let mut value = self.value_above(state, &mut climb);
@@ -297,6 +299,9 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Returns the value of `step` inside `whole`, the value of `parent`.
+    /// Uses a known variant from `state` for enum fields, and handles
+    /// receiver and reference steps specially.
     pub(crate) fn part_of(
         &self,
         state: &State<'a>,
@@ -326,11 +331,15 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Sets `place` to `value`, first forgetting variant and test facts that
+    /// this change makes stale.
     pub(crate) fn set_value(&mut self, place: Place<'a>, value: Value<'a>) {
         self.forget_variants(place);
         self.put_value(place, value);
     }
 
+    /// Stores `value` at `place`, updating reached elements or rebuilding
+    /// parent values up to the root binding as needed.
     pub(crate) fn put_value(&mut self, mut place: Place<'a>, mut value: Value<'a>) {
         let places = self.function.places();
         if places.split(place).is_some() {
@@ -362,6 +371,10 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Returns a new value for `parent` with the child at `step` replaced by
+    /// `value`, rebuilding the model and typed form. For a payload step this
+    /// forgets retested facts, and for a known variant it updates that field
+    /// and its proof.
     pub(crate) fn with_part(
         &mut self,
         parent: Place<'a>,
@@ -392,6 +405,8 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Returns the typed field at `index` from a known variant, or a no-field
+    /// flaw term when the index is missing.
     pub(crate) fn known_field(&self, known: &KnownVariant<'a>, index: u32) -> Typed<'a> {
         match known.fields.get(index as usize) {
             Some(it) => *it,
@@ -399,6 +414,9 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Returns the typed value of `parent` with field `index` of `variant`
+    /// replaced by `new`, updating a known variant in place or rebuilding a
+    /// struct-like value.
     fn with_field(
         &mut self,
         parent: Place<'a>,
@@ -443,6 +461,8 @@ impl<'a> Builder<'a> {
         whole.tuple_field(x, index as usize, self.field_count(place, 0))
     }
 
+    /// Builds a typed tuple or record for `place` from `fields`, in the shape
+    /// the goal expects for that place.
     pub(crate) fn struct_of(&self, place: Place<'a>, fields: &[Typed<'a>]) -> Typed<'a> {
         let (x, mut named) = (self.exprs, Vec::new());
         if self.head_of(place) == Head::Tuple {
@@ -454,6 +474,8 @@ impl<'a> Builder<'a> {
         Typed::record(x, &named)
     }
 
+    /// Drops variant and test facts that may no longer hold after `changed`
+    /// was written.
     pub(crate) fn forget_variants(&mut self, changed: Place<'a>) {
         self.state.forget_retested(changed);
         self.forget_tests(changed);
@@ -469,6 +491,7 @@ impl<'a> Builder<'a> {
         });
     }
 
+    /// Builds a typed equality proposition `Equal ty left right`.
     pub(crate) fn equation(&self, ty: Expr<'a>, left: Typed<'a>, right: Typed<'a>) -> Typed<'a> {
         Typed::apply(self.exprs, self.exprs.call("Equal", &[ty]), &[left, right])
     }

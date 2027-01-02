@@ -251,3 +251,166 @@ fn any_role_with_aria_selected_says_so() {
     assert_eq!(cell(&[("role", "gridcell"), ("aria-selected", "false")]), Some(false));
     assert_eq!(cell(&[("role", "gridcell")]), None, "not one to select");
 }
+
+#[test]
+fn each_role_is_read_from_its_name() {
+    for (name, role) in [
+        ("button", Role::Button), ("link", Role::Link), ("textbox", Role::TextBox), ("searchbox", Role::SearchBox),
+        ("checkbox", Role::CheckBox), ("radio", Role::Radio), ("combobox", Role::ComboBox), ("listbox", Role::ListBox),
+        ("option", Role::Option), ("slider", Role::Slider), ("spinbutton", Role::SpinButton), ("switch", Role::Switch),
+        ("img", Role::Image), ("image", Role::Image), ("heading", Role::Heading(2)), ("list", Role::List),
+        ("listitem", Role::ListItem), ("form", Role::Form), ("navigation", Role::Navigation), ("main", Role::Main),
+        ("banner", Role::Banner), ("contentinfo", Role::ContentInfo), ("region", Role::Region), ("dialog", Role::Dialog),
+        ("table", Role::Table), ("row", Role::Row), ("cell", Role::Cell), ("columnheader", Role::ColumnHeader),
+        ("group", Role::Group), ("paragraph", Role::Paragraph), ("treeitem", Role::Other("treeitem".into())),
+        // The first of several names is the role.
+        (" tab  button", Role::Tab),
+    ] {
+        assert_eq!(tree(&el("i", &[("role", name)], vec![])).role, role, "{name}");
+    }
+    for name in ["none", "presentation", "generic"] {
+        // A heading with no role of its own: only the text that it holds is left.
+        let root = tree(&el("h1", &[("role", name)], vec![text("x")]));
+        assert_eq!((root.role, root.children.len(), root.children[0].role.clone()), (Role::Group, 1, Role::Text), "{name}");
+    }
+    // What can have the focus keeps its role, since a person who can't see it gets there.
+    for name in ["none", "presentation"] {
+        assert_eq!(tree(&el("button", &[("role", name)], vec![])).role, Role::Button, "{name}");
+        assert_eq!(tree(&el("h1", &[("role", name), ("tabindex", "-1")], vec![])).role, Role::Heading(1), "{name}");
+        assert_eq!(tree(&el("button", &[("role", name), ("disabled", "")], vec![])).role, Role::Group, "{name}");
+    }
+    // An empty one names none.
+    assert_eq!(tree(&el("button", &[("role", " ")], vec![])).role, Role::Button);
+}
+
+#[test]
+fn each_tag_has_its_role() {
+    let of = |tag: &str, attrs: &[(&str, &str)]| tree(&el(tag, attrs, vec![])).role;
+    for (kind, role) in [
+        ("button", Role::Button), ("submit", Role::Button), ("reset", Role::Button), ("image", Role::Button),
+        ("checkbox", Role::CheckBox), ("RADIO", Role::Radio), ("range", Role::Slider), ("number", Role::SpinButton),
+        ("search", Role::SearchBox), ("email", Role::TextBox),
+    ] {
+        assert_eq!(of("input", &[("type", kind)]), role, "{kind}");
+    }
+    for (tag, role) in [
+        ("input", Role::TextBox), ("textarea", Role::TextBox), ("select", Role::ComboBox), ("option", Role::Option),
+        ("img", Role::Image), ("h1", Role::Heading(1)), ("h2", Role::Heading(2)), ("h3", Role::Heading(3)),
+        ("h4", Role::Heading(4)), ("h5", Role::Heading(5)), ("h6", Role::Heading(6)), ("ul", Role::List), ("ol", Role::List),
+        ("li", Role::ListItem), ("form", Role::Form), ("nav", Role::Navigation), ("main", Role::Main), ("header", Role::Banner),
+        ("footer", Role::ContentInfo), ("dialog", Role::Dialog), ("table", Role::Table), ("tr", Role::Row), ("td", Role::Cell),
+        ("th", Role::ColumnHeader), ("p", Role::Paragraph),
+    ] {
+        assert_eq!(of(tag, &[]), role, "{tag}");
+    }
+    assert_eq!(of("select", &[("multiple", "")]), Role::ListBox);
+    assert_eq!(of("section", &[("aria-label", "News")]), Role::Region);
+    assert_eq!(of("section", &[("aria-labelledby", "news")]), Role::Region);
+    // These have none, so nothing is left of them (a fieldset, unlike them, is a group with its name).
+    for (tag, attrs) in [("section", &[][..]), ("div", &[][..]), ("a", &[][..]), ("input", &[("type", "hidden")][..]), ("img", &[("alt", "")][..])] {
+        let page = el("main", &[], vec![el(tag, attrs, vec![])]);
+        assert_eq!(tree(&page).children, [], "{tag}");
+    }
+    let page = el("main", &[], vec![el("fieldset", &[("title", "Size")], vec![])]);
+    assert_eq!((tree(&page).children[0].role.clone(), tree(&page).children[0].name.as_str()), (Role::Group, "Size"));
+}
+
+#[test]
+fn a_name_comes_from_the_first_place_that_has_one() {
+    let name = |element: Element| tree(&element).children[0].name.clone();
+    let field = |attrs: &[(&str, &str)]| {
+        name(el("main", &[], vec![
+            el("input", attrs, vec![]),
+            el("label", &[("for", "f")], vec![text(" By "), el("img", &[("alt", "id")], vec![]), el("b", &[("aria-label", " ")], vec![text("!")])]),
+            el("label", &[("for", "f")], vec![text("again")]),
+            el("b", &[("id", "a"), ("aria-label", "First")], vec![text("not this")]),
+            el("b", &[("id", "b")], vec![text("second"), el("textarea", &[], vec![text("typed")])]),
+            el("b", &[("id", "b")], vec![text("a second b")]),
+        ]))
+    };
+    let all: [(&str, &str); 5] =
+        [("aria-labelledby", "a gone b"), ("aria-label", " Own "), ("id", "f"), ("title", "Title"), ("placeholder", "Hint")];
+    let wanted = ["First second", "Own", "By id ! again", "Title", "Hint"];
+    for (from, wanted) in wanted.iter().enumerate() {
+        assert_eq!(field(&all[from..]), *wanted);
+    }
+    // One that is empty, or names nothing, is passed over.
+    assert_eq!(field(&[("aria-labelledby", "gone"), ("aria-label", " "), ("placeholder", "Hint")]), "Hint");
+    // The words of a button that has no children.
+    for (kind, attrs, wanted) in [
+        ("submit", &[][..], "Submit"), ("submit", &[("value", "Send")][..], "Send"), ("reset", &[][..], "Reset"),
+        ("reset", &[("value", "Clear")][..], "Clear"), ("button", &[("value", "Go")][..], "Go"),
+        ("image", &[("alt", "Buy")][..], "Buy"), ("text", &[("value", "typed")][..], ""),
+    ] {
+        assert_eq!(field(&[&[("type", kind)][..], attrs].concat()), wanted, "{kind} {attrs:?}");
+    }
+    // What a label is around, and what a role is named by.
+    let label = el("label", &[], vec![text("Colour"), el("select", &[], vec![])]);
+    let page = el("main", &[], vec![label]);
+    let select = tree(&page).children.pop().unwrap();
+    assert_eq!((select.role, select.name.as_str()), (Role::ComboBox, "Colour"));
+    for role in ["link", "heading", "option", "cell", "columnheader", "checkbox", "radio", "switch", "listitem"] {
+        let page = el("main", &[], vec![el("i", &[("role", role)], vec![text("in it"), el("b", &[("hidden", "")], vec![text("not")])])]);
+        assert_eq!(name(page.clone()), "in it", "{role}");
+        assert_eq!(tree(&page).children[0].children, [], "{role}: its text is its name");
+    }
+    let page = el("main", &[], vec![el("p", &[], vec![text(" in it ")])]);
+    let p = &tree(&page).children[0];
+    assert_eq!((p.name.as_str(), &p.children[0].role, p.children[0].name.as_str(), &p.children[0].path), ("", &Role::Text, "in it", &vec![0, 0]));
+}
+
+#[test]
+fn each_state_is_read_from_its_own_attribute() {
+    let of = |attrs: &[(&str, &str)]| {
+        let states = tree(&el("input", &[&[("type", "checkbox")][..], attrs].concat(), vec![])).states;
+        let on = [states.disabled, states.required, states.invalid, states.checked == Some(Checked::True)];
+        assert!(matches!(states.checked, Some(Checked::True | Checked::False)), "{attrs:?}: {:?}", states.checked);
+        (on, states.expanded, states.selected)
+    };
+    let off = [false; 4];
+    assert_eq!(of(&[]), (off, None, None));
+    for (name, at) in [("disabled", 0), ("required", 1), ("checked", 3)] {
+        let mut on = off;
+        on[at] = true;
+        assert_eq!(of(&[(name, "")]), (on, None, None), "{name}");
+    }
+    for (name, at) in [("aria-disabled", 0), ("aria-required", 1), ("aria-invalid", 2), ("aria-checked", 3)] {
+        let mut on = off;
+        on[at] = true;
+        assert_eq!(of(&[(name, "true")]), (on, None, None), "{name}");
+        assert_eq!(of(&[(name, "false")]), (off, None, None), "{name}");
+    }
+    assert_eq!(of(&[("checked", ""), ("aria-checked", "false")]), (off, None, None), "what is said wins");
+    assert_eq!(of(&[("aria-expanded", "true")]), (off, Some(true), None));
+    assert_eq!(of(&[("aria-expanded", "mixed")]), (off, None, None));
+    for (role, checked) in [("radio", Some(Checked::False)), ("switch", Some(Checked::False)), ("button", None)] {
+        assert_eq!(tree(&el("i", &[("role", role)], vec![])).states.checked, checked, "{role}");
+    }
+}
+
+#[test]
+fn the_check_asks_a_name_of_each_control_and_of_nothing_else() {
+    for role in ["textbox", "searchbox", "checkbox", "radio", "combobox", "listbox", "slider", "spinbutton", "switch"] {
+        let found = check(&el("i", &[("role", role)], vec![]));
+        assert_eq!(found, [Warning { path: vec![], problem: Problem::InputWithoutLabel }], "{role}");
+    }
+    for role in ["heading", "list", "progressbar", "dialog", "tabpanel"] {
+        assert_eq!(check(&el("i", &[("role", role)], vec![])), [], "{role}");
+    }
+}
+
+#[test]
+fn text_that_may_be_edited_is_a_tab_stop_and_text_that_may_not_is_none() {
+    let page = el("main", &[], vec![
+        el("p", &[("contenteditable", "")], vec![]),
+        el("p", &[("contenteditable", "false")], vec![]),
+        el("textarea", &[], vec![]),
+        el("select", &[("tabindex", " 0 ")], vec![]),
+        el("div", &[("hidden", "")], vec![el("button", &[], vec![])]),
+        el("div", &[], vec![el("p", &[], vec![]), el("button", &[], vec![])]),
+    ]);
+    let order = focus_order(&page);
+    assert_eq!(order, [vec![0], vec![2], vec![3], vec![5, 1]]);
+    assert_eq!(next_focus(&order, None, true), Some(vec![5, 1]));
+    assert_eq!(next_focus(&order, Some(&vec![1]), false), Some(vec![0]));
+}

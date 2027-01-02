@@ -1,0 +1,215 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bits of the clamped scalar, the masked u-coordinate, and one turn of the RFC's loop.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x25519.specs use
+    Fits, P, State, clampScalar, cswap, decodeLittleEndian, ladderStep, loop, result, fmul, turn, value
+from native.Bits use bit_and-le_right, bit_and-two-pow-sub-one, bit_or-lt-two-pow
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, set
+from native.Nat use add-mul-mod_self_left, div-div-eq-div-mul, mod-add-div, mod-eq_of_lt, mod-lt, pow-add, pow-suc
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists of bytes
+
+abbrev pub Small : List ℕ → Type 0
+Small [] = Unit {0}
+Small (b ∷ B) = (b < 256) × Small B
+
+pub small-of : (B : List ℕ) → ((i x : ℕ) → get_elem? B i ≡ some x → x < 256) → Small B
+unfolding get_elem?
+small-of [] each = tt
+small-of (b ∷ B) each = (each 0 b refl, small-of B (λ i x e. each (suc i) x e))
+
+pub small-set : (B : List ℕ) (i v : ℕ) → v < 256 → Small B → Small (set B i v)
+unfolding set
+small-set [] i v small all = tt
+small-set (b ∷ B) zero v small all = (small, all.1)
+small-set (b ∷ B) (suc i) v small all = (all.0, small-set B i v small all.1)
+
+pub small-at : (B : List ℕ) (i : ℕ) → Small B → get_or B i 0 < 256
+unfolding get_or
+small-at [] i all = omega
+small-at (b ∷ B) zero all = all.0
+small-at (b ∷ B) (suc i) all = small-at B i all.1
+
+pub small-clamp : (k : List ℕ) → Small k → Small (clampScalar k)
+small-clamp k all =
+    let k1 = set k 0 (bit_and (get_or k 0 0) 248) in
+    let k2 = set k1 31 (bit_and (get_or k1 31 0) 127) in
+    let c0 : bit_and (get_or k 0 0) 248 < 256 = omega (bit_and-le_right (get_or k 0 0) 248) in
+    let s1 = small-set k 0 _ c0 all in
+    let c1 : bit_and (get_or k1 31 0) 127 < 256 = omega (bit_and-le_right (get_or k1 31 0) 127) in
+    let s2 = small-set k1 31 _ c1 s1 in
+    let c2 : bit_or (get_or k2 31 0) 64 < 2 ^ 8 =
+      bit_or-lt-two-pow 8 (get_or k2 31 0) 64 (omega (small-at k2 31 s2)) (omega) in
+    small-set k2 31 _ (omega c2) s2
+
+-- ---- The bits of a number in bytes
+
+-- The bits below the n-th of b + 2^n m are those of b.
+low-bit : (t n b m : ℕ) → t < n → (b + 2 ^ n * m) / 2 ^ t % 2 ≡ b / 2 ^ t % 2
+low-bit zero zero b m below = absurd (omega below)
+low-bit zero (suc n) b m below =
+    let up : 2 ^ suc n ≡ 2 * 2 ^ n = grind in
+    let whole : b + 2 ^ suc n * m ≡ b + 2 * (2 ^ n * m) = grind in
+    let one : 2 ^ 0 ≡ 1 = omega in
+    ap (λ d. (b + 2 ^ suc n * m) / d % 2) one ∙ omega whole ∙ ap (λ d. b / d % 2) (sym one)
+low-bit (suc t) zero b m below = absurd (omega below)
+low-bit (suc t) (suc n) b m below =
+    let up : 2 ^ suc t ≡ 2 * 2 ^ t = grind in
+    let whole : b + 2 ^ suc n * m ≡ b + 2 * (2 ^ n * m) = grind in
+    let half : (b + 2 ^ suc n * m) / 2 ≡ b / 2 + 2 ^ n * m = omega whole in
+    ap (λ d. (b + 2 ^ suc n * m) / d % 2) up
+    ∙ ap (λ v. v % 2) (sym (div-div-eq-div-mul (b + 2 ^ suc n * m) 2 (2 ^ t)))
+    ∙ ap (λ v. v / 2 ^ t % 2) half
+    ∙ low-bit t n (b / 2) m (omega below)
+    ∙ ap (λ v. v % 2) (div-div-eq-div-mul b 2 (2 ^ t))
+    ∙ ap (λ d. b / d % 2) (sym up)
+
+-- Bit t = 8 i + s of a number is bit s of its byte i.
+pub bit-of : (B : List ℕ) (i s t : ℕ) → Small B → s < 8 → t ≡ 8 * i + s
+    → decodeLittleEndian B / 2 ^ t % 2 ≡ get_or B i 0 / 2 ^ s % 2
+unfolding get_or
+bit-of [] i s t all below is =
+    let none : 0 / 2 ^ t ≡ 0 = omega in
+    let none' : 0 / 2 ^ s ≡ 0 = omega in
+    ap (λ v. v % 2) (none ∙ sym none')
+bit-of (b ∷ B) zero s t all below is =
+    let same : t ≡ s = omega is in
+    let split : b + 256 * decodeLittleEndian B ≡ b + 2 ^ 8 * decodeLittleEndian B = omega in
+    ap (λ e. (b + 256 * decodeLittleEndian B) / 2 ^ e % 2) same
+    ∙ ap (λ v. v / 2 ^ s % 2) split
+    ∙ low-bit s 8 b (decodeLittleEndian B) below
+bit-of (b ∷ B) (suc i) s t all below is =
+    let rest = decodeLittleEndian B in
+    let e = 8 * i + s in
+    let count : t ≡ 8 + e = omega is in
+    let up : 2 ^ t ≡ 256 * 2 ^ e = ap (λ n. 2 ^ n) count ∙ pow-add 2 8 e in
+    let drop : (b + 256 * rest) / 256 ≡ rest = omega all.0 in
+    ap (λ d. (b + 256 * rest) / d % 2) up
+    ∙ ap (λ v. v % 2) (sym (div-div-eq-div-mul (b + 256 * rest) 256 (2 ^ e)))
+    ∙ ap (λ v. v / 2 ^ e % 2) drop
+    ∙ bit-of B i s e all.1 below refl
+
+-- ---- The top bit of u
+
+-- A byte and 256 times what is left of x below m.
+shift-mod : (b x m : ℕ) → b < 256 → 0 < m → (b + 256 * x) % (256 * m) ≡ b + 256 * (x % m)
+shift-mod b x m small positive =
+    let r = x % m in
+    let q = x / m in
+    let below : r < m = mod-lt x positive in
+    let split : r + m * q ≡ x = mod-add-div x m in
+    let whole : b + 256 * x ≡ (b + 256 * r) + (256 * m) * q = grind in
+    let inside : b + 256 * r < 256 * m = omega (below, small) in
+    ap (λ v. v % (256 * m)) whole ∙ add-mul-mod_self_left (b + 256 * r) (256 * m) q ∙ mod-eq_of_lt inside
+
+none-left : (l : List ℕ) → length l ≡ 0 → l ≡ []
+unfolding length
+none-left [] none = refl
+none-left (a ∷ l) none = absurd (omega none)
+
+low-seven : (b : ℕ) → bit_and b 127 ≡ b % 2 ^ 7
+low-seven b = bit_and-two-pow-sub-one 7 b
+
+-- Keeping the low seven bits of the last byte keeps the number below its top bit.
+pub top-bit : (B : List ℕ) (n e : ℕ) → Small B → length B ≡ suc n → e ≡ 8 * n + 7
+    → decodeLittleEndian (set B n (bit_and (get_or B n 0) 127)) ≡ decodeLittleEndian B % 2 ^ e
+unfolding get_or set length
+top-bit [] n e all len is = absurd (omega len)
+top-bit (b ∷ B) zero e all len is =
+    let empty : B ≡ [] = none-left B (omega len) in
+    let low : bit_and b 127 ≡ b % 2 ^ 7 = low-seven b in
+    let same : e ≡ 7 = omega is in
+    let one : b + 256 * 0 ≡ b = omega in
+    ap (λ l. decodeLittleEndian (set (b ∷ l) 0 (bit_and (get_or (b ∷ l) 0 0) 127))) empty
+    ∙ omega low
+    ∙ ap (λ v. v % 2 ^ 7) (sym one)
+    ∙ ap (λ l. (b + 256 * decodeLittleEndian l) % 2 ^ 7) (sym empty)
+    ∙ ap (λ c. (b + 256 * decodeLittleEndian B) % 2 ^ c) (sym same)
+top-bit (b ∷ B) (suc n) e all len is =
+    let f = 8 * n + 7 in
+    let count : e ≡ 8 + f = omega is in
+    let up : 2 ^ e ≡ 256 * 2 ^ f = ap (λ c. 2 ^ c) count ∙ pow-add 2 8 f in
+    let positive : 0 < 2 ^ f = omega in
+    ap (λ v. b + 256 * v) (top-bit B n f all.1 (omega len) refl)
+    ∙ sym (shift-mod b (decodeLittleEndian B) (2 ^ f) all.0 positive)
+    ∙ ap (λ d. (b + 256 * decodeLittleEndian B) % d) (sym up)
+
+-- ---- The loop
+
+pub loop-turn : (x k t n : ℕ) (s : State) → t ≡ suc n → loop x k t s ≡ loop x k n (turn x k n s)
+unfolding loop
+loop-turn x k t n s is = ap (λ c. loop x k c s) is
+
+pub loop-done : (x k t : ℕ) (s : State) → t ≡ 0 → loop x k t s ≡ s
+unfolding loop
+loop-done x k t s is = ap (λ c. loop x k c s) is
+
+-- One turn, from what the bit, the two swaps and the step give.
+pub turn-is : (x k t : ℕ) (s : State) (kt sw : ℕ) (X Z : ℕ × ℕ) (N : ℕ × ℕ × ℕ × ℕ)
+    → k / 2 ^ t % 2 ≡ kt → bit_xor s.swap kt ≡ sw → cswap sw s.x_2 s.x_3 ≡ X → cswap sw s.z_2 s.z_3 ≡ Z
+    → N ≡ ladderStep x X.0 Z.0 X.1 Z.1
+    → turn x k t s ≡ record { x_2 = N.0; z_2 = N.1; x_3 = N.2; z_3 = N.3; swap = kt; }
+unfolding turn
+turn-is x k t s kt sw X Z N bit swapped xs zs step =
+    let after : ℕ → ℕ → State = λ c w.
+      let A = cswap w s.x_2 s.x_3 in
+      let B = cswap w s.z_2 s.z_3 in
+      let new = ladderStep x A.0 B.0 A.1 B.1 in
+      record { x_2 = new.0; z_2 = new.1; x_3 = new.2; z_3 = new.3; swap = c; } in
+    let both : after (k / 2 ^ t % 2) (bit_xor s.swap (k / 2 ^ t % 2)) ≡ after kt sw =
+      ap (λ c. after c (bit_xor s.swap c)) bit ∙ ap (after kt) swapped in
+    both
+    ∙ (λ i. record {
+        x_2 = (ladderStep x (xs i).0 (zs i).0 (xs i).1 (zs i).1).0;
+        z_2 = (ladderStep x (xs i).0 (zs i).0 (xs i).1 (zs i).1).1;
+        x_3 = (ladderStep x (xs i).0 (zs i).0 (xs i).1 (zs i).1).2;
+        z_3 = (ladderStep x (xs i).0 (zs i).0 (xs i).1 (zs i).1).3;
+        swap = kt; })
+    ∙ ap (λ n. record { x_2 = n.0; z_2 = n.1; x_3 = n.2; z_3 = n.3; swap = kt; }) (sym step)
+
+-- The specification's swap is what the masks of `cswap` did.
+pub swapped : (bit a b c d : ℕ) → bit ≤ 1
+    → (bit ≡ 0 → (c ≡ a) × (d ≡ b)) → (bit ≡ 1 → (c ≡ b) × (d ≡ a))
+    → cswap bit a b ≡ (c, d)
+unfolding eqb cond
+swapped bit a b c d small zero-case one-case =
+    let cases : (bit ≡ 0) ⊎ (bit ≡ 1) = omega small in
+    elim cases [
+      inl z ↦
+        let q = zero-case z in
+        ap (λ w. cswap w a b) z ∙ (λ i. (sym q.0 i, sym q.1 i))
+    | inr o ↦
+        let q = one-case o in
+        ap (λ w. cswap w a b) o ∙ (λ i. (sym q.0 i, sym q.1 i))
+    ]
+
+pub result-is : (inverse : ℕ → ℕ) (s : State) (X Z : ℕ × ℕ) → cswap s.swap s.x_2 s.x_3 ≡ X → cswap s.swap s.z_2 s.z_3 ≡ Z
+    → result inverse s ≡ fmul X.0 (inverse Z.0)
+result-is inverse s X Z xs zs = λ i. fmul (xs i).0 (inverse (zs i).0)
+
+-- ---- The start
+
+pub one-fits : Fits [ 1, 0, 0, 0, 0 ]
+unfolding get_or
+one-fits = (omega, omega, omega, omega, omega)
+
+pub zero-fits : Fits [ 0, 0, 0, 0, 0 ]
+unfolding get_or
+zero-fits = (omega, omega, omega, omega, omega)
+
+pub one-value : value [ 1, 0, 0, 0, 0 ] % P ≡ 1
+unfolding get_or
+one-value = refl
+
+pub zero-value : value [ 0, 0, 0, 0, 0 ] % P ≡ 0
+unfolding get_or
+zero-value = refl

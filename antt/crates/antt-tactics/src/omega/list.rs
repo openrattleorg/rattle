@@ -204,8 +204,7 @@ impl Call<'_, '_, '_> {
     }
 
     fn is_unread(&mut self, k: usize) -> bool {
-        let stated = |it: Id| matches!(self.hand.items[it].is, Is::Stated(_));
-        if self.list[k].item.is_some_and(stated) {
+        if self.list[k].item.is_some_and(|it| self.is_a_fact(it)) {
             return false;
         }
         self.listed_lemmas();

@@ -147,15 +147,26 @@ class ClaimLimit(unittest.TestCase):
     def test_documentation_issues_have_a_larger_limit_and_are_counted_apart(self):
         docs, full = [claim.DOCS, "claimed"], claim.DOCS_LIMIT
         self.assertGreater(full, claim.LIMIT)
-        fake = FakeGitHub([seed(n, "ada", docs) for n in range(1, full)] + [seed(n, "ada", ["claimed"]) for n in range(101, 110)]
-                          + [seed(201, labels=[claim.DOCS]), seed(202, labels=[claim.DOCS]), seed(203), seed(204)])
-        results = [claim.claim(n, "ada", REPO, call=fake.call, read=fake.read) for n in (201, 202, 203, 204)]
+        fake = FakeGitHub([seed(n, "ada", docs) for n in range(1, full)] + [seed(n, "ada", ["claimed"]) for n in range(1001, 1010)]
+                          + [seed(2001, labels=[claim.DOCS]), seed(2002, labels=[claim.DOCS]), seed(2003), seed(2004)])
+        results = [claim.claim(n, "ada", REPO, call=fake.call, read=fake.read) for n in (2001, 2002, 2003, 2004)]
         self.assertEqual(results, ["claimed", "limit", "claimed", "limit"])
-        self.assertIn("already have %d open" % full, fake.issue(202)["comments"][0])
+        self.assertIn("already have %d open" % full, fake.issue(2002)["comments"][0])
+        self.assertTrue(all("per_page=100" in path for path in fake.reads))
         # A second claim at the same moment is given back at the same limit.
         counts = iter([full - 1, full + 1])
-        self.assertEqual(claim.claim(202, "ada", REPO, call=fake.call, read=fake.read, count=lambda who, repo: next(counts)), "over-limit")
-        self.assertIn("the limit of %d" % full, fake.issue(202)["comments"][-1])
+        self.assertEqual(claim.claim(2002, "ada", REPO, call=fake.call, read=fake.read, count=lambda who, repo: next(counts)), "over-limit")
+        self.assertIn("the limit of %d" % full, fake.issue(2002)["comments"][-1])
+
+    def test_the_documents_name_the_limits_that_hold(self):
+        """A reader of AGENTS.md and one of CONTRIBUTING.yaml are told the same numbers."""
+        root = SCRIPT.parents[2]
+        agents, contributing = [(root / name).read_text(encoding="utf-8") for name in ("AGENTS.md", "CONTRIBUTING.yaml")]
+        pulls = [re.findall(r"up to (\d+) (?:pull requests open|open pull requests)", text) for text in (agents, contributing)]
+        self.assertEqual(pulls, [["15"], ["15"]])
+        for text in (agents, contributing):
+            self.assertEqual(re.findall(r"(\d+) claimed issues at a\s+time, and besides them (\d+) with the label", text),
+                             [(str(claim.LIMIT), str(claim.DOCS_LIMIT))])
 
     def test_open_claims_propagates_a_read_error(self):
         fake = FakeGitHub([seed(1, "ada", ["claimed"])])

@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+
+//! Visible native file and folder panels, driven by test.py.
+
+use super::node;
+use ui::element::Element;
+use ui_desktop::{Config, this};
+use ui_desktop::dialog::{OpenFile, SaveFile, paths};
+use ui_desktop::native::call;
+use ui_state::events::{Control, Event};
+use ui_state::runtime::{App, Outbox};
+
+/// Hosts the three file chooser buttons and reports each result to the driver.
+struct Files;
+
+impl App for Files {
+    type State = ();
+    type Msg = ();
+
+    fn update(_: &mut (), _: (), _: &mut Outbox<()>) {}
+    fn message(_: &str) -> Option<()> { None }
+
+    fn on_event(_: &mut (), name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        let window = this().unwrap();
+        match name {
+            "ready" => window.set_title("Linux panels ready"),
+            "open" => call(OpenFile::new("picked").message("Open review file").extensions(&["txt"])).unwrap().unwrap(),
+            "save" => call(SaveFile::new("saved", "report.csv").message("Save review file").extensions(&["txt"])).unwrap().unwrap(),
+            "choose" => call(OpenFile::new("folder").folders().message("Choose review folder")).unwrap().unwrap(),
+            "picked" | "saved" | "folder" => {
+                let paths = paths(&event).unwrap();
+                if let Some(path) = paths.first() {
+                    let verb = if name == "saved" { "saved" } else { "opened" };
+                    println!("{verb} {}", path.file_name().unwrap_or_default().to_string_lossy());
+                    window.set_title(&format!("Linux panels {verb}"));
+                } else {
+                    let title = match name {
+                        "picked" => "Open review file",
+                        "saved" => "Save review file",
+                        _ => "Choose review folder",
+                    };
+                    println!("{name} canceled");
+                    window.set_title(&format!("Canceled {title}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn view(_: &()) -> Element {
+        let button = |name: &str| node("button", &[("id", name), ("data-on-click", name)], vec![Element::text(name)]);
+        node("main", &[("data-on-panel-ready", "ready"), ("data-on-picked", "picked"), ("data-on-saved", "saved"), ("data-on-folder", "folder")],
+             vec![button("open"), button("save"), button("choose")])
+    }
+}
+
+/// Opens the fixture window used to drive the native GTK choosers.
+pub(crate) fn run() {
+    let config = Config::new("Linux panels loading").size(360.0, 210.0).head(r#"
+      <style>
+        button { position:absolute; left:10px; width:180px; height:24px }
+        #open { top:10px } #save { top:45px } #choose { top:80px }
+      </style>
+      <script>addEventListener("DOMContentLoaded", () => globalThis.__app("panel-ready", {}, false));</script>
+    "#);
+    ui_desktop::run::<Files>(&config, || ()).unwrap();
+    println!("panel run returned");
+}

@@ -1,6 +1,6 @@
 # middleware
 
-Layers around [`server`](../server/README.md) handlers: CORS, gzip, a rate limit and protection against cross-site request forgery. Issue: [#276](https://github.com/openrattleorg/rattle/issues/276).
+Layers around [`server`](../server/README.md) handlers: CORS, gzip, a rate limit, protection against cross-site request forgery and security headers. Issue: [#276](https://github.com/openrattleorg/rattle/issues/276).
 
 ## What a middleware is
 
@@ -22,7 +22,7 @@ server::serve(listener, router)?;
 
 `http` got one new function for this, `Router::fallback(handler)`: the handler for every request that no route takes. A route pattern cannot match every method and path, so there was no other way for a layer to see a 404. `server` is not changed.
 
-**A panic** in a handler skips the way back of every layer: the server answers 500 and closes the connection, as it does without layers. So that 500 has no CORS headers, and a logging layer that wants it must catch the panic itself, as `metrics::Instrument::wrap` does. All of this holds only once a panic can be caught: today [a panic aborts](../../rattle/docs/REFERENCE.md#a-panic-aborts) and nothing can catch it, so a handler or a layer must return an error, not panic ([#1162](https://github.com/openrattleorg/rattle/issues/1162)).
+**A panic** in a handler skips the way back of every layer: the server answers 500 and closes the connection (over HTTP/2 only the stream ends), as it does without layers. So that 500 has no CORS headers, and a logging layer that wants it must catch the panic itself, as `metrics::Instrument::wrap` does. All of this holds only in a program built with `--panic unwind`, but for the panics that [`server`](../server/README.md) names: by default [a panic aborts](../../rattle/docs/REFERENCE.md#a-panic-aborts) and nothing can catch it, so a handler or a layer must return an error, not panic.
 
 **Logging and metrics.** `stack/log` and `stack/metrics` fit as ordinary layers: `|inner| instrument.wrap("/users/:id", inner)` is a `Layer`. The metrics wrapper needs the route's pattern, so put it on the route (`stack.wrap(instrument.wrap(pattern, handler))`), and the layers that need no pattern on the stack.
 
@@ -95,6 +95,31 @@ let router = Stack::new().layer(cors).layer(csrf).router(router);   // CORS outs
 Where it differs from Go: an `Origin` must be a bare `scheme://host[:port]`; an empty host never matches (in Go, `null` and a missing `Host` are both empty, so equal); names are compared without regard to case; a second `Origin` or `Sec-Fetch-Site` header is refused, where Go reads the first; exempt paths are exact, where Go takes `ServeMux` patterns; there is no deny handler. The module doc has the reasons.
 
 What it does not do: a browser from before 2023 sends no `Sec-Fetch-Site`, and `Origin` has no scheme to compare, so an `http://` page can post to the `https://` app (send `Strict-Transport-Security`). It does not stop a script that runs on the app's own page, where every request is same-origin. CORS does not replace it: an origin that CORS allows to read answers still has to be named in `trust_origin` to post. Tests: `src/csrf/tests.rt`.
+
+## Security headers
+
+`security::Config::new().build()?` is a layer that adds the headers that tell a browser to be stricter with an answer.
+
+```rust
+use middleware::{security, Stack};
+use std::time::Duration;
+
+let security = security::Config::new()
+    .strict_transport(Duration::from_secs(31_536_000))   // only when the host serves HTTPS
+    .content_security_policy("default-src 'self'")
+    .build()?;
+let router = Stack::new().layer(security).router(router);   // first, so every layer's answer has them
+```
+
+| Header | Value |
+|---|---|
+| `X-Content-Type-Options` | `nosniff`, always |
+| `X-Frame-Options` | `DENY`. `frames(Frames::SameOrigin)` sends `SAMEORIGIN`, `frames(Frames::Any)` sends nothing |
+| `Referrer-Policy` | `strict-origin-when-cross-origin`. `referrer_policy(p)` takes another of the standard's policies |
+| `Strict-Transport-Security` | Only with `strict_transport(age)` or `strict_transport_with_subdomains(age)`, because a browser remembers it |
+| `Content-Security-Policy` | Only with `content_security_policy(p)`: what a page may load is the app's to say |
+
+A header that the handler set itself is left as it is, so one route can differ. `build` refuses a value that cannot be sent. The layer does not see what the server answers by itself: a request that it cannot read, or a handler that panics. Tests: `src/security/tests.rt`.
 
 ## A time limit for a handler: left out
 

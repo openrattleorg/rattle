@@ -143,6 +143,9 @@ pub fn check_positions(
         syntax::ItemKind::Function(function) if hides_an_import(written, function, imports) => Err(
             Error::AmbiguousName,
         ),
+        syntax::ItemKind::Function(function) if renames_a_triple(written, function, imports) => Err(
+            Error::MisplacedBinder,
+        ),
         syntax::ItemKind::Function(function) => check_function(written.item, function),
         _ => Ok(()),
     }
@@ -167,6 +170,70 @@ fn hides_an_import(written: Written<'_>, function: syntax::Function<'_>, imports
             && (import.whole_path("requires").is_some() || import.whole_path("ensures").is_some())
         {
             return true;
+        }
+    }
+    false
+}
+
+/// What a spec says of a run by these names is checked.
+const ABOUT_A_RUN: [&str; 8] = [
+    "partial",
+    "total",
+    "partial_triple",
+    "total_triple",
+    "total_if",
+    "acquiring",
+    "releasing",
+    "performs_only",
+];
+
+/// Whether it has a spec where an import brings one of those from the logic under another name, or a spec
+/// that has one behind the name of an imported module. Neither would be checked.
+fn renames_a_triple(written: Written<'_>, function: syntax::Function<'_>, imports: &[Import]) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    let clauses = function.clauses();
+    for index in 0..clauses.len() {
+        let clause = clauses.element(index);
+        if clause.keyword().as_str() == "spec" {
+            for import in imports {
+                if import.scope.has_start_of(&written.location())
+                    && is_of_the_logic(import)
+                    && brings_a_triple(import, clause.text().as_str())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the import is from the libraries that define the triples.
+fn is_of_the_logic(import: &Import) -> bool {
+    import.path.names().first().is_some_and(|it| {
+        it.as_str() == "RattleGenerated" || it.as_str() == "RattleDescriptions"
+    })
+}
+
+/// Whether this import has one of those names, or the spec writes one behind the module that it names.
+fn brings_a_triple(import: &Import, spec: &str) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    let marks = |it: char| it.is_whitespace() || ",;(){}⦃⦄.«»".contains(it);
+    let kept = syntax::antt_without_comments(import.text.as_bytes());
+    // A comment is made of whole characters, so this is always text.
+    let code = String::from_utf8(kept).unwrap_or_else(|_| import.text.clone());
+    for word in code.split(marks) {
+        if ABOUT_A_RUN.contains(&word) {
+            return true;
+        }
+    }
+    for name in &ABOUT_A_RUN {
+        for it in &antt::arguments_by_last_part(spec, name, 0) {
+            if it.name.as_str() != *name && import.whole_path(&it.name).is_some() {
+                return true;
+            }
         }
     }
     false
@@ -222,6 +289,7 @@ fn spec_binds(text: &str, names: &[String]) -> bool
         && rules_bind(text, names)
         && locks_bind(text, names)
         && each_binds(&antt::arguments(text, "performs_only", 0), 1, names)
+        && is_about_this_call(text, "performs_only", 1)
 }
 
 /// This is `total_if ends allows pre run post`.
@@ -235,6 +303,7 @@ fn rules_bind(text: &str, names: &[String]) -> bool
         && each_binds(&antt::arguments(text, "total_if", 1), 1, names)
         && each_binds(&antt::arguments(text, "total_if", 2), 1, names)
         && each_binds(&antt::arguments(text, "total_if", 4), 1, &with_result)
+        && is_about_this_call(text, "total_if", 3)
 }
 
 /// These are `acquiring allows debt total_if run post` and `releasing allows debt run`.
@@ -249,6 +318,8 @@ fn locks_bind(text: &str, names: &[String]) -> bool
         && each_binds(&antt::arguments(text, "acquiring", 4), 1, &with_result)
         && each_binds(&antt::arguments(text, "releasing", 0), 1, names)
         && each_binds(&antt::arguments(text, "releasing", 1), 1, names)
+        && is_about_this_call(text, "acquiring", 3)
+        && is_about_this_call(text, "releasing", 2)
 }
 
 /// A triple is `head allows pre run post`.
@@ -261,6 +332,16 @@ fn triples_bind(text: &str, head: &str, first: usize, names: &[String]) -> bool
     each_binds(&antt::arguments(text, head, 0), first, names)
         && each_binds(&antt::arguments(text, head, 1), first, names)
         && each_binds(&antt::arguments(text, head, 3), first, &with_result)
+        && is_about_this_call(text, head, 2)
+}
+
+/// Whether each run that `head` takes, at `index`, is the variable of the spec's first λ. The conditions have this
+/// function's names, so they would mislead about another run, or about this one with a field changed. The parser
+/// doesn't look under a `let` or most operators, so a use there is refused too.
+fn is_about_this_call(text: &str, head: &str, index: usize) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    antt::arguments(text, head, index).len() == antt::uses_on_first_variable(text, head, index)
 }
 
 fn each_binds(conditions: &[String], first: usize, names: &[String]) -> bool

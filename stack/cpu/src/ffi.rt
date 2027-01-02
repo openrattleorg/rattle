@@ -1,0 +1,197 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+#![conditional]
+
+use crate::Error;
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+// oneDNN's opaque mutable and const object pointers.
+pub(super) type Handle = *mut c_void;
+type ConstHandle = *const c_void;
+pub(super) type Status = c_uint;
+type Dim = i64;
+
+pub(super) const SUCCESS: Status = 0;
+pub(super) const CPU: c_uint = 1;
+pub(super) const IN_ORDER: c_uint = 1;
+pub(super) const F32: c_uint = 3;
+pub(super) const PLAIN_4D: c_uint = 5; // abcd, aliased by both nchw and oihw
+pub(super) const FORWARD_INFERENCE: c_uint = 96;
+pub(super) const CONVOLUTION_DIRECT: c_uint = 1;
+pub(super) const STRICT: c_uint = 0;
+pub(super) const SRC: c_int = 1;
+pub(super) const WEIGHTS: c_int = 33;
+pub(super) const DST: c_int = 17;
+
+/// A memory object and the role it has in a primitive, as `dnnl_exec_arg_t`.
+#[repr(C)]
+pub(super) struct ExecArg {
+    pub(super) arg: c_int,
+    pub(super) memory: Handle,
+}
+
+pub(super) type EffectiveCpuIsa = unsafe extern "C" fn() -> c_uint;
+pub(super) type Sgemm = unsafe extern "C" fn(
+    c_char, c_char, Dim, Dim, Dim, f32, *const f32, Dim, *const f32, Dim, f32, *mut f32, Dim,
+) -> Status;
+
+pub(super) type EngineCreate = unsafe extern "C" fn(*mut Handle, c_uint, usize) -> Status;
+pub(super) type StreamCreate = unsafe extern "C" fn(*mut Handle, Handle, c_uint) -> Status;
+pub(super) type MemoryDescCreate = unsafe extern "C" fn(*mut Handle, c_int, *const Dim, c_uint, c_uint) -> Status;
+pub(super) type MemoryDescSize = unsafe extern "C" fn(ConstHandle) -> usize;
+pub(super) type AttrCreate = unsafe extern "C" fn(*mut Handle) -> Status;
+pub(super) type SetMathMode = unsafe extern "C" fn(Handle, c_uint) -> Status;
+pub(super) type ConvDescCreate = unsafe extern "C" fn(
+    *mut Handle, Handle, c_uint, c_uint, ConstHandle, ConstHandle, ConstHandle, ConstHandle,
+    *const Dim, *const Dim, *const Dim, *const Dim, ConstHandle,
+) -> Status;
+pub(super) type PrimitiveCreate = unsafe extern "C" fn(*mut Handle, ConstHandle) -> Status;
+pub(super) type MemoryCreate = unsafe extern "C" fn(*mut Handle, ConstHandle, Handle, Handle) -> Status;
+pub(super) type Execute = unsafe extern "C" fn(ConstHandle, Handle, c_int, *const ExecArg) -> Status;
+pub(super) type Wait = unsafe extern "C" fn(Handle) -> Status;
+pub(super) type Destroy = unsafe extern "C" fn(Handle) -> Status;
+
+#[cfg_attr(not(target_env = ""), link(name = "dl"))]
+unsafe extern "C" {
+    /// Loads a library, or adds a reference if it is loaded. Gives null if that fails.
+    fn dlopen(name: *const c_char, flags: c_int) -> Handle;
+    /// The address of an exported name, or null.
+    fn dlsym(library: Handle, name: *const c_char) -> Handle;
+}
+
+const RTLD_NOW: c_int = 2;
+const SONAME: &str = "libdnnl.so.3";
+
+/// Opens a library with all its symbols bound at once.
+fn open_named(name: &CStr) -> Handle {
+    // SAFETY: CStr provides the required terminating zero.
+    unsafe { dlopen(name.as_ptr(), RTLD_NOW) }
+}
+
+/// Looks up an export. The library must be open.
+unsafe fn find(library: Handle, name: &str) -> Handle {
+    let terminated = format!("{name}\0");
+    // SAFETY: the caller holds a live library reference and the name ends in zero.
+    unsafe { dlsym(library, terminated.as_ptr().cast()) }
+}
+
+/// The first handle that the loader gave. oneDNN's helper threads can outlast the call that started them, and closing
+/// the library could unload the code they run. So this reference is never given back.
+static KEPT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+/// Takes the kept handle, or opens the library and keeps what it gets. A library that is missing is looked for again.
+pub(super) fn keep_first(kept: &AtomicPtr<c_void>, open: impl FnOnce() -> Handle) -> Handle {
+    let known = kept.load(Ordering::Acquire);
+    if !known.is_null() { return known; }
+    // Two threads may both get here. Each then holds a reference for good, so both handles stay valid.
+    let handle = open();
+    if !handle.is_null() { kept.store(handle, Ordering::Release); }
+    handle
+}
+
+/// Leaves the library open.
+unsafe fn leave_open(_: Handle) {}
+
+/// An open library. The addresses that come from it are good for as long as it lives.
+pub(super) struct Library {
+    handle: Handle,
+    find: unsafe fn(Handle, &str) -> Handle,
+    close: unsafe fn(Handle),
+}
+
+impl Library {
+    /// Opens the system's oneDNN at the first use, for the life of the process.
+    pub(super) fn open() -> Result<Self, Error> {
+        // SAFETY: `find` takes the loader's handles, and the kept one is never closed.
+        unsafe { Self::open_with(|name| keep_first(&KEPT, || open_named(name)), find, leave_open) }
+    }
+
+    /// The callbacks must implement the same ownership and symbol ABI as the loader.
+    pub(super) unsafe fn open_with(
+        open: fn(&CStr) -> Handle, find: unsafe fn(Handle, &str) -> Handle, close: unsafe fn(Handle),
+    ) -> Result<Self, Error> {
+        let handle = open(c"libdnnl.so.3");
+        if handle.is_null() {
+            return Err(Error::MissingLibrary(SONAME));
+        }
+        Ok(Self { handle, find, close })
+    }
+
+    /// The address of an export, or an error that names it.
+    fn symbol(&self, name: &'static str) -> Result<Handle, Error> {
+        // SAFETY: this library still owns the loader reference.
+        let address = unsafe { (self.find)(self.handle, name) };
+        if address.is_null() {
+            return Err(Error::MissingSymbol(name));
+        }
+        Ok(address)
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: close consumes the loader reference acquired at open.
+        unsafe { (self.close)(self.handle) };
+    }
+}
+
+macro_rules! bind {
+    ($library:expr, $name:literal, $signature:ty) => {{
+        let address = $library.symbol($name)?;
+        // SAFETY: the live library's C export has the declared oneDNN ABI.
+        unsafe { std::mem::transmute::<Handle, $signature>(address) }
+    }};
+}
+
+impl Library {
+    /// The function that tells which instruction sets oneDNN may use.
+    pub(super) fn effective_cpu_isa(&self) -> Result<EffectiveCpuIsa, Error> {
+        Ok(bind!(self, "dnnl_get_effective_cpu_isa", EffectiveCpuIsa))
+    }
+
+    /// The function that multiplies two matrices of 32-bit floats.
+    pub(super) fn sgemm(&self) -> Result<Sgemm, Error> {
+        Ok(bind!(self, "dnnl_sgemm", Sgemm))
+    }
+}
+
+macro_rules! convolution_api {
+    ($($field:ident: $signature:ty = $name:literal;)*) => {
+        /// Every function that a convolution needs, all found before the first one is called.
+        pub(super) struct ConvolutionApi {
+            $(pub(super) $field: $signature,)*
+        }
+
+        impl ConvolutionApi {
+            /// Finds all of them, or says which one is missing.
+            pub(super) fn load(library: &Library) -> Result<Self, Error> {
+                Ok(Self { $($field: bind!(library, $name, $signature),)* })
+            }
+        }
+    };
+}
+
+convolution_api! {
+    engine_create: EngineCreate = "dnnl_engine_create";
+    engine_destroy: Destroy = "dnnl_engine_destroy";
+    stream_create: StreamCreate = "dnnl_stream_create";
+    stream_destroy: Destroy = "dnnl_stream_destroy";
+    stream_wait: Wait = "dnnl_stream_wait";
+    memory_desc_create: MemoryDescCreate = "dnnl_memory_desc_create_with_tag";
+    memory_desc_size: MemoryDescSize = "dnnl_memory_desc_get_size";
+    memory_desc_destroy: Destroy = "dnnl_memory_desc_destroy";
+    attr_create: AttrCreate = "dnnl_primitive_attr_create";
+    attr_set_math_mode: SetMathMode = "dnnl_primitive_attr_set_fpmath_mode";
+    attr_destroy: Destroy = "dnnl_primitive_attr_destroy";
+    conv_desc_create: ConvDescCreate = "dnnl_convolution_forward_primitive_desc_create";
+    conv_desc_destroy: Destroy = "dnnl_primitive_desc_destroy";
+    primitive_create: PrimitiveCreate = "dnnl_primitive_create";
+    primitive_destroy: Destroy = "dnnl_primitive_destroy";
+    memory_create: MemoryCreate = "dnnl_memory_create";
+    memory_destroy: Destroy = "dnnl_memory_destroy";
+    execute: Execute = "dnnl_primitive_execute";
+}

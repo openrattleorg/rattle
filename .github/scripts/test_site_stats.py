@@ -591,15 +591,13 @@ class Readme(unittest.TestCase):
         rows = self.rows(md)
         shown = [n for n in self.NUMBERS if "readme" in n["shown"]]
         self.assertTrue(shown)
-        most = max(r["ahead"] for r in doc["forks"]["rows"])
         self.assertEqual(rows[2:2 + len(shown)], [[n["label"], str(doc["repo"][n["key"]])] for n in shown])
         self.assertIn("Counted 20 December 2026, " + doc["as_of"][11:16] + " UTC.", md)
         for i, r in enumerate(doc["forks"]["rows"], 1):
             link = f"[{r['name']}](https://github.com/{r['name']})"
             ours = r["name"] == "openrattleorg/rattle"
-            full = max(1, int(10 * r["ahead"] / most + .5))  # a colour, and never none (the owner, 31 Dec 2026)
-            bar = "&#8288;".join(["🟩" if ours else "🟨"] * full + ["⬜"] * (10 - full))
-            self.assertIn([str(i), f"**{link}**" if ours else link, f"{bar}&nbsp;{r['ahead']:,}", str(r["contributors"]), str(r["stars"])], rows)
+            square = "🟩" if ours else "🟨"  # one colour, never a row of them (the owner, 2 Jan 2027)
+            self.assertIn([str(i), f"**{link}**" if ours else link, f"{square}&nbsp;{r['ahead']:,}", str(r["contributors"]), str(r["stars"])], rows)
         # Text and nothing else: no picture, no raw HTML, nothing that loads or runs.
         self.assertNotRegex(md, r"!\[|<[a-zA-Z/!]|\.svg|\.png|javascript:")
         # A column for each number: a table may scroll sideways on GitHub's phone page (the owner, 31 Dec 2026).

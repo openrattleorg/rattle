@@ -23,6 +23,27 @@ class Declarations(unittest.TestCase):
                      "OpenCode (beam-contributor)", "OpenCode Go (beam contributor)"):
             self.assertIsNone(M.declaration_problem(good), good)
 
+    def test_a_clause_after_the_declaration_is_not_read_as_a_model(self):
+        ticked = "- [x] An LLM helped. Model(s): {}\n"
+        for good in ("DeepSeekRuntime (deepseek-v4.1-flash), which wrote the code, tests and the draft description.",
+                     "Claude Code (claude-opus-5-5), that wrote the tests and ran them",
+                     "Codex (gpt-5.2), which wrote tests and the draft (see below), and Cursor (gpt-5.2)",
+                     "Codex (gpt-5.2) wrote tests and Cursor settings (optional)",
+                     "Codex (gpt-5.2) compared Claude and Cursor.",
+                     "Codex (gpt-5.2), which compared Claude Code and Cursor",
+                     "Codex (gpt-5.2), which wrote tests; Cursor (gpt-5.2)",
+                     "Codex (gpt-5.2), which wrote tests, and GitHub Copilot CLI (claude-opus-5-5)"):
+            self.assertEqual(M.body_problems(ticked.format(good)), [], good)
+        for bad in ("Codex (gpt-5.2), auto", "Cursor (auto), which wrote the code", "Codex (gpt-5.2), whichever was free",
+                    "Codex (gpt-5.2), which wrote tests, and Cursor (auto)",
+                    "Codex (gpt-5.2), which wrote tests, and GitHub Copilot (auto)",
+                    "Codex (gpt-5.2), which wrote tests, and OpenCode (auto)",
+                    "Codex (gpt-5.2), which wrote tests; Cursor (auto)", "Codex (gpt-5.2), which wrote tests, Cursor (auto)",
+                    "Codex (gpt-5.2), which wrote tests + Cursor (auto)", "Codex (gpt-5.2), which wrote tests plus Cursor (auto)",
+                    "Codex (gpt-5.2), which wrote tests and also Cursor (auto)", "Codex (gpt-5.2), which wrote tests. Cursor (auto)",
+                    "Codex (gpt-5.2), which wrote tests, and Cursor", "Codex (gpt-5.2), which wrote tests, and Claude Code."):
+            self.assertTrue(M.body_problems(ticked.format(bad)), bad)
+
     def test_the_same_tool_written_twice_is_one_declaration(self):
         for good in ("OpenCode (OpenCode (DeepSeek V4.1 Flash 1214))", "Claude Code (claude code (claude-opus-5-5))"):
             self.assertIsNone(M.declaration_problem(good), good)

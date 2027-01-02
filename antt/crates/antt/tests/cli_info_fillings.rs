@@ -118,6 +118,33 @@ fn asked_of_a_file_it_gives_every_blank_and_the_changes_that_write_them() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A FILE whose path holds a colon, as in a folder `run:1`, is read as a file, and not as a FILE:LINE:COL that lacks its numbers.
+/// (Windows allows no colon in a name.)
+#[cfg(not(windows))]
+#[test]
+fn a_file_whose_path_holds_a_colon_is_a_file() {
+    let dir = fresh("colon");
+    let run = dir.join("run:1");
+    std::fs::create_dir_all(&run).expect("a folder");
+    common::scratch_project(&run);
+    common::write(run.join("T.antt"), TEXT).expect("written");
+    common::write(run.join("T:1.antt"), TEXT).expect("written");
+    let out = antt(&dir, &["info", "--json", "run:1/T.antt"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let j: serde_json::Value = serde_json::from_str(&said(&out)).expect("one JSON object");
+    assert_eq!(changed(TEXT, &j["fillings"]), WRITTEN);
+    // (no module can have the second name, and the file is what the answer is about)
+    let out = antt(&dir, &["info", "--json", "run:1/T:1.antt"]);
+    let j: serde_json::Value = serde_json::from_str(&said(&out)).expect("one JSON object");
+    assert_eq!(j["file"], "run:1/T:1.antt", "{out:?}");
+    let stopped = j["fillings"]["stopped"].as_str().expect("a reason");
+    assert!(stopped.contains("`T:1` is not a module name"), "{stopped}");
+    // a position in it is still a position
+    let out = antt(&dir, &["info", "run:1/T.antt:9:14"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// What `U` imports beside `TEXT`.
 const COLORS: &str = "\
 pub data Col : Type 0 where
@@ -1473,5 +1500,88 @@ fn the_step_limit_holds_for_the_check_of_a_core_text() {
     assert_eq!(whole.status.code(), Some(0), "{whole:?}");
     assert!(!String::from_utf8_lossy(&whole.stdout).contains("ResourceLimit"));
     json_of(&whole);
+}
+
+/// A hole inside a tactic call answers with its goal and context at its place, as a plain
+/// hole does: `rw e ?m`'s hole stands at the rewritten goal.
+#[test]
+fn asked_inside_a_tactic_call_it_gives_the_holes_goal() {
+    let dir = fresh("tactic-hole");
+    let text = "\
+pub data ℕ : Type 0 where
+  zero : ℕ
+  suc : ℕ → ℕ
+
+pub eq_self : (n : ℕ) → Path ℕ n n
+eq_self n = λ _. n
+
+pub t : (n : ℕ) → Path ℕ (suc n) (suc n)
+t n = rw (eq_self n) ?m
+";
+    common::write(dir.join("Lib.antt"), text).expect("written");
+    let line = text
+        .lines()
+        .position(|l| l.contains("?m"))
+        .expect("the hole")
+        + 1;
+    let column = text
+        .lines()
+        .nth(line - 1)
+        .expect("the line")
+        .find("?m")
+        .expect("the hole")
+        + 1;
+    // (the hover itself: the diagnostic of a hole names the goal too)
+    let out = antt(
+        &dir,
+        &["info", "--json", &format!("Lib.antt:{line}:{column}")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let hover = &json_of(&out)["hover"];
+    assert_eq!(hover["declared"], "⊢ Path ℕ (suc n) (suc n)", "{hover}");
+    assert_eq!(hover["context"], "n : ℕ", "{hover}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A step that is no hole — a tactic call whose last argument has the wrong type — answers
+/// at its place with what it was checked against: the goal it stood at.
+#[test]
+fn asked_at_a_failing_step_it_gives_what_it_was_checked_against() {
+    let dir = fresh("failing-step");
+    let text = "\
+pub data ℕ : Type 0 where
+  zero : ℕ
+  suc : ℕ → ℕ
+
+pub eq_self : (n : ℕ) → Path ℕ n n
+eq_self n = λ _. n
+
+pub idf : {A : Type 0} → A → A
+idf x = x
+
+pub t : (P : ℕ → Type 0) (n : ℕ) → P (idf {A = ℕ → ℕ} suc n)
+t P n = rw (eq_self n) (n, n)
+";
+    common::write(dir.join("Lib.antt"), text).expect("written");
+    let line = text
+        .lines()
+        .position(|l| l.contains("rw (eq_self n) (n, n)"))
+        .expect("the call")
+        + 1;
+    let column = text
+        .lines()
+        .nth(line - 1)
+        .expect("the line")
+        .rfind("(n, n)")
+        .expect("the argument")
+        + 1;
+    let out = antt(&dir, &["info", &format!("Lib.antt:{line}:{column}")]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let words = said(&out);
+    // (as the surface language writes it, with the name of an implicit argument)
+    assert!(
+        words.contains("⊢ P (idf {A = ℕ → ℕ} (λ x. suc x) n)"),
+        "{words}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }

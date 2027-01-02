@@ -144,3 +144,35 @@ fn update_and_delete_refuse_unknown_columns_even_when_no_row_matches() {
     assert_eq!(run(&mut t, "DELETE FROM t WHERE id = 7").unwrap().changed, 0);
     assert_eq!(rows(&mut t, "SELECT * FROM t"), vec![vec![int(1), int(12)]]);
 }
+
+// ---- UPDATE and DELETE refuse a bad name whatever the rows hold -----------
+
+#[test]
+fn an_update_or_a_delete_refuses_a_bad_name_also_where_it_changes_no_row() {
+    let mut t = Tables::new();
+    run(&mut t, "CREATE TABLE e (id INTEGER PRIMARY KEY, x INTEGER)").unwrap();
+    let bad = [
+        ("UPDATE e SET x = 1 WHERE nope = 2", "no column nope"),
+        ("UPDATE e SET x = 1 WHERE id = 9 AND nope = 2", "no column nope"),
+        ("UPDATE e SET x = nope WHERE id = 9", "no column nope"),
+        ("UPDATE e SET x = 1, id = 0 - (nope + 1) WHERE id = 9", "no column nope"),
+        ("DELETE FROM e WHERE nope = 1", "no column nope"),
+        ("DELETE FROM e WHERE id = 9 AND nope = 1", "no column nope"),
+        ("UPDATE e SET x = 5, x = 6", "a column is named twice"),
+        ("UPDATE e SET x = 5, id = 2, x = 6 WHERE id = 9", "a column is named twice"),
+    ];
+    // With no row, and with rows of which no condition here takes one.
+    for added in ["", "INSERT INTO e VALUES (1, 10), (2, 20)"] {
+        if !added.is_empty() {
+            run(&mut t, added).unwrap();
+        }
+        let before = t.clone();
+        for (sql, why) in bad {
+            assert_eq!(run(&mut t, sql).unwrap_err(), why, "{sql}");
+        }
+        assert_eq!(t, before);
+    }
+    run(&mut t, "UPDATE e SET x = x + id, id = id + 2 WHERE x > 1").unwrap();
+    run(&mut t, "DELETE FROM e WHERE id = 3 AND x = 11").unwrap();
+    assert_eq!(rows(&mut t, "SELECT id, x FROM e"), vec![vec![int(4), int(22)]]);
+}

@@ -1,0 +1,305 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+mod secure;
+
+fn config() -> Config {
+    Config {
+        host: "127.0.0.1".to_owned(),
+        port: 3306,
+        user: "tester".to_owned(),
+        password: "test-pass".to_owned(), // not-a-secret
+        database: Some("example".to_owned()),
+        tls_roots: None,
+        timeout: Duration::from_secs(10),
+    }
+}
+
+// HandshakeV10, all capabilities offered and a 20-byte challenge.
+const HELLO: &[u8] = b"\x0a8.0.40\0\x01\0\0\0abcdefgh\0\xff\xff\xff\x02\0\xff\xff\x15\
+    \0\0\0\0\0\0\0\0\0\0ijklmnopqrst\0caching_sha2_password\0";
+const NATIVE_HELLO: &[u8] = b"\x0a8.0.40\0\x01\0\0\0abcdefgh\0\xff\xff\xff\x02\0\xff\xff\x15\
+    \0\0\0\0\0\0\0\0\0\0ijklmnopqrst\0mysql_native_password\0";
+const OK: &[u8] = &[0, 0, 0, 2, 0, 0, 0];
+// Calculated independently with Python hashlib.
+const TOKEN: &[u8] = &[
+    1, 43, 179, 235, 176, 9, 53, 128, 103, 249, 99, 38, 53, 229, 255, 13,
+    84, 30, 121, 208, 152, 63, 40, 132, 206, 81, 251, 138, 125, 13, 82, 167,
+];
+
+#[test]
+fn handshake_response_selects_only_supported_features() {
+    let (flags, nonce) = greeting(HELLO).unwrap();
+    assert_eq!(&nonce, b"abcdefghijklmnopqrst");
+    let mut settings = config();
+    let prefix = header(&settings, flags).unwrap();
+    assert_eq!(&prefix[..9], &[0x0d, 0xa2, 8, 0, 0xfe, 0xff, 0xff, 0, 45]);
+    assert_eq!(&prefix[9..], &[0; 23]);
+    let reply = handshake_response(prefix, &settings, &nonce);
+    assert_eq!(&reply[32..40], b"tester\0\x20");
+    assert_eq!(&reply[40..72], TOKEN);
+    assert_eq!(&reply[72..], b"example\0caching_sha2_password\0");
+
+    assert!(header(&settings, REQUIRED).is_err());
+    settings.database = None;
+    settings.password.clear();
+    let reply = handshake_response(header(&settings, REQUIRED).unwrap(), &settings, &nonce);
+    assert_eq!(&reply[32..], b"tester\0\0caching_sha2_password\0");
+    settings.tls_roots = Some(Vec::new());
+    assert!(header(&settings, REQUIRED).is_err());
+}
+
+#[test]
+fn incomplete_greetings_bad_padding_or_missing_capabilities_fail() {
+    for hello in [HELLO, NATIVE_HELLO] {
+        for n in 0..hello.len() {
+            assert!(greeting(&hello[..n]).is_err());
+        }
+        for (offset, value) in [(0, 9), (20, 1), (22, 0xfd), (22, 0x7f), (26, 0xf7),
+                               (28, 20), (29, 1), (51, 1), (52, b'x')] {
+            let mut bad = hello.to_vec();
+            bad[offset] = value;
+            assert!(greeting(&bad).is_err(), "offset {offset}");
+        }
+        let mut extra = hello.to_vec();
+        extra.push(0);
+        assert!(greeting(&extra).is_err());
+    }
+}
+
+#[test]
+fn invalid_configurations_fail_before_connecting() {
+    let normal = config();
+    assert!(validate(&normal).is_ok());
+    for bad in [
+        Config { host: String::new(), ..config() },
+        Config { port: 0, ..config() },
+        Config { timeout: Duration::ZERO, ..config() },
+        Config { user: "a\0b".to_owned(), ..config() },
+        Config { user: "a".repeat(33), ..config() },
+        Config { password: "a\0b".to_owned(), ..config() }, // not-a-secret
+        Config { database: Some("a\0b".to_owned()), ..config() },
+        Config { database: Some("a".repeat(65)), ..config() },
+        Config { tls_roots: Some(Vec::new()), ..config() },
+        Config { tls_roots: Some(vec![vec![1, 2]]), ..config() },
+    ] {
+        assert!(matches!(connect(&bad), Err(Error::Invalid(_))));
+    }
+}
+
+fn exchange(settings: Config, serve: impl FnOnce(Wire<TcpStream>) + Send + 'static) -> Result<u16, Error> {
+    exchange_with_greeting(settings, HELLO, serve)
+}
+
+fn exchange_with_greeting(
+    settings: Config,
+    hello: &'static [u8],
+    serve: impl FnOnce(Wire<TcpStream>) + Send + 'static,
+) -> Result<u16, Error> {
+    exchange_from_start(settings, move |mut wire| {
+        wire.write(hello).unwrap();
+        serve(wire);
+    })
+}
+
+fn exchange_from_start(
+    mut settings: Config,
+    serve: impl FnOnce(Wire<TcpStream>) + Send + 'static,
+) -> Result<u16, Error> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    settings.port = listener.local_addr().unwrap().port();
+    let (done, wait) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        serve(Wire { stream: tcp, sequence: 0 });
+        done.send(()).unwrap();
+    });
+    let result = connect(&settings).map(|(_, flags)| flags);
+    wait.recv_timeout(Duration::from_secs(15)).expect("the login peer did not finish");
+    peer.join().unwrap();
+    result
+}
+
+#[test]
+fn an_error_in_place_of_the_greeting_has_no_server_fields_when_tls_is_required() {
+    let error = b"\xff\x10\x04#08004unverified text";
+    let result = exchange_with_greeting(secure::tls_config(), error, |mut wire| {
+        assert_eq!(wire.stream.read(&mut [0]).unwrap(), 0);
+    });
+    assert_eq!(result, Err(Error::Authentication("received an error before TLS verification")));
+    assert_eq!(exchange_with_greeting(config(), error, |_| {}), Err(Error::Server {
+        code: 1040, state: Some("08004".to_owned()), message: "unverified text".to_owned(),
+    }));
+}
+
+#[test]
+fn a_login_error_after_fast_auth_keeps_the_server_fields() {
+    let result = exchange(config(), |mut wire| {
+        wire.read().unwrap();
+        wire.write(&[1, 3]).unwrap();
+        wire.write(b"\xff\x19\x04#42000unknown database").unwrap();
+    });
+    assert_eq!(result, Err(Error::Server {
+        code: 1049, state: Some("42000".to_owned()), message: "unknown database".to_owned(),
+    }));
+}
+
+// Only the header of a 16 KiB + 1 packet. Reading the body would give UnexpectedEof.
+fn oversized_header(wire: &mut Wire<TcpStream>) {
+    wire.stream.write_all(&[1, 0x40, 0, wire.sequence]).unwrap();
+}
+
+#[test]
+fn the_greeting_limit_is_checked_before_reading_the_body() {
+    for settings in [config(), secure::tls_config()] {
+        let result = exchange_from_start(settings, |mut wire| oversized_header(&mut wire));
+        assert!(matches!(result, Err(Error::TooLarge(_))), "{result:?}");
+    }
+}
+
+fn expect_login_limit(settings: Config, replies: impl FnOnce(&mut Wire<TcpStream>) + Send + 'static) {
+    let result = exchange(settings, move |mut wire| {
+        wire.read().unwrap();
+        replies(&mut wire);
+        oversized_header(&mut wire);
+    });
+    assert!(matches!(result, Err(Error::TooLarge(_))), "{result:?}");
+}
+
+#[test]
+fn the_login_limit_applies_through_the_last_ok() {
+    expect_login_limit(config(), |_| {});
+    expect_login_limit(config(), |wire| {
+        wire.write(b"\xfecaching_sha2_password\0abcdefghijklmnopqrst\0").unwrap();
+        wire.read().unwrap();
+    });
+    expect_login_limit(config(), |wire| wire.write(&[1, 3]).unwrap());
+    expect_login_limit(Config { password: String::new(), ..config() }, |wire| {
+        wire.write(&[1, 4]).unwrap();
+        assert_eq!(wire.read().unwrap(), [0]);
+    });
+}
+
+#[test]
+fn a_login_ok_exactly_at_the_limit_is_accepted() {
+    let result = exchange(config(), |mut wire| {
+        wire.read().unwrap();
+        wire.write(&[1, 3]).unwrap();
+        let mut packet = OK.to_vec();
+        packet.resize(16 * 1024, b'x');
+        wire.write(&packet).unwrap();
+    });
+    assert_eq!(result, Ok(2));
+}
+
+#[test]
+fn a_login_deadline_expires_but_command_io_gets_fresh_timeouts() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.write_all(&[7]).unwrap();
+    let mut stream = Stream::Plain(tcp, transport::Limit::Login(Instant::now()));
+    assert_eq!(stream.read(&mut [0]).unwrap_err().kind(), ErrorKind::TimedOut);
+    assert_eq!(stream.write(&[1]).unwrap_err().kind(), ErrorKind::TimedOut);
+    stream.logged_in(Duration::from_secs(5));
+    let mut value = [0];
+    stream.read_exact(&mut value).unwrap();
+    assert_eq!(value, [7]);
+    stream.write_all(&[2]).unwrap();
+    let Stream::Plain(tcp, _) = stream else { panic!("expected TCP") };
+    for timeout in [tcp.read_timeout().unwrap(), tcp.write_timeout().unwrap()] {
+        assert!(timeout.unwrap() <= Duration::from_secs(6));
+    }
+}
+
+#[test]
+fn plain_full_authentication_stops_before_sending_a_password() {
+    let result = exchange(config(), |mut wire| {
+        assert_eq!(&wire.read().unwrap()[40..72], TOKEN);
+        wire.write(&[1, 4]).unwrap();
+        assert_eq!(wire.stream.read(&mut [0]).unwrap(), 0);
+    });
+    assert!(matches!(result, Err(Error::Authentication(_))));
+}
+
+#[test]
+fn empty_password_and_direct_ok_need_no_further_exchange() {
+    let result = exchange(Config { password: String::new(), ..config() }, |mut wire| {
+        assert_eq!(&wire.read().unwrap()[32..], b"tester\0\0example\0caching_sha2_password\0");
+        wire.write(OK).unwrap();
+    });
+    assert_eq!(result, Ok(2));
+}
+
+#[test]
+fn a_native_server_default_still_gets_only_caching_sha2_responses() {
+    assert_eq!(greeting(NATIVE_HELLO), greeting(HELLO));
+    let result = exchange_with_greeting(config(), NATIVE_HELLO, |mut wire| {
+        let reply = wire.read().unwrap();
+        assert_eq!(&reply[32..40], b"tester\0\x20");
+        assert_eq!(&reply[40..72], TOKEN);
+        assert_eq!(&reply[72..], b"example\0caching_sha2_password\0");
+        wire.write(b"\xfecaching_sha2_password\0ABCDEFGHIJKLMNOPQRST\0").unwrap();
+        // Independent hashlib result for the new challenge.
+        assert_eq!(wire.read().unwrap(), [
+            232, 155, 159, 113, 53, 16, 175, 159, 49, 183, 212, 190, 215, 236, 1, 216,
+            168, 197, 129, 244, 56, 67, 72, 169, 136, 77, 104, 29, 94, 144, 26, 73,
+        ]);
+        wire.write(&[1, 3]).unwrap();
+        wire.write(OK).unwrap();
+    });
+    assert_eq!(result, Ok(2));
+}
+
+#[test]
+fn refuse_other_plugins_malformed_challenges_and_repeated_switches() {
+    for bad in [
+        b"\xfemysql_clear_password\0".as_slice(),
+        b"\xfemysql_native_password\0abcdefghijklmnopqrst\0",
+        b"\xfecaching_sha2_password\0short",
+        &[1, 4, 0],
+    ] {
+        let result = exchange(config(), move |mut wire| {
+            wire.read().unwrap();
+            wire.write(bad).unwrap();
+            assert_eq!(wire.stream.read(&mut [0]).unwrap(), 0);
+        });
+        assert!(matches!(result, Err(Error::Authentication(_)) | Err(Error::Protocol(_))));
+    }
+    let result = exchange(config(), |mut wire| {
+        let switch = b"\xfecaching_sha2_password\0abcdefghijklmnopqrst";
+        wire.read().unwrap();
+        wire.write(switch).unwrap();
+        assert_eq!(wire.read().unwrap().as_slice(), TOKEN);
+        wire.write(switch).unwrap();
+        assert_eq!(wire.stream.read(&mut [0]).unwrap(), 0);
+    });
+    assert!(matches!(result, Err(Error::Protocol(_))));
+}
+
+#[test]
+fn one_switch_can_restart_the_challenge_then_fast_auth_still_needs_ok() {
+    let result = exchange(config(), |mut wire| {
+        wire.read().unwrap();
+        wire.write(b"\xfecaching_sha2_password\0ABCDEFGHIJKLMNOPQRST\0").unwrap();
+        let reply = wire.read().unwrap();
+        assert_eq!(reply, scramble("test-pass", b"ABCDEFGHIJKLMNOPQRST"));
+        wire.write(&[1, 3]).unwrap();
+        wire.write(OK).unwrap();
+    });
+    assert_eq!(result, Ok(2));
+    for bad in [vec![1, 3], vec![1, 4], vec![0], vec![0, 0, 0, 8, 0, 0, 0]] {
+        let result = exchange(config(), move |mut wire| {
+            wire.read().unwrap();
+            wire.write(&[1, 3]).unwrap();
+            wire.write(&bad).unwrap();
+        });
+        assert!(matches!(result, Err(Error::Protocol(_))));
+    }
+}

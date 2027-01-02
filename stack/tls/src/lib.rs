@@ -66,12 +66,12 @@ pub use suite::Suite;
 
 #[cfg(test)]
 mod builder;
-// The live tests start `openssl`, and Rattle's std has no `process::Child`. Rattle aborts on a panic, so
-// `panic = "unwind"` keeps this module out of the build until then.
-#[cfg(all(test, panic = "unwind"))]
+// The live tests start `openssl`, and Rattle's std has no `process::Child`. The attribute is never true, which keeps
+// this module out of the build until then.
+#[cfg(all(test, panic = "unwind", panic = "abort"))]
 mod connection_openssl;
 // (as `connection_openssl`: it starts `openssl`, which Rattle's std cannot)
-#[cfg(all(test, panic = "unwind"))]
+#[cfg(all(test, panic = "unwind", panic = "abort"))]
 mod client_openssl;
 #[cfg(test)]
 mod client_tests;

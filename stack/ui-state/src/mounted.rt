@@ -92,13 +92,19 @@ struct Slot {
 
 type Reply = Rc<RefCell<Slot>>;
 
+/// Call it while nothing here is borrowed: a waker may poll the future or
+/// ask the element again before it returns.
 fn settle(reply: &Reply, result: Result<Answer, Failure>) {
-    let mut slot = reply.borrow_mut();
-    if slot.result.is_none() {
-        slot.result = Some(result);
-        if let Some(waker) = slot.waker.take() {
-            waker.wake();
+    let waker = {
+        let mut slot = reply.borrow_mut();
+        if slot.result.is_some() {
+            return;
         }
+        slot.result = Some(result);
+        slot.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
     }
 }
 
@@ -282,14 +288,17 @@ impl Bridge {
         let Some(queue) = mounted.queue.upgrade() else {
             return;
         };
-        let mut queue = queue.borrow_mut();
-        queue.retain(|queued| {
+        let mut ended = Vec::new();
+        queue.borrow_mut().retain(|queued| {
             let keep = queued.element != mounted.element;
             if !keep {
-                settle(&queued.reply, Err(Failure::Unmounted));
+                ended.push(Rc::clone(&queued.reply));
             }
             keep
         });
+        for reply in ended {
+            settle(&reply, Err(Failure::Unmounted));
+        }
     }
 
     /// The requests asked since the last call, in order, for the renderer
@@ -305,7 +314,12 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        for queued in self.queue.borrow_mut().drain(..) {
+        // The queue goes first, so what a waker asks now is refused at once
+        // and not queued where no one looks any more.
+        let queue = std::mem::take(&mut self.queue);
+        let queued = std::mem::take(&mut *queue.borrow_mut());
+        drop(queue);
+        for queued in queued {
             settle(&queued.reply, Err(Failure::Dropped));
         }
     }

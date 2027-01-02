@@ -20,6 +20,7 @@ ghost { from RattleLemmas.Results use IfOk };
 
 use crate::attributes::find;
 use crate::collect::Declared;
+use crate::definitions::supertraits::implied_traits;
 use crate::error::{Outcome, at};
 use crate::headers::opaque::is_opaque;
 use crate::headers::sizes::{check_sized_clauses, check_unsized_impl, unsized_deref, wide_heads};
@@ -423,6 +424,10 @@ fn subject<'a>(
             let span = written.self_type().span();
             return Err((span, Error::Unsupported(Feature::TraitForDyn)));
         }
+        at(
+            written.self_type().span(),
+            refuse_repeated_supertrait(scope, bounds),
+        )?;
         (scope.has_unsized_self, scope.has_dyn_self) = (true, true);
         return scope.shared_dyn(types, written.self_type().span(), bounds);
     }
@@ -431,6 +436,38 @@ fn subject<'a>(
     }
     scope.has_unsized_self = true;
     scope.shared_reference(types, written.self_type())
+}
+
+/// Rust keeps `dyn A + Send` apart from `dyn A` also where `Send` is a supertrait of `A`. Here
+/// they are one type, so a method of an impl for the longer one would run on the shorter one.
+fn refuse_repeated_supertrait<'a>(
+    scope: &mut Scope<'a>,
+    bounds: syntax::List<'a, syntax::Bound<'a>>,
+) -> Result<(), Error>
+    ensures { Stays scope.old scope.new }
+{
+    let (mut named, mut markers) = (Vec::new(), Vec::new());
+    for index in 0..bounds.len() {
+        if let syntax::Bound::Trait { path, .. } = bounds.element(index)
+            && let Ok(item) = scope.trait_named(path)
+        {
+            if matches!(
+                item.lang(),
+                Some(LangItem::Send | LangItem::Sync | LangItem::Unpin)
+            ) {
+                markers.push(item.id());
+            } else {
+                named.push(item.id());
+            }
+        }
+    }
+    let implied = implied_traits(scope.items(), named);
+    for marker in markers {
+        if implied.contains(&marker) {
+            return Err(Error::Unsupported(Feature::RepeatedSupertrait));
+        }
+    }
+    Ok(())
 }
 
 fn implemented<'a>(

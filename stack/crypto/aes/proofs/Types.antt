@@ -1,0 +1,82 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The type `Aes`: what `Aes::new` has to show, that the round keys it makes are those of the schedule of its key, in each of
+-- the four slots, and that the key can be read back from them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.aes.crate.proofs.Blocks use block-get, block-len, ext16, unslice-get, unslice-len
+from Rattle.aes.crate.proofs.Keys use kw-key, kw-len
+from Rattle.aes.specs use firsts, keyof, pget, unslice, words_of
+from Rattle.gcm.specs use block, key_words, next_word, round_key, rounds_of
+from native.Bool use eqb, leb, ltb
+from native.List use drop, ext_get_or, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length, length-append, length-drop, length-take_of_le, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- The words of the schedule that are there for i words are there for more.
+pub kw-pre : (key : List ℕ) (nk i j m : ℕ) → 1 ≤ nk → 4 * nk ≤ length key → i ≤ j → m < 4 * i
+    → get_or (key_words key nk j) m 0 ≡ get_or (key_words key nk i) m 0
+kw-pre key nk i zero m h1 h2 h3 hm = absurd (grind_qf only (h3, hm))
+kw-pre key nk i (suc j) m h1 h2 h3 hm =
+    elim (leb i j) as (λ c. leb i j ≡ c → get_or (key_words key nk (suc j)) m 0 ≡ get_or (key_words key nk i) m 0)
+      [ true ↦ λ e.
+          get_or-append (key_words key nk j) (cond (ltb j nk) (take 4 (drop (4 * j) key)) (next_word (key_words key nk j) nk j)) 0 m (grind_qf only (e, hm, kw-len key nk j h1 h2))
+          ∙ kw-pre key nk i j m h1 h2 (grind_qf only (e)) hm
+      | false ↦ λ e.
+          let e2 : suc j ≡ i = grind_qf only (e, h3) in
+          ap (λ x. get_or (key_words key nk x) m 0) e2 ] refl
+
+-- Round key r of the schedule is where the four slots of the planes of `rk` have it, when `four` is the round key four times.
+pub rk-ok : (words w four rk : List ℕ) (N r b : ℕ) → firsts N w ≡ words → N ≤ length w → 16 * r + 16 ≤ N → b < 4
+    → unslice rk ≡ four → ((k : ℕ) → k < 64 → get_or four k 0 ≡ get_or w (16 * r + k % 16) 0)
+    → block (unslice rk) b ≡ round_key words r
+rk-ok words w four rk N r b hf hw hN hb hu hfour =
+    let hlw : length words ≡ N = sym (ap (λ l. length l) hf) ∙ length-take_of_le N w hw in
+    ext16 (block (unslice rk) b) (round_key words r)
+      (block-len (unslice rk) b (grind_qf only (unslice-len rk, hb)))
+      (length-take_of_le 16 (drop (16 * r) words) (grind_qf only (hN, length-drop (16 * r) words, hlw)))
+      (λ i hi.
+          block-get (unslice rk) b i hi
+          ∙ ap (λ l. get_or l (16 * b + i) 0) hu
+          ∙ hfour (16 * b + i) (grind_qf only (hb, hi))
+          ∙ ap (λ x. get_or w x 0) (grind_qf only (hi))
+          ∙ sym (get_or-take N w (16 * r + i) 0 (grind_qf only (hN, hi)))
+          ∙ ap (λ l. get_or l (16 * r + i) 0) hf
+          ∙ sym (get_or-take 16 (drop (16 * r) words) i 0 hi ∙ get_or-drop (16 * r) words i 0))
+
+-- The key can be read back from the round keys 0 and 1.
+pub keyof-key : (key : List ℕ) (rounds : ℕ) (rks : List (List ℕ)) → 16 ≤ length key → length key ≤ 32 → length key % 16 ≡ 0
+    → rounds ≡ length key / 4 + 6
+    → block (unslice (pget rks 0)) 0 ≡ round_key (words_of key) 0 → block (unslice (pget rks 1)) 0 ≡ round_key (words_of key) 1
+    → keyof rounds rks ≡ key
+keyof-key key rounds rks h1 h2 h3 hr b0 b1 =
+    let nk : ℕ = length key / 4 in
+    let W : List ℕ = words_of key in
+    let hW : length W ≡ 4 * (4 * (rounds_of key + 1)) = kw-len key nk (4 * (rounds_of key + 1)) omega omega in
+    let l0 : length (round_key W 0) ≡ 16 = length-take_of_le 16 (drop (16 * 0) W) (grind_qf only (hW, length-drop (16 * 0) W)) in
+    let l1 : length (round_key W 1) ≡ 16 = length-take_of_le 16 (drop (16 * 1) W) (grind_qf only (hW, length-drop (16 * 1) W)) in
+    let L : List ℕ = round_key W 0 ++ round_key W 1 in
+    let hL : length L ≡ 32 = length-append (round_key W 0) (round_key W 1) ∙ grind_qf only (l0, l1) in
+    let hN : length (take (4 * (rounds - 6)) L) ≡ length key = length-take_of_le (4 * (rounds - 6)) L (grind_qf only (hL, hr, h2, h3)) ∙ grind_qf only (hr, h3) in
+    ap₂ (λ a b. take (4 * (rounds - 6)) (a ++ b)) b0 b1
+    ∙ ext_get_or 0 (take (4 * (rounds - 6)) L) key hN
+        (λ m hm.
+           get_or-take (4 * (rounds - 6)) L m 0 (grind_qf only (hm, hN, hr, h3))
+           ∙ (elim (ltb m 16) as (λ c. ltb m 16 ≡ c → get_or L m 0 ≡ get_or key m 0)
+               [ true ↦ λ e.
+                   get_or-append (round_key W 0) (round_key W 1) 0 m (grind_qf only (e, l0))
+                   ∙ get_or-take 16 (drop (16 * 0) W) m 0 (grind_qf only (e)) ∙ get_or-drop (16 * 0) W m 0
+                   ∙ ap (λ x. get_or W x 0) (grind_qf only (e))
+                   ∙ kw-pre key nk nk (4 * (rounds_of key + 1)) m omega omega omega (grind_qf only (hm, hN, h3, hr))
+                   ∙ kw-key key nk nk omega omega omega m (grind_qf only (hm, hN, h3))
+               | false ↦ λ e.
+                   let hm16 : 16 ≤ m = grind_qf only (e) in
+                   let hmk : m - length (round_key W 0) < 16 = omega (hm, hN, h3, hr, l0) in
+                   get_or-append_right (round_key W 0) (round_key W 1) 0 m (omega (hm16, l0))
+                   ∙ get_or-take 16 (drop (16 * 1) W) (m - length (round_key W 0)) 0 hmk
+                   ∙ get_or-drop (16 * 1) W (m - length (round_key W 0)) 0
+                   ∙ ap (λ x. get_or W x 0) (omega (hm16, l0))
+                   ∙ kw-pre key nk nk (4 * (rounds_of key + 1)) m omega omega omega (grind_qf only (hm, hN, h3, hr))
+                   ∙ kw-key key nk nk omega omega omega m (grind_qf only (hm, hN, h3)) ] refl))

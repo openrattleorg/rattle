@@ -110,6 +110,13 @@
 //! secret. The test counts the field operations and requires that scalars of every
 //! shape cost the same number.
 //!
+//! The generator is always the same point, so its multiples are kept: 8 tables of 16
+//! points, table `i` holding `0 G` to `15 G` times `2^(32 i)` (12 KB, made when the first
+//! one is needed, from public numbers only). `k * G` then takes the 64 windows in 8 steps
+//! of 4 doublings and 8 additions, one from each table: 32 doublings and not 256. The
+//! rules are those above: every step runs for every `k`, also for zero bits, each entry is
+//! chosen by reading all 16 of its table, and the same test counts the operations.
+//!
 //! # The arithmetic
 //!
 //! Field arithmetic mod `p = 2^256 - 2^224 + 2^192 + 2^96 - 1` and scalar
@@ -128,6 +135,8 @@
 //! intermediate value are not wiped from memory. The tests are in `mod tests`
 //! below and the longer comparisons with OpenSSL and Wycheproof are in
 //! `stack/crypto/outside.py`.
+
+use std::sync::OnceLock;
 
 use crate::hmac::HmacSha256;
 use crate::mont::{from_be_bytes, is_zero_mask, lt, select, to_be_bytes, zero_mask, Limbs, Modulus};
@@ -265,6 +274,9 @@ pub(crate) const B: Fe = Fe::new([
     0xb3eb_bd55_7698_86bc,
     0x5ac6_35d8_aa3a_93e7,
 ]);
+
+/// The table of `2^(32 i) * G` for each `i` from 0 to 7, made when the first one is needed.
+static GENERATOR_TABLES: OnceLock<[[Point; 16]; 8]> = OnceLock::new();
 
 /// A point of the curve, `(X : Y : Z)`; see the module doc.
 #[derive(Clone, Copy, Debug)]
@@ -418,13 +430,19 @@ impl Point {
         out
     }
 
-    /// `k * self` for any `k < 2^256`: the windows of the module doc.
-    fn mul(&self, k: &Limbs) -> Point {
+    /// `0 * self` to `15 * self`.
+    fn table(&self) -> [Point; 16] {
         let mut table = [Point::IDENTITY; 16];
         table[1] = *self;
         for i in 2..16 {
             table[i] = table[i - 1].add(self);
         }
+        table
+    }
+
+    /// `k * self` for any `k < 2^256`: the windows of the module doc.
+    fn mul(&self, k: &Limbs) -> Point {
+        let table = self.table();
         let mut acc = Point::IDENTITY;
         for window in (0..64).rev() {
             for _ in 0..4 {
@@ -432,6 +450,32 @@ impl Point {
             }
             let bits = (k[window / 16] >> (4 * (window % 16))) & 15;
             acc = acc.add(&Point::lookup(&table, bits));
+        }
+        acc
+    }
+
+    /// `k * G` for any `k < 2^256`, with the tables of the module doc.
+    pub(crate) fn mul_generator(k: &Limbs) -> Point {
+        let tables = GENERATOR_TABLES.get_or_init(|| {
+            let mut point = Point::GENERATOR;
+            std::array::from_fn(|_| {
+                let table = point.table();
+                for _ in 0..32 {
+                    point = point.double();
+                }
+                table
+            })
+        });
+        let mut acc = Point::IDENTITY;
+        for step in (0..8).rev() {
+            for _ in 0..4 {
+                acc = acc.double();
+            }
+            for (i, table) in tables.iter().enumerate() {
+                let window = 8 * i + step;
+                let index = (k[window / 16] >> (4 * (window % 16))) & 15;
+                acc = acc.add(&Point::lookup(table, index));
+            }
         }
         acc
     }
@@ -488,7 +532,7 @@ impl SigningKey {
     /// The public key `d * G`, ready to verify with. It is a point of the curve and not
     /// the point at infinity, since `d` is in `1..n`.
     pub fn verifying_key(&self) -> VerifyingKey {
-        let (x, y) = Point::GENERATOR.mul(&self.d).to_affine();
+        let (x, y) = Point::mul_generator(&self.d).to_affine();
         VerifyingKey { x, y }
     }
 
@@ -521,7 +565,7 @@ fn sign_with(d: &Limbs, z: &Limbs, mut next: impl FnMut() -> [u8; 32]) -> Signat
         if is_zero_mask(&k) != 0 || lt(&k, &n.m) == 0 {
             continue;
         }
-        let (x, _) = Point::GENERATOR.mul(&k).to_affine();
+        let (x, _) = Point::mul_generator(&k).to_affine();
         let r = x_to_scalar(&x.to_limbs());
         if is_zero_mask(&r) != 0 {
             continue;
@@ -655,7 +699,7 @@ impl VerifyingKey {
             y: self.y,
             z: Fe::ONE,
         };
-        let point = Point::GENERATOR.mul(&u1).add(&q.mul(&u2));
+        let point = Point::mul_generator(&u1).add(&q.mul(&u2));
         if point.is_identity() {
             return Err(Error::VerificationFailed);
         }
@@ -1112,6 +1156,7 @@ mod tests {
         }
         for (i, k) in scalars.iter().enumerate() {
             assert!(same_point(&g.mul(k), &mul_simple(&g, k)), "G, scalar {i}: {k:?}");
+            assert!(same_point(&Point::mul_generator(k), &mul_simple(&g, k)), "tables, scalar {i}: {k:?}");
             if i % 3 == 0 {
                 assert!(same_point(&q.mul(k), &mul_simple(&q, k)), "Q, scalar {i}: {k:?}");
             }
@@ -1122,6 +1167,18 @@ mod tests {
             assert!(same_point(&g.mul(&k), &g.mul(&reduced)), "k and k mod n: {k:?}");
         }
         assert!(g.mul(&[0; 4]).is_identity());
+        // Every entry of every table: scalars with one window that is not zero.
+        let mut base = g;
+        for window in 0..64 {
+            let mut want = Point::IDENTITY;
+            for bits in 0..16u64 {
+                let mut k = [0; 4];
+                k[window / 16] = bits << (4 * (window % 16));
+                assert!(same_point(&Point::mul_generator(&k), &want), "window {window}, bits {bits}");
+                want = want.add(&base);
+            }
+            base = want;
+        }
         // The lookup reads every entry and returns the one asked for, and nothing for an index out of range.
         let mut table = [Point::IDENTITY; 16];
         for i in 1..16 {
@@ -1166,6 +1223,13 @@ mod tests {
         for k in &scalars {
             assert_eq!(ops(|| g.mul(k)).0, first, "scalar {k:?}");
         }
+        // The same for the tables of the generator, once they are made: 32 doublings and 64 additions.
+        Point::mul_generator(&scalars[0]);
+        let (generator, _) = ops(|| Point::mul_generator(&scalars[0]));
+        assert_eq!(generator[2], 32 * 13 + 64 * 14);
+        for k in &scalars {
+            assert_eq!(ops(|| Point::mul_generator(k)).0, generator, "tables, scalar {k:?}");
+        }
         // The complete formulas: the same operations for every pair, also the special ones.
         let (p1, p2) = (g.mul(&rng.scalar()), g.mul(&rng.scalar()));
         let (add_first, _) = ops(|| p1.add(&p2));
@@ -1191,7 +1255,7 @@ mod tests {
         // Signing: any key and any message, the same field operations. (The scalar
         // arithmetic mod n has the same shape for all values by `mont` and is not counted.)
         let (sign_first, _) = ops(|| key(A25_X).sign(b"sample"));
-        assert!(sign_first[2] > 4000);
+        assert!(sign_first[2] > generator[2]);
         for (hex, msg) in [
             (A25_X, &b"another message"[..]),
             ("0000000000000000000000000000000000000000000000000000000000000001", b""),
@@ -2028,6 +2092,52 @@ mod tests {
         println!(
             "outside cases: {keys} keys, {same} signatures equal to OpenSSL's, {theirs} of its random ones verified"
         );
+    }
+
+    /// The cut of Wycheproof's `ecdsa_secp256r1_sha256` files in `src/testdata/wycheproof/ecdsa_p256.txt`
+    /// (see `wycheproof.py`): every `valid` case has to verify and every `invalid` one has to fail, in
+    /// the DER form and in `r || s`. The cut keeps every case with a flag of the edges of
+    /// `u1 * G + u2 * Q`: they reach the tables of the generator and the doubling inside an addition.
+    #[test]
+    fn wycheproof_p256_cut() {
+        let text = include_str!("testdata/wycheproof/ecdsa_p256.txt");
+        let mut key: Option<(Vec<u8>, bool)> = None; // the key as SEC 1 writes it, and whether `r || s`
+        let (mut valid, mut invalid, mut edge) = (0, 0, 0);
+        for line in text.lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = line.split(' ').collect();
+            if f[0] == "group" {
+                assert_eq!((f[1], f[2]), ("ecdsa256", "SHA-256"), "{line}");
+                key = Some((unhex(f[3]), f[4] == "p1363"));
+                continue;
+            }
+            let (public, p1363) = key.as_ref().expect("a case before its group");
+            let (id, result, flags) = (f[1], f[2], f[3]);
+            let hex_or_empty = |s: &str| if s == "-" { Vec::new() } else { unhex(s) };
+            let (msg, sig) = (hex_or_empty(f[4]), hex_or_empty(f[5]));
+            let accepted = if *p1363 {
+                match <[u8; 64]>::try_from(&sig[..]) {
+                    Ok(both) => match (VerifyingKey::from_bytes(public), Signature::from_bytes(&both)) {
+                        (Ok(k), Ok(s)) => k.verify(&msg, &s).is_ok(),
+                        _ => false,
+                    },
+                    Err(_) => false,
+                }
+            } else {
+                verify(public, &msg, &sig)
+            };
+            match result {
+                "valid" => assert!(accepted, "case {id} {flags} was refused"),
+                "invalid" => assert!(!accepted, "case {id} {flags} was accepted"),
+                other => panic!("case {id}: {other}"),
+            }
+            if flags.split(',').any(|x| {
+                ["EdgeCaseShamirMultiplication", "PointDuplication", "ModularInverse", "SmallRandS"].contains(&x)
+            }) {
+                edge += 1;
+            }
+            if result == "valid" { valid += 1 } else { invalid += 1 }
+        }
+        assert!(valid >= 100 && invalid >= 50 && edge >= 20, "{valid} valid, {invalid} invalid, {edge} edge");
     }
 
     /// Wycheproof's `ecdsa_secp256r1_sha256_test.json` (DER) and

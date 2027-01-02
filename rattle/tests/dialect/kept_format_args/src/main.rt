@@ -1,0 +1,137 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A `let` that holds a `format_args!` keeps the temporaries among its arguments, whether it uses them or not.
+//! They are made in the order of the arguments, and dropped in the opposite one. `expected.txt` is what a build
+//! with rustc 1.100.1 prints.
+
+#![dialect(Rust)]
+#![conditional]
+
+use std::fmt::{self, Arguments, Debug, Display, Formatter};
+
+struct Loud(u8);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+impl Display for Loud {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "<{}>", self.0)
+    }
+}
+
+impl Debug for Loud {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "Loud {}", self.0)
+    }
+}
+
+fn loud(number: u8) -> Loud {
+    println!("make {number}");
+    Loud(number)
+}
+
+struct Note<'a> {
+    text: Arguments<'a>,
+    level: u8,
+}
+
+fn unused() {
+    let _text = format_args!("{}", loud(1));
+    println!("unused");
+}
+
+fn used() {
+    let text = format_args!("{} and {:?}", loud(1), loud(2));
+    println!("{text}");
+    println!("{text} again");
+}
+
+fn out_of_order() {
+    let swapped = format_args!("{1} {0}", loud(1), loud(2));
+    println!("{swapped}");
+    let named = format_args!("{second} {} {third}", loud(3), second = loud(4), third = loud(5));
+    println!("{named}");
+}
+
+fn beside_names() {
+    let (before, after) = ("before", 7);
+    let text = format_args!("{before} {} {after:03}", loud(1));
+    println!("{text}");
+    let text = format_args!("{} {} {before} {after}", loud(2), loud(3));
+    println!("{text}");
+}
+
+#[allow(non_upper_case_globals)]
+const constant: Loud = Loud(9);
+#[allow(non_upper_case_globals)]
+const another: Loud = Loud(8);
+
+/// Each argument makes one temporary, also where its name is that of a constant and is there twice.
+fn constants() {
+    let text = format_args!("{} {constant}", loud(1));
+    println!("{text}");
+    println!("{}", format_args!("{constant} {constant:?}"));
+    println!("{}", format_args!("{constant} {} {constant}", loud(2)));
+    println!("{}", format_args!("{} {constant} {}", loud(3), loud(4)));
+    println!("{}", format_args!("{constant} {} {}", loud(5), loud(6)));
+    println!("{}", format_args!("{constant} {another} {constant} {}", loud(7)));
+}
+
+fn with_options() {
+    let (small, large) = (1.0 / 3.0, 1500.0);
+    let text =
+        format_args!("{:>5}|{:<+4}|{:#06x}|{:.2}", String::from("ab"), 1 + 1, 200 + 55, small * 2.0);
+    println!("{text}");
+    let text =
+        format_args!("{:b} {:o} {:X} {:e} {:E}", 2 + 3, 4 + 5, 170 + 1, large * 2.0, small * 1.5);
+    println!("{text}");
+    let text = format_args!("{:x?} {:#?}", vec![10, 11], Some(loud(1)));
+    println!("{text}");
+}
+
+fn inside_others() {
+    let note = Note {
+        text: format_args!("{}", loud(1)),
+        level: 1,
+    };
+    println!("{} {}", note.text, note.level);
+    let (first, _second) = (Some(format_args!("{}", loud(2))), loud(3));
+    println!("{}", first.unwrap());
+    let nested = format_args!("({}) {}", format_args!("{}", loud(4)), loud(5));
+    println!("{nested}");
+    let block = {
+        let _inner = loud(6);
+        format_args!("{}", loud(7))
+    };
+    println!("{block}");
+}
+
+fn in_a_loop() {
+    for number in 0..2 {
+        let text = format_args!("{}", loud(number));
+        println!("{text}");
+    }
+}
+
+/// Outside a `let`, they last until the statement ends.
+fn passed_on() {
+    let length = format_args!("{} {}", loud(1), loud(2)).to_string().len();
+    println!("{length}");
+}
+
+fn main() {
+    unused();
+    used();
+    out_of_order();
+    beside_names();
+    constants();
+    with_options();
+    inside_others();
+    in_a_loop();
+    passed_on();
+}

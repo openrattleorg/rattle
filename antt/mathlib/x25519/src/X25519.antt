@@ -1,0 +1,303 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The function X25519 of RFC 7748 multiplies a point by a number: on Curve25519, or on its twist.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌
+from mathlib.Algebra.Arithmetic.NatCast use #◌
+from mathlib.Algebra.Field.Defs use Field
+from mathlib.Algebra.Group.Even use IsSquare
+from mathlib.Algebra.Group.Monoid use succ-nsmul, zero-add, zero-nsmul
+from mathlib.Algebra.Group.Semigroup use mul_comm
+from mathlib.Algebra.GroupWithZero.Basic use mul-ne-zero, pow-ne-zero
+from mathlib.Algebra.GroupWithZero.Defs use
+    mul-div_cancel_right₀, mul-zero, mul_left_cancel₀, zero-mul
+from mathlib.Algebra.GroupWithZero.Units.Basic use div-mul_cancel₀
+from mathlib.Algebra.NeZero use one-ne-zero
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve use Affine
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use
+    Point, add_comm_group, coded, has_add, has_zero, some, zero as infinity
+from mathlib.Base.Notation use ◌≢◌
+from mathlib.Core.Prelude use DecidableEq
+from mathlib.Instances.Ring use all_rings
+use mathlib.Prelude.Base as M
+from mathlib.Prelude.Base use Coded, by_em, obtain, or_elim, 𝟘, 𝟙, -◌, ◌^ₙ◌, ◌•◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from specs use
+    P, State, a24, cswap, decodeScalar25519, decodeUCoordinate, encodeUCoordinate, le_bytes, loop,
+    result, start, x25519
+from std.List use List
+from std.Logic use inl, inr, ◌∨₁◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from package.x25519.Field use gap-no_square, modulus, prime, square_or_twice, two_not_zero
+from package.x25519.Ladder use C, ladder, multiple, null_ladder
+from package.x25519.Numbers use
+    Field as K, a24-big, a24-gap, at, at-mul, at-power, inverse, inverse-zero, residue
+from package.x25519.Scalar use Bytes, scalar_below
+from package.x25519.XOnly use Shows, big, cubic, curve, flat_square, lifted, on_curve, quadratic
+mod IsSquare where
+  pub from mathlib.Algebra.Group.Even.IsSquare use fold, «unfold»
+mod Curve where
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Formula.WeierstrassCurve.Affine use neg_y
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use
+      add_of_Y-eq
+mod NeZero where
+  pub from mathlib.Algebra.GroupWithZero.NeZero.NeZero use one
+mod Nat where
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-of_nat
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-ZMod-val, val
+  pub from mathlib.FieldTheory.Finite.Basic.ZMod use pow-card-sub-one-eq-one
+
+-- The affine x-coordinate X / d of a point, and 0 for the point at infinity.
+mod _ {ℓ} {F : Type ℓ} ⦃cF : Coded F⦄ ⦃fF : Field F⦄ where
+  abbrev pub x_of : (d : F) {W : Affine F} → Point W → F
+  x_of d infinity = 𝟘
+  x_of d (some X _ _) = X M./ d
+
+  mod _ ⦃dF : DecidableEq F⦄ (a d : F) (d0 : d ≢ 𝟘) where
+    -- What x · z^(p - 2) is: i stands for that power.
+    read : (x z i : F) (P : Point (curve a d))
+        → Shows a d x z P
+        → (z ≡ 𝟘 → i ≡ 𝟘)
+        → (z ≢ 𝟘 → z M.* i ≡ 𝟙)
+        → x M.* i ≡ x_of d P
+    read x z i infinity (_, z0) none _ = ap (λ t. x M.* t) (none z0) ∙ by_ring (reify terms) tt
+    read x z i (some X Y h) (e, n) _ inverse =
+        let q = X M./ d in
+        let back : q M.* d ≡ X = div-mul_cancel₀ X d0 in
+        let s : d M.* (x M.* i) ≡ (d M.* x) M.* i = by_ring (reify terms) tt in
+        let t : z M.* X M.* i ≡ X M.* (z M.* i) = by_ring (reify terms) tt in
+        let w : X M.* 𝟙 ≡ X = by_ring (reify terms) tt in
+        let v : q M.* d ≡ d M.* q = by_ring (reify terms) tt in
+        mul_left_cancel₀ d0
+          (s ∙ ap (λ t. t M.* i) e ∙ t ∙ ap (λ t. X M.* t) (inverse n) ∙ w ∙ sym back ∙ v)
+
+  cubic-zero : (a d : F) → cubic a d 𝟘 ≡ 𝟘
+  cubic-zero a d = by_ring (reify terms) tt
+
+  neg_y-zero : (a d X : F)
+      → Curve.neg_y (record { a₁ = 𝟘; a₂ = d M.* big a; a₃ = 𝟘; a₄ = d ^ₙ 2; a₆ = 𝟘 }) X 𝟘 ≡ 𝟘
+  neg_y-zero a d X = by_ring (reify terms) tt
+
+  gap-is : (a : F) → big a ^ₙ 2 M.- # 4 ≡ # 16 M.* (a M.* a M.+ a)
+  gap-is a = by_ring (reify terms) tt
+
+-- Small equations, in any ring.
+mod _ {ℓ} {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ where
+  one_time : (t : R) → 𝟙 M.* t ≡ t
+  one_time t = by_ring (reify terms) tt
+
+  one_squared : 𝟙 {α = R} ^ₙ 2 ≡ 𝟙
+  one_squared = by_ring (reify terms) tt
+
+  twice_that : ◌≡◌ {A = R} (# 2 M.* # 486662) (# 973324)
+  twice_that = by_ring (reify terms) tt
+
+  two_squared : ◌≡◌ {A = R} (# 2 ^ₙ 2) (# 4)
+  two_squared = by_ring (reify terms) tt
+
+  root_once : (r f : R) → f ≡ r M.* r → r ^ₙ 2 ≡ 𝟙 ^ₙ 3 M.* f
+  root_once r f e =
+      let a : r ^ₙ 2 ≡ 𝟙 ^ₙ 3 M.* (r M.* r) = by_ring (reify terms) tt in
+      a ∙ ap (λ t. 𝟙 ^ₙ 3 M.* t) (sym e)
+
+  root_twice : (r f : R) → # 2 M.* f ≡ r M.* r → (# 2 M.* r) ^ₙ 2 ≡ # 2 ^ₙ 3 M.* f
+  root_twice r f e =
+      let a : (# 2 M.* r) ^ₙ 2 ≡ # 4 M.* (r M.* r) = by_ring (reify terms) tt in
+      a ∙ ap (λ t. # 4 M.* t) (sym e) ∙ by_ring (reify terms) tt
+
+-- What the curve needs of the field.
+two : # 2 ≢ 𝟘 {α = K}
+two e = two_not_zero (Nat.cast-of_nat {n = 2} ∙ e)
+
+no_flat : (x z : K) → z ≢ 𝟘 → quadratic (at a24) x z ≢ 𝟘
+no_flat x z n h =
+    let (w, e) = flat_square (at a24) x z n h in
+    gap-no_square (IsSquare.fold (∣ (w, sym a24-gap ∙ sym (gap-is (at a24)) ∙ e) ∣₁))
+
+power_of : K → K
+power_of z = z M.^ (modulus - 2)
+
+inverse_power : ℕ → ℕ
+inverse_power z = z ^ (P - 2) % P
+
+-- The number that the ladder ends with.
+result-is : (s : State)
+    → let X = cswap s.swap s.x_2 s.x_3 in
+      let Z = cswap s.swap s.z_2 s.z_3 in at (result inverse_power s) ≡ at X.0 M.* power_of (at Z.0)
+unfolding inverse_power power_of
+result-is s =
+    let X = cswap s.swap s.x_2 s.x_3 in
+    let Z = cswap s.swap s.z_2 s.z_3 in
+    at-mul X.0 (inverse_power Z.0) ∙ ap (λ t. at X.0 M.* t) (at-power Z.0)
+
+null_product : (x z : K) → x M.* z ≡ 𝟘 → x M.* power_of z ≡ 𝟘
+unfolding power_of
+null_product x z h =
+    by_em (z ≡ 𝟘) (λ e. ap (λ t. x M.* t) (inverse-zero z e) ∙ mul-zero x)
+      λ n.
+        let x0 : x ≡ 𝟘 = by_em (x ≡ 𝟘) (λ e. e) λ m. absurd (mul-ne-zero m n h) in
+        ap (λ t. t M.* power_of z) x0 ∙ zero-mul (power_of z)
+
+mod _ (d : K) (d0 : d ≢ 𝟘) where
+  -- A point whose x-coordinate is 0 has only itself and infinity as multiples.
+  from_x : (X : K) → X M./ d ≡ 𝟘 → X ≡ 𝟘
+  from_x X e = sym (div-mul_cancel₀ X d0) ∙ ap (λ t. t M.* d) e ∙ zero-mul d
+
+  twice_null : (D : Point (C d)) → x_of d D ≡ 𝟘 → D M.+ D ≡ 𝟘
+  twice_null infinity _ = zero-add {M = Point (C d)} infinity
+  twice_null (some X Y h) e =
+      let X0 = from_x X e in
+      let on = on_curve (at a24) d X Y h in
+      let flat : Y ^ₙ 2 ≡ 𝟘 = on ∙ ap (cubic (at a24) d) X0 ∙ cubic-zero (at a24) d in
+      let Y0 : Y ≡ 𝟘 = by_em (Y ≡ 𝟘) (λ k. k) λ n. absurd (pow-ne-zero 2 n flat) in
+      Curve.add_of_Y-eq {h₁ = h} {h₂ = h} refl
+        (Y0 ∙ sym (neg_y-zero (at a24) d X) ∙ ap (Curve.neg_y (C d) X) (sym Y0))
+
+  null_multiples :
+      (D : Point (C d)) → x_of d D ≡ 𝟘 → (n : ℕ) → (multiple d D n ≡ 𝟘) ⊎ (multiple d D n ≡ D)
+  unfolding multiple
+  null_multiples D e zero = inl refl
+  null_multiples D e (suc n) = go (null_multiples D e n)
+    where
+      go :
+          (multiple d D n ≡ 𝟘) ⊎ (multiple d D n ≡ D)
+          → (multiple d D (suc n) ≡ 𝟘) ⊎ (multiple d D (suc n) ≡ D)
+      go (inl k) = inr (ap (λ t. t M.+ D) k ∙ zero-add {M = Point (C d)} D)
+      go (inr k) = inl (ap (λ t. t M.+ D) k ∙ twice_null D e)
+
+  x_of-null : (D : Point (C d)) → x_of d D ≡ 𝟘 → (n : ℕ) → x_of d (multiple d D n) ≡ 𝟘
+  x_of-null D e n = go (null_multiples D e n)
+    where
+      go : (multiple d D n ≡ 𝟘) ⊎ (multiple d D n ≡ D) → x_of d (multiple d D n) ≡ 𝟘
+      go (inl k) = ap (x_of d) k
+      go (inr k) = ap (x_of d) k ∙ e
+
+  -- The pair of a state that the result is read from, after the last swap, gives the x-coordinate of P.
+  abbrev Gives : State → Point (C d) → Type 0
+  Gives s P =
+      let X = cswap s.swap s.x_2 s.x_3 in
+      let Z = cswap s.swap s.z_2 s.z_3 in at X.0 M.* power_of (at Z.0) ≡ x_of d P
+
+  reads : (x z : K) (P : Point (C d)) → Shows (at a24) d x z P → x M.* power_of z ≡ x_of d P
+  unfolding power_of
+  reads x z P h = read (at a24) d d0 x z (power_of z) P h (inverse-zero z) (inverse z)
+
+  at_nothing : (k u : ℕ) (D : Point (C d))
+      → x_of d D ≡ at u
+      → at u ≡ 𝟘
+      → Gives (loop u k 255 (start u)) (multiple d D k)
+  at_nothing k u D e z = null_product _ _ (null_ladder u z k 255).0 ∙ sym (x_of-null D (e ∙ z) k)
+
+  at_point : (k u : ℕ) (D : Point (C d))
+      → k < 2 ^ 255
+      → x_of d D ≡ at u
+      → at u ≢ 𝟘
+      → Gives (loop u k 255 (start u)) (multiple d D k)
+  at_point k u infinity small e n = absurd (n (sym e))
+  at_point k u (some X Y h) small e n =
+      let up : d M.* at u ≡ X =
+        mul_comm d (at u) ∙ ap (λ t. t M.* d) (sym e) ∙ div-mul_cancel₀ X d0 in
+      reads _ _ _ (ladder d d0 two no_flat u n X Y h up k 255 small).0
+
+  -- The ladder for any point and any number of at most 255 bits.
+  pub ladder_is : (k u : ℕ) (D : Point (C d))
+      → k < 2 ^ 255
+      → x_of d D ≡ at u
+      → at (result (λ z. z ^ (P - 2) % P) (loop u k 255 (start u))) ≡ x_of d (multiple d D k)
+  unfolding inverse_power
+  ladder_is k u D small e =
+      result-is (loop u k 255 (start u))
+      ∙ by_em (at u ≡ 𝟘) (at_nothing k u D e) (at_point k u D small e)
+
+  multiple-is : (D : Point (C d)) (n : ℕ) → multiple d D n ≡ n • D
+  unfolding multiple
+  multiple-is D zero = sym (zero-nsmul D)
+  multiple-is D (suc n) = ap (λ t. t M.+ D) (multiple-is D n) ∙ sym (succ-nsmul D n)
+
+  as_number : (y : K) → at (ZMod.val y) ≡ y
+  unfolding at
+  as_number y = ZMod.nat_cast-ZMod-val y
+
+  pub x25519-is : (k u : List ℕ) (D : Point (C d))
+      → Bytes k
+      → x_of d D ≡ at (decodeUCoordinate u)
+      → x25519 k u ≡ encodeUCoordinate (ZMod.val (x_of d (decodeScalar25519 k • D)))
+  x25519-is k u D b e =
+      let n = decodeScalar25519 k in
+      let y = x_of d (n • D) in
+      ap (le_bytes 32) (
+        residue _ (ZMod.val y) (
+          ladder_is n (decodeUCoordinate u) D (scalar_below k b) e
+          ∙ ap (x_of d) (multiple-is D n)
+          ∙ sym (as_number y)))
+
+-- y² = x³ + 486662x² + x.
+abbrev pub Curve25519 : Affine K
+Curve25519 = record { a₁ = 𝟘; a₂ = # 486662; a₃ = 𝟘; a₄ = 𝟙; a₆ = 𝟘 }
+
+-- 2y² = x³ + 486662x² + x, with X = 2x and Y = 4y: Y² = X³ + 973324X² + 4X.
+abbrev pub Twist : Affine K
+Twist = record { a₁ = 𝟘; a₂ = # 973324; a₃ = 𝟘; a₄ = # 4; a₆ = 𝟘 }
+
+one_not_zero : 𝟙 ≢ 𝟘 {α = K}
+one_not_zero = one-ne-zero ⦃h = NeZero.one⦄
+
+curve-is : C 𝟙 ≡ Curve25519
+curve-is = λ i. record { a₁ = 𝟘; a₂ = (one_time _ ∙ a24-big) i; a₃ = 𝟘; a₄ = one_squared i; a₆ = 𝟘 }
+
+twist-is : C (# 2) ≡ Twist
+twist-is = λ i. record {
+  a₁ = 𝟘;
+  a₂ = (ap (λ t. # 2 M.* t) a24-big ∙ twice_that) i;
+  a₃ = 𝟘;
+  a₄ = two_squared i;
+  a₆ = 𝟘;
+}
+
+Multiplies : (d : K) → Affine K → Type 0
+Multiplies d W =
+    (k u : List ℕ) (D : Point W)
+    → Bytes k
+    → x_of d D ≡ at (decodeUCoordinate u)
+    → x25519 k u ≡ encodeUCoordinate (ZMod.val (x_of d (decodeScalar25519 k • D)))
+
+-- If u is the x-coordinate of a point D of the curve, X25519(k, u) is that of kD, and 0 if kD is the point at infinity.
+pub on_curve25519 : (k u : List ℕ) (D : Point Curve25519)
+    → Bytes k
+    → x_of 𝟙 D ≡ at (decodeUCoordinate u)
+    → x25519 k u ≡ encodeUCoordinate (ZMod.val (x_of 𝟙 (decodeScalar25519 k • D)))
+unfolding Multiplies
+on_curve25519 = subst (Multiplies 𝟙) curve-is (x25519-is 𝟙 one_not_zero)
+
+-- The same on the twist.
+pub on_twist : (k u : List ℕ) (D : Point Twist)
+    → Bytes k
+    → x_of (# 2) D ≡ at (decodeUCoordinate u)
+    → x25519 k u ≡ encodeUCoordinate (ZMod.val (x_of (# 2) (decodeScalar25519 k • D)))
+unfolding Multiplies
+on_twist = subst (Multiplies (# 2)) twist-is (x25519-is (# 2) two)
+
+-- And every number is the x-coordinate of a point of one or the other.
+mod _ (d : K) (d0 : d ≢ 𝟘) where
+  point_at : (u Y : K)
+      → Y ^ₙ 2 ≡ d ^ₙ 3 M.* (u M.* quadratic (at a24) u 𝟙)
+      → (D : Point (C d)) × (x_of d D ≡ u)
+  point_at u Y h = (some (d M.* u) Y (lifted (at a24) d d0 two no_flat u Y h),
+      ap (λ t. t M./ d) (mul_comm d u) ∙ mul-div_cancel_right₀ u d0)
+
+pub every_u :
+    (u : K) → ((D : Point Curve25519) × (x_of 𝟙 D ≡ u)) ∨₁ ((D : Point Twist) × (x_of (# 2) D ≡ u))
+every_u u =
+    let f = u M.* quadratic (at a24) u 𝟙 in
+    or_elim (square_or_twice f)
+      (λ s. obtain (IsSquare.«unfold» s) λ r e.
+        ∣ inl (
+          subst (λ W. (D : Point W) × (x_of 𝟙 D ≡ u)) curve-is
+            (point_at 𝟙 one_not_zero u r (root_once r f e))) ∣₁)
+      λ s. obtain (IsSquare.«unfold» s) λ r e.
+        ∣ inr (
+          subst (λ W. (D : Point W) × (x_of (# 2) D ≡ u)) twist-is
+            (point_at (# 2) two u (# 2 M.* r)
+              (root_twice r f (ap (λ t. t M.* f) (sym (Nat.cast-of_nat {n = 2})) ∙ e)))) ∣₁

@@ -1,0 +1,91 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from std.Path use ◌≡◌
+from Rattle.aes.crate.given use aes-add_round_key-given, aes-cipher_planes-given, aes-expand_key-given, aes-from_planes-given, aes-impl-Aes-new-given, aes-impl-Aes-encrypt_block-given, aes-shift_rows-given, aes-to_planes-given
+from Rattle.aes.specs use pos, prounds, psr_from, pxk, pxk_from, pget, unslice, words_of, raw, rank
+from native.Bits use test_bit
+from native.List use get_or, length
+from std.Bool use cond, false
+from Prim.Native.Nat use ◌*◌
+from native.Bool use ltb
+from Rattle.gcm.specs use block, key_words, round_key
+
+-- `shift_rows`: the words shifted so far.
+abbrev pub aes-shift_rows {𝓁} : aes-shift_rows-given {𝓁, _}
+aes-shift_rows = record {
+  loop-i-measure = λ now. 8 - now.i;
+  loop-i = λ now. (now.i ≤ 8) × (now.q.old ≡ psr_from now.args.q.old now.i);
+}
+
+-- `to_planes`: the first n words are done; in the second loop, the first m bytes of word n are in x.
+abbrev pub aes-to_planes {𝓁} : aes-to_planes-given {𝓁, _}
+aes-to_planes = record {
+  loop-n-measure = λ now. 8 - now.n;
+  loop-m-measure = λ now. 8 - now.m;
+  loop-n = λ now. (now.n ≤ 8)
+    × ((b i : ℕ) → b < 8 → i < 64 → test_bit (get_or now.q b 0) i ≡ cond (ltb b now.n) (raw now.args.bytes.now b i) false);
+  loop-m = λ now. (now.m ≤ 8) × (now.n < 8)
+    × ((b i : ℕ) → b < 8 → i < 64 → test_bit (get_or now.q b 0) i ≡ cond (ltb b now.n) (raw now.args.bytes.now b i) false)
+    × ((i : ℕ) → i < 64 → test_bit now.x i ≡ cond (ltb (i / 8) now.m) (raw now.args.bytes.now now.n i) false);
+}
+
+-- `from_planes`: the bytes whose turn has passed are written.
+abbrev pub aes-from_planes {𝓁} : aes-from_planes-given {𝓁, _}
+aes-from_planes = record {
+  loop-n-measure = λ now. 8 - now.n;
+  loop-m-measure = λ now. 8 - now.m;
+  loop-n = λ now. (now.n ≤ 8)
+    × ((p c : ℕ) → p < 64 → c < 8 → test_bit (get_or now.bytes p 0) c ≡ cond (ltb (rank (pos p)) (8 * now.n)) (test_bit (get_or now.args.q.now c 0) (pos p)) false);
+  loop-m = λ now. (now.m ≤ 8) × (now.n < 8)
+    × ((p c : ℕ) → p < 64 → c < 8 → test_bit (get_or now.bytes p 0) c ≡ cond (ltb (rank (pos p)) (8 * now.n + now.m)) (test_bit (get_or now.args.q.now c 0) (pos p)) false);
+}
+
+-- `add_round_key`: the words that have the key in them so far.
+abbrev pub aes-add_round_key {𝓁} : aes-add_round_key-given {𝓁, _}
+aes-add_round_key = record {
+  loop-i-measure = λ now. 8 - now.i;
+  loop-i = λ now. (now.i ≤ 8) × (now.q.old ≡ pxk_from now.args.q.old now.args.key.now now.i);
+}
+
+-- `cipher_planes`: the planes after the rounds 1 to `round - 1`.
+abbrev pub aes-cipher_planes {𝓁} : aes-cipher_planes-given {𝓁, _}
+aes-cipher_planes = record {
+  loop-round-measure = λ now. now.args.rounds - now.round;
+  loop-round = λ now. (1 ≤ now.round) × (now.round ≤ now.args.rounds)
+    × (now.q.old ≡ prounds now.args.round_keys.now (pxk now.args.q.old (pget now.args.round_keys.now 0)) (now.round - 1));
+}
+
+-- `expand_key`: the key is copied to the front, then word i is the one of the schedule.
+abbrev pub aes-expand_key {𝓁} : aes-expand_key-given {𝓁, _}
+aes-expand_key = record {
+  loop-j-measure = λ now. now.n - now.j;
+  loop-i-measure = λ now. now.total - now.i;
+  loop-j = λ now. (now.j ≤ now.n) × ((m : ℕ) → m < now.j → get_or now.w m 0 ≡ get_or now.args.key.now m 0);
+  loop-i = λ now. (now.nk ≤ now.i) × (now.i ≤ now.total)
+    × ((m : ℕ) → m < 4 * now.i → get_or now.w m 0 ≡ get_or (key_words now.args.key.now now.nk now.i) m 0);
+}
+
+-- `Aes::new`: the round keys that have been made are those of the schedule, and `four` has the round key 4 times so far.
+abbrev pub aes-impl-Aes-new {𝓁} : aes-impl-Aes-new-given {𝓁, _}
+aes-impl-Aes-new = record {
+  loop-r-measure = λ now. now.rounds + 1 - now.r;
+  loop-m-measure = λ now. 64 - now.m;
+  loop-r = λ now. (now.r ≤ now.rounds + 1)
+    × ((k : ℕ) → k < now.r → (length (pget now.round_keys k) ≡ 8)
+         × ((b : ℕ) → b < 4 → block (unslice (pget now.round_keys k)) b ≡ round_key (words_of now.args.key.now) k));
+  loop-m = λ now. (now.m ≤ 64) × ((k : ℕ) → k < now.m → get_or now.four k 0 ≡ get_or now.w (16 * now.r + k % 16) 0);
+}
+
+-- `Aes::encrypt_block`: the block is copied to the front of `input`, and the first 16 bytes of the output are copied back.
+abbrev pub aes-impl-Aes-encrypt_block {𝓁} : aes-impl-Aes-encrypt_block-given {𝓁, _}
+aes-impl-Aes-encrypt_block = record {
+  loop-i-measure = λ now. 16 - now.i;
+  loop-j-measure = λ now. 16 - now.j;
+  loop-i = λ now. (now.i ≤ 16) × ((k : ℕ) → k < now.i → get_or now.input k 0 ≡ get_or now.args.block.now k 0);
+  loop-j = λ now. (now.j ≤ 16) × ((k : ℕ) → k < now.j → get_or now.one k 0 ≡ get_or now.out k 0);
+}

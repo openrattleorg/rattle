@@ -52,6 +52,11 @@ build/rattle build --unproved --crate-name bank --output build/bank \
 build/bank
 ```
 
+For a single build, add `--diagnostic-format json` to write a versioned report to stdout.
+The report contains an error count and diagnostics with a kind, a code if the error has one, a message,
+and any source or macro locations. Locations give zero-based UTF-8 byte ranges with an exclusive end. Terminal diagnostics
+continue to go to stderr.
+
 ## Building from source
 
 Bootstrapping the compiler takes four to six hours on 12 cores with 32 GiB of memory. You will need [rustup](https://rustup.rs), network access, Bash 4.4 or later, the GNU command line tools (coreutils 8.31 or later), and the x86 model in `../x86-model`. Then run:

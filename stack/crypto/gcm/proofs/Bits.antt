@@ -1,0 +1,108 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The digits of what `reverse_bits` of src/ghash.rt computes: three steps that swap neighbouring groups of 1, 2 and 4
+-- bits, then `swap_bytes`. Each step is a fact about every digit `i` of its result.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bits use digit_laws, test_bit, test_bit-div-two-pow, test_bit-mod-two-pow, test_bit_of_lt-two-pow
+from Rattle.gcm.specs use reverse_low
+from native.Bool use all_below, eqb, ltb, of_all_below
+from native.Bits use bit_or-lt-two-pow, eq_of_test_bit-eq_of_lt, mul-two-pow-lt-two-pow
+from native.List use get_elem?
+from native.Nat use div-div-eq-div-mul, pow-add, pow-suc
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian
+from RattleGenerated.Prelude use None, Option, Some
+from std.Path use ap, sym, ◌∙◌
+from std.Bool use Bool, beq, cond, false, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+-- the imports above
+
+-- A number below 2^64 whose digits below 64 are `f`'s has no other digit set.
+pub low_digits : (m : ℕ) (f : ℕ → Bool) → m < 2 ^ 64
+    → all_below 64 (λ k. beq (test_bit m k) (f k)) ≡ true → (i : ℕ) → test_bit m i ≡ (ltb i 64 && f i)
+low_digits m f hm e i =
+    grind_qf (of_all_below 64 (λ k. beq (test_bit m k) (f k)) e i, test_bit_of_lt-two-pow 64 m i hm)
+
+-- The masks of the three steps: digit i is set where the group of 1, 2 and 4 bits that holds it is the lower of its pair.
+pub mask1 : (i : ℕ) → test_bit 0x5555555555555555 i ≡ (ltb i 64 && eqb (i % 2) 0)
+unfolding test_bit
+mask1 = low_digits 0x5555555555555555 (λ k. eqb (k % 2) 0) (omega) refl
+
+pub mask2 : (i : ℕ) → test_bit 0x3333333333333333 i ≡ (ltb i 64 && eqb (i / 2 % 2) 0)
+unfolding test_bit
+mask2 = low_digits 0x3333333333333333 (λ k. eqb (k / 2 % 2) 0) (omega) refl
+
+pub mask4 : (i : ℕ) → test_bit 0x0f0f0f0f0f0f0f0f i ≡ (ltb i 64 && eqb (i / 4 % 2) 0)
+unfolding test_bit
+mask4 = low_digits 0x0f0f0f0f0f0f0f0f (λ k. eqb (k / 4 % 2) 0) (omega) refl
+
+-- The first `n` digits of `reverse_low` are the digits of `x` in the other order, and it has no others.
+pub reverse_low-digit : (n x i : ℕ) → test_bit (reverse_low n x) i ≡ (ltb i n && test_bit x (n - 1 - i))
+reverse_low-digit zero x i = simp digit_laws grind_qf
+reverse_low-digit (suc n) x i =
+    simp (digit_laws, reverse_low-digit n (x / 2) i) grind_qf
+
+
+-- The three steps as the code writes them.
+abbrev pub S1 : ℕ → ℕ
+S1 t = bit_or (bit_and (t / 2 ^ 1) 6148914691236517205) ((bit_and t 6148914691236517205 * 2 ^ 1) % 2 ^ 64)
+
+abbrev pub S2 : ℕ → ℕ
+S2 t = bit_or (bit_and (t / 2 ^ 2) 3689348814741910323) ((bit_and t 3689348814741910323 * 2 ^ 2) % 2 ^ 64)
+
+abbrev pub S4 : ℕ → ℕ
+S4 t = bit_or (bit_and (t / 2 ^ 4) 1085102592571150095) ((bit_and t 1085102592571150095 * 2 ^ 4) % 2 ^ 64)
+
+-- One step: the pairs of neighbours of 1, 2 and 4 bits swap.
+pub step1 : (t i : ℕ) → test_bit (S1 t) i
+    ≡ (ltb i 64 && cond (eqb (i % 2) 0) (test_bit t (i + 1)) (test_bit t (i - 1)))
+step1 t i = simp (digit_laws, mask1 i, mask1 (i - 1)) grind_qf
+
+pub step2 : (t i : ℕ) → test_bit (S2 t) i
+    ≡ (ltb i 64 && cond (eqb (i / 2 % 2) 0) (test_bit t (i + 2)) (test_bit t (i - 2)))
+step2 t i = simp (digit_laws, mask2 i, mask2 (i - 2)) grind_qf
+
+pub step4 : (t i : ℕ) → test_bit (S4 t) i
+    ≡ (ltb i 64 && cond (eqb (i / 4 % 2) 0) (test_bit t (i + 4)) (test_bit t (i - 4)))
+step4 t i = simp (digit_laws, mask4 i, mask4 (i - 4)) grind_qf
+
+pub reverse_low-lt : (n x : ℕ) → reverse_low n x < 2 ^ n
+reverse_low-lt zero x = omega
+reverse_low-lt (suc n) x =
+    bit_or-lt-two-pow (suc n) (x % 2 * 2 ^ n) (reverse_low n (x / 2))
+      (mul-two-pow-lt-two-pow 1 n (suc n) (x % 2) omega omega)
+      (omega (reverse_low-lt n (x / 2), pow-suc 2 n))
+
+-- The three steps, one after the other: inside each byte the bits are in the other order.
+pub inner : (x i : ℕ) → i < 64 → test_bit (S4 (S2 (S1 x))) i ≡ test_bit x (8 * (i / 8) + 7 - i % 8)
+inner x i h = simp (step4, step2, step1) grind_qf
+
+-- ---- swap_bytes
+
+abbrev pub val : Option ℕ → ℕ
+val None = 0
+val (Some v) = v
+
+pub le_item : (c r k : ℕ) → k < c → get_elem? (little_endian c r) k ≡ Some (r / 2 ^ (8 * k) % 256)
+le_item zero r k h = absurd omega
+le_item (suc c) r zero h = grind_qf
+le_item (suc c) r (suc k) h =
+    le_item c (r / 256) k omega
+    ∙ ap (λ v. Some (v % 256)) (grind_qf (div-div-eq-div-mul r 256 (2 ^ (8 * k)), pow-add 2 (8 * k) 8))
+
+pub be_item : (c s k : ℕ) → k < c → get_elem? (big_endian c s) k ≡ Some (s / 2 ^ (8 * (c - 1 - k)) % 256)
+be_item zero s k h = absurd omega
+be_item (suc c) s zero h = ap (λ e. Some (s / 2 ^ (8 * e) % 256)) omega
+be_item (suc c) s (suc k) h =
+    be_item c s k omega ∙ ap (λ e. Some (s / 2 ^ (8 * e) % 256)) omega
+
+-- What `swap_bytes` says, digit by digit.
+pub swap_digit : (r s i : ℕ) → little_endian 8 r ≡ big_endian 8 s → i < 64
+    → test_bit r i ≡ test_bit s (8 * (7 - i / 8) + i % 8)
+swap_digit r s i h hi =
+    let byte : r / 2 ^ (8 * (i / 8)) % 256 ≡ s / 2 ^ (8 * (7 - i / 8)) % 256 =
+        ap val (sym (le_item 8 r (i / 8) omega) ∙ ap (λ l. get_elem? l (i / 8)) h ∙ be_item 8 s (i / 8) omega)
+        ∙ ap (λ e. s / 2 ^ (8 * e) % 256) omega in
+    grind_qf (byte, test_bit-div-two-pow (8 * (i / 8)) r (i % 8), test_bit-div-two-pow (8 * (7 - i / 8)) s (i % 8),
+        test_bit-mod-two-pow 8 (r / 2 ^ (8 * (i / 8))) (i % 8), test_bit-mod-two-pow 8 (s / 2 ^ (8 * (7 - i / 8))) (i % 8))

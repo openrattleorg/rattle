@@ -6,7 +6,7 @@ You need:
 
 - Linux on x86-64: the compiler runs only there so far, and its programs too. On a Mac or an ARM machine, `stack/in-linux.sh COMMAND` runs one command of this guide in a container (it needs Docker). The commands are for `bash`.
 - `git`, `curl` and Python 3.
-- The Rattle compiler. The scripts fetch the one that CI uses, once, with `gh` (GitHub's command, signed in: `gh auth login`). If you have a folder with `rattle` and its built `std/`, name it in `STACK_RATTLE` and nothing is fetched.
+- The Rattle compiler. The scripts fetch the one that CI uses, once, with `gh` (GitHub's command, signed in: `gh auth login`). If you have a folder with `rattle` and its built `std-unwind/` (`stack/rattle-std.sh` makes one), name it in `STACK_RATTLE` and nothing is fetched.
 - For part 4 only, Docker, or a PostgreSQL server, 14 or newer, that you may use (part 4 shows both).
 
 **Nothing here is proved.** The stack is held to its tests, every build of it is `--unproved`, and nobody outside has reviewed its cryptography ([stack README](README.md)). Learn with it, and do not keep real people's data in it yet.
@@ -50,7 +50,7 @@ STACK_PROGRAMS="$(printf 'hello\t%s' "$PWD/hello.rt")" stack/test.sh http server
 "$STACK_OUT/asked/hello"
 ```
 
-The table at the end of the build says how many tests of each crate passed and failed. The failures it knows are listed with their reasons at the top of `stack/rattle.sh`, most of them because a panic ends a Rattle program; one that is not listed is an error.
+The table at the end of the build says how many tests of each crate passed and failed. The failures it knows are listed with their reasons at the top of `stack/rattle.sh`, most of them because Rattle's standard library starts no program yet; one that is not listed is an error.
 
 In a second terminal:
 

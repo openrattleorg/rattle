@@ -1,0 +1,54 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::time::Duration;
+
+/// The largest number that fits in the eight digits of `grpc-timeout`.
+const LARGEST: u128 = 99_999_999;
+
+/// The units with their length in nanoseconds, smallest first.
+const UNITS: [(u8, u128); 6] = [
+    (b'n', 1),
+    (b'u', 1_000),
+    (b'm', 1_000_000),
+    (b'S', 1_000_000_000),
+    (b'M', 60_000_000_000),
+    (b'H', 3_600_000_000_000),
+];
+
+/// `grpc-timeout` for this time, in the smallest unit in which it fits. It is rounded up, so the server never gives up
+/// before the client does. The number must be positive, so no time at all becomes one nanosecond.
+pub(crate) fn encode(time: Duration) -> String {
+    let nanos = time.as_nanos().max(1);
+    for (unit, length) in UNITS {
+        let number = nanos.div_ceil(length);
+        if number <= LARGEST {
+            return format!("{number}{}", unit as char);
+        }
+    }
+    format!("{LARGEST}H")
+}
+
+/// Reads `grpc-timeout`: one to eight digits and a unit.
+pub(crate) fn decode(value: &[u8]) -> Option<Duration> {
+    let (&unit, digits) = value.split_last()?;
+    if digits.is_empty() || digits.len() > 8 {
+        return None;
+    }
+    let mut number = 0u64;
+    for &digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        number = number * 10 + (digit - b'0') as u64;
+    }
+    match unit {
+        b'n' => Some(Duration::from_nanos(number)),
+        b'u' => Some(Duration::from_micros(number)),
+        b'm' => Some(Duration::from_millis(number)),
+        b'S' => Some(Duration::from_secs(number)),
+        b'M' => Some(Duration::from_secs(number * 60)),
+        b'H' => Some(Duration::from_secs(number * 3600)),
+        _ => None,
+    }
+}

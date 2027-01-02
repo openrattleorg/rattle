@@ -16,6 +16,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use ui_state::events::Event;
 use ui_state::runtime::{App, Runtime};
 use ws::blocking::Socket;
 use ws::close::CloseCode;
@@ -30,24 +31,44 @@ pub const KEEP: Duration = Duration::from_secs(5 * 60);
 /// The largest message a browser may send: an event, with an input's value.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
+/// What a connection is told whose session another one holds now.
+const MOVED: &str = "the session moved";
+
 /// A server-driven app: its sessions and how to start a new one.
 pub struct Live<A: App> {
     start: Box<dyn Fn() -> A::State + Send + Sync>,
     keep: Duration,
     max: usize,
-    sessions: Mutex<HashMap<String, Session<A>>>,
+    /// Locked for a look-up alone, never while an app's code runs or while
+    /// waiting for a session: one visitor's slow handler holds up nobody else.
+    sessions: Mutex<HashMap<String, Kept<A>>>,
     /// Numbers the connections, so a session knows which one holds it.
     connections: AtomicU64,
 }
 
+/// A running app.
 struct Session<A: App> {
     runtime: Runtime<A>,
     /// How many frames the session has sent: an event names the one it saw.
     seq: u32,
+}
+
+/// A session as the map keeps it.
+struct Kept<A: App> {
+    session: Arc<Mutex<Session<A>>>,
     /// The connection that holds the session.
     owner: u64,
     /// When that connection dropped, if it did.
     left: Option<Instant>,
+}
+
+/// What the hello of a connection comes to.
+enum Opened {
+    /// The session's id, the first frame, and whether the session is new.
+    Session(String, String, bool),
+    /// Another connection took the session over while this one waited for it.
+    Moved,
+    Full,
 }
 
 /// What one message from the browser comes to.
@@ -111,16 +132,23 @@ where
         let owner = self.connections.fetch_add(1, Ordering::Relaxed);
         let Ok(Some(Message::Text(hello))) = socket.recv() else { return };
         let asked = json::decode(&hello).ok().and_then(|v| v.get("session").and_then(Value::as_str).map(str::to_owned));
-        let Some((id, first, created)) = self.open(asked.as_deref(), owner) else {
-            let _ = socket.close(CloseCode::new(1013).unwrap_or(CloseCode::INTERNAL_ERROR), "too many sessions");
-            return;
+        let (id, first, created) = match self.open(asked.as_deref(), owner) {
+            Opened::Session(id, first, created) => (id, first, created),
+            Opened::Moved => {
+                let _ = socket.close(CloseCode::NORMAL, MOVED);
+                return;
+            }
+            Opened::Full => {
+                let _ = socket.close(CloseCode::new(1013).unwrap_or(CloseCode::INTERNAL_ERROR), "too many sessions");
+                return;
+            }
         };
         if socket.send_text(&first).is_err() {
             if created {
                 let mut sessions = lock(&self.sessions);
-                if sessions.get(&id).is_some_and(|s| s.owner == owner) {
-                    sessions.remove(&id);
-                }
+                let gone = if sessions.get(&id).is_some_and(|s| s.owner == owner) { sessions.remove(&id) } else { None };
+                drop(sessions);
+                discard(gone);
             } else {
                 self.leave(&id, owner);
             }
@@ -140,7 +168,7 @@ where
                 }
                 Step::Ignore => {}
                 Step::Moved => {
-                    let _ = socket.close(CloseCode::NORMAL, "the session moved");
+                    let _ = socket.close(CloseCode::NORMAL, MOVED);
                     return;
                 }
                 Step::Gone => {
@@ -153,42 +181,110 @@ where
     }
 
     /// The session `asked` for if it is still kept, now held by `owner`, or
-    /// a new one; its first frame; and whether it was newly created. `None` when there is no room.
-    fn open(&self, asked: Option<&str>, owner: u64) -> Option<(String, String, bool)> {
-        let mut sessions = lock(&self.sessions);
-        let now = Instant::now();
-        sessions.retain(|_, s| s.left.is_none_or(|left| now.duration_since(left) < self.keep));
+    /// a new one if there is room.
+    fn open(&self, asked: Option<&str>, owner: u64) -> Opened {
         if let Some(id) = asked.filter(|id| id::is_id(id))
-            && let Some(session) = sessions.get_mut(id)
+            && let Some(session) = self.take_over(id, owner)
         {
-            session.owner = owner;
-            session.left = None;
-            return Some((id.to_owned(), tree_frame(Some(id), session), false));
+            // An event of the connection before may still be running.
+            let session = lock(&session);
+            match self.owner(id) {
+                Some(now) if now == owner => return Opened::Session(id.to_owned(), tree_frame(Some(id), &session), false),
+                // A new session here would lose the visitor's state, and stay behind unused.
+                Some(_) => return Opened::Moved,
+                // That event's handler panicked, which ended the session.
+                None => {}
+            }
         }
-        if sessions.len() >= self.max {
-            return None;
+        if !self.with_sessions(|sessions| self.has_room(sessions)) {
+            return Opened::Full;
         }
-        let id = id::new().ok()?;
-        let session = Session { runtime: Runtime::new((self.start)()), seq: 0, owner, left: None };
+        // The app starts with nothing locked.
+        let Ok(id) = id::new() else { return Opened::Full };
+        let session = Session { runtime: Runtime::new((self.start)()), seq: 0 };
         let frame = tree_frame(Some(&id), &session);
-        sessions.insert(id.clone(), session);
-        Some((id, frame, true))
+        let new = Kept { session: Arc::new(Mutex::new(session)), owner, left: None };
+        // Others may have come while this one started.
+        let (kept, gone) = self.with_sessions(|sessions| {
+            if !self.has_room(sessions) {
+                return (false, Some(new));
+            }
+            // Full, so the one that has waited longest for its connection makes way.
+            let mut gone = None;
+            if sessions.len() >= self.max {
+                let longest = sessions.iter().filter_map(|(id, s)| Some((s.left?, id))).min().map(|(_, id)| id.clone());
+                gone = longest.and_then(|id| sessions.remove(&id));
+            }
+            sessions.insert(id.clone(), new);
+            (true, gone)
+        });
+        discard(gone);
+        if kept { Opened::Session(id, frame, true) } else { Opened::Full }
     }
 
-    fn event(&self, id: &str, owner: u64, data: &[u8]) -> Step {
+    /// Whether one more session can come. One that nobody is connected to is no reason to turn a
+    /// visitor away: else whoever connects and drops `max` times would hold every place.
+    fn has_room(&self, sessions: &HashMap<String, Kept<A>>) -> bool {
+        sessions.len() < self.max || sessions.values().any(|s| s.left.is_some())
+    }
+
+    /// Runs `with` on the sessions that are still kept, with the map locked.
+    fn with_sessions<T>(&self, with: impl FnOnce(&mut HashMap<String, Kept<A>>) -> T) -> T {
+        let now = Instant::now();
         let mut sessions = lock(&self.sessions);
-        let Some(session) = sessions.get_mut(id).filter(|s| s.owner == owner) else { return Step::Moved };
+        let is_old = |s: &Kept<A>| s.left.is_some_and(|left| now.duration_since(left) >= self.keep);
+        let ids: Vec<String> = sessions.iter().filter(|(_, s)| is_old(s)).map(|(id, _)| id.clone()).collect();
+        let old: Vec<Option<Kept<A>>> = ids.iter().map(|id| sessions.remove(id)).collect();
+        let result = with(&mut sessions);
+        drop(sessions);
+        // Each on its own, so that one that panics as it is dropped leaves the others alone.
+        for kept in old {
+            discard(kept);
+        }
+        result
+    }
+
+    /// The session `id`, if it is still kept, now held by `owner`.
+    fn take_over(&self, id: &str, owner: u64) -> Option<Arc<Mutex<Session<A>>>> {
+        self.with_sessions(|sessions| {
+            let kept = sessions.get_mut(id)?;
+            kept.owner = owner;
+            kept.left = None;
+            Some(Arc::clone(&kept.session))
+        })
+    }
+
+    /// Which connection holds the session, if it is still there.
+    fn owner(&self, id: &str) -> Option<u64> {
+        lock(&self.sessions).get(id).map(|s| s.owner)
+    }
+
+    /// Runs one event of the connection `owner`, with only its own session locked.
+    fn event(&self, id: &str, owner: u64, data: &[u8]) -> Step {
+        let held = lock(&self.sessions).get(id).map(|s| Arc::clone(&s.session));
+        let Some(session) = held else { return Step::Gone };
+        let mut session = lock(&session);
+        // Asked only now: it may have moved, or ended, while this waited for its turn.
+        match self.owner(id) {
+            Some(now) if now == owner => {}
+            Some(_) => return Step::Moved,
+            None => return Step::Gone,
+        }
         let Some((seen, frame)) = data.split_first_chunk::<4>() else { return Step::Ignore };
         let Some((path, event)) = ui_web::event(frame) else { return Step::Ignore };
+        // `live.js` sends none of these: somebody made it up.
+        if matches!(event, Event::Custom { .. }) {
+            return Step::Ignore;
+        }
         // The path was found in a tree older than the server's: send the
         // whole tree rather than run the event on the wrong element.
         if u32::from_le_bytes(*seen) != session.seq {
-            return Step::Send(tree_frame(None, session));
+            return Step::Send(tree_frame(None, &session));
         }
         let Ok(result) = catch_unwind(AssertUnwindSafe(|| session.runtime.event_at(&path, event))) else {
             // A handler panicked: the state may be half changed, so the
             // session ends rather than go on from it.
-            sessions.remove(id);
+            lock(&self.sessions).remove(id);
             return Step::Gone;
         };
         session.seq = session.seq.wrapping_add(1);
@@ -203,7 +299,7 @@ where
             }
             // The tree shown did not change, but the browser's view of it
             // is the one that counts: send it whole.
-            Err(_) => Step::Send(tree_frame(None, session)),
+            Err(_) => Step::Send(tree_frame(None, &session)),
         }
     }
 
@@ -213,6 +309,12 @@ where
             session.left = Some(Instant::now());
         }
     }
+}
+
+/// Drops a session that is out of the map. That runs the app's code, so call this with the map not
+/// locked; a panic there is no reason to end the connection that came by, which has a session by now.
+fn discard<A: App>(gone: Option<Kept<A>>) {
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(gone)));
 }
 
 fn tree_frame<A: App>(id: Option<&str>, session: &Session<A>) -> String {

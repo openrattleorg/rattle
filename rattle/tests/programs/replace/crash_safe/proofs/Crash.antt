@@ -1,0 +1,951 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The calls that `AllExpected` allows leave the old file or the new one after a power cut.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.crash_safe.specs use
+    AllExpected, AreWrites, IfPlaced, IsDurable, IsExpected, IsFlushed, IsOpened, IsPowerSafe,
+    IsRenamed, IsSynced, IsWriting, Places, closes, contents, creates, draft, here, left_after,
+    opens, renames, syncs, syncs_folder, target, writes
+from Rattle.std.specs.Lemmas.Files use stage_after
+from Rattle.std.specs.System.Files use open_as, over, stage_from, stage_in, standard, unopened
+from Rattle.std.specs.System.Fs.Clauses use IsClose, IsCreate, IsOpen, IsWrite
+from Rattle.std.specs.System.Fs.Control use IsSync
+from Rattle.std.specs.System.Fs.Paths use IsRename
+from Rattle.std.specs.System.Io use count_of
+from RattleDenotation.Platform use Exchange, SystemRequest
+from RattleDescriptions.Io.Sessions use Log, all_calls, history, is_start, no_calls, then_call
+from RattleDisk.Disk use
+    Action, AfterCrash, Bytes, Disk, Name, act, create, created, file_at, rename, run, same,
+    settled, sync_file, sync_folder, write
+from RattleDisk.Replace use
+    Holds, OldOrNew, Writing, after_create, after_sync, after_write, eqb_itself,
+    holds_after_a_crash, new_after_the_folder, old_or_new_after_the_rename
+from RattleDiskCalls.Effect use
+    Asked, Effect, Handle, Handles, Paths, System, ask, asked_first, effect, open_in, with_handle
+from RattleDiskCalls.Program use ask_both, behind
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use drop, length, length-append, length-take_of_le, take, take-append-drop
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Answer : Type 0
+Answer = List Action × Handles
+
+abbrev next : System → Answer → System
+next now it = record { disk = run now.disk it.0; handles = it.1 }
+
+none_isnt_some : {A : Type 0} {it : A} → none ≡ some it → ⊥
+none_isnt_some e = subst (λ o. elim o [ none ↦ Unit {0} | some _ ↦ ⊥ ]) e tt
+
+pub one_more_write : (d : ℕ) (left : Bytes) (writes : List Exchange) (last : Exchange) (k : ℕ)
+    → AreWrites d left writes
+    → IsWrite d (left_after left writes) last
+    → last.result ≡ pos k
+    → AreWrites d left (writes ++ [ last ])
+      × (left_after left (writes ++ [ last ]) ≡ drop (count_of last) (left_after left writes))
+one_more_write d left [] last k _ is gave = ((is, (k, gave), tt), refl)
+one_more_write d left (first ∷ rest) last k each is gave =
+    let later = one_more_write d (drop (count_of first) left) rest last k each.2 is gave in
+    ((each.0, each.1, later.0), later.1)
+
+mod _ (paths : Paths) where
+  -- Whatever the disk then is, if the model says what the call does.
+  abbrev After : System → Exchange → (System → Type 0) → Type 0
+  After now call Then = (it : Answer) → effect paths now call ≡ some it → Then (next now it)
+
+  does : (now : System) (call : Exchange) (Then : System → Type 0) (it : Answer)
+      → effect paths now call ≡ some it
+      → Then (next now it)
+      → After now call Then
+  does now call Then it is holds other e =
+      subst (λ it. Then (next now it)) (some-injective _ _ (sym is ∙ e)) holds
+
+  says_nothing : (now : System) (call : Exchange) (Then : System → Type 0)
+      → effect paths now call ≡ none
+      → After now call Then
+  says_nothing now call Then is it e = absurd (none_isnt_some (sym is ∙ e))
+
+  fails_then : (now : System) (call : Exchange) (Then : System → Type 0) (b : Bool)
+      → effect paths now call ≡ cond b none (some ([], now.handles))
+      → Then now
+      → After now call Then
+  fails_then now call Then true is holds = says_nothing now call Then is
+  fails_then now call Then false is holds = does now call Then ([], now.handles) is holds
+
+  either_way : (b : Bool) → Path Effect (cond b none none) none
+  either_way true = refl
+  either_way false = refl
+
+  as_known : (now : System) (call : Exchange) (request : SystemRequest) (result : ℤ)
+      → request ≡ call.request
+      → call.result ≡ result
+      → effect paths now call
+        ≡ effect paths now (record call { request = request; result = result })
+  as_known now call request result is gave i =
+      effect paths now (record call { request = sym is i; result = gave i })
+
+  -- ---- The last call of a list
+
+  last_call : (now : System) (calls : List Exchange) (call : Exchange) (asked : Asked)
+      → ask paths now (calls ++ [ call ]) ≡ some asked
+      → (before : Asked) × (it : Answer) × (ask paths now calls ≡ some before)
+        × (effect paths before.after call ≡ some it)
+        × (next before.after it ≡ asked.after)
+  last_call now calls call asked e =
+      go (ask paths now calls) refl (sym (ask_both paths now calls [ call ]) ∙ e)
+    where
+      one : (before : Asked) (it : Effect)
+          → effect paths before.after call ≡ it
+          → asked_first before.actions (elim it [
+            | none ↦ none
+            | some (actions, handles) ↦
+                asked_first actions (
+                  ask paths (record { disk = run before.after.disk actions; handles = handles }) [])
+          ])
+            ≡ some asked
+          → (it : Answer) × (effect paths before.after call ≡ some it)
+            × (next before.after it ≡ asked.after)
+      one before none is e = absurd (none_isnt_some e)
+      one before (some it) is e = (it, is, ap (λ (all : Asked). all.after) (some-injective _ _ e))
+
+      go : (first : Option Asked)
+          → ask paths now calls ≡ first
+          → behind paths first (λ middle. ask paths middle [ call ]) ≡ some asked
+          → (before : Asked) × (it : Answer) × (ask paths now calls ≡ some before)
+            × (effect paths before.after call ≡ some it)
+            × (next before.after it ≡ asked.after)
+      go none is e = absurd (none_isnt_some e)
+      go (some before) is e =
+          let found = one before (effect paths before.after call) refl e in
+          (before, found.0, is, found.1, found.2)
+
+  mod _ (folder : ℕ) (name partial : Name) (old : Option Bytes)
+      (places : Places paths folder name partial) where
+    abbrev Old : Disk → Type 0
+    Old = Holds folder name partial old
+
+    abbrev Either : Disk → Type 0
+    Either = AfterCrash (OldOrNew folder name partial old (some contents))
+
+    abbrev Partly : ℕ → Bytes → Disk → Type 0
+    Partly = Writing name partial places.apart places.apart_too folder old
+
+    record Ready (disk : Disk) : Type 0 where
+      n : ℕ
+      named : file_at disk folder partial ≡ some n
+      there : disk.files n ≡ settled contents
+
+    -- An `fsync` of the folder would make the new file stay.
+    abbrev Renamed : Disk → Type 0
+    Renamed disk = Holds folder name partial (some contents) (act disk (sync_folder folder))
+
+    -- The new file's own calls have ended.
+    record IsOver (calls : List Exchange) : Type 0 where
+      stage : stage_in 1 calls ≡ over
+      not_writing : (d : ℕ) (left : Bytes) → ¬ IsWriting calls d left
+
+    abbrev New : Disk → Type 0
+    New = Holds folder name partial (some contents)
+
+    -- While the draft is written: this much is there, and the rest is left.
+    record Half (now : System) (d : ℕ) (left : Bytes) : Type 0 where
+      n : ℕ
+      at : ℕ
+      so_far : Bytes
+      whole : so_far ++ left ≡ contents
+      handle : now.handles d ≡ some (Handle.to_file n at false)
+      is_at : at ≡ length so_far
+      partly : Partly n so_far now.disk
+
+    data At (h1 h2 h3 : List Exchange) (now : System) : Type 0 where
+      fresh : h1 ≡ [] → h2 ≡ [] → h3 ≡ [] → Old now.disk → At h1 h2 h3 now
+      writing : (d : ℕ) (left : Bytes)
+          → IsWriting h1 d left
+          → h2 ≡ []
+          → h3 ≡ []
+          → Half now d left
+          → At h1 h2 h3 now
+      flushed : (before : List Exchange) (sync : Exchange) (d : ℕ)
+          → h1 ≡ before ++ [ sync ]
+          → ¬ (before ≡ [])
+          → IsSync d sync
+          → h2 ≡ []
+          → h3 ≡ []
+          → Old now.disk
+          → Ready now.disk
+          → At h1 h2 h3 now
+      closed :
+          IsOver h1
+          → h2 ≡ []
+          → h3 ≡ []
+          → Old now.disk
+          → (IsFlushed h1 → Ready now.disk)
+          → At h1 h2 h3 now
+      renamed :
+          IsOver h1
+          → stage_in 2 h2 ≡ over
+          → h3 ≡ []
+          → (IsRenamed h2 → Renamed now.disk)
+          → Either now.disk
+          → At h1 h2 h3 now
+      in_folder : (d : ℕ)
+          → IsOver h1
+          → stage_in 2 h2 ≡ over
+          → IsOpened (IsOpen here) h3 d
+          → now.handles d ≡ some (Handle.to_folder folder)
+          → Renamed now.disk
+          → Either now.disk
+          → At h1 h2 h3 now
+      ended :
+          IsOver h1
+          → stage_in 2 h2 ≡ over
+          → ¬ (h3 ≡ [])
+          → ((d : ℕ) → ¬ IsOpened (IsOpen here) h3 d)
+          → (IsSynced h3 → New now.disk)
+          → Either now.disk
+          → At h1 h2 h3 now
+
+    old_is_either : (disk : Disk) → Old disk → Either disk
+    old_is_either disk holds after crash = inl (
+        holds_after_a_crash name partial places.apart places.apart_too folder disk holds after
+          crash)
+
+    new_is_either : (disk : Disk) → Holds folder name partial (some contents) disk → Either disk
+    new_is_either disk holds after crash = inr (
+        holds_after_a_crash name partial places.apart places.apart_too folder disk holds after
+          crash)
+
+    is_safe : {h1 h2 h3 : List Exchange} (now : System) → At h1 h2 h3 now → Either now.disk
+    is_safe now (fresh _ _ _ it) = old_is_either now.disk it
+    is_safe now (writing _ _ _ _ _ it) = old_is_either now.disk it.partly.holds
+    is_safe now (flushed _ _ _ _ _ _ _ _ it _) = old_is_either now.disk it
+    is_safe now (closed _ _ _ it _) = old_is_either now.disk it
+    is_safe now (renamed _ _ _ _ it) = it
+    is_safe now (in_folder _ _ _ _ _ _ it) = it
+    is_safe now (ended _ _ _ _ _ it) = it
+
+    -- ---- Lists that grow at the end
+
+    last_two :
+        {A : Type 0} (xs ys : List A) (a b : A) → xs ++ [ a ] ≡ ys ++ [ b ] → (xs ≡ ys) × (a ≡ b)
+    last_two [] [] a b e = (refl, cc only e)
+    last_two [] (y ∷ ys) a b e = absurd (omega only (ap length e, length-append ys [ b ]))
+    last_two (x ∷ xs) [] a b e = absurd (omega only (ap length e, length-append xs [ a ]))
+    last_two (x ∷ xs) (y ∷ ys) a b e =
+        let rest = last_two xs ys a b (cc only e) in
+        let first : x ≡ y = cc only e in (ap₂ ◌∷◌ first rest.0, rest.1)
+
+    nonempty : {A : Type 0} (xs : List A) (a : A) → ¬ (xs ++ [ a ] ≡ [])
+    nonempty [] a e = absurd (omega only (ap length e))
+    nonempty (x ∷ xs) a e = absurd (omega only (ap length e))
+
+    -- ---- What was written
+
+    -- So the last call of a file that is being written is the open or a write.
+    last_is_write : (d : ℕ) (left : Bytes) (writes earlier : List Exchange) (call : Exchange)
+        → AreWrites d left writes
+        → writes ≡ earlier ++ [ call ]
+        → (bytes : Bytes) × IsWrite d bytes call
+    last_is_write d left [] earlier call _ e = absurd (nonempty earlier call (sym e))
+    last_is_write d left (first ∷ rest) [] call each e =
+        let same_call : first ≡ call = cc only e in (left, subst (IsWrite d left) same_call each.0)
+    last_is_write d left (first ∷ rest) (x ∷ earlier) call each e =
+        last_is_write d (drop (count_of first) left) rest earlier call each.2 (cc only e)
+
+    wrote_last : {calls : List Exchange} {d : ℕ} {left : Bytes}
+        → IsWriting calls d left
+        → (earlier : List Exchange) (call : Exchange) → calls ≡ earlier ++ [ call ]
+        → ¬ (earlier ≡ [])
+        → (bytes : Bytes) × IsWrite d bytes call
+    wrote_last it [] call e had = absurd (had refl)
+    wrote_last {d = d} it (x ∷ earlier) call e _ =
+        last_is_write d contents it.writes earlier call it.each (cc only (e, it.are_all))
+
+    named_else : (name : String) (call : Exchange) (arguments : List ℕ) (sent : List Bytes)
+        → record { name = name; arguments = arguments; sent = sent } ≡ call.request
+        → is_named "write" name ≡ false
+        → {d : ℕ} {bytes : Bytes} → ¬ IsWrite d bytes call
+    named_else name call arguments sent is other it =
+        let wrong : is_named "write" name ≡ true =
+          ap (λ (r : SystemRequest). is_named "write" r.name) (is ∙ sym it.request) in
+        absurd (cc only (wrong, other))
+
+    writing_isnt_empty :
+        {calls : List Exchange} {d : ℕ} {left : Bytes} → IsWriting calls d left → ¬ (calls ≡ [])
+    writing_isnt_empty it e = absurd (cc only (e, it.are_all))
+
+    abbrev answer_of_first : List Exchange → ℤ
+    answer_of_first [] = pos 0
+    answer_of_first (call ∷ _) = call.result
+
+    abbrev all_but_first : List Exchange → List Exchange
+    all_but_first [] = []
+    all_but_first (_ ∷ rest) = rest
+
+    same_writing : {calls : List Exchange} {d e : ℕ} {left left' : Bytes}
+        → IsWriting calls d left
+        → IsWriting calls e left'
+        → (d ≡ e) × (left ≡ left')
+    same_writing {d} {e} it other =
+        let all = sym it.are_all ∙ other.are_all in
+        let one : pos d ≡ pos e = sym it.gave ∙ ap answer_of_first all ∙ other.gave in
+        (cc only one,
+          sym it.is_left ∙ ap (λ h. left_after contents (all_but_first h)) all ∙ other.is_left)
+
+    -- ---- Which state it is, from the calls alone
+
+    over_isnt_empty : {calls : List Exchange} → IsOver calls → ¬ (calls ≡ [])
+    over_isnt_empty {calls} it e =
+        let is : stage_in 1 calls ≡ unopened = ap (stage_in 1) e in absurd (cc only (is, it.stage))
+
+    second_isnt_empty : {calls : List Exchange} → stage_in 2 calls ≡ over → ¬ (calls ≡ [])
+    second_isnt_empty {calls} it e =
+        let is : stage_in 2 calls ≡ unopened = ap (stage_in 2) e in absurd (cc only (is, it))
+
+    same_answer :
+        {calls : List Exchange} {d : ℕ} (opening : Exchange) (rest : List Exchange) (e : ℕ)
+        → calls ≡ opening ∷ rest
+        → opening.result ≡ pos e
+        → (o : Exchange) (more : List Exchange) → calls ≡ o ∷ more
+        → o.result ≡ pos d
+        → e ≡ d
+    same_answer opening rest e is gave o more is' gave' =
+        let one : pos e ≡ pos _ =
+          sym gave ∙ sym (ap answer_of_first is) ∙ ap answer_of_first is' ∙ gave' in
+        cc only one
+
+    from_fresh : {h1 h2 h3 : List Exchange} (now : System)
+        → At h1 h2 h3 now
+        → h1 ≡ []
+        → (h2 ≡ []) × (h3 ≡ []) × Old now.disk
+    from_fresh now (fresh _ two three it) e = (two, three, it)
+    from_fresh now (writing _ _ is _ _ _) e = absurd (writing_isnt_empty is e)
+    from_fresh now (flushed before sync _ is _ _ _ _ _ _) e =
+        absurd (nonempty before sync (sym is ∙ e))
+    from_fresh now (closed is _ _ _ _) e = absurd (over_isnt_empty is e)
+    from_fresh now (renamed is _ _ _ _) e = absurd (over_isnt_empty is e)
+    from_fresh now (in_folder _ is _ _ _ _ _) e = absurd (over_isnt_empty is e)
+    from_fresh now (ended is _ _ _ _ _) e = absurd (over_isnt_empty is e)
+
+    from_writing : {h1 h2 h3 : List Exchange} (now : System) (d : ℕ) (left : Bytes)
+        → At h1 h2 h3 now
+        → IsWriting h1 d left
+        → (h2 ≡ []) × (h3 ≡ []) × Half now d left
+    from_writing now d left (fresh is _ _ _) it = absurd (writing_isnt_empty it is)
+    from_writing now d left (writing d' left' is two three half) it =
+        let same = same_writing is it in
+        (two, three, subst (λ l. Half now d l) same.1 (subst (λ e. Half now e left') same.0 half))
+    from_writing now d left (flushed before sync e is had flush _ _ _ _) it =
+        absurd
+          (named_else "fsync" sync [ e ] [] (sym flush.0) refl (wrote_last it before sync is had).1)
+    from_writing now d left (closed is _ _ _ _) it = absurd (is.not_writing d left it)
+    from_writing now d left (renamed is _ _ _ _) it = absurd (is.not_writing d left it)
+    from_writing now d left (in_folder _ is _ _ _ _ _) it = absurd (is.not_writing d left it)
+    from_writing now d left (ended is _ _ _ _ _) it = absurd (is.not_writing d left it)
+
+    before_isnt_empty : {calls : List Exchange} (it : IsFlushed calls) → ¬ (it.before ≡ [])
+    before_isnt_empty it = writing_isnt_empty it.writing
+
+    from_flushed : {h1 h2 h3 : List Exchange} (now : System)
+        → At h1 h2 h3 now
+        → IsFlushed h1
+        → h2 ≡ []
+        → (h3 ≡ []) × IsOver h1 × Old now.disk × Ready now.disk
+    from_flushed now (fresh is _ _ _) it _ =
+        absurd (nonempty (it.before ++ [ it.sync ]) it.close (sym it.are_all ∙ is))
+    from_flushed now (writing _ _ is _ _ _) it _ = absurd (
+        named_else "close" it.close [ it.closing ] [] it.is_close refl
+          (wrote_last is (it.before ++ [ it.sync ]) it.close it.are_all
+            (nonempty it.before it.sync)).1)
+    from_flushed now (flushed before sync d is _ flush _ _ _ _) it _ =
+        let same_call =
+          (last_two before (it.before ++ [ it.sync ]) sync it.close (sym is ∙ it.are_all)).1 in
+        let wrong : is_named "fsync" "fsync" ≡ is_named "fsync" "close" =
+          ap (λ (r : SystemRequest). is_named "fsync" r.name)
+            (sym flush.0 ∙ (λ i. (same_call i).request) ∙ sym it.is_close) in
+        absurd (cc only wrong)
+    from_flushed now (closed is _ three holds ready) it _ = (three, is, holds, ready it)
+    from_flushed now (renamed _ two _ _ _) it e = absurd (second_isnt_empty two e)
+    from_flushed now (in_folder _ _ two _ _ _ _) it e = absurd (second_isnt_empty two e)
+    from_flushed now (ended _ two _ _ _ _) it e = absurd (second_isnt_empty two e)
+
+    from_renamed : {h1 h2 h3 : List Exchange} (now : System)
+        → At h1 h2 h3 now
+        → IsRenamed h2
+        → h3 ≡ []
+        → IsOver h1 × (stage_in 2 h2 ≡ over) × Renamed now.disk × Either now.disk
+    from_renamed now (fresh _ is _ _) it _ = absurd (cc only (is, it.are_all))
+    from_renamed now (writing _ _ _ is _ _) it _ = absurd (cc only (is, it.are_all))
+    from_renamed now (flushed _ _ _ _ _ _ is _ _ _) it _ = absurd (cc only (is, it.are_all))
+    from_renamed now (closed _ is _ _ _) it _ = absurd (cc only (is, it.are_all))
+    from_renamed now (renamed one two _ new either) it _ = (one, two, new it, either)
+    from_renamed now (in_folder _ _ _ is _ _ _) it e = absurd (cc only (is.are_all, e))
+    from_renamed now (ended _ _ is _ _ _) it e = absurd (is e)
+
+    from_folder : {h1 h2 h3 : List Exchange} (now : System) (d : ℕ)
+        → At h1 h2 h3 now
+        → IsOpened (IsOpen here) h3 d
+        → IsOver h1
+          × (stage_in 2 h2 ≡ over)
+          × (now.handles d ≡ some (Handle.to_folder folder))
+          × Renamed now.disk
+    from_folder now d (fresh _ _ is _) it = absurd (cc only (is, it.are_all))
+    from_folder now d (writing _ _ _ _ is _) it = absurd (cc only (is, it.are_all))
+    from_folder now d (flushed _ _ _ _ _ _ _ is _ _) it = absurd (cc only (is, it.are_all))
+    from_folder now d (closed _ _ is _ _) it = absurd (cc only (is, it.are_all))
+    from_folder now d (renamed _ _ is _ _) it = absurd (cc only (is, it.are_all))
+    from_folder {h3} now d (in_folder d' one two is handle new _) it =
+        let same_d =
+          same_answer {calls = h3} is.opening [] d' is.are_all is.gave it.opening [] it.are_all
+            it.gave in
+        (one, two, subst (λ m. now.handles m ≡ some (Handle.to_folder folder)) same_d handle, new)
+    from_folder now d (ended _ _ _ is _ _) it = absurd (is d it)
+
+    -- ---- What each call does
+
+    unflushed : {calls : List Exchange} (it : IsFlushed calls) {d : ℕ} {bytes : Bytes}
+        → ¬ IsWrite d bytes it.sync
+    unflushed it = named_else "fsync" it.sync [ it.syncing ] [] (sym it.is_sync.0) refl
+
+    abbrev Creating : (now : System) (descriptor : ℕ) → Answer
+    Creating now descriptor = ([ create folder partial ],
+        with_handle now.handles descriptor
+          (some (Handle.to_file (created now.disk folder partial) 0 false)))
+
+    create_opens : (now : System) (descriptor : ℕ)
+        → open_in paths now 0x80341 descriptor folder partial ≡ some (Creating now descriptor)
+    create_opens now descriptor = go (file_at now.disk folder partial) refl
+      where
+        go : (found : Option ℕ)
+            → file_at now.disk folder partial ≡ found
+            → open_in paths now 0x80341 descriptor folder partial ≡ some (Creating now descriptor)
+        go none e = rw e refl
+        go (some n) e = rw e refl
+
+    creating : {h1 h2 h3 : List Exchange} (now : System) (call : Exchange)
+        → At h1 h2 h3 now
+        → IsCreate draft call
+        → h1 ≡ []
+        → After now call (At (h1 ++ [ call ]) h2 h3)
+    creating {h1} {h2} {h3} now call at is e = go call.result refl
+      where
+        found : (h2 ≡ []) × (h3 ≡ []) × Old now.disk
+        found = from_fresh now at e
+
+        one : h1 ++ [ call ] ≡ [ call ]
+        one = ap (λ h. h ++ [ call ]) e
+
+        go : (result : ℤ) → call.result ≡ result → After now call (At (h1 ++ [ call ]) h2 h3)
+        go (pos d) gave =
+            does now call (At (h1 ++ [ call ]) h2 h3) (Creating now d)
+              (as_known now call _ (pos d) is gave
+                ∙ rw (places.draft_is_no_folder, places.draft_is) (create_opens now d))
+              (writing d contents
+                (record {
+                  opening = call;
+                  writes = [];
+                  are_all = one;
+                  is = is;
+                  gave = gave;
+                  each = tt;
+                  is_left = refl;
+                })
+                found.0 found.1
+                (record {
+                  n = created now.disk folder partial;
+                  at = 0;
+                  so_far = [];
+                  whole = refl;
+                  handle = rw (eqb_itself d) refl;
+                  is_at = refl;
+                  partly =
+                      after_create name partial places.apart places.apart_too folder now.disk
+                        found.2;
+                }))
+        go (negsuc n) gave =
+            -- The file may be there all the same, so the model doesn't say what this call did.
+            says_nothing now call (At (h1 ++ [ call ]) h2 h3)
+              (as_known now call _ (negsuc n) is gave ∙ either_way (eqb (suc n) 5))
+
+    write_more : {h1 h2 h3 : List Exchange} (now : System) (call : Exchange) (d : ℕ) (left : Bytes)
+        → At h1 h2 h3 now
+        → IsWrite d left call
+        → IsWriting h1 d left
+        → After now call (At (h1 ++ [ call ]) h2 h3)
+    write_more {h1} {h2} {h3} now call d left at is so = go call.result refl
+      where
+        found : (h2 ≡ []) × (h3 ≡ []) × Half now d left
+        found = from_writing now d left at so
+
+        half : Half now d left
+        half = found.2
+
+        go : (result : ℤ) → call.result ≡ result → After now call (At (h1 ++ [ call ]) h2 h3)
+        go (pos k) gave =
+            let taken : count_of call ≡ k = ap (λ r. count_of (record call { result = r })) gave in
+            let fits : k ≤ length left = omega only (taken, is.at_most) in
+            let more =
+              one_more_write d contents so.writes call k so.each
+                (subst (λ l. IsWrite d l call) (sym so.is_left) is) gave in
+            does now call (At (h1 ++ [ call ]) h2 h3) ([ write half.n half.at (take k left) ],
+                with_handle now.handles d (some (Handle.to_file half.n (half.at + k) false)))
+              (as_known now call _ (pos k) is.request gave ∙ rw half.handle refl)
+              (writing d (drop k left)
+                (record {
+                  opening = so.opening;
+                  writes = so.writes ++ [ call ];
+                  are_all = ap (λ h. h ++ [ call ]) so.are_all;
+                  is = so.is;
+                  gave = so.gave;
+                  each = more.0;
+                  is_left = more.1 ∙ ap₂ drop taken so.is_left;
+                })
+                found.0 found.1
+                (record {
+                  n = half.n;
+                  at = half.at + k;
+                  so_far = half.so_far ++ take k left;
+                  whole =
+                      append_assoc half.so_far (take k left) (drop k left)
+                      ∙ ap (λ l. half.so_far ++ l) (take-append-drop k left)
+                      ∙ half.whole;
+                  handle = rw (eqb_itself d) refl;
+                  is_at = omega only (half.is_at, length-append half.so_far (take k left),
+                      length-take_of_le k left fits);
+                  partly =
+                      after_write name partial places.apart places.apart_too folder now.disk half.n
+                        half.so_far half.at (take k left) half.is_at half.partly;
+                }))
+        go (negsuc n) gave =
+            says_nothing now call (At (h1 ++ [ call ]) h2 h3)
+              (as_known now call _ (negsuc n) is.request gave ∙ either_way (eqb (suc n) 5))
+
+    syncing : {h1 h2 h3 : List Exchange} (now : System) (call : Exchange) (d : ℕ)
+        → At h1 h2 h3 now
+        → IsSync d call
+        → IsWriting h1 d []
+        → After now call (At (h1 ++ [ call ]) h2 h3)
+    syncing {h1} {h2} {h3} now call d at is done = go call.result refl
+      where
+        found : (h2 ≡ []) × (h3 ≡ []) × Half now d []
+        found = from_writing now d [] at done
+
+        half : Half now d []
+        half = found.2
+
+        go : (result : ℤ) → call.result ≡ result → After now call (At (h1 ++ [ call ]) h2 h3)
+        go (pos code) gave =
+            let all : half.so_far ≡ contents = sym (append-nil half.so_far) ∙ half.whole in
+            let after =
+              after_sync name partial places.apart places.apart_too folder now.disk half.n contents
+                (subst (λ bytes. Partly half.n bytes now.disk) all half.partly) in
+            does now call (At (h1 ++ [ call ]) h2 h3) ([ sync_file half.n ], now.handles)
+              (as_known now call _ (pos code) (sym is.0) gave ∙ rw half.handle refl)
+              (flushed h1 call d refl (writing_isnt_empty done) is found.0 found.1 after.0
+                (record { n = half.n; named = after.1; there = after.2 }))
+        go (negsuc n) gave =
+            says_nothing now call (At (h1 ++ [ call ]) h2 h3)
+              (as_known now call _ (negsuc n) (sym is.0) gave ∙ either_way (eqb (suc n) 5))
+
+    over_by_rename : (call : Exchange) → IsRename draft target call → stage_in 2 [ call ] ≡ over
+    over_by_rename call is i = stage_in 2 [ record call { request = sym is i } ]
+
+    renaming : {h1 h2 h3 : List Exchange} (now : System) (call : Exchange)
+        → At h1 h2 h3 now
+        → IsRename draft target call
+        → IsFlushed h1
+        → h2 ≡ []
+        → After now call (At h1 (h2 ++ [ call ]) h3)
+    renaming {h1} {h2} {h3} now call at is done e = go call.result refl
+      where
+        found : (h3 ≡ []) × IsOver h1 × Old now.disk × Ready now.disk
+        found = from_flushed now at done e
+
+        one : h2 ++ [ call ] ≡ [ call ]
+        one = ap (λ h. h ++ [ call ]) e
+
+        is_over : stage_in 2 (h2 ++ [ call ]) ≡ over
+        is_over = ap (stage_in 2) one ∙ over_by_rename call is
+
+        go : (result : ℤ) → call.result ≡ result → After now call (At h1 (h2 ++ [ call ]) h3)
+        go (pos code) gave =
+            let ready = found.3 in
+            does now call (At h1 (h2 ++ [ call ]) h3) ([ rename folder partial name ], now.handles)
+              (as_known now call _ (pos code) is gave
+                ∙ rw (places.draft_is_no_folder, places.draft_is, places.target_is, eqb_itself folder)
+                    refl)
+              (renamed found.1 is_over found.0
+                (λ _.
+                  new_after_the_folder name partial places.apart places.apart_too folder now.disk
+                    ready.n contents found.2 ready.named ready.there)
+                (old_or_new_after_the_rename name partial places.apart places.apart_too folder
+                  now.disk ready.n contents found.2 ready.named ready.there))
+        go (negsuc n) gave =
+            fails_then now call (At h1 (h2 ++ [ call ]) h3) (eqb (suc n) 5)
+              (as_known now call _ (negsuc n) is gave)
+              (renamed found.1 is_over found.0
+                (λ it.
+                  let same_result : call.result ≡ it.rename.result =
+                    ap answer_of_first (sym one ∙ it.are_all) in
+                  absurd (cc only (gave, same_result, it.renamed)))
+                (old_is_either now.disk found.2))
+
+    opening_folder : {h1 h2 h3 : List Exchange} (now : System) (call : Exchange)
+        → At h1 h2 h3 now
+        → IsOpen here call
+        → IsRenamed h2
+        → h3 ≡ []
+        → After now call (At h1 h2 (h3 ++ [ call ]))
+    opening_folder {h1} {h2} {h3} now call at is done e = go call.result refl
+      where
+        found : IsOver h1 × (stage_in 2 h2 ≡ over) × Renamed now.disk × Either now.disk
+        found = from_renamed now at done e
+
+        one : h3 ++ [ call ] ≡ [ call ]
+        one = ap (λ h. h ++ [ call ]) e
+
+        go : (result : ℤ) → call.result ≡ result → After now call (At h1 h2 (h3 ++ [ call ]))
+        go (pos d) gave =
+            does now call (At h1 h2 (h3 ++ [ call ]))
+              ([], with_handle now.handles d (some (Handle.to_folder folder)))
+              (as_known now call _ (pos d) is gave ∙ rw places.here_is refl)
+              (in_folder d found.0 found.1
+                (record { opening = call; are_all = one; is = is; gave = gave })
+                (rw (eqb_itself d) refl) found.2 found.3)
+        go (negsuc n) gave =
+            fails_then now call (At h1 h2 (h3 ++ [ call ])) (eqb (suc n) 5)
+              (as_known now call _ (negsuc n) is gave)
+              (ended found.0 found.1 (λ none. absurd (cc only (one, none)))
+                (λ d it.
+                  let same_result : call.result ≡ it.opening.result =
+                    ap answer_of_first (sym one ∙ it.are_all) in
+                  absurd (cc only (gave, same_result, it.gave)))
+                (λ it. absurd (cc only (one, it.are_all))) found.3)
+
+    syncing_folder : {h1 h2 h3 : List Exchange} (now : System) (call : Exchange) (d : ℕ)
+        → At h1 h2 h3 now
+        → IsSync d call
+        → IsOpened (IsOpen here) h3 d
+        → After now call (At h1 h2 (h3 ++ [ call ]))
+    syncing_folder {h1} {h2} {h3} now call d at is first = go call.result refl
+      where
+        found :
+            IsOver h1
+            × (stage_in 2 h2 ≡ over)
+            × (now.handles d ≡ some (Handle.to_folder folder))
+            × Renamed now.disk
+        found = from_folder now d at first
+
+        two : h3 ++ [ call ] ≡ [ first.opening, call ]
+        two = ap (λ h. h ++ [ call ]) first.are_all
+
+        go : (result : ℤ) → call.result ≡ result → After now call (At h1 h2 (h3 ++ [ call ]))
+        go (pos code) gave =
+            does now call (At h1 h2 (h3 ++ [ call ])) ([ sync_folder folder ], now.handles)
+              (as_known now call _ (pos code) (sym is.0) gave ∙ rw found.2 refl)
+              (ended found.0 found.1 (λ none. absurd (cc only (two, none)))
+                (λ d it. absurd (cc only (two, it.are_all))) (λ _. found.3)
+                (new_is_either _ found.3))
+        go (negsuc n) gave =
+            says_nothing now call (At h1 h2 (h3 ++ [ call ]))
+              (as_known now call _ (negsuc n) (sym is.0) gave ∙ either_way (eqb (suc n) 5))
+
+    -- ---- A close
+
+    closes_it : (k : ℕ) (calls : List Exchange) (call : Exchange) (d : ℕ)
+        → stage_in k calls ≡ open_as d
+        → IsClose d call
+        → stage_in k (calls ++ [ call ]) ≡ over
+    closes_it k calls call d is is_close =
+        stage_after {0} _ calls [ call ]
+        ∙ ap (λ stage. stage_from stage [ call ]) is
+        ∙ (λ i. stage_from (open_as d) [ record call { request = sym is_close i } ])
+        ∙ rw (eqb_itself d) refl
+
+    close_does : (now : System) (call : Exchange) (d : ℕ)
+        → IsClose d call
+        → effect paths now call ≡ some ([], with_handle now.handles d none)
+    close_does now call d is = as_known now call _ call.result is refl
+
+    longer : (calls : List Exchange) (call : Exchange) (n : ℕ)
+        → length (calls ++ [ call ]) ≡ suc n
+        → length calls ≡ n
+    longer calls call n e = omega only (e, length-append calls [ call ])
+
+    nothing_yet : {h1 : List Exchange} {d : ℕ} → stage_in 1 h1 ≡ open_as d → ¬ (h1 ≡ [])
+    nothing_yet {h1} stage e =
+        let none_yet : stage_in 1 h1 ≡ unopened = ap (stage_in 1) e in
+        absurd (cc only (none_yet, stage))
+
+    now_over : (h1 : List Exchange) (call : Exchange) (d : ℕ)
+        → stage_in 1 h1 ≡ open_as d
+        → IsClose d call
+        → IsOver (h1 ++ [ call ])
+    now_over h1 call d is is_close = record {
+      stage = closes_it 1 h1 call d is is_close;
+      not_writing = λ e left it.
+          named_else "close" call [ d ] [] is_close refl
+            (wrote_last it h1 call refl (nothing_yet is)).1;
+    }
+
+    closing_first : {h1 h2 h3 : List Exchange} (now : System) (call : Exchange) (d : ℕ)
+        → At h1 h2 h3 now
+        → IsClose d call
+        → stage_in 1 h1 ≡ open_as d
+        → After now call (At (h1 ++ [ call ]) h2 h3)
+    closing_first {h1} {h2} {h3} now call d at is stage =
+        does now call (At (h1 ++ [ call ]) h2 h3) ([], with_handle now.handles d none)
+          (close_does now call d is) (go at)
+      where
+        after : System
+        after = next now ([], with_handle now.handles d none)
+
+        never : {calls : List Exchange} → IsOver calls → stage_in 1 calls ≡ open_as d → ⊥
+        never it stage = cc only (it.stage, stage)
+
+        go : At h1 h2 h3 now → At (h1 ++ [ call ]) h2 h3 after
+        go (fresh e _ _ _) = absurd (nothing_yet stage e)
+        go (writing e left so two three half) =
+            closed (now_over h1 call d stage is) two three half.partly.holds λ it.
+              let ends = (last_two h1 (it.before ++ [ it.sync ]) call it.close it.are_all).0 in
+              absurd (unflushed it (wrote_last so it.before it.sync ends (before_isnt_empty it)).1)
+        go (flushed before sync e is' had flush two three holds ready) =
+            closed (now_over h1 call d stage is) two three holds λ _. ready
+        go (closed it _ _ _ _) = absurd (never it stage)
+        go (renamed it _ _ _ _) = absurd (never it stage)
+        go (in_folder _ it _ _ _ _ _) = absurd (never it stage)
+        go (ended it _ _ _ _ _) = absurd (never it stage)
+
+    closing_second : {h1 h2 h3 : List Exchange} (now : System) (d : ℕ)
+        → At h1 h2 h3 now
+        → stage_in 2 h2 ≡ open_as d
+        → ⊥
+    closing_second {h1} {h2} {h3} now d at stage = go at
+      where
+        unopened_yet : h2 ≡ [] → ⊥
+        unopened_yet e =
+            let none_yet : stage_in 2 h2 ≡ unopened = ap (stage_in 2) e in cc only (none_yet, stage)
+
+        go : At h1 h2 h3 now → ⊥
+        go (fresh _ e _ _) = unopened_yet e
+        go (writing _ _ _ e _ _) = unopened_yet e
+        go (flushed _ _ _ _ _ _ e _ _ _) = unopened_yet e
+        go (closed _ e _ _ _) = unopened_yet e
+        go (renamed _ it _ _ _) = cc only (it, stage)
+        go (in_folder _ _ it _ _ _ _) = cc only (it, stage)
+        go (ended _ it _ _ _ _) = cc only (it, stage)
+
+    -- A close is no flush.
+    synced_before : (calls : List Exchange) (call : Exchange) (d : ℕ)
+        → ¬ (calls ≡ [])
+        → IsClose d call
+        → IsSynced (calls ++ [ call ])
+        → IsSynced calls
+    synced_before [] call d had is it = absurd (had refl)
+    synced_before [ x ] call d had is it =
+        let same_call : call ≡ it.sync = cc only it.are_all in
+        let wrong : is_named "fsync" "close" ≡ is_named "fsync" "fsync" =
+          ap (λ (r : SystemRequest). is_named "fsync" r.name)
+            (is ∙ (λ i. (same_call i).request) ∙ it.is.0) in
+        absurd (cc only wrong)
+    synced_before (x ∷ y ∷ rest) call d had is it = record {
+      opening = x;
+      sync = y;
+      rest = rest;
+      are_all = refl;
+      descriptor = it.descriptor;
+      is =
+          subst (IsSync it.descriptor) (sym let second : y ≡ it.sync = cc only it.are_all in second)
+            it.is;
+      code = it.code;
+      synced =
+          (λ i. (let second : y ≡ it.sync = cc only it.are_all in second i).result) ∙ it.synced;
+    }
+
+    closing_third : {h1 h2 h3 : List Exchange} (now : System) (call : Exchange) (d : ℕ)
+        → At h1 h2 h3 now
+        → IsClose d call
+        → stage_in 3 h3 ≡ open_as d
+        → After now call (At h1 h2 (h3 ++ [ call ]))
+    closing_third {h1} {h2} {h3} now call d at is stage =
+        does now call (At h1 h2 (h3 ++ [ call ])) ([], with_handle now.handles d none)
+          (close_does now call d is) (go at)
+      where
+        after : System
+        after = next now ([], with_handle now.handles d none)
+
+        had : ¬ (h3 ≡ [])
+        had e =
+            let none_yet : stage_in 3 h3 ≡ unopened = ap (stage_in 3) e in cc only (none_yet, stage)
+
+        counted : (calls : List Exchange) → length calls ≡ 0 → calls ≡ []
+        counted [] _ = refl
+        counted (_ ∷ _) e = absurd (omega only e)
+
+        finishes :
+            IsOver h1
+            → stage_in 2 h2 ≡ over
+            → (IsSynced h3 → New now.disk)
+            → Either now.disk
+            → At h1 h2 (h3 ++ [ call ]) after
+        finishes one two new either =
+            ended one two (λ e. omega only (ap length e, length-append h3 [ call ]))
+              (λ e it. had (counted h3 (longer h3 call 0 (ap length it.are_all))))
+              (λ it. new (synced_before h3 call d had is it)) either
+
+        go : At h1 h2 h3 now → At h1 h2 (h3 ++ [ call ]) after
+        go (fresh _ _ e _) = absurd (had e)
+        go (writing _ _ _ _ e _) = absurd (had e)
+        go (flushed _ _ _ _ _ _ _ e _ _) = absurd (had e)
+        go (closed _ _ e _ _) = absurd (had e)
+        go (renamed _ _ e _ _) = absurd (had e)
+        go (in_folder _ one two first _ _ it) =
+            finishes one two (λ s. absurd (cc only (s.are_all, first.are_all))) it
+        go (ended one two _ _ new it) = finishes one two new it
+
+    from_synced :
+        {h1 h2 h3 : List Exchange} (now : System) → At h1 h2 h3 now → IsSynced h3 → New now.disk
+    from_synced now (fresh _ _ e _) it = absurd (cc only (e, it.are_all))
+    from_synced now (writing _ _ _ _ e _) it = absurd (cc only (e, it.are_all))
+    from_synced now (flushed _ _ _ _ _ _ _ e _ _) it = absurd (cc only (e, it.are_all))
+    from_synced now (closed _ _ e _ _) it = absurd (cc only (e, it.are_all))
+    from_synced now (renamed _ _ e _ _) it = absurd (cc only (e, it.are_all))
+    from_synced now (in_folder _ _ _ first _ _ _) it = absurd (cc only (first.are_all, it.are_all))
+    from_synced now (ended _ _ _ _ new _) it = new it
+
+    -- ---- All the calls
+
+    counts : (earlier : Log) (session : ℕ) (call : Exchange)
+        → is_start call ≡ false
+        → all_calls (then_call earlier session call) ≡ all_calls earlier ++ [ call ]
+    counts earlier session call is =
+        rw is (go (eqb session 0) (not (eqb (length (history session earlier)) 0)))
+      where
+        go : (a b : Bool)
+            → cond ((a || true) || b) (all_calls earlier ++ [ call ]) (all_calls earlier)
+              ≡ all_calls earlier ++ [ call ]
+        go true _ = refl
+        go false _ = refl
+
+    abbrev Others : Log → Type 0
+    Others log = (history 0 log ≡ []) × ((k : ℕ) → history (suc (suc (suc (suc k)))) log ≡ [])
+
+    abbrev Reached : System → Log → Type 0
+    Reached start log =
+        (asked : Asked)
+        → ask paths start (all_calls log) ≡ some asked
+        → At (history 1 log) (history 2 log) (history 3 log) asked.after
+
+    step : (start : System) (earlier : Log) (session : ℕ) (call : Exchange)
+        → is_start call ≡ false
+        → (Then : System → Type 0)
+        → ((before : Asked)
+            → ask paths start (all_calls earlier) ≡ some before
+            → After before.after call Then)
+        → (asked : Asked)
+        → ask paths start (all_calls (then_call earlier session call)) ≡ some asked
+        → Then asked.after
+    step start earlier session call is Then each asked e =
+        let found =
+          last_call start (all_calls earlier) call asked
+            (ap (ask paths start) (sym (counts earlier session call is)) ∙ e) in
+        subst Then found.4 (each found.0 found.2 found.1 found.3)
+
+    named : (call : Exchange) (request : SystemRequest)
+        → request ≡ call.request
+        → is_start (record call { request = request }) ≡ is_start call
+    named call request is i = is_start (record call { request = is i })
+
+    others_first :
+        (earlier : Log) (call : Exchange) → Others earlier → Others (then_call earlier 1 call)
+    others_first earlier call it = (it.0,
+        λ k.
+          rw ((eqb-eq-false_iff (suc (suc (suc (suc k)))) 1).1 λ e. absurd (omega only e)) (it.1 k))
+
+    others_second :
+        (earlier : Log) (call : Exchange) → Others earlier → Others (then_call earlier 2 call)
+    others_second earlier call it = (it.0,
+        λ k.
+          rw ((eqb-eq-false_iff (suc (suc (suc (suc k)))) 2).1 λ e. absurd (omega only e)) (it.1 k))
+
+    others_third :
+        (earlier : Log) (call : Exchange) → Others earlier → Others (then_call earlier 3 call)
+    others_third earlier call it = (it.0,
+        λ k.
+          rw ((eqb-eq-false_iff (suc (suc (suc (suc k)))) 3).1 λ e. absurd (omega only e)) (it.1 k))
+
+    reached : (start : System)
+        → Old start.disk
+        → (log : Log) → AllExpected log
+        → Others log × Reached start log
+    reached start holds no_calls _ = ((refl, λ _. refl),
+        λ asked e.
+          fresh refl refl refl
+            (subst (λ (it : Asked). Old it.after.disk) (some-injective _ _ e) holds))
+    reached start holds (then_call earlier session call) (kept, it) =
+        let before = reached start holds earlier kept in last session it before.0 before.1
+      where
+        last : (session : ℕ)
+            → IsExpected earlier call session
+            → Others earlier
+            → Reached start earlier
+            → Others (then_call earlier session call)
+              × Reached start (then_call earlier session call)
+        last _ (creates is e) others at = (others_first earlier call others,
+            step start earlier 1 call (sym (named call _ is)) _
+              λ was asks. creating was.after call (at was asks) is e)
+        last _ (writes d left is so) others at = (others_first earlier call others,
+            step start earlier 1 call (sym (named call _ is.request)) _
+              λ was asks. write_more was.after call d left (at was asks) is so)
+        last _ (syncs d is done) others at = (others_first earlier call others,
+            step start earlier 1 call (sym (named call _ (sym is.0))) _
+              λ was asks. syncing was.after call d (at was asks) is done)
+        last _ (renames is done e) others at = (others_second earlier call others,
+            step start earlier 2 call (sym (named call _ is)) _
+              λ was asks. renaming was.after call (at was asks) is done e)
+        last _ (opens is done e) others at = (others_third earlier call others,
+            step start earlier 3 call (sym (named call _ is)) _
+              λ was asks. opening_folder was.after call (at was asks) is done e)
+        last _ (syncs_folder d is first) others at = (others_third earlier call others,
+            step start earlier 3 call (sym (named call _ (sym is.0))) _
+              λ was asks. syncing_folder was.after call d (at was asks) is first)
+        last zero (closes _ d is stage) others at =
+            let none_yet : stage_in 0 (history 0 earlier) ≡ standard = ap (stage_in 0) others.0 in
+            absurd (cc only (none_yet, stage))
+        last (suc zero) (closes _ d is stage) others at = (others_first earlier call others,
+            step start earlier 1 call (sym (named call _ is)) _
+              λ was asks. closing_first was.after call d (at was asks) is stage)
+        last (suc (suc zero)) (closes _ d is stage) others at = (others_second earlier call others,
+            step start earlier 2 call (sym (named call _ is)) _
+              λ was asks. absurd (closing_second was.after d (at was asks) stage))
+        last (suc (suc (suc zero))) (closes _ d is stage) others at =
+            (others_third earlier call others,
+              step start earlier 3 call (sym (named call _ is)) _
+                λ was asks. closing_third was.after call d (at was asks) is stage)
+        last (suc (suc (suc (suc k)))) (closes _ d is stage) others at =
+            let none_yet : stage_in (suc (suc (suc (suc k))))
+                  (history (suc (suc (suc (suc k)))) earlier)
+                ≡ unopened =
+              ap (stage_in (suc (suc (suc (suc k))))) (others.1 k) in
+            absurd (cc only (none_yet, stage))
+
+-- Whatever the three paths mean, and whatever the disk held.
+pub power_safe : (log : Log) → AllExpected log → IfPlaced (IsPowerSafe log)
+power_safe log kept paths folder name partial places old start asked holds asks =
+    is_safe paths folder name partial old places asked.after
+      ((reached paths folder name partial old places start holds log kept).1 asked asks)
+
+-- Once the folder is flushed, the new bytes stay.
+pub durable : (log : Log) → AllExpected log → IsSynced (history 3 log) → IfPlaced (IsDurable log)
+durable log kept synced paths folder name partial places old start asked holds asks =
+    holds_after_a_crash name partial places.apart places.apart_too folder asked.after.disk (
+      from_synced paths folder name partial old places asked.after
+        ((reached paths folder name partial old places start holds log kept).1 asked asks) synced)

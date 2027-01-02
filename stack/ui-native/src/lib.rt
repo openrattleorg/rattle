@@ -6,6 +6,8 @@
 use ui::diff::Path;
 use ui::element::{Element, Node};
 
+mod flex;
+mod grid;
 mod selectors;
 mod sheet;
 mod style;
@@ -268,17 +270,29 @@ fn css_pixels(number: &str) -> Option<Px> {
 fn unsupported_markup(root: &Element) -> Option<(Path, &str)> {
     let Element::Node(root) = root else { return None; };
     if !style::supported_tag(root.tag()) { return Some((Vec::new(), root.tag())); }
-    let mut stack = vec![(root.children().iter().enumerate(), root.tag() == "a")];
+    let tag = root.tag();
+    let mut stack = vec![(root.children().iter().enumerate(), tag == "a", (tag == "p").then_some(0),
+                          style::heading(tag).is_some(), tag == "li")];
     let mut path = Vec::new();
-    while let Some((children, inside_anchor)) = stack.last_mut() {
+    while let Some((children, inside_anchor, paragraph, inside_heading, inside_item)) = stack.last_mut() {
         match children.next() {
             Some((slot, Element::Node(node))) => {
                 path.push(slot);
                 let anchor = node.tag() == "a";
                 if anchor && *inside_anchor { return Some((path, "a inside a")); }
                 if !style::supported_tag(node.tag()) { return Some((path, node.tag())); }
+                let tag = node.tag();
+                if let Some(depth) = *paragraph {
+                    if style::default_block(tag) { return Some((path[..depth].to_vec(), "p")); }
+                }
+                let heading = style::heading(tag).is_some();
+                if heading && *inside_heading { return Some((path, "heading inside heading")); }
+                if tag == "li" && *inside_item { return Some((path, "li inside li without a nested list")); }
                 let inside_anchor = anchor || *inside_anchor;
-                stack.push((node.children().iter().enumerate(), inside_anchor));
+                let paragraph = if tag == "p" { Some(path.len()) } else { *paragraph };
+                let inside_heading = heading || *inside_heading;
+                let inside_item = tag == "li" || (*inside_item && !style::list(tag));
+                stack.push((node.children().iter().enumerate(), inside_anchor, paragraph, inside_heading, inside_item));
             }
             Some(_) => {}
             None => { stack.pop(); path.pop(); }
@@ -287,34 +301,29 @@ fn unsupported_markup(root: &Element) -> Option<(Path, &str)> {
     None
 }
 
-/// Tracks a block while its children are being laid out.
-struct Frame<'a> {
-    node: &'a Node,
-    id: BoxId,
-    next: usize,
-    children_height: i64,
-    height: Option<Px>,
-    padding_height: i64,
+/// Holds a visible node's computed style, children and intrinsic sizes.
+struct Prepared<'a> {
     style: Style<'a>,
+    /// Whether a flex or grid container places the box.
+    arranged: bool,
+    children: Vec<(usize, usize)>,
+    /// The min-content and max-content sizes coincide for the textless boxes we can measure.
+    intrinsic: [Option<i64>; 2],
+}
+
+/// Tracks which children of a visible node still need styles.
+struct Walk<'a> {
+    node: &'a Node,
+    index: usize,
+    next: usize,
     first: usize,
     last: usize,
 }
 
-/// The enclosing box's data and its child's input position.
-#[derive(Clone, Copy)]
-struct Parent<'a> {
-    id: BoxId,
-    slot: usize,
-    style: Style<'a>,
-    height: Option<Px>,
-    first: bool,
-    last: bool,
-}
-
-impl<'a> Frame<'a> {
-    /// Starts a visible box and leaves its height open until its children are placed.
-    fn open(element: &'a Element, area: Rect, parent: Option<Parent<'a>>, path: &[usize],
-            found: &mut Layout<'a>, cascade: &mut Cascade<'a>, refused: &mut Refused) -> Option<Self> {
+impl<'a> Walk<'a> {
+    /// Resolves a node's style and records it if it generates a box.
+    fn open(element: &'a Element, parent: Option<(usize, usize, bool, bool)>, path: &[usize],
+            tree: &mut Vec<Prepared<'a>>, cascade: &mut Cascade<'a>, refused: &mut Refused) -> Option<Self> {
         let node = match element {
             Element::Node(node) => node,
             Element::Text(text) => {
@@ -324,56 +333,210 @@ impl<'a> Frame<'a> {
                 return None;
             }
         };
-        let visit = Visit { node, first: parent.map_or(true, |p| p.first), last: parent.map_or(true, |p| p.last) };
-        let style = Style::read(visit, path, parent.map(|p| p.style), cascade, refused)?;
-        let mut padding = [0; 4];
-        for (index, length) in style.padding.iter().enumerate() {
-            let Some(px) = length.used(area.width) else {
-                refused.add(Kind::Geometry, Some(path), "padding", "exceeds the layout range");
-                return None;
-            };
-            padding[index] = px.units() as i64;
+        let visit = Visit { node, first: parent.map_or(true, |p| p.2), last: parent.map_or(true, |p| p.3) };
+        let inherited = parent.map(|p| tree[p.0].style);
+        let arranged = inherited.is_some_and(|style| style.arranges());
+        let style = Style::read(visit, path, inherited, cascade, arranged, refused)?;
+        let index = tree.len();
+        if let Some((parent, slot, _, _)) = parent { tree[parent].children.push((slot, index)); }
+        tree.push(Prepared { style, arranged, children: Vec::new(), intrinsic: [Some(0); 2] });
+        let first = node.children().iter().position(|child| matches!(child, Element::Node(_))).unwrap_or(0);
+        let last = node.children().iter().rposition(|child| matches!(child, Element::Node(_))).unwrap_or(0);
+        cascade.ancestors.push(visit);
+        Some(Self { node, index, next: 0, first, last })
+    }
+}
+
+/// Collects computed styles in input order.
+fn collect<'a>(page: &Page<'a>, refused: &mut Refused) -> Vec<Prepared<'a>> {
+    let mut tree = Vec::new();
+    let mut path = Vec::new();
+    let mut stack = Vec::new();
+    let mut cascade = Cascade::new(&page.sheets, page.width);
+    if let Some(root) = Walk::open(page.root, None, &path, &mut tree, &mut cascade, refused) { stack.push(root); }
+    while !refused.stop() {
+        let Some(walk) = stack.last_mut() else { break; };
+        if let Some(child) = walk.node.children().get(walk.next) {
+            let slot = walk.next;
+            walk.next += 1;
+            path.push(slot);
+            let parent = (walk.index, slot, walk.first == slot, walk.last == slot);
+            if let Some(next) = Walk::open(child, Some(parent), &path, &mut tree, &mut cascade, refused) {
+                stack.push(next);
+            } else { path.pop(); }
+        } else {
+            stack.pop();
+            cascade.ancestors.pop();
+            path.pop();
         }
-        let [top, right, bottom, left] = padding;
-        let width = match style.width {
-            Some(length) => match length.used(area.width) {
-                Some(px) => px.units() as i64,
-                None => {
-                    refused.add(Kind::Geometry, Some(path), "width", "exceeds the layout range");
+    }
+    tree
+}
+
+impl Prepared<'_> {
+    /// Measures the border-box size contributed to an intrinsic box.
+    fn contribution(&self, axis: usize) -> Option<i64> {
+        use style::Length;
+        let style = self.style;
+        if style.is_empty_inline() { return Some(0); }
+        let declared = [style.width, style.height][axis];
+        let preferred = match declared {
+            Some(Length::Pixels(px)) => px.units() as i64,
+            None => self.intrinsic[axis]?,
+            _ => return None,
+        };
+        let sides = if axis == 0 { [1, 3] } else { [0, 2] };
+        let mut inset = 2 * style.border();
+        for side in sides {
+            let Length::Pixels(px) = style.padding[side] else { return None; };
+            inset += px.units() as i64;
+        }
+        let [min, max] = style.flex.intrinsic_bounds(axis)?;
+        Some(preferred.clamp(min, max) + inset)
+    }
+
+    /// Measures the margins of a child that contributes to an intrinsic size.
+    fn contribution_margins(&self, sides: [usize; 2], parent_is_item: bool) -> Option<[i64; 2]> {
+        if !parent_is_item && self.style.has_margins() { return None; }
+        self.style.intrinsic_margins(sides)
+    }
+}
+
+/// Measures textless intrinsic sizes from leaves to root.
+fn measure(tree: &mut [Prepared<'_>]) {
+    for index in (0..tree.len()).rev() {
+        let mut size = [Some(0i64); 2];
+        let style = tree[index].style;
+        if style.arranges() && tree[index].children.is_empty() {
+            // The written tracks of a grid take room without items too.
+            for axis in 0..2 {
+                if style.is_grid() && !style.grid.is_bare(axis) { size[axis] = None; }
+            }
+        } else if style.arranges() {
+            // A nested flex or grid container needs definite contributions from
+            // its own styles before its parent's line can use its intrinsic size.
+            size = [None; 2];
+        } else {
+            let parent_is_item = tree[index].arranged;
+            let mut trailing = 0i64;
+            for &(_, child) in &tree[index].children {
+                let child = &tree[child];
+                let width = child.contribution(0).zip(child.contribution_margins([3, 1], parent_is_item))
+                    .map(|(width, [left, right])| left + width + right);
+                size[0] = size[0].zip(width).map(|(a, b)| a.max(b));
+                let height = child.contribution(1).zip(child.contribution_margins([0, 2], parent_is_item));
+                size[1] = size[1].zip(height).map(|(stack, (height, [before, after]))| {
+                    let stack = stack + trailing.max(before) + height;
+                    trailing = after;
+                    stack
+                });
+            }
+            size[1] = size[1].map(|height| height + trailing);
+        }
+        tree[index].intrinsic = size;
+    }
+}
+
+/// Tracks a visible box while its children are laid out.
+struct Frame {
+    index: usize,
+    id: BoxId,
+    next: usize,
+    children_height: i64,
+    height: Option<Px>,
+    height_bounds: [i64; 2],
+    block_inset: [i64; 2],
+    trailing_margin: i64,
+    adjoining_margin: bool,
+    collapse_children: bool,
+    plan: Option<flex::Plan>,
+}
+
+/// Supplies a child's input position and enclosing box.
+#[derive(Clone, Copy)]
+struct Parent {
+    id: BoxId,
+    slot: usize,
+    height: Option<Px>,
+    placement: Option<flex::Placement>,
+    adjoining_margin: bool,
+}
+
+impl Frame {
+    /// Starts a visible box and resolves its flex line if present.
+    fn open<'a>(index: usize, tree: &[Prepared<'a>], area: Rect, parent: Option<Parent>, path: &[usize],
+                found: &mut Layout<'a>, refused: &mut Refused) -> Option<Self> {
+        let style = tree[index].style;
+        let placement = parent.and_then(|p| p.placement);
+        let child_height = parent.and_then(|p| p.height);
+        let adjoining_margin = parent.is_some_and(|p| p.adjoining_margin);
+        let mut measure = || -> Option<(Rect, Rect, Option<Px>, [i64; 2], [i64; 2])> {
+            if style.is_empty_inline() {
+                let rect = Rect { width: Px(0), height: Px(0), ..area };
+                return Some((rect, rect, Some(Px(0)), [0, 0], [0, 0]));
+            }
+            let border = style.border();
+            let within = placement.map_or(area.width, |item| item.within);
+            let [top, right, bottom, left] = style.padding_at(within)?.map(|side| side + border);
+            let [_, end, _, start] = style.margins_at(within)?;
+            let horizontal = area.width.0 as i64 - start.unwrap_or(0) - end.unwrap_or(0) - left - right;
+            let (width, height, height_bounds) = if let Some(item) = placement {
+                (item.size[0], Some(size(item.size[1])?), [0, MAX as i64])
+            } else {
+                let [min, max] = style.flex.bounds(0, Some(area.width), Some(0))?;
+                let height_bounds = style.flex.bounds(1, child_height, Some(0))?;
+                let used_width = flex::length(style.width, Some(area.width))?;
+                let width = used_width.unwrap_or(horizontal).clamp(min, max);
+                let height = match flex::length(style.height, child_height)? {
+                    Some(value) => Some(size(value.clamp(height_bounds[0], height_bounds[1]))?),
+                    None => None,
+                };
+                (width, height, height_bounds)
+            };
+            let free = (horizontal - width).max(0);
+            let offset = start.unwrap_or(if end.is_none() { free / 2 } else { free });
+            let [dx, dy] = placement.map_or([offset, 0], |item| item.pos);
+            let border_x = size(area.x.0 as i64 + dx)?;
+            let border_y = size(area.y.0 as i64 + dy)?;
+            let x = border_x.0 as i64 + left;
+            let y = border_y.0 as i64 + top;
+            let right_edge = x + width + right;
+            if size(right_edge).is_none() || size(y).is_none() {
+                refused.add(Kind::Geometry, Some(path), "edge",
+                            &format!("right={right_edge}, content-top={y} (1/64 px units)"));
+                return None;
+            }
+            let border = Rect { x: border_x, y: border_y, width: Px((left + width + right) as i32), height: Px(0) };
+            let content = Rect { x: Px(x as i32), y: Px(y as i32), width: Px(width as i32), height: Px(0) };
+            Some((border, content, height, height_bounds, [top, bottom]))
+        };
+        let Some((border, content, mut height, height_bounds, block_inset)) = measure() else {
+            if !refused.stop() {
+                refused.add(Kind::Geometry, Some(path), "size", "placement or length exceeds the layout range");
+            }
+            return None;
+        };
+        let plan = if style.arranges() {
+            let made = if style.is_grid() {
+                grid::plan(&tree[index], tree, content.width, height, height_bounds)
+            } else {
+                flex::Plan::make(&tree[index], tree, content.width, height, height_bounds)
+            };
+            match made {
+                Ok(plan) => { height = size(plan.height); Some(plan) }
+                Err((slot, message)) => {
+                    let mut at = path.to_vec();
+                    if let Some(slot) = slot { at.push(slot); }
+                    refused.add(Kind::Declaration, Some(&at), if style.is_grid() { "grid" } else { "flex" }, message);
                     return None;
                 }
-            },
-            None => (area.width.0 as i64 - left - right).max(0),
-        };
-        let height = match style.height {
-            Some(style::Length::Percent(_)) if parent.and_then(|p| p.height).is_none() => None,
-            Some(length) => {
-                let basis = parent.and_then(|p| p.height).unwrap_or_default();
-                match length.used(basis) {
-                    Some(px) => Some(px),
-                    None => {
-                        refused.add(Kind::Geometry, Some(path), "height", "exceeds the layout range");
-                        return None;
-                    }
-                }
             }
-            None => None,
-        };
-        let x = area.x.0 as i64 + left;
-        let y = area.y.0 as i64 + top;
-        let right_edge = x + width + right;
-        if size(right_edge).is_none() || size(y).is_none() {
-            refused.add(Kind::Geometry, Some(path), "edge",
-                        &format!("right={right_edge}, content-top={y} (1/64 px units)"));
-            return None;
-        }
-        let Ok(index) = u32::try_from(found.entries.len()) else {
+        } else { None };
+        let Ok(number) = u32::try_from(found.entries.len()) else {
             refused.add(Kind::Limit, Some(path), "boxes", "too many boxes");
             return None;
         };
-        let id = BoxId(index);
-        let content = Rect { x: Px(x as i32), y: Px(y as i32), width: Px(width as i32), height: Px(0) };
-        let border = Rect { width: Px((left + width + right) as i32), height: Px(0), ..area };
+        let id = BoxId(number);
         let (parent, slot) = match parent {
             Some(parent) => {
                 found.entries[parent.id.0 as usize].children.push((parent.slot, id));
@@ -382,10 +545,9 @@ impl<'a> Frame<'a> {
             None => (None, 0),
         };
         found.entries.push(Entry { parent, slot, children: Vec::new(), border, content, _paint: style.paint });
-        let first = node.children().iter().position(|child| matches!(child, Element::Node(_))).unwrap_or(0);
-        let last = node.children().iter().rposition(|child| matches!(child, Element::Node(_))).unwrap_or(0);
-        cascade.ancestors.push(visit);
-        Some(Self { node, id, next: 0, children_height: 0, height, padding_height: top + bottom, style, first, last })
+        Some(Self { index, id, next: 0, children_height: 0, height, height_bounds, block_inset,
+                    trailing_margin: 0, adjoining_margin,
+                    collapse_children: placement.is_none() && !style.arranges(), plan })
     }
 }
 
@@ -404,33 +566,69 @@ pub fn layout<'a>(page: &Page<'a>) -> Result<Layout<'a>, Refused> {
         return Err(refused);
     }
 
+    let mut tree = collect(page, &mut refused);
+    if !refused.diagnostics.is_empty() { return Err(refused); }
+    if tree.iter().any(|node: &Prepared<'_>| node.style.arranges()) { measure(&mut tree); }
     let mut found = Layout::default();
+    if tree.is_empty() { return Ok(found); }
+
     let mut path = Vec::new();
     let mut stack = Vec::new();
-    let viewport = Rect { x: Px(0), y: Px(0), width: page.width, height: page.height };
-    let mut cascade = Cascade::new(&page.sheets, page.width);
-    if let Some(frame) = Frame::open(page.root, viewport, None, &path, &mut found, &mut cascade, &mut refused) {
-        stack.push(frame);
-    }
+    let Some(root_margin) = tree[0].style.margins_at(page.width) else {
+        refused.add(Kind::Geometry, Some(&path), "margin", "margin exceeds the layout range");
+        return Err(refused);
+    };
+    let viewport = Rect { x: Px(0), y: Px(root_margin[0].unwrap_or(0) as i32), width: page.width, height: page.height };
+    if let Some(frame) = Frame::open(0, &tree, viewport, None, &path, &mut found, &mut refused) { stack.push(frame); }
     while !refused.stop() {
         let Some(frame) = stack.last_mut() else { break; };
         let entry = &mut found.entries[frame.id.0 as usize];
-        if let Some(child) = frame.node.children().get(frame.next) {
-            let slot = frame.next;
+        if let Some(&(slot, child)) = tree[frame.index].children.get(frame.next) {
+            let placement = frame.plan.as_ref().map(|plan| plan.children[frame.next]);
+            let first = frame.next == 0;
             frame.next += 1;
             path.push(slot);
-            // A completed child already checked its bottom edge.
-            let area = Rect { y: Px(entry.content.y.0 + frame.children_height as i32), ..entry.content };
-            let parent = Parent { id: frame.id, slot, style: frame.style, height: frame.height,
-                                  first: slot == frame.first, last: slot == frame.last };
-            if let Some(next) = Frame::open(child, area, Some(parent), &path, &mut found, &mut cascade, &mut refused) {
-                stack.push(next);
-            } else {
-                path.pop();
+            let mut adjoining_margin = false;
+            if placement.is_none() {
+                let Some(margins) = tree[child].style.margins_at(entry.content.width) else {
+                    refused.add(Kind::Geometry, Some(&path), "margin", "margin exceeds the layout range");
+                    break;
+                };
+                let before = margins[0].unwrap_or(0);
+                let after = margins[2].unwrap_or(0);
+                let next = tree[frame.index].children.get(frame.next);
+                let [top, bottom] = frame.block_inset;
+                if frame.collapse_children && ((first && before > 0 && top == 0)
+                    || (next.is_none() && after > 0 && bottom == 0 && frame.height.is_none() && frame.height_bounds[0] == 0)) {
+                    refused.add(Kind::Declaration, Some(&path), "margin-collapse", "margin adjoining a parent edge");
+                    break;
+                }
+                let next_margin = next.and_then(|&(_, index): &(usize, usize)| {
+                    tree[index].style.margins_at(entry.content.width)
+                }).and_then(|margins| margins[0]).unwrap_or(0);
+                adjoining_margin = frame.trailing_margin > 0 || before > 0 || after > 0 || next_margin > 0;
+                frame.children_height += frame.trailing_margin.max(before);
+                frame.trailing_margin = after;
             }
+            let Some(y) = size(entry.content.y.0 as i64 + frame.children_height) else {
+                refused.add(Kind::Geometry, Some(&path), "top", "margin places a box outside the layout range");
+                break;
+            };
+            let area = Rect { y, ..entry.content };
+            let parent = Parent { id: frame.id, slot, height: frame.height, placement, adjoining_margin };
+            if let Some(next) = Frame::open(child, &tree, area, Some(parent), &path, &mut found, &mut refused) {
+                stack.push(next);
+            } else { path.pop(); }
         } else {
-            let height = frame.height.map_or(frame.children_height, |px| px.0 as i64);
-            let border_height = height + frame.padding_height;
+            let flow = frame.children_height + frame.trailing_margin;
+            let height = frame.height.map_or(flow.clamp(frame.height_bounds[0], frame.height_bounds[1]), |px| px.0 as i64);
+            let [top, bottom] = frame.block_inset;
+            let border_height = height + top + bottom;
+            let unequal_root_margins = path.is_empty() && root_margin[0] != root_margin[2];
+            if border_height == 0 && frame.collapse_children && (frame.adjoining_margin || unequal_root_margins) {
+                refused.add(Kind::Declaration, Some(&path), "margin-collapse", "margin adjoining an empty box");
+                break;
+            }
             if size(entry.border.y.0 as i64 + border_height).is_none() {
                 refused.add(Kind::Geometry, Some(&path), "bottom", &format!("{} (1/64 px units)",
                             entry.border.y.0 as i64 + border_height));
@@ -439,9 +637,10 @@ pub fn layout<'a>(page: &Page<'a>) -> Result<Layout<'a>, Refused> {
             entry.content.height = Px(height as i32);
             entry.border.height = Px(border_height as i32);
             stack.pop();
-            cascade.ancestors.pop();
             path.pop();
-            if let Some(parent) = stack.last_mut() { parent.children_height += border_height; }
+            if let Some(parent) = stack.last_mut() {
+                if parent.plan.is_none() { parent.children_height += border_height; }
+            }
         }
     }
 

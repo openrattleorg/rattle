@@ -361,7 +361,7 @@ fn the_name_to_check_is_the_host_unless_another_is_given() {
     refused_with(result, AlertDescription::BadCertificate);
     fake.finish();
 
-    let fake = serve(only_name(), |p| drop(p.trust_login()));
+    let fake = serve(only_name(), |p| drop(p.trust_login_over_tls()));
     let mut tls = Tls::new(only_name().roots());
     tls.server_name = Some("db.example.test".to_string());
     let conn = Connection::connect(&fake.config().with_tls(tls), &options()).unwrap();
@@ -403,6 +403,52 @@ fn a_certificate_that_does_not_verify_is_refused_before_anything_is_sent() {
     let roots = old.roots();
     let fake = serve_refused(old);
     refused_with(Connection::connect(&secure(&fake, roots), &options()), AlertDescription::CertificateExpired);
+    fake.finish();
+}
+
+#[test]
+fn a_token_signs_in_over_tls_and_every_connection_gets_a_new_one() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let made = Arc::new(AtomicU32::new(0));
+    let count = made.clone();
+    let make = move || Ok(format!("token-{}", count.fetch_add(1, Ordering::SeqCst)));
+    for n in 0..2 {
+        let pki = Pki::new();
+        let roots = pki.roots();
+        let fake = serve(pki, move |p| {
+            p.startup();
+            p.send(&auth(3, &[]));
+            assert_eq!(p.msg(), (b'p', cstr(&format!("token-{n}"))));
+            p.send(&auth(0, &[]));
+            p.send(&ready(b'I'));
+            assert_eq!(p.msg().0, b'X');
+        });
+        let config = Config::new("127.0.0.1", fake.port, "alice").tls(roots).token(make.clone());
+        Connection::connect(&config, &options()).unwrap().close().unwrap();
+        fake.finish();
+    }
+    assert_eq!(made.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn no_token_is_made_for_a_server_whose_certificate_is_refused() {
+    let fake = serve_refused(Pki::new());
+    let config = Config::new("127.0.0.1", fake.port, "alice").tls(Arc::new(Roots::new())).token(|| panic!("no token was wanted"));
+    refused_with(Connection::connect(&config, &options()), AlertDescription::UnknownCa);
+    fake.finish();
+}
+
+#[test]
+fn a_password_is_not_sent_in_clear_text_inside_tls_either() {
+    let pki = Pki::new();
+    let roots = pki.roots();
+    let fake = serve(pki, |p| {
+        p.startup();
+        p.send(&auth(3, &[]));
+        assert!(p.closed());
+    });
+    let result = Connection::connect(&fake.config().password("pencil").tls(roots), &options());
+    assert!(matches!(result, Err(Error::Unsupported(_))), "{:?}", result.err());
     fake.finish();
 }
 
@@ -486,7 +532,7 @@ fn direct_negotiation_starts_the_handshake_at_once_and_needs_the_alpn_name() {
     let mut tls = Tls::new(pki.roots());
     tls.direct = true;
     let fake = serve_direct(pki, &[b"postgresql"], |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         let (sql, _) = p.query();
         assert_eq!(sql, "SELECT 1");
         p.answer(&[], &[], "SELECT 0", b'I');
@@ -509,7 +555,7 @@ fn a_connection_cut_without_close_notify_is_an_error_and_the_connection_unusable
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         p.query();
         // Gone, as an attacker would cut it: no `close_notify`.
     });
@@ -525,7 +571,7 @@ fn a_server_that_goes_quiet_inside_tls_ends_in_a_timeout() {
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         p.query();
         assert!(p.closed());
     });
@@ -543,7 +589,7 @@ fn a_dropped_tls_connection_says_terminate_and_close_notify() {
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         assert_eq!(p.msg(), (b'X', vec![]));
         // After `Terminate` the stream ends the way TLS says: the client's `close_notify`, so this is a clean end.
         let mut one = [0u8; 1];
@@ -559,6 +605,8 @@ fn the_debug_form_shows_the_tls_settings_and_no_password() {
     let text = format!("{config:?}");
     assert!(text.contains("Tls { roots: 1, server_name: None, direct: false, require_channel_binding: false }"), "{text}");
     assert!(!text.contains("pencil"));
+    let text = format!("{:?}", config.token(|| Ok("secret-token".into())));
+    assert!(text.contains("token: Some") && !text.contains("secret-token"), "{text}");
 }
 
 // ---- channel binding ----
@@ -745,7 +793,7 @@ fn cancel_over_tls(second: fn() -> Pki, request: Option<&'static str>) -> Result
         let mut first = accept(listener, &pki);
         first.handshake().unwrap();
         let mut session = Peer { stream: Box::new(first) };
-        session.trust_login();
+        session.trust_login_over_tls();
         let mut other = accept(listener, &second());
         assert_eq!(other.handshake().is_ok(), request.is_some());
         if let Some(expected) = request {
@@ -785,7 +833,7 @@ fn copy_from_stdin_over_tls_reads_what_the_server_sent_through_the_channel() {
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         let frames: Vec<(u8, Vec<u8>)> = (0..4).map(|_| p.msg()).collect();
         assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<u8>>(), b"PBEH");
         let mut out = frame(b'1', &[]);
@@ -828,7 +876,7 @@ fn copy_to_stdout_over_tls_returns_the_data() {
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         let frames: Vec<(u8, Vec<u8>)> = (0..4).map(|_| p.msg()).collect();
         assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<u8>>(), b"PBES");
         let mut out = frame(b'1', &[]);
@@ -859,7 +907,7 @@ fn a_tls_error_while_a_copy_looks_at_what_the_server_sent_is_a_tls_error() {
     let pki = Pki::new();
     let roots = pki.roots();
     let fake = serve(pki, |p| {
-        p.trust_login();
+        p.trust_login_over_tls();
         let frames: Vec<(u8, Vec<u8>)> = (0..4).map(|_| p.msg()).collect();
         assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<u8>>(), b"PBEH");
         let mut out = frame(b'1', &[]);

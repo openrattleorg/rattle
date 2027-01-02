@@ -279,6 +279,17 @@ impl Context<'_> {
         false
     }
 
+    /// The structs and enums among the types that have been made. One can be there twice.
+    pub(crate) fn named_types(&self) -> Vec<ItemId> {
+        let (table, mut found) = (self.inference.table(), Vec::new());
+        for index in 0..table.len() {
+            if let Head::Named(id) = table.head_at(Ty::from_index(index)) {
+                found.push(id);
+            }
+        }
+        found
+    }
+
     /// Whether any type that has been made is private to another module.
     pub(crate) fn any_is_private(&self) -> bool {
         // What an unknown stands for is an entry too, and most entries name what a recent one did.
@@ -378,6 +389,12 @@ impl Context<'_> {
 
     // Making
 
+    /// Makes a type with this head, these lifetimes and these children, and returns it. Any
+    /// item that the head names must be among the context's items, with at least the arguments
+    /// the head requires for it, and every child must already be known to the context. Fewer
+    /// children than the head minimally allows, as with `Head::Array` and its two children, is
+    /// a flaw and gives back an `Error` type. An `Error` has to be made with [`Self::leaf`],
+    /// so that `has_error` sees it.
     #[inline]
     pub(crate) fn make(&mut self, head: Head, lifetimes: &[Lifetime], children: &[Ty]) -> Ty
         requires { CanMake self.old head (length children.now) × HasTys self.old children.now }
@@ -413,6 +430,13 @@ impl Context<'_> {
         self.inference.make(counted, &[], arguments)
     }
 
+    /// Like [`Self::make`], but with the levels of the type being made: one for each further
+    /// level of the item `head` names, or the single level of a function pointer, whatever its
+    /// number of parameters. A `Tuple` holding a function's or method's arguments can carry
+    /// those levels too, though its head names no item, so a caller copying one must keep
+    /// them. The slice may be shorter, even empty; a level it leaves out is the bare level,
+    /// which can differ from an explicit `None`. If every level is the bare level, none is
+    /// stored and this is the same as [`Self::make`].
     pub(crate) fn make_with_levels(
         &mut self,
         head: Head,
@@ -427,6 +451,9 @@ impl Context<'_> {
             .make_with_levels(head, lifetimes, levels, children)
     }
 
+    /// Makes the tuple type of these fields, or `()` when there are none. A tuple with more
+    /// fields than one row holds the first row followed by a tuple of the rest, which
+    /// [`Self::tuple_rows`] walks.
     pub(crate) fn tuple(&mut self, fields: &[Ty]) -> Ty
         requires { HasTys self.old fields.now }
         ensures { Makes self.old self.new result }
@@ -434,6 +461,8 @@ impl Context<'_> {
         self.inference.tuple(fields)
     }
 
+    /// Walks the rows of a tuple type: the tuple itself, then the tuple holding its fields past
+    /// the first row, and so on. A tuple that fits in one row has only itself.
     pub(crate) fn tuple_rows(&self, ty: Ty) -> SmallVec<Ty>
         requires { HasTy self.now ty }
         ensures { HasTys self.now result }
@@ -441,6 +470,8 @@ impl Context<'_> {
         self.inference.tuple_rows(ty)
     }
 
+    /// Undoes [`Self::tuple`]: returns the tuple's fields as one flat list, across all of its
+    /// rows.
     pub(crate) fn tuple_fields(&self, ty: Ty) -> SmallVec<Ty>
         requires { HasTy self.now ty }
         ensures { HasTys self.now result }
@@ -448,6 +479,9 @@ impl Context<'_> {
         self.inference.tuple_fields(ty)
     }
 
+    /// Returns the type of a pointer to a function with this signature. A signature too long
+    /// for one row has its later parameters packed into a tuple; a type that is not a function
+    /// is returned unchanged.
     pub(crate) fn pointer_to(&mut self, signature: Ty) -> Ty
         requires { HasTy self.old signature }
         ensures { Makes self.old self.new result }
@@ -455,6 +489,8 @@ impl Context<'_> {
         self.inference.pointer_to(signature)
     }
 
+    /// A function pointer's result followed by its parameters as the source lists them,
+    /// unpacking the rest tuple of a long pointer.
     pub(crate) fn pointer_parts(&self, pointer: Ty) -> SmallVec<Ty>
         requires { HasTy self.now pointer }
         ensures { HasTys self.now result }
@@ -462,6 +498,9 @@ impl Context<'_> {
         self.inference.pointer_parts(pointer)
     }
 
+    /// The tuple that holds a long tuple's fields past its first row, or `None` when the tuple
+    /// fits in one row. In a `#[long_tuples]` impl the rest is a type parameter, which counts as
+    /// one more field; it is not itself a tuple, so this returns `None` for it.
     pub(crate) fn rest_of_tuple(&self, ty: Ty) -> Option<Ty>
         requires { HasTy self.now ty }
         ensures { IfSome result (HasTy self.now) }
@@ -469,6 +508,10 @@ impl Context<'_> {
         self.inference.rest_of_tuple(ty)
     }
 
+    /// Makes the type that is just this head, with no children: a scalar, a parameter, a number,
+    /// `Never` or `Error`. Scalars and `Error` are kept, so the same head gives the same type
+    /// back; a parameter is kept only when its index is the current length of the parameter
+    /// cache.
     #[inline]
     pub(crate) fn leaf(&mut self, head: Head) -> Ty
         requires { CanMake self.old head 0 }
@@ -477,6 +520,8 @@ impl Context<'_> {
         self.inference.leaf(head)
     }
 
+    /// Makes a reference to a value of type `pointee`, with this access and a lifetime left to
+    /// inference.
     #[inline]
     pub(crate) fn reference(&mut self, access: Access, pointee: Ty) -> Ty
         requires { HasTy self.old pointee }

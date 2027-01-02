@@ -22,7 +22,7 @@ use crate::terms::expr::{Expr, count};
 use crate::terms::instances::Type;
 use crate::walks::Pending;
 use statements::{Arguments, Constraint, Region, Shape, Terms, Value, late_lifetimes};
-use types::HeadRef;
+use types::{Head, HeadRef};
 
 /// A method that a bound needs, where the two differ in which lifetimes a call picks.
 #[derive(Clone, Drop)]
@@ -226,7 +226,7 @@ impl<'a> Builder<'a> {
         self.function_depth = outer;
 
         let mut chosen = picked.to_vec();
-        while count(chosen.len()) < bound_lifetimes(ty) {
+        while count(chosen.len()) < bound_lifetimes(ty, true) {
             chosen.push(self.exprs.list(&[]));
         }
         let opened = self.opened(&general, 0, &chosen);
@@ -577,17 +577,21 @@ fn picked_by(arguments: &Arguments<'_>) -> u32 {
         }
     }
     for argument in &arguments.values {
-        picked = picked.max(bound_lifetimes(argument));
+        picked = picked.max(bound_lifetimes(argument, false));
     }
     picked
 }
 
 /// How many of its bound's lifetimes a type needs. A function type or a `dyn` binds its own too.
-fn bound_lifetimes(ty: &Value<'_>) -> u32 {
+/// A type that keeps a function pointer also has those of the bound that the pointer meets. No call
+/// picks them, so they count only `with_kept`.
+fn bound_lifetimes(ty: &Value<'_>, with_kept: bool) -> u32 {
     let (mut pending, mut needed) = (Pending::of((ty.clone(), 0u32)), 0u32);
     while let Some((value, outer)) = pending.next() {
-        if matches!(value.shape(), Shape::Assumed(_)) {
-            continue;
+        match value.shape() {
+            Shape::Assumed(_) => continue,
+            Shape::Built(Head::BuiltIn(_)) if !with_kept => continue,
+            _ => {}
         }
         let (inner, arguments) = (value.binders_inside(outer), value.arguments());
         for region in &arguments.regions {

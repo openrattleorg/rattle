@@ -16,7 +16,8 @@ the check that is still red: GitHub refuses the merge while one is, though a new
 run passed. One goes at a time, for trusted-base.yml cancels the run before it. A run that
 this asked for is short, so it is asked about every 15 seconds, any other once a minute.
 A run that GitHub fails to start leaves no check to wait for, so after ten minutes
-without one the run is started again, twice at most.
+without one the run is started again, twice at most. An older run that GitHub took
+and then lost counts for nothing once its red check is gone and the newer one is green.
 
 Exit 0: the check, reported by GitHub Actions, passed on SHA. 1: it ended any
 other way. 2: no verdict yet, or GitHub could not be asked.
@@ -101,6 +102,7 @@ def main(argv, ask=ask, sleep=time.sleep, clock=time.monotonic, rerun=rerun, rer
         return 2
     sha, start, after, once_more, judged = shas[0], clock(), 0, again, set()
     started, since, tries = None, start, 0  # the run started last, when, and how often it was started again
+    green = 0  # the newest run's id when an older red one was started again
     refused = 0  # how often in a row GitHub did not start an old red run again
     while True:
         try:
@@ -122,8 +124,15 @@ def main(argv, ask=ask, sleep=time.sleep, clock=time.monotonic, rerun=rerun, rer
                 started, since, tries, refused = old[0], clock(), 0, 0
                 judged.add(old[0]["check_suite"]["id"])
                 after, now = newest(runs, check, after)["id"], "pending"
+                green = after
                 print(f"{check}: an older run on {sha[:9]} is red beside the newer one; started once more")
-            if started and tries < 2 and newest(runs, check, after) is None and clock() - since > NO_START:
+            lost = started and newest(runs, check, after) is None and clock() - since > NO_START
+            if lost and green and not old_red(runs, check) and (newest(runs, check) or {}).get("id") == green:
+                # GitHub kept such a run "queued" for good and refused to cancel it or to start it again. Its red check
+                # is gone, so GitHub merges, and the newest run has passed: nothing is left to wait for.
+                now = verdict(runs, check)
+                print(f"{check}: GitHub lost the older run on {sha[:9]}; the newest one counts")
+            elif lost and tries < 2:
                 since, tries = clock(), tries + 1
                 rerun_whole(started)
                 print(f"{check}: the run started on {sha[:9]} never came; started again")

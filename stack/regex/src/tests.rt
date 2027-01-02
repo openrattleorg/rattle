@@ -1,0 +1,683 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use crate::fold::{LAST, fold};
+use crate::parser::{Node, Pattern, Place, parse};
+use crate::search::{NOWHERE, Search};
+use crate::{Captures, MAX_DEPTH, Match, Refused, Regex};
+
+/// What the pattern finds first in the text.
+fn found<'a>(pattern: &str, text: &'a str) -> Option<&'a str> {
+    let found = Regex::new(pattern).unwrap().find(text)?;
+    Some(&text[found.start..found.end])
+}
+
+/// Each pattern has to find exactly this in the text.
+fn check(cases: &[(&str, &str, Option<&str>)]) {
+    for &(pattern, text, expected) in cases {
+        assert_eq!(found(pattern, text), expected, "{pattern} in {text:?}");
+        assert_eq!(Regex::new(pattern).unwrap().is_match(text), expected.is_some(), "{pattern} in {text:?}");
+    }
+}
+
+#[test]
+fn characters_and_classes() {
+    check(&[
+        ("b", "abc", Some("b")),
+        ("bd", "abcbd", Some("bd")),
+        ("x", "abc", None),
+        ("", "abc", Some("")),
+        ("a.c", "a\nc abc", Some("abc")),
+        (".", "é", Some("é")),
+        ("[a-c]+", "xxbacd", Some("bac")),
+        ("[^a-c]+", "abxyzc", Some("xyz")),
+        ("[^x]", "x\n", Some("\n")),
+        ("[a-]+", "b-a-", Some("-a-")),
+        ("[-a]+", "b-a-", Some("-a-")),
+        ("[+--]+", "a+,-.", Some("+,-")),
+        ("[\\]\\\\]+", "a]\\", Some("]\\")),
+        ("[a^]+", "b^a", Some("^a")),
+        ("[c-ea-dz]+", "yabcdezf", Some("abcdez")),
+        ("[a-ec]+", "xabcdez", Some("abcde")),
+        ("[à-ý]+", "aéèz", Some("éè")),
+        ("日本+", "x日本本", Some("日本本")),
+        ("\\.\\*\\x41\\x{1F600}\\u{e9}", ".*A😀é", Some(".*A😀é")),
+        ("\\t\\n\\r\\v\\f", "\t\n\r\x0b\x0c", Some("\t\n\r\x0b\x0c")),
+        ("}]", "}]", Some("}]")),
+    ]);
+}
+
+#[test]
+fn the_last_character_belongs_to_a_negated_class() {
+    check(&[
+        ("[^a]", "\u{10ffff}", Some("\u{10ffff}")),
+        ("[^\\x00-\\x{10fffe}]", "a\u{10ffff}", Some("\u{10ffff}")),
+        ("[^\\x00-\\x{10ffff}]", "a", None),
+        ("\\D", "1\u{10ffff}", Some("\u{10ffff}")),
+    ]);
+}
+
+#[test]
+fn named_classes() {
+    check(&[
+        ("\\d+", "a0129٣", Some("0129")),
+        ("\\D+", "01a٣2", Some("a٣")),
+        ("\\w+", "-aZ_09é", Some("aZ_09")),
+        ("\\W+", "aé-_", Some("é-")),
+        ("\\s+", "a \t\n\x0b\x0c\r\u{a0}", Some(" \t\n\x0b\x0c\r")),
+        ("\\S+", " a\u{a0} ", Some("a\u{a0}")),
+        ("[\\d.-]+", "a1.-2b", Some("1.-2")),
+        ("[^\\d\\sx]+", "1 xab2", Some("ab")),
+        ("[\\D1]+", "2a13", Some("a1")),
+        ("[^\\W_]+", "_-ab_", Some("ab")),
+        ("\\p{Alphabetic}+", "1éß日2", Some("éß日")),
+        ("\\P{Alphabetic}+", "é12日", Some("12")),
+        ("\\p{Uppercase}\\p{Lowercase}+", "éÉcoleX", Some("École")),
+        ("\\p{N}+", "a٣½Ⅳ", Some("٣½Ⅳ")),
+        ("a\\p{White_Space}b", "a\u{a0}b", Some("a\u{a0}b")),
+        ("[\\P{N}7]+", "67a8", Some("7a")),
+    ]);
+}
+
+#[test]
+fn borders_of_words_and_lines() {
+    check(&[
+        ("\\bcat\\b", "concat cat", Some("cat")),
+        ("\\bcat\\b", "concat cats", None),
+        ("\\bcat\\b", "cat", Some("cat")),
+        ("\\bcat\\b", "écaté", Some("cat")),
+        ("a\\B.", "a! ab", Some("ab")),
+        ("^\\B$", "", Some("")),
+        ("\\b", "", None),
+        ("(?m)^b$", "a\nb\nc", Some("b")),
+        ("(?m)^b$", "a\nbc", None),
+        ("(?m)^b$", "ab\nc", None),
+        ("(?m)\\Ab", "a\nb", None),
+        ("(?m)a\\z", "a\nb", None),
+        ("(?m)^\\z", "a\n", Some("")),
+    ]);
+    let second = Regex::new("\\bcat\\b").unwrap().find("concat cat");
+    assert_eq!(second, Some(Match { start: 7, end: 10 }));
+    let lines = Regex::new("(?m)^").unwrap().find_all("a\n\nb").map(|found: Match| found.start).collect::<Vec<_>>();
+    assert_eq!(lines, [0, 2, 3]);
+}
+
+#[test]
+fn flags_go_to_the_end_of_their_group() {
+    check(&[
+        ("(?i)straße", "STRAßE", Some("STRAßE")),
+        ("(?i)a|b", "B", Some("B")),
+        ("a(?i)b", "AB aB", Some("aB")),
+        ("(?:(?i)a)b", "AB Ab", Some("Ab")),
+        ("(?i:a)b", "AB Ab", Some("Ab")),
+        ("(?i:a(?-i)b)", "AB Ab", Some("Ab")),
+        ("(?i)a(?-i:b)c", "ABC AbC", Some("AbC")),
+        ("(?s).", "\n", Some("\n")),
+        ("(?s:.)(.)", "\n\na", Some("\na")),
+        ("(?is-m:a.)", "A\n", Some("A\n")),
+        ("x(?i)", "Xx", Some("x")),
+    ]);
+}
+
+#[test]
+fn either_case_matches() {
+    check(&[
+        ("(?i)[a-c]+", "xABCabc", Some("ABCabc")),
+        ("(?i)[^a]", "Ab", Some("b")),
+        ("(?i)é", "É", Some("É")),
+        ("(?i)Σ+", "σςΣ", Some("σςΣ")),
+        ("(?i)[ς-τ]+", "ΣσΤ", Some("ΣσΤ")),
+        ("(?i)k", "\u{212a}", Some("\u{212a}")),
+        ("(?i)\u{212a}", "k", Some("k")),
+        ("(?i)[r-t]", "ſ", Some("ſ")),
+        ("(?i)ß", "ẞ", Some("ẞ")),
+        ("(?i)ß", "ss", None),
+        ("(?i)i", "ıİ", None),
+        ("(?i)ı", "iI", None),
+        ("(?i)ꭰ", "Ꭰ", Some("Ꭰ")),
+        // The name says what is meant.
+        ("(?i)\\p{Uppercase}", "a", None),
+        ("(?i)\\w", "ſ", None),
+    ]);
+}
+
+/// What `fold` has to be for the other cases of a character to be complete.
+#[test]
+fn folding_is_settled_after_one_step() {
+    for character in '\0'..=char::MAX {
+        let folded = fold(character);
+        assert_eq!(fold(folded), folded, "{character}");
+        assert!(character <= LAST || folded == character, "{character}");
+        if folded != character {
+            let regex = Regex::new(&format!("(?i)\\x{{{:x}}}", folded as u32)).unwrap();
+            assert!(regex.is_match(&character.to_string()), "{character}");
+        }
+    }
+}
+
+#[test]
+fn anchors_hold_at_the_ends_of_the_text_only() {
+    check(&[
+        ("^a", "ba", None),
+        ("^a", "ab", Some("a")),
+        ("a$", "ab", None),
+        ("a$", "aba", Some("a")),
+        ("^$", "", Some("")),
+        ("^$", "a", None),
+        ("^b", "a\nb", None),
+        ("a$", "a\n", None),
+        ("(?:^|x)a", "bxa", Some("xa")),
+        ("a(?:$|x)", "abax", Some("ax")),
+    ]);
+}
+
+#[test]
+fn the_earlier_start_wins_and_then_the_preferred_way() {
+    check(&[
+        ("b|abc", "xabc", Some("abc")),
+        ("a|ab", "ab", Some("a")),
+        ("ab|a", "ab", Some("ab")),
+        ("(a|ab)(c|bcd)", "abcd", Some("abcd")),
+        ("|a", "a", Some("")),
+        ("a|", "ba", Some("")),
+        ("a*", "aaa", Some("aaa")),
+        ("a*?", "aaa", Some("")),
+        ("a+", "baa", Some("aa")),
+        ("a+?", "baa", Some("a")),
+        ("a??b", "ab", Some("ab")),
+        ("[ab](?:xc)?", "axb", Some("a")),
+        ("a?", "aa", Some("a")),
+        ("a??", "aa", Some("")),
+        ("<.*>", "<a><b>", Some("<a><b>")),
+        ("<.*?>", "<a><b>", Some("<a>")),
+        ("(?:ab)+", "abababa", Some("ababab")),
+    ]);
+}
+
+#[test]
+fn counts() {
+    check(&[
+        ("a{2}", "aaa", Some("aa")),
+        ("a{2}", "a", None),
+        ("a{2,}", "aaaa", Some("aaaa")),
+        ("a{2,}?", "aaaa", Some("aa")),
+        ("a{1,3}", "aaaa", Some("aaa")),
+        ("a{1,3}?", "aaaa", Some("a")),
+        ("a{0}b", "ab", Some("b")),
+        ("a{0000002}", "aaa", Some("aa")),
+        ("a{0,}b", "aab", Some("aab")),
+        ("(?:ab|c){2,3}", "cabcc", Some("cabc")),
+        ("^(?:a{2}){2}$", "aaaa", Some("aaaa")),
+        ("^(?:a{2}){2}$", "aaaaa", None),
+    ]);
+}
+
+/// A way that comes back to the same point of the pattern without having read anything is dropped.
+#[test]
+fn rounds_that_read_nothing() {
+    check(&[
+        ("(?:)*", "a", Some("")),
+        ("(?:)+", "a", Some("")),
+        ("(?:a*)*", "aab", Some("aa")),
+        ("(?:a*)+b", "aab", Some("aab")),
+        ("(?:a*?)*b", "aab", Some("aab")),
+        ("(?:|a)*", "aa", Some("")),
+        ("(?:|a)+", "aa", Some("")),
+        ("(?:|a)+b", "aab", Some("aab")),
+        ("(?:a|)+?", "aa", Some("a")),
+        ("(?:|a){0,2}", "aa", Some("")),
+        ("(?:a*|b+)*", "ab", Some("ab")),
+        ("(?:a||b)*", "ab", Some("ab")),
+        ("(?:^)*a", "ba", Some("a")),
+        ("(?:^)+b", "ab", None),
+        ("(?:){999999}a", "a", Some("a")),
+    ]);
+    assert_eq!(Regex::new("(?:$)+").unwrap().find("a"), Some(Match { start: 1, end: 1 }));
+}
+
+/// What each group matched.
+#[test]
+fn groups() {
+    for (pattern, text, expected) in [
+        ("(a)(b)?", "xab", &[Some("ab"), Some("a"), Some("b")][..]),
+        ("(a)(b)?", "xa", &[Some("a"), Some("a"), None]),
+        ("(a(b)c)(?:d)(e)", "abcde", &[Some("abcde"), Some("abc"), Some("b"), Some("e")]),
+        ("(a)|(b)", "b", &[Some("b"), None, Some("b")]),
+        ("(a|ab)(c|bcd)", "abcd", &[Some("abcd"), Some("a"), Some("bcd")]),
+        // The last round, and what an earlier round left.
+        ("(a|b)*", "aab", &[Some("aab"), Some("b")]),
+        ("(?:(a)|b)*", "ab", &[Some("ab"), Some("a")]),
+        ("(a){0}b", "b", &[Some("b"), None]),
+        ("(a){2}", "aa", &[Some("aa"), Some("a")]),
+        ("(a*)*", "b", &[Some(""), Some("")]),
+        ("(a*?)(a*)", "aa", &[Some("aa"), Some(""), Some("aa")]),
+        ("()é()", "aé", &[Some("é"), Some(""), Some("")]),
+    ] {
+        let regex = Regex::new(pattern).unwrap();
+        let captures = regex.captures(text).unwrap();
+        for (group, expected) in expected.iter().enumerate() {
+            assert_eq!(captures.get(group).is_some(), expected.is_some(), "group {group} of {pattern} in {text:?}");
+        }
+        let found: Vec<Option<&str>> = (0..expected.len()).map(|group: usize| captures.text(group)).collect();
+        assert_eq!(found, expected, "{pattern} in {text:?}");
+        assert_eq!(captures.get(expected.len()), None);
+    }
+    assert!(Regex::new("(a)").unwrap().captures("b").is_none());
+
+    let date = Regex::new("(?<year>[0-9]{4})-(?P<month>[0-9]{2})(-[0-9]{2})?").unwrap();
+    let text = "on 2027-01!";
+    let captures = date.captures(text).unwrap();
+    assert_eq!(captures.whole(), Match { start: 3, end: 10 });
+    assert_eq!(captures.get(2), Some(Match { start: 8, end: 10 }));
+    assert_eq!((captures.name("year"), captures.name("month"), captures.text(3)), (Some("2027"), Some("01"), None));
+    assert_eq!(captures.name("day"), None);
+}
+
+/// The matches one after the other, and what can be done with them.
+#[test]
+fn all_matches() {
+    let all = |pattern: &str, text: &str| -> Vec<(usize, usize)> {
+        Regex::new(pattern).unwrap().find_all(text).map(|found: Match| (found.start, found.end)).collect()
+    };
+    assert_eq!(all("a+", "aabaé"), [(0, 2), (3, 4)]);
+    assert_eq!(all("x", "aab"), []);
+    assert_eq!(all("aa", "aaaaa"), [(0, 2), (2, 4)]);
+    // Nothing right at the end of a match, and no place inside a character.
+    assert_eq!(all("a*", "baéa"), [(0, 0), (1, 2), (4, 5)]);
+    assert_eq!(all("", "é日"), [(0, 0), (2, 2), (5, 5)]);
+    assert_eq!(all("", ""), [(0, 0)]);
+    // The ends of the text stay where they are.
+    assert_eq!(all("^a", "aa"), [(0, 1)]);
+    assert_eq!(all("a$|b", "aba"), [(1, 2), (2, 3)]);
+
+    let split = |pattern: &str, text: &str| -> Vec<String> {
+        Regex::new(pattern).unwrap().split(text).map(str::to_string).collect()
+    };
+    assert_eq!(split(" *, *", "a , b,c"), ["a", "b", "c"]);
+    assert_eq!(split(",", ",a,"), ["", "a", ""]);
+    assert_eq!(split(",", ""), [""]);
+    assert_eq!(split("", "aé"), ["", "a", "é", ""]);
+
+    let pair = Regex::new("(?<key>[a-z]+)=([0-9]*)").unwrap();
+    let swapped = pair.replace_all("a=1, é, bc=!", |captures: &Captures<'_>| {
+        format!("{}={}", captures.text(2).unwrap(), captures.name("key").unwrap())
+    });
+    assert_eq!(swapped, "1=a, é, =bc!");
+    assert_eq!(pair.replace_all("none", |_: &Captures<'_>| String::new()), "none");
+    let keys: Vec<Option<&str>> = pair.captures_all("a=1 b=2").map(|captures: Captures<'_>| captures.text(1)).collect();
+    assert_eq!(keys, [Some("a"), Some("b")]);
+}
+
+/// If parts without steps stayed in the tree, a repetition would go through them again for each round.
+#[test]
+fn parts_that_match_nothing_take_no_work() {
+    let tree = |pattern: &str| format!("{:?}", parse(pattern).unwrap().root);
+    assert_eq!(tree("(?:(?:)(?:){5}(?:b){0}b(?:b){0,0}?(?:(?:)(?:))){3}"), tree("(?:b){3}"));
+    for times in ["{999999}", "{999999,}", "*", "+?", "?"] {
+        assert_eq!(tree(&format!("(?:){times}")), tree(""), "{times}");
+    }
+}
+
+/// A class is as large as what it means, however often that is written.
+#[test]
+fn a_class_holds_everything_once() {
+    let sets = |pattern: &str| format!("{:?}", parse(pattern).unwrap().sets);
+    assert_eq!(sets(&format!("[{}]", "\\d\\W".repeat(50))), sets("[\\d\\W]"));
+    assert_eq!(sets(&format!("(?i)[{}]", "a-zA-F".repeat(50))), sets("(?i)[a-zA-F]"));
+}
+
+#[test]
+fn refusals_say_where_and_why() {
+    for (pattern, at, why) in [
+        ("ab)", 2, "closes no group"),
+        ("a(b", 1, "never closed"),
+        ("(?:a", 0, "never closed"),
+        ("a[b", 1, "never closed"),
+        ("a[", 1, "never closed"),
+        ("[]", 1, "empty class"),
+        ("[^]a]", 2, "empty class"),
+        ("[b-a]", 1, "backwards"),
+        ("[a-c-e]", 4, "first or last"),
+        ("[a[b]", 2, "calculate with classes"),
+        ("[a&&b]", 2, "calculate with classes"),
+        ("*a", 0, "nothing to repeat"),
+        ("a|+", 2, "nothing to repeat"),
+        ("(?:{2})", 3, "nothing to repeat"),
+        ("a**", 2, "needs a group"),
+        ("a+?{2}", 3, "needs a group"),
+        ("a{", 1, "a count is written"),
+        ("a{,2}", 1, "a count is written"),
+        ("a{2", 1, "a count is written"),
+        ("a{2,x}", 1, "a count is written"),
+        ("a{1000000}", 1, "a count is written"),
+        ("a{3,2}", 1, "larger count"),
+        ("é\\", 2, "needs a character"),
+        ("\\y", 0, "no meaning"),
+        ("[a-\\d]", 3, "both ends"),
+        ("[\\d-a]", 3, "first or last"),
+        ("[\\b]", 1, "a place and no character"),
+        ("\\p{L}", 0, "the known classes"),
+        ("\\pL", 0, "the known classes"),
+        ("[\\P{Greek}]", 1, "the known classes"),
+        ("(a)\\1", 3, "reference"),
+        ("\\x4", 0, "two hexadecimal"),
+        ("\\x{}", 0, "two hexadecimal"),
+        ("\\x{1234567}", 0, "two hexadecimal"),
+        ("\\u0041", 0, "two hexadecimal"),
+        ("\\x{d800}", 0, "no character"),
+        ("\\x{110000}", 0, "no character"),
+        ("(?=a)", 0, "looking ahead"),
+        ("(?<!a)", 0, "looking ahead"),
+        ("(?<>a)", 3, "a name has letters"),
+        ("(?<1n>a)", 3, "a name has letters"),
+        ("(?P<n", 4, "a name has letters"),
+        ("(?<é>a)", 3, "a name has letters"),
+        ("(?<n>a)(?<n>b)", 10, "another group"),
+        ("(?x)a", 2, "the flags are"),
+        ("(?)", 2, "the flags are"),
+        ("(?i-)", 4, "the flags are"),
+        ("(?i--s)", 4, "the flags are"),
+        ("(?-:a)", 3, "the flags are"),
+        ("(?ia)", 3, "the flags are"),
+        ("(?i)*", 4, "nothing to repeat"),
+    ] {
+        let refused = Regex::new(pattern).unwrap_err();
+        assert!(refused.at == at && refused.why.contains(why), "{pattern}: {refused}");
+    }
+    let shown = Refused { at: 3, why: "no" }.to_string();
+    assert_eq!(shown, "no (at byte 3 of the pattern)");
+}
+
+#[test]
+fn steps_and_depth_are_limited() {
+    let deep = |groups: usize| Regex::new(&format!("{}a{}", "(".repeat(groups), ")".repeat(groups)));
+    assert!(deep(MAX_DEPTH).unwrap().is_match("a"));
+    assert_eq!(deep(MAX_DEPTH + 1).unwrap_err().at, MAX_DEPTH);
+    // Groups next to each other are not nested.
+    assert!(Regex::new(&"(a)".repeat(MAX_DEPTH + 1)).is_ok());
+
+    // Two characters and the end.
+    assert!(Regex::with_steps("ab", 3).is_ok());
+    assert!(Regex::with_steps("ab", 2).unwrap_err().why.contains("too many steps"));
+    // A group that is repeated 0 times has no step, and counts all the same.
+    assert!(Regex::with_steps("(a){0}(b){0}", 2).is_ok());
+    assert!(Regex::with_steps("(a){0}(b){0}(c){0}", 2).unwrap_err().why.contains("too many groups"));
+    // Each way keeps the places of all groups, so many groups and many steps don't go together.
+    let groups = |count: usize, steps: usize| Regex::new(&format!("{}b{{{steps}}}", "(a?)".repeat(count)));
+    assert!(groups(90, 9000).is_ok() && groups(400, 1).is_ok());
+    assert!(groups(110, 9300).unwrap_err().why.contains("too many groups for so many steps"));
+    assert!(groups(2400, 1).unwrap_err().why.contains("too many groups for so many steps"));
+    // Far too many steps to be written out before they are counted.
+    assert!(Regex::new("(?:(?:(?:a{999999}){999999}){999999}){999999}").unwrap_err().why.contains("too many steps"));
+}
+
+/// Patterns that take exponential time when ways are tried one after the other.
+#[test]
+fn the_work_grows_with_the_text_and_not_faster() {
+    let optional = format!("{}{}", "a?".repeat(40), "a".repeat(40));
+    for pattern in ["(?:a*)*b", "(?:a|a)*b", "(?:a+)+$", "(?:a|aa)+$", "(?:.*.*.*.*)=x", "((a*)*(a|b)*)*c$", optional.as_str()] {
+        let regex = Regex::new(pattern).unwrap();
+        let steps = regex.program.steps.len();
+        for length in [39, 400, 4000] {
+            let text = format!("{}c", "a".repeat(length));
+            let mut search = Search::new(&regex.program, 1 + 2 * regex.program.names.len());
+            search.run(&text, 0, false);
+            // For each place: every step is looked at once as a way, comes up as a goal from at most two others, and
+            // takes back at most one place.
+            assert!(search.work() <= 4 * steps * (length + 2), "{pattern}: {} for {length}", search.work());
+        }
+    }
+}
+
+/// Skipping may only leave out places where no match can start.
+#[test]
+fn the_first_characters_are_known() {
+    let of = |text: &str| text.bytes().fold(0u128, |bits: u128, byte: u8| bits | 1 << byte);
+    for (pattern, expected) in [
+        ("ab", Some(of("a"))), ("a*b|(?:c|d)e", Some(of("abcd"))), (r"(\b(x))+", Some(of("x"))), ("^a$", Some(of("a"))),
+        ("(?i)k", Some(of("kK"))), ("é", Some(0)), (r"\d", Some(of("0123456789"))),
+        // These can match without reading, or start with every character.
+        ("a*", None), ("a|", None), (r"\b", None), ("(?s).", None),
+    ] {
+        assert_eq!(Regex::new(pattern).unwrap().program.first, expected, "{pattern}");
+    }
+}
+
+#[test]
+fn a_search_skips_to_where_a_match_can_start() {
+    let text = format!("{}éxab", "-".repeat(10_000));
+    for (pattern, expected) in [("x(a)", Some("xa")), ("é", Some("é")), (r"\bab|xa", Some("xa")), ("y", None), ("b$", Some("b"))] {
+        let regex = Regex::new(pattern).unwrap();
+        let mut search = Search::new(&regex.program, 1);
+        let found = search.run(&text, 0, false);
+        assert_eq!(found.map(|(places, end): (Vec<usize>, usize)| &text[places[0]..end]), expected, "{pattern}");
+        assert!(search.work() < 100, "{pattern}: {}", search.work());
+    }
+}
+
+#[test]
+fn a_search_that_skips_looks_at_borders_again() {
+    // After the first `a` there is no border, and the next one is at the end of the text.
+    check(&[(r"(?:\ba)+$", "aX a", Some("a")), (r"(?:\ba)+?$", "aé a", Some("a")), (r"(?:\ba)+$", "aX Xa", None)]);
+}
+
+/// The same part with its counts written out, so that each round that is counted is a part of its own.
+fn written_out(node: &Node) -> Node {
+    let again = |node: &Node, least: u32, most: Option<u32>, greedy: bool| {
+        Node::Repeat { node: Box::new(node.clone()), least, most, greedy }
+    };
+    match node {
+        Node::Group(number, node) => Node::Group(*number, Box::new(written_out(node))),
+        Node::Sequence(nodes) => Node::Sequence(nodes.iter().map(written_out).collect()),
+        Node::Either(nodes) => Node::Either(nodes.iter().map(written_out).collect()),
+        Node::Repeat { node, least, most, greedy } => {
+            let node = written_out(node);
+            let (fixed, last) = match most {
+                None => (least.saturating_sub(1), again(&node, (*least).min(1), None, *greedy)),
+                Some(most) => (*least, (*least..*most).fold(Node::Empty, |rest: Node, _: u32| {
+                    again(&Node::Sequence(vec![node.clone(), rest]), 0, Some(1), *greedy)
+                })),
+            };
+            let mut nodes: Vec<Node> = (0..fixed).map(|_: u32| node.clone()).collect();
+            nodes.push(last);
+            Node::Sequence(nodes)
+        }
+        _ => node.clone(),
+    }
+}
+
+/// A matcher that tries one way after the other, in the order of preference. It follows the tree and not the steps.
+struct Slow<'a> {
+    pattern: &'a Pattern,
+    text: &'a [char],
+    /// How many parts it may still look at.
+    left: usize,
+}
+
+/// What is still to do in `Slow`.
+#[derive(Clone, Copy)]
+enum Task<'a> {
+    Part(&'a Node),
+    /// The choice after a round of this endless repetition.
+    Again(&'a Node),
+    /// Keeps the place as a step of this number does.
+    Keep(usize),
+}
+
+impl<'a> Slow<'a> {
+    /// The places and the end of the preferred match from `at` on. The last task is the next one, and `been` are the
+    /// points that this way has passed since it last read a character. The outer `None` means that it took too long.
+    fn run(&mut self, mut tasks: Vec<Task<'a>>, mut at: usize, mut places: Vec<usize>, mut been: Vec<(*const Node, bool)>)
+        -> Option<Option<(Vec<usize>, usize)>> {
+        loop {
+            self.left = self.left.checked_sub(1)?;
+            let Some(task) = tasks.pop() else { return Some(Some((places, at))) };
+            let (node, again) = match task {
+                Task::Part(node) => (node, false),
+                Task::Again(node) => (node, true),
+                Task::Keep(number) => {
+                    places[number] = at;
+                    continue;
+                }
+            };
+            let point = (node as *const Node, again);
+            if been.contains(&point) {
+                return Some(None);
+            }
+            been.push(point);
+            // The ways that go on from here, the preferred one first.
+            let ways: Vec<Vec<Task<'a>>> = match node {
+                Node::Empty => continue,
+                Node::One(set) => {
+                    if !self.text.get(at).is_some_and(|next: &char| self.pattern.sets[*set].has(*next)) {
+                        return Some(None);
+                    }
+                    at += 1;
+                    been.clear();
+                    continue;
+                }
+                Node::At(place) => if self.is_at(*place, at) { continue } else { return Some(None) },
+                Node::Group(number, inner) => {
+                    tasks.extend([Task::Keep(2 * number), Task::Part(inner), Task::Keep(2 * number - 1)]);
+                    continue;
+                }
+                Node::Sequence(nodes) => {
+                    tasks.extend(nodes.iter().rev().map(|node: &'a Node| Task::Part(node)));
+                    continue;
+                }
+                Node::Either(nodes) => nodes.iter().map(|node: &'a Node| vec![Task::Part(node)]).collect(),
+                Node::Repeat { node: inner, least, most, greedy } => {
+                    let round = match most {
+                        Some(_) => vec![Task::Part(inner)],
+                        None => vec![Task::Again(node), Task::Part(inner)],
+                    };
+                    if *least == 1 && !again {
+                        vec![round]
+                    } else if *greedy {
+                        vec![round, vec![]]
+                    } else {
+                        vec![vec![], round]
+                    }
+                }
+            };
+            for way in ways {
+                let mut tasks = tasks.clone();
+                tasks.extend(way);
+                if let Some(found) = self.run(tasks, at, places.clone(), been.clone())? {
+                    return Some(Some(found));
+                }
+            }
+            return Some(None);
+        }
+    }
+
+    /// Whether the character `at` is such a place.
+    fn is_at(&self, place: Place, at: usize) -> bool {
+        let (before, after) = (self.text[..at].last(), self.text.get(at));
+        let word = |next: Option<&char>| next.is_some_and(|next: &char| "aA".contains(*next));
+        match place {
+            Place::Start => at == 0,
+            Place::End => at == self.text.len(),
+            Place::LineStart => before.is_none_or(|next: &char| *next == '\n'),
+            Place::LineEnd => after.is_none_or(|next: &char| *next == '\n'),
+            Place::Border => word(before) != word(after),
+            Place::NoBorder => word(before) == word(after),
+        }
+    }
+
+    /// The places and the end of the first match, in characters.
+    fn find(&mut self) -> Option<Option<(Vec<usize>, usize)>> {
+        for start in 0..=self.text.len() {
+            let mut places = vec![NOWHERE; 1 + 2 * self.pattern.names.len()];
+            places[0] = start;
+            if let Some(found) = self.run(vec![Task::Part(&self.pattern.root)], start, places, Vec::new())? {
+                return Some(Some(found));
+            }
+        }
+        Some(None)
+    }
+}
+
+/// Numbers that look random and are the same in every run.
+struct Random(u64);
+
+impl Random {
+    /// A number below `limit`.
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) as usize % limit
+    }
+
+    /// A pattern over few characters, so that it often matches.
+    fn pattern(&mut self, depth: usize) -> String {
+        let mut pattern = String::new();
+        for _ in 0..self.below(4) {
+            match self.below(if depth == 0 { 8 } else { 12 }) {
+                0..=2 => pattern.push('a'),
+                3 | 4 => pattern.push('é'),
+                5 => pattern.push_str("[^a]"),
+                6 => pattern.push('.'),
+                7 => pattern.push_str(["^", "$", "\\b", "\\B"][self.below(4)]),
+                _ => {
+                    pattern.push_str(["(", "(", "(", "(", "(?:", "(?i:", "(?m:", "(?s:"][self.below(8)]);
+                    pattern.push_str(&self.pattern(depth - 1));
+                    pattern.push(')');
+                }
+            }
+            pattern.push_str(["", "", "", "*", "+", "?", "{2}", "{1,2}", "{2,}", "{0,2}"][self.below(10)]);
+            if pattern.ends_with(['*', '+', '?', '}']) && self.below(3) == 0 {
+                pattern.push('?');
+            }
+        }
+        if self.below(3) == 0 {
+            pattern.push('|');
+            pattern.push_str(&self.pattern(depth.saturating_sub(1)));
+        }
+        pattern
+    }
+}
+
+#[test]
+fn random_patterns_find_what_trying_every_way_finds() {
+    let mut random = Random(0x2326_2326_2326_2326);
+    let (mut matched, mut missed, mut skipped) = (0, 0, 0);
+    for round in 0..6000 {
+        let pattern = format!("{}{}", if round % 2 == 0 { "" } else { "(?m)" }, random.pattern(3));
+        let mut tree = parse(&pattern).unwrap();
+        tree.root = written_out(&tree.root);
+        let regex = Regex::new(&pattern).unwrap();
+        for _ in 0..4 {
+            let text: Vec<char> = (0..random.below(7)).map(|_: usize| ['a', 'a', 'A', 'é', 'é', '\n'][random.below(6)]).collect();
+            let mut slow = Slow { pattern: &tree, text: &text, left: 3000 };
+            let Some(expected) = slow.find() else {
+                skipped += 1;
+                continue;
+            };
+            let bytes = |characters: usize| text[..characters].iter().map(|next: &char| next.len_utf8()).sum::<usize>();
+            let place = |start: usize, end: usize| {
+                if end == NOWHERE { None } else { Some(Match { start: bytes(start), end: bytes(end) }) }
+            };
+            // The whole match and then the groups.
+            let expected = expected.map(|(places, end): (Vec<usize>, usize)| {
+                let mut found = vec![place(places[0], end)];
+                found.extend(places[1..].chunks(2).map(|pair: &[usize]| place(pair[0], pair[1])));
+                found
+            });
+            let text: String = text.iter().collect();
+            let captures = regex.captures(&text);
+            let groups = captures.map(|captures: Captures<'_>| {
+                (0..=regex.program.names.len()).map(|group: usize| captures.get(group)).collect::<Vec<_>>()
+            });
+            assert_eq!(groups, expected, "{pattern} in {text:?}");
+            let whole = expected.as_ref().and_then(|found: &Vec<Option<Match>>| found[0]);
+            assert_eq!(regex.find(&text), whole, "{pattern} in {text:?}");
+            assert_eq!(regex.is_match(&text), expected.is_some(), "{pattern} in {text:?}");
+            if expected.is_some() { matched += 1 } else { missed += 1 }
+        }
+    }
+    assert!(matched > 5000 && missed > 2000 && skipped < 2000, "{matched} matched, {missed} missed, {skipped} skipped");
+}

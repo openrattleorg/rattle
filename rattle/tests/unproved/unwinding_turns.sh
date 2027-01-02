@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Checks the library's unsafe code in a build with `--panic unwind`. Everything that a collection calls, such as a
-# comparison, a hash, a clone or a closure, panics at its first call, then at its second, and so on until nothing panics
+# comparison, a hash, a clone, a closure or an allocator, panics at its first call, then at its second, and so on until nothing panics
 # any more. No value may be dropped twice, whatever the panic interrupted. Where a function's values are in pieces
 # during such a call, the panic has to end the program (rfcs/2080-unwinding.md). This builds the standard library from
 # its sources and runs the program, so it needs a sandbox.
@@ -17,10 +17,12 @@ cd "$1"
 cat > app.rt << 'END'
 #![dialect(Rust)]
 
+use std::alloc::{AllocError, Allocator, Global};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, LinkedList, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 const MOST: usize = 1 << 20;
@@ -103,6 +105,21 @@ fn items(count: u32) -> Vec<Item> {
 fn made(key: u32) -> Item {
     turn();
     item(key)
+}
+
+/// Only its `allocate` takes a turn, since a panic that leaves a destructor ends the program anyway.
+#[derive(Clone, Copy)]
+struct Turning;
+
+unsafe impl Allocator for Turning {
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        turn();
+        Global.allocate(size, align)
+    }
+
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
+        unsafe { Global.deallocate(block, size, align) }
+    }
 }
 
 type Case = (&'static str, fn());
@@ -189,6 +206,14 @@ const WHOLE: &[Case] = &[
         *boxed = made(2);
         drop(boxed.clone());
     }),
+    ("an allocator's shared value", || {
+        let mut shared = Rc::new_in(item(1), Turning);
+        let twin = shared.clone();
+        *Rc::make_mut(&mut shared) = item(2);
+        let weak = Rc::downgrade(&shared);
+        drop((Rc::into_inner(shared), weak.upgrade()));
+        drop((weak, Rc::try_unwrap(twin)));
+    }),
 ];
 
 /// In one of these some call's panic ends the program.
@@ -220,6 +245,12 @@ const IN_PIECES: &[Case] = &[
         for it in items(3000) {
             table.insert(it, 0);
         }
+    }),
+    ("shared-detach", || {
+        let mut shared = Rc::new_in(item(1), Turning);
+        let weak = Rc::downgrade(&shared);
+        Rc::make_mut(&mut shared);
+        drop((shared, weak));
     }),
 ];
 
@@ -269,7 +300,7 @@ for level in --baseline "" -O3 "-O3 --whole-program"; do
     "./$app" > output 2> errors || status=$?
     [[ $status == 0 ]] || { echo "$app: status $status"; cat output errors; exit 1; }
 
-    for case in sort sort-unstable heap tree-retain tree-append table; do
+    for case in sort sort-unstable heap tree-retain tree-append table shared-detach; do
         status=0
         "./$app" $case > output 2> errors || status=$?
         ((status > 128)) || { echo "$app: a panic in $case gives $status"; cat output errors; exit 1; }

@@ -18,7 +18,8 @@
 //! `readOnly` and `writeOnly` are read
 //! and ignored. Any other keyword — `pattern`, `format`, `if`, and so on —
 //! is refused when the schema is read, so a constraint is never silently
-//! dropped. A schema position holds an object or a boolean; the schema
+//! dropped. A NaN, which JSON text cannot say but a value built in code or
+//! read from a binary format can, fails every numeric bound. A schema position holds an object or a boolean; the schema
 //! document itself must be an object.
 //!
 //! Five limits keep a hostile schema or instance from hanging or
@@ -31,6 +32,7 @@
 //! fails closed: a combinator whose trial vector hit a limit reports the
 //! limit instead of guessing.
 
+use std::collections::{BTreeMap, BTreeSet};
 use crate::{Value, MAX_DEPTH};
 use std::cell::Cell;
 
@@ -44,9 +46,18 @@ pub const MAX_REF_DEPTH: usize = 32;
 /// The most issues `validate` reports.
 pub const MAX_ERRORS: usize = 64;
 /// The most work `validate` performs, counted in schema checks, object key
-/// scans and equality steps: combinator branches are otherwise re-checked
-/// against the whole instance without bound.
+/// scans and equality steps, and one more for every `BYTES_PER_WORK` bytes of
+/// a path, key or string that a step copies, compares or counts: combinator
+/// branches are otherwise re-checked against the whole instance without bound.
 pub const MAX_WORK: usize = 100_000;
+/// The bytes of text that count as one unit of work.
+const BYTES_PER_WORK: usize = 1024;
+
+/// Why NaN fails a bound. It is reported as a limit, so that `not`, `anyOf` and `oneOf` do not take the
+/// failure for an answer: under `not` a NaN would otherwise pass the range it negates.
+const NAN: &str = "NaN cannot be compared with a bound";
+/// Why a validation that used up `MAX_WORK` fails.
+const OUT_OF_WORK: &str = "validation work limit reached";
 
 /// Why a schema is refused, and the JSON Pointer into the schema document
 /// where that was found.
@@ -69,6 +80,37 @@ pub struct Issue {
 #[derive(Clone, Debug)]
 pub struct Schema {
     root: Value,
+    defs: Defs,
+}
+
+/// Where the root keeps `$defs` and where each definition is in it, so that a `$ref` is found without
+/// looking through them all.
+#[derive(Clone, Debug)]
+struct Defs {
+    at: Option<usize>,
+    names: BTreeMap<String, usize>,
+}
+
+impl Defs {
+    /// Finds the `$defs` of `root` once, so that a reference does not search for its name each time.
+    fn of(root: &Value) -> Defs {
+        let mut defs = Defs { at: None, names: BTreeMap::new() };
+        let Value::Object(entries) = root else { return defs };
+        defs.at = entries.iter().position(|(key, _)| key == "$defs");
+        if let Some((_, Value::Object(list))) = defs.at.and_then(|at| entries.as_slice().get(at)) {
+            for (i, (name, _)) in list.iter().enumerate() {
+                defs.names.entry(name.clone()).or_insert(i);
+            }
+        }
+        defs
+    }
+
+    /// The schema called `name` in the `$defs` of `root`, the value that `of` read.
+    fn get<'a>(&self, root: &'a Value, name: &str) -> Option<&'a Value> {
+        let Value::Object(entries) = root else { return None };
+        let (_, Value::Object(list)) = entries.as_slice().get(self.at?)? else { return None };
+        list.as_slice().get(*self.names.get(name)?).map(|(_, schema)| schema)
+    }
 }
 
 impl Schema {
@@ -80,8 +122,9 @@ impl Schema {
             return Err(refused("", "schema document must be an object"));
         }
         check_value_depth(schema)?;
-        check_schema(schema, schema, "", 0)?;
-        Ok(Schema { root: schema.clone() })
+        let defs = Defs::of(schema);
+        check_schema((schema, &defs), schema, &At::Root, 0)?;
+        Ok(Schema { root: schema.clone(), defs })
     }
 
     /// Every way `instance` fails the schema; empty means valid. At most
@@ -89,10 +132,12 @@ impl Schema {
     pub fn validate(&self, instance: &Value) -> Vec<Issue> {
         let validator = Validator {
             root: &self.root,
+            defs: &self.defs,
             depth: Cell::new(0),
             refs: Cell::new((std::ptr::null(), 0)),
             hits: Cell::new(0),
             work: Cell::new(MAX_WORK),
+            spent: Cell::new(false),
         };
         let mut errors = Vec::new();
         // The root is an object (`read` refuses otherwise), so `via` is
@@ -127,13 +172,13 @@ fn child_path(path: &str, segment: &str) -> String {
 /// decoded `/` is thus a segment separator, not part of the name. The name
 /// is one JSON Pointer segment, unescaped (`~0`, `~1`); a further segment is
 /// not supported, so it is refused.
-fn resolve_ref<'a>(root: &'a Value, r: &str) -> Option<&'a Value> {
+fn resolve_ref<'a>(root: &'a Value, defs: &Defs, r: &str) -> Option<&'a Value> {
     let decoded = percent_decode(r.strip_prefix('#')?)?;
     if decoded.is_empty() {
         return Some(root);
     }
     let name = unescape(decoded.strip_prefix("/$defs/")?)?;
-    root.get("$defs")?.get(name.as_str())
+    defs.get(root, &name)
 }
 
 /// Percent-decodes a URI fragment as UTF-8; a broken `%` escape or bytes that
@@ -242,142 +287,169 @@ fn check_value_depth(value: &Value) -> Result<(), Refused> {
     Ok(())
 }
 
+/// A place in the schema document. Its JSON Pointer is written only for a refusal: writing it for every
+/// place would copy a long key once for each value under it.
+enum At<'a> {
+    Root,
+    Child(&'a At<'a>, &'a str),
+}
+
+impl At<'_> {
+    /// This place as a JSON Pointer from the root of the schema.
+    fn pointer(&self) -> String {
+        let mut segments = Vec::new();
+        let mut here = self;
+        while let At::Child(parent, segment) = here {
+            segments.push(*segment);
+            here = parent;
+        }
+        segments.iter().rev().fold(String::new(), |path, segment| child_path(&path, segment))
+    }
+}
+
+/// A refusal that says where in the schema it is; the pointer is made only then.
+fn refused_at(at: &At, why: &str) -> Refused {
+    refused(&at.pointer(), why)
+}
+
 /// Reading a schema: every schema position is walked once, so anything
 /// validation can reach has been checked here.
-fn check_schema(root: &Value, schema: &Value, ptr: &str, depth: usize) -> Result<(), Refused> {
+fn check_schema(document: (&Value, &Defs), schema: &Value, ptr: &At, depth: usize) -> Result<(), Refused> {
     if depth > MAX_SCHEMA_DEPTH {
-        return Err(refused(ptr, "schema nested too deep"));
+        return Err(refused_at(ptr, "schema nested too deep"));
     }
     let entries = match schema {
         Value::Bool(_) => return Ok(()),
         Value::Object(entries) => entries,
-        _ => return Err(refused(ptr, "not a schema: expected an object or a boolean")),
+        _ => return Err(refused_at(ptr, "not a schema: expected an object or a boolean")),
     };
     for (key, value) in entries {
-        let at = child_path(ptr, key);
+        let at = At::Child(ptr, key);
         match key.as_str() {
             "type" => check_type(value, &at)?,
             "enum" => match value {
                 Value::Array(items) if !items.is_empty() => {}
-                _ => return Err(refused(&at, "enum must be a non-empty array")),
+                _ => return Err(refused_at(&at, "enum must be a non-empty array")),
             },
             "const" => {}
             "properties" => {
                 let Value::Object(props) = value else {
-                    return Err(refused(&at, "properties must be an object of schemas"));
+                    return Err(refused_at(&at, "properties must be an object of schemas"));
                 };
                 for (k, sub) in props {
-                    check_schema(root, sub, &child_path(&at, k), depth + 1)?;
+                    check_schema(document, sub, &At::Child(&at, k), depth + 1)?;
                 }
             }
             "required" => {
                 let Value::Array(names) = value else {
-                    return Err(refused(&at, "required must be an array of strings"));
+                    return Err(refused_at(&at, "required must be an array of strings"));
                 };
-                let mut seen: Vec<&str> = Vec::new();
+                // A set: a long list must not make the time grow with the square of its length.
+                let mut seen: BTreeSet<&str> = BTreeSet::new();
                 for name in names {
                     let Value::String(s) = name else {
-                        return Err(refused(&at, "required must be an array of strings"));
+                        return Err(refused_at(&at, "required must be an array of strings"));
                     };
-                    if seen.contains(&s.as_str()) {
-                        return Err(refused(&at, "required lists a property twice"));
+                    if !seen.insert(s) {
+                        return Err(refused_at(&at, "required lists a property twice"));
                     }
-                    seen.push(s);
                 }
             }
             "additionalProperties" | "items" | "not" => {
-                check_schema(root, value, &at, depth + 1)?;
+                check_schema(document, value, &at, depth + 1)?;
             }
             "prefixItems" => {
                 let Value::Array(subs) = value else {
-                    return Err(refused(&at, "prefixItems must be an array of schemas"));
+                    return Err(refused_at(&at, "prefixItems must be an array of schemas"));
                 };
                 for (i, sub) in subs.iter().enumerate() {
-                    check_schema(root, sub, &child_path(&at, &i.to_string()), depth + 1)?;
+                    check_schema(document, sub, &At::Child(&at, &i.to_string()), depth + 1)?;
                 }
             }
             "allOf" | "anyOf" | "oneOf" => {
                 let Value::Array(subs) = value else {
-                    return Err(refused(&at, "expected an array of schemas"));
+                    return Err(refused_at(&at, "expected an array of schemas"));
                 };
                 if subs.is_empty() {
-                    return Err(refused(&at, "must not be an empty array"));
+                    return Err(refused_at(&at, "must not be an empty array"));
                 }
                 for (i, sub) in subs.iter().enumerate() {
-                    check_schema(root, sub, &child_path(&at, &i.to_string()), depth + 1)?;
+                    check_schema(document, sub, &At::Child(&at, &i.to_string()), depth + 1)?;
                 }
             }
             "minItems" | "maxItems" | "minLength" | "maxLength" => {
                 if !is_non_negative_integer(value) {
-                    return Err(refused(&at, "expected a non-negative integer"));
+                    return Err(refused_at(&at, "expected a non-negative integer"));
                 }
             }
             "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
-                if !matches!(value, Value::Number(_)) {
-                    return Err(refused(&at, "expected a number"));
+                // Every comparison with NaN is false, so it would bound nothing.
+                if !matches!(value, Value::Number(n) if !n.is_nan()) {
+                    return Err(refused_at(&at, "expected a number"));
                 }
             }
-            "$ref" => check_ref(root, value, &at)?,
+            "$ref" => check_ref(document, value, &at)?,
             "$defs" => {
                 let Value::Object(defs) = value else {
-                    return Err(refused(&at, "$defs must be an object of schemas"));
+                    return Err(refused_at(&at, "$defs must be an object of schemas"));
                 };
                 for (k, sub) in defs {
-                    check_schema(root, sub, &child_path(&at, k), depth + 1)?;
+                    check_schema(document, sub, &At::Child(&at, k), depth + 1)?;
                 }
             }
             "$schema" | "$id" | "$comment" | "title" | "description" | "default"
             | "examples" | "deprecated" | "readOnly" | "writeOnly" => {}
-            _ => return Err(refused(&at, &format!("unsupported keyword \"{key}\""))),
+            _ => return Err(refused_at(&at, &format!("unsupported keyword \"{key}\""))),
         }
     }
     Ok(())
 }
 
-fn check_type(value: &Value, at: &str) -> Result<(), Refused> {
+fn check_type(value: &Value, at: &At) -> Result<(), Refused> {
     let names: Vec<&str> = match value {
         Value::String(s) => vec![s.as_str()],
         Value::Array(items) => {
             let mut names = Vec::new();
             for item in items {
                 let Value::String(s) = item else {
-                    return Err(refused(at, "type must be a string or an array of strings"));
+                    return Err(refused_at(at, "type must be a string or an array of strings"));
                 };
                 names.push(s.as_str());
             }
             names
         }
-        _ => return Err(refused(at, "type must be a string or an array of strings")),
+        _ => return Err(refused_at(at, "type must be a string or an array of strings")),
     };
     if names.is_empty() {
-        return Err(refused(at, "type must not be an empty array"));
+        return Err(refused_at(at, "type must not be an empty array"));
     }
     for (i, name) in names.iter().enumerate() {
         if !TYPE_NAMES.contains(name) {
-            return Err(refused(at, &format!("unknown type \"{name}\"")));
+            return Err(refused_at(at, &format!("unknown type \"{name}\"")));
         }
         if names[..i].contains(name) {
-            return Err(refused(at, "type lists a name twice"));
+            return Err(refused_at(at, "type lists a name twice"));
         }
     }
     Ok(())
 }
 
-fn check_ref(root: &Value, value: &Value, at: &str) -> Result<(), Refused> {
+fn check_ref((root, defs): (&Value, &Defs), value: &Value, at: &At) -> Result<(), Refused> {
     let Value::String(r) = value else {
-        return Err(refused(at, "$ref must be a string"));
+        return Err(refused_at(at, "$ref must be a string"));
     };
-    let Some(target) = resolve_ref(root, r) else {
-        return Err(refused(at, "unsupported or unresolved $ref: only \"#\" and \"#/$defs/name\" are local"));
+    let Some(target) = resolve_ref(root, defs, r) else {
+        return Err(refused_at(at, "unsupported or unresolved $ref: only \"#\" and \"#/$defs/name\" are local"));
     };
     if !matches!(target, Value::Object(_) | Value::Bool(_)) {
-        return Err(refused(at, "$ref target is not a schema"));
+        return Err(refused_at(at, "$ref target is not a schema"));
     }
     Ok(())
 }
 
 struct Validator<'a> {
     root: &'a Value,
+    defs: &'a Defs,
     depth: Cell<usize>,
     /// The value the last `$ref` hop was on, and how many hops it has had.
     refs: Cell<(*const Value, usize)>,
@@ -387,6 +459,9 @@ struct Validator<'a> {
     hits: Cell<usize>,
     /// Work left in the `MAX_WORK` budget.
     work: Cell<usize>,
+    /// Whether there was too little of it for a step. Then nothing more is checked: the one issue that says so
+    /// is enough, and a copy of a long path for each thing left would not be.
+    spent: Cell<bool>,
 }
 
 impl Validator<'_> {
@@ -403,14 +478,34 @@ impl Validator<'_> {
         self.push(errors, path, via, why);
     }
 
-    /// One unit of the work budget; false once `MAX_WORK` units are spent.
-    fn spend(&self) -> bool {
-        let work = self.work.get();
-        if work == 0 {
-            return false;
+    /// Whether nothing more is looked at: there are enough issues, or there is no work left and that was told.
+    fn is_done(&self, errors: &[Issue]) -> bool {
+        errors.len() >= MAX_ERRORS || self.spent.get()
+    }
+
+    /// One unit of the work budget, and those for `bytes` of text; false once
+    /// `MAX_WORK` units are spent.
+    fn spend(&self, bytes: usize) -> bool {
+        let left = self.work.get().checked_sub(1 + bytes / BYTES_PER_WORK);
+        self.work.set(left.unwrap_or(0));
+        self.spent.set(self.spent.get() || left.is_none());
+        left.is_some()
+    }
+
+    /// Whether two keys or strings are equal, or `None` when there is no work
+    /// left to tell. Only texts of one length are compared.
+    fn same_text(&self, a: &str, b: &str) -> Option<bool> {
+        let bytes = if a.len() == b.len() { a.len() } else { 0 };
+        self.spend(bytes).then(|| a == b)
+    }
+
+    /// How many characters `text` has, or `None` when there is no work left to
+    /// count them. A short text costs nothing beyond its schema check.
+    fn characters(&self, text: &str) -> Option<usize> {
+        if text.len() >= BYTES_PER_WORK && !self.spend(text.len()) {
+            return None;
         }
-        self.work.set(work - 1);
-        true
+        Some(text.chars().count())
     }
 
     /// JSON equality for `enum` and `const`: objects ignore key order, numbers
@@ -418,9 +513,13 @@ impl Validator<'_> {
     /// the stack; each step spends from the work budget, and running out of
     /// it reports `false` with the limit counted, so the caller fails closed.
     fn json_equal(&self, a: &Value, b: &Value) -> bool {
-        let mut stack = vec![(a, b)];
-        while let Some((x, y)) = stack.pop() {
-            if !self.spend() {
+        // Slices of one length, compared from the end. Arrays go on the stack as they are: copying every
+        // pair of them first would cost their length, however early they differ.
+        let mut stack = vec![(std::slice::from_ref(a), std::slice::from_ref(b))];
+        while let Some((left, right)) = stack.pop() {
+            let (Some((x, left)), Some((y, right))) = (left.split_last(), right.split_last()) else { continue };
+            stack.push((left, right));
+            if !self.spend(0) {
                 self.hits.set(self.hits.get() + 1);
                 return false;
             }
@@ -428,25 +527,32 @@ impl Validator<'_> {
                 (Value::Null, Value::Null) => {}
                 (Value::Bool(p), Value::Bool(q)) if p == q => {}
                 (Value::Number(p), Value::Number(q)) if p == q => {}
-                (Value::String(p), Value::String(q)) if p == q => {}
+                (Value::String(p), Value::String(q)) => match self.same_text(p, q) {
+                    Some(true) => {}
+                    Some(false) => return false,
+                    None => {
+                        self.hits.set(self.hits.get() + 1);
+                        return false;
+                    }
+                },
                 (Value::Array(p), Value::Array(q)) if p.len() == q.len() => {
-                    stack.extend(p.iter().zip(q.iter()));
+                    stack.push((p, q));
                 }
                 (Value::Object(p), Value::Object(q)) if p.len() == q.len() => {
                     for (k, v) in p {
                         let mut found = None;
                         for (qk, w) in q {
-                            if !self.spend() {
+                            let Some(same) = self.same_text(qk, k) else {
                                 self.hits.set(self.hits.get() + 1);
                                 return false;
-                            }
-                            if qk == k {
+                            };
+                            if same {
                                 found = Some(w);
                                 break;
                             }
                         }
                         let Some(w) = found else { return false };
-                        stack.push((v, w));
+                        stack.push((std::slice::from_ref(v), std::slice::from_ref(w)));
                     }
                 }
                 _ => return false,
@@ -455,8 +561,13 @@ impl Validator<'_> {
         true
     }
 
+    /// Checks `instance` against `schema` and adds what is wrong to `errors`, inside the limits on depth, work and errors.
     fn check(&self, schema: &Value, instance: &Value, path: &str, via: &'static str, errors: &mut Vec<Issue>) {
-        if errors.len() >= MAX_ERRORS {
+        if self.is_done(errors) {
+            // (a combinator that tries this schema must not take it for one that matched)
+            if self.spent.get() {
+                self.hits.set(self.hits.get() + 1);
+            }
             return;
         }
         let depth = self.depth.get();
@@ -464,8 +575,9 @@ impl Validator<'_> {
             self.limit(errors, path, via, "validation depth limit reached");
             return;
         }
-        if !self.spend() {
-            self.limit(errors, path, via, "validation work limit reached");
+        // The path was copied for this check.
+        if !self.spend(path.len()) {
+            self.limit(errors, path, via, OUT_OF_WORK);
             return;
         }
         self.depth.set(depth + 1);
@@ -498,7 +610,7 @@ impl Validator<'_> {
             })
             .unwrap_or(0);
         for (key, kw) in entries {
-            if errors.len() >= MAX_ERRORS {
+            if self.is_done(errors) {
                 return;
             }
             match key.as_str() {
@@ -534,17 +646,19 @@ impl Validator<'_> {
                 }
                 "properties" => {
                     if let (Value::Object(schema_props), Value::Object(inst)) = (kw, instance) {
+                        // With no property to look for, the loop would go through the instance for nothing.
+                        let inst = if schema_props.is_empty() { &[][..] } else { inst.as_slice() };
                         for (k, v) in inst {
-                            if errors.len() >= MAX_ERRORS {
+                            if self.is_done(errors) {
                                 break;
                             }
                             let mut found = None;
                             for (pk, sub) in schema_props {
-                                if !self.spend() {
-                                    self.limit(errors, path, "properties", "validation work limit reached");
+                                let Some(same) = self.same_text(pk, k) else {
+                                    self.limit(errors, path, "properties", OUT_OF_WORK);
                                     break;
-                                }
-                                if pk.as_str() == k.as_str() {
+                                };
+                                if same {
                                     found = Some(sub);
                                     break;
                                 }
@@ -559,23 +673,33 @@ impl Validator<'_> {
                     if let (Value::Array(names), Value::Object(inst)) = (kw, instance) {
                         for name in names {
                             let Value::String(s) = name else { continue };
+                            // An object with no key leaves nothing below to pay for the name.
+                            if inst.is_empty() && !self.spend(0) {
+                                self.limit(errors, path, "required", OUT_OF_WORK);
+                                break;
+                            }
                             let mut present = false;
                             let mut exhausted = false;
                             for (k, _) in inst {
-                                if !self.spend() {
-                                    self.limit(errors, path, "required", "validation work limit reached");
+                                let Some(same) = self.same_text(k, s) else {
+                                    self.limit(errors, path, "required", OUT_OF_WORK);
                                     exhausted = true;
                                     break;
-                                }
-                                if k.as_str() == s.as_str() {
+                                };
+                                if same {
                                     present = true;
                                     break;
                                 }
                             }
                             if exhausted {
-                                continue;
+                                break;
                             }
                             if !present {
+                                // The message copies the name.
+                                if s.len() >= BYTES_PER_WORK && !self.spend(s.len()) {
+                                    self.limit(errors, path, "required", OUT_OF_WORK);
+                                    break;
+                                }
                                 self.push(errors, path, "required", format!("missing required property \"{s}\""));
                             }
                         }
@@ -584,19 +708,19 @@ impl Validator<'_> {
                 "additionalProperties" => {
                     if let Value::Object(inst) = instance {
                         for (k, v) in inst {
-                            if errors.len() >= MAX_ERRORS {
+                            if self.is_done(errors) {
                                 break;
                             }
                             let mut known = false;
                             let mut exhausted = false;
                             if let Some(p) = props {
                                 for (pk, _) in p {
-                                    if !self.spend() {
-                                        self.limit(errors, path, "additionalProperties", "validation work limit reached");
+                                    let Some(same) = self.same_text(pk, k) else {
+                                        self.limit(errors, path, "additionalProperties", OUT_OF_WORK);
                                         exhausted = true;
                                         break;
-                                    }
-                                    if pk.as_str() == k.as_str() {
+                                    };
+                                    if same {
                                         known = true;
                                         break;
                                     }
@@ -614,7 +738,7 @@ impl Validator<'_> {
                 "items" => {
                     if let Value::Array(items) = instance {
                         for (i, item) in items.iter().enumerate().skip(prefix_len) {
-                            if errors.len() >= MAX_ERRORS {
+                            if self.is_done(errors) {
                                 break;
                             }
                             self.check(kw, item, &child_path(path, &i.to_string()), "items", errors);
@@ -624,7 +748,7 @@ impl Validator<'_> {
                 "prefixItems" => {
                     if let (Value::Array(subs), Value::Array(items)) = (kw, instance) {
                         for (i, sub) in subs.iter().enumerate() {
-                            if errors.len() >= MAX_ERRORS {
+                            if self.is_done(errors) {
                                 break;
                             }
                             let Some(item) = items.get(i) else { break };
@@ -648,7 +772,10 @@ impl Validator<'_> {
                 }
                 "minLength" => {
                     if let (Value::Number(min), Value::String(s)) = (kw, instance) {
-                        let len = s.chars().count();
+                        let Some(len) = self.characters(s) else {
+                            self.limit(errors, path, "minLength", OUT_OF_WORK);
+                            continue;
+                        };
                         if (len as f64) < *min {
                             self.push(errors, path, "minLength", format!("string length {len} is less than minLength {min}"));
                         }
@@ -656,7 +783,10 @@ impl Validator<'_> {
                 }
                 "maxLength" => {
                     if let (Value::Number(max), Value::String(s)) = (kw, instance) {
-                        let len = s.chars().count();
+                        let Some(len) = self.characters(s) else {
+                            self.limit(errors, path, "maxLength", OUT_OF_WORK);
+                            continue;
+                        };
                         if (len as f64) > *max {
                             self.push(errors, path, "maxLength", format!("string length {len} is greater than maxLength {max}"));
                         }
@@ -664,28 +794,36 @@ impl Validator<'_> {
                 }
                 "minimum" => {
                     if let (Value::Number(min), Value::Number(n)) = (kw, instance) {
-                        if n < min {
+                        if n.is_nan() {
+                            self.limit(errors, path, "minimum", NAN);
+                        } else if n < min {
                             self.push(errors, path, "minimum", format!("number {n} is less than minimum {min}"));
                         }
                     }
                 }
                 "maximum" => {
                     if let (Value::Number(max), Value::Number(n)) = (kw, instance) {
-                        if n > max {
+                        if n.is_nan() {
+                            self.limit(errors, path, "maximum", NAN);
+                        } else if n > max {
                             self.push(errors, path, "maximum", format!("number {n} is greater than maximum {max}"));
                         }
                     }
                 }
                 "exclusiveMinimum" => {
                     if let (Value::Number(min), Value::Number(n)) = (kw, instance) {
-                        if n <= min {
+                        if n.is_nan() {
+                            self.limit(errors, path, "exclusiveMinimum", NAN);
+                        } else if n <= min {
                             self.push(errors, path, "exclusiveMinimum", format!("number {n} is not greater than exclusiveMinimum {min}"));
                         }
                     }
                 }
                 "exclusiveMaximum" => {
                     if let (Value::Number(max), Value::Number(n)) = (kw, instance) {
-                        if n >= max {
+                        if n.is_nan() {
+                            self.limit(errors, path, "exclusiveMaximum", NAN);
+                        } else if n >= max {
                             self.push(errors, path, "exclusiveMaximum", format!("number {n} is not less than exclusiveMaximum {max}"));
                         }
                     }
@@ -693,7 +831,7 @@ impl Validator<'_> {
                 "allOf" => {
                     if let Value::Array(subs) = kw {
                         for sub in subs {
-                            if errors.len() >= MAX_ERRORS {
+                            if self.is_done(errors) {
                                 break;
                             }
                             self.check(sub, instance, path, "allOf", errors);
@@ -765,7 +903,12 @@ impl Validator<'_> {
                 "$ref" => {
                     if let Value::String(r) = kw {
                         let root = self.root;
-                        match resolve_ref(root, r) {
+                        // A long `$ref` is decoded again at every hop.
+                        if r.len() >= BYTES_PER_WORK && !self.spend(r.len()) {
+                            self.limit(errors, path, "$ref", OUT_OF_WORK);
+                            continue;
+                        }
+                        match resolve_ref(root, self.defs, r) {
                             Some(target) => {
                                 let before = self.refs.get();
                                 let hops = if std::ptr::eq(before.0, instance) { before.1 } else { 0 };

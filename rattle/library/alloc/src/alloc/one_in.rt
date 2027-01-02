@@ -1,0 +1,35 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A block of any allocator's that holds one value. Its owner keeps the handle, and lends it here.
+
+use core::ptr::NonNull;
+use crate::intrinsics::{self, align_of, size_of};
+use super::{AllocError, Allocator};
+
+/// Room for a `T`.
+#[inline]
+pub fn try_allocate_one_in<T, A: Allocator>(alloc: &A) -> Result<NonNull<T>, AllocError>
+    ensures* {
+        specs.allocator.if_ok result-mir
+            (specs.heap.lent_room (A-Allocator.heap alloc-model) A-name A-Allocator.Extra T-name)
+    }
+{
+    match alloc.allocate(size_of::<T>(), align_of::<T>()) {
+        Ok(block) => Ok(unsafe { intrinsics::retype(block) }),
+        Err(_) => Err(AllocError),
+    }
+}
+
+/// The handle has to stand for the heap that the block came from.
+#[inline]
+pub unsafe fn deallocate_one_in<#[may_dangle] T, A: Allocator>(start: NonNull<T>, alloc: &A)
+    requires* { specs.allocator.lent_bytes (A-Allocator.heap alloc-model) start (specs.size_of T-name) }
+    requires* {
+        specs.heap.one_may_free (A-Allocator.heap alloc-model) A-Allocator.Extra T-name start
+    }
+    total_if { specs.boxed.EachFreeEnds (A-Allocator.deallocate-total_if this-call) }
+    panics_only_if { specs.boxed.SomeFreePanics (A-Allocator.deallocate-allows this-call) }
+{
+    unsafe { alloc.deallocate(intrinsics::retype(start), size_of::<T>(), align_of::<T>()) }
+}

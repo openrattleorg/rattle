@@ -1,0 +1,179 @@
+#![dialect(Rust)]
+
+//! DNS, TCP and TLS share the login deadline. After login each read_exact
+//! or write_all gets a fresh timeout, including all its partial transfers.
+
+use crate::{Config, Error};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tls::client::{ClientConfig, ServerName};
+use tls::stream::{ConnectError, TlsStream};
+use x509::trust::{RootVerifier, Roots};
+
+/// Prepare a verifier for the configured host and roots before making a TLS connection.
+pub(super) fn client(config: &Config) -> Result<Option<Arc<ClientConfig>>, Error> {
+    let Some(certs) = &config.tls_roots else { return Ok(None) };
+    let name = ServerName::parse(&config.host).map_err(|_| Error::Invalid("invalid TLS server name"))?;
+    let mut roots = Roots::new();
+    for cert in certs {
+        roots.add_der(cert).map_err(|_| Error::Invalid("invalid TLS root or too many roots"))?;
+    }
+    if roots.is_empty() {
+        return Err(Error::Invalid("TLS requires at least one trusted root"));
+    }
+    let verifier = RootVerifier::new(Arc::new(roots));
+    Ok(Some(Arc::new(ClientConfig::new(name, Box::new(verifier)))))
+}
+
+/// Return a positive socket timeout or report that the deadline has passed.
+fn left(deadline: Instant) -> io::Result<Duration> {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    if wait.is_zero() { Err(ErrorKind::TimedOut.into()) } else { Ok(wait) }
+}
+
+/// Limit the wait for DNS. Only the address goes to the resolver thread.
+fn resolve(host: String, port: u16, deadline: Instant) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let (send, receive) = channel();
+    std::thread::Builder::new().spawn(move || {
+        let addresses = (host.as_str(), port).to_socket_addrs().map(Iterator::collect);
+        let _ = send.send(addresses);
+    })?;
+    match receive.recv_timeout(left(deadline)?) {
+        Ok(addresses) => addresses,
+        Err(RecvTimeoutError::Timeout) => Err(ErrorKind::TimedOut.into()),
+        Err(RecvTimeoutError::Disconnected) => Err(ErrorKind::Other.into()),
+    }
+}
+
+/// The transport carrying MySQL packets, before or after a TLS upgrade.
+pub(crate) enum Stream {
+    Plain(TcpStream, Limit),
+    Tls(Box<TlsStream<TcpStream>>, Limit),
+}
+
+/// The shared login deadline or the timeout for each subsequent I/O operation.
+#[derive(Clone, Copy)]
+pub(crate) enum Limit {
+    Login(Instant),
+    Io(Duration),
+}
+
+impl Stream {
+    /// Try the server's addresses until one accepts the connection or time runs out.
+    pub(super) fn open(config: &Config, deadline: Instant) -> Result<Self, Error> {
+        let mut failure = ErrorKind::NotFound;
+        for address in resolve(config.host.clone(), config.port, deadline)? {
+            match TcpStream::connect_timeout(&address, left(deadline)?) {
+                Ok(tcp) => {
+                    let _ = tcp.set_nodelay(true);
+                    return Ok(Self::Plain(tcp, Limit::Login(deadline)));
+                }
+                Err(error) => failure = error.kind(),
+            }
+        }
+        Err(Error::Io(failure))
+    }
+
+    /// Start TLS on the same socket after sending SSLRequest.
+    pub(super) fn upgrade(self, client: Arc<ClientConfig>) -> Result<Self, Error> {
+        let Self::Plain(tcp, Limit::Login(deadline)) = self else {
+            return Err(Error::Protocol("TLS upgrade outside login"));
+        };
+        // MySQL asks for a certificate even for accounts that use only a password.
+        match TlsStream::connect_with_empty_certificate(tcp, client, Some(deadline)) {
+            Ok(tls) => Ok(Self::Tls(Box::new(tls), Limit::Login(deadline))),
+            Err(ConnectError::Io(error)) => Err(error.into()),
+            Err(ConnectError::Tls(error)) => Err(Error::Tls(error)),
+        }
+    }
+
+    /// Switch from a single login deadline to per-operation timeouts.
+    pub(super) fn logged_in(&mut self, timeout: Duration) {
+        match self {
+            Self::Plain(_, limit) | Self::Tls(_, limit) => *limit = Limit::Io(timeout),
+        }
+    }
+
+    /// Fix a deadline for one transfer, including its partial reads or writes.
+    fn operation(&mut self) -> io::Result<Operation<'_>> {
+        let limit = match self {
+            Self::Plain(_, limit) | Self::Tls(_, limit) => *limit,
+        };
+        let deadline = match limit {
+            Limit::Login(end) => end,
+            Limit::Io(wait) => Instant::now().checked_add(wait).ok_or(ErrorKind::InvalidInput)?,
+        };
+        if let Self::Tls(tls, _) = self {
+            tls.set_deadline(Some(deadline));
+        }
+        Ok(Operation { stream: self, deadline })
+    }
+}
+
+/// A transfer on a borrowed stream under one deadline.
+struct Operation<'a> {
+    stream: &'a mut Stream,
+    deadline: Instant,
+}
+
+impl Read for Operation<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.stream {
+            Stream::Plain(tcp, _) => {
+                tcp.set_read_timeout(Some(left(self.deadline)?))?;
+                tcp.read(buf)
+            }
+            Stream::Tls(tls, _) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for Operation<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.stream {
+            Stream::Plain(tcp, _) => {
+                tcp.set_write_timeout(Some(left(self.deadline)?))?;
+                // Some systems apply the socket timeout separately to each wait for space.
+                tcp.write(&buf[..buf.len().min(64 * 1024)])
+            }
+            Stream::Tls(tls, _) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.stream {
+            Stream::Plain(tcp, _) => tcp.flush(),
+            Stream::Tls(tls, _) => tls.flush(),
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.operation()?.read(buf)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        self.operation()?.read_exact(buf)
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.operation()?.write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.operation()?.write_all(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.operation()?.flush()
+    }
+}

@@ -222,9 +222,12 @@ fn hidden(node: &Node) -> bool {
 
 /// The role an element has, or `None` for one with no meaning of its own.
 pub fn role(node: &Node) -> Option<Role> {
-    if let Some(explicit) = attr(node, "role") {
-        let first = explicit.split_whitespace().next().unwrap_or("");
-        return Role::from_attribute(first);
+    // (an empty `role` names none: the tag decides)
+    if let Some(first) = attr(node, "role").and_then(|explicit| explicit.split_whitespace().next()) {
+        // What the keyboard or a script can reach has to say what it is, so such an element keeps its own role.
+        if !(matches!(first, "none" | "presentation") && focus_index(node).is_some()) {
+            return Role::from_attribute(first);
+        }
     }
     Some(match node.tag() {
         "button" => Role::Button,
@@ -489,6 +492,11 @@ fn build(element: &Element, index: &Index<'_>, path: &mut Path, label: Option<&s
 
 /// Whether the keyboard reaches an element, and its `tabindex`.
 fn tab_stop(node: &Node) -> Option<i32> {
+    focus_index(node).filter(|index| *index >= 0)
+}
+
+/// Whether an element can have the focus, and its `tabindex`: below zero, only a script or the mouse gives it.
+fn focus_index(node: &Node) -> Option<i32> {
     if flag(node, "disabled") {
         return None;
     }
@@ -499,7 +507,7 @@ fn tab_stop(node: &Node) -> Option<i32> {
     // If tabindex does not parse, use the element's default focusability.
     let index = attr(node, "tabindex").and_then(|value| value.trim().parse().ok());
     if index.is_some() {
-        return index.filter(|index: &i32| *index >= 0);
+        return index;
     }
     let native = match node.tag() {
         "a" => flag(node, "href"),

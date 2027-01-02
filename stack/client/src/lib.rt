@@ -47,8 +47,8 @@
 //! end of the body; chunks are decoded by `http::chunked`. `cookie` keeps a
 //! jar of `Set-Cookie` answers and sends `Cookie` on later requests, off
 //! unless the caller creates one; `public_suffix` reads the public suffix
-//! list, with which the jar refuses a cookie for all of `co.uk`. What stays
-//! here is trusted I/O.
+//! list, with which the jar refuses a cookie for all of `co.uk`; `proxy` holds
+//! the address of a forward proxy. What stays here is trusted I/O.
 //!
 //! The properties it keeps, tested in `tests.rs`: the answer is the same
 //! whether bytes arrive all at once or one at a time; a body that ends early
@@ -66,6 +66,7 @@
 
 pub mod cookie;
 pub mod pool;
+pub mod proxy;
 pub mod public_suffix;
 mod punycode;
 pub mod request;
@@ -73,6 +74,7 @@ pub mod response;
 pub mod url;
 pub mod websocket;
 
+use proxy::Proxy;
 use request::Request;
 use url::Url;
 use http::chunked::{Decoder, Limits};
@@ -153,6 +155,8 @@ pub enum Error {
     /// The TLS handshake or channel failed: a certificate that was refused (the text says which: not for the
     /// name, expired, no path to a trusted root, ...), an alert, or the connection ended without `close_notify`.
     Tls(tls::stream::Error),
+    /// A proxy answered `CONNECT` with this status, not a 2xx one: there is no tunnel.
+    Tunnel(u16),
 }
 
 const BODY_ENDED: &str = "the body ended early";
@@ -168,12 +172,18 @@ impl Error {
 
 /// Sends `request` and reads the final answer.
 pub fn send(request: &Request, options: &Options) -> Result<Response, Error> {
+    send_via(request, None, options)
+}
+
+/// `send` through `proxy`, when there is one: connects to the proxy and
+/// writes the target in absolute-form; for `https://`, a tunnel is opened with `CONNECT` and TLS runs inside it.
+pub fn send_via(request: &Request, proxy: Option<&Proxy>, options: &Options) -> Result<Response, Error> {
     let deadline = Instant::now().checked_add(options.timeout).ok_or(Error::BadRequest("the timeout is too long"))?;
-    let mut conn = dial(request.url(), options, deadline)?;
+    let mut conn = dial_via(request.url(), proxy, options, deadline)?;
     // A server may answer, with 413 say, and close before it has read the
     // whole body. The writing fails then, but the answer is there to read.
     // (a secure connection says goodbye with a `close_notify` when it is dropped here)
-    let (written, answer, _) = converse(&mut conn, request, options, deadline, false);
+    let (written, answer, _) = converse(&mut conn, request, forwarding(request.url(), proxy), options, deadline, false);
     match answer {
         Ok(answered) => Ok(answered.response),
         Err(error) => written.and(Err(error)),
@@ -202,16 +212,16 @@ impl Link for Conn {
 /// sent (so the connection cannot be kept: the server may still wait for it);
 /// if no answer comes in time the body is sent anyway. Bytes read during the
 /// wait are kept, since they may be the start of the answer.
-pub(crate) fn converse<L: Link>(link: &mut L, request: &Request, options: &Options, deadline: Instant, keep_alive: bool) -> (Result<(), Error>, Result<Answered, Error>, bool) {
+pub(crate) fn converse<L: Link>(link: &mut L, request: &Request, proxy: Option<&Proxy>, options: &Options, deadline: Instant, keep_alive: bool) -> (Result<(), Error>, Result<Answered, Error>, bool) {
     let method = request.method();
     if !(request.expects_continue() && !request.body_bytes().is_empty()) {
         // A server may answer, with 413 say, and close before it has read the
         // whole body. The writing fails then, but the answer is there to read.
-        let bytes = if keep_alive { request.to_bytes_keep_alive() } else { request.to_bytes() };
+        let bytes = request.write(proxy, !keep_alive);
         let written = link.write_all(&bytes).map_err(|e| link.explain(e));
         return (written, receive_framed(link, method, options), false);
     }
-    let head = if keep_alive { request.head_bytes_keep_alive() } else { request.head_bytes() };
+    let head = request.write_head(proxy, !keep_alive);
     let head_written = link.write_all(&head).map_err(|e| link.explain(e));
     // Wait for the interim answer with a short deadline, never past the
     // overall one. Other 1xx answers are skipped on the way.
@@ -278,6 +288,43 @@ impl Write for Conn {
     }
 }
 
+/// The proxy that reads the request itself, so that it is written in absolute-form with
+/// `Proxy-Authorization`: the proxy of an `http://` URL. Inside the tunnel of an `https://` URL the server
+/// reads the request, and nothing of the proxy is written there.
+pub(crate) fn forwarding<'a>(url: &Url, proxy: Option<&'a Proxy>) -> Option<&'a Proxy> {
+    proxy.filter(|_| !url.secure)
+}
+
+/// The connection for `url`: through `proxy` when there is one, else as `dial`.
+pub(crate) fn dial_via(url: &Url, proxy: Option<&Proxy>, options: &Options, deadline: Instant) -> Result<Conn, Error> {
+    match proxy {
+        Some(p) if url.secure => {
+            // As in `dial`: without roots nothing is connected, not even to the proxy.
+            let secure = secure_config(url, options)?;
+            let stream = tunnel(url, p, options, deadline)?;
+            TlsStream::connect(stream, secure, Some(deadline)).map(Conn::Tls).map_err(connect_failure)
+        }
+        Some(p) => Ok(Conn::Plain(Within { stream: connect_to(p.host(), p.port(), deadline)?, deadline })),
+        None => dial(url, options, deadline),
+    }
+}
+
+/// Asks `proxy` for a tunnel to the host of `url` (`CONNECT`, RFC 9110 section 9.3.6) and gives the connection
+/// that leads to it. The body of a refusal is not read: it is the proxy's, not the target's.
+fn tunnel(url: &Url, proxy: &Proxy, options: &Options, deadline: Instant) -> Result<TcpStream, Error> {
+    let mut link = Within { stream: connect_to(proxy.host(), proxy.port(), deadline)?, deadline };
+    link.write_all(&request::connect_bytes(url, proxy)).map_err(failure)?;
+    let (head, _, early) = read_head(&mut link, options, 0)?;
+    if !(200..300).contains(&head.status) {
+        return Err(Error::Tunnel(head.status));
+    }
+    // The server says nothing before the client does, so these can't be its bytes.
+    if !early.is_empty() {
+        return Err(Error::Malformed("bytes after the answer to CONNECT, before the TLS handshake"));
+    }
+    Ok(link.stream)
+}
+
 /// Connects to the host of `url` by `deadline` and, for `https`, runs the TLS handshake in the time that is
 /// left. Nothing is sent before the certificate has been checked.
 fn dial(url: &Url, options: &Options, deadline: Instant) -> Result<Conn, Error> {
@@ -305,7 +352,12 @@ fn secure_config(url: &Url, options: &Options) -> Result<Arc<ClientConfig>, Erro
 
 /// Connects to the host of `url` by `deadline`, trying each address.
 fn connect(url: &Url, deadline: Instant) -> Result<TcpStream, Error> {
-    let (host, port) = (url.host.clone(), url.port);
+    connect_to(&url.host, url.port, deadline)
+}
+
+/// Connects to `host`:`port` by `deadline`, trying each address.
+fn connect_to(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, Error> {
+    let host = host.to_string();
     let mut addresses = resolve(deadline, move || (host.as_str(), port).to_socket_addrs().map(Iterator::collect))?.into_iter();
     let mut failed = io::ErrorKind::NotFound;
     loop {
@@ -415,11 +467,17 @@ impl Body {
 /// length is told; a stream that is chunked or lasts until the server closes
 /// has no limit here, since it is not held: count what you read.
 pub fn open(request: &Request, options: &Options) -> Result<Opened, Error> {
+    open_via(request, None, options)
+}
+
+/// `open` through `proxy`, when there is one: connects to the proxy and
+/// writes the target in absolute-form, or opens a tunnel for `https://` as `send_via` does.
+pub fn open_via(request: &Request, proxy: Option<&Proxy>, options: &Options) -> Result<Opened, Error> {
     let deadline = Instant::now().checked_add(options.timeout).ok_or(Error::BadRequest("the timeout is too long"))?;
-    let mut conn = dial(request.url(), options, deadline)?;
+    let mut conn = dial_via(request.url(), proxy, options, deadline)?;
     // A server may answer, with 413 say, and close before it has read the
     // whole body. The writing fails then, but the answer is there to read.
-    let written = conn.write_all(&request.to_bytes()).map_err(|e| conn.explain(e));
+    let written = conn.write_all(&request.write_to(forwarding(request.url(), proxy))).map_err(|e| conn.explain(e));
     let (head, _, early) = match read_head(&mut conn, options, 0) {
         Ok(head) => head,
         Err(error) => return written.and(Err(error)),

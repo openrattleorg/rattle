@@ -901,7 +901,7 @@ impl PackHeader {
             return Err(match got.strip_prefix("--@ antt-records ") {
                 Some(v) => format!(
                     "record format {}, this build reads {FORMAT}",
-                    v.lines().next().unwrap_or("").trim()
+                    antt_formats::head::plain(v.lines().next().unwrap_or("").trim())
                 ),
                 None => "not an antt record pack".into(),
             });
@@ -957,7 +957,12 @@ impl PackHeader {
                     );
                     break;
                 }
-                other => return Err(format!("unknown header key {other}")),
+                other => {
+                    return Err(format!(
+                        "unknown header key {}",
+                        antt_formats::head::plain(other)
+                    ));
+                }
             }
         }
         let body_len = body_len.ok_or("damaged: the header ends before its body line")?;

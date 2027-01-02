@@ -1,0 +1,572 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Amazon Redshift, through its Data API: each statement is a signed call, and no connection to the cluster stays open.
+
+use crate::load::{Loaded, Problem, Refused, Row, Stopped};
+use crate::value::{is_name, object, string, Column, Type, Value};
+use crate::Error;
+use ::client::Roots;
+use aws::{Api, Keys};
+use json::Value as Json;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const SERVICE: &str = "redshift-data";
+const KIND: &str = "application/x-amz-json-1.1";
+/// The most statements that the service takes in one request.
+const MOST_ROWS: usize = 40;
+/// The service sends at most 15 MB for one page.
+const MOST_ANSWER: usize = 32 << 20;
+
+/// Where the database runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place<'a> {
+    /// The name of a cluster.
+    Cluster(&'a str),
+    /// The name of a serverless workgroup.
+    Workgroup(&'a str),
+}
+
+/// One database, for the holder of an account's keys.
+pub struct Redshift {
+    api: Api,
+    /// The fields that each statement is sent with.
+    place: Vec<(&'static str, String)>,
+    most_rows: usize,
+    most_bytes: usize,
+    wait: Duration,
+}
+
+impl Redshift {
+    /// The `database` there, in `region`. The keys need the right to `redshift-data`, and to sign in to the database.
+    pub fn new(place: Place, database: &str, region: &str, keys: Keys, roots: Arc<Roots>) -> Result<Redshift, Error> {
+        Redshift::over(Api::new(SERVICE, KIND, region, keys, roots).map_err(refused)?, place, database)
+    }
+
+    /// The same at another address: a private endpoint over `https`, or a server on this machine.
+    pub fn at(address: &str, place: Place, database: &str, region: &str, keys: Keys, roots: Arc<Roots>) -> Result<Redshift, Error> {
+        Redshift::over(Api::at(address, SERVICE, KIND, region, keys, roots).map_err(refused)?, place, database)
+    }
+
+    /// The warehouse at `place`, asked through `api`.
+    fn over(api: Api, place: Place, database: &str) -> Result<Redshift, Error> {
+        let known = |text: &str| text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        let (field, name, length) = match place {
+            Place::Cluster(name) => ("ClusterIdentifier", name, 1..=63),
+            Place::Workgroup(name) => ("WorkgroupName", name, 3..=63),
+        };
+        if !length.contains(&name.len()) || !known(name) {
+            return Err(Error::BadName("not the name of a cluster or a workgroup"));
+        }
+        if !is_plain(database, 127) {
+            return Err(Error::BadName("not the name of a database"));
+        }
+        Ok(Redshift {
+            // The service answers after 10 seconds at most: see `ended`.
+            api: api.limits(Duration::from_secs(30), MOST_ANSWER),
+            place: vec![(field, name.to_string()), ("Database", database.to_string())],
+            most_rows: MOST_ROWS,
+            most_bytes: 200_000,
+            wait: Duration::from_secs(60),
+        })
+    }
+
+    /// Signs in to a cluster as this user of the database, instead of the one that has the name of the keys' holder.
+    pub fn as_user(self, name: &str) -> Result<Redshift, Error> {
+        if self.place.iter().any(|(field, _)| *field == "WorkgroupName") {
+            return Err(Error::BadName("a workgroup takes the user from the keys or from a secret"));
+        }
+        self.signed_in("DbUser", name)
+    }
+
+    /// Signs in with the user and password that AWS Secrets Manager keeps under this name (its ARN).
+    pub fn with_secret(self, arn: &str) -> Result<Redshift, Error> {
+        self.signed_in("SecretArn", arn)
+    }
+
+    /// Names who signs in, once.
+    fn signed_in(mut self, field: &'static str, text: &str) -> Result<Redshift, Error> {
+        if self.place.iter().any(|(field, _)| matches!(*field, "DbUser" | "SecretArn")) {
+            return Err(Error::BadName("one way to sign in is enough"));
+        }
+        if !is_plain(text, 2048) {
+            return Err(Error::BadName("not the name of a user or a secret"));
+        }
+        self.place.push((field, text.to_string()));
+        Ok(self)
+    }
+
+    /// The largest request of a load, instead of 40 rows and 200 000 bytes of them. The service takes no more than 40.
+    pub fn in_batches_of(mut self, rows: usize, bytes: usize) -> Redshift {
+        self.most_rows = rows.min(MOST_ROWS);
+        self.most_bytes = bytes;
+        self
+    }
+
+    /// How long to wait for each batch of a load, instead of a minute.
+    pub fn wait(mut self, time: Duration) -> Redshift {
+        self.wait = time;
+        self
+    }
+
+    /// Runs the statement and waits for its end.
+    ///
+    /// After `Connection`, `Unreadable`, `StillRunning` and `Service` from 500 on, a statement that changes rows may
+    /// have done so, or do so later: nothing is sent a second time here.
+    pub fn query(&self, statement: &Statement) -> Result<Answer<'_>, Error> {
+        let mut fields = vec![("Sql", string(statement.sql))];
+        let parameters = statement.parameters()?;
+        if !parameters.is_empty() {
+            fields.push(("Parameters", Json::Array(parameters)));
+        }
+        let id = self.start("ExecuteStatement", fields)?;
+        let end = self.ended(&id, statement.wait)?;
+        if status(&end) != Some("FINISHED") {
+            return Err(Error::Failed(id));
+        }
+        let rows = number(&end, "ResultRows")?;
+        let mut answer =
+            Answer { redshift: self, id, columns: Vec::new(), total: None, changed: None, seen: 0, first: None, next: None, named: HashSet::new() };
+        match end.get("HasResultSet") {
+            Some(Json::Bool(true)) => {
+                let page = answer.page(None)?;
+                answer.columns = columns(&page).ok_or(Error::Unreadable)?;
+                answer.total = number(&page, "TotalNumRows")?.or(rows);
+                answer.first = Some(answer.take(&page)?).filter(|rows| !rows.is_empty());
+            }
+            Some(Json::Bool(false)) | None => answer.changed = rows,
+            Some(_) => return Err(Error::Unreadable),
+        }
+        Ok(answer)
+    }
+
+    /// Puts the rows into the table with one `INSERT` for each, up to 40 of them in one transaction.
+    ///
+    /// A bad row stops no other: it is in `refused`, with its place in `rows`, and the rest of its transaction is sent
+    /// again without it. If the service takes none of the several rows of a transaction, the load ends after it with
+    /// `Failed`, since the table or a right may be missing. `Stopped` says from where to go on.
+    pub fn load(&self, schema: &str, table: &str, rows: &[Row]) -> Result<Loaded, Stopped> {
+        let mut loaded = Loaded::default();
+        if !is_name(schema, 127) || !is_name(table, 127) {
+            return Err(loaded.stop(0, 0, Error::BadName("not the name of a schema or a table")));
+        }
+        let mut batch: Vec<Insert> = Vec::new();
+        let mut size = 0;
+        for (place, row) in rows.iter().enumerate() {
+            let insert = match Insert::new(schema, table, place, row, self.most_bytes) {
+                Ok(insert) => insert,
+                Err(reason) => {
+                    loaded.refused.push(refusal(place, reason));
+                    continue;
+                }
+            };
+            if batch.len() >= self.most_rows || size + insert.size > self.most_bytes {
+                self.insert(std::mem::take(&mut batch), &mut loaded)?;
+                size = 0;
+            }
+            size += insert.size;
+            batch.push(insert);
+        }
+        self.insert(batch, &mut loaded)?;
+        loaded.refused.sort_by_key(|refused| refused.row);
+        Ok(loaded)
+    }
+
+    /// One transaction, and again without its bad row for as long as there is one.
+    fn insert(&self, mut batch: Vec<Insert>, loaded: &mut Loaded) -> Result<(), Stopped> {
+        let (Some(first), Some(last)) = (batch.first(), batch.last()) else { return Ok(()) };
+        let (first, end, several) = (first.place, last.place + 1, batch.len() > 1);
+        while !batch.is_empty() {
+            let sqls = batch.iter().map(|insert| string(&insert.sql)).collect();
+            let parameters: Vec<Json> = batch.iter().flat_map(|insert| insert.parameters.iter().cloned()).collect();
+            let mut fields = vec![("Sqls", Json::Array(sqls)), ("ExecutionMode", string("TRANSACTION"))];
+            if !parameters.is_empty() {
+                fields.push(("Parameters", Json::Array(parameters)));
+            }
+            let id = match self.start("BatchExecuteStatement", fields) {
+                Ok(id) => id,
+                Err(error) => {
+                    let unknown = matches!(error, Error::Connection(_) | Error::Unreadable | Error::Service(500.., _));
+                    return Err(loaded.stop(first, if unknown { end - first } else { 0 }, error));
+                }
+            };
+            // It is there now, so that no error in asking for its end says that it did nothing.
+            let state = match self.ended(&id, self.wait) {
+                Ok(state) => state,
+                Err(error) => return Err(loaded.stop(first, end - first, error)),
+            };
+            if status(&state) == Some("FINISHED") {
+                loaded.inserted += batch.len();
+                return Ok(());
+            }
+            // Nothing of the transaction is in the table.
+            match failed(&state, &id).filter(|place| *place < batch.len()) {
+                Some(place) => loaded.refused.push(refusal(batch.remove(place).place, "failed")),
+                None => return Err(loaded.stop(first, 0, Error::Failed(id))),
+            }
+            if batch.is_empty() && several {
+                return Err(loaded.stop(end, 0, Error::Failed(id)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands over a statement, and gives the name that the service has for it.
+    fn start(&self, action: &str, mut fields: Vec<(&str, Json)>) -> Result<String, Error> {
+        fields.extend(self.place.iter().map(|(field, text)| (*field, string(text))));
+        let answer = self.call(action, fields)?;
+        let id = answer.get("Id").and_then(Json::as_str).unwrap_or("");
+        let known = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        if !(1..=64).contains(&id.len()) || !id.bytes().all(known) {
+            return Err(Error::Unreadable);
+        }
+        Ok(id.to_string())
+    }
+
+    /// What the service says of a statement that has ended, well or not.
+    fn ended(&self, id: &str, wait: Duration) -> Result<Json, Error> {
+        let start = Instant::now();
+        let mut pause = Duration::from_millis(100);
+        loop {
+            let mut fields = vec![("Id", string(id))];
+            // The service waits as well, from one second on, but does not have to.
+            let long = wait.saturating_sub(start.elapsed()).as_secs().min(10);
+            if long > 0 {
+                fields.push(("WaitTimeSeconds", Json::Number(long as f64)));
+            }
+            let state = self.call("DescribeStatement", fields)?;
+            if state.get("Id").and_then(Json::as_str) != Some(id) {
+                return Err(Error::Unreadable);
+            }
+            match status(&state) {
+                Some("FINISHED" | "FAILED" | "ABORTED") => return Ok(state),
+                Some("SUBMITTED" | "PICKED" | "STARTED") => {}
+                _ => return Err(Error::Unreadable),
+            }
+            let left = wait.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(Error::StillRunning);
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_secs(2));
+        }
+    }
+
+    /// One signed call of the Data API.
+    fn call(&self, action: &str, fields: Vec<(&str, Json)>) -> Result<Json, Error> {
+        self.api.call(&format!("RedshiftData.{action}"), &object(fields)).map_err(refused)
+    }
+}
+
+/// A statement in the SQL of Redshift, and what it needs.
+pub struct Statement {
+    sql: &'static str,
+    values: Vec<(String, Value)>,
+    wait: Duration,
+}
+
+impl Statement {
+    /// The SQL is a part of the program: text that is put together while it runs does not compile here. What changes
+    /// stands in it as `:name`, and comes with `with`.
+    pub fn new(sql: &'static str) -> Statement {
+        Statement { sql, values: Vec::new(), wait: Duration::from_secs(60) }
+    }
+
+    /// The value of `:name`. The service takes it as text and makes of it what the place in the SQL asks for.
+    pub fn with(mut self, name: &str, value: Value) -> Statement {
+        self.values.push((name.to_string(), value));
+        self
+    }
+
+    /// How long to wait for the statement to end, instead of a minute. It is asked once more when that time
+    /// is over, and like any request this one may take as long as the connection allows.
+    pub fn wait(mut self, time: Duration) -> Statement {
+        self.wait = time;
+        self
+    }
+
+    /// The values of the statement in the form of the service.
+    fn parameters(&self) -> Result<Vec<Json>, Error> {
+        let mut names = HashSet::new();
+        let one = |(name, value): &(String, Value)| {
+            if !is_name(name, 128) {
+                return Err(Error::BadParameter("not the name of a parameter"));
+            }
+            if !names.insert(name.to_ascii_lowercase()) {
+                return Err(Error::BadParameter("two parameters have the same name"));
+            }
+            match written(value) {
+                Ok(text) if !text.is_empty() => Ok(parameter(name, text)),
+                Ok(_) => Err(Error::BadParameter("this service takes no empty text as a parameter: write '' in the SQL")),
+                Err("null") => Err(Error::BadParameter("a parameter is not null: write IS NULL in the SQL")),
+                Err("outOfRange") => Err(Error::BadParameter("a timestamp is of the years 1 to 9999")),
+                Err(_) => Err(Error::BadParameter("a parameter of this service is a single value, and not bytes or JSON")),
+            }
+        };
+        self.values.iter().map(one).collect()
+    }
+}
+
+/// The answer to a statement that has ended. Its rows come page by page.
+pub struct Answer<'a> {
+    redshift: &'a Redshift,
+    id: String,
+    columns: Vec<Column>,
+    total: Option<u64>,
+    changed: Option<u64>,
+    /// Rows of the pages that were read.
+    seen: u64,
+    /// The first page, which was read for the columns.
+    first: Option<Vec<Vec<Value>>>,
+    /// Names the next page.
+    next: Option<String>,
+    /// The names of all pages until then.
+    named: HashSet<String>,
+}
+
+impl Answer<'_> {
+    /// The columns of the answer, in the order of the cells.
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// How many rows all pages have together, if the service says so.
+    pub fn total(&self) -> Option<u64> {
+        self.total
+    }
+
+    /// How many rows a statement without an answer of its own changed, if the service says so.
+    pub fn changed(&self) -> Option<u64> {
+        self.changed
+    }
+
+    /// The rows of the next page, each with a value for each column, or `None` after the last one. A page may be empty.
+    ///
+    /// After an error the same page can be asked for again. `Incomplete` means that rows are missing or too many: what
+    /// was read so far is not the answer.
+    pub fn next_page(&mut self) -> Result<Option<Vec<Vec<Value>>>, Error> {
+        if let Some(rows) = self.first.take() {
+            return Ok(Some(rows));
+        }
+        let Some(token) = &self.next else { return Ok(None) };
+        let page = self.page(Some(token))?;
+        self.take(&page).map(Some)
+    }
+
+    /// One page of the answer, the first without a token.
+    fn page(&self, token: Option<&str>) -> Result<Json, Error> {
+        let mut fields = vec![("Id", string(&self.id))];
+        fields.extend(token.map(|token| ("NextToken", string(token))));
+        self.redshift.call("GetStatementResult", fields)
+    }
+
+    /// The rows of this page. Changes nothing if they cannot be read.
+    fn take(&mut self, page: &Json) -> Result<Vec<Vec<Value>>, Error> {
+        let Some(Json::Array(records)) = page.get("Records") else { return Err(Error::Unreadable) };
+        let rows = records.iter().map(|record| cells(&self.columns, record)).collect::<Result<Vec<_>, _>>()?;
+        let next = match page.get("NextToken") {
+            Some(Json::Null) | None => None,
+            Some(token) => Some(token.as_str().ok_or(Error::Unreadable)?.to_string()).filter(|token| !token.is_empty()),
+        };
+        // The pages from the one that it names on would come again, without an end.
+        if next.as_ref().is_some_and(|next| self.named.contains(next)) {
+            return Err(Error::Unreadable);
+        }
+        let seen = self.seen.saturating_add(rows.len() as u64);
+        if self.total.is_some_and(|total| seen > total || (next.is_none() && seen != total)) {
+            return Err(Error::Incomplete);
+        }
+        self.named.extend(next.clone());
+        (self.seen, self.next) = (seen, next);
+        Ok(rows)
+    }
+}
+
+/// The statement that puts one row into the table.
+struct Insert {
+    /// The place of the row in what the caller gave.
+    place: usize,
+    sql: String,
+    parameters: Vec<Json>,
+    /// Its bytes in a request.
+    size: usize,
+}
+
+impl Insert {
+    /// Only names that were looked at, and `NULL` and `''`, stand in the SQL. The error is the reason in one word.
+    fn new(schema: &str, table: &str, place: usize, row: &Row, most: usize) -> Result<Insert, &'static str> {
+        if row.id.is_some() {
+            return Err("idNotKept");
+        }
+        if row.columns.is_empty() {
+            return Err("noColumns");
+        }
+        let (mut names, mut values, mut parameters) = (Vec::new(), Vec::new(), Vec::new());
+        let mut known = HashSet::new();
+        for (number, (name, value)) in row.columns.iter().enumerate() {
+            if !is_name(name, 127) {
+                return Err("badColumnName");
+            }
+            // The service does not tell `Name` from `name`.
+            if !known.insert(name.to_ascii_lowercase()) {
+                return Err("repeatedColumn");
+            }
+            names.push(format!("\"{name}\""));
+            // Neither can be a parameter of this service.
+            values.push(match value {
+                Value::Null => "NULL".to_string(),
+                Value::Text(text) if text.is_empty() => "''".to_string(),
+                value => {
+                    let text = written(value)?;
+                    if text.is_empty() {
+                        return Err("emptyValue");
+                    }
+                    let name = format!("r{place}c{number}");
+                    parameters.push(parameter(&name, text));
+                    format!(":{name}")
+                }
+            });
+        }
+        let sql = format!("INSERT INTO \"{schema}\".\"{table}\" ({}) VALUES ({})", names.join(", "), values.join(", "));
+        let size = sql.len() + parameters.iter().map(|parameter| json::encode(parameter).len() + 1).sum::<usize>();
+        if size > most { Err("tooLarge") } else { Ok(Insert { place, sql, parameters, size }) }
+    }
+}
+
+/// The text that the service reads as this value. The error is the reason in one word.
+fn written(value: &Value) -> Result<String, &'static str> {
+    match value {
+        Value::Null => Err("null"),
+        // As text, bytes and JSON would arrive as something else and nobody would be told.
+        Value::Bytes(_) | Value::Json(_) | Value::Array(..) | Value::Record(_) | Value::Other(_) => Err("unknownType"),
+        value => value.text().ok_or("outOfRange"),
+    }
+}
+
+/// One value beside the SQL.
+fn parameter(name: &str, text: String) -> Json {
+    object(vec![("name", string(name)), ("value", Json::String(text))])
+}
+
+/// A row that was not sent, and why.
+pub(crate) fn refusal(row: usize, reason: &str) -> Refused {
+    Refused { row, problems: vec![Problem { column: String::new(), reason: reason.to_string() }] }
+}
+
+/// Goes into JSON, so that only what no name has is kept out.
+pub(crate) fn is_plain(text: &str, most: usize) -> bool {
+    (1..=most).contains(&text.len()) && !text.contains(char::is_control)
+}
+
+/// How far the service is with a statement.
+fn status(state: &Json) -> Option<&str> {
+    state.get("Status")?.as_str()
+}
+
+/// The place in its batch of the statement that failed. The service counts them from 1, behind the batch's own name.
+fn failed(state: &Json, id: &str) -> Option<usize> {
+    let Json::Array(parts) = state.get("SubStatements")? else { return None };
+    let part = parts.iter().find(|part| status(part) == Some("FAILED"))?;
+    let place: usize = part.get("Id")?.as_str()?.strip_prefix(id)?.strip_prefix(':')?.parse().ok()?;
+    place.checked_sub(1)
+}
+
+/// A whole number of the answer. The service says -1 for one that it does not know.
+pub(crate) fn number(answer: &Json, name: &str) -> Result<Option<u64>, Error> {
+    match answer.get(name) {
+        Some(Json::Null) | None => Ok(None),
+        Some(number) => match number.as_f64().and_then(whole) {
+            Some(-1) => Ok(None),
+            Some(number) => u64::try_from(number).map(Some).map_err(|_| Error::Unreadable),
+            None => Err(Error::Unreadable),
+        },
+    }
+}
+
+/// The whole number that this is for sure. From 2^53 on, a number in JSON may have been another one before it was read.
+fn whole(number: f64) -> Option<i64> {
+    (number.fract() == 0.0 && number.abs() < 9_007_199_254_740_992.0).then_some(number as i64)
+}
+
+/// The columns that a page names.
+fn columns(page: &Json) -> Option<Vec<Column>> {
+    let Json::Array(columns) = page.get("ColumnMetadata")? else { return None };
+    let one = |column: &Json| {
+        let kind = kind(column.get("typeName")?.as_str()?);
+        Some(Column { name: column.get("name")?.as_str()?.to_string(), kind, list: false, fields: Vec::new() })
+    };
+    columns.iter().map(one).collect()
+}
+
+/// The type that the service calls `name`.
+fn kind(name: &str) -> Type {
+    match name {
+        "bool" => Type::Bool,
+        "int2" | "int4" | "int8" => Type::Int,
+        "float4" | "float8" => Type::Float,
+        "varchar" | "bpchar" | "char" | "text" => Type::Text,
+        "numeric" => Type::Numeric,
+        "date" => Type::Date,
+        "time" => Type::Time,
+        "timestamp" => Type::DateTime,
+        "super" => Type::Json,
+        _ => Type::Other,
+    }
+}
+
+/// One row of a page.
+fn cells(columns: &[Column], record: &Json) -> Result<Vec<Value>, Error> {
+    let Json::Array(cells) = record else { return Err(Error::Unreadable) };
+    if cells.len() != columns.len() {
+        return Err(Error::Unreadable);
+    }
+    columns.iter().zip(cells).map(|(column, cell)| read(column.kind, cell)).collect()
+}
+
+/// A cell, `{"longValue":7}`: it has one field, which has to be the one of the column's type.
+fn read(kind: Type, cell: &Json) -> Result<Value, Error> {
+    let Json::Object(fields) = cell else { return Err(Error::Unreadable) };
+    let [(field, value)] = fields.as_slice() else { return Err(Error::Unreadable) };
+    let text = || value.as_str().map(str::to_string).ok_or(Error::Unreadable);
+    Ok(match (&**field, kind) {
+        ("isNull", _) if *value == Json::Bool(true) => Value::Null,
+        ("longValue", Type::Int) => {
+            let number = value.as_f64().filter(|number| number.fract() == 0.0).ok_or(Error::Unreadable)?;
+            Value::Int(whole(number).ok_or(Error::Inexact)?)
+        }
+        ("doubleValue", Type::Float) => Value::Float(match value.as_str() {
+            Some("NaN") => f64::NAN,
+            Some("Infinity") => f64::INFINITY,
+            Some("-Infinity") => f64::NEG_INFINITY,
+            _ => value.as_f64().ok_or(Error::Unreadable)?,
+        }),
+        ("booleanValue", Type::Bool) => match value {
+            Json::Bool(yes) => Value::Bool(*yes),
+            _ => return Err(Error::Unreadable),
+        },
+        ("stringValue", Type::Text) => Value::Text(text()?),
+        ("stringValue", Type::Numeric) => Value::Numeric(text()?),
+        ("stringValue", Type::Date) => Value::Date(text()?),
+        ("stringValue", Type::Time) => Value::Time(text()?),
+        ("stringValue", Type::DateTime) => Value::DateTime(text()?),
+        ("stringValue", Type::Json) => Value::Json(text()?),
+        ("stringValue", Type::Other) => Value::Other(text()?),
+        _ => return Err(Error::Unreadable),
+    })
+}
+
+/// What went wrong with a call, without anything that was sent.
+fn refused(error: aws::Error) -> Error {
+    match error {
+        aws::Error::BadAddress(why) | aws::Error::BadKey(why) => Error::BadName(why),
+        aws::Error::Refused(_, word) if word == "AccessDeniedException" => Error::Forbidden,
+        aws::Error::Refused(_, word) if word == "ResourceNotFoundException" => Error::NotFound,
+        aws::Error::Refused(status, word) => Error::Service(status, word),
+        aws::Error::Connection(error) => Error::Connection(error),
+        aws::Error::Unreadable => Error::Unreadable,
+    }
+}

@@ -10,14 +10,14 @@ ghost {
 
 use crate::draft::{Cleanup, Depth, Target};
 use crate::op::{Name, Op, Rvalue, Value};
-use crate::place::{Place, Use};
+use crate::place::Place;
 use crate::walk::task::Task;
 use crate::walk::tasks::{Tasks, then};
 use crate::walk::{Destination, Walk, Way};
 use crate::{Error, Flaw};
 use base::Span;
 use typeck::{Expr, ExprKind, Label, Origin, Pattern, UnaryOp};
-use types::{LangItem, Ty};
+use types::Ty;
 
 pub(crate) fn name_for(origin: Origin) -> Name {
     match origin {
@@ -173,7 +173,7 @@ impl<'a> Walk<'a> {
             ExprKind::Let(pattern, scrutinee) => {
                 let need = self.need_of(pattern);
                 then!(self, todo, after self.place_for_fields(todo, scrutinee, need), [
-                    Task::LetCondition(pattern, scrutinee, otherwise)
+                    Task::LetCondition(pattern, otherwise)
                 ]);
             }
             _ => then!(self, todo, after self.test_value(todo, condition), [
@@ -186,23 +186,15 @@ impl<'a> Walk<'a> {
         &mut self,
         todo: &mut Tasks<'a>,
         pattern: Pattern,
-        scrutinee: Expr,
         place: Place,
         otherwise: Depth,
     )
         requires place { Has self.old place }
         requires otherwise { otherwise < depth_of self.old }
-        requires known {
-            IsReady self.old × HasPattern self.old pattern × HasExpr self.old scrutinee
-        }
+        requires known { IsReady self.old × HasPattern self.old pattern }
         requires todo { IsSettled self.old todo.old }
         ensures { Settles self.old self.new todo.new }
     {
-        // A closure captures all of what an `if let` looks at.
-        let ty = self.tree.ty(scrutinee);
-        if self.cx.access(ty).is_none() && self.cx.lang_of(ty) != Some(LangItem::MutSlice) {
-            self.open.draft.mark(place, Use::Read);
-        }
         let scope = self.open.draft.innermost_scope();
         self.declare_unless_shared(scope, pattern);
         then!(self, todo, after self.match_pattern(todo, pattern, place, Some(otherwise)), [

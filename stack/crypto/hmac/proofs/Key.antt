@@ -15,7 +15,7 @@ from RattleLanguage.Target use Target, address_space
 from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
 from native.List use
     drop, drop-replicate, ext_get_or, get_elem?, get_elem?-eq-get_or, get_or, get_or-map_of_lt, get_or-set-ne,
-    get_or-set_same, length, length-map, replicate, set
+    get_or-set_same, length, length-append, length-map, replicate, set
 from native.Nat use mod-eq_of_lt
 from native.Numerals use add-one
 from std.Bool use Bool, cond, false, true
@@ -76,7 +76,7 @@ impl-HmacSha256-new-loop-i-preserved known =
       pad-step known.loop-i.outer_pad k i x 0x5c _ known.ranges-loop-i.outer_pad-length lenk small step
         known.element-k.is known.loop-i.invariant.1)
 
--- The key made 64 bytes long, K0 ⊕ ipad read by the inner hash, and K0 ⊕ opad kept.
+-- The key made 64 bytes long, K0 ⊕ ipad read by the inner hash, and K0 ⊕ opad by the outer one.
 pub impl-HmacSha256-new-returns : needs.impl-HmacSha256-new-returns-goal
 impl-HmacSha256-new-returns known =
     let key = known.args.key.now in
@@ -113,6 +113,15 @@ impl-HmacSha256-new-returns known =
         (λ j below. known.loop-i.invariant.1 j (omega (below, at-end)))
       ∙ ap (xor_pad 0x5c) k-is in
     let S = known.borrow-update.new in
+    let O = known.borrow-update-2.new in
     (subst (λ P. Sha256Holds S.state S.buf S.len P) (ipad-is ∙ sym (append-nil _))
         (known.update.ensures.value [] known.new-inner.ensures.value),
-      opad-is)
+      subst (λ P. Sha256Holds O.state O.buf O.len P) opad-is
+        (known.update-2.ensures.value [] known.new-outer.ensures.value))
+
+-- Whatever the key, the outer hasher has read one block of 64 bytes.
+pub impl-HmacSha256-new-invariant_of-result : needs.impl-HmacSha256-new-invariant_of-result-goal
+impl-HmacSha256-new-invariant_of-result known =
+    let P = known.loop-i.outer_pad in
+    let long : length ([] ++ P) ≡ 64 = grind (length-append [] P, known.ranges-loop-i.outer_pad-length) in
+    record { outer_block = ([] ++ P, known.update-2.ensures.value [] known.new-outer.ensures.value, long) }

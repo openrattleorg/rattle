@@ -44,10 +44,13 @@ pub enum Colors {
     Full,
 }
 
+/// Yields each cell's lead character, marks and style, for comparing rows.
 fn looks(row: &Row) -> impl Iterator<Item = (char, &str, Style)> {
     row.iter().map(|cell| (cell.lead, cell.marks.as_str(), cell.style))
 }
 
+/// Returns terminal output to redraw changed rows and update the cursor.
+/// With no old frame or a different size, it redraws the whole frame.
 pub fn paint(old: Option<&Frame>, new: &Frame, colors: Colors) -> String {
     let old = old.filter(|old| {
         old.rows.len() == new.rows.len() && old.rows.first().map(Vec::len) == new.rows.first().map(Vec::len)
@@ -67,17 +70,20 @@ pub fn paint(old: Option<&Frame>, new: &Frame, colors: Colors) -> String {
     out
 }
 
+/// Appends a redraw of row `y` (zero-based), omitting trailing unstyled spaces.
 fn paint_row(y: usize, row: &Row, colors: Colors, out: &mut String) {
     let _ = write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", y + 1);
     let mut style = Style::default();
     let plain = |cell: &Cell| cell.lead == ' ' && cell.style == Style::default();
+    let steady = |cell: &Cell| cell.marks.is_empty() && (cell.lead.is_ascii_graphic() || cell.lead == ' ');
     let end = row.iter().rposition(|cell| !plain(cell)).map_or(0, |last| last + 1);
     for (x, cell) in row[..end].iter().enumerate() {
         if cell.lead == TAIL {
             continue;
         }
-        // Terminals disagree on how far a character that is not ASCII moves.
-        if x > 0 && !(row[x - 1].lead.is_ascii_graphic() || row[x - 1].lead == ' ') {
+        // Terminals disagree on how far a character moves that is not ASCII,
+        // or has marks.
+        if x > 0 && !steady(&row[x - 1]) {
             let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
         }
         if cell.style != style {
@@ -94,6 +100,7 @@ fn paint_row(y: usize, row: &Row, colors: Colors, out: &mut String) {
     }
 }
 
+/// Appends a fresh text style, adapting its colors to the terminal.
 fn set_style(style: Style, colors: Colors, out: &mut String) {
     out.push_str("\x1b[0");
     let flags = [

@@ -139,10 +139,13 @@ class Workflows(unittest.TestCase):
     def test_the_programs_run_only_with_the_compiler_of_these_sources(self):
         """An older compiler made the job red for programs that need a newer one, whatever the change was."""
         text = (WORKFLOWS / "rattle-programs.yml").read_text()
-        self.assertNotIn("restore-keys", text)
-        for job in ("programs", "crates"):
+        # (the disk cache of the proofs may be an older one: Bazel takes from it only what has the same inputs)
+        restored = re.search(r"\n      - &compiler\n((?:        .*\n)+)", text)[1]
+        self.assertIn("          fail-on-cache-miss: true\n", restored)
+        self.assertNotIn("restore-keys", restored)
+        for job in ("programs", "crates", "linked"):
             self.assertIn(f"\n  {job}:\n    needs: [ready, compiler]\n    if: needs.compiler.outputs.found == 'true'\n", text)
-        self.assertEqual(text.count("      - *compiler\n"), 1)
+        self.assertEqual(text.count("      - *compiler\n"), 2)
         self.assertIn("      key: ${{ steps.sources.outputs.key }}\n", text)
         # These steps can run after another test fails, but only if the compiler was restored.
         for name in ("Build the changed parts of a crate", "Run the WebAssembly cases", "Test cargo rattle with this compiler"):

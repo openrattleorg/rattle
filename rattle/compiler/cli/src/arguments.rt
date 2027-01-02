@@ -62,6 +62,7 @@ options:
                             baseline generator's code gets tables to unwind by; other code gets
                             none, so with `-O3` or `--fuel` a backtrace may stop early. No segment
                             loads the tables
+  --diagnostic-format json  write one JSON report to stdout for a single build
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build
   --watch                   the same, but each time that one of its files changes
@@ -269,6 +270,8 @@ pub struct Arguments<'a> {
     pub logic: Vec<&'a str>,
     pub logic_hashes: Option<&'a str>,
     pub is_incremental: bool,
+    /// Whether `build` writes its errors to standard output as JSON too.
+    pub json_diagnostics: bool,
     pub watches: bool,
     /// `-g`: tables for debuggers, of the functions of the crates that build compiles from source.
     pub has_debug_info: bool,
@@ -343,6 +346,7 @@ impl<'a> Arguments<'a> {
             is_incremental: false,
             has_debug_info: false,
             debug_picks_baseline: false,
+            json_diagnostics: false,
             watches: false,
             is_untracked: false,
             is_sliced: false,
@@ -455,6 +459,11 @@ impl<'a> Arguments<'a> {
             arguments.debug_picks_baseline = true;
         }
         arguments.check_debug_info()?;
+        if arguments.json_diagnostics
+            && (!matches!(arguments.step, Step::Build) || arguments.is_incremental)
+        {
+            return Err(String::from("error: --diagnostic-format needs a single build"));
+        }
         arguments.check_level()?;
         if arguments.export_output.is_some() && !matches!(arguments.step, Step::Bodies) {
             return Err(String::from("error: only `bodies` takes `--export-output`"));
@@ -894,6 +903,13 @@ impl<'a> Arguments<'a> {
 
     fn set(&mut self, option: &str, value: &'a str) -> Result<(), String> {
         match option {
+            "--diagnostic-format" => {
+                self.json_diagnostics = match value {
+                    "json" => true,
+                    "text" => false,
+                    _ => return Err(String::from("error: --diagnostic-format takes text or json")),
+                };
+            }
             "--crate-name" => self.crate_name = parse_name(value)?,
             "--library-crates" => self.library_crates = parse_names(value)?,
             "--feature" => self.features.push(parse_feature(value)?),
@@ -1021,8 +1037,13 @@ fn is_of_a_built_crate(path: &str) -> bool {
     )
 }
 
+/// Splits a `NAME=PATH` word. A second `=` is refused: with it, the word could be split in two ways, and a file's name
+/// could then say which file is read in its place.
 pub fn name_and_path(word: &str) -> Result<(&str, &str), String> {
-    word.split_once("=").ok_or_else(|| format!("error: expected NAME=PATH, and found `{word}`"))
+    match word.split_once("=") {
+        Some((name, path)) if path.split_once("=").is_none() => Ok((name, path)),
+        _ => Err(format!("error: expected NAME=PATH with one `=`, and found `{word}`")),
+    }
 }
 
 fn parse_step(word: &str) -> Result<Step, String> {

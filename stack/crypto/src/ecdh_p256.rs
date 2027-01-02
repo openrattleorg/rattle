@@ -61,7 +61,8 @@
 //! from the top, and **each window runs 4 doublings and 1 addition**, also when its bits are 0
 //! (the table entry is then the point at infinity). The entry `j * Q` is picked by reading all
 //! 16 and keeping one with a mask, so no memory address depends on the secret. A test counts
-//! the field operations and requires the same number for scalars of every shape.
+//! the field operations and requires the same number for scalars of every shape. The public
+//! key `d * G` uses the signer's tables of the generator, under the same rules.
 //!
 //! The final conversion divides by `Z` with one inversion, which is the exponentiation by the
 //! fixed number `p - 2` and does not depend on the value either.
@@ -165,7 +166,7 @@ impl SecretKey {
 
     /// The public key `d * G`: `0x04 || x || y`, to send as the key share.
     pub fn public_key(&self) -> [u8; PUBLIC_KEY_LEN] {
-        let (x, y) = mul(&self.d, &Point::GENERATOR).to_affine();
+        let (x, y) = Point::mul_generator(&self.d).to_affine();
         let mut out = [0u8; PUBLIC_KEY_LEN];
         out[0] = 4;
         out[1..33].copy_from_slice(&to_be_bytes(&x.to_limbs()));
@@ -400,7 +401,12 @@ mod tests {
             secrets.push(rng.scalar());
         }
         for s in secrets {
-            let ours = SecretKey::from_bytes(&s).unwrap().public_key();
+            let key = SecretKey::from_bytes(&s).unwrap();
+            let ours = key.public_key();
+            // The signer uses the same tables of the generator, so the ladder is asked too.
+            let (x, y) = mul(&key.d, &Point::GENERATOR).to_affine();
+            assert_eq!(ours[1..33], to_be_bytes(&x.to_limbs()));
+            assert_eq!(ours[33..], to_be_bytes(&y.to_limbs()));
             let theirs = p256::SigningKey::from_bytes(&s).unwrap().public_key();
             assert_eq!(ours.to_vec(), theirs.to_vec(), "secret {s:02x?}");
         }

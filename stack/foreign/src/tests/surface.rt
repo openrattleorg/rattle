@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+
+//! A picture drawn into a surface, as the graphics card and the host program see it. Needs no window.
+
+use crate::webview::surface::{BGRA, Memory, RGBA, Surface, draw};
+use crate::webview::{Id, class, dlopen, sel, send, string};
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::mem::transmute;
+use std::ptr::null_mut;
+
+#[allow(clashing_extern_declarations)]
+unsafe extern "C" {
+    fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    #[link_name = "objc_msgSend"]
+    fn send_number(to: Id, sel: *const c_void, a: usize) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send_pair(to: Id, sel: *const c_void, a: Id, b: Id) -> Id;
+}
+
+fn find(framework: &CStr, name: &CStr) -> *mut c_void {
+    const NOW: c_int = 2;
+    // SAFETY: both are C strings, and both answers are checked.
+    let found = unsafe { dlsym(dlopen(framework.as_ptr(), NOW), name.as_ptr()) };
+    assert!(!found.is_null(), "{name:?}");
+    found
+}
+
+const SURFACE: &CStr = c"/System/Library/Frameworks/IOSurface.framework/IOSurface";
+const GRAPHICS: &CStr = c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
+
+/// A surface of the host program, and what the host does with it.
+struct Host(Id);
+
+impl Host {
+    /// Rows of `row` bytes, so there can be some to spare at their ends.
+    fn new(width: usize, height: usize, row: usize, format: &[u8; 4]) -> Self {
+        type Create = unsafe extern "C" fn(Id) -> Id;
+        find(c"/System/Library/Frameworks/Foundation.framework/Foundation", c"NSLog");
+        crate::platform::pooled(|| {
+            // SAFETY: the messages have the types of their methods. The dictionary has the documented keys.
+            unsafe {
+                let wanted = send(class(c"NSMutableDictionary"), sel(c"dictionary"));
+                let format = u32::from_be_bytes(*format) as usize;
+                for (key, value) in [
+                    ("IOSurfaceWidth", width), ("IOSurfaceHeight", height), ("IOSurfaceBytesPerElement", 4),
+                    ("IOSurfaceBytesPerRow", row), ("IOSurfacePixelFormat", format),
+                ] {
+                    let value = send_number(class(c"NSNumber"), sel(c"numberWithUnsignedInteger:"), value);
+                    send_pair(wanted, sel(c"setObject:forKey:"), value, string(key));
+                }
+                let made = transmute::<*mut c_void, Create>(find(SURFACE, c"IOSurfaceCreate"))(wanted);
+                assert!(!made.is_null());
+                Self(made)
+            }
+        })
+    }
+
+    fn number(&self) -> u32 {
+        type Get = unsafe extern "C" fn(Id) -> u32;
+        // SAFETY: the surface is live.
+        unsafe { transmute::<*mut c_void, Get>(find(SURFACE, c"IOSurfaceGetID"))(self.0) }
+    }
+
+    /// Its memory, all rows with their ends.
+    fn bytes(&self) -> &mut [u8] {
+        type Get = unsafe extern "C" fn(Id) -> usize;
+        // SAFETY: the surface is live, and the tests use one slice at a time, while nothing draws.
+        unsafe {
+            let get = |name| transmute::<*mut c_void, Get>(find(SURFACE, name))(self.0);
+            let length = get(c"IOSurfaceGetBytesPerRow") * get(c"IOSurfaceGetHeight");
+            std::slice::from_raw_parts_mut(get(c"IOSurfaceGetBaseAddress") as *mut u8, length)
+        }
+    }
+
+    /// Whether somebody forgot to unlock it: then one more unlock is right.
+    fn is_locked(&self) -> bool {
+        type Lock = unsafe extern "C" fn(Id, u32, *mut u32) -> i32;
+        // SAFETY: the surface is live. For one that is not locked, the answer is an error and nothing happens.
+        unsafe { transmute::<*mut c_void, Lock>(find(SURFACE, c"IOSurfaceUnlock"))(self.0, 0, null_mut()) == 0 }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // SAFETY: the count of `IOSurfaceCreate` is given back once.
+        unsafe { send(self.0, sel(c"release")) };
+    }
+}
+
+/// An image of `width` by `height` pixels, given as red, green, blue and opacity.
+struct Image(Id, #[allow(dead_code)] Vec<u8>);
+
+impl Image {
+    fn new(width: usize, height: usize, mut rgba: Vec<u8>) -> Self {
+        type Named = unsafe extern "C" fn(Id) -> Id;
+        type Create = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, Id, u32) -> Id;
+        assert_eq!(rgba.len(), width * height * 4);
+        // SAFETY: the functions have these types. The context reads the pixels, which are all there, only until the
+        // image is made, which has a copy.
+        unsafe {
+            let named = transmute::<*mut c_void, Named>(find(GRAPHICS, c"CGColorSpaceCreateWithName"));
+            let create = transmute::<*mut c_void, Create>(find(GRAPHICS, c"CGBitmapContextCreate"));
+            let taken = transmute::<*mut c_void, Named>(find(GRAPHICS, c"CGBitmapContextCreateImage"));
+            let space = named(*find(GRAPHICS, c"kCGColorSpaceSRGB").cast::<Id>());
+            let context = create(rgba.as_mut_ptr(), width, height, 8, width * 4, space, RGBA);
+            let image = taken(context);
+            send(space, sel(c"release"));
+            send(context, sel(c"release"));
+            assert!(!image.is_null());
+            Self(image, rgba)
+        }
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        // SAFETY: the count from its making is given back once.
+        unsafe { send(self.0, sel(c"release")) };
+    }
+}
+
+/// Red, half of green, and nothing; then blue, white and nothing.
+fn three_by_two() -> Image {
+    Image::new(3, 2, vec![
+        255, 0, 0, 255, 0, 128, 0, 128, 0, 0, 0, 0, //
+        0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0,
+    ])
+}
+
+#[test]
+fn a_picture_fills_a_surface_in_the_order_of_its_pixels() {
+    for (format, red, green, blue) in [
+        (b"BGRA", [0, 0, 255, 255], [0, 128, 0, 128], [255, 0, 0, 255]),
+        (b"RGBA", [255, 0, 0, 255], [0, 128, 0, 128], [0, 0, 255, 255]),
+    ] {
+        let host = Host::new(3, 2, 64, format);
+        host.bytes().fill(9);
+        let image = three_by_two();
+        let surface = Surface::find(host.number(), (3, 2)).expect("the surface is there");
+        // SAFETY: the image is live.
+        unsafe { surface.show(image.0) }.expect("drawn");
+        let bytes = host.bytes();
+        assert_eq!(bytes[..12], [red, green, [0; 4]].concat(), "{format:?}: what was there does not show");
+        assert_eq!(bytes[64..76], [blue, [255; 4], [0; 4]].concat(), "{format:?}: the second row");
+        assert!(bytes[12..64].iter().chain(&bytes[76..]).all(|byte| *byte == 9), "{format:?}: the ends of the rows");
+        assert!(!host.is_locked(), "{format:?}: it is unlocked again");
+    }
+}
+
+#[test]
+fn a_surface_of_another_size_or_with_other_pixels_is_refused() {
+    let host = Host::new(3, 2, 64, b"BGRA");
+    assert!(Surface::find(host.number(), (3, 2)).is_some());
+    assert!(Surface::find(host.number(), (2, 2)).is_none());
+    assert!(Surface::find(host.number(), (3, 3)).is_none());
+    assert!(Surface::find(0, (3, 2)).is_none(), "no surface has this number");
+    let deep = Host::new(3, 2, 64, b"l10r"); // ten bits for each colour
+    assert!(Surface::find(deep.number(), (3, 2)).is_none());
+}
+
+#[test]
+fn a_surface_ends_with_its_host() {
+    let host = Host::new(3, 2, 64, b"BGRA");
+    let number = host.number();
+    for size in [(3, 2), (4, 2)] {
+        drop(Surface::find(number, size));
+    }
+    let kept = Surface::find(number, (3, 2));
+    drop(host);
+    assert!(Surface::find(number, (3, 2)).is_some(), "kept while it is used");
+    drop(kept);
+    assert!(Surface::find(number, (3, 2)).is_none(), "nothing holds it any more");
+}
+
+#[test]
+fn a_row_too_short_for_its_pixels_is_not_written() {
+    let mut bytes = vec![9; 24];
+    let image = three_by_two();
+    let memory = Memory { start: bytes.as_mut_ptr(), width: 3, height: 2, row: 8, order: BGRA };
+    // SAFETY: the image is live, and nothing else uses the bytes.
+    assert!(unsafe { draw(image.0, &memory) }.is_none());
+    assert!(bytes.iter().all(|byte| *byte == 9));
+}

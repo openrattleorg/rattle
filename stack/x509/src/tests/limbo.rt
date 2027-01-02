@@ -79,7 +79,6 @@ fn allowed(case: &Case, _ours: &Result<(), VerifyError>) -> Option<&'static str>
         ("rfc5280::root-missing-basic-constraints", ANCHOR),
         ("rfc5280::root-non-critical-basic-constraints", ANCHOR),
         ("rfc5280::san::underscore-dns", "an underscore in a host name is read, as private networks use it"),
-        ("rfc5280::serial::zero", "a serial number of zero is read: a real root has it"),
         ("rfc5280::ski::intermediate-missing-ski", KEY_IDS),
         ("rfc5280::ski::root-missing-ski", ANCHOR),
         ("rfc5280::validity::expired-root", "the validity of a trust anchor is not checked (a decision, see the README)"),

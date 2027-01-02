@@ -4,6 +4,7 @@
 //! The command line, and the files.
 
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{names, write};
@@ -116,9 +117,9 @@ fn root(place: &Path) -> Result<(PathBuf, String), String> {
         let folder = if source.ends_with("src") { source.parent().map(|folder| folder.to_path_buf()).unwrap_or(source) } else { source };
         (full, folder)
     } else {
-        let roots = ["src/lib.rt", "src/lib.rt", "src/main.rt", "src/main.rt"];
+        let roots = ["src/lib.rt", "src/main.rt"];
         let file = roots.iter().map(|root| full.join(root)).find(|file| file.is_file());
-        (file.ok_or_else(|| format!("{}: no src/lib.rt or src/lib.rt", place.display()))?, full)
+        (file.ok_or_else(|| format!("{}: no src/lib.rt or src/main.rt", place.display()))?, full)
     };
     let name = folder.file_name().map(|name| name.to_string_lossy().replace('-', "_")).unwrap_or_default();
     Ok((file, name))
@@ -139,4 +140,13 @@ pub fn generate(place: &Path) -> Result<write::Written, String> {
 pub fn verify(path: &str, header: &str) -> Result<(), String> {
     let there = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
     if there.replace("\r\n", "\n") == header { Ok(()) } else { Err(format!("{path} isn't what the crate exports now, so write it again")) }
+}
+
+/// Writes `text` to `out`. A reader that has gone, such as `head` when it has its lines, has what it
+/// wanted: that is no error.
+pub fn print(text: &str, out: &mut impl Write) -> Result<(), String> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(format!("can't write to standard output: {error}")),
+        _ => Ok(()),
+    }
 }

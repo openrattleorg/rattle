@@ -12,14 +12,23 @@ import threading
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "ui-web"), str(HERE.parent)]
 import programs  # noqa: E402
+from chrome import stop  # noqa: E402
 from test import browser  # noqa: E402
 
 PAGE = """<!doctype html><meta charset="utf-8"><main></main>
 <script type="module">
 import {connect} from "./live.js";
 // Count the frames, and look at the page after live.js has applied each.
-let frames = 0, after = () => {};
+let frames = 0, after = () => {}, socket, lost = false;
 window.WebSocket = class extends WebSocket {
+    constructor(url) {
+        super(url);
+        socket = this;
+    }
+    // A connection that is gone, which the browser does not know yet.
+    send(data) {
+        if (!lost) super.send(data);
+    }
     set onmessage(receive) {
         super.onmessage = message => {
             receive(message);
@@ -74,6 +83,24 @@ try {
     type("name", "Adam");
     await until(() => shown().includes("name=Adam"), "the last draft reaches the server");
     check(field("name").value === "Adam", "the last draft stays");
+    // The connection drops while the user types: what they typed is there and sent once it is back.
+    type("name", "Eve");
+    await until(() => shown().includes("name=Eve"), "the name before the drop");
+    const before = field("name");
+    before.focus();
+    lost = true;
+    type("name", "Evel");
+    socket.close();
+    type("name", "Evelyn");
+    before.setSelectionRange(2, 3, "backward");
+    field("alerts").click();
+    lost = false;
+    await until(() => field("name") !== before, "the view of the new connection");
+    check(field("name").value === "Evelyn", "the draft is in the new view: " + field("name").value);
+    check(document.activeElement === field("name") && field("name").selectionStart === 2 &&
+          field("name").selectionDirection === "backward", "the caret stays, at the same end of the selection");
+    await until(() => shown() === "alerts=true name=Evelyn locked=false", "both drafts reach the server");
+    check(field("name").value === "Evelyn" && field("alerts").checked, "both fields show them");
     result = "passed";
 } catch (error) {
     result = error.stack;
@@ -104,12 +131,11 @@ def run(directory):
         except queue.Empty:
             result = "no result within 60 seconds"
         finally:
-            chrome.kill()
-            chrome.wait()
+            stop(chrome)
             process.kill()
     if result != "passed":
         raise SystemExit(result)
-    print("live form: checkboxes, a refused edit and drafts in flight passed")
+    print("live form: checkboxes, a refused edit and drafts in flight and over a dropped connection passed")
 
 
 if __name__ == "__main__":

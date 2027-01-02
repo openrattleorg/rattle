@@ -348,7 +348,9 @@ Most of these apply only to a type that isn't `Unpin`.
 - Calling a `pin self` method that has a result or another argument.
 - A `pin self` method with clauses about IO.
 - Calling a `pin self` method by a triple that changes the thread's account.
-- Overwriting a pinned variable or a `pin` field that is `Copy`.
+- Overwriting a pinned variable that is `Copy`.
+- Overwriting a `pin` field that is `Copy`, beside one that may not be `Unpin`.
+- Overwriting a `pin` field that is `Copy`, beside a field like `T::Item`.
 - Overwriting a pinned `Copy` value through a `&pin mut` parameter that lasts across an `await`. Reborrow it into a variable first.
 - Dropping a pinned struct's fields, if one `pin` field needs a drop and another doesn't.
 - A reborrow of a `&pin mut` that outlasts the field that holds it.

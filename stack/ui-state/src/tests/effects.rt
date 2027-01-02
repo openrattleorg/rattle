@@ -295,3 +295,45 @@ fn rejected_writes_keep_other_work_pending_and_allow_recovery() {
     ui.after_apply().unwrap();
     assert_eq!((ui.peek(output), ui.peek(other)), (Some(&2), Some(&3)));
 }
+
+#[test]
+fn the_last_of_an_effect_s_writes_to_a_signal_wins() {
+    let mut ui = Reactive::new();
+    let value = ui.signal(0);
+    ui.effect(move |cx| {
+        cx.set(value, 1);
+        cx.set(value, 2);
+        None
+    });
+    ui.after_apply().unwrap();
+    assert_eq!(ui.peek(value), Some(&2));
+}
+
+#[test]
+fn an_effect_that_writes_the_same_value_wakes_no_one() {
+    let mut ui = Reactive::new();
+    let value = ui.signal(5);
+    let runs = Rc::new(RefCell::new(0));
+    let count = runs.clone();
+    ui.effect(move |cx| {
+        cx.read(value).unwrap();
+        *count.borrow_mut() += 1;
+        None
+    });
+    ui.effect(move |cx| {
+        cx.set(value, 5);
+        None
+    });
+    ui.after_apply().unwrap();
+    assert_eq!(*runs.borrow(), 1);
+}
+
+#[test]
+fn as_many_effects_as_the_limit_says_settle_in_one_call() {
+    use crate::reactive::MAX_EFFECT_RUNS;
+    let mut ui = Reactive::<u32>::new();
+    for _ in 0..MAX_EFFECT_RUNS {
+        ui.effect(|_| None);
+    }
+    assert_eq!(ui.after_apply(), Ok(()));
+}

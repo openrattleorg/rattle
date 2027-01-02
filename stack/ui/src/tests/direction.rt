@@ -23,3 +23,15 @@ fn a_direction_names_the_attribute_and_counts_from_where_lines_start() {
     assert_eq!(LeftToRight.from_start(30.0, 400.0), 30.0);
     assert_eq!(RightToLeft.from_start(30.0, 400.0), 370.0);
 }
+
+#[test]
+fn every_right_to_left_language_and_script_is_known() {
+    for language in ["ar", "arc", "ckb", "dv", "fa", "he", "iw", "ji", "ks", "nqo", "ps", "sd", "syr", "ug", "ur", "ydd", "yi"] {
+        assert_eq!(TextDirection::of(language), RightToLeft, "{language}");
+        assert_eq!(TextDirection::of(&format!("{language}-Latn")), LeftToRight, "{language}");
+    }
+    for script in ["Adlm", "Arab", "Aran", "Hebr", "Mand", "Mend", "Nkoo", "Rohg", "Samr", "Syrc", "Thaa"] {
+        assert_eq!(TextDirection::of(&format!("en-{script}")), RightToLeft, "{script}");
+    }
+    assert_eq!(TextDirection::of("he-1994"), RightToLeft, "a variant of four digits is no script");
+}

@@ -19,6 +19,8 @@ use crate::{Definition, Head, Item, ItemKind, Items, Library, Owner, Table, Ty};
 use base::{ItemId, ItemIndex};
 use std::sync::Arc;
 
+/// What the items of one library mention, collected once. Items that have all of it know every item of
+/// the library, so its dependents needn't go through them.
 #[derive(Drop)]
 pub struct Needs {
     library: Arc<Library>,
@@ -31,6 +33,8 @@ pub(crate) type Need = (ItemId, Sort, usize);
 
 pub(crate) const ANY_COUNT: usize = usize::MAX;
 
+/// The needs, in one list for each way to check them. Items that meet all three lists know every item
+/// that the lists were made from.
 #[derive(Drop)]
 struct Lists {
     /// What the functions and the unnamed impls mention, once each.
@@ -42,6 +46,8 @@ struct Lists {
 }
 
 impl Needs {
+    /// Goes through all the library's items, and so decodes those of a file. A file has such lists of its
+    /// own, so this is for a library that was made here.
     pub fn of(library: Arc<Library>) -> Self {
         let lists = Lists::of(library.items());
         Needs { library, lists }
@@ -56,6 +62,7 @@ impl Needs {
 }
 
 impl Lists {
+    /// Collects what each of `items` mentions.
     fn of(items: &[Item]) -> Self
         ensures { Suffice result items.now }
     {
@@ -71,6 +78,8 @@ impl Lists {
         lists
     }
 
+    /// Adds what `item` mentions, or the whole item if the lists can't say all of that. `seen` is the
+    /// index that [`add_sort`] keeps for `sorts`.
     fn add(&mut self, item: &Item, seen: &mut ItemIndex)
         ensures { AddsItem self.old self.new item.now }
     {
@@ -82,6 +91,8 @@ impl Lists {
         self.members.extend_from_slice(members_of(item));
     }
 
+    /// Whether `items` have all that is listed. `false` is no error yet: another list may still do, or the
+    /// library's items may be checked one by one.
     fn are_met(&self, items: &Items) -> bool
         ensures { IsTrue result → AreMet items.now self.now }
     {
@@ -107,6 +118,8 @@ pub(crate) fn needs_of(items: &[Item]) -> Vec<Need> {
     sorts
 }
 
+/// Adds the traits that a type names outside its table: those of which it takes only default impls, and
+/// the conditions of its marker traits. They may have any number of parameters.
 fn add_traits_of(sorts: &mut Vec<Need>, definition: &Definition, seen: &mut ItemIndex) {
     'default_only: for &id in definition.default_only() {
         add_sort(sorts, (id, Sort::Trait, ANY_COUNT), seen);
@@ -135,6 +148,7 @@ fn is_plain(item: &Item) -> bool
         && item.has_its_parameters()
 }
 
+/// Whose member a function is. Any item that isn't a function gives `Owner::Module`.
 pub(crate) fn owner_of(item: &Item) -> Owner
     ensures { result ≡ owner_of item.now.kind }
 {
@@ -144,6 +158,7 @@ pub(crate) fn owner_of(item: &Item) -> Owner
     }
 }
 
+/// The ids of an impl's members. Any other item gives none, and so does a trait, though it has methods.
 pub(crate) fn members_of(item: &Item) -> &[ItemId]
     ensures { result.now ≡ members_of item.now.kind }
 {
@@ -153,6 +168,8 @@ pub(crate) fn members_of(item: &Item) -> &[ItemId]
     }
 }
 
+/// Whether `items` have an item for each need, of the same sort and with no more parameters than the
+/// need allows.
 pub(crate) fn has_sorts(items: &Items, sorts: &[Need]) -> bool
     ensures { IsTrue result → HasSorts items.now sorts.now }
 {
@@ -164,6 +181,8 @@ pub(crate) fn has_sorts(items: &Items, sorts: &[Need]) -> bool
     true
 }
 
+/// Adds what the types in `table` name. How many parameters each may have follows from its number of
+/// children, as [`add_head`] says.
 fn add_table(sorts: &mut Vec<Need>, table: &Table, seen: &mut ItemIndex)
     ensures { AddsTable sorts.old sorts.new table.now }
 {
@@ -173,6 +192,9 @@ fn add_table(sorts: &mut Vec<Need>, table: &Table, seen: &mut ItemIndex)
     }
 }
 
+/// Adds the item that `head` names, if any. The item may have no more parameters than the head has
+/// `children`. A bound has no argument for one or two of its trait's parameters, so those are allowed
+/// on top. For a witness by a rule of the language, any number will do.
 #[inline]
 fn add_head(sorts: &mut Vec<Need>, head: Head, children: usize, seen: &mut ItemIndex)
     ensures { AddsHead sorts.old sorts.new head children }
@@ -193,6 +215,8 @@ fn add_head(sorts: &mut Vec<Need>, head: Head, children: usize, seen: &mut ItemI
     }
 }
 
+/// Adds the trait or the impl that a function is a member of. Nothing is added for any other item. The
+/// impl may have no more parameters than the function, which has all of the impl's.
 fn add_owner(sorts: &mut Vec<Need>, item: &Item, seen: &mut ItemIndex)
     ensures { AddsOwner sorts.old sorts.new item.now }
 {
@@ -219,6 +243,8 @@ fn add_sort(sorts: &mut Vec<Need>, need: Need, seen: &mut ItemIndex)
     }
 }
 
+/// Whether the need at `position` covers this one: the same id and sort, and no more parameters
+/// allowed. `position` is only a hint: a wrong one gives `false`, and the need is at worst listed twice.
 #[inline]
 fn is_listed(sorts: &[Need], position: Option<usize>, need: Need) -> bool
     ensures { IsTrue result → AddsSort sorts.now sorts.now need }

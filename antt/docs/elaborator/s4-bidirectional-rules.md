@@ -237,7 +237,7 @@ Cubical structure is written, never inferred.
   All else goes to the compiler of matches (`matches/`).
 - R4.9.4 Directly, each pattern takes a binder of the goal: implicit places that are not written and each `[φ]` before a pattern are entered unseen; an extension type takes all its dimensions at once, as in R4.4.6.
 - R4.9.5 Then the `where` block, then the body against what is left of goal and skeleton.
-- R4.9.6 An `axiom` is its signature alone, in a universe.
+- R4.9.6 An `axiom` is its signature alone, in a universe. Its signature and any leading `mod _` block parameters refuse tactic calls (except `cap`) and synthesized instance lookups (`tactic-in-axiom-statement`, `instance-search-in-axiom-statement`); its signature refuses `unfold … in` (`unfold-in-axiom-statement`), and leading `mod _` block parameters already refuse it in `opened_by` (`unfold-in-outside-a-definition`).
 - R4.9.7 Items go to the kernel as they are made, each after what it names, all or none: constants of `unfold … in`, `where` functions, shared parts (`f.@k`, `f.@call-k`), then the function (R4.14.5).
 - R4.9.8 **`data` and `record`.**
   Parameters (Γ leads) are named and Kan.

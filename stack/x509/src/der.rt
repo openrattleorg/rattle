@@ -68,6 +68,7 @@ pub const fn context_primitive(number: u8) -> u8 {
     0x80 | number
 }
 
+// BEGIN der/src/der.rt, without its clauses. .github/scripts/proved_text.py checks it.
 /// One element: its tag, its content, and all of its bytes with the header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tlv<'a> {
@@ -85,6 +86,67 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// Reads the next element, whatever its tag.
+    #[inline]
+    pub fn read(&mut self) -> Result<Tlv<'a>> {
+        let start = self.pos;
+        if start > self.data.len() {
+            return Err(Error::Truncated);
+        }
+        let rest = &self.data[start..];
+        let Some((&tag, after_tag)) = rest.split_first() else {
+            return Err(Error::Truncated);
+        };
+        if tag & 0x1F == 0x1F {
+            return Err(Error::HighTagNumber);
+        }
+        let Some((&first, tail)) = after_tag.split_first() else {
+            return Err(Error::Truncated);
+        };
+        let (len, n) = if first < 128 {
+            (first as usize, 0)
+        } else {
+            if first == 128 {
+                return Err(Error::IndefiniteLength);
+            }
+            let n = first as usize - 128;
+            if n > 4 {
+                return Err(Error::BadLength);
+            }
+            if n > tail.len() {
+                return Err(Error::Truncated);
+            }
+            let digits = &tail[..n];
+            // No leading zeroes, and lengths below 128 must use the short form.
+            if digits[0] == 0 {
+                return Err(Error::BadLength);
+            }
+            let mut value: u64 = 0;
+            for &digit in digits {
+                value = value * 256 + digit as u64;
+            }
+            if value < 0x80 {
+                return Err(Error::BadLength);
+            }
+            // Keep the conversion checked even on targets with a narrow usize.
+            let length = value as usize;
+            if length as u64 != value {
+                return Err(Error::TooLarge);
+            }
+            (length, n)
+        };
+        let payload = &tail[n..];
+        if len > payload.len() {
+            return Err(Error::Truncated);
+        }
+        let end = start + 2 + n + len;
+        self.pos = end;
+        Ok(Tlv { tag, content: &payload[..len], raw: &rest[..2 + n + len] })
+    }
+}
+// END der/src/der.rt
+
+impl<'a> Reader<'a> {
     pub fn new(data: &'a [u8]) -> Reader<'a> {
         Reader { data, pos: 0 }
     }
@@ -96,51 +158,6 @@ impl<'a> Reader<'a> {
     /// The tag of the next element, if there is one.
     pub fn peek_tag(&self) -> Option<u8> {
         self.data.get(self.pos).copied()
-    }
-
-    /// Reads the next element, whatever its tag.
-    pub fn read(&mut self) -> Result<Tlv<'a>> {
-        let start = self.pos;
-        let rest = &self.data[start..];
-        let (&tag, rest) = rest.split_first().ok_or(Error::Truncated)?;
-        if tag & 0x1F == 0x1F {
-            return Err(Error::HighTagNumber);
-        }
-        let (&first, rest) = rest.split_first().ok_or(Error::Truncated)?;
-        let (len, header, rest) = if first < 0x80 {
-            (usize::from(first), 2, rest)
-        } else if first == 0x80 {
-            return Err(Error::IndefiniteLength);
-        } else {
-            let n = usize::from(first & 0x7F);
-            if n > 4 {
-                return Err(Error::BadLength);
-            }
-            if n > rest.len() {
-                return Err(Error::Truncated);
-            }
-            let (digits, rest) = rest.split_at(n);
-            // The shortest form: no leading zero byte, and a value of 128 or more
-            // (below that, the one-byte form is the only one).
-            if digits[0] == 0 {
-                return Err(Error::BadLength);
-            }
-            let mut value: u64 = 0;
-            for &d in digits {
-                value = (value << 8) | u64::from(d);
-            }
-            if value < 0x80 {
-                return Err(Error::BadLength);
-            }
-            // At most four bytes, so this fits any usize of 32 bits or more.
-            (usize::try_from(value).map_err(|_| Error::TooLarge)?, 2 + n, rest)
-        };
-        if len > rest.len() {
-            return Err(Error::Truncated);
-        }
-        let end = start + header + len;
-        self.pos = end;
-        Ok(Tlv { tag, content: &rest[..len], raw: &self.data[start..end] })
     }
 
     /// Reads the next element and requires this tag.

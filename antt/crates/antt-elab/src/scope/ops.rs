@@ -13,8 +13,9 @@ pub(super) const QUALIFIED: u32 = 1 << 31;
 pub(super) struct Qualified {
     /// `X.◌*◌`
     pub(super) name: String,
-    /// the same as a host may refuse it; none behind `package`
-    path: Option<String>,
+    /// the refusal of the name if a host refuses it or lends a path of its spelling. Said if the operator is read, by what the names
+    /// meant where it was written: a later binder of the sequence may hide the first one
+    refused: Option<ScopeError>,
     /// with the first part as it is written, `X.*`
     pub(super) pattern: Vec<fixity::PatElem>,
     pub(super) info: OpInfo,
@@ -109,12 +110,18 @@ impl<'a, 't> Scoper<'a, 't> {
                 site: it.site,
                 item: it.item,
             };
+            let refused = match name.rooted {
+                true => None,
+                false => {
+                    self.refusal_beside_a_host(&text, &format!("{before}{}", row.spelling), span)
+                }
+            };
             let mut pattern = fixity::pattern(&row.spelling);
             let at = usize::from(pattern[0] == fixity::PatElem::Hole);
             pattern[at] = fixity::PatElem::Part(text.clone());
             self.qualified.0.push(Qualified {
                 name: format!("{module}{}", row.spelling),
-                path: (!name.rooted).then(|| format!("{before}{}", row.spelling)),
+                refused,
                 pattern,
                 info: OpInfo {
                     head,
@@ -195,6 +202,32 @@ impl<'a, 't> Scoper<'a, 't> {
                 .raw_ast()
                 .replace(r, Tm::OpApp { op, parts, args });
         }
+    }
+
+    /// In front of its arguments `M.◌+◌` may be a path that a host lends. Then the infix form is refused where it is read as the
+    /// module's operator: it would pass the lent path by. A host lends nothing in a pattern.
+    #[inline(never)]
+    fn refuse_an_infix_name_that_is_lent(
+        &self,
+        written: &str,
+        in_front: &str,
+        at: Span,
+    ) -> SResult<()> {
+        let lent = |it: LentAs<'_, '_>| it.read > 1 && !matches!(it.means, Lent::Refused(_));
+        if self.pattern_mode || !self.lent_as(in_front).is_some_and(lent) {
+            return Ok(());
+        }
+        self.finds_cold(at, |_| crate::matter::scope::Finding::InfixNameIsLentToo {
+            written: Self::dotted_name(Dotted::plain(written)),
+            in_front: Self::dotted_name(Dotted::plain(in_front)),
+        })
+    }
+
+    /// Why the operator `written`, which is `in_front` in front of its arguments, can't be the module's beside what a host lends.
+    fn refusal_beside_a_host(&self, written: &str, in_front: &str, at: Span) -> Option<ScopeError> {
+        self.refuse_for_the_host(Dotted::plain(in_front), at)
+            .and_then(|()| self.refuse_an_infix_name_that_is_lent(written, in_front, at))
+            .err()
     }
 
     /// Resolve a classified sequence that began at `watermark` (spec §2.4), recording each
@@ -295,9 +328,12 @@ impl<'a, 't> Scoper<'a, 't> {
                     }
                 });
             }
-            if let Some(path) = ops.qualified(*op).and_then(|it| it.path.as_deref()) {
-                let at = parts.first().copied().unwrap_or(span);
-                self.refuse_for_the_host(Dotted::plain(path), at)?;
+            if ops.qualified(*op).is_some_and(|it| it.refused.is_some()) {
+                let at = self.qualified.1 + (op.0 - QUALIFIED) as usize;
+                // (one refusal is kept for the operator, made where it was first looked up: it is told at this use)
+                let mut refused = self.qualified.0[at].refused.take().expect("just seen");
+                refused.span = parts.first().copied().unwrap_or(refused.span);
+                return Err(refused);
             }
             if let Head::Global(g, _) = fixity::Operators::info(&ops, *op).head {
                 self.refuse_a_bundle(g, parts.first().copied().unwrap_or(span))?;

@@ -229,6 +229,21 @@ class Verdict(unittest.TestCase):
             ci_ok.rerun_whole(old)
         self.assertIn("/actions/runs/71/rerun", gh.call_args[0][2])
 
+    def test_an_older_run_that_github_lost_holds_nothing(self):
+        """On 1 Jan 2027 GitHub took the request and left the run queued with no job. It could be neither cancelled nor started."""
+        def of(suite, conclusion, number):
+            return {**check(conclusion, number=number, name="trusted-base"), "check_suite": {"id": suite}}
+        ask = ["a" * 40, "--check", "trusted-base", "--rerun", "--wait"]
+        def refused(_):
+            raise OSError("HTTP 403")
+        for left, code in (([of(2, "success", 2)], 0), ([], 2), ([of(1, "failure", 1), of(2, "success", 2)], 2)):
+            asked, now = [], [0]
+            def pass_time(seconds):
+                now[0] += seconds
+            got = ci_ok.main(ask, lambda *_: left if asked else [of(1, "failure", 1), of(2, "success", 2)], pass_time,
+                             lambda: now[0], rerun=asked.append, rerun_whole=refused)
+            self.assertEqual((got, now[0] < 1000), (code, code == 0), left)
+
     def test_an_answer_github_did_not_give_is_no_pass(self):
         def down(*_):
             raise OSError("no network")

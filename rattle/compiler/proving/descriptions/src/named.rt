@@ -6,12 +6,12 @@
 use crate::Error;
 use crate::data::given::draft_given;
 use crate::outlives::is_relied_on;
-use crate::terms::{call, generated, variable, word};
+use crate::terms::{call, generated, no_regions, variable, word};
 use crate::values::{Arguments, Node, Region, Value, Values};
 use crate::writing::{Draft, description, descriptions, draft, draft_list, in_mir, members};
 use antt::Term;
 use base::ItemId;
-use types::{BoundRef, DataRef, HeadRef, InnerPart, ItemRef, LangItem, Origin, ParameterRef};
+use types::{BoundRef, DataRef, Head, HeadRef, InnerPart, ItemRef, LangItem, Origin, ParameterRef};
 
 impl<'a> Values<'a> {
     /// It cites the type's generated values, reader and name, which `data.rt` has checked.
@@ -237,15 +237,28 @@ impl<'a> Values<'a> {
                 it.item().id(),
                 &arguments.values,
             ),
-            Node::BuiltIn(of, subject, arguments) => match self.built_in_impl(
-                of, &subject, &arguments,
-            ) {
-                Some((id, passed)) => self.draft_impl_witness(id, &passed),
-                None => Draft::Written(Err(Error::NotDescribedYet)),
-            },
+            Node::BuiltIn(of, subject, arguments) => {
+                let Some((id, passed)) = self.built_in_impl(of, &subject, &arguments) else {
+                    return Draft::Written(Err(Error::NotDescribedYet));
+                };
+                self.outside_pointer(value, self.draft_impl_witness(id, &passed))
+            }
             _ if self.is_constant(value) => draft(word("mir_constant")).apply(description(value)),
             _ => draft(word("mir_of")).apply(description(value)),
         }
+    }
+
+    /// For what mentions the types in the signature of a function pointer, given its `Fn` witness. They may have
+    /// the lifetimes that the pointer binds. MIR has none, so any will do.
+    pub fn outside_pointer(&self, witness: &Value<'a>, mentioning: Draft<'a>) -> Draft<'a> {
+        if let Node::BuiltIn(of, subject, _) = self.node(witness)
+            && of.is_for_calls()
+            && let Node::Pointer(Head::Function { binds, .. }, _, signature) = self.node(&subject)
+            && binds > 0
+        {
+            return draft(no_regions()).let_in(&format!("regions-{}", signature.inner), mentioning);
+        }
+        mentioning
     }
 
     fn draft_impl_witness(&self, id: ItemId, arguments: &[Value<'a>]) -> Draft<'a> {

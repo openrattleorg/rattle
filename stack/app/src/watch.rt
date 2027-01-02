@@ -4,7 +4,7 @@
 //! What changed in an app's folder, and what the page must do about it. Pure:
 //! the snapshots come from `run`, which reads the disk.
 //!
-//! A style sheet that changed is swapped in place; a page whose markup
+//! A style sheet that changed is swapped in place where the page links it; a page whose markup
 //! changed has its text patched, which keeps whatever the page's scripts
 //! did; anything else (a script, an image, a file that came or went) reloads
 //! the page, as nothing less is sure to show it.
@@ -101,12 +101,26 @@ pub fn inject(html: &str, mark: &str) -> String {
 /// where the old and new markup differ, so text a script wrote (a counter's
 /// "Clicked 3 times") stays when the markup around it changes. If the shape
 /// of the body changed (other elements, or another number of them), it
-/// reloads instead.
+/// reloads instead. So does a style sheet that no link of the page names: a
+/// sheet that another one imports can't be swapped by itself.
+///
+/// The server names a file as it is on the disk, and an address has `%20` for
+/// a blank and the like, so an address is decoded before the two are compared.
+/// macOS finds a file by either spelling of an accented letter, as one character
+/// or as a letter and an accent, so both sides are normalized.
 pub const RELOAD_JS: &str = r#"// Open Rattle app serve: hot reload while developing.
 (async () => {
   const seen = document.currentScript.dataset.seen;
   const here = location.pathname.endsWith("/") ? location.pathname + "index.html" : location.pathname;
   let shown = await fetch(here, { cache: "no-store" }).then((r) => r.text()).catch(() => null);
+  const names = (address, path) => {
+    const same = (name) => name.normalize() === ("/" + path).normalize();
+    try {
+      return same(decodeURIComponent(address));
+    } catch {
+      return same(address);
+    }
+  };
   const parse = (text) => new DOMParser().parseFromString(text, "text/html").body;
   const same = (a, b) => a.nodeType === b.nodeType && a.nodeName === b.nodeName && a.childNodes.length === b.childNodes.length;
   const patch = (live, before, after) => {
@@ -132,16 +146,19 @@ pub const RELOAD_JS: &str = r#"// Open Rattle app serve: hot reload while develo
   const events = new EventSource("/__app/changes?seen=" + seen);
   events.addEventListener("reload", () => location.reload());
   events.addEventListener("style", (e) => {
+    let swapped = false;
     for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
       const url = new URL(link.href);
-      if (url.pathname === "/" + e.data) {
+      if (names(url.pathname, e.data)) {
         url.searchParams.set("t", Date.now());
         link.href = url.href;
+        swapped = true;
       }
     }
+    if (!swapped) location.reload();
   });
   events.addEventListener("markup", async (e) => {
-    if ("/" + e.data !== here) return;
+    if (!names(here, e.data)) return;
     const text = await (await fetch(here, { cache: "no-store" })).text();
     if (shown === null || !patch(document.body, parse(shown), parse(text))) {
       location.reload();

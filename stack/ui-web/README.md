@@ -141,7 +141,9 @@ host listens while the event captures, so an event that does not bubble
 still reaches the app. Event names are lowercase letters, digits and `-`.
 
 A handler sends events out with `ui_web::emit::emit(name, detail)`. They
-leave after the event's patches, to `mount`'s `emit(name, detail)` option.
+leave after the event's patches, to `mount`'s `emit(name, detail)` option. Outside an event
+that `ui-web` delivered (under `ui-live`, in a server render) nothing would take them:
+`emit` answers `EmitError::NoPage`, as `script::run` does.
 
 [`element.js`](element.js) exports an app as a custom element that plain
 HTML can use. [The dial](examples/dial.rt) is one:
@@ -234,9 +236,10 @@ python3 -B stack/ui-web/test_rich_text.py webkit
 ```
 
 The native-model probe drives the same page adapter in Chrome and applies
-patches from a Linux Rattle program. It checks typing, Undo, trusted HTML
-paste, and DevTools composition, including an edit after the commit. It
-uses the Linux Rattle compiler and runs without the Wasm browser target.
+patches from a Linux Rattle program. It checks typing, Undo, hostile and
+trusted HTML paste, and DevTools composition, including an edit after the
+commit. It uses the Linux Rattle compiler and runs without the Wasm browser
+target.
 
 ```sh
 python3 -B stack/ui-web/test_rich_text.py native
@@ -325,6 +328,8 @@ Posts wait until the snippet sets `onmessage`, as with a message port. A new
 run on a channel takes it over, so later posts reach only the new snippet.
 `channel.signal`, an `AbortSignal`, then aborts for the old one, as it does
 when the app stops: a snippet that holds on to something lets go of it there.
+`channel.host` is the element that the app is mounted in, to look for the app's
+own elements.
 [The scripts example](examples/scripts.rt) returns `6 * 7`, and counts to
 three, replies, then returns the reply.
 
@@ -388,6 +393,45 @@ have, so `show` answers `Failed` there. [The device example](examples/device.rt)
 has a button for each call. `test.py` runs it against stand-ins for the two
 browser objects.
 
+## Camera and microphone
+
+[`media`](src/media.rt) opens the devices for one element of the app, given by
+its `id`. A `<video>` shows the picture, without the sound, so that nobody
+hears themselves:
+
+```rust
+use ui_web::media::{self, Camera, Devices};
+
+media::open("booth", &Devices { element: "view", camera: Some(Camera::Front), microphone: true })?;
+```
+
+The browser asks the person at that moment and not before. Listen with
+`data-on-booth` and read each detail with `media::Update::read(detail)`:
+
+| Call | Updates on the channel |
+|---|---|
+| `media::open(channel, &devices)` | `Open { camera, microphone }`, or `Denied`, `NoDevice`, `Busy`, `Unsupported` or `Failed(reason)` |
+| `media::photo(channel)` | `Photo(photo)`: a JPEG as a `data:` address, with its size |
+| `media::record(channel, most_ms)` | `Recording(url)` after `finish`, after `most_ms`, or when the devices stop |
+| `media::finish(channel)` | Ends the recording |
+| `media::close(channel)` | `Closed` |
+
+`TakenBack` comes when the person takes the permission back or unplugs a device
+while it runs. If one of the two ends, both stop; the app can open the other one
+again. `NotNow` answers a photo or a recording that is not possible, such as a
+photo without a camera.
+
+The devices stop when their element leaves the page, also if the browser was
+still asking, and when its `id` changes, since the renderer can reuse an element
+for another component. They stop with the app too, and when the channel is used
+for something else. A recording stays in memory until it is given to the app as
+one text, so this is for short ones. Browsers open the devices only on HTTPS or
+loopback pages.
+
+[The camera example](examples/camera.rt) has a button for each call.
+It was tried in Chrome with the browser's own test devices when it was written,
+by a test that is not in this repository, and never with a real camera.
+
 ## Print
 
 `print::page("printed")` opens the browser's print dialog after the event, so
@@ -427,6 +471,78 @@ touched the page) or `Unsupported`. A computer with no motor may well say
 `vibrate::stop("shaken")` ends a pattern.
 [The share example](examples/share.rt) does both; `test_share.py` tries each
 answer in Chrome or Chromium.
+
+## Notches and the on-screen keyboard
+
+```rust
+use ui_web::safe_area::{self, CLEAR, Covered};
+
+let screen = Node::new("main")?.attr("style", CLEAR)?;
+safe_area::watch("covered")?;
+```
+
+`watch` lets the page reach the screen's edges (`viewport-fit=cover`, unless
+the page chose for itself) and measures what covers them. It sets `--ui-top`,
+`--ui-right`, `--ui-bottom`, `--ui-left` and `--ui-keyboard` on the page's
+root, in pixels, for `CLEAR` and for your own CSS, and keeps them right as the
+phone turns and the keyboard comes and goes. `CLEAR` is the padding of an
+element that fills the screen, such as a column with a bar at its end: the
+bar then stays above the keyboard. `Covered::read` gives the same five sizes
+to the app. The keyboard's is measured from the screen's edge, so keep clear
+of the larger of `bottom` and `keyboard`, not of the sum.
+
+A browser tells of its keyboard only by showing less of the page. One that
+shrinks the page itself needs nothing more, and `keyboard` stays 0.
+[The safe area example](examples/safe_area.rt) has such a bar. Where it is was
+checked in Chrome when this was written, by a test that is not in this
+repository; the tests here check what the app reads.
+
+## Links that open the app
+
+```rust
+use ui_state::app_links::AppLinks;
+use ui_web::opened;
+
+const LINKS: AppLinks<'static> = AppLinks { hosts: &["notes.example.org"], schemes: &["web+notes"] };
+
+opened::listen("opened")?; // once, as the app starts
+// ... and on each custom event "opened":
+if let Some(address) = opened::read(detail) {
+    history.open(&LINKS, &address)?; // or why it was refused
+}
+```
+
+The first address is the one the page was opened with, so the app starts at
+the page a link names; the server answers every page path with the app's HTML.
+An installed app hears of each later link too, in a browser that has
+`launchQueue`. Set `one_window` in its
+[`Manifest`](../ui-pwa/README.md) so that such a link goes to the open window,
+and `schemes` so that a `web+notes:` link opens the app at all.
+[`AppLinks`](../ui-state/README.md#links-that-open-the-app) decides which
+address is the app's, and refuses the rest. The address bar stays as it is.
+[The opened example](examples/opened.rt) shows where each link leads.
+It was tried in Chrome with good and bad ones when it was written; that test is
+not in this repository.
+
+## Passkeys
+
+```rust
+use ui_web::passkey;
+
+passkey::register("passkey", "/passkey/start", "/passkey/finish")?; // for the account that is signed in
+passkey::sign_in("passkey", "/sign-in/start", "/sign-in/finish")?;  // asks for no name
+```
+
+Each asks your server for a challenge, hands it to the browser, and sends the
+browser's answer back; the server's side is
+[`passkeys`](../passkeys/README.md). Call them from a click.
+`passkey::Outcome::read` says what became of it: `Done` with the text the
+server answered, `Dismissed` (closed, too slow, or no passkey here: browsers
+do not say which), `Exists` when this device has one for the account already,
+`Refused` with the server's status, `Unsupported`, or `Failed` with a reason.
+Offering passkeys in a name field as the person types is not there yet.
+It was tried in Chrome with its virtual authenticator when it was written, by a
+test that is not in this repository.
 
 ## Heavy work in a browser worker
 

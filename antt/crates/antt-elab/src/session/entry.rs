@@ -811,7 +811,8 @@ pub enum Lent<'t> {
 /// longest is read. A text goes on from it by what is lent behind `means` if there are no fields, and by projections. A constructor so named takes nothing of its blocks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LentPath<'t> {
-    /// With `a`, the path is `T.names` for each `T` that means `a`, so a binder that hides `T` hides it too. Where `a` is a type with a member of that name it is refused. Where `a` is
+    /// With `a`, the path is `T.names` for each `T`, a name by itself, that means `a`, so a binder that hides `T` hides it too; behind a module's path to the same
+    /// item nothing lent is read. Where `a` is a type with a member of that name it is refused. Where `a` is
     /// a value it comes before a field `x`, which is still `(T).x`. With none, the path is `names`, two or more, and its first name is no term by itself.
     /// It is read where no variable and nothing lent or opened has that name, and it hides what `uses` and the prelude bring under it. (But see [`Lent::Refused`].)
     pub behind: Option<Lent<'t>>,

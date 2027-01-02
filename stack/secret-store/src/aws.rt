@@ -1,9 +1,9 @@
 //! AWS Secrets Manager: the `GetSecretValue` call.
 //!
 //! Owns: `Config` (region and keys), `Store`, the request it signs with
-//! `object_store::sigv4`, and reading the answer. Finding the keys is the
-//! caller's part: a server on AWS gets its own from the environment or the
-//! metadata service, and they change every few hours.
+//! `object_store::sigv4`, and reading the answer. The keys of a container's
+//! role are `Credentials::of_task_role`, which are renewed while the store
+//! is used. Other keys are the caller's part.
 
 use crate::exchange::Place;
 use crate::{base64, Error, Secret, Version};
@@ -66,7 +66,8 @@ impl Store {
         Ok(Store { config, place: Place::on_this_machine(address)? })
     }
 
-    /// Sets how long one read may take, connecting included.
+    /// Sets how long one read may take, connecting included. Keys of a container's role that run out are replaced
+    /// before that, which can take 5 seconds more.
     pub fn timeout(mut self, timeout: Duration) -> Store {
         self.place.options.timeout = timeout;
         self
@@ -92,12 +93,13 @@ impl Store {
             Header::new("x-amz-target", "secretsmanager.GetSecretValue"),
         ];
         // The token may come with the keys instead. One that is in the headers is signed once.
-        if let Some(token) = self.config.session_token.as_ref().or(self.config.credentials.session_token.as_ref()) {
+        let credentials = self.config.credentials.current().map_err(Error::Keys)?;
+        if let Some(token) = credentials.session_token.as_ref().or(self.config.session_token.as_ref()) {
             headers.push(Header::new("x-amz-security-token", token));
         }
         let mut request = self.place.request("POST", "/")?;
         let signed = sigv4::sign(
-            &self.config.credentials,
+            &credentials,
             "POST",
             "/",
             "",

@@ -352,6 +352,9 @@ impl<'a> Builder<'a> {
         self.openings.innermost = self.openings.current().and_then(|it| it.site.outer);
     }
 
+    /// Swaps the innermost opening's rows with the current scope's, so that the opening's own callee
+    /// table is in force inside it while the scope around's waits in its `rows`. `enter_opening` and
+    /// `leave_opening` each call it once, to swap in and to swap back.
     fn swap_callees(&mut self) {
         if let Some(number) = self.openings.innermost
             && let Some(it) = self.openings.all.get_mut(number)
@@ -367,6 +370,10 @@ impl<'a> Builder<'a> {
 
     // The walk
 
+    /// Starts one `with_witness`: it checks that the operand's `dyn` lowers to an opening, records the
+    /// site, forks the state so that the body's ways can join when it ends, and enters the opening, so
+    /// that the hidden type has a name inside. The variable then stands for the opened value. It fails,
+    /// often as `MISPLACED`, when the opening can't be lowered here.
     pub(crate) fn begin_opening(
         &mut self,
         hidden: Hidden<'a>,
@@ -505,6 +512,10 @@ impl<'a> Builder<'a> {
         Ok(self.instance(draft))
     }
 
+    /// The checker's `Boxing` for an opening of a box, whose allocator is the second operand: a record of
+    /// the owner's local, the allocator and its kind, with the type of the box. `begin_opening` calls it
+    /// only when the call has an allocator operand, and the opening then reveals a box rather than a
+    /// reference.
     fn boxing(
         &mut self,
         owner: Variable<'a>,
@@ -542,6 +553,8 @@ impl<'a> Builder<'a> {
         self.ask(&format!("{name}-ends"), claim)
     }
 
+    /// The region's keys that are local ones, as a list. The opening's `fixed_keys` names these: they
+    /// are known inside the opening from outside, and are not begun again.
     fn local_keys_in(&self, region: Expr<'a>) -> Expr<'a> {
         let mut keys = Vec::new();
         for &key in &self.keys_in(region) {
@@ -552,6 +565,9 @@ impl<'a> Builder<'a> {
         self.exprs.list(&keys)
     }
 
+    /// Whether this opening may happen here. It refuses an opening beside the fields of a pinned
+    /// struct, one inside an opening of the same hidden type, and, in a function that promises to end,
+    /// a `dyn` whose methods may not always return.
     fn may_open(&mut self, hidden: Hidden<'a>, object: &Type<'a>) -> Result<(), Unsupported> {
         self.check_none_projects()?;
         if self
@@ -570,6 +586,8 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// The lowered opening that the hidden type's parameter names, with the scope's code and its
+    /// numbering. `None` when there is none for it, which `begin_opening` then refuses as `MISPLACED`.
     fn lowered_opening(
         &self,
         hidden: Hidden<'a>,
@@ -606,6 +624,8 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Notes that a way jumps to `label`. Every opening around whose first label comes after it is one
+    /// that the jump leaves, so the label joins its `labels`: the labels outside that it jumps to.
     pub(crate) fn note_label(&mut self, label: u32) {
         let number = self.exprs.number(label);
         for site in &self.openings.around() {

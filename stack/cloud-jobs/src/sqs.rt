@@ -6,15 +6,15 @@
 //! The queue hides a job from others when it gives it out, and shows it again after a time if nobody deleted it. So a
 //! job whose machine stops in the middle is not lost.
 
-use crate::{Job, Once};
+use crate::{field, finish, seconds, text, Held, Job, Once, LONGEST_RETRY};
 use aws::{Api, Keys};
 use client::url::Url;
 use client::Roots;
 use json::Value;
-use std::fmt;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
+
+pub use crate::{Error, Outcome};
 
 const TYPE: &str = "application/x-amz-json-1.0";
 
@@ -30,37 +30,6 @@ const MAX_HIDDEN: Duration = Duration::from_secs(12 * 3600);
 const MAX_DELAY: Duration = Duration::from_secs(900);
 const MAX_WAIT: Duration = Duration::from_secs(20);
 
-/// Why a request was not done. No text in it is or holds a job or a key of the account.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Error {
-    /// The address of the queue, the region or the account's key is not one that is used here. Says why.
-    BadQueue(&'static str),
-    /// The queue would not take this job. Says why. Nothing was sent.
-    BadJob(&'static str),
-    /// The queue refused: the status, and its word for it if there is one.
-    Service(u16, String),
-    /// No answer. A job may have been sent.
-    Connection(client::Error),
-    /// The answer is not what the service sends.
-    Unreadable,
-    /// `Once` did not work: its text.
-    Once(String),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::BadQueue(why) | Error::BadJob(why) => f.write_str(why),
-            Error::Service(status, word) => write!(f, "the queue answered {status} {word}"),
-            Error::Connection(error) => write!(f, "no answer: {error:?}"),
-            Error::Unreadable => f.write_str("the answer cannot be read"),
-            Error::Once(why) => write!(f, "cannot tell which jobs were done: {why}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
 impl From<aws::Error> for Error {
     fn from(error: aws::Error) -> Error {
         match error {
@@ -70,17 +39,6 @@ impl From<aws::Error> for Error {
             aws::Error::Unreadable => Error::Unreadable,
         }
     }
-}
-
-/// What came of one job.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// It succeeded, and is deleted.
-    Done,
-    /// It was done before and delivered again. It did not run, and is deleted.
-    Repeated,
-    /// It failed or panicked: why, and after which time it comes back.
-    Failed(String, Duration),
 }
 
 /// One queue.
@@ -190,13 +148,13 @@ impl Queue {
 
     /// Takes the job out of the queue for good.
     pub fn delete(&self, job: &Job) -> Result<(), Error> {
-        let asked = self.ask(vec![field("ReceiptHandle", text(&job.receipt))]);
+        let asked = self.ask(vec![field("ReceiptHandle", text(&job.receipt.lock()))]);
         Ok(self.api.tell("AmazonSQS.DeleteMessage", &asked)?)
     }
 
     /// Lets a job that still runs stay hidden for `time` from now on, at most 12 hours in all.
     pub fn keep(&self, job: &Job, time: Duration) -> Result<(), Error> {
-        let asked = self.ask(vec![field("ReceiptHandle", text(&job.receipt)), field("VisibilityTimeout", seconds(time.min(MAX_HIDDEN)))]);
+        let asked = self.ask(vec![field("ReceiptHandle", text(&job.receipt.lock())), field("VisibilityTimeout", seconds(time.min(MAX_HIDDEN)))]);
         Ok(self.api.tell("AmazonSQS.ChangeMessageVisibility", &asked)?)
     }
 
@@ -217,51 +175,24 @@ impl Queue {
     /// example by checking an attempt or version before committing); `Once` alone does not do this.
     pub fn work(&self, wait: Duration, once: &dyn Once, run: impl FnOnce(&Job) -> Result<(), String>) -> Result<Option<Outcome>, Error> {
         let Some(job) = self.receive(wait)? else { return Ok(None) };
-        // If this fails, the job comes back after `hold`.
-        if once.is_done(&job.id).map_err(Error::Once)? {
-            self.delete(&job)?;
-            return Ok(Some(Outcome::Repeated));
-        }
-        match catch_unwind(AssertUnwindSafe(|| run(&job))).unwrap_or_else(|_| Err("it panicked".to_string())) {
-            Ok(()) => {
-                // First this: if the job is not deleted after all, it comes back and is known.
-                let known = once.set_done(&job.id);
-                self.delete(&job)?;
-                known.map_err(Error::Once)?;
-                Ok(Some(Outcome::Done))
-            }
-            Err(why) => {
-                let time = self.wait_after(job.tries);
-                self.give_back(&job, time)?;
-                Ok(Some(Outcome::Failed(why, time)))
-            }
-        }
+        finish(self, &job, (self.retry, LONGEST_RETRY), once, run).map(Some)
     }
 
-    fn wait_after(&self, tries: u32) -> Duration {
-        let doubled = 1u32.checked_shl(tries.saturating_sub(1)).unwrap_or(u32::MAX);
-        self.retry.saturating_mul(doubled).min(Duration::from_secs(3600))
-    }
-
+    /// The fields of a request, with the queue's address.
     fn ask(&self, mut fields: Vec<(String, Value)>) -> Value {
         fields.push(field("QueueUrl", text(&self.url)));
         Value::Object(fields.into())
     }
 }
 
-/// Builds one key-value pair for an SQS JSON request body.
-fn field(name: &str, value: Value) -> (String, Value) {
-    (name.to_string(), value)
-}
+impl Held for Queue {
+    fn delete(&self, job: &Job) -> Result<(), Error> {
+        Queue::delete(self, job)
+    }
 
-/// Wraps a string slice as an owned JSON string value for an SQS request field.
-fn text(text: &str) -> Value {
-    Value::String(text.to_string())
-}
-
-/// Whole seconds, rounded up, so that nothing happens too early.
-fn seconds(time: Duration) -> Value {
-    Value::Number(time.as_secs_f64().ceil())
+    fn give_back(&self, job: &Job, time: Duration) -> Result<Duration, Error> {
+        Queue::give_back(self, job, time).map(|()| time)
+    }
 }
 
 /// The one job in the answer. The outer `None`: it cannot be read.
@@ -276,5 +207,5 @@ fn read(answer: &Value) -> Option<Option<Job>> {
     };
     let word = |name: &str| message.get(name)?.as_str().map(str::to_string);
     let tries = message.get("Attributes")?.get("ApproximateReceiveCount")?.as_str()?.parse().ok()?;
-    Some(Some(Job { id: word("MessageId")?, body: word("Body")?, tries, receipt: word("ReceiptHandle")? }))
+    Some(Some(Job { id: word("MessageId")?, body: word("Body")?, tries, receipt: word("ReceiptHandle")?.as_str().into(), ends: None }))
 }
