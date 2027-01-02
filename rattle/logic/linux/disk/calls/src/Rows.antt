@@ -1,0 +1,163 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rows of the calls that `Effect` describes show what it reads, in the places where it looks.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use Buffer, Footprint
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, find
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleLinux.Proofs use kinds_of
+from RattleLinux.Row use Row
+from RattleLinux.Rows use rows
+from RattleLinux.SystemCalls use same_name
+from RattleLinux.Translation use add_operands
+from native.Bool use ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+-- What the trace shows of a call with these operands.
+abbrev pub shown : String → List Value → Option Footprint
+shown name operands = bind (find (λ (it : Row). same_name it.name name) rows) λ row.
+    add_operands operands (length (kinds_of row)) (kinds_of row) operands
+      (record { arguments = []; sent = []; filled = [] })
+
+abbrev some_bytes : Pointer → ℕ → Buffer
+some_bytes start size = record { start = start; size = size }
+
+abbrev word : ℕ → Value
+word n = int u64 (pos n)
+
+abbrev half : ℕ → Value
+half n = int u32 (pos n)
+
+-- What Linux takes as a buffer: here, one of bytes and not empty.
+one_each : (size : ℕ) → suc size * 1 ≡ suc size
+one_each size = omega
+
+isnt_empty : (size : ℕ) → ltb 0 (suc size) ≡ true
+isnt_empty size = (ltb-eq-true_iff 0 (suc size)).1 omega
+
+pub write_shows : (descriptor size : ℕ) (start : Pointer)
+    → shown "write" [ half descriptor, ptr start, word (suc size) ]
+      ≡ some (record {
+        arguments = [ descriptor, suc size ];
+        sent = [ some_bytes start (suc size) ];
+        filled = [];
+      })
+write_shows descriptor size start = rw (one_each size, isnt_empty size) refl
+
+pub pwrite64_shows : (descriptor size at : ℕ) (start : Pointer)
+    → shown "pwrite64" [ half descriptor, ptr start, word (suc size), word at ]
+      ≡ some (record {
+        arguments = [ descriptor, suc size, at ];
+        sent = [ some_bytes start (suc size) ];
+        filled = [];
+      })
+pwrite64_shows descriptor size at start = rw (one_each size, isnt_empty size) refl
+
+pub fsync_shows : (descriptor : ℕ)
+    → shown "fsync" [ half descriptor ]
+      ≡ some (record { arguments = [ descriptor ]; sent = []; filled = [] })
+fsync_shows descriptor = refl
+
+pub fdatasync_shows : (descriptor : ℕ)
+    → shown "fdatasync" [ half descriptor ]
+      ≡ some (record { arguments = [ descriptor ]; sent = []; filled = [] })
+fdatasync_shows descriptor = refl
+
+pub close_shows : (descriptor : ℕ)
+    → shown "close" [ half descriptor ]
+      ≡ some (record { arguments = [ descriptor ]; sent = []; filled = [] })
+close_shows descriptor = refl
+
+pub ftruncate_shows : (descriptor size : ℕ)
+    → shown "ftruncate" [ half descriptor, word size ]
+      ≡ some (record { arguments = [ descriptor, size ]; sent = []; filled = [] })
+ftruncate_shows descriptor size = refl
+
+pub open_shows : (flags mode size : ℕ) (path : Pointer)
+    → shown "open" [ ptr path, half flags, half mode, word (suc size) ]
+      ≡ some (record {
+        arguments = [ flags, mode ];
+        sent = [ some_bytes path (suc size) ];
+        filled = [];
+      })
+open_shows flags mode size path = rw (one_each size, isnt_empty size) refl
+
+pub rename_shows : (from_size to_size : ℕ) (from_path to_path : Pointer)
+    → shown "rename" [ ptr from_path, ptr to_path, word (suc from_size), word (suc to_size) ]
+      ≡ some (record {
+        arguments = [];
+        sent = [ some_bytes from_path (suc from_size), some_bytes to_path (suc to_size) ];
+        filled = [];
+      })
+rename_shows from_size to_size from_path to_path =
+    rw (one_each from_size, isnt_empty from_size, one_each to_size, isnt_empty to_size) refl
+
+pub unlink_shows : (size : ℕ) (path : Pointer)
+    → shown "unlink" [ ptr path, word (suc size) ]
+      ≡ some (record { arguments = []; sent = [ some_bytes path (suc size) ]; filled = [] })
+unlink_shows size path = rw (one_each size, isnt_empty size) refl
+
+-- ---- The calls that take a folder's descriptor, and those about a file's mode and owner
+
+pub openat_shows : (folder flags mode size : ℕ) (path : Pointer)
+    → shown "openat" [ half folder, ptr path, half flags, half mode, word (suc size) ]
+      ≡ some (record {
+        arguments = [ folder, flags, mode ];
+        sent = [ some_bytes path (suc size) ];
+        filled = [];
+      })
+openat_shows folder flags mode size path = rw (one_each size, isnt_empty size) refl
+
+pub renameat2_shows :
+    (from_folder to_folder flags from_size to_size : ℕ) (from_path to_path : Pointer)
+    → shown "renameat2" [ half from_folder, ptr from_path, half to_folder, ptr to_path, half flags,
+        word (suc from_size), word (suc to_size) ]
+      ≡ some (record {
+        arguments = [ from_folder, to_folder, flags ];
+        sent = [ some_bytes from_path (suc from_size), some_bytes to_path (suc to_size) ];
+        filled = [];
+      })
+renameat2_shows from_folder to_folder flags from_size to_size from_path to_path =
+    rw (one_each from_size, isnt_empty from_size, one_each to_size, isnt_empty to_size) refl
+
+pub unlinkat_shows : (folder flags size : ℕ) (path : Pointer)
+    → shown "unlinkat" [ half folder, ptr path, half flags, word (suc size) ]
+      ≡ some (record {
+        arguments = [ folder, flags ];
+        sent = [ some_bytes path (suc size) ];
+        filled = [];
+      })
+unlinkat_shows folder flags size path = rw (one_each size, isnt_empty size) refl
+
+pub newfstatat_shows : (folder flags size : ℕ) (path status : Pointer)
+    → shown "newfstatat" [ half folder, ptr path, ptr status, half flags, word (suc size) ]
+      ≡ some (record {
+        arguments = [ folder, flags ];
+        sent = [ some_bytes path (suc size) ];
+        filled = [ some_bytes status 144 ];
+      })
+newfstatat_shows folder flags size path status = rw (one_each size, isnt_empty size) refl
+
+pub fstat_shows : (descriptor : ℕ) (status : Pointer)
+    → shown "fstat" [ half descriptor, ptr status ]
+      ≡ some (record { arguments = [ descriptor ]; sent = []; filled = [ some_bytes status 144 ] })
+fstat_shows descriptor status = refl
+
+pub fchmod_shows : (descriptor mode : ℕ)
+    → shown "fchmod" [ half descriptor, half mode ]
+      ≡ some (record { arguments = [ descriptor, mode ]; sent = []; filled = [] })
+fchmod_shows descriptor mode = refl
+
+pub fchown_shows : (descriptor owner group : ℕ)
+    → shown "fchown" [ half descriptor, half owner, half group ]
+      ≡ some (record { arguments = [ descriptor, owner, group ]; sent = []; filled = [] })
+fchown_shows descriptor owner group = refl

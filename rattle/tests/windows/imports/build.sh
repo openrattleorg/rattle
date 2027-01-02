@@ -22,17 +22,17 @@ mkdir -p "$out"
 "$imports_checker" --check "$here/../../.."
 "$imports_checker" --list "$here/../../.." > "$out/imports.txt"
 
-# The table: the runtime's 13 functions first (three of the synch DLL, then ten of `kernel32.dll`), then what the program calls from `kernel32.dll` in
+# The table: the runtime's 14 functions first (three of the synch DLL, then eleven of `kernel32.dll`), then what the program calls from `kernel32.dll` in
 # the order of the list (the order of kernel32.rt), then each other DLL in the order of the list with its functions in
 # that order too. A function that the runtime imports already keeps its slot. The entry is the first instruction of
 # the runtime's `_start` (and rsp, -16).
-runtime=api-ms-win-core-synch-l1-2-0.dll!WaitOnAddress,api-ms-win-core-synch-l1-2-0.dll!WakeByAddressSingle,api-ms-win-core-synch-l1-2-0.dll!WakeByAddressAll,kernel32.dll!TerminateProcess,kernel32.dll!GetStdHandle,kernel32.dll!WriteFile,kernel32.dll!VirtualAlloc,kernel32.dll!VirtualFree,kernel32.dll!SetErrorMode,kernel32.dll!CreateThread,kernel32.dll!CloseHandle,kernel32.dll!SwitchToThread,kernel32.dll!GetLastError
+runtime=api-ms-win-core-synch-l1-2-0.dll!WaitOnAddress,api-ms-win-core-synch-l1-2-0.dll!WakeByAddressSingle,api-ms-win-core-synch-l1-2-0.dll!WakeByAddressAll,kernel32.dll!TerminateProcess,kernel32.dll!GetStdHandle,kernel32.dll!WriteFile,kernel32.dll!VirtualAlloc,kernel32.dll!VirtualFree,kernel32.dll!SetErrorMode,kernel32.dll!CreateThread,kernel32.dll!CloseHandle,kernel32.dll!SwitchToThread,kernel32.dll!GetLastError,kernel32.dll!VirtualQuery
 entry=4883e4f0
 # `println!` from `std`'s Windows layer, which every program here that prints reaches (it writes to a console, a file,
 # a pipe or a socket, so it reaches `ws2_32.dll` too).
 k=kernel32.dll!; printing=${k}GetLastError,${k}GetConsoleMode,${k}WriteConsoleW,${k}GetFileType,ws2_32.dll!WSAGetLastError,ws2_32.dll!send,ws2_32.dll!sendto,ws2_32.dll!getsockopt
-# What each program's code reaches besides the runtime's 13 (`--uses`: the table is those, in the order of the closed list).
-# GetStdHandle and GetLastError are among the 13.
+# What each program's code reaches besides the runtime's 14 (`--uses`: the table is those, in the order of the closed list).
+# GetStdHandle and GetLastError are among the 14.
 declare -A table=(
   [each_dll]="$printing,${k}GetCurrentProcess,${k}GetCurrentProcessId,${k}GetStdHandle,${k}SetLastError,bcryptprimitives.dll!ProcessPrng,iphlpapi.dll!GetNetworkParams,ws2_32.dll!WSAStartup,ws2_32.dll!WSACleanup"
   [args]="$printing,${k}CreateFileW,${k}ReadFile,${k}SetFilePointerEx,${k}CloseHandle"

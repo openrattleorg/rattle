@@ -312,7 +312,6 @@ Such a program can get a verdict, which is about the code that runs.
 - A `|` that binds a variable in a very long pattern is tested twice. If a constant's `==` changes its answer, that can trap, or silently bind another alternative.
 - On a `Box<F>` or a `&mut F`, `Future::poll` runs in place of `F`'s own `poll`.
 - A constant may read a writable static through a raw pointer, and one that isn't a scalar can then see later writes.
-- If `A: Send`, a method of `impl dyn A + Send` can run on a `&dyn A`, since they are one type.
 - Comparing two lists can give a literal in one the other's type, and not its default, as when both are `Cow`s or the right one's element type isn't known yet.
 - A `Copy` closure that is `FnOnce` only by the supertrait of a `for<'a>` bound is taken for `FnMut`, so it keeps its state between calls.
 - An array pattern's variables are dropped from last to first, even after a `..`.
@@ -322,7 +321,7 @@ Such a program can get a verdict, which is about the code that runs.
 - An empty text from a `Display` impl or a passed `fmt::Arguments` doesn't reach the writer, so it misses that writer's error.
 - In a closure that writes through a `&mut` whose variable `p` has no `mut`, `&p` is the address of the closure's own copy.
 - A glob import can swap `core`'s silent `panic!` and assertions with `std`'s, which print. A dependency's macro can replace a prelude macro by writing a `macro_rules!` or a `use`.
-- A macro's fragment goes by Rattle's grammar, so `pin x` matches a `$p:pat`. `local_inner_macros` doesn't reach a macro that another crate's macro writes. `stringify!` spaces a few tokens in its own way, and breaks no long line. `column!` counts in bytes what a `cfg` erased from its line. `stringify!` keeps the carriage return of a line break inside a literal, and a macro's rule can fail to match such a literal or doc comment, so that another rule runs.
+- A macro's fragment goes by Rattle's grammar, so `pin x` matches a `$p:pat`. `local_inner_macros` doesn't reach a macro that another crate's macro writes. `stringify!` spaces a few tokens in its own way, and breaks no long line. `column!` counts in bytes what a `cfg` erased from its line.
 - A dependency can forge a test's entry, by exporting the name `__test_ID`.
 - If an argument changes a `&mut` through a raw pointer, a method that is called on it can get the new target. So can `+=` of a reference.
 - What is left of an array after a pattern is dropped from first to last, and a derived `==` compares fields in their written order.

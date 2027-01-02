@@ -14,6 +14,7 @@ folder with `rattle` and `std/`, which rattle/bootstrap/release.sh makes).
 Run: python3 -m unittest discover -s tests -v
 """
 
+import http.client
 import json
 import os
 import re
@@ -1088,6 +1089,77 @@ class Build(Base):
             shutil.rmtree(folder)
 
 
+class Panic(Base):
+    """`--panic`: every step of one program gets the same choice, and the library that was built with it."""
+
+    def setUp(self):
+        super().setUp()
+        shutil.copytree(self.compiler / "std", self.compiler / "std-unwind")
+
+    def libraries(self, command):
+        """The folders of the standard library's files in a command."""
+        paths = [Path(arg.rpartition("=")[2]) for arg in command]
+        return {p.parent.name for p in paths if p.stem in STD and p.suffix != ""}
+
+    def check_every_step(self, flags, std):
+        shutil.rmtree(self.work / "app", ignore_errors=True)
+        folder = self.two_crates()
+        for command in (("build",), ("build", "--release"), ("run",), ("check",), ("build", "--lib")):
+            if command[-1] == "--lib":
+                write(folder / "Rattle.json", json.dumps({"name": "app", "version": "0.1.0", "crates": {
+                    "app_a": {"path": "crates/app_a", "deps": ["std"]},
+                    "app_b": {"path": "crates/app_b", "deps": ["std", "app_a"]}}}))
+            shutil.rmtree(folder / "target", ignore_errors=True)
+            self.fake.calls.clear()
+            code, _, err = self.run_in(folder, *command, *flags, "--compiler", str(self.compiler))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(self.fake.calls)
+            for step, _ in self.fake.calls:
+                with self.subTest(command=command, step=step[1]):
+                    given = [step[i + 1] for i, arg in enumerate(step) if arg == "--panic"]
+                    self.assertEqual(given, ["unwind"] if std == "std-unwind" else [])
+                    self.assertEqual(self.libraries(step), {std})
+
+    @unittest.skipUnless(POSIX, "the stand-in's program is a shell script")
+    def test_unwind_reaches_every_step_with_its_own_library(self):
+        self.check_every_step(("--panic", "unwind"), "std-unwind")
+
+    @unittest.skipUnless(POSIX, "the stand-in's program is a shell script")
+    def test_the_default_is_abort_and_its_commands_are_the_ones_of_before(self):
+        self.check_every_step((), "std")
+        self.check_every_step(("--panic", "abort"), "std")
+
+    def test_the_other_choice_builds_again_and_the_same_one_does_not(self):
+        folder = self.two_crates()
+        # one for the program, and three for each library
+        for flags, steps in (((), 7), (("--panic", "unwind"), 7), (("--panic", "unwind"), 0), ((), 7)):
+            self.fake.calls.clear()
+            self.assertEqual(self.build(folder, *flags)[0], 0)
+            self.assertEqual(len(self.fake.calls), steps, flags)
+
+    def test_a_package_without_that_library_is_refused_before_anything_runs(self):
+        folder = self.project()
+        shutil.rmtree(self.compiler / "std-unwind")
+        code, _, err = self.build(folder, "--panic", "unwind")
+        self.assertEqual(code, 1)
+        self.assertIn("%s has no `std-unwind/std.rti`" % self.compiler, err)
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.build(folder)[0], 0)
+
+    def test_the_library_that_the_environment_names_is_kept(self):
+        folder = self.project()
+        shutil.move(str(self.compiler / "std-unwind"), str(self.tmp / "mine"))
+        os.environ["RATTLE_STD"] = str(self.tmp / "mine")
+        code, _, err = self.build(folder, "--panic", "unwind")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.libraries(self.fake.calls[0][0]), {"mine"})
+
+    def test_another_word_is_refused(self):
+        code, _, err = self.build(self.project(), "--panic", "catch")
+        self.assertEqual((code, self.fake.calls), (2, []))
+        self.assertIn("invalid choice: 'catch'", err)
+
+
 class Windows(Base):
     """The Windows compiler's command line is the one of its package's build.cmd."""
 
@@ -1417,6 +1489,79 @@ class RealCompiler(unittest.TestCase):
                 for command in ("build", "check"):
                     done = self.cargo(folder, command)
                     self.assertEqual(done.returncode, status, (name, command, done.stderr))
+
+    SERVER = """\
+#![dialect(Rust)]
+
+use http::{response::Response, router::Router};
+use server::{serve, Call, Handler};
+
+fn main() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    println!("{}", listener.local_addr().unwrap().port());
+    let router = Router::new().route("GET", "/item/:number", Box::new(|call: &Call| {
+        let number: usize = call.param("number").unwrap().parse().unwrap();
+        Response::text(200, ["first", "second"][number])
+    }) as Handler);
+    serve(listener, router).unwrap();
+}
+"""
+
+    def stack_crates(self, name):
+        """The crate `name` of stack/ and all below it, each with its folder and `deps`, from the list in test.sh."""
+        listed = (SCRIPT.parents[1] / "test.sh").read_text(encoding="utf-8").partition("\nCRATES=(")[2].partition("\n)")[0]
+        crates = {crate: (folder, below.split(",") if below else [])
+                  for folder, crate, below in re.findall(r'^ *"([^:"]+):([^:"]+):([^:"]*)"', listed, re.M)}
+        found, left = {}, [name]
+        while left:
+            crate = left.pop()
+            if crate not in found:
+                found[crate] = crates[crate]
+                left += crates[crate][1]
+        return found
+
+    def answers(self, program, paths):
+        """What the server `program` answers to each path (None: nothing), and its status after that (None: it runs)."""
+        found = []
+        with subprocess.Popen([str(program)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as server:
+            try:
+                port = int(server.stdout.readline())
+                for path in paths:
+                    client = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                    try:
+                        client.request("GET", path)
+                        found.append(client.getresponse().status)
+                    except (http.client.HTTPException, OSError):
+                        found.append(None)
+                        server.wait(timeout=30)
+                    finally:
+                        client.close()
+                return found, server.poll()
+            finally:
+                server.kill()
+
+    @unittest.skipUnless(REAL and (Path(REAL) / "std-unwind").is_dir(), "the compiler package has no std-unwind/")
+    def test_a_server_outlives_a_handler_that_panics_only_with_panic_unwind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "app"
+            crates = self.stack_crates("server")
+            for name, (where, _) in crates.items():
+                shutil.copytree(SCRIPT.parents[1] / where / "src", folder / name / "src")
+            write(folder / "src/main.rt", self.SERVER)
+            write(folder / "Rattle.json", json.dumps({"name": "app", "version": "0.1.0", "crates": dict(
+                {name: {"path": name, "deps": ["std"] + deps} for name, (_, deps) in crates.items()},
+                app={"path": ".", "deps": ["std", "http", "server"]})}))
+            paths = ["/item/1", "/item/2", "/item/x", "/item/0"]
+            unwind = ("--panic", "unwind")
+            for flags, built, expected, ends in (
+                    ((), "debug", [200, None, None, None], cargo_rattle._PANICKED),
+                    (unwind, "debug", [200, 500, 500, 200], (None,)),
+                    (unwind + ("--release",), "release", [200, 500, 500, 200], (None,))):
+                done = self.cargo(folder, "build", *flags)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                answers, status = self.answers(folder / "target" / built / "app", paths)
+                self.assertEqual(answers, expected, flags)
+                self.assertIn(status, ends, flags)
 
 
 if __name__ == "__main__":

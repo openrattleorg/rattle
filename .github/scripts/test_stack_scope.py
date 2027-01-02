@@ -208,6 +208,14 @@ class Browser(unittest.TestCase):
         self.assertEqual(self.picked("stack/controls.py", shared=shared), [])
         self.assertEqual(self.picked("stack/controls.py", "stack/docs/a.rs", shared=shared), ["docs/test.py"])
 
+    def test_a_row_beside_a_crate_runs_that_crate_alone_and_opens_no_browser(self):
+        own = "stack/log/controls.txt"
+        self.assertEqual(S.scope([own], GRAPH), {"log"})
+        self.assertEqual(S.scope([own, "stack/ws/src/lib.rt"], GRAPH), {"log", "ws", "server"})
+        self.assertIsNone(S.scope(["stack/controls.txt"], GRAPH))
+        self.assertEqual(self.picked("stack/ws/controls.txt", "stack/docs/controls.txt"), [])
+        self.assertEqual(self.picked(own, "stack/docs/a.rs"), ["docs/test.py"])
+
     def test_the_browser_tests_are_found_by_what_they_say(self):
         texts = {"ws/test.py": "from chrome import Chrome\n", "ws/build.py": 'for folder in ["log", "nothing"]: pass\n',
                  "http/browser/test_a.py": 'subprocess.run([browser(), "--headless"])\n', "tls/test.py": "print('no page')\n",

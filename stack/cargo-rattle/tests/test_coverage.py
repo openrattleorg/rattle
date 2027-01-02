@@ -517,6 +517,20 @@ class Tests(Base):
         self.assertIn("builtin # with_io_tests }", with_io)
         self.assertIn("fn main() -> u8 always io { ⊤ }\n{", with_io)
 
+    def test_with_panic_unwind_every_step_is_told_and_status_101_is_a_panic(self):
+        shutil.copytree(self.compiler / "std", self.compiler / "std-unwind")
+        folder = self.app()
+        self.runs["plain"] = self.case(a1="exit 101", a3="echo 'panicked: a boom' >&2; exit 101")
+        code, out, _ = self.coverage(folder, "--panic", "unwind")
+        self.assertEqual(code, 101)
+        self.assertIn("---- app::tests::one: panicked ----", out)
+        self.assertIn("test app::tests::three ... ok\n", out)
+        self.assertEqual({tuple(c[c.index("--panic"):][:2]) for c, _ in self.fake.calls}, {("--panic", "unwind")})
+        self.assertNotIn(str(self.compiler / "std") + os.sep, " ".join(sum((c for c, _ in self.fake.calls), [])))
+        _, out, _ = self.coverage(folder)
+        self.assertIn("---- app::tests::one: ended early (exit status: 101) ----", out)
+        self.assertIn("---- app::tests::three: ended without a panic (exit status: 101) ----", out)
+
     def test_a_second_run_only_lists(self):
         folder = self.app()
         self.coverage(folder)

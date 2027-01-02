@@ -32,6 +32,7 @@ Paths are under `antt/WinCall/`. The files in `lean/WinCall/` have the same name
 | Call | `Returns` and `InProcess` |
 | Proofs | The theorems below |
 | Example | A call of `WriteFile`, with five arguments, from start to return. Only in AnTT |
+| AbiBridge | Win64 stack alignment (`_start` and `FRAME_BYTES = 40`), shadow-space/stack-arg separation, nonvolatile preservation (`rdi`/`rsi` included), sequential composition, and synthetic `Starts` fixtures (independently constructed model memory using `rattleSampleImage`'s `routines.rt::lists()` slots — not a loaded process from `WinLoad`) for `SetErrorMode` (slot 9), 7-arg `CreateFileW` (slot 15), and negative controls. Only in AnTT |
 | Faults | Wrong calls and wrong functions that the statement refuses. Five of the nine are only in AnTT |
 
 ## What is proved

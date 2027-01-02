@@ -26,7 +26,7 @@
 #
 # A third job runs what only Bazel can: each logic_test (a proof that has to be
 # found or refused), each rust_test, and the tests that link the proof checker or
-# foreign code, which rattle/tests/checks/linked.txt names. The second job fails
+# foreign code or ask for a program's verdict, which rattle/tests/checks/linked.txt names. The second job fails
 # when it leaves out a test that is not in that file.
 name: rattle-programs
 
@@ -35,6 +35,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/rattle-programs.yml"
+      - "rattle/logic/linux/disk/**"
       - "rattle/tests/checks/**"
       - "rattle/tests/windows/programs/**"
       - "rattle/tests/windows/std/compare.py"
@@ -217,6 +218,19 @@ jobs:
           source bootstrap/steps.sh
           build_antt antt --config profile.release.lto=false --config profile.release.codegen-units=16
           generate_sources
+      # Only Bazel checks these libraries otherwise, and no other job asks it to. antt has to refuse a lemma for each error
+      # that planted.py puts into a copy.
+      - name: Check the model of what a power cut leaves on a disk
+        working-directory: rattle
+        run: |
+          source bootstrap/steps.sh
+          [ -d build/call-table/src ] || { mkdir -p build/call-table/src; write_call_table build/call-table/src; }
+          for library in tests calls/tests; do
+            antt check --no-cache "logic/linux/disk/$library/src"
+          done
+          for errors in model replace calls here; do
+            python3 -B logic/linux/disk/tests/planted.py "$errors"
+          done
       - name: Run each rattle_test and errors_test
         run: |
           python3 -B rattle/tests/checks/run.py --jobs 3 --summary "$GITHUB_STEP_SUMMARY" \

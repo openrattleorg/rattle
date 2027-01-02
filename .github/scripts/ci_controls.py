@@ -22,7 +22,7 @@ fail in them and nothing errors. A test of another class that the bug breaks too
 isn't seen. A row that names a class after the module (MODULE.CLASS, or
 MODULE.CLASS.TEST) runs only that. The whole module runs in a copy with no bug first, and has to pass:
 one that fails there, since the copy lacks a file it reads, would seem to catch
-every bug. Any other result (no failure, another test failing, an import error, a crash)
+every bug. A name with "?" in front may fail too: whether it does hangs on which process is faster. Any other result (no failure, another test failing, an import error, a crash)
 fails this script. Each bug is a plausible regression, never a raise or a
 deleted body.
 
@@ -60,9 +60,33 @@ RC = "scripts/rattle_compiler.py"
 CHECKER = "../docs/templates/project-yaml/check_project_yaml.py"
 
 CONTROLS = [
+    # What a crate keeps beside its code is read by nobody, so its planted bugs are never tried.
+    ("../stack/controls.py", "CONTROLS += " "beside_the_crates(STACK)", "CONTROLS += []",
+     "test_stack_controls", "test_a_crate_may_keep_its_planted_bugs_beside_its_code"),
+    ("../stack/controls.py", "len(row) != 5 or " "row[0] != folder:", "len(row) != 5:",
+     "test_stack_controls", "test_a_list_beside_a_crate_holds_rows_of_that_crate_as_plain_text"),
+    ("scripts/ci_controls.py", "        rows = rows " "+ [row for row, fit in zip(own, fits) if fit]\n", "",
+     "test_ci_controls", "test_the_rows_beside_a_crate_are_held_to_the_same"),
+    ("../stack/controls.py", "not all(isinstance(text, str) " "for text in row[:4] + named)", "False",
+     "test_stack_controls", "test_a_list_beside_a_crate_holds_rows_of_that_crate_as_plain_text"),
+    # A planted bug that only names tests which may pass too is never planted, and the run passes.
+    ("scripts/ci_controls.py", "if want and " "want <= fails <= " "want | may and", "if want <= fails <= " "want | may and",
+     "test_ci_controls", "test_a_test_that_may_fail_too_catches_nothing_alone_and_no_other_may"),
+    ("scripts/ci_controls.py", "want <= fails <= " "want | may and", "want <= fails and",
+     "test_ci_controls", "test_a_test_that_may_fail_too_catches_nothing_alone_and_no_other_may"),
+    ("scripts/ci_controls.py", "        if all(name.startswith(" '"?") for name in named):', "        if False:",
+     "test_ci_controls", "test_a_planted_bug_of_the_stack_names_a_test_that_has_to_fail"),
+    # A new row in the list of one crate runs the planted bugs of every crate built on it, or opens browsers.
+    ("scripts/stack_scope.py", "            own.add(beside[1])\n", "            changed.add(beside[1])\n",
+     "test_stack_scope", "test_a_row_beside_a_crate_runs_that_crate_alone_and_opens_no_browser"),
+    ("scripts/stack_scope.py", " and not OWN_LIST.fullmatch(f)]", "]",
+     "test_stack_scope", "test_a_row_beside_a_crate_runs_that_crate_alone_and_opens_no_browser"),
+    # A planted bug that watched a rule is taken out, and nobody looks.
+    (G, 'path in SHARED_LISTS or OWN_LIST.fullmatch(path)) and', "path in SHARED_LISTS) and",
+     "test_automerge_gate", "test_a_crates_list_that_loses_a_planted_bug_is_held"),
     # A planted bug of the stack may name a test that is gone, and an hour later CI says so.
     ("scripts/ci_controls.py", 'if name.split("::")[-1] ' "not in tests[crate]:", "if not tests[crate]:",
-     "test_ci_controls", "test_a_planted_bug_of_the_stack_names_a_test_of_its_crate"),
+     "test_ci_controls", ("test_a_planted_bug_of_the_stack_names_a_test_of_its_crate", "test_the_rows_beside_a_crate_are_held_to_the_same")),
     ("scripts/ci_controls.py", 'elif "tests::" ' "in name:", "elif False:",
      "test_ci_controls", "test_a_planted_bug_of_the_stack_names_a_test_as_its_failure_is_told"),
     ("scripts/ci_controls.py", "        if found != 1:\n" "            slips", "        if found == 0:\n            slips",
@@ -255,7 +279,9 @@ CONTROLS = [
      "test_stack_controls", ("test_a_program_that_takes_too_long_is_stopped_with_what_it_started",
                              "test_a_program_that_the_first_end_missed_is_ended_too",
                              "test_a_signal_right_after_a_program_has_started_ends_it_too",
-                             "test_a_stop_ends_the_wait_for_a_program_that_it_missed")),
+                             "test_a_stop_ends_the_wait_for_a_program_that_it_missed",
+                             "?test_a_run_that_is_told_to_stop_ends_its_test_programs_and_leaves_no_folder",
+                             "?test_a_run_that_is_told_to_stop_ends_the_build_of_the_clean_code")),
     ("../stack/controls.py", "results_of([pool.submit(build_clean, work, clean, package)])", "[build_clean(work, clean, package)]",
      "test_stack_controls", ("test_a_signal_that_another_thread_gets_ends_the_run_too",
                              "test_a_signal_right_after_a_program_has_started_ends_it_too")),
@@ -413,7 +439,7 @@ CONTROLS = [
     ("scripts/stack_scope.py", "if reach is None or uses & reach]", 'if reach is None or name.split("/")[0] in reach]',
      "test_stack_scope", "test_a_browser_test_runs_for_its_crate_and_all_that_it_builds_on"),
     # Every pull request that only adds a control opens browsers.
-    ("scripts/stack_scope.py", '[f for f in files if f != "stack/controls.py"]', "files",
+    ("scripts/stack_scope.py", 'f != "stack/controls.py" and not OWN', "not OWN",
      "test_stack_scope", "test_a_new_control_opens_no_browser"),
     # A test with its own way to find Chrome is never picked, and nothing says so.
     ("scripts/stack_scope.py", '|\\bbrowser\\(\\)", re.M)', '", re.M)',
@@ -596,6 +622,15 @@ CONTROLS = [
     # Claims of documentation use up the ten of the other issues.
     ("scripts/claim.py", " and (DOCS in _labels(item)) == docs:", ":",
      "test_claim", "test_documentation_issues_have_a_larger_limit_and_are_counted_apart"),
+    # Every claim is read each day, also the ones that somebody wrote on an hour ago.
+    ("scripts/stale_claims.py", 'when(issue["updated_at"]) >= NOTICE', 'when(issue["updated_at"]) >= NOTICE * 0',
+     "test_stale_claims", "test_only_an_issue_left_alone_is_read"),
+    # What others write on an issue holds a quiet claim for ever.
+    ("scripts/stale_claims.py", "return now.weekday() == 0 or now", "return now",
+     "test_stale_claims", "test_what_others_write_holds_a_quiet_claim_for_a_week_at_most"),
+    # The code's limit of claims moves and the documents keep the old one.
+    ("scripts/claim.py", "DOCS_LIMIT = 300 ", "DOCS_LIMIT = 30 ",
+     "test_claim", "test_the_documents_name_the_limits_that_hold"),
     # /claim releases and /release claims.
     ("scripts/claim.py", '    if first == "/claim":\n        return claim(', '    if first == "/release":\n        return claim(',
      "test_claim.Commands", "test_each_command_does_its_own_work_and_other_text_does_none"),
@@ -730,6 +765,29 @@ CONTROLS = [
     ("scripts/source_language.py", "block.group(1), re.M)",
      "test_sh, re.M)",
      "test_source_language", "test_the_crates_are_read_from_test_sh"),
+    # A pull request that brings another branch up to date is blamed for what main has.
+    ("scripts/source_language.py", "    return said(\"merge-base\", \"HEAD\", main) or \"\"\n", "    return \"\"\n",
+     "test_source_language", ("test_what_main_already_has_is_not_new_in_another_branch", "test_what_the_change_itself_adds_is_still_refused",
+                              "test_a_change_into_main_gets_no_second_list", "test_what_both_sides_hid_is_added_up")),
+    # Main's hidden tests are counted against it.
+    ("scripts/source_language.py", "old_hidden.get(crate, 0) + (main_gained or {}).get(crate, 0)", "old_hidden.get(crate, 0)",
+     "test_source_language", ("test_tests_hidden_in_main_are_not_counted_against_the_branch", "test_what_both_sides_hid_is_added_up")),
+    # Only the larger of the two sides counts.
+    ("scripts/source_language.py", "old_hidden.get(crate, 0) + (main_gained or {}).get(crate, 0)", "max(old_hidden.get(crate, 0), (main_gained or {}).get(crate, 0))",
+     "test_source_language", ("test_tests_hidden_in_main_are_not_counted_against_the_branch", "test_what_both_sides_hid_is_added_up")),
+    # An item that the branch and main both have excuses a second one.
+    ("scripts/source_language.py", " - undocumented(path, (parted or {}).get(path, \"\"))", "",
+     "test_source_language", "test_a_bare_item_that_both_have_excuses_no_second_one"),
+    # One file in the Rust dialect that main has opens the crate for others.
+    ("scripts/source_language.py", "had = {folder(f) for f in old_files if f.endswith(\".rs\")} | {folder(f) for f in old_marked}",
+     "had = {folder(f) for f in old_files if f.endswith(\".rs\")} | {folder(f) for f in [*old_marked, *main_marked]}",
+     "test_source_language", "test_a_file_in_the_dialect_that_main_has_excuses_no_other"),
+    # An item that upstream and main both have excuses two.
+    ("scripts/source_language.py", "theirs[path] |= undocumented", "theirs[path] += undocumented",
+     "test_source_language", "test_an_item_that_upstream_and_main_both_have_excuses_one"),
+    # A pull request into main itself is measured with main too.
+    ("scripts/source_language.py", " or said(\"merge-base\", \"--is-ancestor\", base, main) is not None:", ":",
+     "test_source_language", "test_a_change_into_main_gets_no_second_list"),
     # A new Rust file comes in.
     ("scripts/source_language.py", "    for f in sorted(set(new_files) - known):\n", "    for f in ():\n",
      "test_source_language", ("test_no_new_rust_file_comes_in", "test_a_rust_file_that_moves_is_new",
@@ -744,7 +802,7 @@ CONTROLS = [
      "elif f.rsplit(\"/\", 1)[-1] == \"Cargo.toml\":",
      "test_source_language", "test_no_new_settings_of_a_rust_tool_come_in"),
     ("scripts/source_language.py", "if folder(f) in plain]", "if folder(f) in ()]",
-     "test_source_language", "test_a_crate_of_plain_rattle_stays_plain"),
+     "test_source_language", ("test_a_crate_of_plain_rattle_stays_plain", "test_a_file_in_the_dialect_that_main_has_excuses_no_other")),
     # A Soundness section that gives no reason passes.
     ("scripts/trusted_base.py", "- NO_REASON else \"\"", "else \"\"",
      "test_trusted_base", "test_a_section_that_gives_no_reason_does_not_count"),
@@ -1117,7 +1175,7 @@ CONTROLS = [
     (G, '    return packages.get(folder, False) and "tests" not in path.split("/")\n', "    return False\n",
      "test_automerge_gate", "test_a_proved_crate_is_proved_code_wherever_it_lies"),
     # A lesson loses the test that guards it, and nobody looks.
-    (G, "    if path in SHARED_LISTS and removed_lines(f):\n", "    if False:\n",
+    (G, "(path in SHARED_LISTS or", "(False or",
      "test_automerge_gate", "test_a_lesson_that_loses_its_guard_is_held"),
     # The gate holds only the dot names of git.
     (G, 'low.startswith(".") and path.split("/")[0] != ".github"', 'low.startswith(".git") and low != ".github"',
@@ -2016,6 +2074,8 @@ WORLD_FILES = (
     "MAINTAINERS",    # pr_box.py asks who is a core maintainer
     "MISTAKES.yaml",  # test_mistakes.py reads the real file
     "AGENTS.md",      # test_check_branch.py reads the rules for maintainers
+    "CONTRIBUTING.yaml",  # test_claim.py compares its limits with those of AGENTS.md
+    "LICENSE",  # test_trusted_base.py asks that its text is the whole of Apache 2.0
     "stack/test.sh", "stack/compiler.sh", "stack/reach.sh", "stack/rattle.sh",  # stack_scope.py, test_stack_controls.py and test_rustc_uses.py read them
     "stack/ui-web/examples/settings.rt",  # test_stack_browser.py plants its bug there
     "tools/check.py",  # test_check.py and test_tracked_binaries.py read it
@@ -2025,13 +2085,14 @@ WORLD_FILES = (
 NODE_TEST = re.compile(r"stack/[^/]+/test_[^/]+\.mjs")
 WORKSPACE = re.compile(r"stack/[^/]+/MODULE\.bazel")  # test_crypto_proofs.py asks that each such folder is checked
 PTX_LINK = re.compile(r"stack/[^/]+/src/[^/]+\.ptx")  # test_stack_scope.py reads where each of these links points
+OWN_LIST = re.compile(r"stack/[^/]+/controls\.txt")  # stack/controls.py reads the rows that a crate keeps beside its code
 
 
 def in_world(path):
     """Whether a control's copy holds the file of this path in the repository."""
     return path.startswith(WORLD_FOLDERS) or path in WORLD_FILES or (
         path.startswith("stack/") and path.endswith(".py")) or bool(
-            NODE_TEST.fullmatch(path) or WORKSPACE.fullmatch(path) or PTX_LINK.fullmatch(path))
+            NODE_TEST.fullmatch(path) or WORKSPACE.fullmatch(path) or PTX_LINK.fullmatch(path) or OWN_LIST.fullmatch(path))
 
 
 def world(base, root=ROOT):
@@ -2040,7 +2101,7 @@ def world(base, root=ROOT):
     for folder in WORLD_FOLDERS:
         subjects.copy_tree(root / folder, base / folder, ("__pycache__",))
     for source in [root / name for name in WORLD_FILES] + sorted(
-            [*(root / "stack").rglob("*.py"), *(root / "stack").glob("*/test_*.mjs"), *(root / "stack").glob("*/MODULE.bazel"),
+            [*(root / "stack").rglob("*.py"), *(root / "stack").glob("*/test_*.mjs"), *(root / "stack").glob("*/MODULE.bazel"), *(root / "stack").glob("*/controls.txt"),
              *(root / "stack").glob("*/src/*.ptx")]):
         copy = base / source.relative_to(root)
         copy.parent.mkdir(parents=True, exist_ok=True)
@@ -2054,7 +2115,7 @@ def classes_of(module, test, scripts=ROOT / ".github/scripts"):
     half of the 20 minutes that the job has (1 January 2027)."""
     if "." in module:
         return [module]
-    found, wanted = [], set(test if isinstance(test, tuple) else (test,))
+    found, wanted = [], set.union(*named(test))
     for node in ast.parse((scripts / f"{module}.py").read_text("utf-8")).body:
         held = {it.name for it in node.body if isinstance(it, ast.FunctionDef)} & wanted if isinstance(node, ast.ClassDef) else ()
         if held:
@@ -2096,6 +2157,12 @@ def verdict(module, out):
     if out.returncode != 0 and not found:
         errors = {"(the module did not run: " + (out.stderr.strip().splitlines() or ["?"])[-1] + ")"}
     return fails, errors
+
+
+def named(test):
+    """The tests that have to fail with a planted bug, and those that may fail too: they have a "?" in front."""
+    test = test if isinstance(test, tuple) else (test,)
+    return {name for name in test if name[0] != "?"}, {name[1:] for name in test if name[0] == "?"}
 
 
 def names(test):
@@ -2149,8 +2216,15 @@ def stack_slips(root=ROOT):
     """What no longer fits between the planted bugs of stack/ and its files. A run of the bugs finds the same, but
     takes an hour, and a landing waits for it."""
     stack, slips, texts, tests = root / "stack", [], {}, {}
-    rows = subjects.some("ci-controls", "planted bugs of the stack", stack_rows((stack / "controls.py").read_text("utf-8")))
-    for crate, path, old, _, named in rows:
+    rows = stack_rows((stack / "controls.py").read_text("utf-8"))
+    for path in sorted(stack.glob("*/controls.txt")):  # (what a crate keeps beside its code; controls.py reads it alike)
+        own = ast.literal_eval(f"[\n{path.read_text('utf-8')}\n]")
+        fits = [isinstance(row, tuple) and len(row) == 5 and row[0] == path.parent.name
+                and isinstance(row[4], (str, tuple)) and all(isinstance(text, str) for text in (*row[:4], *row[4])) for row in own]
+        slips += [f"stack/{path.parent.name}/controls.txt has a row that is not one of this crate: {str(row)[:100]}"
+                  for row, fit in zip(own, fits) if not fit]
+        rows = rows + [row for row, fit in zip(own, fits) if fit]
+    for crate, path, old, _, named in subjects.some("ci-controls", "planted bugs of the stack", rows):
         if path not in texts:
             texts[path] = (stack / path).read_text("utf-8") if (stack / path).is_file() else ""
         found = texts[path].count(old)
@@ -2159,7 +2233,10 @@ def stack_slips(root=ROOT):
         if crate not in tests:
             tests[crate] = {name for kind in ("*.rt", "*.rs") for file in (stack / crate).rglob(kind)
                             for name in re.findall(r"\bfn\s+(\w+)", file.read_text("utf-8"))}
-        for name in (named,) if isinstance(named, str) else named:
+        named = (named,) if isinstance(named, str) else named
+        if all(name.startswith("?") for name in named):  # (controls.py would take it for one that waits for Rattle)
+            slips.append(f"a planted bug of stack/{path} names no test that has to fail: {old.strip()[:100]!r}")
+        for name in named:
             name = name.removeprefix("?")
             if name.split("::")[-1] not in tests[crate]:
                 slips.append(f"stack/{crate} has no test {name}, which a planted bug of {path} names")
@@ -2193,8 +2270,8 @@ def main(argv):
             return 1
         for control, (fails, errors) in zip(controls, pool.map(run, controls)):
             rel, _, _, module, test = control
-            want = set(test) if isinstance(test, tuple) else {test}
-            if fails == want and not errors:
+            want, may = named(test)
+            if want and want <= fails <= want | may and not errors:
                 print(f"caught  {module}.{names(test)}", flush=True)
                 continue
             bad += 1

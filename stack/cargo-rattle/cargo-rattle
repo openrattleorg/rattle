@@ -3897,6 +3897,7 @@ _DOC_RUN_SECONDS = 60
 # A panic aborts a Rattle program with an illegal instruction: the shell says 132 (stack/rattle.sh),
 # and Python says -4, the signal. On an arm64 Mac the instruction is a breakpoint: 133 and -5.
 _PANICKED = (132, -4) + ((133, -5) if sys.platform == "darwin" else ())
+_UNWOUND = 101  # how a program built with `--panic unwind` ends when a panic leaves its `main`
 
 # The words of a fence's info string that rustdoc understands, and what each one does.
 _FENCE_RUNS = {"rust", "rattle"}  # the code is Rattle (a bare fence is too)
@@ -6194,10 +6195,10 @@ class Compiler:
         return "\n".join(parts)
 
 
-def _compiler_in(folder):
-    """The Compiler that `folder` holds, or None."""
+def _compiler_in(folder, library="std"):
+    """The Compiler that `folder` holds, with the standard library in its folder `library`, or None."""
     exe = Path(folder) / compiler_names()[0]
-    std = Path(os.environ.get("RATTLE_STD") or (Path(folder) / "std"))
+    std = Path(os.environ.get("RATTLE_STD") or (Path(folder) / library))
     if exe.is_file() and (std / "std.rti").is_file():
         return Compiler(exe, std)
     return None
@@ -6331,6 +6332,20 @@ def compiler_or_die(option, use=""):
             "with --compiler or $RATTLE_COMPILER (or leave it in ~/Downloads or ~/.rattle)%s"
             % (use, name, RELEASES, "" if sys.platform in ("linux", "win32") else
                "; there is none for this system yet, only for Linux and Windows on x86-64"))
+    if found.macos:
+        found.check_mac()
+    return found
+
+
+def with_unwinding_std(compiler):
+    """`compiler` with the standard library for programs that unwind: `std-unwind/` of its package. All
+    crates of a program have to agree on what a panic does. A library that $RATTLE_STD names is kept, and
+    the compiler refuses it if it was built for the other kind."""
+    found = _compiler_in(compiler.exe.parent, "std-unwind")
+    if found is None:
+        die("--panic unwind needs a standard library that was built with it, and %s has no "
+            "`std-unwind/std.rti`: stack/rattle-std.sh of the Rattle repository makes a compiler package "
+            "that has one" % compiler.exe.parent)
     if found.macos:
         found.check_mac()
     return found
@@ -6793,6 +6808,9 @@ class Build:
         self.release = getattr(args, "release", False)
         self.project = load_project(args)
         self.compiler = compiler_or_die(getattr(args, "compiler", None))
+        self.unwinds = getattr(args, "panic", "abort") == "unwind"
+        if self.unwinds:
+            self.compiler = with_unwinding_std(self.compiler)
         if self.release and self.compiler.windows:
             die("--release is not available for Windows yet: the Windows compiler has only its "
                 "baseline code generator, and refuses -O3")
@@ -6813,6 +6831,10 @@ class Build:
 
     def target_flags(self):
         return ["--target", self.compiler.target] if self.compiler.windows or self.compiler.macos else []
+
+    def panic_flags(self):
+        """For every step of the compiler: it refuses a file that was made with the other choice."""
+        return ["--panic", "unwind"] if self.unwinds else []
 
     def visible(self, crate):
         """The standard library crates that `crate` may name: its `deps` that are the library's
@@ -6989,7 +7011,7 @@ class Build:
 
     def program_command(self, crate, order, part, path):
         """The command that builds a program, with each path of the project as `path` names it."""
-        command = [str(self.compiler.exe), "build", "--unproved"]
+        command = [str(self.compiler.exe), "build", "--unproved"] + self.panic_flags()
         if self.compiler.windows:
             command += ["--baseline"] + self.target_flags()
         elif self.compiler.macos:
@@ -7055,7 +7077,7 @@ class Build:
             print("error: %s is missing from the compiler package" % missing[0], file=sys.stderr)
             return False
         exe = str(self.compiler.exe)
-        common = ["--library-crates", ",".join(libs), "--crate-name", name] + self.threads()
+        common = ["--library-crates", ",".join(libs), "--crate-name", name] + self.panic_flags() + self.threads()
         imports = self.made(".%s.imports.o" % name)
         image = self.made(".%s.image" % name)
         try:
@@ -7127,7 +7149,8 @@ class Build:
     def library_commands(self, crate, root, below, direct, objects, tests, outs, path):
         """The commands of `library`, with each path of the project as `path` names it."""
         libs = self.libraries()
-        common = ["--library-crates", ",".join(libs), "--crate-name", crate.name] + self.target_flags()
+        common = (["--library-crates", ",".join(libs), "--crate-name", crate.name] + self.panic_flags()
+                  + self.target_flags())
         interfaces = self.interfaces(crate, [below[dep] for dep in direct], path)
         root = path(root)
         exe = str(self.compiler.exe)
@@ -7160,7 +7183,7 @@ class Build:
         self.out.mkdir(parents=True, exist_ok=True)
         libs = self.libraries()
         command = [str(self.compiler.exe), "test-list", "--library-crates", ",".join(libs),
-                   "--crate-name", crate.name, "--output", self.path(out)]
+                   "--crate-name", crate.name, "--output", self.path(out)] + self.panic_flags()
         status, shown, err = self.run(command + self.interfaces(crate, self.own_deps(crate), self.path)
                                        + [self.path(crate.root)])
         if status != 0 and err.strip() == "error: `%s` has no tests" % crate.name:
@@ -7217,6 +7240,7 @@ class Build:
         """The command that links the program of `build_tests`, with each path as `path` names it."""
         libs = self.libraries()
         command = [str(self.compiler.exe), "build", "--unproved"] + (["-O3"] if self.release else [])
+        command += self.panic_flags()
         command += ["--crate-name", _TEST_CRATE, "--output", path(program), "--library-crates", ",".join(libs)]
         command += ["%s=%s" % (lib, self.compiler.std / (lib + ".rti")) for lib in libs]
         command += [self.listed(name, path(self.out / (made + ".rti"))) for name, made in stems.items()]
@@ -8382,8 +8406,9 @@ def panic_message(err):
     return err[found[0].end():] if found else None
 
 
-def test_failure(end, status, err):
+def test_failure(end, status, err, unwinds=False):
     """Why a test failed, or None: "end" is how it has to end, as `Build.list_tests` gives it."""
+    panicked = _PANICKED + ((_UNWOUND,) if unwinds else ())
     if status is None:
         return "still ran after %d seconds" % _TEST_SECONDS
     word, _, message = end.partition(" ")
@@ -8392,12 +8417,12 @@ def test_failure(end, status, err):
             return None
         if status == _TEST_ERROR:
             return "returned an error"
-        if status in _PANICKED or (status < 0 and panic_message(err) is not None):
+        if status in panicked or (status < 0 and panic_message(err) is not None):
             return "panicked"
         return "ended early (%s)" % exit_text(status)
     if status in (_TEST_PASSED, _TEST_ERROR):
         return "did not panic, and has `should_panic`"
-    if status not in _PANICKED:
+    if status not in panicked:
         return "ended without a panic (%s)" % exit_text(status)
     message, said = bytes.fromhex(message).decode("utf-8", "replace"), panic_message(err)
     if message and message not in (said or ""):
@@ -8433,7 +8458,7 @@ def run_crate_tests(job, crate, words):
             if programs["io_tests"] is None:
                 return None
             status, out, err = run_test(programs["io_tests"], number, job.project.folder)
-        why = test_failure(end, status, err)
+        why = test_failure(end, status, err, job.unwinds)
         print("test %s ... %s" % (name, "ok" if why is None else "FAILED"))
         if why is not None:
             failed.append((name, why, out, err))
@@ -9566,6 +9591,9 @@ def main():
         _select_flags(p)
         p.add_argument("-r", "--release", action="store_true",
                        help="build with every optimization pass (-O3); not for Windows yet")
+        p.add_argument("--panic", choices=("abort", "unwind"), default="abort",
+                       help="what a panic does: end the process, or return through its callers, so "
+                       "that `catch_unwind` can stop it (default: abort)")
         if programs:
             one = p.add_mutually_exclusive_group()
             one.add_argument("--bin", metavar="NAME", help="only this program: a crate with "

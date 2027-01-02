@@ -350,7 +350,7 @@ fn an_expired_open_stream_sends_cancel_and_leaves_the_connection_usable() {
     let head = Call { method: method(), timeout: Some(Duration::from_secs(1)), metadata: Metadata::new() };
     let stream = client.http.request(&head.head(&client.url.authority(), false), false).unwrap();
     let soon = Instant::now() + Duration::from_secs(30);
-    client.write_output(Some(soon)).unwrap();
+    client.write_output(Some(soon), None).unwrap();
     let failure = client.io_failure(io::ErrorKind::TimedOut.into(), Some(stream), Instant::now());
     assert_eq!(failure.status.code, Code::DeadlineExceeded);
     assert!(!client.is_over());
@@ -396,9 +396,47 @@ fn failed_output_discards_the_connection() {
     socket.shutdown(Shutdown::Write).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     client.http.reset(1, ErrorCode::CANCEL);
-    assert!(client.write_output(Some(deadline)).is_err());
+    assert!(client.write_output(Some(deadline), None).is_err());
     assert!(client.is_over());
     assert_eq!(call(&mut client, b"").unwrap_err().status.code, Code::Unavailable);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn an_answer_that_came_before_a_failed_write_counts() {
+    let (send, receive) = mpsc::channel();
+    let (mut client, server) = pair(move |mut peer: Peer<TcpStream>| {
+        let (stream, _) = peer.request();
+        let refusal = Status::new(Code::PermissionDenied, "not yours");
+        peer.http.send_headers(stream, &grpc::answer_only(&refusal, &Metadata::new()), true).unwrap();
+        let bytes = peer.http.take_output();
+        peer.wire.write_all(&bytes).unwrap();
+        send.send(bytes).unwrap();
+        peer.until_eof();
+    }, &Options::default());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let head = Call { method: method(), timeout: None, metadata: Metadata::new() };
+    let stream = client.http.request(&head.head(&client.url.authority(), false), false).unwrap();
+    let mut reply = Exchange::new(stream, grpc::DEFAULT_LIMIT);
+    client.write_output(Some(deadline), Some(&mut reply)).unwrap();
+    // The whole answer is here and unread when the next write fails.
+    let answer: Vec<u8> = receive.recv().unwrap();
+    let socket = client.wire.as_ref().unwrap().socket();
+    let mut seen = [0; 4096];
+    loop {
+        let n = socket.peek(&mut seen).unwrap();
+        if seen[..n].ends_with(&answer) {
+            break;
+        }
+        thread::yield_now();
+    }
+    socket.shutdown(Shutdown::Write).unwrap();
+    assert!(reply.result.is_none());
+    client.http.send_data(stream, b"more", false).unwrap();
+    assert!(client.write_output(Some(deadline), Some(&mut reply)).is_err());
+    assert_eq!(reply.result.unwrap().unwrap_err().status, Status::new(Code::PermissionDenied, "not yours"));
+    assert!(client.wire.is_none());
     drop(client);
     server.join().unwrap();
 }

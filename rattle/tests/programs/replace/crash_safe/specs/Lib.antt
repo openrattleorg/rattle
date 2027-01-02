@@ -1,0 +1,188 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a power cut leaves of the target, and the order of the calls that makes it so. File 1 is the draft, 2 is the
+-- rename, and 3 is the folder.
+
+from Prim.Native.Nat use ℕ
+from Rattle.std.specs.Lemmas.Fs use Means
+pub from Rattle.std.specs.Lemmas.Fs use IsSame
+pub from Rattle.std.specs.System.Files use Kept, open_as, stage_in
+from Rattle.std.specs.System.Fs.Clauses use
+    Ghost, IsClose, IsCreate, IsOpen, IsWrite, OpenFile, Progress
+pub from Rattle.std.specs.System.Fs.Clauses use progress
+from Rattle.std.specs.System.Fs.Control use IsSync
+from Rattle.std.specs.System.Fs.Paths use IsRename
+from Rattle.std.specs.System.Io use count_of
+from RattleDenotation.Platform use Exchange
+from RattleDescriptions.Io.Known use MayBe
+from RattleDescriptions.Io.Sessions use Log, all_calls, history, no_calls, then_call
+from RattleDisk.Disk use AfterCrash, Bytes, Name, same
+from RattleDisk.Replace use Holds, OldOrNew
+from RattleDiskCalls.Effect use Asked, Paths, System, ask
+from RattleIntegers.Integer use pos
+from native.List use drop
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub draft : List ℕ
+draft = [ 110, 101, 119, 0 ]
+
+abbrev pub target : List ℕ
+target = [ 111, 117, 116, 0 ]
+
+abbrev pub here : List ℕ
+here = [ 46, 0 ]
+
+-- "saved". Only the program has it too: the proofs don't look at it.
+abbrev pub contents : Bytes
+contents = [ 115, 97, 118, 101, 100 ]
+
+-- ---- What a power cut leaves
+
+-- The three paths mean what they seem to: two names in one folder, and that folder.
+pub record Places (paths : Paths) (folder : ℕ) (name partial : Name) : Type 0 where
+  pub draft_is_no_folder : paths.folder draft ≡ none
+  pub draft_is : paths.place draft ≡ some (folder, partial)
+  pub target_is : paths.place target ≡ some (folder, name)
+  pub here_is : paths.folder here ≡ some folder
+  pub apart : same partial name ≡ false
+  pub apart_too : same name partial ≡ false
+
+-- What a claim about the disk rests on. Nothing checks it: the working folder and its links decide what a path means,
+-- and no call shows that.
+abbrev pub IfPlaced : ((paths : Paths) (folder : ℕ) (name partial : Name) → Type 0) → Type 0
+IfPlaced Says =
+    (paths : Paths) (folder : ℕ) (name partial : Name)
+    → Places paths folder name partial
+    → Says paths folder name partial
+
+-- After the calls so far, a crash leaves the old bytes of the target or all of the new ones. The old ones are on the disk
+-- at the start. If the model doesn't know what some call did, this says nothing.
+abbrev pub IsPowerSafe : Log → (paths : Paths) (folder : ℕ) (name partial : Name) → Type 0
+IsPowerSafe log paths folder name partial =
+    (old : Option Bytes) (start : System) (asked : Asked)
+    → Holds folder name partial old start.disk
+    → ask paths start (all_calls log) ≡ some asked
+    → AfterCrash (OldOrNew folder name partial old (some contents)) asked.after.disk
+
+-- After the calls so far, the target has the new bytes, and still does after any later crash.
+abbrev pub IsDurable : Log → (paths : Paths) (folder : ℕ) (name partial : Name) → Type 0
+IsDurable log paths folder name partial =
+    (old : Option Bytes) (start : System) (asked : Asked)
+    → Holds folder name partial old start.disk
+    → ask paths start (all_calls log) ≡ some asked
+    → AfterCrash (Holds folder name partial (some contents)) asked.after.disk
+
+-- ---- The order of the calls
+
+-- The one call so far opened this descriptor.
+pub record IsOpened (Is : Exchange → Type 0) (calls : List Exchange) (descriptor : ℕ) : Type 0 where
+  pub opening : Exchange
+  pub are_all : calls ≡ [ opening ]
+  pub is : Is opening
+  pub gave : opening.result ≡ pos descriptor
+
+-- Each write is given all that is left, and takes as much as its count says.
+abbrev pub left_after : (left : Bytes) (writes : List Exchange) → Bytes
+left_after left [] = left
+left_after left (write ∷ rest) = left_after (drop (count_of write) left) rest
+
+abbrev pub AreWrites : (descriptor : ℕ) (left : Bytes) (writes : List Exchange) → Type 0
+AreWrites descriptor left [] = Unit {0}
+AreWrites descriptor left (write ∷ rest) =
+    IsWrite descriptor left write
+    × ((count : ℕ) × (write.result ≡ pos count))
+    × AreWrites descriptor (drop (count_of write) left) rest
+
+-- The draft was opened, and then only written. These bytes are left to write.
+pub record IsWriting (calls : List Exchange) (descriptor : ℕ) (left : Bytes) : Type 0 where
+  pub opening : Exchange
+  pub writes : List Exchange
+  pub are_all : calls ≡ opening ∷ writes
+  pub is : IsCreate draft opening
+  pub gave : opening.result ≡ pos descriptor
+  pub each : AreWrites descriptor contents writes
+  pub is_left : left_after contents writes ≡ left
+
+-- It was written whole, flushed, and closed.
+pub record IsFlushed (calls : List Exchange) : Type 0 where
+  pub before : List Exchange
+  pub sync : Exchange
+  pub close : Exchange
+  pub are_all : calls ≡ (before ++ [ sync ]) ++ [ close ]
+  pub descriptor : ℕ
+  pub writing : IsWriting before descriptor []
+  pub syncing : ℕ
+  pub is_sync : IsSync syncing sync
+  pub code : ℕ
+  pub synced : sync.result ≡ pos code
+  pub closing : ℕ
+  pub is_close : IsClose closing close
+
+pub record IsRenamed (calls : List Exchange) : Type 0 where
+  pub rename : Exchange
+  pub are_all : calls ≡ [ rename ]
+  pub code : ℕ
+  pub renamed : rename.result ≡ pos code
+
+-- The folder was opened and flushed.
+pub record IsSynced (calls : List Exchange) : Type 0 where
+  pub opening : Exchange
+  pub sync : Exchange
+  pub rest : List Exchange
+  pub are_all : calls ≡ opening ∷ sync ∷ rest
+  pub descriptor : ℕ
+  pub is : IsSync descriptor sync
+  pub code : ℕ
+  pub synced : sync.result ≡ pos code
+
+pub data IsExpected (earlier : Log) (call : Exchange) : (session : ℕ) → Type 0 where
+  creates : IsCreate draft call → history 1 earlier ≡ [] → IsExpected earlier call 1
+  writes : (descriptor : ℕ) (left : Bytes)
+      → IsWrite descriptor left call
+      → IsWriting (history 1 earlier) descriptor left
+      → IsExpected earlier call 1
+  syncs : (descriptor : ℕ)
+      → IsSync descriptor call
+      → IsWriting (history 1 earlier) descriptor []
+      → IsExpected earlier call 1
+  closes : (file descriptor : ℕ)
+      → IsClose descriptor call
+      → stage_in file (history file earlier) ≡ open_as descriptor
+      → IsExpected earlier call file
+  renames :
+      IsRename draft target call
+      → IsFlushed (history 1 earlier)
+      → history 2 earlier ≡ []
+      → IsExpected earlier call 2
+  opens :
+      IsOpen here call
+      → IsRenamed (history 2 earlier)
+      → history 3 earlier ≡ []
+      → IsExpected earlier call 3
+  syncs_folder : (descriptor : ℕ)
+      → IsSync descriptor call
+      → IsOpened (IsOpen here) (history 3 earlier) descriptor
+      → IsExpected earlier call 3
+
+abbrev pub AllExpected : Log → Type 0
+AllExpected no_calls = Unit {0}
+AllExpected (then_call earlier session call) = AllExpected earlier × IsExpected earlier call session
+
+abbrev pub Claim : Log → Type 0
+Claim log = IfPlaced (IsPowerSafe log) × AllExpected log
+
+-- ---- What the functions say
+
+abbrev pub IsClaim {κ} : Ghost {κ} → Type κ
+IsClaim ghost = Means ghost Claim
+
+-- The draft is open, and these bytes are left to write.
+abbrev pub IsLeft : OpenFile → Bytes → Type 0
+IsLeft file left = (file.session.id ≡ 1) × IsWriting file.session.calls file.descriptor left
+
+abbrev pub IsDone : Progress → Type 0
+IsDone dir = (now : Log) → MayBe dir.run now → IsSynced (history 3 now)

@@ -1,0 +1,58 @@
+// Copyright 2026 Rattle Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Replaces the file `out` so that a power cut at any moment leaves the old file or the new one, whole.
+
+#![never_panics]
+
+use std::fs::File;
+use std::fs::logged::Logged;
+use std::io;
+
+/// A write may take only some of the bytes. This gives up when one takes none.
+fn write_all(to: &mut File, mut bytes: &[u8]) -> io::Result<bool>
+    requires claim { specs.IsClaim File-ghosts.allows }
+    requires begun { specs.IsLeft to.old bytes.now }
+    ensures wrote { result ≡ Ok true → specs.IsLeft to.new [] }
+    ensures stays { specs.IsSame to.old.session to.new.session }
+{
+    while bytes.len() > 0 {
+        let count = to.write(bytes)?;
+        if count == 0 {
+            return Ok(false);
+        }
+        bytes = bytes.split_at(count).1;
+    }
+    Ok(true)
+}
+
+fn replace() -> io::Result<bool>
+    requires io { length io.old ≡ 0 }
+    always io { specs.Kept specs.Claim io.log }
+    ensures io { result ≡ Ok true → specs.IsDone (specs.progress this-call.ends io.new) }
+{
+    let mut file = File::create("new")?;
+    if !write_all(&mut file, b"saved")? {
+        return Ok(false);
+    }
+    Logged::sync_all(&mut file)?;
+    let _closed = file.close()?;
+    File::rename("new", "out")?;
+    let mut folder = File::open(".")?;
+    Logged::sync_all(&mut folder)?;
+    Ok(true)
+}
+
+/// `specs.IfPlaced` is a hypothesis: that `new` and `out` are two names in the working folder.
+#[never_panics]
+fn main() -> u8
+    always io {
+        specs.Kept (λ log. specs.IfPlaced (specs.IsPowerSafe log) × specs.AllExpected log) io.log
+    }
+    ensures io { result ≡ 0 → specs.IfPlaced (specs.IsDurable io.log) }
+{
+    match replace() {
+        Ok(true) => 0,
+        _ => 1,
+    }
+}

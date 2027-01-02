@@ -32,7 +32,9 @@ assert!(bytes.starts_with(b"HTTP/1.1 200 OK\r\n"));
 
 `Response::streaming_sized(status, length, pieces)` is the same for a body of known length, such as a file: the head has `Content-Length: length` (also for `HEAD` and HTTP/1.0), no chunks, and `server` cuts the connection if the pieces do not add up to `length`. A `205` response is the exception: no payload or pieces are sent, and its HTTP/1 head has `Content-Length: 0` instead of chunked framing or a promised length. `reason` knows 205, 206, 412 and 416.
 
-`Response::with_headers(headers)` replaces every header, refusing what `header` refuses, and keeps the rest: status, body or pieces, framing (chunks, a promised length, `until_close`) and a `101`'s takeover. It is for a layer that must remove a header, such as CORS dropping a handler's `Access-Control-*`.
+`Response::with_headers(headers)` replaces every header, refusing what `header` refuses, and keeps the rest: status, body or pieces, framing (chunks, a promised length, `until_close`), trailers and a `101`'s takeover. It is for a layer that must remove a header, such as CORS dropping a handler's `Access-Control-*`.
+
+`Response::with_trailers(callback)` gives HTTP/2 fields to compute once after the whole body is sent. HTTP/1.1, HTTP/3 and `HEAD` responses skip the callback and its fields.
 
 `Request::query_params` and `Request::query_param(name)` decode `request.query` using `http::form`. `form` skips empty `&`-separated pieces, treats a piece without `=` as an empty value, keeps later `=` inside the value, keeps duplicate names in order, and decodes `+` as a space and `%XX` in one pass (so `%2B` becomes `+` and `%252B` becomes `%2B`). Invalid UTF-8 (raw or percent-decoded) returns `Refused::NotUtf8`, a broken `%` escape returns `Refused::BadEscape`, and more than `form::MAX_FIELDS` (`1000`) non-empty fields returns `Refused::TooManyFields`. `router::percent_decode` stays for paths, where `+` remains `+`.
 

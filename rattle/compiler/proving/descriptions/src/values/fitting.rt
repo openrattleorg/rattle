@@ -227,10 +227,19 @@ impl<'a> Values<'a> {
     fn next_witness(&mut self, mut fitting: Fitting<'a>) -> Result<Step<'a>, Error> {
         let parameters = fitting.item.parameters();
         while let Some(argument) = fitting.at.values.get(fitting.next) {
-            if let Some(ParameterRef::Witness(bound)) = parameters.get(fitting.next).copied()
-                && let Some(wanted) = self.wanted_for(argument, bound, &fitting.at)?
-            {
-                return Ok(Step::Call(Task::Fitted(wanted), Frame::FittedWitness(fitting, bound)));
+            if let Some(ParameterRef::Witness(bound)) = parameters.get(fitting.next).copied() {
+                if let Some(wanted) = self.wanted_for(argument, bound, &fitting.at)? {
+                    return Ok(Step::Call(
+                        Task::Fitted(wanted),
+                        Frame::FittedWitness(fitting, bound),
+                    ));
+                }
+                if let Node::Given(..) = argument.as_added() {
+                    return Ok(Step::Call(
+                        Task::Evaluate(bound.subject, Arc::new(fitting.at.clone())),
+                        Frame::SubjectInside(fitting, bound),
+                    ));
+                }
             }
             fitting.next = fitting.next.saturating_add(1);
         }
@@ -238,6 +247,21 @@ impl<'a> Values<'a> {
         let fitted = self.add(Node::Built(fitting.head, fitting.at));
         self.fitted.insert(fitted.id());
         Ok(Step::Done(Ok(fitted)))
+    }
+
+    /// The next witness is an assumed one, and its bound is on `subject`.
+    pub(super) fn after_subject(
+        &mut self,
+        mut fitting: Fitting<'a>,
+        bound: BoundRef<'a>,
+        subject: &Value<'a>,
+    ) -> Result<Step<'a>, Error> {
+        let witness = fitting.at.values.get(fitting.next).ok_or(Error::NoPlace)?;
+        if let Some(given) = self.given_as_subject(witness, subject) {
+            return self.next_fixed_part(Matching::new(fitting, bound, given));
+        }
+        fitting.next = fitting.next.saturating_add(1);
+        self.next_witness(fitting)
     }
 
     /// Only the witness decides the `T` of `I: Iterator<Item = T>`.

@@ -83,6 +83,41 @@ def reach(graph, folder):
 CONTROLS_PER_PART = 300
 
 
+class BesideTheCrates(unittest.TestCase):
+    ROW = '("sum", "sum/src/lib.rt", "one", "two", ("adds", "?adds_twice")),\n'
+
+    def with_list(self, text):
+        """A copy of controls.py beside one crate that has this list, and that folder."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        stack = Path(folder.name)
+        shutil.copy2(STACK / "controls.py", stack)
+        (stack / "sum").mkdir()
+        (stack / "sum" / "controls.txt").write_text(text, encoding="utf-8")
+        return stack
+
+    def test_a_crate_may_keep_its_planted_bugs_beside_its_code(self):
+        def controls(text):
+            spec = importlib.util.spec_from_file_location("stack_controls", self.with_list(text) / "controls.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module.CONTROLS
+
+        # (not the checkout's own rows, which have those of its crates too)
+        alone = controls("")
+        self.assertEqual(controls("# A comment.\n" + self.ROW),
+                         alone + [("sum", "sum/src/lib.rt", "one", "two", ("adds", "?adds_twice"))])
+
+    def test_a_list_beside_a_crate_holds_rows_of_that_crate_as_plain_text(self):
+        beside = load_controls().beside_the_crates
+        self.assertEqual(len(beside(self.with_list(self.ROW))), 1)
+        self.assertEqual(beside(self.with_list("")), [])
+        for text in (self.ROW.replace('"sum"', '"tls"', 1), self.ROW.replace('"one", ', ""), self.ROW.replace('"two"', "2"),
+                     self.ROW.replace('"adds"', "1"), self.ROW.replace('("adds", "?adds_twice")', "3"), '"sum",', '(print("sum"),),'):
+            with self.assertRaises(ValueError, msg=text):
+                beside(self.with_list(text))
+
+
 class EveryControlIsReachable(unittest.TestCase):
     def test_each_control_changes_a_crate_that_its_test_is_built_from(self):
         graph = crate_graph()

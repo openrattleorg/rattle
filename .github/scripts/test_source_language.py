@@ -98,6 +98,105 @@ class DocComments(unittest.TestCase):
         self.assertEqual(S.comment_problems({"stack/x.rt": "fn a() {}"}, {"stack/y.rt": "fn a() {}"}, {}), [])
 
 
+class UpToDate(unittest.TestCase):
+    """A pull request into another branch than main, which brings that branch up to date with main."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(self.root)
+        self.git("init", "-q", "-b", "main")
+        self.commit({"stack/test.sh": "CRATES='\\nhttp\\n'\n", "stack/rattle.sh": "", "stack/http/src/lib.rt": "/// A.\npub fn a() {}\n",
+                     "stack/http/src/how.rt": '// Git finds "unwind" in every commit.\n'})
+        self.git("branch", "port")
+        self.commit({"tools/new.py": "1\n", "stack/http/src/lib.rt": "/// A.\npub fn a() {}\npub fn bare() {}\n",
+                     "stack/http/src/marked.rt": "#![dialect(Rust)]\n"})
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.git("checkout", "-q", "port")
+        self.commit({"stack/http/src/port.rt": "/// P.\npub fn p() {}\n"})
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("merge", "-q", "-m", "main", "main")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args], check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def commit(self, files):
+        for path, text in files.items():
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "files")
+
+    def news(self):
+        """What main() would say of the change alone."""
+        import contextlib
+        import io
+        from unittest import mock
+        said = io.StringIO()
+        with mock.patch.object(S, "state_problems", lambda *args: []), mock.patch.object(S, "list_problems", lambda *args: []), \
+                contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
+            S.main(["--base", self.base])
+        return kinds(line.removeprefix("source_language: ") for line in said.getvalue().splitlines() if "problem(s)" not in line)
+
+    def test_what_main_already_has_is_not_new_in_another_branch(self):
+        self.assertEqual(self.news(), [])
+
+    def test_what_the_change_itself_adds_is_still_refused(self):
+        self.commit({"tools/own.py": "1\n", "stack/http/src/port.rt": "/// P.\npub fn p() {}\npub fn own() {}\n"})
+        self.assertEqual(self.news(), ["no-doc-comment", "other-language-comes-in"])
+
+    def test_a_change_into_main_gets_no_second_list(self):
+        self.assertEqual(S.taken_from_main("refs/remotes/origin/main"), "")
+        self.assertEqual(S.taken_from_main("refs/remotes/origin/main~1"), "")
+        self.assertEqual(S.taken_from_main(self.base), self.git("rev-parse", "main"))
+
+    def test_without_main_here_the_check_stays_as_strict(self):
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        self.assertEqual(self.news(), ["dialect-comes-in", "no-doc-comment", "other-language-comes-in"])
+
+    def test_tests_hidden_in_main_are_not_counted_against_the_branch(self):
+        self.assertEqual(S.delta_problems([], [], {"http": 1}, {"http": 3}, {"http": 2}), [])
+        self.assertEqual(kinds(S.delta_problems([], [], {"http": 1}, {"http": 4}, {"http": 2})), ["hidden-from-rattle"])
+
+    def test_what_both_sides_hid_is_added_up(self):
+        """The branch hid one more and main three, so the two together have six."""
+        mark = f"{S.HIDDEN}\nfn a() {{}}\n"
+        self.git("checkout", "-q", "main")
+        self.commit({"stack/http/src/t.rt": mark * 2, "stack/http/src/u.rt": "// u\n"})
+        self.git("branch", "-f", "port")
+        self.commit({"stack/http/src/t.rt": mark * 5})
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.git("checkout", "-q", "port")
+        self.commit({"stack/http/src/u.rt": mark})
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("merge", "-q", "-m", "main", "main")
+        self.assertEqual(self.news(), [])
+        self.commit({"stack/http/src/u.rt": mark * 2})
+        self.assertIn("hidden-from-rattle", self.news())
+
+    def test_a_bare_item_that_both_have_excuses_no_second_one(self):
+        bare = "pub fn new() {}\n"
+        both = {"a.rt": bare}
+        inside = "pub mod m {\n    pub fn new() {}\n}\n"
+        self.assertEqual(S.comment_problems(both, both, {}, both, both), [])
+        self.assertEqual(kinds(S.comment_problems(both, {"a.rt": bare + inside}, {}, both, both)), ["no-doc-comment"])
+        self.assertEqual(kinds(S.comment_problems(both, {"a.rt": bare, "b.rt": bare}, {}, both, both)), ["no-doc-comment"])
+
+    def test_bare_items_that_each_side_got_by_itself_may_both_stay(self):
+        bare = "pub fn new() {}\n"
+        inside = "pub mod m {\n    pub fn new() {}\n}\n"
+        self.assertEqual(S.comment_problems({"a.rt": bare}, {"a.rt": bare + inside}, {}, {"a.rt": inside}, {"a.rt": ""}), [])
+
+    def test_an_item_that_upstream_and_main_both_have_excuses_one(self):
+        bare, inside = "fn a() {}\n", "mod m {\n    fn a() {}\n}\n"
+        both, gained = {"a.rt": bare}, {"a.rt": ""}
+        self.assertEqual(S.comment_problems(gained, both, both, both, gained), [])
+        self.assertEqual(kinds(S.comment_problems(gained, {"a.rt": bare + inside}, both, both, gained)), ["no-doc-comment"])
+
+
 class LeftOut(unittest.TestCase):
     """The list of stack/rattle.sh of what is in no Rattle build, against the marks in the sources."""
     SCRIPT = ("set -uo pipefail\n\n# Left out, and not in the lists below: a test under the mark is in no build.\n"
@@ -270,6 +369,13 @@ class Ban(unittest.TestCase):
             self.assertEqual(S.dialect_comes_in(old, [], [f]), [], f)
         self.assertEqual(S.dialect_comes_in(old, [old[0]], [old[0], "rattle/tools/format/src/new.rt"]), [])
 
+    def test_a_file_in_the_dialect_that_main_has_excuses_no_other(self):
+        old, theirs = ["rattle/tools/format/src/main.rt"], "rattle/tools/format/src/theirs.rt"
+        self.assertEqual(S.dialect_comes_in(old, [], [theirs], [theirs]), [])
+        said = S.dialect_comes_in(old, [], [theirs, "rattle/tools/format/src/own.rt"], [theirs])
+        self.assertEqual(len(said), 1)
+        self.assertIn("src/own.rt", said[0])
+
     def test_the_mark_of_the_dialect_is_read_from_a_commit(self):
         before = os.getcwd()
         with tempfile.TemporaryDirectory() as folder:
@@ -303,7 +409,7 @@ class Verdict(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for name, problems in parts.items():
                 stack.enter_context(mock.patch.object(S, name, lambda *args, problems=problems: list(problems)))
-            for name, value in (("tree", ([], {})), ("git", ""), ("marked", []), ("crates", []), ("hidden", {})):
+            for name, value in (("tree", ([], {})), ("git", ""), ("marked", []), ("crates", []), ("hidden", {}), ("taken_from_main", "")):
                 stack.enter_context(mock.patch.object(S, name, lambda *args, value=value: value))
             stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))

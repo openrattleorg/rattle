@@ -1,0 +1,264 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the calls of a trace do to a disk.
+--
+-- This stands beside the rows of `RattleLinux`, which say nothing of files, and changes none of them.
+-- It is written from the manual pages. No proof ties it to Linux.
+--
+-- A call that isn't described here has no effect that we know, so the answer is `none`, and never
+-- that nothing happened. So are a `write` and an `fsync` that fail, an `open`, a `rename` or an `unlink`
+-- that fails with EIO, and an `open` that fails where it may make the file: after those, what the disk
+-- will hold is unclear.
+
+from Prim.Native.Nat use eq, suc, ℕ, ◌+◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use Event, Exchange, replied
+from RattleDisk.Disk use
+    Action, Bytes, Disk, Name, content, create, created, file_at, rename, run, sync_file,
+    sync_folder, truncate, unlink, write
+from RattleIntegers.Integer use negsuc, pos
+from RattleLinux.SystemCalls use has_flag, has_only, same_name
+from native.Bool use eqb
+from native.List use get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- What a path means. The working folder and links decide that, and the model has neither.
+pub record Paths : Type 0 where
+  -- The folder that a path's last name is in, and that name.
+  pub place : Bytes → Option (ℕ × Name)
+  -- The folder that a path is.
+  pub folder : Bytes → Option ℕ
+
+pub data Handle : Type 0 where
+  to_file : (file at : ℕ) (appends : Bool) → Handle
+  to_folder : (folder : ℕ) → Handle
+
+abbrev pub Handles : Type 0
+Handles = (descriptor : ℕ) → Option Handle
+
+pub record System : Type 0 where
+  pub disk : Disk
+  pub handles : Handles
+
+abbrev pub with_handle : Handles → (descriptor : ℕ) → Option Handle → Handles
+with_handle handles n it = λ other. cond (eqb n other) it (handles other)
+
+abbrev pub is_call : (wanted name : String) → Bool
+is_call = same_name
+
+-- What a call asks of the disk, and the descriptors after it.
+abbrev pub Effect : Type 0
+Effect = Option (List Action × Handles)
+
+mod _ (paths : Paths) (now : System) where
+  abbrev pub opens_file : (n at result flags : ℕ) → List Action → Effect
+  opens_file n at result flags actions =
+      some (actions,
+        with_handle now.handles result (some (Handle.to_file n at (has_flag flags 0x400))))
+
+  -- 0x40 is O_CREAT and 0x200 O_TRUNC. A missing file is made in the same way with or without the
+  -- latter. The others that may stand here change nothing that the model has: the access mode,
+  -- O_NOCTTY (0x100), O_APPEND (0x400), O_NOFOLLOW (0x20000) and O_CLOEXEC (0x80000). With O_EXCL (0x80) Linux only
+  -- opens what it makes. So nothing is claimed where the model has the file already, and nothing without O_CREAT, which
+  -- the manual page leaves undefined.
+  abbrev pub open_in : (flags result folder : ℕ) → Name → Effect
+  open_in flags result folder name = elim (file_at now.disk folder name) [
+    | some n ↦
+        cond (has_flag flags 0x80) none
+          (opens_file n 0 result flags (cond (has_flag flags 0x200) [ create folder name ] []))
+    | none ↦
+        cond (has_flag flags 0x40)
+          (opens_file (created now.disk folder name) 0 result flags [ create folder name ]) none
+  ]
+
+  abbrev pub open_file : (flags result : ℕ) → Bytes → Effect
+  open_file flags result path = elim (paths.place path) [
+    | some (folder, name) ↦ cond (has_only flags 0xa_07c3) (open_in flags result folder name) none
+    | none ↦ none
+  ]
+
+  -- A folder can only be read. 0x10000 is O_DIRECTORY.
+  abbrev pub open_path : (flags result : ℕ) → Bytes → Effect
+  open_path flags result path = elim (paths.folder path) [
+    | some folder ↦
+        cond (has_only flags 0x9_0100)
+          (some ([], with_handle now.handles result (some (Handle.to_folder folder)))) none
+    | none ↦ open_file flags result path
+  ]
+
+  -- Only the bytes that the result counts were written.
+  abbrev pub write_through : (descriptor count : ℕ) → Bytes → Effect
+  write_through descriptor count bytes = elim (now.handles descriptor) [
+    | some (Handle.to_file n at appends) ↦
+        let start = cond appends (length (content (now.disk.files n))) at in
+        some ([ write n start (take count bytes) ],
+          with_handle now.handles descriptor (some (Handle.to_file n (start + count) appends)))
+    | _ ↦ none
+  ]
+
+  -- With O_APPEND, Linux writes at the end whatever the offset is.
+  abbrev pub write_at : (descriptor at count : ℕ) → Bytes → Effect
+  write_at descriptor at count bytes = elim (now.handles descriptor) [
+    | some (Handle.to_file n _ false) ↦ some ([ write n at (take count bytes) ], now.handles)
+    | _ ↦ none
+  ]
+
+  abbrev pub sync : (descriptor : ℕ) → Effect
+  sync descriptor = elim (now.handles descriptor) [
+    | some (Handle.to_file n _ _) ↦ some ([ sync_file n ], now.handles)
+    | some (Handle.to_folder n) ↦ some ([ sync_folder n ], now.handles)
+    | none ↦ none
+  ]
+
+  -- It flushes a file's bytes and its size. Of a folder the manual page says nothing.
+  abbrev pub sync_data : (descriptor : ℕ) → Effect
+  sync_data descriptor = elim (now.handles descriptor) [
+    | some (Handle.to_file n _ _) ↦ some ([ sync_file n ], now.handles)
+    | _ ↦ none
+  ]
+
+  abbrev pub resize_file : (descriptor size : ℕ) → Effect
+  resize_file descriptor size = elim (now.handles descriptor) [
+    | some (Handle.to_file n _ _) ↦ some ([ truncate n size ], now.handles)
+    | _ ↦ none
+  ]
+
+  -- After a folder is renamed, its paths mean other files, and `paths` can't say that.
+  abbrev pub rename_path : (from_path to_path : Bytes) → Effect
+  rename_path from_path to_path = elim (paths.folder from_path) [
+    | some _ ↦ none
+    | none ↦ elim (paths.place from_path) [
+      | some (folder, from_name) ↦ elim (paths.place to_path) [
+        | some (other, to_name) ↦
+            cond (eqb folder other) (some ([ rename folder from_name to_name ], now.handles)) none
+        | none ↦ none
+      ]
+      | none ↦ none
+    ]
+  ]
+
+  abbrev pub unlink_path : Bytes → Effect
+  unlink_path path = elim (paths.place path) [
+    | some (folder, name) ↦ some ([ unlink folder name ], now.handles)
+    | none ↦ none
+  ]
+
+  -- By a path from the working folder, which is how Rattle's `std` names files. 0xffffff9c is AT_FDCWD.
+  abbrev pub from_here : (folders : List ℕ) → Effect → Effect
+  from_here [] it = it
+  from_here (folder ∷ rest) it = cond (eqb folder 0xffffff9c) (from_here rest it) none
+
+  abbrev pub open_from : (arguments : List ℕ) (result : ℕ) → Bytes → Effect
+  open_from arguments result path =
+      from_here [ get_or arguments 0 0 ] (open_path (get_or arguments 1 0) result path)
+
+  -- The last argument is 0, so no flag asks for more than `rename` does.
+  abbrev pub rename_from : (arguments : List ℕ) (from_path to_path : Bytes) → Effect
+  rename_from arguments from_path to_path =
+      from_here [ get_or arguments 0 0, get_or arguments 1 0 ]
+        (cond (eqb (get_or arguments 2 0) 0) (rename_path from_path to_path) none)
+
+  -- The flags are 0, so it removes no folder.
+  abbrev pub unlink_from : (arguments : List ℕ) → Bytes → Effect
+  unlink_from arguments path =
+      from_here [ get_or arguments 0 0 ]
+        (cond (eqb (get_or arguments 1 0) 0) (unlink_path path) none)
+
+  -- It changes no name and no byte. With a flag, an empty path may mean a descriptor.
+  abbrev pub look_from : (arguments : List ℕ) → Effect
+  look_from arguments =
+      from_here [ get_or arguments 0 0 ]
+        (cond (eqb (get_or arguments 1 0) 0) (some ([], now.handles)) none)
+
+  -- Nor do these. The model has no mode and no owner, so it doesn't say which of them a crash leaves. They flush
+  -- nothing.
+  abbrev pub is_about_a_file : (name : String) → Bool
+  is_about_a_file name = is_call "fstat" name || is_call "fchmod" name || is_call "fchown" name
+
+  abbrev pub keep : (descriptor : ℕ) → Effect
+  keep descriptor = elim (now.handles descriptor) [ some _ ↦ some ([], now.handles) | none ↦ none ]
+
+  abbrev pub succeeds :
+      (name : String) (arguments : List ℕ) (sent : List Bytes) (result : ℕ) → Effect
+  succeeds name arguments sent result =
+      let first = get_or arguments 0 0 in
+      let bytes = get_or sent 0 [] in
+      cond (is_call "write" name) (write_through first result bytes) (
+        cond (is_call "fsync" name) (sync first) (
+          cond (is_call "open" name) (open_path first result bytes) (
+            cond (is_call "rename" name) (rename_path bytes (get_or sent 1 [])) (
+              cond (is_call "pwrite64" name) (write_at first (get_or arguments 2 0) result bytes) (
+                cond (is_call "fdatasync" name) (sync_data first) (
+                  cond (is_call "ftruncate" name) (resize_file first (get_or arguments 1 0)) (
+                    cond (is_call "unlink" name) (unlink_path bytes) (
+                      cond (is_call "openat" name) (open_from arguments result bytes) (
+                        cond (is_call "renameat2" name)
+                          (rename_from arguments bytes (get_or sent 1 []))
+                          (cond (is_call "unlinkat" name) (unlink_from arguments bytes) (
+                            cond (is_call "newfstatat" name) (look_from arguments)
+                              (cond (is_about_a_file name) (keep first) none))))))))))))
+
+  -- Linux makes the file before the last checks of an `open`, and leaves it there if one of them refuses. So
+  -- where O_CREAT (0x40) stands only EEXIST (17) for O_EXCL (0x80) says that nothing was made.
+  abbrev pub open_fails : (flags error : ℕ) → Effect
+  open_fails flags error =
+      let nothing : Effect = some ([], now.handles) in
+      cond (has_flag flags 0x40)
+        (cond (has_flag flags 0x80) (cond (eqb error 17) nothing none) none) nothing
+
+  -- These do nothing when they fail. After EIO (5) that isn't sure: POSIX makes that exception for
+  -- `rename`. Of a call that `succeeds` wouldn't know, such as one from another folder, nothing is claimed
+  -- here either.
+  abbrev pub fails : (name : String) (arguments : List ℕ) (error : ℕ) → Effect
+  fails name arguments error =
+      let nothing : Effect = some ([], now.handles) in
+      cond (eqb error 5) none (
+        cond (is_call "open" name) (open_fails (get_or arguments 0 0) error) (
+          cond (is_call "rename" name || is_call "unlink" name) nothing (
+            cond (is_call "openat" name)
+              (from_here [ get_or arguments 0 0 ] (open_fails (get_or arguments 1 0) error)) (
+              cond (is_call "renameat2" name)
+                (from_here [ get_or arguments 0 0, get_or arguments 1 0 ]
+                  (cond (eqb (get_or arguments 2 0) 0) nothing none))
+                (cond (is_call "unlinkat" name || is_call "newfstatat" name) (look_from arguments)
+                  (cond (is_about_a_file name) (keep (get_or arguments 0 0)) none))))))
+
+  -- `close` frees its number even if it fails, and flushes nothing.
+  abbrev pub effect : Exchange → Effect
+  effect call =
+      cond (is_call "close" call.request.name)
+        (some ([], with_handle now.handles (get_or call.request.arguments 0 0) none))
+        (elim call.result [
+          | pos result ↦ succeeds call.request.name call.request.arguments call.request.sent result
+          | negsuc n ↦ fails call.request.name call.request.arguments (suc n)
+        ])
+
+-- ---- A trace
+
+-- The calls that were answered, in the order of the answers. They acted in that order if no two
+-- overlap, as those of two threads may. A call with no answer yet may have acted too.
+abbrev pub completed : List Event → List Exchange
+completed [] = []
+completed (replied _ call ∷ rest) = call ∷ completed rest
+completed (_ ∷ rest) = completed rest
+
+-- All that a list of completed calls asks of the disk, in order.
+pub record Asked : Type 0 where
+  pub actions : List Action
+  pub after : System
+
+abbrev pub asked_first : List Action → Option Asked → Option Asked
+asked_first actions none = none
+asked_first actions (some it) = some (record it { actions = actions ++ it.actions })
+
+abbrev pub ask : Paths → System → List Exchange → Option Asked
+ask paths now [] = some (record { actions = []; after = now })
+ask paths now (call ∷ rest) = elim (effect paths now call) [
+  | none ↦ none
+  | some (actions, handles) ↦
+      asked_first actions
+        (ask paths (record { disk = run now.disk actions; handles = handles }) rest)
+]

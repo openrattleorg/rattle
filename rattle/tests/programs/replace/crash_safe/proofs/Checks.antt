@@ -1,0 +1,159 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the claims say of calls written out by hand: the program's own run is covered, also with a short write. A run
+-- without the `fsync` of the file isn't safe, and one without that of the folder isn't durable.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.crash_safe.specs use
+    IfPlaced, IsDurable, IsPowerSafe, Places, contents, draft, here, target
+from RattleDenotation.Platform use Exchange
+from RattleDescriptions.Io.Sessions use Log, no_calls, then_call
+from RattleDisk.Disk use Bytes, Disk, read, same, settled
+from RattleDisk.Lemmas use all_may_be_lost, crash_with_names, crash_with_none, only_names_may_stay
+from RattleDisk.Replace use Holds, holds_reads
+from RattleDiskCalls.Effect use Asked, Paths, System, ask
+from RattleIntegers.Integer use pos
+from native.List use length, replicate
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Each path is its own name in folder 0, but for ".", which is that folder.
+abbrev paths : Paths
+paths = record {
+  place = λ path. some (0, path);
+  folder = λ path. cond (same here path) (some 0) none;
+}
+
+places : Places paths 0 target draft
+places = record {
+  draft_is_no_folder = refl;
+  draft_is = refl;
+  target_is = refl;
+  here_is = refl;
+  apart = refl;
+  apart_too = refl;
+}
+
+-- The target has the byte 7.
+abbrev disk : Disk
+disk = record {
+  files = λ _. settled [ 7 ];
+  folders = λ _. record { synced = λ name. cond (same target name) (some 0) none; later = [] };
+  next = 1;
+}
+
+abbrev start : System
+start = record { disk = disk; handles = λ _. none }
+
+holds : Holds 0 target draft (some [ 7 ]) disk
+holds = record {
+  file = some 0;
+  stays = λ left kept i. kept i target;
+  used = λ n e. omega only (number n e);
+  apart = λ left kept n e. absurd (nothing n (sym (λ i. kept i draft) ∙ e));
+  matches = ([ 7 ], refl, refl);
+}
+  where
+    nothing : (n : ℕ) → none ≡ some n → ⊥
+    nothing n e = cc only e
+
+    number : (n : ℕ) → some 0 ≡ some n → n ≡ 0
+    number n e = cc only e
+
+abbrev call : (name : String) (arguments : List ℕ) (sent : List Bytes) (result : ℕ) → Exchange
+call name arguments sent result = record {
+  request = record { name = name; arguments = arguments; sent = sent };
+  received = [];
+  result = pos result;
+}
+
+abbrev create_it : Exchange
+create_it = call "openat" [ 0xffffff9c, 0x80341, 0x1b6 ] [ draft ] 3
+
+abbrev write_it : Exchange
+write_it = call "write" [ 3, 5 ] [ [ 115, 97, 118, 101, 100 ] ] 2
+
+abbrev write_rest : Exchange
+write_rest = call "write" [ 3, 3 ] [ [ 118, 101, 100 ] ] 3
+
+abbrev sync_it : Exchange
+sync_it = call "fsync" [ 3 ] [] 0
+
+abbrev close_it : Exchange
+close_it = call "close" [ 3 ] [] 0
+
+abbrev rename_it : Exchange
+rename_it = call "renameat2" [ 0xffffff9c, 0xffffff9c, 0 ] [ draft, target ] 0
+
+abbrev open_folder : Exchange
+open_folder = call "openat" [ 0xffffff9c, 0x80100, 0 ] [ here ] 3
+
+-- A log with these calls, all in one session.
+abbrev as_log : Log → List Exchange → Log
+as_log log [] = log
+as_log log (call ∷ rest) = as_log (then_call log 0 call) rest
+
+abbrev is_known : Option Asked → Type 0
+is_known none = ⊥
+is_known (some _) = Unit {0}
+
+-- So the claim isn't empty for a run that ends well: the model says what each call does.
+the_run_is_covered : is_known (
+    ask paths start [ create_it, write_it, write_rest, sync_it, close_it, rename_it, open_folder,
+      sync_it, close_it ])
+the_run_is_covered = tt
+
+abbrev got : Option Asked → Disk
+got none = disk
+got (some it) = it.after.disk
+
+abbrev unsynced : List Exchange
+unsynced = [ create_it, write_it, write_rest, close_it, rename_it ]
+
+abbrev left : Disk
+left = crash_with_names (got (ask paths start unsynced))
+
+-- A crash may then leave an empty file.
+is_empty : read left 0 target ≡ some []
+unfolding crash_with_names replicate
+is_empty = refl
+
+differ :
+    (bytes other : Bytes) → length bytes ≡ 0 → ¬ (length other ≡ 0) → some bytes ≡ some other → ⊥
+differ bytes other nothing had e = had (sym (ap length (some-injective _ _ e)) ∙ nothing)
+
+without_the_fsync_it_is_false : IfPlaced (IsPowerSafe (as_log no_calls unsynced)) → ⊥
+without_the_fsync_it_is_false safe =
+    elim (safe paths 0 target draft places (some [ 7 ]) start _ holds refl left
+      (only_names_may_stay (got (ask paths start unsynced)))) [
+        | inl it ↦
+            differ [] [ 7 ] refl (λ e. omega only e)
+              (sym is_empty ∙ holds_reads target draft refl refl 0 left it)
+        | inr it ↦
+            differ [] contents refl (λ e. omega only e)
+              (sym is_empty ∙ holds_reads target draft refl refl 0 left it)
+      ]
+
+-- The rename may still be lost.
+abbrev unflushed : List Exchange
+unflushed = [ create_it, write_it, write_rest, sync_it, close_it, rename_it ]
+
+abbrev worst : Disk
+worst = crash_with_none (got (ask paths start unflushed))
+
+is_old : read worst 0 target ≡ some [ 7 ]
+unfolding crash_with_none replicate
+is_old = refl
+
+without_the_folder_it_is_not_durable : IfPlaced (IsDurable (as_log no_calls unflushed)) → ⊥
+without_the_folder_it_is_not_durable stays =
+    let it =
+      stays paths 0 target draft places (some [ 7 ]) start _ holds refl worst
+        (all_may_be_lost (got (ask paths start unflushed))) in
+    let e = some-injective _ _ (sym is_old ∙ holds_reads target draft refl refl 0 worst it) in
+    absurd (omega only (ap length e))
