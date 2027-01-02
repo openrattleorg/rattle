@@ -26,7 +26,7 @@ PROGRAMS = {
     # Panics.
     SHARED / 'dialect/panics/add.rt': PANIC,
     # Polls a future that has finished.
-    SHARED / 'dialect/polls/src/main.rs': PANIC,
+    SHARED / 'dialect/polls/src/main.rt': PANIC,
     # Recurses deeply in a thread, on a stack of the usual size and on one that it asks for.
     SHARED / 'config/in_thread.rt': 0,
     SHARED / 'config/own_sizes.rt': 0,
