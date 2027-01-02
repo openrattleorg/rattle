@@ -1,0 +1,531 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-CPU reference arithmetic and MT19937 generator for `narrow.rt` (no CUDA, no `unsafe`).
+
+#![dialect(Rust)]
+
+pub fn parse_ptx_target(ptx: &[u8]) -> Result<i32, String> {
+    let needle = b".target sm_";
+    let Some(pos) = ptx.windows(needle.len()).position(|w| w == needle) else {
+        return Err(String::from("PTX module has no .target sm_ directive"));
+    };
+    let rest = &ptx[pos + needle.len()..];
+    let mut end = 0;
+    while end < rest.len() && rest[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == 0 {
+        return Err(String::from("PTX module has an invalid .target sm_ directive"));
+    }
+    let digits = std::str::from_utf8(&rest[..end])
+        .map_err(|_| String::from("PTX target is not valid UTF-8"))?;
+    digits
+        .parse::<i32>()
+        .map_err(|_| String::from("PTX target does not fit in i32"))
+}
+
+
+// MT19937 matching Python's `random.Random(seed)` for positive 32-bit integer seeds.
+const MT_N: usize = 624;
+const MT_M: usize = 397;
+const MT_MATRIX_A: u32 = 0x9908_B0DF;
+const MT_UPPER_MASK: u32 = 0x8000_0000;
+const MT_LOWER_MASK: u32 = 0x7FFF_FFFF;
+
+pub struct Mt19937 {
+    mt: [u32; MT_N],
+    mti: usize,
+}
+
+impl Mt19937 {
+    pub fn from_u32(seed: u32) -> Mt19937 {
+        let mut rng = Mt19937 { mt: [0u32; MT_N], mti: MT_N + 1 };
+        rng.init_by_array(&[seed]);
+        rng
+    }
+
+    fn init_genrand(&mut self, s: u32) {
+        self.mt[0] = s;
+        let mut i = 1;
+        while i < MT_N {
+            let prev = self.mt[i - 1];
+            self.mt[i] = 1_812_433_253u32
+                .wrapping_mul(prev ^ (prev >> 30))
+                .wrapping_add(i as u32);
+            i += 1;
+        }
+        self.mti = MT_N;
+    }
+
+    fn init_by_array(&mut self, init_key: &[u32]) {
+        self.init_genrand(19_650_218);
+        let mut i: usize = 1;
+        let mut j: usize = 0;
+        let mut k = if MT_N > init_key.len() { MT_N } else { init_key.len() };
+        while k > 0 {
+            let prev = self.mt[i - 1];
+            self.mt[i] = (self.mt[i] ^ ((prev ^ (prev >> 30)).wrapping_mul(1_664_525)))
+                .wrapping_add(init_key[j])
+                .wrapping_add(j as u32);
+            i += 1;
+            j += 1;
+            if i >= MT_N {
+                self.mt[0] = self.mt[MT_N - 1];
+                i = 1;
+            }
+            if j >= init_key.len() {
+                j = 0;
+            }
+            k -= 1;
+        }
+        k = MT_N - 1;
+        while k > 0 {
+            let prev = self.mt[i - 1];
+            self.mt[i] = (self.mt[i] ^ ((prev ^ (prev >> 30)).wrapping_mul(1_566_083_941)))
+                .wrapping_sub(i as u32);
+            i += 1;
+            if i >= MT_N {
+                self.mt[0] = self.mt[MT_N - 1];
+                i = 1;
+            }
+            k -= 1;
+        }
+        self.mt[0] = 0x8000_0000;
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        let mag01 = [0u32, MT_MATRIX_A];
+        if self.mti >= MT_N {
+            let mut kk = 0;
+            while kk < MT_N - MT_M {
+                let y = (self.mt[kk] & MT_UPPER_MASK) | (self.mt[kk + 1] & MT_LOWER_MASK);
+                self.mt[kk] = self.mt[kk + MT_M] ^ (y >> 1) ^ mag01[(y & 1) as usize];
+                kk += 1;
+            }
+            while kk < MT_N - 1 {
+                let y = (self.mt[kk] & MT_UPPER_MASK) | (self.mt[kk + 1] & MT_LOWER_MASK);
+                self.mt[kk] = self.mt[kk + MT_M - MT_N] ^ (y >> 1) ^ mag01[(y & 1) as usize];
+                kk += 1;
+            }
+            let y = (self.mt[MT_N - 1] & MT_UPPER_MASK) | (self.mt[0] & MT_LOWER_MASK);
+            self.mt[MT_N - 1] = self.mt[MT_M - 1] ^ (y >> 1) ^ mag01[(y & 1) as usize];
+            self.mti = 0;
+        }
+        let mut y = self.mt[self.mti];
+        self.mti += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9D2C_5680;
+        y ^= (y << 15) & 0xEFC6_0000;
+        y ^= y >> 18;
+        y
+    }
+
+    pub fn getrandbits(&mut self, k: u32) -> u32 {
+        self.next_u32() >> (32 - k)
+    }
+}
+
+pub fn single(bits: u32) -> f64 {
+    f32::from_bits(bits) as f64
+}
+
+pub fn widen(bits: u16, bf16: bool) -> f64 {
+    if bf16 {
+        return single((bits as u32) << 16);
+    }
+    let sign = ((bits >> 15) as u64) << 63;
+    let exp = (bits >> 10) & 0x1F;
+    let frac = bits & 0x3FF;
+    if exp == 0 {
+        if frac == 0 {
+            return f64::from_bits(sign);
+        }
+        let mut m = frac;
+        let mut e: i32 = 1;
+        while (m & 0x400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        let exp64 = (e + 1023 - 15) as u64;
+        let mant64 = ((m & 0x3FF) as u64) << 42;
+        f64::from_bits(sign | (exp64 << 52) | mant64)
+    } else if exp == 31 {
+        if frac == 0 {
+            f64::from_bits(sign | 0x7FF0_0000_0000_0000)
+        } else {
+            f64::from_bits(sign | 0x7FF8_0000_0000_0000 | ((frac as u64) << 42))
+        }
+    } else {
+        let exp64 = (exp as u64) + (1023 - 15);
+        let mant64 = (frac as u64) << 42;
+        f64::from_bits(sign | (exp64 << 52) | mant64)
+    }
+}
+
+pub fn narrow(value: f64, bf16: bool) -> u16 {
+    // First round the operation to f32, then convert to the destination format.
+    if value.is_nan() {
+        return 0x7FFF;
+    }
+    let bits = (value as f32).to_bits();
+    if bf16 {
+        // At a tie, add the extra one only if the retained low bit is odd.
+        return (bits.wrapping_add(0x7FFF).wrapping_add((bits >> 16) & 1) >> 16) as u16;
+    }
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        return if frac == 0 { sign | 0x7C00 } else { 0x7FFF };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased >= -14 {
+        let f16_exp = (unbiased + 15) as u16;
+        let mant = frac >> 13;
+        let rem = frac & 0x1FFF;
+        let round_up = rem > 0x1000 || (rem == 0x1000 && (mant & 1) == 1);
+        let out = ((f16_exp << 10) | (mant as u16)) + if round_up { 1 } else { 0 };
+        return sign | out;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    let full = frac | 0x0080_0000;
+    let shift = (-14 - unbiased + 13) as u32;
+    let mant = full >> shift;
+    let mask = (1u32 << shift) - 1;
+    let rem = full & mask;
+    let half = 1u32 << (shift - 1);
+    let round_up = rem > half || (rem == half && (mant & 1) == 1);
+    sign | ((mant + if round_up { 1 } else { 0 }) as u16)
+}
+
+pub fn quotient(x: f64, y: f64) -> f64 {
+    if y != 0.0 {
+        x / y
+    } else if x == 0.0 || x.is_nan() {
+        f64::NAN
+    } else {
+        f64::INFINITY.copysign(x) * 1.0_f64.copysign(y)
+    }
+}
+
+pub fn special_values(bf16: bool) -> [u16; 16] {
+    let infinity: u16 = if bf16 { 0x7F80 } else { 0x7C00 };
+    let normal: u16 = if bf16 { 0x0080 } else { 0x0400 };
+    let pos = [
+        0,
+        1,
+        normal - 1,
+        normal,
+        infinity - 1,
+        infinity,
+        infinity + 1,
+        0x7FFF,
+    ];
+    let mut edges = [0u16; 16];
+    let mut i = 0;
+    while i < 8 {
+        edges[i] = pos[i];
+        edges[i + 8] = pos[i] | 0x8000;
+        i += 1;
+    }
+    edges
+}
+
+// Fixed 640-bit unsigned integer (little-endian limbs), enough for exact BF16 a*b + (c << 133).
+const LIMBS: usize = 10;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BigU([u64; LIMBS]);
+
+impl BigU {
+    const ZERO: BigU = BigU([0u64; LIMBS]);
+
+    fn from_u64(v: u64) -> BigU {
+        let mut out = [0u64; LIMBS];
+        out[0] = v;
+        BigU(out)
+    }
+
+    fn is_zero(&self) -> bool {
+        let mut i = 0;
+        while i < LIMBS {
+            if self.0[i] != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn cmp_mag(&self, other: &BigU) -> std::cmp::Ordering {
+        let mut i = LIMBS;
+        while i > 0 {
+            i -= 1;
+            if self.0[i] != other.0[i] {
+                return self.0[i].cmp(&other.0[i]);
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    fn bit_length(&self) -> u32 {
+        let mut i = LIMBS;
+        while i > 0 {
+            i -= 1;
+            if self.0[i] != 0 {
+                return (i as u32) * 64 + (64 - self.0[i].leading_zeros());
+            }
+        }
+        0
+    }
+
+    fn shl(&self, bits: u32) -> BigU {
+        if bits == 0 {
+            return *self;
+        }
+        let word_shift = (bits / 64) as usize;
+        let bit_shift = bits % 64;
+        let mut out = [0u64; LIMBS];
+        let mut i = word_shift;
+        while i < LIMBS {
+            out[i] |= self.0[i - word_shift] << bit_shift;
+            if bit_shift > 0 && i > word_shift {
+                out[i] |= self.0[i - word_shift - 1] >> (64 - bit_shift);
+            }
+            i += 1;
+        }
+        BigU(out)
+    }
+
+    fn shr(&self, bits: u32) -> BigU {
+        if bits == 0 {
+            return *self;
+        }
+        let word_shift = (bits / 64) as usize;
+        let bit_shift = bits % 64;
+        let mut out = [0u64; LIMBS];
+        let mut i = 0;
+        while i + word_shift < LIMBS {
+            out[i] |= self.0[i + word_shift] >> bit_shift;
+            if bit_shift > 0 && i + word_shift + 1 < LIMBS {
+                out[i] |= self.0[i + word_shift + 1] << (64 - bit_shift);
+            }
+            i += 1;
+        }
+        BigU(out)
+    }
+
+    fn bit(&self, idx: u32) -> bool {
+        let word = (idx / 64) as usize;
+        if word >= LIMBS {
+            return false;
+        }
+        ((self.0[word] >> (idx % 64)) & 1) != 0
+    }
+
+    fn any_below(&self, idx: u32) -> bool {
+        let full_words = (idx / 64) as usize;
+        let rem_bits = idx % 64;
+        let mut i = 0;
+        while i < full_words && i < LIMBS {
+            if self.0[i] != 0 {
+                return true;
+            }
+            i += 1;
+        }
+        if rem_bits > 0 && full_words < LIMBS {
+            let mask = (1u64 << rem_bits) - 1;
+            if (self.0[full_words] & mask) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn add(&self, other: &BigU) -> BigU {
+        let mut out = [0u64; LIMBS];
+        let mut carry: u128 = 0;
+        let mut i = 0;
+        while i < LIMBS {
+            let sum = (self.0[i] as u128) + (other.0[i] as u128) + carry;
+            out[i] = sum as u64;
+            carry = sum >> 64;
+            i += 1;
+        }
+        BigU(out)
+    }
+
+    fn sub(&self, other: &BigU) -> BigU {
+        let mut out = [0u64; LIMBS];
+        let mut borrow: i128 = 0;
+        let mut i = 0;
+        while i < LIMBS {
+            let diff = (self.0[i] as i128) - (other.0[i] as i128) - borrow;
+            if diff < 0 {
+                out[i] = (diff + (1i128 << 64)) as u64;
+                borrow = 1;
+            } else {
+                out[i] = diff as u64;
+                borrow = 0;
+            }
+            i += 1;
+        }
+        BigU(out)
+    }
+
+    fn mul(&self, other: &BigU) -> BigU {
+        let mut out = [0u64; LIMBS];
+        let mut i = 0;
+        while i < LIMBS {
+            if self.0[i] == 0 {
+                i += 1;
+                continue;
+            }
+            let mut carry: u128 = 0;
+            let mut j = 0;
+            while i + j < LIMBS {
+                let prod = (self.0[i] as u128) * (other.0[j] as u128)
+                    + (out[i + j] as u128)
+                    + carry;
+                out[i + j] = prod as u64;
+                carry = prod >> 64;
+                j += 1;
+            }
+            i += 1;
+        }
+        BigU(out)
+    }
+}
+
+fn scaled_exact(value: f64, shift: u32) -> (bool, BigU) {
+    if value == 0.0 {
+        return (false, BigU::ZERO);
+    }
+    let bits = value.to_bits();
+    let neg = (bits >> 63) != 0;
+    let raw_exp = ((bits >> 52) & 0x7FF) as i32;
+    let frac = bits & 0x000F_FFFF_FFFF_FFFF;
+    let (unbiased, sig) = if raw_exp == 0 {
+        (-1022, frac)
+    } else {
+        (raw_exp - 1023, frac | (1u64 << 52))
+    };
+    let k = (shift as i32) + unbiased - 52;
+    let mag = if k >= 0 {
+        BigU::from_u64(sig).shl(k as u32)
+    } else {
+        BigU::from_u64(sig >> ((-k) as u32))
+    };
+    (neg, mag)
+}
+
+/// One rounding of `x*y + z`. Even binary64 can lose an addend that breaks a tie.
+pub fn fused(x: f64, y: f64, z: f64, bf16: bool) -> u16 {
+    if x == 0.0 || y == 0.0 || !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        return narrow(x * y + z, bf16);
+    }
+    let (fraction, shift, infinity): (u32, u32, u32) = if bf16 {
+        (7, 133, 0x7F80)
+    } else {
+        (10, 24, 0x7C00)
+    };
+    let (sa, a) = scaled_exact(x, shift);
+    let (sb, b) = scaled_exact(y, shift);
+    let (sc, c) = scaled_exact(z, shift);
+    let prod_neg = sa != sb;
+    let prod = a.mul(&b);
+    let c_shifted = c.shl(shift);
+    let (total_neg, magnitude) = if prod_neg == sc {
+        (prod_neg, prod.add(&c_shifted))
+    } else {
+        match prod.cmp_mag(&c_shifted) {
+            std::cmp::Ordering::Greater => (prod_neg, prod.sub(&c_shifted)),
+            std::cmp::Ordering::Less => (sc, c_shifted.sub(&prod)),
+            std::cmp::Ordering::Equal => (false, BigU::ZERO),
+        }
+    };
+    if magnitude.is_zero() {
+        return 0;
+    }
+    let bl = magnitude.bit_length();
+    let threshold = shift + fraction;
+    let extra = if bl > 1 + threshold { bl - 1 - threshold } else { 0 };
+    let total_shift = shift + extra;
+    let mut kept = magnitude.shr(total_shift).0[0] as u32;
+    let half_bit = magnitude.bit(total_shift - 1);
+    let sticky = magnitude.any_below(total_shift - 1);
+    if half_bit && (sticky || (kept & 1) == 1) {
+        kept += 1;
+    }
+    let raw = (extra << fraction) + kept;
+    let bits = if raw < infinity { raw } else { infinity } as u16;
+    bits | if total_neg { 0x8000 } else { 0 }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Fixed golden values computed independently with CPython 3 (`random.Random`, `struct`, `fractions.Fraction`).
+    #[test]
+    fn mt19937_matches_python_seeds() {
+        let mut r1 = Mt19937::from_u32(1445);
+        assert_eq!(r1.getrandbits(32), 0x3f51_ecd0);
+        assert_eq!(r1.getrandbits(32), 0xd842_9b57);
+        assert_eq!(r1.getrandbits(32), 0x2d77_ff5d);
+        assert_eq!(r1.getrandbits(32), 0xb63e_0fbd);
+
+        let mut r2 = Mt19937::from_u32(1972);
+        assert_eq!(r2.getrandbits(32), 0xa1c5_4f82);
+        assert_eq!(r2.getrandbits(32), 0xc6a3_e38c);
+        assert_eq!(r2.getrandbits(32), 0x374c_c145);
+        assert_eq!(r2.getrandbits(32), 0xe7cf_c15f);
+    }
+
+    #[test]
+    fn parse_target_reads_sm() {
+        assert_eq!(parse_ptx_target(b".version 8.0\n.target sm_80\n"), Ok(80));
+        assert_eq!(parse_ptx_target(b".target sm_120, texmode_independent\n"), Ok(120));
+        assert!(parse_ptx_target(b".version 8.0\n").is_err());
+    }
+
+    #[test]
+    fn widen_and_narrow_edges() {
+        // f16: +0, -0, smallest subnormal, 1.0, max finite, +inf, -inf, NaN
+        assert_eq!(narrow(widen(0x0000, false), false), 0x0000);
+        assert_eq!(narrow(widen(0x8000, false), false), 0x8000);
+        assert_eq!(narrow(widen(0x0001, false), false), 0x0001);
+        assert_eq!(narrow(widen(0x3C00, false), false), 0x3C00);
+        assert_eq!(narrow(widen(0x7BFF, false), false), 0x7BFF);
+        assert_eq!(narrow(widen(0x7C00, false), false), 0x7C00);
+        assert_eq!(narrow(widen(0xFC00, false), false), 0xFC00);
+        assert_eq!(narrow(widen(0x7E00, false), false), 0x7FFF);
+        // f16 round-to-nearest-even ties (CPython: 0x3F801000 -> 0x3C00, 0x3F803000 -> 0x3C02)
+        assert_eq!(narrow(single(0x3F80_1000), false), 0x3C00);
+        assert_eq!(narrow(single(0x3F80_3000), false), 0x3C02);
+        // bf16 round-to-nearest-even ties (CPython: 0x3F808000 -> 0x3F80, 0x3F818000 -> 0x3F82)
+        assert_eq!(narrow(single(0x3F80_8000), true), 0x3F80);
+        assert_eq!(narrow(single(0x3F81_8000), true), 0x3F82);
+        assert_eq!(narrow(single(0x7F7F_8000), true), 0x7F80);
+    }
+
+    #[test]
+    fn fused_matches_python_fractions() {
+        // Golden values computed with CPython `fractions.Fraction` exact arithmetic:
+        assert_eq!(fused(widen(0x3C00, false), widen(0x3C00, false), widen(0x0001, false), false), 0x3C00);
+        assert_eq!(fused(widen(0x7BFF, false), widen(0x3C00, false), widen(0xFBFF, false), false), 0x0000);
+        assert_eq!(fused(widen(0x0001, false), widen(0x0001, false), widen(0x3C00, false), false), 0x3C00);
+        assert_eq!(fused(widen(0x8000, false), widen(0x0000, false), widen(0x8000, false), false), 0x8000);
+        assert_eq!(fused(widen(0x3F80, true), widen(0x3F80, true), widen(0x0001, true), true), 0x3F80);
+        assert_eq!(fused(widen(0x7F7F, true), widen(0x3F80, true), widen(0xFF7F, true), true), 0x0000);
+        assert_eq!(fused(widen(0x0001, true), widen(0x0001, true), widen(0x3F80, true), true), 0x3F80);
+        assert_eq!(fused(widen(0x8000, true), widen(0x0000, true), widen(0x8000, true), true), 0x8000);
+    }
+}

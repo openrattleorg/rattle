@@ -1,0 +1,487 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Compare kernels/narrow.rt with a CPU reference. Run `narrow NARROW.ptx` on sm_80 or newer.
+
+#![dialect(Rust)]
+#![conditional]
+#![targets("x86_64-linux")]
+
+use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+const THREADS: usize = 128;
+const LONGEST_LAUNCH: Duration = Duration::from_secs(1);
+const USAGE: &str = "Compare kernels/narrow.rt with a CPU reference. Run narrow NARROW.ptx on sm_80 or newer.";
+
+type Handle = *mut c_void;
+type Address = u64;
+
+use narrow_ref::{fused, narrow, parse_ptx_target, quotient, single, special_values, widen, Mt19937};
+
+mod platform {
+    use std::ffi::{c_char, c_int, c_void};
+
+    #[cfg_attr(not(target_env = ""), link(name = "dl"))]
+    unsafe extern "C" {
+        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    const RTLD_NOW: c_int = 2;
+
+    pub fn open() -> Option<*mut c_void> {
+        // SAFETY: the literal ends in 0.
+        let library = unsafe { dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW) };
+        (!library.is_null()).then_some(library)
+    }
+
+    /// # Safety
+    ///
+    /// `library` is from `open`, and `name` ends in 0.
+    pub unsafe fn symbol(library: *mut c_void, name: &str) -> *mut c_void {
+        // SAFETY: as required by the caller.
+        unsafe { dlsym(library, name.as_ptr().cast()) }
+    }
+}
+
+macro_rules! cuda_api {
+    ($($field:ident = $symbol:literal ($($argument:ty),*);)*) => {
+        struct Api {
+            $($field: unsafe extern "system" fn($($argument),*) -> c_int,)*
+        }
+
+        impl Api {
+            fn load() -> Result<Api, String> {
+                let library = platform::open()
+                    .ok_or_else(|| String::from("could not load the CUDA driver library"))?;
+                Ok(Api {
+                    $($field: {
+                        // SAFETY: `library` is from `open`, and `concat!` ends in 0.
+                        let sym = unsafe { platform::symbol(library, concat!($symbol, "\0")) };
+                        if sym.is_null() {
+                            return Err(format!("missing CUDA driver symbol {}", $symbol));
+                        }
+                        // SAFETY: `cuda.h` declares this symbol with the listed signature.
+                        unsafe {
+                            std::mem::transmute::<
+                                *mut c_void,
+                                unsafe extern "system" fn($($argument),*) -> c_int,
+                            >(sym)
+                        }
+                    },)*
+                })
+            }
+        }
+    };
+}
+
+cuda_api! {
+    init = "cuInit"(c_uint);
+    device_get = "cuDeviceGet"(*mut c_int, c_int);
+    device_get_name = "cuDeviceGetName"(*mut c_char, c_int, c_int);
+    device_get_attribute = "cuDeviceGetAttribute"(*mut c_int, c_int, c_int);
+    ctx_create = "cuCtxCreate_v2"(*mut Handle, c_uint, c_int);
+    module_load_data_ex = "cuModuleLoadDataEx"(*mut Handle, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
+    module_get_function = "cuModuleGetFunction"(*mut Handle, Handle, *const c_char);
+    mem_alloc = "cuMemAlloc_v2"(*mut Address, usize);
+    memcpy_htod = "cuMemcpyHtoD_v2"(Address, *const c_void, usize);
+    memcpy_dtoh = "cuMemcpyDtoH_v2"(*mut c_void, Address, usize);
+    mem_free = "cuMemFree_v2"(Address);
+    launch_kernel = "cuLaunchKernel"(
+        Handle,
+        c_uint, c_uint, c_uint,
+        c_uint, c_uint, c_uint,
+        c_uint,
+        Handle,
+        *mut *mut c_void,
+        *mut *mut c_void
+    );
+    stream_query = "cuStreamQuery"(Handle);
+    ctx_synchronize = "cuCtxSynchronize"();
+}
+
+
+fn check_cuda(name: &str, status: c_int) -> Result<(), String> {
+    if status != 0 {
+        return Err(format!("{name} failed with CUDA error {status}"));
+    }
+    Ok(())
+}
+
+fn c_string_to_lossy(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+struct Gpu {
+    api: Api,
+    name: String,
+    module: Handle,
+}
+
+impl Gpu {
+    fn new(ptx_with_nul: &[u8]) -> Result<Gpu, String> {
+        let api = Api::load()?;
+        // SAFETY: CUDA driver initialization with flag 0.
+        check_cuda("cuInit", unsafe { (api.init)(0) })?;
+        let mut device: c_int = 0;
+        let mut context: Handle = std::ptr::null_mut();
+        // SAFETY: `device` is a valid mutable pointer; ordinal 0 picks the first GPU.
+        check_cuda("cuDeviceGet", unsafe { (api.device_get)(&mut device, 0) })?;
+        let mut name_buf = [0u8; 256];
+        // SAFETY: `name_buf` holds 256 writable bytes for `cuDeviceGetName`.
+        check_cuda("cuDeviceGetName", unsafe {
+            (api.device_get_name)(name_buf.as_mut_ptr().cast(), name_buf.len() as c_int, device)
+        })?;
+        let name = c_string_to_lossy(&name_buf);
+
+        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, _MINOR = 76.
+        let mut major: c_int = 0;
+        let mut minor: c_int = 0;
+        // SAFETY: valid mutable pointers for integer device attributes.
+        check_cuda("cuDeviceGetAttribute", unsafe {
+            (api.device_get_attribute)(&mut major, 75, device)
+        })?;
+        // SAFETY: valid mutable pointers for integer device attributes.
+        check_cuda("cuDeviceGetAttribute", unsafe {
+            (api.device_get_attribute)(&mut minor, 76, device)
+        })?;
+
+        let target = parse_ptx_target(ptx_with_nul)?;
+        let arch = major * 10 + minor;
+        if arch < target {
+            return Err(format!("{name} is sm_{arch}, this module requires sm_{target} or newer"));
+        }
+
+        // SAFETY: `context` is valid and `device` came from `cuDeviceGet`.
+        check_cuda("cuCtxCreate_v2", unsafe { (api.ctx_create)(&mut context, 0, device) })?;
+
+        // CU_JIT_ERROR_LOG_BUFFER = 5, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6.
+        let mut log = vec![0u8; 8192];
+        let mut options: [c_int; 2] = [5, 6];
+        let mut values: [*mut c_void; 2] = [log.as_mut_ptr().cast(), log.len() as *mut c_void];
+        let mut module: Handle = std::ptr::null_mut();
+        // SAFETY: `ptx_with_nul` ends in 0, and `options`/`values` match for the 2 JIT options.
+        let status = unsafe {
+            (api.module_load_data_ex)(
+                &mut module,
+                ptx_with_nul.as_ptr().cast(),
+                2,
+                options.as_mut_ptr(),
+                values.as_mut_ptr(),
+            )
+        };
+        if status != 0 {
+            let msg = c_string_to_lossy(&log);
+            return Err(format!("the driver refuses the module ({status}): {msg}"));
+        }
+        Ok(Gpu { api, name, module })
+    }
+
+    fn buffer(&self, size: usize, data: Option<&[u8]>) -> Result<Address, String> {
+        let mut address: Address = 0;
+        // SAFETY: `address` is a valid mutable pointer for the allocated device address.
+        check_cuda("cuMemAlloc_v2", unsafe { (self.api.mem_alloc)(&mut address, size) })?;
+        let status = match data {
+            Some(bytes) => {
+                // SAFETY: `bytes` is valid for `bytes.len()` bytes; `address` has at least `size`.
+                unsafe { (self.api.memcpy_htod)(address, bytes.as_ptr().cast(), bytes.len()) }
+            }
+            None => {
+                let zeros = vec![0u8; size];
+                // SAFETY: `zeros` is valid for `size` bytes matching the allocation.
+                unsafe { (self.api.memcpy_htod)(address, zeros.as_ptr().cast(), zeros.len()) }
+            }
+        };
+        if status != 0 {
+            // SAFETY: best-effort cleanup of the buffer we just allocated.
+            let _ = unsafe { (self.api.mem_free)(address) };
+            return Err(format!("cuMemcpyHtoD_v2 failed with CUDA error {status}"));
+        }
+        Ok(address)
+    }
+
+    fn read(&self, address: Address, size: usize) -> Result<Vec<u8>, String> {
+        let mut out = vec![0u8; size];
+        // SAFETY: `out` has `size` writable bytes matching the device buffer size.
+        check_cuda("cuMemcpyDtoH_v2", unsafe {
+            (self.api.memcpy_dtoh)(out.as_mut_ptr().cast(), address, size)
+        })?;
+        Ok(out)
+    }
+
+    fn free(&self, address: Address) {
+        // SAFETY: `address` came from `buffer` and is freed once.
+        let _ = unsafe { (self.api.mem_free)(address) };
+    }
+
+    fn launch(
+        &self,
+        kernel: &str,
+        args: &mut [*mut c_void],
+        blocks: usize,
+        threads: usize,
+    ) -> Result<(), String> {
+        let kernel_c = format!("{kernel}\0");
+        let mut function: Handle = std::ptr::null_mut();
+        // SAFETY: `kernel_c` ends in 0 and `self.module` is loaded.
+        check_cuda("cuModuleGetFunction", unsafe {
+            (self.api.module_get_function)(&mut function, self.module, kernel_c.as_ptr().cast())
+        })?;
+        // SAFETY: `args` contains valid pointers to each kernel argument for the launch call.
+        check_cuda("cuLaunchKernel", unsafe {
+            (self.api.launch_kernel)(
+                function,
+                blocks as c_uint, 1, 1,
+                threads as c_uint, 1, 1,
+                0,
+                std::ptr::null_mut(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        })?;
+        let start = Instant::now();
+        // CUDA_ERROR_NOT_READY = 600.
+        // SAFETY: querying the default stream (null) is valid with an active context.
+        while unsafe { (self.api.stream_query)(std::ptr::null_mut()) } == 600 {
+            if start.elapsed() > LONGEST_LAUNCH {
+                eprintln!("the launch hasn't ended after {} s", LONGEST_LAUNCH.as_secs());
+                // Avoid waiting indefinitely on a hung kernel during process teardown.
+                std::process::exit(1);
+            }
+        }
+        // SAFETY: synchronizing the active context.
+        check_cuda("cuCtxSynchronize", unsafe { (self.api.ctx_synchronize)() })
+    }
+}
+
+fn push_u16_le(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn native_arithmetic(gpu: &Gpu, bf16: bool) -> Result<usize, String> {
+    let kernel = if bf16 { "native_bf16" } else { "native_f16" };
+    let mut rng = Mt19937::from_u32(1972);
+    let edges = special_values(bf16);
+    let mut triples: Vec<(u16, u16, u16)> = Vec::with_capacity(69_760);
+    for &a in &edges {
+        for &b in &edges {
+            for &c in &edges {
+                triples.push((a, b, c));
+            }
+        }
+    }
+    let one: u16 = if bf16 { 0x3F80 } else { 0x3C00 };
+    // Cancellation after a rounded product, and a halfway product nudged by the least subnormal.
+    let one_and_half: u16 = if bf16 { 0x3FC0 } else { 0x3E00 };
+    let mut i: u16 = 1;
+    while i < 128 {
+        triples.push((one + i, one - 2 * i, one | 0x8000));
+        triples.push((one + i, one_and_half, 0x8001));
+        i += 2;
+    }
+    let mut a: u32 = 0;
+    while a < (1 << 16) {
+        let b = rng.getrandbits(16) as u16;
+        let c = rng.getrandbits(16) as u16;
+        triples.push((a as u16, b, c));
+        a += 1;
+    }
+
+    let mut data = Vec::with_capacity(6 * triples.len());
+    for &(ra, rb, rc) in &triples {
+        push_u16_le(&mut data, ra);
+        push_u16_le(&mut data, rb);
+        push_u16_le(&mut data, rc);
+    }
+    let out_size = 8 * triples.len();
+    let mut in_buf = gpu.buffer(data.len(), Some(&data))?;
+    let mut out_buf = gpu.buffer(out_size, None)?;
+    let mut args: [*mut c_void; 2] = [
+        (&mut in_buf as *mut Address).cast(),
+        (&mut out_buf as *mut Address).cast(),
+    ];
+    let launch_res = gpu.launch(kernel, &mut args, triples.len() / THREADS, THREADS);
+    let read_res = match launch_res {
+        Ok(()) => gpu.read(out_buf, out_size),
+        Err(err) => Err(err),
+    };
+    gpu.free(in_buf);
+    gpu.free(out_buf);
+    let raw = read_res?;
+
+    for (idx, &(ra, rb, rc)) in triples.iter().enumerate() {
+        let off = idx * 8;
+        let got = [
+            read_u16_le(&raw, off),
+            read_u16_le(&raw, off + 2),
+            read_u16_le(&raw, off + 4),
+            read_u16_le(&raw, off + 6),
+        ];
+        let x = widen(ra, bf16);
+        let y = widen(rb, bf16);
+        let z = widen(rc, bf16);
+        let expected = [
+            fused(x, 1.0, y, bf16),
+            fused(x, 1.0, -y, bf16),
+            fused(x, y, -0.0, bf16),
+            fused(x, y, z, bf16),
+        ];
+        if got != expected {
+            return Err(format!(
+                "{kernel}, add/sub/mul/fma for ({ra}, {rb}, {rc}): CPU ({}, {}, {}, {}), GPU ({}, {}, {}, {})",
+                expected[0], expected[1], expected[2], expected[3],
+                got[0], got[1], got[2], got[3],
+            ));
+        }
+    }
+    Ok(4 * triples.len())
+}
+
+fn narrow_floats(gpu: &Gpu, bf16: bool) -> Result<usize, String> {
+    let kernel = if bf16 { "of_bf16" } else { "of_f16" };
+    let mut rng = Mt19937::from_u32(1445);
+    // Every encoding as the left operand. Include pairs of special values and both parities of halfway cases.
+    let edges = special_values(bf16);
+    let mut pairs: Vec<(u16, u16)> = Vec::with_capacity(65_792);
+    for &a in &edges {
+        for &b in &edges {
+            pairs.push((a, b));
+        }
+    }
+    let mut a: u32 = 0;
+    while a < (1 << 16) {
+        pairs.push((a as u16, rng.getrandbits(16) as u16));
+        a += 1;
+    }
+
+    let ties: [u32; 4] = if bf16 {
+        [0x3F80_8000, 0x3F81_8000, 0x0000_8000, 0x7F7F_8000]
+    } else {
+        [0x3F80_1000, 0x3F80_3000, 0x3300_0000, 0x477F_F000]
+    };
+    let mut words: Vec<u32> = Vec::with_capacity(pairs.len());
+    let base_words = [0u32, 0x7F80_0000, 0x7F80_0001, 0x7FC0_0000];
+    for &w in &base_words {
+        words.push(w);
+    }
+    for &t in &ties {
+        words.push(t - 1);
+        words.push(t);
+        words.push(t + 1);
+    }
+    let pos_len = words.len();
+    for i in 0..pos_len {
+        words.push(words[i] | 0x8000_0000);
+    }
+    while words.len() < pairs.len() {
+        words.push(rng.getrandbits(32));
+    }
+
+    let mut data = Vec::with_capacity(4 * pairs.len());
+    for &(pa, pb) in &pairs {
+        push_u16_le(&mut data, pa);
+        push_u16_le(&mut data, pb);
+    }
+    let mut float_bytes = Vec::with_capacity(4 * words.len());
+    for &w in &words {
+        push_u32_le(&mut float_bytes, w);
+    }
+    let out_size = 13 * 4 * pairs.len();
+    let mut pairs_buf = gpu.buffer(data.len(), Some(&data))?;
+    let mut floats_buf = gpu.buffer(float_bytes.len(), Some(&float_bytes))?;
+    let mut out_buf = gpu.buffer(out_size, None)?;
+    let mut args: [*mut c_void; 3] = [
+        (&mut pairs_buf as *mut Address).cast(),
+        (&mut floats_buf as *mut Address).cast(),
+        (&mut out_buf as *mut Address).cast(),
+    ];
+    let launch_res = gpu.launch(kernel, &mut args, pairs.len() / THREADS, THREADS);
+    let read_res = match launch_res {
+        Ok(()) => gpu.read(out_buf, out_size),
+        Err(err) => Err(err),
+    };
+    gpu.free(pairs_buf);
+    gpu.free(floats_buf);
+    gpu.free(out_buf);
+    let raw = read_res?;
+
+    for (idx, (&(pa, pb), &word)) in pairs.iter().zip(words.iter()).enumerate() {
+        let off = idx * 13 * 4;
+        let x = widen(pa, bf16);
+        let y = widen(pb, bf16);
+        let wide = if bf16 {
+            (pa as u32) << 16
+        } else if x.is_nan() {
+            0x7FFF_FFFF
+        } else {
+            (x as f32).to_bits()
+        };
+        let expected: [u32; 13] = [
+            wide,
+            narrow(x, bf16) as u32,
+            narrow(single(word), bf16) as u32,
+            narrow(x + y, bf16) as u32,
+            narrow(x - y, bf16) as u32,
+            narrow(x * y, bf16) as u32,
+            narrow(quotient(x, y), bf16) as u32,
+            (x == y) as u32,
+            (x != y) as u32,
+            (x < y) as u32,
+            (x <= y) as u32,
+            (x > y) as u32,
+            (x >= y) as u32,
+        ];
+        for i in 0..13 {
+            let got = read_u32_le(&raw, off + i * 4);
+            if got != expected[i] {
+                return Err(format!(
+                    "{kernel}, result {i} for {pa:#06x}, {pb:#06x}, {word:#010x}: CPU {:#x}, GPU {got:#x}",
+                    expected[i],
+                ));
+            }
+        }
+    }
+    Ok(13 * pairs.len())
+}
+
+fn run(ptx_path: &str) -> Result<(), String> {
+    let mut ptx = std::fs::read(ptx_path).map_err(|err| format!("{ptx_path}: {err}"))?;
+    ptx.push(0);
+    let gpu = Gpu::new(&ptx)?;
+    for bf16 in [false, true] {
+        let ty = if bf16 { "bf16" } else { "f16" };
+        println!("{}: {ty}: {} results match", gpu.name, narrow_floats(&gpu, bf16)?);
+        println!("{}: native {ty}: {} results match", gpu.name, native_arithmetic(&gpu, bf16)?);
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 2 {
+        eprintln!("{USAGE}");
+        return ExitCode::from(1);
+    }
+    match run(&args[1]) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+    }
+}

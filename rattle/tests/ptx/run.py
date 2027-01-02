@@ -4,7 +4,7 @@
 """Runs the kernels of kernels/lib.rt on an NVIDIA GPU, and compares each result with the CPU's, bit for bit.
 
     run.py KERNELS.ptx CPU
-    python3 narrow.py NARROW.ptx  # FP16 and BF16 on sm_80 or newer
+    narrow NARROW.ptx  # FP16 and BF16 on sm_80 or newer
 
 KERNELS.ptx is what `emit_ptx` wrote, and CPU is the program of cpu/main.rt. It needs an NVIDIA driver and nothing
 else. No CI job runs it, since none has a GPU.

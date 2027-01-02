@@ -8,6 +8,7 @@
 | `run.py` | Each operation, for edge cases and random numbers (`kernels/`, `operations/`) | The same functions on the CPU, or Python |
 | `programs.py` | Whole programs: SHA-256, the game of life, a bitonic sort, prefix sums and a matrix product (`programs/`) | Python |
 | `random_kernels.py` | Random kernels, which mix loops, branches, casts, calls, arrays and structs | The same functions on the CPU, compiled with `--baseline`, which skips the MIR optimizer |
+| `narrow.rt` | FP16 and BF16 conversions, arithmetic, comparisons, and native ops on `sm_80` or newer (`kernels/narrow.rt`) | Pure-CPU reference in `narrow_ref.rt` (`narrow_ref_test` checks fixed CPython golden vectors) |
 | `driver_faults.py` | Two kernels that NVIDIA's own compiler gets wrong (`driver/`) | The right result |
 
 ## Find a kernel in Nsight Systems and CUDA-GDB
@@ -42,6 +43,12 @@ rattle/tests/ptx/gpu_check.sh RATTLE EMIT_PTX WORK
 ```
 
 It ends with `every check passed` and the status 0. A fourth argument is the number of crates of random kernels, 40 to a crate. The default is 8; try some hundred after a larger change.
+
+`gpu_check.sh` does not run `narrow`. On an `sm_80` or newer GPU, build `//tests/ptx:narrow` and run it as a separate step on the `WORK/build/narrow.ptx` written by `build_check.sh`:
+
+```sh
+bazel run //tests/ptx:narrow -- WORK/build/narrow.ptx
+```
 
 `programs.py PROGRAMS.ptx --time` also prints how long larger launches take, with their copies, to compare two versions of the compiler on one GPU. No time fails a test.
 
