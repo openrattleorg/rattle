@@ -322,7 +322,7 @@ impl Table {
     }
 
     /// Whether the row was filled, and whether it was settled if it waited.
-    fn was_there(&self, came: Came) -> [bool; 2] {
+    pub(super) fn was_there(&self, came: Came) -> [bool; 2] {
         let loaded = self.cut.is_none_or(|cut| cut.all_that_is_loaded);
         [
             self.sees(came.filled) || (loaded && came.loaded),
