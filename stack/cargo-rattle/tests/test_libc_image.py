@@ -133,6 +133,19 @@ class Link(ForeignBase):
         (imports,) = self.fake.commands("imports")
         self.assertEqual(imports[imports.index("--output") + 2:], objects)
 
+    def test_panic_unwind_reaches_every_step_of_the_longer_way(self):
+        shutil.copytree(self.compiler / "std", self.compiler / "std-unwind")
+        code, _, err = self.build(self.libc_program(), "--panic", "unwind")
+        self.assertEqual(code, 0, err)
+        for command, _ in self.fake.calls:
+            if Path(command[0]).name == "cc":
+                self.assertNotIn("--panic", command)
+                continue
+            self.assertEqual(command[command.index("--panic") + 1], "unwind", command)
+            self.assertFalse([arg for arg in command if str(self.compiler / "std") + os.sep in arg], command)
+        (link,) = self.fake.commands("link")
+        self.assertIn(str(self.compiler / "std-unwind/core.rts"), link)
+
     def test_nothing_of_the_longer_way_is_left_in_target(self):
         folder = self.libc_program()
         self.build(folder)
@@ -392,6 +405,18 @@ class RealCompiler(unittest.TestCase):
                     self.assertEqual((done.returncode, done.stdout), (0, expected), done.stderr)
                     self.assertIn("Linking `%s` with libc" % folder.name, done.stderr)
                     self.assertEqual(done.stderr.count("nothing was proved"), 1)
+
+    @unittest.skipUnless(REAL and (Path(REAL) / "std-unwind").is_dir(), "the compiler package has no std-unwind/")
+    def test_a_program_with_foreign_code_unwinds_at_both_levels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.make(Path(tmp), "tiny", '#![dialect(Rust)]\nunsafe extern "C" { fn getpid() -> i32; }\n'
+                               'fn main() {\n    let caught = std::panic::catch_unwind(|| {\n'
+                               '        if unsafe { getpid() } > 0 { panic!("no"); }\n    });\n'
+                               '    println!("{}", caught.is_err());\n}\n')
+            for level in ((), ("--release",)):
+                done = self.cargo(folder, "run", "--panic", "unwind", *level)
+                self.assertEqual((done.returncode, done.stdout), (0, "true\n"), done.stderr)
+                self.assertIn("Linking `tiny` with libc", done.stderr)
 
 
 if __name__ == "__main__":

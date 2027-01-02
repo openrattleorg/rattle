@@ -821,6 +821,12 @@ impl<S: Read + Write> Session<'_, S> {
 /// Fields that HTTP/2 does not carry (section 8.2.2).
 const CONNECTION_FIELDS: [&str; 5] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"];
 
+/// The value without the spaces and tabs around it. They aren't part of a value, and a client of HTTP/1.1 drops them,
+/// but one of HTTP/2 or HTTP/3 takes such a response for malformed (RFC 9113 section 8.2.1, RFC 9114 section 4.2).
+fn field_value(value: &str) -> &str {
+    value.trim_matches(|c: char| c == ' ' || c == '\t')
+}
+
 /// Trailer fields must pass the response header checks. Fields that affect
 /// framing, routing, authentication, content processing, or request and
 /// response control belong in the head (RFC 9110 section 6.5.1).
@@ -837,7 +843,7 @@ fn trailer_fields(fields: Vec<(String, String)>) -> Option<Vec<Header>> {
         ) {
             return None;
         }
-        Some(Header::new(lower.as_bytes(), value.as_bytes()))
+        Some(Header::new(lower.as_bytes(), field_value(&value).as_bytes()))
     }).collect()
 }
 
@@ -859,7 +865,7 @@ pub fn answer_of(router: &Router<Handler>, peer: Option<SocketAddr>, request: &R
 }
 
 /// The fields of a response in lower case, without the connection-specific
-/// ones, and with its `content-length` where the length is known. For HTTP/3
+/// ones, and with its `content-length` where the length is known. Spaces and tabs around a value go. For HTTP/3
 /// too (RFC 9114 section 4.2 has the same rules).
 pub fn fields_of(response: &Response) -> Vec<(String, String)> {
     let streamed = response.is_streamed();
@@ -867,7 +873,7 @@ pub fn fields_of(response: &Response) -> Vec<(String, String)> {
     for (name, value) in response.headers() {
         let name = name.to_ascii_lowercase();
         if !CONNECTION_FIELDS.contains(&name.as_str()) {
-            fields.push((name, value.clone()));
+            fields.push((name, field_value(value).to_string()));
         }
     }
     let length = if !response.has_body() { None } else if streamed { response.promised_length() } else { Some(response.body.len() as u64) };

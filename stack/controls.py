@@ -23,6 +23,7 @@ Several controls run side by side, each in a copy of its own: one for each
 processor, at most 8, or as many as STACK_JOBS says. The report keeps the
 order of the list.
 """
+import ast
 import concurrent.futures
 import contextlib
 import glob
@@ -2757,7 +2758,7 @@ CONTROLS = [
     ("grpc-client", "grpc-client/src/lib.rt",
      "            wire.abort();\n            return Err(error);",
      "            self.wire = Some(wire);\n            return Err(error);",
-     "failed_output_discards_the_connection"),
+     ("failed_output_discards_the_connection", "an_answer_that_came_before_a_failed_write_counts")),
     ("grpc-client", "grpc-client/src/lib.rt",
      "if stream == self.stream => self.reader.reset(code),",
      "if stream == self.stream => self.reader.reset(ErrorCode::INTERNAL_ERROR),",
@@ -2830,11 +2831,15 @@ CONTROLS = [
      "if self.http.release(stream, 0).is_err() {",
      "even_the_last_response_bytes_go_back_to_the_connection_window"),
     ("grpc-client", "grpc-client/src/lib.rt",
-     "        let handled = self.handle(events, reply);\n        let written = self.write_output(Some(deadline));",
+     "        let handled = self.handle(events, reply.as_deref_mut());\n        let written = self.write_output(Some(deadline), reply);",
      """        let control_only = events.is_empty() && !ready_only;
-        let handled = self.handle(events, reply);
-        let written = if control_only { Ok(()) } else { self.write_output(Some(deadline)) };""",
+        let handled = self.handle(events, reply.as_deref_mut());
+        let written = if control_only { Ok(()) } else { self.write_output(Some(deadline), reply) };""",
      ("settings_and_ping_are_answered_while_waiting_for_status", "broken_http2_ends_the_call_and_writes_goaway")),
+    # A server that refuses a call and closes: its status is thrown away with the failed write.
+    ("grpc-client", "grpc-client/src/lib.rt",
+     "                self.read_last(&mut wire, deadline, reply);", "                let _ = (reply, deadline);",
+     "an_answer_that_came_before_a_failed_write_counts"),
     ("grpc-client", "grpc-client/src/lib.rt",
      "if let Err(error) = self.drain_ready(deadline, None) {",
      "if let Err(error) = time_left(deadline) {",
@@ -2868,6 +2873,7 @@ CONTROLS = [
       "a_server_that_never_answers_gives_a_deadline_status",
       "an_expired_open_stream_sends_cancel_and_leaves_the_connection_usable",
       "failed_output_discards_the_connection",
+      "an_answer_that_came_before_a_failed_write_counts",
       "a_refused_or_reset_stream_produces_one_status_without_a_retry",
       "goaway_above_and_within_its_last_stream", "eof_before_status_ends_the_call_and_the_connection",
       "idle_eof_refuses_the_next_call_before_sending_any_request", "broken_http2_ends_the_call_and_writes_goaway", "ready_idle_control_frames_are_handled_before_a_new_request",
@@ -17664,6 +17670,16 @@ CONTROLS = [
      "let has_body = !head && response.has_body();", "let has_body = response.has_body();",
      ("h2::the_server_answers_errors_as_over_http_1", "h2::an_early_answer_to_head_has_no_body",
       "h2::head_and_bodyless_statuses_never_compute_trailers_or_read_pieces")),
+    # A client takes a response with a space around a value for malformed.
+    ("server", "server/src/h2.rt",
+     "value.trim_matches(|c: char| c == ' ' || c == '\\t')", "value.trim_start_matches(|c: char| c == ' ' || c == '\\t')",
+     "h2::spaces_and_tabs_around_a_value_are_not_sent"),
+    ("server", "server/src/h2.rt",
+     "fields.push((name, field_value(value).to_string()));", "fields.push((name, value.clone()));",
+     "h2::spaces_and_tabs_around_a_value_are_not_sent"),
+    ("server", "server/src/h2.rt",
+     "Some(Header::new(lower.as_bytes(), field_value(&value).as_bytes()))", "Some(Header::new(lower.as_bytes(), value.as_bytes()))",
+     "h2::spaces_and_tabs_around_a_value_are_not_sent"),
     ("server", "server/src/h2.rt",
      "it.name == b\":method\" && it.value == b\"HEAD\"", "it.name == b\":method\" && it.value == b\"head\"",
      "h2::an_early_answer_to_head_has_no_body"),
@@ -17675,7 +17691,8 @@ CONTROLS = [
      ("h2::connection_fields_stay_out_of_a_response_and_names_are_lower_case", "tunnel::the_example_of_rfc_8441_is_answered_200_and_its_bytes_go_both_ways")),
     ("server", "server/src/h2.rt",
      "let name = name.to_ascii_lowercase();", "let name = name.to_string();",
-     ("h2::a_get_gets_its_response_over_http2", "h2::an_answer_over_http2_has_one_date", "h2::connection_fields_stay_out_of_a_response_and_names_are_lower_case", "h2::the_server_answers_errors_as_over_http_1", "tunnel::the_example_of_rfc_8441_is_answered_200_and_its_bytes_go_both_ways", "?h2::malformed_requests_are_reset_and_never_reach_a_handler")),
+     ("h2::a_get_gets_its_response_over_http2", "h2::an_answer_over_http2_has_one_date", "h2::connection_fields_stay_out_of_a_response_and_names_are_lower_case", "h2::the_server_answers_errors_as_over_http_1", "tunnel::the_example_of_rfc_8441_is_answered_200_and_its_bytes_go_both_ways", "?h2::malformed_requests_are_reset_and_never_reach_a_handler",
+      "h2::spaces_and_tabs_around_a_value_are_not_sent")),
     ("server", "server/src/h2.rt",
      "let length = if !response.has_body() { None } else if streamed {", "let length = if streamed {",
      ("h2::the_server_answers_errors_as_over_http_1", "tunnel::the_example_of_rfc_8441_is_answered_200_and_its_bytes_go_both_ways",
@@ -17732,8 +17749,10 @@ CONTROLS = [
      "h2::trailers_follow_whole_streamed_and_empty_bodies_in_ending_headers"),
     ("server", "server/src/h2.rt",
      "self.send_body(stream, &response.body, !has_trailers)?", "self.send_body(stream, &response.body, true)?",
-     ("h2::trailers_follow_whole_streamed_and_empty_bodies_in_ending_headers", "h2::bad_trailers_reset_the_stream_after_its_head_and_body",
-      "h2::trailers_wait_for_the_body_and_send_with_both_windows_empty")),
+     ("h2::trailers_follow_whole_streamed_and_empty_bodies_in_ending_headers",
+      "h2::bad_trailers_reset_the_stream_after_its_head_and_body",
+      "h2::trailers_wait_for_the_body_and_send_with_both_windows_empty",
+      "h2::spaces_and_tabs_around_a_value_are_not_sent")),
     ("server", "server/src/h2.rt",
      "match self.conn.send_headers(stream, &fields, true) {", "match self.conn.send_headers(stream, &fields, false) {",
      ("h2::trailers_follow_whole_streamed_and_empty_bodies_in_ending_headers", "h2::trailers_wait_for_the_body_and_send_with_both_windows_empty")),
@@ -17758,8 +17777,10 @@ CONTROLS = [
      "let has_trailers = has_body && response.has_trailers();", "let has_trailers = response.has_trailers();",
      "h2::head_and_bodyless_statuses_never_compute_trailers_or_read_pieces"),
     ("server", "server/src/h2.rt",
-     "Some(Header::new(lower.as_bytes(), value.as_bytes()))", "Some(Header::new(name.as_bytes(), value.as_bytes()))",
-     ("h2::trailers_follow_whole_streamed_and_empty_bodies_in_ending_headers", "h2::trailers_wait_for_the_body_and_send_with_both_windows_empty")),
+     "Some(Header::new(lower.as_bytes(), field_value(&value).as_bytes()))", "Some(Header::new(name.as_bytes(), field_value(&value).as_bytes()))",
+     ("h2::trailers_follow_whole_streamed_and_empty_bodies_in_ending_headers",
+      "h2::trailers_wait_for_the_body_and_send_with_both_windows_empty",
+      "h2::spaces_and_tabs_around_a_value_are_not_sent")),
     ("server", "server/src/h2.rt",
      "        Response::check_header(&name, &value).ok()?;\n", "",
      "h2::bad_trailers_reset_the_stream_after_its_head_and_body"),
@@ -26157,6 +26178,27 @@ CONTROLS = [
      "",
      "gamekit::no_more_entries_are_given_than_were_asked_for"),
 ]
+
+
+def beside_the_crates(stack):
+    """The rows that crates keep beside their code, in stack/NAME/controls.txt: rows as above, in plain text that is read
+    and never run. Two changes of two crates then don't meet in one list."""
+    rows = []
+    for path in sorted(glob.glob(os.path.join(stack, "*", "controls.txt"))):
+        with open(path, encoding="utf-8") as f:
+            own = ast.literal_eval("[\n%s\n]" % f.read())
+        folder = os.path.basename(os.path.dirname(path))
+        for row in own:
+            if not isinstance(row, tuple) or len(row) != 5 or row[0] != folder:
+                raise ValueError("%s/controls.txt has a row that is not one of this crate: %r" % (folder, row))
+            named = (row[4],) if isinstance(row[4], str) else row[4]
+            if not isinstance(named, tuple) or not all(isinstance(text, str) for text in row[:4] + named):
+                raise ValueError("%s/controls.txt has a row with something else than text: %r" % (folder, row))
+        rows += own
+    return rows
+
+
+CONTROLS += beside_the_crates(STACK)
 
 
 def tests_of(control):

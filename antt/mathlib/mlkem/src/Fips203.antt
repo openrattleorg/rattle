@@ -1,0 +1,90 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Algorithms 9 to 12 of FIPS 203, loop by loop, on arrays of elements of a ring. An array is a function of the index.
+-- `zeta i` stands for 17 ^ BitRev7(i), and `gamma i` for 17 ^ (2 BitRev7(i) + 1).
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, 𝟘, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+abbrev pub Array {ℓ} : Type ℓ → Type ℓ
+Array R = ℕ → R
+
+mod _ {ℓ} {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ where
+  -- f[k] ← v
+  abbrev pub set : Array R → (k : ℕ) → R → Array R
+  set f k v = λ j. cond (eqb k j) v (f j)
+
+  -- ---- Algorithm 9, NTT
+
+  -- t ← zeta · f[j + len]; f[j + len] ← f[j] - t; f[j] ← f[j] + t
+  abbrev pub down_step : (z : R) (len j : ℕ) → Array R → Array R
+  down_step z len j f =
+      let t = z * f (j N.+ len) in let f' = set f (j N.+ len) (f j - t) in set f' j (f' j + t)
+
+  -- for (j ← start; j < start + len; j++), with n turns left
+  unfoldable pub down_block : (z : R) (len n j : ℕ) → Array R → Array R
+  down_block z len zero j f = f
+  down_block z len (suc n) j f = down_block z len n (suc j) (down_step z len j f)
+
+  -- for (start ← 0; start < 256; start ← start + 2 · len), with n turns left, and i going up
+  unfoldable pub down_layer : (zeta : ℕ → R) (len n i start : ℕ) → Array R → Array R
+  down_layer zeta len zero i start f = f
+  down_layer zeta len (suc n) i start f =
+      down_layer zeta len n (suc i) (start N.+ (len N.+ len)) (down_block (zeta i) len len start f)
+
+  -- for each len, whose layer has 128 / len turns
+  abbrev pub down_layers : (zeta : ℕ → R) (lens : List ℕ) (i : ℕ) → Array R → Array R
+  down_layers zeta [] i f = f
+  down_layers zeta (len ∷ rest) i f =
+      down_layers zeta rest (i N.+ 128 N./ len) (down_layer zeta len (128 N./ len) i 0 f)
+
+  abbrev pub ntt : (zeta : ℕ → R) → Array R → Array R
+  ntt zeta = down_layers zeta [ 128, 64, 32, 16, 8, 4, 2 ] 1
+
+  -- ---- Algorithm 10, the inverse
+
+  -- t ← f[j]; f[j] ← t + f[j + len]; f[j + len] ← zeta · (f[j + len] - t)
+  abbrev pub up_step : (z : R) (len j : ℕ) → Array R → Array R
+  up_step z len j f =
+      let t = f j in
+      let f' = set f j (t + f (j N.+ len)) in set f' (j N.+ len) (z * (f' (j N.+ len) - t))
+
+  unfoldable pub up_block : (z : R) (len n j : ℕ) → Array R → Array R
+  up_block z len zero j f = f
+  up_block z len (suc n) j f = up_block z len n (suc j) (up_step z len j f)
+
+  -- i goes down
+  unfoldable pub up_layer : (zeta : ℕ → R) (len n i start : ℕ) → Array R → Array R
+  up_layer zeta len zero i start f = f
+  up_layer zeta len (suc n) i start f =
+      up_layer zeta len n (i N.- 1) (start N.+ (len N.+ len)) (up_block (zeta i) len len start f)
+
+  abbrev pub up_layers : (zeta : ℕ → R) (lens : List ℕ) (i : ℕ) → Array R → Array R
+  up_layers zeta [] i f = f
+  up_layers zeta (len ∷ rest) i f =
+      up_layers zeta rest (i N.- 128 N./ len) (up_layer zeta len (128 N./ len) i 0 f)
+
+  -- f ← f · 3303 mod q, in every place
+  abbrev pub ntt_inverse : (zeta : ℕ → R) (scale : R) → Array R → Array R
+  ntt_inverse zeta scale f = λ j. up_layers zeta [ 2, 4, 8, 16, 32, 64, 128 ] 127 f j * scale
+
+  -- ---- Algorithms 11 and 12, the product
+
+  unfoldable pub multiply_from : (gamma : ℕ → R) (n i : ℕ) (f g h : Array R) → Array R
+  multiply_from gamma zero i f g h = h
+  multiply_from gamma (suc n) i f g h =
+      let a₀ = f (2 N.* i) in
+      let a₁ = f (2 N.* i N.+ 1) in
+      let b₀ = g (2 N.* i) in
+      let b₁ = g (2 N.* i N.+ 1) in
+      multiply_from gamma n (suc i) f g
+        (set (set h (2 N.* i) (a₀ * b₀ + a₁ * b₁ * gamma i)) (2 N.* i N.+ 1) (a₀ * b₁ + a₁ * b₀))
+
+  abbrev pub multiply_ntts : (gamma : ℕ → R) (f g : Array R) → Array R
+  multiply_ntts gamma f g = multiply_from gamma 128 0 f g λ _. 𝟘

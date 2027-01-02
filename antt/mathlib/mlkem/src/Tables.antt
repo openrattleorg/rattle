@@ -1,0 +1,205 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The constants of ML-KEM: 17 is a root of unity of order 256 modulo 3329, and the order of the table fits the layers.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use 𝟘, 𝟙, -◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≡◌
+from mathlib.Solve.Omega use nat_arith
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from package.mlkem.Loops use Backs, size
+from package.mlkem.Transform use Constants, doubled, leaf, node
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from std.Bool use Bool, and-eq-true_iff, cond, false, true, ◌&&◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌
+mod Nat where
+  pub from mathlib.Data.Nat.Cast.Basic.Nat use cast-mul, cast-pow
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-add, cast-one, cast-zero
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-mod, nat_cast_self
+
+-- ---- Numbers modulo p
+
+mod _ (p : ℕ) where
+  reduced : (n : ℕ) → ℕ↑ {R = ZMod p} (N.◌%◌ n p) ≡ ℕ↑ n
+  reduced n = ap ℕ↑ (let e : N.◌%◌ n p ≡ n % p = simp nat_arith in e) ∙ ZMod.nat_cast-mod n p
+
+  pub plus : (m n : ℕ) → ℕ↑ {R = ZMod p} (N.◌+◌ m n) ≡ ℕ↑ m + ℕ↑ n
+  plus m n = ap ℕ↑ (omega nat_arith) ∙ Nat.cast-add m n
+
+  times : (m n : ℕ) → ℕ↑ {R = ZMod p} (N.◌*◌ m n) ≡ ℕ↑ m * ℕ↑ n
+  times m n = ap ℕ↑ (simp nat_arith) ∙ Nat.cast-mul m n
+
+  -- p - r is the opposite of r, for r below p.
+  pub opposite : (r : ℕ) → r N.≤ p → ℕ↑ {R = ZMod p} (N.◌-◌ p r) ≡ - ℕ↑ r
+  opposite r h =
+      let e : ℕ↑ {R = ZMod p} (N.◌-◌ p r) + ℕ↑ r ≡ 𝟘 =
+        sym (plus (N.◌-◌ p r) r) ∙ ap ℕ↑ (omega h) ∙ ZMod.nat_cast_self p in
+      let k : ℕ↑ {R = ZMod p} (N.◌-◌ p r) ≡ ℕ↑ {R = ZMod p} (N.◌-◌ p r) + ℕ↑ r - ℕ↑ r =
+        by_ring (reify terms) tt in
+      k ∙ ap (λ t. t - ℕ↑ r) e ∙ by_ring (reify terms) tt
+
+  power_mod : (z e : ℕ) → ℕ↑ {R = ZMod p} (N.◌%◌ (N.◌^◌ z e) p) ≡ ℕ↑ z ^ e
+  power_mod z e = reduced (N.◌^◌ z e) ∙ ap ℕ↑ (simp nat_arith) ∙ Nat.cast-pow z e
+
+abbrev pub q : ℕ
+q = 3329
+
+abbrev pub Z_q : Type 0
+Z_q = ZMod q
+
+-- BitRev7: the seven bits of i, the other way round.
+abbrev pub bit_rev7 : ℕ → ℕ
+bit_rev7 i =
+    i N.% 2 N.* 64
+    N.+ i N./ 2 N.% 2 N.* 32
+    N.+ i N./ 4 N.% 2 N.* 16
+    N.+ i N./ 8 N.% 2 N.* 8
+    N.+ i N./ 16 N.% 2 N.* 4
+    N.+ i N./ 32 N.% 2 N.* 2
+    N.+ i N./ 64 N.% 2
+
+unfoldable pub zeta : ℕ → Z_q
+zeta i = ℕ↑ 17 ^ bit_rev7 i
+
+unfoldable pub gamma : ℕ → Z_q
+gamma i = ℕ↑ 17 ^ (2 N.* bit_rev7 i N.+ 1)
+
+-- ---- The same numbers, computed
+
+unfoldable pub table : ℕ → ℕ
+table i = 17 N.^ bit_rev7 i N.% q
+
+-- The square that belongs to a node: of its root, or the constant of its pair.
+unfoldable pub squares : ℕ → ℕ
+squares i =
+    cond (ltb i 128) (table i N.* table i N.% q) (17 N.^ (2 N.* bit_rev7 (i N.- 128) N.+ 1) N.% q)
+
+-- The root that the inverse uses at a node of `size (suc d)`, whose layer starts at 2n - 1 for its n blocks.
+unfoldable pub index_back : (d i : ℕ) → ℕ
+index_back d i = 3 N.* (128 N./ size d) N.- 1 N.- i
+
+unfoldable pub at : ℕ → Z_q
+at n = ℕ↑ n
+
+unfoldable pub back : (d i : ℕ) → Z_q
+back d i = zeta (index_back d i)
+
+unfoldable pub square : ℕ → Z_q
+square i = at (squares i)
+
+unfoldable pub fits : (d i : ℕ) → Bool
+fits zero i = true
+fits (suc d) i =
+    eqb (table i N.* table i N.% q) (squares i)
+    && (eqb (squares (2 N.* i)) (table i)
+        && (eqb (squares (2 N.* i N.+ 1)) (q N.- table i)
+            && (eqb ((table (index_back d i) N.* table i N.+ 1) N.% q) 0
+                && (fits d (2 N.* i) && fits d (2 N.* i N.+ 1)))))
+
+zeta_is : (i : ℕ) → zeta i ≡ at (table i)
+unfolding zeta at table
+zeta_is i = sym (power_mod q 17 (bit_rev7 i))
+
+below_q : (i : ℕ) → table i N.≤ q
+unfolding table
+below_q i = omega
+
+at_same : (m n : ℕ) → eqb m n ≡ true → at m ≡ at n
+at_same m n e = ap at ((eqb-eq-true_iff m n).0 e)
+
+pub constants_of : (d i : ℕ) → fits d i ≡ true → Constants zeta back square d i
+unfolding fits square back at
+constants_of zero i _ = leaf i
+constants_of (suc d) i e =
+    let one = (and-eq-true_iff _ _).0 e in
+    let two = (and-eq-true_iff _ _).0 one.1 in
+    let three = (and-eq-true_iff _ _).0 two.1 in
+    let four = (and-eq-true_iff _ _).0 three.1 in
+    let five = (and-eq-true_iff _ _).0 four.1 in
+    node d i (product i i ∙ at_same (table i N.* table i N.% q) (squares i) one.0)
+      (at_same (squares (2 N.* i)) (table i) two.0 ∙ sym (zeta_is i))
+      (at_same (squares (2 N.* i N.+ 1)) (q N.- table i) three.0
+        ∙ opposite q (table i) (below_q i)
+        ∙ ap (λ t. - t) (sym (zeta_is i)))
+      (inverse ((eqb-eq-true_iff _ _).0 four.0)) (constants_of d (2 N.* i) five.0)
+      (constants_of d (2 N.* i N.+ 1) five.1)
+  where
+    product : (i j : ℕ) → zeta i * zeta j ≡ at (table i N.* table j N.% q)
+    product i j =
+        ap₂ ◌*◌ (zeta_is i) (zeta_is j)
+        ∙ sym (times q (table i) (table j))
+        ∙ sym (reduced q (table i N.* table j))
+
+    inverse : (table (index_back d i) N.* table i N.+ 1) N.% q ≡ 0 → back d i * zeta i + 𝟙 ≡ 𝟘
+    inverse e =
+        ap₂ (λ s t. s * t + 𝟙) (zeta_is (index_back d i)) (zeta_is i)
+        ∙ ap₂ ◌+◌ (sym (times q (table (index_back d i)) (table i))) (sym Nat.cast-one)
+        ∙ sym (plus q (table (index_back d i) N.* table i) 1)
+        ∙ sym (reduced q (table (index_back d i) N.* table i N.+ 1))
+        ∙ ap ℕ↑ e
+        ∙ Nat.cast-zero
+
+pub constants : Constants zeta back square 7 1
+unfolding fits table squares index_back
+constants = constants_of 7 1 refl
+
+pub backs : Backs zeta back 7 1
+unfolding back index_back
+backs = (turn 6 1 refl, (turn 5 2 refl, (turn 4 4 refl, (turn 3 8 refl, (turn 2 16 refl,
+    (turn 1 32 refl, (turn 0 64 refl, tt)))))))
+  where
+    turn : (d n : ℕ)
+        → 128 N./ size d ≡ n
+        → (b : ℕ) → b N.< n
+        → zeta (n N.+ n N.- 1 N.- b) ≡ zeta (3 N.* (128 N./ size d) N.- 1 N.- (n N.+ b))
+    turn d n e b small = ap zeta (omega only (e, small))
+
+pub gamma_is : (k : ℕ) → k N.< 128 → gamma k ≡ square (128 N.+ k)
+unfolding gamma square squares at
+gamma_is k small =
+    sym (power_mod q 17 (2 N.* bit_rev7 k N.+ 1))
+    ∙ ap (λ i. ℕ↑ (17 N.^ (2 N.* bit_rev7 i N.+ 1) N.% q)) e
+    ∙ ap ℕ↑ (
+        sym (
+          ap
+            (λ b.
+              cond b (table (128 N.+ k) N.* table (128 N.+ k) N.% q)
+                (17 N.^ (2 N.* bit_rev7 (128 N.+ k N.- 128) N.+ 1) N.% q))
+            large))
+  where
+    e : k ≡ 128 N.+ k N.- 128
+    e = omega
+
+    large : ltb (128 N.+ k) 128 ≡ false
+    large = grind
+
+pub first_square : square 1 ≡ - 𝟙
+unfolding square squares at table
+first_square = opposite q 1 omega ∙ ap (λ t. - t) Nat.cast-one
+
+-- ---- The inverse of 128
+
+twice : ℕ → ℕ
+twice zero = 1
+twice (suc d) = twice d N.+ twice d
+
+doubled_is : (d : ℕ) → doubled {A = Z_q} d ≡ ℕ↑ (twice d)
+unfolding twice
+doubled_is zero = sym Nat.cast-one
+doubled_is (suc d) = ap₂ ◌+◌ (doubled_is d) (doubled_is d) ∙ sym (plus q (twice d) (twice d))
+
+-- 3303 is the inverse of 128.
+unfoldable pub scale : Z_q
+scale = ℕ↑ 3303
+
+pub scale_undoes : doubled 7 * scale ≡ 𝟙
+unfolding scale twice
+scale_undoes =
+    ap (λ t. t * scale) (doubled_is 7)
+    ∙ sym (times q 128 3303)
+    ∙ sym (reduced q (128 N.* 3303))
+    ∙ Nat.cast-one

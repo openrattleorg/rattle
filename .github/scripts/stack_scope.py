@@ -11,8 +11,8 @@ lists each crate's dependencies).
 
 So a pull request runs the controls of the changed crates and every crate that
 depends on them, on one runner for every PER_PART of them (at least one).
-Nearly every such change also adds its own controls to controls.py. When that
-file or test.sh differs from BASE only in its rows, the crates of those rows
+Nearly every such change also adds its own controls, to controls.py or to
+stack/NAME/controls.txt, and then crate NAME joins in. When controls.py or test.sh differs from BASE only in its rows, the crates of those rows
 join in (controls.py: that crate; test.sh: that crate and its dependents). Any
 other change to a shared file in stack/ runs everything. A push to main is
 judged the same way, by what main changed since its last green run; after a red
@@ -62,6 +62,8 @@ OPENS_BROWSER = re.compile(r"^from chrome import|^import chrome\b|\bbrowser\(\)"
 BROWSER = "browser-wasm32"
 # Folders with a browser test and no crate.
 NO_CRATE = {"playground"}
+# The controls that a crate keeps beside its code.
+OWN_LIST = re.compile(r"stack/([^/]+)/controls\.txt")
 CRATES_BLOCK = re.compile(r"^CRATES=\(\n(.*?)^\)", re.M | re.S)
 
 
@@ -74,7 +76,7 @@ def crates(test_sh):
 
 
 def counts(controls):
-    """{crate folder: number of controls} from controls.py's CONTROLS rows."""
+    """{crate folder: number of controls} from the rows of controls.py and of the lists beside the crates."""
     out = {}
     for control in controls:
         out[control[0]] = out.get(control[0], 0) + 1
@@ -163,6 +165,10 @@ def scope(files, graph, shared=None):
             # A control runs in its own crate alone; a crate's row also decides what is built on it.
             (own if f == "stack/controls.py" else changed).update(shared[f])
             continue
+        beside = OWN_LIST.fullmatch(f)
+        if beside and beside[1] in graph:
+            own.add(beside[1])
+            continue
         parts = f.split("/")
         if len(parts) < 3 or parts[1] not in graph and parts[1] not in NO_CRATE:
             return None  # a shared file
@@ -240,8 +246,8 @@ def browser_waits(rows):
 
 
 def browser_plan(files, graph, tests, everything=False, shared=None):
-    """The browser tests that a change can break. No test reads controls.py."""
-    reach = None if everything else scope([f for f in files if f != "stack/controls.py"], graph, shared)
+    """The browser tests that a change can break. No test reads a list of controls."""
+    reach = None if everything else scope([f for f in files if f != "stack/controls.py" and not OWN_LIST.fullmatch(f)], graph, shared)
     return [name for name, uses in tests.items() if reach is None or uses & reach]
 
 

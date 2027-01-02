@@ -1,0 +1,216 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A disk with files and folders, the calls that change it, and a crash at any time.
+--
+-- A file or folder has what surely stays, and what was asked for since the last `fsync`, of which a
+-- crash keeps any part. The letters A1 to A7 are the assumptions of `docs/CRASH.md`, each a
+-- restriction on what a crash may do. All else is left open, and so covers ext4 and xfs.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+-- A name in one folder, as its bytes.
+abbrev pub Name : Type 0
+Name = List ℕ
+
+abbrev pub same : Name → Name → Bool
+same [] [] = true
+same (a ∷ s) (b ∷ t) = eqb a b && same s t
+same _ _ = false
+
+-- ---- Files
+
+pub record File : Type 0 where
+  -- What the last `fsync` left.
+  pub synced : Bytes
+  -- What the file has held since, newest first.
+  pub later : List Bytes
+
+abbrev pub settled : Bytes → File
+settled bytes = record { synced = bytes; later = [] }
+
+-- What a read gives while the system runs.
+abbrev pub content : File → Bytes
+content file = elim file.later [ [] ↦ file.synced | newest ∷ _ ↦ newest ]
+
+abbrev pub changed : File → Bytes → File
+changed file bytes = record file { later = bytes ∷ file.later }
+
+-- A gap before the bytes reads as zeros. A write of no bytes makes no gap: it changes nothing.
+abbrev pub overwrite : Bytes → (at : ℕ) → Bytes → Bytes
+overwrite old _ [] = old
+overwrite old at (byte ∷ more) =
+    let bytes = byte ∷ more in
+    take at old ++ replicate (at - length old) 0 ++ bytes ++ drop (at + length bytes) old
+
+abbrev pub resize : Bytes → (size : ℕ) → Bytes
+resize old size = take size old ++ replicate (size - length old) 0
+
+-- Some version since the last `fsync`, or what that left, has the property.
+abbrev pub SomeOf : (Bytes → Type 0) → Bytes → List Bytes → Type 0
+SomeOf P synced [] = P synced
+SomeOf P synced (version ∷ older) = P version ⊎ SomeOf P synced older
+
+abbrev pub SomeVersion : (Bytes → Type 0) → File → Type 0
+SomeVersion P file = SomeOf P file.synced file.later
+
+-- What a crash may leave of a file. Each byte is on its own, so a write may be torn anywhere, and
+-- writes reach the disk in any order.
+pub record Survives (file : File) (left : Bytes) : Type 0 where
+  -- A1: the size is between sizes that the file had.
+  pub no_shorter : SomeVersion (λ version. length version ≤ length left) file
+  pub no_longer : SomeVersion (λ version. length left ≤ length version) file
+  -- A2: a byte is one that the file had there, or zero where a version had none.
+  pub bytes :
+      (i : ℕ) → i < length left → SomeVersion (λ version. get_or left i 0 ≡ get_or version i 0) file
+
+-- ---- Folders
+
+-- The file that each name stands for, by a number that is never used again.
+abbrev pub Names : Type 0
+Names = Name → Option ℕ
+
+-- One call's changes of names, which are made in order.
+abbrev pub Change : Type 0
+Change = List (Name × Option ℕ)
+
+abbrev pub with_name : Names → Name → Option ℕ → Names
+with_name names name file = λ other. cond (same name other) file (names other)
+
+abbrev pub with_change : Change → Names → Names
+with_change [] names = names
+with_change ((name, file) ∷ rest) names = with_change rest (with_name names name file)
+
+pub record Folder : Type 0 where
+  pub synced : Names
+  pub later : List Change  -- newest first
+
+abbrev pub all_kept : Names → List Change → Names
+all_kept synced [] = synced
+all_kept synced (change ∷ older) = with_change change (all_kept synced older)
+
+abbrev pub names_of : Folder → Names
+names_of folder = all_kept folder.synced folder.later
+
+-- What a crash may leave of a folder.
+-- A3: each call's changes stay all or not at all. So a rename is never half done.
+-- A4: nothing else changes a name.
+-- Which calls stay is open, even if ext4 and xfs keep them in order.
+abbrev pub Kept : (synced : Names) → List Change → (left : Names) → Type 0
+Kept synced [] left = left ≡ synced
+Kept synced (change ∷ older) left =
+    (before : Names) × Kept synced older before
+    × ((left ≡ with_change change before) ⊎ (left ≡ before))
+
+-- ---- The disk
+
+pub record Disk : Type 0 where
+  pub files : ℕ → File
+  pub folders : ℕ → Folder
+  pub next : ℕ  -- No file has this number, or a higher one.
+
+abbrev pub with_file : Disk → ℕ → File → Disk
+with_file disk n file = record disk { files = λ other. cond (eqb n other) file (disk.files other) }
+
+abbrev pub with_folder : Disk → ℕ → Folder → Disk
+with_folder disk n folder = record disk {
+  folders = λ other. cond (eqb n other) folder (disk.folders other);
+}
+
+abbrev pub rename_in : Folder → (from_name to_name : Name) → Folder
+rename_in folder from_name to_name = elim (names_of folder from_name) [
+  | none ↦ folder
+  | some file ↦ record folder { later = [ (from_name, none), (to_name, some file) ] ∷ folder.later }
+]
+
+-- A call that succeeds. One that fails with no effect is not listed.
+pub data Action : Type 0 where
+  -- `open` with O_CREAT and O_TRUNC.
+  create : (folder : ℕ) → Name → Action
+  write : (file at : ℕ) → Bytes → Action
+  truncate : (file size : ℕ) → Action
+  sync_file : (file : ℕ) → Action
+  sync_folder : (folder : ℕ) → Action
+  -- Both names are in one folder. The model has no other rename.
+  rename : (folder : ℕ) (from_name to_name : Name) → Action
+  unlink : (folder : ℕ) → Name → Action
+
+abbrev pub file_at : Disk → (folder : ℕ) → Name → Option ℕ
+file_at disk folder name = names_of (disk.folders folder) name
+
+-- The file that `create` opens.
+abbrev pub created : Disk → (folder : ℕ) → Name → ℕ
+created disk folder name = elim (file_at disk folder name) [ some n ↦ n | none ↦ disk.next ]
+
+-- A7: a new file whose name stays is there, starts empty, and has a number of its own.
+abbrev pub make : Disk → (folder : ℕ) → Name → Disk
+make disk folder name =
+    record (with_folder disk folder (record (disk.folders folder) {
+      later = [ (name, some disk.next) ] ∷ (disk.folders folder).later;
+    })) {
+      files = λ other. cond (eqb disk.next other) (settled []) (disk.files other);
+      next = suc disk.next;
+    }
+
+abbrev pub act : Disk → Action → Disk
+act disk (create folder name) = elim (file_at disk folder name) [
+  | some n ↦ with_file disk n (changed (disk.files n) [])
+  | none ↦ make disk folder name
+]
+act disk (write n at bytes) =
+    with_file disk n (changed (disk.files n) (overwrite (content (disk.files n)) at bytes))
+act disk (truncate n size) =
+    with_file disk n (changed (disk.files n) (resize (content (disk.files n)) size))
+-- A5: after an `fsync` of a file, a crash leaves its content of that time.
+-- Nothing follows for any name.
+act disk (sync_file n) = with_file disk n (settled (content (disk.files n)))
+-- A6: after an `fsync` of a folder, a crash leaves its names of that time.
+-- Nothing follows for any file's content.
+act disk (sync_folder n) =
+    with_folder disk n (record { synced = names_of (disk.folders n); later = [] })
+act disk (rename n from_name to_name) =
+    with_folder disk n (rename_in (disk.folders n) from_name to_name)
+act disk (unlink n name) =
+    with_folder disk n
+      (record (disk.folders n) { later = [ (name, none) ] ∷ (disk.folders n).later })
+
+abbrev pub run : Disk → List Action → Disk
+run disk [] = disk
+run disk (action ∷ rest) = run (act disk action) rest
+
+-- What is there when the system starts again.
+pub record Crash (before after : Disk) : Type 0 where
+  pub left_of : (n : ℕ) → Bytes
+  pub survives : (n : ℕ) → Survives (before.files n) (left_of n)
+  pub files : (n : ℕ) → after.files n ≡ settled (left_of n)
+  pub names : (n : ℕ) → Names
+  pub kept : (n : ℕ) → Kept (before.folders n).synced (before.folders n).later (names n)
+  pub folders : (n : ℕ) → after.folders n ≡ record { synced = names n; later = [] }
+  pub next : after.next ≡ before.next
+
+-- A read of a name's file, or `none` if the name isn't there.
+abbrev pub read_in : (ℕ → File) → Option ℕ → Option Bytes
+read_in files none = none
+read_in files (some n) = some (content (files n))
+
+abbrev pub read : Disk → (folder : ℕ) → Name → Option Bytes
+read disk folder name = read_in disk.files (file_at disk folder name)
+
+-- The property holds before the first call, and after each.
+abbrev pub AtEveryPoint : (Disk → Type 0) → Disk → List Action → Type 0
+AtEveryPoint P disk [] = P disk
+AtEveryPoint P disk (action ∷ rest) = P disk × AtEveryPoint P (act disk action) rest
+
+-- However the power is cut, before, between or after the calls.
+abbrev pub AfterCrash : (Disk → Type 0) → Disk → Type 0
+AfterCrash P disk = (after : Disk) → Crash disk after → P after

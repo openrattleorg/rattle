@@ -99,7 +99,7 @@ impl Client {
         let wire = Transport::connect(&url, options, deadline)?;
         let http = h2::Connection::new(h2::Config::default()).expect("valid HTTP/2 defaults");
         let mut client = Client { url, options: options.clone(), http, wire: Some(wire) };
-        client.write_output(Some(deadline)).map_err(ConnectError::io)?;
+        client.write_output(Some(deadline), None).map_err(ConnectError::io)?;
         time_left(deadline).map_err(ConnectError::io)?;
         Ok(client)
     }
@@ -159,7 +159,7 @@ impl Client {
 
     /// Sends the request while reading control frames and the answer.
     fn exchange(&mut self, reply: &mut Exchange, body: &[u8], deadline: Instant) -> io::Result<()> {
-        self.write_output(Some(deadline))?;
+        self.write_output(Some(deadline), Some(&mut *reply))?;
         let mut sent = 0;
         while reply.result.is_none() {
             time_left(deadline)?;
@@ -172,7 +172,7 @@ impl Client {
                 let end = sent + (body.len() - sent).min(DEFAULT_MAX_FRAME_SIZE as usize);
                 let n = self.http.send_data(reply.stream, &body[sent..end], end == body.len())
                     .map_err(|_| io::ErrorKind::InvalidData)?;
-                self.write_output(Some(deadline))?;
+                self.write_output(Some(deadline), Some(&mut *reply))?;
                 sent += n;
                 if n != 0 {
                     continue;
@@ -201,7 +201,7 @@ impl Client {
     }
 
     /// Reads one batch and writes any control frames or resets it produced.
-    fn receive(&mut self, deadline: Instant, ready_only: bool, reply: Option<&mut Exchange>) -> io::Result<bool> {
+    fn receive(&mut self, deadline: Instant, ready_only: bool, mut reply: Option<&mut Exchange>) -> io::Result<bool> {
         let mut buf = [0; 16 * 1024];
         let wire = self.wire.as_mut().ok_or(io::ErrorKind::NotConnected)?;
         let Some(n) = wire.read(&mut buf, deadline, ready_only)? else { return Ok(false) };
@@ -209,8 +209,8 @@ impl Client {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         let events = self.http.recv(&buf[..n]);
-        let handled = self.handle(events, reply);
-        let written = self.write_output(Some(deadline));
+        let handled = self.handle(events, reply.as_deref_mut());
+        let written = self.write_output(Some(deadline), reply);
         handled.and(written)?;
         time_left(deadline)?;
         Ok(true)
@@ -245,8 +245,9 @@ impl Client {
         Ok(())
     }
 
-    /// Writes the queued frames and retires the transport if a write fails.
-    fn write_output(&mut self, deadline: Option<Instant>) -> io::Result<()> {
+    /// Writes the queued frames and retires the transport if a write fails. An answer that came in before the
+    /// failure still counts.
+    fn write_output(&mut self, deadline: Option<Instant>, reply: Option<&mut Exchange>) -> io::Result<()> {
         let output = self.http.take_output();
         if output.is_empty() {
             return Ok(());
@@ -255,11 +256,29 @@ impl Client {
         // can leave a partial frame or TLS record, so it cannot be reused.
         let mut wire = self.wire.take().ok_or(io::ErrorKind::NotConnected)?;
         if let Err(error) = wire.write(&output, deadline) {
+            if let (Some(reply), Some(deadline)) = (reply, deadline) {
+                self.read_last(&mut wire, deadline, reply);
+            }
             wire.abort();
             return Err(error);
         }
         self.wire = Some(wire);
         Ok(())
+    }
+
+    /// Takes what already arrived on a connection that can't be written to, until the answer is whole.
+    fn read_last(&mut self, wire: &mut Transport, deadline: Instant, reply: &mut Exchange) {
+        let mut buf = [0; 16 * 1024];
+        while reply.result.is_none() && !self.http.is_closed() {
+            let Ok(Some(n)) = wire.read(&mut buf, deadline, true) else { return };
+            if n == 0 {
+                return;
+            }
+            let events = self.http.recv(&buf[..n]);
+            if self.handle(events, Some(&mut *reply)).is_err() {
+                return;
+            }
+        }
     }
 
     /// Cancels an expired call or disposes of a connection that failed.
@@ -268,7 +287,7 @@ impl Client {
             if let Some(stream) = stream {
                 if self.wire.is_some() && !self.http.is_closed() {
                     self.http.reset(stream, ErrorCode::CANCEL);
-                    let _ = self.write_output(None);
+                    let _ = self.write_output(None, None);
                 }
             }
             return expired();

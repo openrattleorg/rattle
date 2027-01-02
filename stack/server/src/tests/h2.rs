@@ -629,6 +629,24 @@ fn connection_fields_stay_out_of_a_response_and_names_are_lower_case() {
 }
 
 #[test]
+fn spaces_and_tabs_around_a_value_are_not_sent() {
+    let router = trailer_router(|_| {
+        let fields = || [("X-Around", " \t a\t b \t"), ("X-Blank", " \t "), ("X-Empty", "")];
+        let response = fields().into_iter().fold(Response::text(200, "ab"), |response, (name, value)| {
+            response.header(name, value).unwrap()
+        });
+        response.with_trailers(move || fields().into_iter().map(|(name, value)| (name.to_string(), value.to_string())).collect())
+    });
+    let reply = Client::new().get(1, "/around").answer(&router);
+    let reply = reply.on(1);
+    let sent = [("x-around", "a\t b"), ("x-blank", ""), ("x-empty", "")];
+    for (name, value) in sent {
+        assert_eq!(reply.field(name), Some(value), "{name}");
+    }
+    assert_eq!(reply.trailers, Some(sent.map(|(name, value)| (name.to_string(), value.to_string())).to_vec()));
+}
+
+#[test]
 fn a_streamed_body_is_sent_as_it_comes_and_a_failing_one_is_cut() {
     let (_, router) = counted();
     let mut client = Client::new();

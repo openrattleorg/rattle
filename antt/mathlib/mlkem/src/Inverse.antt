@@ -1,0 +1,176 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The transform and the way back undo each other, up to the factor 2 of each layer, and both keep sums. Over any
+-- commutative ring, for constants that fit.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ
+from mathlib.Algebra.Ring.Defs use CommRing
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, terms
+from package.mlkem.Transform use Block, Constants, backward, both, doubled, forward, node
+from std.Path use ap, ap₂, refl, ◌∙◌
+
+mod _ {ℓ} {R : Type ℓ} ⦃cR : Coded R⦄ ⦃rR : CommRing R⦄ where
+  -- ---- Coefficient by coefficient
+
+  -- Two steps are one.
+  both_of : (f g h k : R → R → R)
+      → ((a b : R) → f (g a b) (h a b) ≡ k a b)
+      → (d : ℕ) (p q : Block R d) → both f d (both g d p q) (both h d p q) ≡ both k d p q
+  both_of f g h k is zero (a, b) (a', b') = ap₂ (λ s t. (s, t)) (is a a') (is b b')
+  both_of f g h k is (suc d) (l, r) (l', r') =
+      ap₂ (λ s t. (s, t)) (both_of f g h k is d l l') (both_of f g h k is d r r')
+
+  abbrev pub scaled : R → (d : ℕ) → Block R d → Block R d
+  scaled k d p = both (λ a _. k * a) d p p
+
+  pub first_alone : (k : R) (f : R → R → R)
+      → ((a b : R) → f a b ≡ k * a)
+      → (d : ℕ) (p q : Block R d) → both f d p q ≡ scaled k d p
+  first_alone k f is zero (a, b) (a', b') = ap₂ (λ s t. (s, t)) (is a a') (is b b')
+  first_alone k f is (suc d) (l, r) (l', r') =
+      ap₂ (λ s t. (s, t)) (first_alone k f is d l l') (first_alone k f is d r r')
+
+  second_alone : (k : R) (f : R → R → R)
+      → ((a b : R) → f a b ≡ k * b)
+      → (d : ℕ) (p q : Block R d) → both f d p q ≡ scaled k d q
+  second_alone k f is zero (a, b) (a', b') = ap₂ (λ s t. (s, t)) (is a a') (is b b')
+  second_alone k f is (suc d) (l, r) (l', r') =
+      ap₂ (λ s t. (s, t)) (second_alone k f is d l l') (second_alone k f is d r r')
+
+  -- A step that is linear goes past a factor, and past a sum.
+  past_a_factor : (k : R) (f : R → R → R)
+      → ((a b : R) → f (k * a) (k * b) ≡ k * f a b)
+      → (d : ℕ) (p q : Block R d)
+      → both f d (scaled k d p) (scaled k d q) ≡ scaled k d (both f d p q)
+  past_a_factor k f is zero (a, b) (a', b') = ap₂ (λ s t. (s, t)) (is a a') (is b b')
+  past_a_factor k f is (suc d) (l, r) (l', r') =
+      ap₂ (λ s t. (s, t)) (past_a_factor k f is d l l') (past_a_factor k f is d r r')
+
+  pub past_a_sum : (f : R → R → R)
+      → ((a b a' b' : R) → f (a + a') (b + b') ≡ f a b + f a' b')
+      → (d : ℕ) (p q p' q' : Block R d)
+      → both f d (both ◌+◌ d p p') (both ◌+◌ d q q') ≡ both ◌+◌ d (both f d p q) (both f d p' q')
+  past_a_sum f is zero (a, b) (c, e) (a', b') (c', e') =
+      ap₂ (λ s t. (s, t)) (is a c a' c') (is b e b' e')
+  past_a_sum f is (suc d) (l, r) (m, s) (l', r') (m', s') =
+      ap₂ (λ u v. (u, v)) (past_a_sum f is d l m l' m') (past_a_sum f is d r s r' s')
+
+  pub twice_scaled :
+      (k n m : R) → k * n ≡ m → (d : ℕ) (p : Block R d) → scaled k d (scaled n d p) ≡ scaled m d p
+  twice_scaled k n m is zero (a, b) =
+      let one : (a : R) → k * (n * a) ≡ m * a = λ a.
+        (let e : k * (n * a) ≡ k * n * a = by_ring (reify terms) tt in e) ∙ ap (λ t. t * a) is in
+      ap₂ (λ s t. (s, t)) (one a) (one b)
+  twice_scaled k n m is (suc d) (l, r) =
+      ap₂ (λ s t. (s, t)) (twice_scaled k n m is d l) (twice_scaled k n m is d r)
+
+  pub once : (d : ℕ) (p : Block R d) → p ≡ scaled 𝟙 d p
+  once zero (a, b) = ap₂ (λ s t. (s, t)) (by_ring (reify terms) tt) (by_ring (reify terms) tt)
+  once (suc d) (l, r) = ap₂ (λ s t. (s, t)) (once d l) (once d r)
+
+  -- ---- There and back
+
+  pub forward_scaled : (root : ℕ → R) (k : R) (d i : ℕ) (p : Block R d)
+      → forward root d i (scaled k d p) ≡ scaled k d (forward root d i p)
+  forward_scaled root k zero i p = refl
+  forward_scaled root k (suc d) i (l, h) =
+      ap₂ (λ s t. (s, t))
+        (ap (forward root d (2 N.* i))
+            (past_a_factor k (λ a b. a + root i * b) (λ a b. by_ring (reify terms) tt) d l h)
+          ∙ forward_scaled root k d (2 N.* i) _)
+        (ap (forward root d (2 N.* i N.+ 1))
+            (past_a_factor k (λ a b. a - root i * b) (λ a b. by_ring (reify terms) tt) d l h)
+          ∙ forward_scaled root k d (2 N.* i N.+ 1) _)
+
+  mod _ (root : ℕ → R) (back : (d i : ℕ) → R) (square : ℕ → R) where
+    pub there_after_back : (d i : ℕ)
+        → Constants root back square d i
+        → (p : Block R d) → forward root d i (backward back d i p) ≡ scaled (doubled d) d p
+    there_after_back zero i _ p = once zero p
+    there_after_back (suc d) i (node _ _ _ _ _ one below below') (l, h) =
+        let z = root i in
+        let n = back d i in
+        let l' = backward back d (2 N.* i) l in
+        let h' = backward back d (2 N.* i N.+ 1) h in
+        let two : R = 𝟙 + 𝟙 in
+        let k : R = doubled d in
+        let all : two * k ≡ k + k = by_ring (reify terms) tt in
+        let low : (a b : R) → a + b + z * (n * (b - a)) ≡ two * a = λ a b.
+          (let e : a + b + z * (n * (b - a)) ≡ two * a + (n * z + 𝟙) * (b - a) =
+              by_ring (reify terms) tt in
+            e)
+          ∙ ap (λ t. two * a + t * (b - a)) one
+          ∙ by_ring (reify terms) tt in
+        let high : (a b : R) → a + b - z * (n * (b - a)) ≡ two * b = λ a b.
+          (let e : a + b - z * (n * (b - a)) ≡ two * b - (n * z + 𝟙) * (b - a) =
+              by_ring (reify terms) tt in
+            e)
+          ∙ ap (λ t. two * b - t * (b - a)) one
+          ∙ by_ring (reify terms) tt in
+        ap₂ (λ s t. (s, t))
+          (ap (forward root d (2 N.* i)) (
+              both_of (λ a b. a + z * b) ◌+◌ (λ a b. n * (b - a)) (λ a b. a + b + z * (n * (b - a)))
+                (λ a b. refl) d l' h'
+              ∙ first_alone two _ low d l' h')
+            ∙ forward_scaled root two d (2 N.* i) l'
+            ∙ ap (scaled two d) (there_after_back d (2 N.* i) below l)
+            ∙ twice_scaled two k (k + k) all d l)
+          (ap (forward root d (2 N.* i N.+ 1)) (
+              both_of (λ a b. a - z * b) ◌+◌ (λ a b. n * (b - a)) (λ a b. a + b - z * (n * (b - a)))
+                (λ a b. refl) d l' h'
+              ∙ second_alone two _ high d l' h')
+            ∙ forward_scaled root two d (2 N.* i N.+ 1) h'
+            ∙ ap (scaled two d) (there_after_back d (2 N.* i N.+ 1) below' h)
+            ∙ twice_scaled two k (k + k) all d h)
+
+    pub back_after_there : (d i : ℕ)
+        → Constants root back square d i
+        → (p : Block R d) → backward back d i (forward root d i p) ≡ scaled (doubled d) d p
+    back_after_there zero i _ p = once zero p
+    back_after_there (suc d) i (node _ _ _ _ _ one below below') (l, h) =
+        let z = root i in
+        let n = back d i in
+        let k : R = doubled d in
+        let plus = both (λ a b. a + z * b) d l h in
+        let less = both (λ a b. a - z * b) d l h in
+        let low = back_after_there d (2 N.* i) below plus in
+        let high = back_after_there d (2 N.* i N.+ 1) below' less in
+        let first : (a b : R) → a + z * b + (a - z * b) ≡ (𝟙 + 𝟙) * a =
+          λ a b. by_ring (reify terms) tt in
+        let second : (a b : R) → n * (a - z * b - (a + z * b)) ≡ (𝟙 + 𝟙) * b = λ a b.
+          (let e : n * (a - z * b - (a + z * b)) ≡ (𝟙 + 𝟙) * b - (n * z + 𝟙) * ((𝟙 + 𝟙) * b) =
+              by_ring (reify terms) tt in
+            e)
+          ∙ ap (λ t. (𝟙 + 𝟙) * b - t * ((𝟙 + 𝟙) * b)) one
+          ∙ by_ring (reify terms) tt in
+        let all : k * (𝟙 + 𝟙) ≡ k + k = by_ring (reify terms) tt in
+        ap₂ (λ s t. (s, t))
+          (ap₂ (both ◌+◌ d) low high
+            ∙ past_a_factor k ◌+◌ (λ a b. by_ring (reify terms) tt) d plus less
+            ∙ ap (scaled k d) (
+                both_of ◌+◌ (λ a b. a + z * b) (λ a b. a - z * b) _ (λ a b. refl) d l h
+                ∙ first_alone (𝟙 + 𝟙) _ first d l h)
+            ∙ twice_scaled k (𝟙 + 𝟙) (k + k) all d l)
+          (ap₂ (both (λ a b. n * (b - a)) d) low high
+            ∙ past_a_factor k (λ a b. n * (b - a)) (λ a b. by_ring (reify terms) tt) d plus less
+            ∙ ap (scaled k d) (
+                both_of (λ a b. n * (b - a)) (λ a b. a + z * b) (λ a b. a - z * b) _ (λ a b. refl) d
+                  l h
+                ∙ second_alone (𝟙 + 𝟙) _ second d l h)
+            ∙ twice_scaled k (𝟙 + 𝟙) (k + k) all d h)
+
+  pub backward_adds : (back : (d i : ℕ) → R) (d i : ℕ) (p q : Block R d)
+      → backward back d i (both ◌+◌ d p q) ≡ both ◌+◌ d (backward back d i p) (backward back d i q)
+  backward_adds back zero i p q = refl
+  backward_adds back (suc d) i (l, h) (l', h') =
+      let low = backward_adds back d (2 N.* i) l l' in
+      let high = backward_adds back d (2 N.* i N.+ 1) h h' in
+      ap₂ (λ s t. (s, t))
+        (ap₂ (both ◌+◌ d) low high
+          ∙ past_a_sum ◌+◌ (λ a b a' b'. by_ring (reify terms) tt) d _ _ _ _)
+        (ap₂ (both (λ a b. back d i * (b - a)) d) low high
+          ∙ past_a_sum (λ a b. back d i * (b - a)) (λ a b a' b'. by_ring (reify terms) tt) d _ _ _
+              _)
