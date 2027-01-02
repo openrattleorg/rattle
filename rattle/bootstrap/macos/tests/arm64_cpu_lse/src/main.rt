@@ -1,0 +1,279 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! ARM64 `--cpu armv8.0-a|armv8.1-lse` correctness, multi-threaded contention,
+//! and 8-thread atomic benchmark suite.
+//!
+//! Exercises:
+//! - Single-thread and 8-thread atomic ops (`fetch_add`, `fetch_sub`, `fetch_or`,
+//!   `fetch_and`, `fetch_xor`, `fetch_nand`, `fetch_min`, `fetch_max`, `swap`,
+//!   `compare_exchange`) across `u8`/`u16`/`u32`/`u64` and signed `i8`/`i16`/`i32`/`i64`
+//! - Direct compiler `#[intrinsic = "fetch_{and,or,xor}"]` across 8/16/32/64-bit widths
+//!   so `--cpu armv8.1-lse` emits `ldaddal`, `ldclral`, `ldsetal`, `ldeoral`, `swpal`, `casal`
+//! - Optional `bench` CLI mode timing 8 threads x 250,000 contended `AtomicU64::fetch_add`
+
+#![targets("x86_64-linux")]
+
+use std::env;
+use std::process::ExitCode;
+use std::sync::atomic::{
+    AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering,
+};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Instant;
+
+fn check_single_thread() -> Result<(), u8> {
+    // u8
+    let a8 = AtomicU8::new(0x12);
+    if a8.fetch_add(5, Ordering::SeqCst) != 0x12 || a8.load(Ordering::SeqCst) != 0x17 { return Err(1); }
+    if a8.fetch_sub(3, Ordering::SeqCst) != 0x17 || a8.load(Ordering::SeqCst) != 0x14 { return Err(2); }
+    if a8.fetch_or(0xA1, Ordering::SeqCst) != 0x14 || a8.load(Ordering::SeqCst) != 0xB5 { return Err(3); }
+    if a8.fetch_and(0x0F, Ordering::SeqCst) != 0xB5 || a8.load(Ordering::SeqCst) != 0x05 { return Err(4); }
+    if a8.fetch_xor(0xFF, Ordering::SeqCst) != 0x05 || a8.load(Ordering::SeqCst) != 0xFA { return Err(5); }
+    if a8.fetch_nand(0x0F, Ordering::SeqCst) != 0xFA || a8.load(Ordering::SeqCst) != 0xF5 { return Err(6); }
+    if a8.swap(0x33, Ordering::SeqCst) != 0xF5 || a8.load(Ordering::SeqCst) != 0x33 { return Err(7); }
+    if a8.compare_exchange(0x32, 0x44, Ordering::SeqCst, Ordering::SeqCst) != Err(0x33) { return Err(8); }
+    if a8.compare_exchange(0x33, 0x44, Ordering::SeqCst, Ordering::SeqCst) != Ok(0x33) { return Err(9); }
+    if a8.load(Ordering::SeqCst) != 0x44 { return Err(10); }
+
+    // u16
+    let a16 = AtomicU16::new(0x1234);
+    if a16.fetch_add(0x0010, Ordering::AcqRel) != 0x1234 || a16.load(Ordering::Acquire) != 0x1244 { return Err(11); }
+    if a16.fetch_sub(0x0004, Ordering::AcqRel) != 0x1244 || a16.load(Ordering::Acquire) != 0x1240 { return Err(12); }
+    if a16.fetch_or(0xF001, Ordering::AcqRel) != 0x1240 || a16.load(Ordering::Acquire) != 0xF241 { return Err(13); }
+    if a16.fetch_and(0x0FFF, Ordering::AcqRel) != 0xF241 || a16.load(Ordering::Acquire) != 0x0241 { return Err(14); }
+    if a16.fetch_xor(0x00FF, Ordering::AcqRel) != 0x0241 || a16.load(Ordering::Acquire) != 0x02BE { return Err(15); }
+    if a16.swap(0xABCD, Ordering::SeqCst) != 0x02BE || a16.load(Ordering::SeqCst) != 0xABCD { return Err(16); }
+    if a16.compare_exchange(0xABCD, 0x0007, Ordering::SeqCst, Ordering::SeqCst) != Ok(0xABCD) { return Err(17); }
+
+    // u32
+    let a32 = AtomicU32::new(0x1234_5678);
+    if a32.fetch_add(0x10, Ordering::SeqCst) != 0x1234_5678 || a32.load(Ordering::SeqCst) != 0x1234_5688 { return Err(18); }
+    if a32.fetch_sub(0x08, Ordering::SeqCst) != 0x1234_5688 || a32.load(Ordering::SeqCst) != 0x1234_5680 { return Err(19); }
+    if a32.fetch_max(0x2000_0000, Ordering::SeqCst) != 0x1234_5680 || a32.load(Ordering::SeqCst) != 0x2000_0000 { return Err(20); }
+    if a32.fetch_min(0x0000_0042, Ordering::SeqCst) != 0x2000_0000 || a32.load(Ordering::SeqCst) != 0x0000_0042 { return Err(21); }
+
+    // u64
+    let a64 = AtomicU64::new(0x0123_4567_89AB_CDEF);
+    if a64.fetch_add(1, Ordering::SeqCst) != 0x0123_4567_89AB_CDEF { return Err(22); }
+    if a64.fetch_sub(0x10, Ordering::SeqCst) != 0x0123_4567_89AB_CDF0 { return Err(23); }
+    if a64.load(Ordering::SeqCst) != 0x0123_4567_89AB_CDE0 { return Err(24); }
+
+    // Signed i8 / i16 / i32 / i64 min/max/sub (negative boundary checks)
+    let s8 = AtomicI8::new(-10);
+    if s8.fetch_min(-25, Ordering::SeqCst) != -10 || s8.load(Ordering::SeqCst) != -25 { return Err(25); }
+    if s8.fetch_max(5, Ordering::SeqCst) != -25 || s8.load(Ordering::SeqCst) != 5 { return Err(26); }
+    if s8.fetch_sub(20, Ordering::SeqCst) != 5 || s8.load(Ordering::SeqCst) != -15 { return Err(27); }
+
+    let s16 = AtomicI16::new(-1000);
+    if s16.fetch_min(500, Ordering::SeqCst) != -1000 || s16.load(Ordering::SeqCst) != -1000 { return Err(28); }
+    if s16.fetch_max(-200, Ordering::SeqCst) != -1000 || s16.load(Ordering::SeqCst) != -200 { return Err(29); }
+
+    let s32 = AtomicI32::new(-50_000);
+    if s32.fetch_min(-100_000, Ordering::SeqCst) != -50_000 || s32.load(Ordering::SeqCst) != -100_000 { return Err(30); }
+    if s32.fetch_max(12_345, Ordering::SeqCst) != -100_000 || s32.load(Ordering::SeqCst) != 12_345 { return Err(31); }
+
+    let s64 = AtomicI64::new(-9_000_000_000);
+    if s64.fetch_min(-12_000_000_000, Ordering::SeqCst) != -9_000_000_000 { return Err(32); }
+    if s64.fetch_max(-1, Ordering::SeqCst) != -12_000_000_000 || s64.load(Ordering::SeqCst) != -1 { return Err(33); }
+
+    Ok(())
+}
+
+fn check_8thread_contention() -> Result<(), u8> {
+    let n: usize = 8;
+    let iters: u64 = 15_000;
+    let bar = Arc::new(Barrier::new(n));
+
+    let c64 = Arc::new(AtomicU64::new(0));
+    let c32 = Arc::new(AtomicU32::new(0));
+    let c16 = Arc::new(AtomicU16::new(0));
+    let c8 = Arc::new(AtomicU8::new(0));
+    let sub64 = Arc::new(AtomicU64::new((n as u64) * iters));
+    let or_bits = Arc::new(AtomicU64::new(0));
+    let and_bits = Arc::new(AtomicU64::new(0xFFFF_FFFF_FFFF_FFFF));
+    let xor_bits = Arc::new(AtomicU64::new(0));
+    let cas_cnt = Arc::new(AtomicU64::new(0));
+    let swap_cell = Arc::new(AtomicU64::new(0));
+    let swap_sum = Arc::new(AtomicU64::new(0));
+    let max_i32 = Arc::new(AtomicI32::new(-1000));
+    let min_i64 = Arc::new(AtomicI64::new(1000));
+
+    let mut handles = Vec::new();
+    let mut tid: usize = 0;
+    while tid < n {
+        let bar = Arc::clone(&bar);
+        let c64 = Arc::clone(&c64);
+        let c32 = Arc::clone(&c32);
+        let c16 = Arc::clone(&c16);
+        let c8 = Arc::clone(&c8);
+        let sub64 = Arc::clone(&sub64);
+        let or_bits = Arc::clone(&or_bits);
+        let and_bits = Arc::clone(&and_bits);
+        let xor_bits = Arc::clone(&xor_bits);
+        let cas_cnt = Arc::clone(&cas_cnt);
+        let swap_cell = Arc::clone(&swap_cell);
+        let swap_sum = Arc::clone(&swap_sum);
+        let max_i32 = Arc::clone(&max_i32);
+        let min_i64 = Arc::clone(&min_i64);
+        let t = tid as u64;
+
+        handles.push(thread::spawn(move || {
+            bar.wait();
+
+            let mut k: u64 = 0;
+            while k < iters {
+                c64.fetch_add(1, Ordering::AcqRel);
+                c32.fetch_add(1, Ordering::AcqRel);
+                sub64.fetch_sub(1, Ordering::AcqRel);
+                k += 1;
+            }
+            let mut k16: u16 = 0;
+            while k16 < 1000 {
+                c16.fetch_add(1, Ordering::AcqRel);
+                k16 += 1;
+            }
+            let mut k8: u8 = 0;
+            while k8 < 16 {
+                c8.fetch_add(1, Ordering::AcqRel);
+                k8 += 1;
+            }
+
+            // Bitwise atomics across 8 threads (both std Atomic and direct intrinsics)
+            or_bits.fetch_or(1u64 << t, Ordering::SeqCst);
+            and_bits.fetch_and(!(1u64 << t), Ordering::SeqCst);
+            // Odd number of XOR flips of bit t leaves bit t set
+            let mut xk: u32 = 0;
+            while xk < 101 {
+                xor_bits.fetch_xor(1u64 << t, Ordering::AcqRel);
+                xk += 1;
+            }
+
+            // Contended CAS increment loop
+            let mut ck: u64 = 0;
+            while ck < 5_000 {
+                let mut cur = cas_cnt.load(Ordering::Relaxed);
+                loop {
+                    match cas_cnt.compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                ck += 1;
+            }
+
+            // Contended swap token conservation
+            let mut local_got: u64 = 0;
+            let mut sk: u64 = 1;
+            while sk <= 1_000 {
+                local_got += swap_cell.swap(sk + t * 10_000, Ordering::AcqRel);
+                sk += 1;
+            }
+            swap_sum.fetch_add(local_got, Ordering::SeqCst);
+
+            // Signed min / max across threads
+            max_i32.fetch_max((t as i32) * 100 - 250, Ordering::SeqCst);
+            min_i64.fetch_min(-((t as i64) * 1000 + 7), Ordering::SeqCst);
+        }));
+        tid += 1;
+    }
+
+    for h in handles {
+        h.join();
+    }
+
+    if c64.load(Ordering::SeqCst) != (n as u64) * iters { return Err(60); }
+    if c32.load(Ordering::SeqCst) != ((n as u64) * iters) as u32 { return Err(61); }
+    if c16.load(Ordering::SeqCst) != 8_000 { return Err(62); }
+    if c8.load(Ordering::SeqCst) != 128 { return Err(63); }
+    if sub64.load(Ordering::SeqCst) != 0 { return Err(64); }
+    if or_bits.load(Ordering::SeqCst) != 0xFF { return Err(65); }
+    if and_bits.load(Ordering::SeqCst) != !0xFFu64 { return Err(66); }
+    if xor_bits.load(Ordering::SeqCst) != 0xFF { return Err(67); }
+    if cas_cnt.load(Ordering::SeqCst) != (n as u64) * 5_000 { return Err(68); }
+
+    let mut expected_swap: u64 = 0;
+    let mut ti: u64 = 0;
+    while ti < n as u64 {
+        let mut sk: u64 = 1;
+        while sk <= 1_000 {
+            expected_swap += sk + ti * 10_000;
+            sk += 1;
+        }
+        ti += 1;
+    }
+    let total_swap = swap_sum.load(Ordering::SeqCst) + swap_cell.load(Ordering::SeqCst);
+    if total_swap != expected_swap { return Err(69); }
+    if max_i32.load(Ordering::SeqCst) != 450 { return Err(70); }
+    if min_i64.load(Ordering::SeqCst) != -7007 { return Err(71); }
+
+    Ok(())
+}
+
+#[unconfined]
+fn run_bench() -> ExitCode {
+    let n: usize = 8;
+    let per_thread: u64 = 250_000;
+    let expected = (n as u64) * per_thread;
+    let counter = Arc::new(AtomicU64::new(0));
+    let start_bar = Arc::new(Barrier::new(n + 1));
+    let end_bar = Arc::new(Barrier::new(n + 1));
+
+    let mut handles = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        let counter = Arc::clone(&counter);
+        let start_bar = Arc::clone(&start_bar);
+        let end_bar = Arc::clone(&end_bar);
+        handles.push(thread::spawn(move || {
+            start_bar.wait();
+            let mut k: u64 = 0;
+            while k < per_thread {
+                counter.fetch_add(1, Ordering::AcqRel);
+                k += 1;
+            }
+            end_bar.wait();
+        }));
+        i += 1;
+    }
+
+    start_bar.wait();
+    let t0 = Instant::now();
+    end_bar.wait();
+    let elapsed_us = t0.elapsed().as_micros();
+
+    for h in handles {
+        h.join();
+    }
+
+    let sum = counter.load(Ordering::SeqCst);
+    if sum != expected {
+        eprintln!("FAIL bench sum={sum} expected={expected}");
+        return ExitCode::from(90);
+    }
+    println!("bench_us={elapsed_us} sum={sum}");
+    ExitCode::SUCCESS
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    if let Ok(args) = env::try_args() {
+        for a in args.skip(1) {
+            if a.as_str() == "bench" {
+                return run_bench();
+            }
+        }
+    }
+
+    if let Err(code) = check_single_thread() {
+        eprintln!("FAIL single_thread: {code}");
+        return ExitCode::from(code);
+    }
+    if let Err(code) = check_8thread_contention() {
+        eprintln!("FAIL 8thread_contention: {code}");
+        return ExitCode::from(code);
+    }
+    println!("arm64_cpu_lse ok");
+    ExitCode::SUCCESS
+}

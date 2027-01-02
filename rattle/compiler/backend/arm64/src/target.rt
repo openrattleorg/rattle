@@ -1,0 +1,278 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What depends on the system that an image is for. The other modules ask here, so none of them has a case
+//! for a system.
+
+use crate::Crossing;
+use crate::buf::*;
+use crate::darwin::LIBSYSTEM_IMPORTS;
+use crate::darwin_runtime;
+use crate::foreign_adapter::{self, ForeignAbi};
+use crate::image::{Contents, Layout, Sizes};
+use crate::linker::Request;
+use crate::linux_elf::{self, DynamicPlan, LinuxLibc};
+use crate::linux_runtime;
+use crate::macho;
+use crate::runtime;
+use foreign::Role;
+use layout::Types;
+use std::collections::HashMap;
+
+/// The system that an executable is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Arm64Os {
+    /// macOS on Apple silicon: a Mach-O file that is signed ad hoc and reaches the system through libSystem.
+    Macos,
+    /// Linux: an ELF file that makes system calls itself. It has a dynamic linker only if it needs a library.
+    Linux,
+}
+
+/// The instructions that the code may have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Arm64Cpu {
+    /// Every ARMv8 processor has these. Atomics are loops of `ldaxr` and `stlxr`.
+    Armv80A,
+    /// ARMv8.1 with its atomic instructions, such as `ldaddal` and `casal`.
+    Armv81Lse,
+}
+
+/// Where the parts of a file go, and what a Linux file with a dynamic linker has besides.
+#[derive(Drop)]
+pub(crate) struct Plan {
+    pub(crate) layout: Layout,
+    dynamic: Option<DynamicPlan>,
+}
+
+impl Arm64Os {
+    /// The code of a runtime item. `library` is the C library that starts the program, on Linux.
+    #[partial]
+    pub(crate) fn routine(self, id: u64, library: Option<LinuxLibc>) -> Option<CodeBuf> {
+        Some(match (id, self) {
+            (RT_PANIC, _) => runtime::emit_panic(),
+            (RT_OVERFLOW, _) => runtime::emit_overflow(),
+            (RT_START, Arm64Os::Macos) => darwin_runtime::emit_start(runtime::MAIN),
+            (RT_START, Arm64Os::Linux) => match library {
+                Some(library) => {
+                    let is_bionic = matches!(library, LinuxLibc::Bionic);
+                    linux_runtime::emit_start_dynamic(runtime::MAIN, is_bionic)
+                }
+                None => linux_runtime::emit_start(runtime::MAIN),
+            },
+            (RT_MAP_PAGES, Arm64Os::Macos) => darwin_runtime::emit_map_pages(),
+            (RT_MAP_PAGES, Arm64Os::Linux) => linux_runtime::emit_map_pages(),
+            (RT_UNMAP_PAGES, Arm64Os::Macos) => darwin_runtime::emit_unmap_pages(),
+            (RT_UNMAP_PAGES, Arm64Os::Linux) => linux_runtime::emit_unmap_pages(),
+            (RT_REMAP_PAGES, Arm64Os::Macos) => darwin_runtime::emit_remap_pages(),
+            (RT_REMAP_PAGES, Arm64Os::Linux) => linux_runtime::emit_remap_pages(),
+            (RT_WAIT, Arm64Os::Macos) => darwin_runtime::emit_wait(),
+            (RT_WAIT, Arm64Os::Linux) => linux_runtime::emit_wait(),
+            (RT_WAKE, Arm64Os::Macos) => darwin_runtime::emit_wake(),
+            (RT_WAKE, Arm64Os::Linux) => linux_runtime::emit_wake(),
+            (RT_SPAWN, Arm64Os::Macos) => darwin_runtime::emit_spawn(),
+            (RT_SPAWN, Arm64Os::Linux) => match library {
+                Some(_) => linux_runtime::emit_spawn_dynamic(),
+                None => linux_runtime::emit_spawn(),
+            },
+            _ => return None,
+        })
+    }
+
+    /// The name for messages.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Arm64Os::Macos => "macOS",
+            Arm64Os::Linux => "Linux on ARM64",
+        }
+    }
+
+    /// The code that makes a system call, by its Linux name, or the reason why a program must not have it.
+    #[partial]
+    pub(crate) fn syscall(self, name: &str) -> Result<CodeBuf, &'static str> {
+        match self {
+            Arm64Os::Macos => darwin_runtime::emit_syscall(name),
+            Arm64Os::Linux => linux_runtime::emit_syscall(name),
+        }
+    }
+
+    /// The code that calls a foreign function, whose address is at position `import` of the imports.
+    #[partial]
+    pub(crate) fn foreign_adapter(
+        self,
+        crossing: &Crossing,
+        types: &mut Types<'_>,
+        import: u32,
+    ) -> Result<CodeBuf, String> {
+        let abi = match self {
+            Arm64Os::Macos => ForeignAbi::Apple,
+            Arm64Os::Linux => ForeignAbi::Standard,
+        };
+        foreign_adapter::emit_foreign_adapter(crossing, types, import, abi)
+    }
+
+    /// Lays out a file.
+    #[partial]
+    pub(crate) fn plan(self, sizes: Sizes, imports: &Imports, request: &Request<'_>) -> Plan {
+        match self {
+            Arm64Os::Macos => Plan { layout: macho::layout(sizes), dynamic: None },
+            Arm64Os::Linux if imports.library.is_some() => {
+                let (layout, dynamic) = linux_elf::dynamic_layout(
+                    sizes,
+                    &imports.symbols(),
+                    request.dylib,
+                    request.dynamic_linker,
+                );
+                Plan { layout, dynamic: Some(dynamic) }
+            }
+            Arm64Os::Linux => Plan { layout: linux_elf::layout(sizes), dynamic: None },
+        }
+    }
+
+    /// The word between a pointer's place and its target in the table that the program relocates itself with.
+    /// Linux's dynamic linker reads the table too.
+    pub(crate) fn pointer_kind(self) -> u64 {
+        match self {
+            Arm64Os::Macos => 8,
+            Arm64Os::Linux => linux_elf::R_AARCH64_RELATIVE,
+        }
+    }
+
+    /// The bytes of the file.
+    #[partial]
+    pub(crate) fn write(
+        self,
+        plan: &Plan,
+        contents: &Contents<'_>,
+        imports: &Imports,
+        request: &Request<'_>,
+    ) -> Vec<u8> {
+        match (self, &plan.dynamic) {
+            (Arm64Os::Macos, _) => {
+                let dylib = if imports.uses_dylib { request.dylib } else { None };
+                macho::emit_executable(plan.layout, contents, &imports.list, dylib)
+            }
+            (Arm64Os::Linux, Some(dynamic)) => {
+                linux_elf::emit_dynamic_executable(plan.layout, dynamic, contents)
+            }
+            (Arm64Os::Linux, None) => linux_elf::emit_executable(plan.layout, contents),
+        }
+    }
+}
+
+/// A function that the image imports.
+#[derive(Drop)]
+pub(crate) struct Import {
+    pub(crate) symbol: String,
+    /// Which of a Mach-O file's libraries has it, counted from one.
+    pub(crate) ordinal: u8,
+}
+
+/// The functions that the image imports, in the order of their addresses in the image.
+#[derive(Drop)]
+pub(crate) struct Imports {
+    os: Arm64Os,
+    list: Vec<Import>,
+    /// Where a foreign function's symbol is in the list.
+    positions: HashMap<String, u32>,
+    adapters: HashMap<u64, u32>,
+    uses_dylib: bool,
+    /// The C library that a Linux program runs in, if it has one. A program that imports nothing has none.
+    pub(crate) library: Option<LinuxLibc>,
+}
+
+impl Imports {
+    /// Seeds import slots in runtime ABI order and selects a Linux C library when linking dynamically.
+    #[partial]
+    pub(crate) fn new(os: Arm64Os, request: &Request<'_>) -> Self {
+        let mut it = Imports {
+            os,
+            list: Vec::new(),
+            positions: HashMap::new(),
+            adapters: HashMap::new(),
+            uses_dylib: false,
+            library: None,
+        };
+        match os {
+            Arm64Os::Linux => {
+                let library = linux_elf::detect_libc(request.dynamic_linker);
+                for symbol in linux_runtime::base_imports(matches!(library, LinuxLibc::Bionic)) {
+                    it.push(String::from(symbol), 1);
+                }
+                if request.dylib.is_some() || request.dynamic_linker.is_some() {
+                    it.library = Some(library);
+                }
+            }
+            Arm64Os::Macos => {
+                for symbol in LIBSYSTEM_IMPORTS {
+                    // The runtime finds these by position, so a foreign function of the same name gets its own.
+                    it.list.push(Import { symbol: String::from(symbol), ordinal: 1 });
+                }
+            }
+        }
+        it
+    }
+
+    /// Appends a symbol and records its slot for subsequent foreign import lookups.
+    #[partial]
+    fn push(&mut self, symbol: String, ordinal: u8) -> u32 {
+        let position = self.list.len() as u32;
+        self.positions.insert(symbol.clone(), position);
+        self.list.push(Import { symbol, ordinal });
+        position
+    }
+
+    /// Imports the function that an adapter calls, and gives its position.
+    #[partial]
+    pub(crate) fn add(
+        &mut self,
+        adapter: u64,
+        crossing: &Crossing,
+        request: &Request<'_>,
+    ) -> Result<u32, String> {
+        let name = crossing.name();
+        let Some(symbol) = crossing.symbol() else {
+            return Err(format!("arm64: foreign function `{}` has no symbol", name.as_str()));
+        };
+        if matches!(crossing.role(), Role::ShimImport) && request.dylib.is_none() {
+            let kind = match self.os {
+                Arm64Os::Linux => "shared-library",
+                Arm64Os::Macos => "dylib",
+            };
+            return Err(format!(
+                "error: foreign function `{}` requires `--image <{kind}>`",
+                name.as_str()
+            ));
+        }
+        let symbol = match self.os {
+            Arm64Os::Linux => {
+                self.library = Some(linux_elf::detect_libc(request.dynamic_linker));
+                String::from(symbol.as_str())
+            }
+            Arm64Os::Macos => format!("_{}", symbol.as_str()),
+        };
+        let position = match self.positions.get(&symbol) {
+            Some(&position) => position,
+            None => {
+                let ordinal = if request.dylib.is_some() { 2 } else { 1 };
+                self.uses_dylib = self.uses_dylib || request.dylib.is_some();
+                self.push(symbol, ordinal)
+            }
+        };
+        if matches!(self.os, Arm64Os::Macos) && self.list.len() > 2048 {
+            return Err(String::from("arm64: more than 2048 dynamic imports in GOT page"));
+        }
+        self.adapters.insert(adapter, position);
+        Ok(position)
+    }
+
+    /// Resolves an adapter ID to the import slot already reserved for its callee.
+    pub(crate) fn of_adapter(&self, adapter: u64) -> Option<u32> {
+        self.adapters.get(&adapter).copied()
+    }
+
+    /// Returns the import names in slot order for the Linux dynamic symbol table.
+    #[partial]
+    fn symbols(&self) -> Vec<String> {
+        self.list.iter().map(|import| import.symbol.clone()).collect()
+    }
+}

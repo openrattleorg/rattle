@@ -1,0 +1,136 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- ARM64 code generation for RattleMini.Words.Command (stores, copies, memmove, memset, spread, branch).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use bind
+from RattleMacOS.Arm64 use Cond, Reg, add_reg, cmp_reg, mov_reg, mul, sub_reg, uxt, width_bytes
+from RattleMacOS.Code use
+    Code, insn, insns, jump, jump_if, jump_size, load_at, load_imm, nothing, size_of, store_at, ◌++◌
+from RattleMacOS.Streams use all_down, all_filled, all_up, bytes_up
+from RattleMacOS.Words use
+    FrameAddr, displacement, frame_address, into, is_chain, jump_if_zero, over, reload, spill
+from RattleMini.Item use Places
+from RattleMini.Words use
+    Command, Word, binary, branch, copy, fill_bytes, move_bytes, number, skip, spread, store,
+    store_long, ◌⨾◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use false, true, ◌||◌
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Wanted : Type 0
+Wanted = List (Reg × Word)
+
+unfoldable pub from_x0 : Reg → Code
+from_x0 Reg.X0 = nothing
+from_x0 r = insn (mov_reg r Reg.X0)
+
+unfoldable pub plus : ℤ → ℕ → ℤ
+plus (pos n) more = pos (n + more)
+plus (negsuc n) more = elim (leb more n) [ true ↦ negsuc (n - more) | false ↦ pos (more - n - 1) ]
+
+abbrev pub further : FrameAddr → ℕ → FrameAddr
+further address more = record address { offset = plus address.offset more }
+
+unfoldable pub displaced : Word → Option (Word × ℕ)
+displaced (binary op a b) = bind (displacement op b) λ n. some (a, n)
+displaced _ = none
+
+unfoldable pub locate : Reg → Word → Wanted × FrameAddr
+locate r word = elim (frame_address word) [
+  | some it ↦ ([], it)
+  | none ↦ elim (displaced word) [
+    | some it ↦ ([ (r, it.0) ], over r it.1)
+    | none ↦ ([ (r, word) ], over r 0)
+  ]
+]
+
+unfoldable pub widest : (left : ℕ) → Width
+widest left = elim (ltb left 4) [
+  | true ↦ elim (ltb left 2) [ true ↦ Bits8 | false ↦ Bits16 ]
+  | false ↦ elim (ltb left 8) [ true ↦ Bits32 | false ↦ Bits64 ]
+]
+
+unfoldable pub moves : (to from : FrameAddr) (fuel done left : ℕ) → Code
+moves _ _ _ _ zero = nothing
+moves _ _ zero _ _ = nothing
+moves to from (suc fuel) done (suc less) =
+    let w = widest (suc less) in
+    let step = width_bytes w in
+    load_at w Reg.X0 from.base (plus from.offset done)
+    ++ store_at w Reg.X0 to.base (plus to.offset done)
+    ++ moves to from fuel (done + step) (suc less - step)
+
+-- Overlapping memmove: dst in X4, src in X3, count in X2.
+unfoldable pub either_way : Code
+either_way =
+    let downward =
+      insns [ add_reg Reg.X4 Reg.X4 Reg.X2, add_reg Reg.X3 Reg.X3 Reg.X2 ] ++ all_down in
+    insns [ sub_reg Reg.X0 Reg.X4 Reg.X3, cmp_reg Reg.X0 Reg.X2 ]
+    ++ jump_if Cond.Lo (size_of all_up + jump_size)
+    ++ all_up
+    ++ jump (size_of downward)
+    ++ downward
+
+abbrev pub jump_over : (distance : ℕ) → Code
+jump_over zero = nothing
+jump_over (suc less) = jump (suc less)
+
+mod _ (places : Places) where
+  unfoldable pub load_many : Wanted → (depth : ℕ) → Code
+  load_many [] _ = nothing
+  load_many [ (r, word) ] depth = into places word Reg.X0 depth ++ from_x0 r
+  load_many ((r, word) ∷ rest) depth = elim (is_chain word) [
+    | true ↦ load_many rest depth ++ into places word r depth
+    | false ↦ (into places word Reg.X0 depth ++ spill depth) ++ load_many rest (depth + 1) ++ reload r depth
+  ]
+
+  unfoldable pub copy_bytes : (size : ℕ) (to from : Word) → Code
+  copy_bytes size to from = elim (ltb size 64) [
+    | true ↦
+        let target = locate Reg.X4 to in
+        let source = locate Reg.X3 from in
+        load_many (append target.0 source.0) 0 ++ moves target.1 source.1 size 0 size
+    | false ↦ load_many [ (Reg.X4, to), (Reg.X3, from), (Reg.X2, number size) ] 0 ++ all_up
+  ]
+
+  unfoldable pub fill_with : (to byte count : Word) → Code
+  fill_with to byte count =
+      load_many [ (Reg.X4, to), (Reg.X2, count), (Reg.X0, byte) ] 0
+      ++ insn (uxt Bits8 Reg.X0 Reg.X0)
+      ++ load_imm Reg.X1 0x0101_0101_0101_0101
+      ++ insn (mul Reg.X0 Reg.X0 Reg.X1)
+      ++ all_filled
+
+  unfoldable pub command_code : Command → Code
+  command_code skip = nothing
+  command_code (first ⨾ rest) = command_code first ++ command_code rest
+  command_code (branch test if_nonzero if_zero) =
+      let first = command_code if_nonzero in
+      let second = command_code if_zero in
+      let skips = first ++ jump_over (size_of second) in
+      jump_if_zero places test 0 (size_of skips) ++ skips ++ second
+  command_code (store w to value) =
+      let target = locate Reg.X4 to in
+      load_many (append target.0 [ (Reg.X0, value) ]) 0
+      ++ store_at w Reg.X0 target.1.base target.1.offset
+  command_code (store_long to low high) =
+      let target = locate Reg.X4 to in
+      load_many (append target.0 [ (Reg.X0, low), (Reg.X1, high) ]) 0
+      ++ store_at Bits64 Reg.X0 target.1.base target.1.offset
+      ++ store_at Bits64 Reg.X1 target.1.base (plus target.1.offset 8)
+  command_code (copy size to from) = copy_bytes size to from
+  command_code (move_bytes to from count) =
+      load_many [ (Reg.X4, to), (Reg.X3, from), (Reg.X2, count) ] 0 ++ either_way
+  command_code (fill_bytes to byte count) = fill_with to byte count
+  command_code (spread to size count) = elim (ltb count 2 || eqb size 0) [
+    | true ↦ nothing
+    | false ↦
+        load_many [ (Reg.X3, to), (Reg.X2, number (size * (count - 1))) ] 0
+        ++ RattleMacOS.Code.add_const Reg.X4 Reg.X3 size
+        ++ bytes_up
+  ]

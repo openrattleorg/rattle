@@ -1,0 +1,75 @@
+#![targets("x86_64-linux")]
+
+//! Socket addresses have Linux's bytes on every target, both those that a call reads and those that it writes.
+//! The exit code is 42, or the number of the first check that failed.
+
+use std::os::linux;
+use std::process::ExitCode;
+
+const STREAM: u32 = 1;
+const DATAGRAM: u32 = 2;
+
+/// The loopback address of a family, with port 0.
+fn loopback(family: u32) -> [u8; 128] {
+    let mut address = [0u8; 128];
+    address[0] = family as u8;
+    if family == 2 {
+        address[4] = 127;
+        address[7] = 1;
+    } else {
+        address[23] = 1;
+    }
+    address
+}
+
+fn has_family(address: &[u8; 128], size: &[u8; 4], family: u32, bytes: usize) -> bool {
+    address[0] == family as u8 && address[1] == 0 && size[0] as usize == bytes
+}
+
+#[unconfined]
+fn check(family: u32, bytes: usize) -> u8 {
+    let mut to = loopback(family);
+    let (mut seen, mut size) = ([0u8; 128], [128u8, 0, 0, 0]);
+
+    let server = linux::socket(family, STREAM, 0);
+    if server < 0 { return 1; }
+    if linux::bind(server as u32, Some(&to[..bytes]), bytes as u32) != 0 { return 2; }
+    if linux::listen(server as u32, 4) != 0 { return 3; }
+    if linux::getsockname(server as u32, &mut seen, &mut size) != 0 { return 4; }
+    if !has_family(&seen, &size, family, bytes) { return 5; }
+    to[2] = seen[2];
+    to[3] = seen[3];
+
+    let client = linux::socket(family, STREAM, 0);
+    // Linux ignores what follows the address.
+    if linux::connect(client as u32, Some(&to), 128) != 0 { return 6; }
+    size = [128, 0, 0, 0];
+    let accepted = linux::accept(server as u32, &mut seen, &mut size);
+    if accepted < 0 || !has_family(&seen, &size, family, bytes) { return 7; }
+    size = [128, 0, 0, 0];
+    if linux::getpeername(client as u32, &mut seen, &mut size) != 0 { return 8; }
+    if !has_family(&seen, &size, family, bytes) || seen[2] != to[2] || seen[3] != to[3] { return 9; }
+
+    let receiver = linux::socket(family, DATAGRAM, 0);
+    to[2] = 0;
+    to[3] = 0;
+    if linux::bind(receiver as u32, Some(&to[..bytes]), bytes as u32) != 0 { return 10; }
+    size = [128, 0, 0, 0];
+    if linux::getsockname(receiver as u32, &mut seen, &mut size) != 0 { return 11; }
+    let sender = linux::socket(family, DATAGRAM, 0);
+    if linux::sendto(sender as u32, b"data", 0, Some(&seen[..bytes]), bytes as u32) != 4 { return 12; }
+    let mut data = [0u8; 8];
+    size = [128, 0, 0, 0];
+    if linux::recvfrom(receiver as u32, &mut data, 0, &mut seen, &mut size) != 4 { return 13; }
+    if !has_family(&seen, &size, family, bytes) || data[3] != b'a' { return 14; }
+    0
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    let ipv4 = check(2, 16);
+    if ipv4 != 0 { return ExitCode::from(ipv4); }
+    let ipv6 = check(10, 28);
+    if ipv6 != 0 { return ExitCode::from(100 + ipv6); }
+    ExitCode::from(42)
+}

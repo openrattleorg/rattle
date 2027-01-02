@@ -1,0 +1,150 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The compiled pieces of a program: a routine's machine code and a data item's bytes, before they have a
+//! place in an image. What a piece refers to is a [`CanonTarget`], so a later link can use it again.
+
+use crate::buf::*;
+use crate::bytes::{is_all_zero, push_u32};
+use crate::canon::{CanonTarget, Mentions};
+use crate::data::EncodedData;
+
+/// Instructions that get a target's place when the image is made.
+#[derive(Clone, Copy)]
+pub(crate) struct CodeFixup {
+    /// Where the first instruction is, in bytes.
+    pub(crate) at: usize,
+    pub(crate) target: CanonTarget,
+    pub(crate) kind: FixupKind,
+}
+
+/// A routine's machine code.
+#[derive(Drop)]
+pub(crate) struct Code {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) fixups: Vec<CodeFixup>,
+    /// The items that the image needs if it has this one.
+    pub(crate) needs: Vec<CanonTarget>,
+}
+
+impl Code {
+    /// The code of a function, whose references `mentions` names.
+    #[partial]
+    pub(crate) fn of_function(buf: &CodeBuf, mentions: Mentions) -> Result<Self, String> {
+        let mut fixups = Vec::with_capacity(buf.fixups.len());
+        for fixup in &buf.fixups {
+            fixups.push(CodeFixup {
+                at: fixup.word_idx.wrapping_mul(4),
+                target: mentions.target(fixup.target)?,
+                kind: fixup.kind,
+            });
+        }
+        Ok(Code { bytes: bytes_of(&buf.words), fixups, needs: mentions.order })
+    }
+
+    /// A routine that is written by hand. It refers only to runtime items, which every image has, and to
+    /// the program's `main`.
+    #[partial]
+    pub(crate) fn of_routine(buf: &CodeBuf, main: CanonTarget) -> Self {
+        let mut fixups = Vec::with_capacity(buf.fixups.len());
+        for fixup in &buf.fixups {
+            let target = if fixup.target.kind == KIND_FUNCTION {
+                main
+            } else {
+                CanonTarget::Runtime(fixup.target.id)
+            };
+            fixups.push(CodeFixup {
+                at: fixup.word_idx.wrapping_mul(4),
+                target,
+                kind: fixup.kind,
+            });
+        }
+        Code { bytes: bytes_of(&buf.words), fixups, needs: Vec::new() }
+    }
+}
+
+/// Serializes instruction words as the little-endian text bytes stored in a compiled piece.
+#[partial]
+fn bytes_of(words: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(words.len().wrapping_mul(4));
+    for &word in words {
+        push_u32(&mut bytes, word);
+    }
+    bytes
+}
+
+/// The part of the image that a data item is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataSection {
+    Constants,
+    Data,
+    /// Takes no bytes in the file.
+    Zeroed,
+}
+
+/// Eight bytes that hold a target's address when the program runs.
+#[derive(Clone, Copy)]
+pub(crate) struct Pointer {
+    pub(crate) at: u64,
+    pub(crate) target: CanonTarget,
+    pub(crate) addend: u64,
+}
+
+/// A static, a table or a function's descriptor.
+#[derive(Drop)]
+pub(crate) struct Data {
+    /// Empty if the item is in the zeroed section.
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) size: u64,
+    pub(crate) align: u64,
+    pub(crate) section: DataSection,
+    pub(crate) pointers: Vec<Pointer>,
+    /// The items that the image needs if it has this one.
+    pub(crate) needs: Vec<CanonTarget>,
+}
+
+impl Data {
+    /// Canonicalizes pointer fixups and picks constants, writable data, or zero-fill storage for an encoded item.
+    #[partial]
+    pub(crate) fn new(encoded: EncodedData, mentions: Mentions) -> Result<Self, String> {
+        let mut pointers = Vec::with_capacity(encoded.relocs.len());
+        for reloc in &encoded.relocs {
+            pointers.push(Pointer {
+                at: reloc.offset,
+                target: mentions.target(reloc.target)?,
+                addend: reloc.addend,
+            });
+        }
+        let size = encoded.bytes.len() as u64;
+        let (section, bytes) = if !pointers.is_empty() {
+            (DataSection::Data, encoded.bytes)
+        } else if !encoded.writable {
+            (DataSection::Constants, encoded.bytes)
+        } else if is_all_zero(&encoded.bytes) {
+            (DataSection::Zeroed, Vec::new())
+        } else {
+            (DataSection::Data, encoded.bytes)
+        };
+        Ok(Data {
+            bytes,
+            size,
+            align: encoded.align,
+            section,
+            pointers,
+            needs: mentions.order,
+        })
+    }
+
+    /// Eight bytes that point to a function's code. A function pointer points just after them.
+    pub(crate) fn descriptor(callee: u32) -> Self {
+        let function = CanonTarget::Function(callee);
+        Data {
+            bytes: vec![0u8; 8],
+            size: 8,
+            align: 8,
+            section: DataSection::Data,
+            pointers: vec![Pointer { at: 0, target: function, addend: 0 }],
+            needs: vec![function],
+        }
+    }
+}

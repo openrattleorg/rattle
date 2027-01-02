@@ -569,6 +569,20 @@ fn a_long_tail_of_zeros_is_cut_off() {
 
 #[cfg(unix)]
 #[test]
+fn the_flag_refuses_a_symlink_and_opens_a_file() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempdir("no-follow");
+    let (file, link) = (dir.join("file"), dir.join("link"));
+    std::fs::write(&file, b"x").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).custom_flags(crate::durable::no_follow_flag());
+    options.open(&file).unwrap();
+    assert!(options.open(&link).is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn compaction_does_not_follow_a_symlink() {
     let dir = tempdir("compact-link");
     let path = dir.join("queue.log");

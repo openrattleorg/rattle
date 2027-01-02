@@ -10,7 +10,7 @@ use cli::arguments::Arguments;
 use cli::{disk, messages, steps};
 use codegen::{Named, Unit};
 use debug_info::DebugInfo;
-use mir_library::Bodies;
+use mir_library::{Bodies, Declared, Defined};
 use pool::Pool;
 
 const FOR_FOREIGN_CODE: &str =
@@ -32,7 +32,8 @@ pub fn write_executable(
     for unit in &crates {
         crate::foreign::check_ids(unit, &foreign)?;
     }
-    steps::check_ids(&crates, arguments.crate_name)?;
+    let all: Vec<&Unit> = crates.iter().collect();
+    steps::check_ids(&all, arguments.crate_name)?;
 
     let main = ItemId::root(arguments.crate_name).child("main");
     let program = Program {
@@ -43,6 +44,11 @@ pub fn write_executable(
         limits: arguments.limits,
         runtime: arguments.runtime(),
     };
+    if let Some(machine) = arguments.arm64() {
+        let image = proved::arm64_image(machine, arguments, program, &[], arguments.image, pool)?;
+        return disk::write_executable(arguments.output, &image);
+    }
+
     let message = match proved::build(arguments, program, config::of(arguments), pool) {
         Ok(built) => {
             let Built { bytes, .. } = built;
@@ -63,9 +69,18 @@ pub fn write_executable(
 }
 
 #[never_panics]
-fn unit_of(bodies: &Bodies) -> Result<Unit, String> {
+pub(super) fn unit_of(bodies: &Bodies) -> Result<Unit, String> {
+    unit_of_items(bodies.functions(), bodies.declarations())
+}
+
+/// Packs named MIR functions and declarations into a unit, reporting any missing function body.
+#[never_panics]
+pub(super) fn unit_of_items(
+    functions_in: &[Defined],
+    declarations_in: &[Declared],
+) -> Result<Unit, String> {
     let (mut functions, mut declarations) = (Vec::new(), Vec::new());
-    'functions: for it in bodies.functions() {
+    'functions: for it in functions_in {
         let Some(source) = &it.source else {
             return Err(format!(
                 "error: no input has the body of `{}`",
@@ -74,7 +89,7 @@ fn unit_of(bodies: &Bodies) -> Result<Unit, String> {
         };
         functions.push(Named::new(it.id, it.name.clone(), source.function.clone()));
     }
-    'declarations: for it in bodies.declarations() {
+    'declarations: for it in declarations_in {
         declarations.push(Named::new(it.id, it.name.clone(), it.declaration.clone()));
     }
     Ok(Unit::new(functions, declarations))

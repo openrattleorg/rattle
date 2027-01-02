@@ -1,0 +1,1079 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Native ARM64 Darwin runtime routines for Rattle on Apple Silicon macOS.
+-- All OS interactions go through Apple's libSystem.B.dylib bound via LC_DYLD_CHAINED_FIXUPS.
+-- Every link-time offset is loaded with fixed-width 8-byte `load_u32_fixed` so `Survey` and
+-- `Linker` always agree on exact code sizes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use
+    IgnoreAction, LocalsStart, MapPages, Overflow, Panic, PointersEnd, PointersStart,
+    RemapPages, Settings, Spawn, Start, SystemCall, UnmapPages, Wait, Wake,
+    contents-Contents as Kinds, symbol-Symbol as Symbol
+from Rattle.runtime.specs.Inputs use bounds_symbol
+from RattleIntegers.Integer use negsuc, pos
+from RattleMacOS.Arm64 use
+    BaseReg, Cond, Fp, LimitReg, Lr, Reg, TlsReg, add_imm, add_reg, adr, and_reg, blr, brk, cbnz,
+    cmn_imm, cmp_imm, cmp_reg, ldr_uoff, ldp_off, ldp_post, ldur, lslv, mov_reg, movk, movn, movz,
+    neg_reg, orr_reg, ret, stp_off, stp_pre, str_uoff, sub_imm, sub_reg, uxt
+from RattleMacOS.Code use
+    Code, bytes_of, insn, insns, jump, jump_back, jump_if, jump_if_size, jump_size, load_imm,
+    size_of, sub_const, ◌++◌
+from RattleMacOS.Darwin use
+    CallKind, imp_clock_gettime, imp_error, imp_exit, imp_fstat, imp_fstatat, imp_getcwd,
+    imp_getdirentries64, imp_getentropy, imp_mmap, imp_munmap, imp_openat, imp_pipe,
+    imp_pthread_attr_destroy, imp_pthread_attr_init, imp_pthread_attr_setstacksize,
+    imp_pthread_create, imp_sched_yield, imp_symlinkat, imp_sysconf, imp_unlinkat, imp_wait_addr,
+    imp_wait_addr_timeout, imp_wake_all, imp_wake_any, imp_write, lookup_syscall
+from RattleMacOS.Directory use end_of_image, imports_start, marker_offset
+from RattleMini.Item use Item, Places, routine_item, static_item
+from RattleMini.Linker.Directory use Sizes
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub reserve : ℕ
+reserve = 4112
+
+abbrev pub table_space : ℕ
+table_space = 4096
+
+-- Fixed 8-byte load of any 32-bit unsigned offset (size-invariant between Survey and Linker).
+unfoldable pub load_u32_fixed : Reg → ℕ → Code
+load_u32_fixed rd n =
+    insn (movz rd (n % 65536) 0) ++ insn (movk rd ((n / 65536) % 65536) 1)
+
+-- Fixed 16-byte call to libSystem.B.dylib import `slot` via BaseReg (X27).
+-- Preserves X0..X7 (arguments) and X19..X29; uses X16 as call scratch.
+unfoldable pub call_import : (imports_off slot : ℕ) → Code
+call_import imports_off slot =
+    load_u32_fixed Reg.X16 (imports_off + 8 * slot)
+    ++ insns [ add_reg Reg.X16 BaseReg Reg.X16, ldr_uoff Bits64 Reg.X16 Reg.X16 0, blr Reg.X16 ]
+
+-- Fixed 8-byte add of 32-bit offset to BaseReg into rd.
+unfoldable pub image_ptr : Reg → ℕ → Code
+image_ptr rd offset = load_u32_fixed rd offset ++ insn (add_reg rd BaseReg rd)
+
+abbrev pub place_or_zero : Places → Item → ℕ
+place_or_zero places item = elim (places item) [ some n ↦ n | none ↦ 0 ]
+
+abbrev pub as_code_def : Symbol → Code → Definition
+as_code_def symbol code = record {
+  declaration = record { symbol = symbol; name = []; interface = [] };
+  contents = Kinds.Code (record { bytes = bytes_of code; relocations = [] });
+}
+
+abbrev pub as_zeroed_def : Symbol → (size align : ℕ) → Definition
+as_zeroed_def symbol size align = record {
+  declaration = record { symbol = symbol; name = []; interface = [] };
+  contents = Kinds.Zeroed size align;
+}
+
+-- ---- Trap routines
+
+abbrev pub trap_code : Code
+trap_code = insn (brk 1)
+
+-- ---- Darwin errno helper: after a libSystem call returned X0, if X0 == -1 return -linux_errno.
+-- Translates key Darwin errnos whose numbers differ from Linux (EAGAIN 35->11, etc.).
+-- Clobbers X9, X16; caller must have saved X29/X30.
+unfoldable pub map_errno_one : (darwin linux : ℕ) → Code
+map_errno_one darwin linux =
+    let set_linux = insn (movz Reg.X0 linux 0) in
+    insn (cmp_imm Reg.X0 darwin)
+    ++ jump_if Cond.Ne (size_of set_linux)
+    ++ set_linux
+
+unfoldable pub check_posix_error : (imports_off : ℕ) → Code
+check_posix_error imports_off =
+    let on_err =
+      call_import imports_off imp_error
+      ++ insn (ldr_uoff Bits32 Reg.X0 Reg.X0 0)
+      ++ map_errno_one 35 11    -- EAGAIN / EWOULDBLOCK: 35 -> 11
+      ++ map_errno_one 36 115   -- EINPROGRESS: 36 -> 115
+      ++ map_errno_one 37 114   -- EALREADY: 37 -> 114
+      ++ map_errno_one 41 91    -- EPROTOTYPE: 41 -> 91
+      ++ map_errno_one 48 98    -- EADDRINUSE: 48 -> 98
+      ++ map_errno_one 49 99    -- EADDRNOTAVAIL: 49 -> 99
+      ++ map_errno_one 51 101   -- ENETUNREACH: 51 -> 101
+      ++ map_errno_one 54 104   -- ECONNRESET: 54 -> 104
+      ++ map_errno_one 57 107   -- ENOTCONN: 57 -> 107
+      ++ map_errno_one 60 110   -- ETIMEDOUT: 60 -> 110
+      ++ map_errno_one 61 111   -- ECONNREFUSED: 61 -> 111
+      ++ map_errno_one 62 40    -- ELOOP: 62 -> 40
+      ++ map_errno_one 63 36    -- ENAMETOOLONG: 63 -> 36
+      ++ map_errno_one 66 39    -- ENOTEMPTY: 66 -> 39
+      ++ map_errno_one 78 38    -- ENOSYS: 78 -> 38
+      ++ insn (neg_reg Reg.X0 Reg.X0) in
+    insn (cmn_imm Reg.X0 1) ++ jump_if Cond.Ne (size_of on_err) ++ on_err
+
+-- ---- Memory management routines
+
+-- `fn(size: u64) -> *mut u8` (returns 0 on failure).
+unfoldable pub map_pages_code : (imports_off : ℕ) → Code
+map_pages_code imports_off =
+    let fix_zero = insn (movz Reg.X0 1 0) in
+    let fix_failed = insn (movz Reg.X0 0 0) in
+    insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp ]
+    ++ insn (cbnz Reg.X0 (pos 2))
+    ++ fix_zero
+    ++ insns [
+      mov_reg Reg.X1 Reg.X0,
+      movz Reg.X0 0 0,
+      movz Reg.X2 3 0,            -- PROT_READ | PROT_WRITE
+      movz Reg.X3 0x1002 0,       -- MAP_PRIVATE | MAP_ANON
+      movn Reg.X4 0 0,            -- fd = -1
+      movz Reg.X5 0 0             -- offset = 0
+    ]
+    ++ call_import imports_off imp_mmap
+    ++ insn (cmn_imm Reg.X0 1)
+    ++ jump_if Cond.Ne (size_of fix_failed)
+    ++ fix_failed
+    ++ insns [ ldp_post Fp Lr Reg.Sp (pos 2), ret ]
+
+-- `fn(start: *mut u8, size: u64)`.
+unfoldable pub unmap_pages_code : (imports_off : ℕ) → Code
+unmap_pages_code imports_off =
+    let do_unmap =
+      insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp ]
+      ++ call_import imports_off imp_munmap
+      ++ insns [ ldp_post Fp Lr Reg.Sp (pos 2) ] in
+    insn (cmp_imm Reg.X1 0)
+    ++ jump_if Cond.Eq (size_of do_unmap)
+    ++ do_unmap
+    ++ insn ret
+
+-- `fn(old_addr: *mut u8, old_size: u64, new_size: u64) -> *mut u8`.
+-- Emulates Linux mremap via mmap + byte copy + munmap.
+unfoldable pub remap_pages_code : (imports_off : ℕ) → Code
+remap_pages_code imports_off =
+    let copy_step =
+      insns [
+        ldr_uoff Bits8 Reg.X12 Reg.X9 0,
+        str_uoff Bits8 Reg.X12 Reg.X10 0,
+        add_imm Reg.X9 Reg.X9 1,
+        add_imm Reg.X10 Reg.X10 1,
+        sub_imm Reg.X11 Reg.X11 1
+      ] in
+    let copy_loop =
+      let test = insn (cmp_imm Reg.X11 0) in
+      test
+      ++ jump_if Cond.Eq (size_of copy_step + jump_size)
+      ++ copy_step
+      ++ jump_back (size_of test + jump_if_size + size_of copy_step + jump_size) in
+    let epilogue =
+      insns [
+        ldp_off Reg.X21 Reg.X22 Reg.Sp (pos 4),
+        ldp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+        ldp_post Fp Lr Reg.Sp (pos 6),
+        ret
+      ] in
+    let fail = insn (movz Reg.X0 0 0) ++ epilogue in
+    let ok_path =
+      insns [
+        mov_reg Reg.X22 Reg.X0,    -- X22 = new_addr
+        mov_reg Reg.X9 Reg.X19,    -- src = old_addr
+        mov_reg Reg.X10 Reg.X22,   -- dst = new_addr
+        mov_reg Reg.X11 Reg.X20    -- count = old_size
+      ]
+      ++ copy_loop
+      ++ insns [ mov_reg Reg.X0 Reg.X19, mov_reg Reg.X1 Reg.X20 ]
+      ++ call_import imports_off imp_munmap
+      ++ insn (mov_reg Reg.X0 Reg.X22)
+      ++ epilogue in
+    let do_remap =
+      insns [
+        mov_reg Reg.X1 Reg.X21,    -- length = new_size
+        movz Reg.X0 0 0,
+        movz Reg.X2 3 0,
+        movz Reg.X3 0x1002 0,
+        movn Reg.X4 0 0,
+        movz Reg.X5 0 0
+      ]
+      ++ call_import imports_off imp_mmap
+      ++ insn (cmn_imm Reg.X0 1)
+      ++ jump_if Cond.Eq (size_of ok_path)
+      ++ ok_path in
+    insns [
+      stp_pre Fp Lr Reg.Sp (negsuc 5),
+      stp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+      stp_off Reg.X21 Reg.X22 Reg.Sp (pos 4),
+      mov_reg Fp Reg.Sp,
+      mov_reg Reg.X19 Reg.X0,      -- old_addr
+      mov_reg Reg.X20 Reg.X1,      -- old_size
+      mov_reg Reg.X21 Reg.X2       -- new_size
+    ]
+    ++ insn (cmp_imm Reg.X20 0)
+    ++ jump_if Cond.Eq (size_of do_remap + 8)
+    ++ insn (cmp_reg Reg.X20 Reg.X21)
+    ++ jump_if Cond.Hi (size_of do_remap)
+    ++ do_remap
+    ++ fail
+
+-- ---- Synchronization: Wait and Wake via Apple os_sync_wait_on_address / os_sync_wake_by_address
+
+-- `fn(word: *const u32, expected: u32, has_timeout: bool, nanoseconds: u64)`.
+unfoldable pub wait_code : (imports_off : ℕ) → Code
+wait_code imports_off =
+    let epilogue = insns [ ldp_post Fp Lr Reg.Sp (pos 2), ret ] in
+    let wait_forever =
+      insns [ uxt Bits32 Reg.X1 Reg.X1, movz Reg.X2 4 0, movz Reg.X3 0 0 ]
+      ++ call_import imports_off imp_wait_addr
+      ++ epilogue in
+    let do_yield = call_import imports_off imp_sched_yield ++ epilogue in
+    let wait_timed =
+      insns [
+        mov_reg Reg.X5 Reg.X3,     -- timeout_ns
+        uxt Bits32 Reg.X1 Reg.X1,  -- expected (zero-extended u32)
+        movz Reg.X2 4 0,           -- size = 4
+        movz Reg.X3 0 0,           -- flags = OS_SYNC_WAIT_ON_ADDRESS_NONE
+        movz Reg.X4 32 0           -- clockid = OS_CLOCK_MACH_ABSOLUTE_TIME (32)
+      ]
+      ++ call_import imports_off imp_wait_addr_timeout
+      ++ epilogue in
+    let with_timeout =
+      insn (cmp_imm Reg.X3 0)
+      ++ jump_if Cond.Eq (size_of wait_timed)
+      ++ wait_timed
+      ++ do_yield in
+    insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp, uxt Bits8 Reg.X2 Reg.X2 ]
+    ++ insn (cmp_imm Reg.X2 0)
+    ++ jump_if Cond.Eq (size_of with_timeout)
+    ++ with_timeout
+    ++ wait_forever
+
+-- `fn(word: *const u32, count: u32)`.
+unfoldable pub wake_code : (imports_off : ℕ) → Code
+wake_code imports_off =
+    let epilogue = insns [ ldp_post Fp Lr Reg.Sp (pos 2), ret ] in
+    let wake_one =
+      insns [ movz Reg.X1 4 0, movz Reg.X2 0 0 ]
+      ++ call_import imports_off imp_wake_any
+      ++ epilogue in
+    let wake_many =
+      insns [ movz Reg.X1 4 0, movz Reg.X2 0 0 ]
+      ++ call_import imports_off imp_wake_all
+      ++ epilogue in
+    insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp, uxt Bits32 Reg.X1 Reg.X1 ]
+    ++ insn (cmp_imm Reg.X1 1)
+    ++ jump_if Cond.Eq (size_of wake_many)
+    ++ wake_many
+    ++ wake_one
+
+-- ---- Threads: Spawn via pthread_create with ARM64 trampoline
+-- `fn(entry: fn(*mut u8), argument: *mut u8, stack_size: u64) -> bool`.
+-- Launch block (48 bytes, mmap'd): [0]=entry_desc, [8]=arg, [16]=BaseReg, [24]=tls_delta, [32]=tls_base, [40]=tls_size.
+unfoldable pub spawn_code : (imports_off locals_start locals_size : ℕ) → Code
+spawn_code imports_off locals_start locals_size =
+    -- Thread trampoline: called by pthread with X0 = launch_block.
+    let unmap_tls =
+      insns [ mov_reg Reg.X0 Reg.X20, mov_reg Reg.X1 Reg.X21 ]
+      ++ call_import imports_off imp_munmap in
+    let trampoline =
+      insns [
+        stp_pre Fp Lr Reg.Sp (negsuc 5),
+        stp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+        stp_off Reg.X21 Reg.X22 Reg.Sp (pos 4),
+        mov_reg Fp Reg.Sp,
+        mov_reg Reg.X19 Reg.X0,                -- X19 = launch_block
+        ldr_uoff Bits64 BaseReg Reg.X19 2,     -- X27 = BaseReg
+        ldr_uoff Bits64 TlsReg Reg.X19 3,      -- X26 = tls_delta
+        ldr_uoff Bits64 Reg.X20 Reg.X19 4,     -- X20 = tls_base
+        ldr_uoff Bits64 Reg.X21 Reg.X19 5      -- X21 = tls_size
+      ]
+      -- Stack limit = SP - 7 MiB
+      ++ sub_const LimitReg Reg.Sp 0x70_0000
+      ++ insns [
+        ldr_uoff Bits64 Reg.X10 Reg.X19 0,     -- X10 = entry_desc
+        ldr_uoff Bits64 Reg.X0 Reg.X19 1,      -- X0 = arg
+        ldur Bits64 Reg.X16 Reg.X10 (negsuc 7), -- X16 = *(entry_desc - 8)
+        blr Reg.X16
+      ]
+      -- Free TLS region if allocated
+      ++ insn (cmp_imm Reg.X20 0)
+      ++ jump_if Cond.Eq (size_of unmap_tls)
+      ++ unmap_tls
+      -- Free launch_block (4096 bytes)
+      ++ insns [ mov_reg Reg.X0 Reg.X19, movz Reg.X1 4096 0 ]
+      ++ call_import imports_off imp_munmap
+      ++ insns [
+        movz Reg.X0 0 0,
+        ldp_off Reg.X21 Reg.X22 Reg.Sp (pos 4),
+        ldp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+        ldp_post Fp Lr Reg.Sp (pos 6),
+        ret
+      ] in
+    -- Main Spawn body (saves X19..X24 + pthread_attr_t(64B) + pthread_t(8B) on stack = 144B)
+    let ret_spawn =
+      insns [
+        ldp_off Reg.X23 Reg.X24 Reg.Sp (pos 6),
+        ldp_off Reg.X21 Reg.X22 Reg.Sp (pos 4),
+        ldp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+        ldp_post Fp Lr Reg.Sp (pos 18),
+        ret
+      ] in
+    let default_stack = load_u32_fixed Reg.X21 0x80_0000 in  -- 8 MiB default thread stack
+    -- For simplicity and 100% reliability: allocate 1 page (16384) for launch block, optional TLS page.
+    let alloc_tls_clean =
+      let on_ok =
+        insns [ mov_reg Reg.X23 Reg.X0 ]
+        ++ load_u32_fixed Reg.X9 locals_start
+        ++ insns [ add_reg Reg.X9 BaseReg Reg.X9, sub_reg Reg.X24 Reg.X23 Reg.X9 ] in
+      load_u32_fixed Reg.X1 locals_size
+      ++ insns [ movz Reg.X0 0 0, movz Reg.X2 3 0, movz Reg.X3 0x1002 0, movn Reg.X4 0 0, movz Reg.X5 0 0 ]
+      ++ call_import imports_off imp_mmap
+      ++ insn (cmn_imm Reg.X0 1)
+      ++ jump_if Cond.Eq (size_of on_ok)
+      ++ on_ok in
+    let set_stack =
+      insns [ add_imm Reg.X0 Reg.Sp 64, mov_reg Reg.X1 Reg.X21 ]
+      ++ call_import imports_off imp_pthread_attr_setstacksize in
+    let cleanup_fail =
+      insns [ mov_reg Reg.X0 Reg.X22, movz Reg.X1 4096 0 ]
+      ++ call_import imports_off imp_munmap
+      ++ insn (movz Reg.X0 0 0)
+      ++ ret_spawn in
+    let success_ret = insn (movz Reg.X0 1 0) ++ ret_spawn in
+    let after_create =
+      insns [ mov_reg Reg.X19 Reg.X0, add_imm Reg.X0 Reg.Sp 64 ]
+      ++ call_import imports_off imp_pthread_attr_destroy
+      ++ insn (cmp_imm Reg.X19 0)
+      ++ jump_if Cond.Ne (size_of success_ret)
+      ++ success_ret
+      ++ cleanup_fail in
+    let fail_early = insn (movz Reg.X0 0 0) ++ ret_spawn in
+    let create_and_finish =
+      insns [
+        str_uoff Bits64 Reg.X19 Reg.X22 0,     -- entry_desc
+        str_uoff Bits64 Reg.X20 Reg.X22 1,     -- arg
+        str_uoff Bits64 BaseReg Reg.X22 2,     -- BaseReg
+        str_uoff Bits64 Reg.X24 Reg.X22 3,     -- tls_delta
+        str_uoff Bits64 Reg.X23 Reg.X22 4      -- tls_base
+      ]
+      ++ load_u32_fixed Reg.X9 locals_size
+      ++ insn (str_uoff Bits64 Reg.X9 Reg.X22 5)
+      -- pthread_attr_init(&attr) at [SP + 64]
+      ++ insn (add_imm Reg.X0 Reg.Sp 64)
+      ++ call_import imports_off imp_pthread_attr_init
+      ++ insn (cmp_imm Reg.X21 0)
+      ++ jump_if Cond.Ne (size_of default_stack)
+      ++ default_stack
+      ++ set_stack
+      -- pthread_create(&tid at [SP + 128], &attr at [SP + 64], trampoline, launch_block)
+      ++ insns [
+        add_imm Reg.X0 Reg.Sp 128,
+        add_imm Reg.X1 Reg.Sp 64,
+        adr Reg.X2
+          (pos
+            (8
+              + size_of (call_import imports_off imp_pthread_create)
+              + size_of after_create
+              + size_of fail_early)),
+        mov_reg Reg.X3 Reg.X22
+      ]
+      ++ call_import imports_off imp_pthread_create
+      ++ after_create in
+    let body_after_block =
+      insns [ mov_reg Reg.X22 Reg.X0, movz Reg.X23 0 0, movz Reg.X24 0 0 ]
+      ++ load_u32_fixed Reg.X9 locals_size
+      ++ insn (cmp_imm Reg.X9 0)
+      ++ jump_if Cond.Eq (size_of alloc_tls_clean)
+      ++ alloc_tls_clean
+      ++ create_and_finish in
+    insns [
+      stp_pre Fp Lr Reg.Sp (negsuc 17),
+      stp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+      stp_off Reg.X21 Reg.X22 Reg.Sp (pos 4),
+      stp_off Reg.X23 Reg.X24 Reg.Sp (pos 6),
+      mov_reg Fp Reg.Sp,
+      mov_reg Reg.X19 Reg.X0,
+      mov_reg Reg.X20 Reg.X1,
+      mov_reg Reg.X21 Reg.X2,
+      movz Reg.X0 0 0,
+      movz Reg.X1 4096 0,
+      movz Reg.X2 3 0,
+      movz Reg.X3 0x1002 0,
+      movn Reg.X4 0 0,
+      movz Reg.X5 0 0
+    ]
+    ++ call_import imports_off imp_mmap
+    ++ insn (cmn_imm Reg.X0 1)
+    ++ jump_if Cond.Eq (size_of body_after_block)
+    ++ body_after_block
+    ++ fail_early
+    ++ trampoline
+
+-- ---- SystemCall adapters (Linux #[system_call = "name"] -> Darwin libSystem.B.dylib)
+
+-- Direct POSIX call: forward X0..X5 straight to libSystem import `slot`, convert -1 -> -errno.
+unfoldable pub direct_syscall : (imports_off slot : ℕ) → Code
+direct_syscall imports_off slot =
+    insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp ]
+    ++ call_import imports_off slot
+    ++ check_posix_error imports_off
+    ++ insns [ ldp_post Fp Lr Reg.Sp (pos 2), ret ]
+
+-- Helper: translate Linux AT_FDCWD (-100 = 0xFFFFFF9C as u32) in `r` to Darwin AT_FDCWD (-2).
+unfoldable pub fix_dirfd_reg : Reg → Code
+fix_dirfd_reg r =
+    let fix = insn (movn r 1 0) in
+    insn (uxt Bits32 r r)
+    ++ load_imm Reg.X9 0xFFFF_FF9C
+    ++ insn (cmp_reg r Reg.X9)
+    ++ jump_if Cond.Ne (size_of fix)
+    ++ fix
+
+unfoldable pub dirfd_syscall : (imports_off slot : ℕ) → Code
+dirfd_syscall imports_off slot =
+    insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp ]
+    ++ fix_dirfd_reg Reg.X0
+    ++ call_import imports_off slot
+    ++ check_posix_error imports_off
+    ++ insns [ ldp_post Fp Lr Reg.Sp (pos 2), ret ]
+
+unfoldable pub dirfd2_syscall : (imports_off slot : ℕ) → Code
+dirfd2_syscall imports_off slot =
+    insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp ]
+    ++ fix_dirfd_reg Reg.X0
+    ++ fix_dirfd_reg Reg.X2
+    ++ call_import imports_off slot
+    ++ check_posix_error imports_off
+    ++ insns [ ldp_post Fp Lr Reg.Sp (pos 2), ret ]
+
+unfoldable pub symlinkat_syscall : (imports_off : ℕ) → Code
+symlinkat_syscall imports_off =
+    insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp ]
+    ++ fix_dirfd_reg Reg.X1
+    ++ call_import imports_off imp_symlinkat
+    ++ check_posix_error imports_off
+    ++ insns [ ldp_post Fp Lr Reg.Sp (pos 2), ret ]
+
+-- unlinkat(dirfd: X0, path: X1, flags: X2): translates AT_FDCWD (-100 -> -2) & AT_REMOVEDIR (0x200 -> 0x80).
+unfoldable pub unlinkat_syscall : (imports_off : ℕ) → Code
+unlinkat_syscall imports_off =
+    let set_rmdir = insn (movz Reg.X2 0x80 0) in
+    insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp ]
+    ++ fix_dirfd_reg Reg.X0
+    ++ insns [ movz Reg.X9 0x200 0, and_reg Reg.X9 Reg.X2 Reg.X9, movz Reg.X2 0 0, cmp_imm Reg.X9 0 ]
+    ++ jump_if Cond.Eq (size_of set_rmdir)
+    ++ set_rmdir
+    ++ call_import imports_off imp_unlinkat
+    ++ check_posix_error imports_off
+    ++ insns [ ldp_post Fp Lr Reg.Sp (pos 2), ret ]
+
+-- Translate Darwin arm64 `struct stat` (144 bytes at X19) into Linux x86-64 `struct stat` (144 bytes at X20).
+unfoldable pub translate_stat_buf : Code
+translate_stat_buf =
+    insns [
+      -- Zero entire 144-byte Linux struct stat buffer first
+      str_uoff Bits64 Reg.Xzr Reg.X20 0,
+      str_uoff Bits64 Reg.Xzr Reg.X20 1,
+      str_uoff Bits64 Reg.Xzr Reg.X20 2,
+      str_uoff Bits64 Reg.Xzr Reg.X20 3,
+      str_uoff Bits64 Reg.Xzr Reg.X20 4,
+      str_uoff Bits64 Reg.Xzr Reg.X20 5,
+      str_uoff Bits64 Reg.Xzr Reg.X20 6,
+      str_uoff Bits64 Reg.Xzr Reg.X20 7,
+      str_uoff Bits64 Reg.Xzr Reg.X20 8,
+      str_uoff Bits64 Reg.Xzr Reg.X20 9,
+      str_uoff Bits64 Reg.Xzr Reg.X20 10,
+      str_uoff Bits64 Reg.Xzr Reg.X20 11,
+      str_uoff Bits64 Reg.Xzr Reg.X20 12,
+      str_uoff Bits64 Reg.Xzr Reg.X20 13,
+      str_uoff Bits64 Reg.Xzr Reg.X20 14,
+      str_uoff Bits64 Reg.Xzr Reg.X20 15,
+      str_uoff Bits64 Reg.Xzr Reg.X20 16,
+      str_uoff Bits64 Reg.Xzr Reg.X20 17,
+      -- st_dev: Darwin u32 @+0 -> Linux u64 @+0
+      ldr_uoff Bits32 Reg.X9 Reg.X19 0,
+      str_uoff Bits64 Reg.X9 Reg.X20 0,
+      -- st_ino: Darwin u64 @+8 -> Linux u64 @+8
+      ldr_uoff Bits64 Reg.X9 Reg.X19 1,
+      str_uoff Bits64 Reg.X9 Reg.X20 1,
+      -- st_nlink: Darwin u16 @+6 -> Linux u64 @+16
+      ldr_uoff Bits16 Reg.X9 Reg.X19 3,
+      str_uoff Bits64 Reg.X9 Reg.X20 2,
+      -- st_mode: Darwin u16 @+4 -> Linux u32 @+24
+      ldr_uoff Bits16 Reg.X9 Reg.X19 2,
+      str_uoff Bits32 Reg.X9 Reg.X20 6,
+      -- st_uid: Darwin u32 @+16 -> Linux u32 @+28
+      ldr_uoff Bits32 Reg.X9 Reg.X19 4,
+      str_uoff Bits32 Reg.X9 Reg.X20 7,
+      -- st_gid: Darwin u32 @+20 -> Linux u32 @+32
+      ldr_uoff Bits32 Reg.X9 Reg.X19 5,
+      str_uoff Bits32 Reg.X9 Reg.X20 8,
+      -- st_rdev: Darwin u32 @+24 -> Linux u64 @+40
+      ldr_uoff Bits32 Reg.X9 Reg.X19 6,
+      str_uoff Bits64 Reg.X9 Reg.X20 5,
+      -- st_size: Darwin i64 @+96 -> Linux u64 @+48
+      ldr_uoff Bits64 Reg.X9 Reg.X19 12,
+      str_uoff Bits64 Reg.X9 Reg.X20 6,
+      -- st_blksize: Darwin i32 @+112 -> Linux u64 @+56
+      ldr_uoff Bits32 Reg.X9 Reg.X19 28,
+      str_uoff Bits64 Reg.X9 Reg.X20 7,
+      -- st_blocks: Darwin i64 @+104 -> Linux u64 @+64
+      ldr_uoff Bits64 Reg.X9 Reg.X19 13,
+      str_uoff Bits64 Reg.X9 Reg.X20 8,
+      -- st_atime: Darwin tv_sec @+32, tv_nsec @+40 -> Linux @+72, @+80
+      ldr_uoff Bits64 Reg.X9 Reg.X19 4,
+      str_uoff Bits64 Reg.X9 Reg.X20 9,
+      ldr_uoff Bits64 Reg.X9 Reg.X19 5,
+      str_uoff Bits64 Reg.X9 Reg.X20 10,
+      -- st_mtime: Darwin tv_sec @+48, tv_nsec @+56 -> Linux @+88, @+96
+      ldr_uoff Bits64 Reg.X9 Reg.X19 6,
+      str_uoff Bits64 Reg.X9 Reg.X20 11,
+      ldr_uoff Bits64 Reg.X9 Reg.X19 7,
+      str_uoff Bits64 Reg.X9 Reg.X20 12,
+      -- st_ctime: Darwin tv_sec @+64, tv_nsec @+72 -> Linux @+104, @+112
+      ldr_uoff Bits64 Reg.X9 Reg.X19 8,
+      str_uoff Bits64 Reg.X9 Reg.X20 13,
+      ldr_uoff Bits64 Reg.X9 Reg.X19 9,
+      str_uoff Bits64 Reg.X9 Reg.X20 14
+    ]
+
+-- fstat(fd, status) / stat(path, status) / lstat(path, status)
+unfoldable pub stat_syscall : (imports_off slot : ℕ) → Code
+stat_syscall imports_off slot =
+    let on_ok = translate_stat_buf ++ insn (movz Reg.X0 0 0) in
+    let on_err = check_posix_error imports_off in
+    insns [
+      sub_imm Reg.Sp Reg.Sp 192,
+      stp_off Fp Lr Reg.Sp (pos 0),
+      stp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+      mov_reg Fp Reg.Sp,
+      mov_reg Reg.X20 Reg.X1,
+      add_imm Reg.X19 Reg.Sp 32,
+      mov_reg Reg.X1 Reg.X19
+    ]
+    ++ call_import imports_off slot
+    ++ insn (cmp_imm Reg.X0 0)
+    ++ jump_if Cond.Ne (size_of on_ok + jump_size)
+    ++ on_ok
+    ++ jump (size_of on_err)
+    ++ on_err
+    ++ insns [
+      ldp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+      ldp_off Fp Lr Reg.Sp (pos 0),
+      add_imm Reg.Sp Reg.Sp 192,
+      ret
+    ]
+
+-- newfstatat(dirfd: X0, path: X1, status: X2, linux_flags: X3)
+-- Supports AT_FDCWD (-100 -> -2), AT_SYMLINK_NOFOLLOW (0x100 -> 0x20), and AT_EMPTY_PATH (0x1000 -> fstat).
+unfoldable pub newfstatat_syscall : (imports_off : ℕ) → Code
+newfstatat_syscall imports_off =
+    let do_fstat = insn (mov_reg Reg.X1 Reg.X19) ++ call_import imports_off imp_fstat in
+    let set_nofollow = insn (movz Reg.X3 0x20 0) in
+    let do_fstatat =
+      fix_dirfd_reg Reg.X0
+      ++ insns [ movz Reg.X9 0x100 0, and_reg Reg.X9 Reg.X3 Reg.X9, movz Reg.X3 0 0, cmp_imm Reg.X9 0 ]
+      ++ jump_if Cond.Eq (size_of set_nofollow)
+      ++ set_nofollow
+      ++ insn (mov_reg Reg.X2 Reg.X19)
+      ++ call_import imports_off imp_fstatat in
+    let on_ok = translate_stat_buf ++ insn (movz Reg.X0 0 0) in
+    let on_err = check_posix_error imports_off in
+    insns [
+      sub_imm Reg.Sp Reg.Sp 192,
+      stp_off Fp Lr Reg.Sp (pos 0),
+      stp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+      mov_reg Fp Reg.Sp,
+      mov_reg Reg.X20 Reg.X2,
+      add_imm Reg.X19 Reg.Sp 32
+    ]
+    ++ load_imm Reg.X9 0x1000
+    ++ insns [ and_reg Reg.X9 Reg.X3 Reg.X9, cmp_imm Reg.X9 0 ]
+    ++ jump_if Cond.Eq (size_of do_fstat + jump_size)
+    ++ do_fstat
+    ++ jump (size_of do_fstatat)
+    ++ do_fstatat
+    ++ insn (cmp_imm Reg.X0 0)
+    ++ jump_if Cond.Ne (size_of on_ok + jump_size)
+    ++ on_ok
+    ++ jump (size_of on_err)
+    ++ on_err
+    ++ insns [
+      ldp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+      ldp_off Fp Lr Reg.Sp (pos 0),
+      add_imm Reg.Sp Reg.Sp 192,
+      ret
+    ]
+
+-- getdents64(fd: X0, buf: X1, size: X2) -> ___getdirentries64 + in-place dirent -> linux_dirent64 conversion.
+unfoldable pub getdents64_syscall : (imports_off : ℕ) → Code
+getdents64_syscall imports_off =
+    let copy_step =
+      insns [
+        ldr_uoff Bits8 Reg.X13 Reg.X14 0,
+        str_uoff Bits8 Reg.X13 Reg.X15 0,
+        add_imm Reg.X14 Reg.X14 1,
+        add_imm Reg.X15 Reg.X15 1,
+        sub_imm Reg.X12 Reg.X12 1
+      ] in
+    let copy_loop =
+      let chk = insn (cmp_imm Reg.X12 0) in
+      chk
+      ++ jump_if Cond.Eq (size_of copy_step + jump_size)
+      ++ copy_step
+      ++ jump_back (size_of chk + jump_if_size + size_of copy_step + jump_size) in
+    let rec_body =
+      insns [
+        ldr_uoff Bits16 Reg.X12 Reg.X9 9,    -- d_namlen @ +18
+        ldr_uoff Bits8 Reg.X13 Reg.X9 20,    -- d_type   @ +20
+        str_uoff Bits8 Reg.X13 Reg.X9 18,    -- Linux d_type @ +18
+        add_imm Reg.X14 Reg.X9 21,           -- src = p + 21
+        add_imm Reg.X15 Reg.X9 19,           -- dst = p + 19
+        add_imm Reg.X12 Reg.X12 1            -- count = d_namlen + 1 (includes NUL)
+      ]
+      ++ copy_loop
+      ++ insn (add_reg Reg.X9 Reg.X9 Reg.X11) in
+    let rec_check = insns [ ldr_uoff Bits16 Reg.X11 Reg.X9 8, cmp_imm Reg.X11 0 ] in
+    let rec_loop =
+      let chk = insn (cmp_reg Reg.X9 Reg.X10) in
+      chk
+      ++ jump_if Cond.Hs (size_of rec_check + jump_if_size + size_of rec_body + jump_size)
+      ++ rec_check
+      ++ jump_if Cond.Eq (size_of rec_body + jump_size)
+      ++ rec_body
+      ++ jump_back
+          (size_of chk + jump_if_size + size_of rec_check + jump_if_size + size_of rec_body + jump_size) in
+    let convert_all =
+      insns [ mov_reg Reg.X9 Reg.X19, add_reg Reg.X10 Reg.X19 Reg.X0 ] ++ rec_loop in
+    let on_le_zero = check_posix_error imports_off in
+    insns [
+      sub_imm Reg.Sp Reg.Sp 64,
+      stp_off Fp Lr Reg.Sp (pos 0),
+      stp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+      mov_reg Fp Reg.Sp,
+      mov_reg Reg.X19 Reg.X1,
+      str_uoff Bits64 Reg.Xzr Reg.Sp 4,
+      uxt Bits32 Reg.X2 Reg.X2,
+      add_imm Reg.X3 Reg.Sp 32
+    ]
+    ++ call_import imports_off imp_getdirentries64
+    ++ insn (cmp_imm Reg.X0 0)
+    ++ jump_if Cond.Le (size_of convert_all + jump_size)
+    ++ convert_all
+    ++ jump (size_of on_le_zero)
+    ++ on_le_zero
+    ++ insns [
+      ldp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+      ldp_off Fp Lr Reg.Sp (pos 0),
+      add_imm Reg.Sp Reg.Sp 64,
+      ret
+    ]
+
+-- sched_getaffinity(pid: X0, cpusetsize: X1, mask: X2) -> sysconf(_SC_NPROCESSORS_ONLN = 58) bitmask.
+unfoldable pub sched_affinity_syscall : (imports_off : ℕ) → Code
+sched_affinity_syscall imports_off =
+    let fallback_one = insn (movz Reg.X0 1 0) in
+    let full_step =
+      insns [
+        movz Reg.X12 0xFF 0,
+        str_uoff Bits8 Reg.X12 Reg.X10 0,
+        add_imm Reg.X10 Reg.X10 1,
+        sub_imm Reg.X9 Reg.X9 8,
+        sub_imm Reg.X11 Reg.X11 1
+      ] in
+    let full_loop =
+      let chk1 = insn (cmp_imm Reg.X9 8) in
+      let chk2 = insn (cmp_imm Reg.X11 0) in
+      chk1
+      ++ jump_if Cond.Lo (size_of chk2 + jump_if_size + size_of full_step + jump_size)
+      ++ chk2
+      ++ jump_if Cond.Eq (size_of full_step + jump_size)
+      ++ full_step
+      ++ jump_back (size_of chk1 + jump_if_size + size_of chk2 + jump_if_size + size_of full_step + jump_size) in
+    let partial_write =
+      insns [
+        movz Reg.X12 1 0,
+        lslv Reg.X12 Reg.X12 Reg.X9,
+        sub_imm Reg.X12 Reg.X12 1,
+        str_uoff Bits8 Reg.X12 Reg.X10 0,
+        add_imm Reg.X10 Reg.X10 1
+      ] in
+    let partial_chk2 = insn (cmp_imm Reg.X11 0) ++ jump_if Cond.Eq (size_of partial_write) ++ partial_write in
+    insns [
+      stp_pre Fp Lr Reg.Sp (negsuc 3),
+      stp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+      mov_reg Fp Reg.Sp,
+      mov_reg Reg.X19 Reg.X2,
+      uxt Bits32 Reg.X20 Reg.X1,
+      movz Reg.X0 58 0
+    ]
+    ++ call_import imports_off imp_sysconf
+    ++ insn (cmp_imm Reg.X0 0)
+    ++ jump_if Cond.Gt (size_of fallback_one)
+    ++ fallback_one
+    ++ insns [ mov_reg Reg.X9 Reg.X0, mov_reg Reg.X10 Reg.X19, mov_reg Reg.X11 Reg.X20 ]
+    ++ full_loop
+    ++ insn (cmp_imm Reg.X9 0)
+    ++ jump_if Cond.Eq (size_of partial_chk2)
+    ++ partial_chk2
+    ++ insns [
+      sub_reg Reg.X0 Reg.X10 Reg.X19,
+      ldp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+      ldp_post Fp Lr Reg.Sp (pos 4),
+      ret
+    ]
+
+-- report(text: X0, size: X1) -> write(2, text, size).
+unfoldable pub report_syscall : (imports_off : ℕ) → Code
+report_syscall imports_off =
+    insns [ mov_reg Reg.X2 Reg.X1, mov_reg Reg.X1 Reg.X0, movz Reg.X0 2 0 ]
+    ++ direct_syscall imports_off imp_write
+
+unfoldable pub exit_syscall : (imports_off : ℕ) → Code
+exit_syscall imports_off =
+    call_import imports_off imp_exit ++ insn (brk 0)
+
+-- Translate a single flag bit from Linux flags (X9) into Darwin flags (X10).
+unfoldable pub map_flag : (linux_bit darwin_bit : ℕ) → Code
+map_flag lbit dbit =
+    let set_d = load_imm Reg.X12 dbit ++ insn (orr_reg Reg.X10 Reg.X10 Reg.X12) in
+    load_imm Reg.X11 lbit
+    ++ insns [ and_reg Reg.X11 Reg.X9 Reg.X11, cmp_imm Reg.X11 0 ]
+    ++ jump_if Cond.Eq (size_of set_d)
+    ++ set_d
+
+-- openat(dirfd: X0, path: X1, linux_flags: X2, mode: X3)
+-- Note: on ARM64 Darwin, openat(int, const char*, int, ...) is variadic, so `mode` goes on the stack [SP+0]!
+unfoldable pub openat_syscall : (imports_off : ℕ) → Code
+openat_syscall imports_off =
+    let fix_at_fdcwd = insn (movn Reg.X0 1 0) in  -- -2 = AT_FDCWD on Darwin
+    insns [
+      sub_imm Reg.Sp Reg.Sp 32,          -- 32 bytes: [SP+0..15] for variadic arg, [SP+16..31] FP/LR
+      stp_off Fp Lr Reg.Sp (pos 2),
+      add_imm Fp Reg.Sp 16,
+      str_uoff Bits64 Reg.X3 Reg.Sp 0,   -- variadic `mode` passed at [SP+0] on Apple Silicon!
+      uxt Bits32 Reg.X0 Reg.X0
+    ]
+    ++ load_imm Reg.X9 0xFFFF_FF9C       -- (u32)(-100) = Linux AT_FDCWD
+    ++ insn (cmp_reg Reg.X0 Reg.X9)
+    ++ jump_if Cond.Ne (size_of fix_at_fdcwd)
+    ++ fix_at_fdcwd
+    ++ insns [ mov_reg Reg.X9 Reg.X2, movz Reg.X11 3 0, and_reg Reg.X10 Reg.X9 Reg.X11 ]  -- O_ACCMODE (0..2) identical
+    ++ map_flag 0x40 0x200               -- O_CREAT
+    ++ map_flag 0x80 0x800               -- O_EXCL
+    ++ map_flag 0x200 0x400              -- O_TRUNC
+    ++ map_flag 0x400 0x8                -- O_APPEND
+    ++ map_flag 0x800 0x4                -- O_NONBLOCK
+    ++ map_flag 0x1_0000 0x10_0000       -- O_DIRECTORY
+    ++ map_flag 0x8_0000 0x100_0000      -- O_CLOEXEC
+    ++ insn (mov_reg Reg.X2 Reg.X10)
+    ++ call_import imports_off imp_openat
+    ++ check_posix_error imports_off
+    ++ insns [ ldp_off Fp Lr Reg.Sp (pos 2), add_imm Reg.Sp Reg.Sp 32, ret ]
+
+-- open(path: X0, linux_flags: X1, mode: X2) -> openat(AT_FDCWD=-100, path, linux_flags, mode)
+unfoldable pub open_syscall : (imports_off : ℕ) → Code
+open_syscall imports_off =
+    insns [ mov_reg Reg.X3 Reg.X2, mov_reg Reg.X2 Reg.X1, mov_reg Reg.X1 Reg.X0 ]
+    ++ load_imm Reg.X0 0xFFFF_FF9C
+    ++ openat_syscall imports_off
+
+-- clock_gettime(clk_id: X0, tp: X1): Linux CLOCK_MONOTONIC(1) -> Darwin CLOCK_MONOTONIC(6).
+unfoldable pub clock_syscall : (imports_off : ℕ) → Code
+clock_syscall imports_off =
+    let set_mono = insn (movz Reg.X0 6 0) in
+    insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp, cmp_imm Reg.X0 1 ]
+    ++ jump_if Cond.Ne (size_of set_mono)
+    ++ set_mono
+    ++ call_import imports_off imp_clock_gettime
+    ++ check_posix_error imports_off
+    ++ insns [ ldp_post Fp Lr Reg.Sp (pos 2), ret ]
+
+-- getrandom(buf: X0, len: X1, flags: X2) -> getentropy(buf, min(len, 256))
+unfoldable pub getrandom_syscall : (imports_off : ℕ) → Code
+getrandom_syscall imports_off =
+    let clamp = insn (movz Reg.X1 256 0) in
+    let on_ok = insn (mov_reg Reg.X0 Reg.X19) in
+    let on_err = check_posix_error imports_off in
+    insns [
+      stp_pre Fp Lr Reg.Sp (negsuc 3),
+      stp_off Reg.X19 Reg.X20 Reg.Sp (pos 2),
+      mov_reg Fp Reg.Sp,
+      cmp_imm Reg.X1 256
+    ]
+    ++ jump_if Cond.Ls (size_of clamp)
+    ++ clamp
+    ++ insn (mov_reg Reg.X19 Reg.X1)
+    ++ call_import imports_off imp_getentropy
+    ++ insn (cmp_imm Reg.X0 0)
+    ++ jump_if Cond.Ne (size_of on_ok + jump_size)
+    ++ on_ok
+    ++ jump (size_of on_err)
+    ++ on_err
+    ++ insns [ ldp_off Reg.X19 Reg.X20 Reg.Sp (pos 2), ldp_post Fp Lr Reg.Sp (pos 4), ret ]
+
+-- pipe2(fds: X0, flags: X1) -> pipe(fds)
+unfoldable pub pipe2_syscall : (imports_off : ℕ) → Code
+pipe2_syscall imports_off = direct_syscall imports_off imp_pipe
+
+-- getcwd(buf: X0, size: X1) -> returns strlen(buf) + 1 on success, -errno on NULL
+unfoldable pub getcwd_syscall : (imports_off : ℕ) → Code
+getcwd_syscall imports_off =
+    let scan_step = insns [ add_imm Reg.X9 Reg.X9 1 ] in
+    let scan_loop =
+      let load_chk = insns [ ldr_uoff Bits8 Reg.X10 Reg.X9 0, cmp_imm Reg.X10 0 ] in
+      load_chk
+      ++ jump_if Cond.Eq (size_of scan_step + jump_size)
+      ++ scan_step
+      ++ jump_back (size_of load_chk + jump_if_size + size_of scan_step + jump_size) in
+    let on_ok =
+      insns [ mov_reg Reg.X9 Reg.X0 ]
+      ++ scan_loop
+      ++ insns [ sub_reg Reg.X0 Reg.X9 Reg.X0, add_imm Reg.X0 Reg.X0 1 ] in
+    let on_null =
+      insn (movn Reg.X0 0 0) ++ check_posix_error imports_off in
+    insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp ]
+    ++ call_import imports_off imp_getcwd
+    ++ insn (cmp_imm Reg.X0 0)
+    ++ jump_if Cond.Eq (size_of on_ok + jump_size)
+    ++ on_ok
+    ++ jump (size_of on_null)
+    ++ on_null
+    ++ insns [ ldp_post Fp Lr Reg.Sp (pos 2), ret ]
+
+-- Unsupported Linux-only syscall: returns -38 (-ENOSYS).
+abbrev pub enosys_syscall : Code
+enosys_syscall = insns [ movn Reg.X0 37 0, ret ]
+
+unfoldable pub syscall_code : (imports_off id : ℕ) → Code
+syscall_code imports_off id = elim (lookup_syscall id) [
+  | CallKind.direct slot ↦ direct_syscall imports_off slot
+  | CallKind.dirfd_call slot ↦ dirfd_syscall imports_off slot
+  | CallKind.dirfd2_call slot ↦ dirfd2_syscall imports_off slot
+  | CallKind.symlinkat_call ↦ symlinkat_syscall imports_off
+  | CallKind.unlinkat_call ↦ unlinkat_syscall imports_off
+  | CallKind.exit_call ↦ exit_syscall imports_off
+  | CallKind.open_call ↦ open_syscall imports_off
+  | CallKind.openat_call ↦ openat_syscall imports_off
+  | CallKind.stat_call slot ↦ stat_syscall imports_off slot
+  | CallKind.newfstatat_call ↦ newfstatat_syscall imports_off
+  | CallKind.getdents64_call ↦ getdents64_syscall imports_off
+  | CallKind.sched_affinity_call ↦ sched_affinity_syscall imports_off
+  | CallKind.report_call ↦ report_syscall imports_off
+  | CallKind.clock_call ↦ clock_syscall imports_off
+  | CallKind.getrandom_call ↦ getrandom_syscall imports_off
+  | CallKind.pipe2_call ↦ pipe2_syscall imports_off
+  | CallKind.getcwd_call ↦ getcwd_syscall imports_off
+  | CallKind.enosys_call ↦ enosys_syscall
+]
+
+-- ---- LC_MAIN Entrypoint (`Start`)
+-- Called by dyld with X0=argc, X1=argv, X2=envp, X3=apple.
+-- 1. Computes BaseReg (X27) = PC - start_offset.
+-- 2. Relocates all static pointers in [PointersStart .. PointersEnd).
+-- 3. Copies argv & envp into an mmap'd buffer and records the 6 bounds pointers in static_item 2001.
+-- 4. Sets TlsReg=0, LimitReg=SP - 7 MiB, Fp=0.
+-- 5. Calls `main`, then calls libSystem `_exit(X0)`.
+unfoldable pub start_code :
+    (imports_off start_off main_off ptrs_start ptrs_end bounds_off : ℕ) → Code
+start_code imports_off start_off main_off ptrs_start ptrs_end bounds_off =
+    -- Pointer relocation loop
+    let reloc_step =
+      insns [
+        ldr_uoff Bits64 Reg.X11 Reg.X9 0,
+        ldr_uoff Bits64 Reg.X12 Reg.X9 2,
+        add_reg Reg.X11 Reg.X11 BaseReg,
+        add_reg Reg.X12 Reg.X12 BaseReg,
+        str_uoff Bits64 Reg.X12 Reg.X11 0,
+        add_imm Reg.X9 Reg.X9 24
+      ] in
+    let reloc_loop =
+      let test = insn (cmp_reg Reg.X9 Reg.X10) in
+      test
+      ++ jump_if Cond.Eq (size_of reloc_step + jump_size)
+      ++ reloc_step
+      ++ jump_back (size_of test + jump_if_size + size_of reloc_step + jump_size) in
+
+    -- Count pass over a null-terminated char** list in X9:
+    -- adds (count + 1) * 8 to X21 (pointer bytes), and total strlen+1 bytes to X22 (string bytes).
+    let count_list =
+      let byte_step = insns [ add_imm Reg.X10 Reg.X10 1, add_imm Reg.X22 Reg.X22 1 ] in
+      let byte_loop =
+        let chk = insns [ ldr_uoff Bits8 Reg.X11 Reg.X10 0, cmp_imm Reg.X11 0 ] in
+        chk
+        ++ jump_if Cond.Eq (size_of byte_step + jump_size)
+        ++ byte_step
+        ++ jump_back (size_of chk + jump_if_size + size_of byte_step + jump_size) in
+      let str_step =
+        byte_loop
+        ++ insns [ add_imm Reg.X22 Reg.X22 1, add_imm Reg.X9 Reg.X9 8, add_imm Reg.X21 Reg.X21 8 ] in
+      let str_loop =
+        let chk = insns [ ldr_uoff Bits64 Reg.X10 Reg.X9 0, cmp_imm Reg.X10 0 ] in
+        chk
+        ++ jump_if Cond.Eq (size_of str_step + jump_size)
+        ++ str_step
+        ++ jump_back (size_of chk + jump_if_size + size_of str_step + jump_size) in
+      let do_list = str_loop ++ insn (add_imm Reg.X21 Reg.X21 8) in
+      let empty_list = insn (add_imm Reg.X21 Reg.X21 8) in
+      insn (cmp_imm Reg.X9 0)
+      ++ jump_if Cond.Eq (size_of do_list + jump_size)
+      ++ do_list
+      ++ jump (size_of empty_list)
+      ++ empty_list in
+
+    -- Copy pass over a null-terminated char** list in X9:
+    -- writes copied string pointers to [X23], advances X23 by 8; copies strings to [X24], advances X24;
+    -- terminates pointer list with 0 and advances X23 by 8.
+    let copy_list =
+      let byte_step =
+        insns [
+          str_uoff Bits8 Reg.X11 Reg.X24 0,
+          add_imm Reg.X10 Reg.X10 1,
+          add_imm Reg.X24 Reg.X24 1
+        ] in
+      let byte_loop =
+        let chk = insns [ ldr_uoff Bits8 Reg.X11 Reg.X10 0, cmp_imm Reg.X11 0 ] in
+        chk
+        ++ jump_if Cond.Eq (size_of byte_step + jump_size)
+        ++ byte_step
+        ++ jump_back (size_of chk + jump_if_size + size_of byte_step + jump_size) in
+      let str_step =
+        insns [ str_uoff Bits64 Reg.X24 Reg.X23 0, add_imm Reg.X23 Reg.X23 8 ]
+        ++ byte_loop
+        ++ insns [
+          str_uoff Bits8 Reg.Xzr Reg.X24 0,
+          add_imm Reg.X24 Reg.X24 1,
+          add_imm Reg.X9 Reg.X9 8
+        ] in
+      let str_loop =
+        let chk = insns [ ldr_uoff Bits64 Reg.X10 Reg.X9 0, cmp_imm Reg.X10 0 ] in
+        chk
+        ++ jump_if Cond.Eq (size_of str_step + jump_size)
+        ++ str_step
+        ++ jump_back (size_of chk + jump_if_size + size_of str_step + jump_size) in
+      let do_list = str_loop ++ insns [ str_uoff Bits64 Reg.Xzr Reg.X23 0, add_imm Reg.X23 Reg.X23 8 ] in
+      let empty_list = insns [ str_uoff Bits64 Reg.Xzr Reg.X23 0, add_imm Reg.X23 Reg.X23 8 ] in
+      insn (cmp_imm Reg.X9 0)
+      ++ jump_if Cond.Eq (size_of do_list + jump_size)
+      ++ do_list
+      ++ jump (size_of empty_list)
+      ++ empty_list in
+
+    -- Entry sequence: VERY FIRST instruction is `adr BaseReg, #0` so BaseReg = VA of Start!
+    insn (adr BaseReg (pos 0))
+    ++ load_u32_fixed Reg.X9 start_off
+    ++ insns [
+      sub_reg BaseReg BaseReg Reg.X9,
+      mov_reg Reg.X19 Reg.X1,        -- argv
+      mov_reg Reg.X20 Reg.X2         -- envp
+    ]
+    -- 1. Relocate static pointers
+    ++ image_ptr Reg.X9 ptrs_start
+    ++ image_ptr Reg.X10 ptrs_end
+    ++ reloc_loop
+    -- 2. Copy argv & envp into mmap'd buffer and fill static_item 2001 (6 words = 48 bytes)
+    ++ insns [ movz Reg.X21 0 0, movz Reg.X22 0 0, mov_reg Reg.X9 Reg.X19 ]
+    ++ count_list
+    ++ insn (mov_reg Reg.X9 Reg.X20)
+    ++ count_list
+    ++ insns [
+      add_reg Reg.X1 Reg.X21 Reg.X22, -- total size
+      add_imm Reg.X1 Reg.X1 16,
+      movz Reg.X0 0 0,
+      movz Reg.X2 3 0,
+      movz Reg.X3 0x1002 0,
+      movn Reg.X4 0 0,
+      movz Reg.X5 0 0
+    ]
+    ++ call_import imports_off imp_mmap
+    ++ insn (cmn_imm Reg.X0 1)
+    ++ jump_if Cond.Ne 4
+    ++ insn (brk 2)
+    -- Record the 6 bounds into static_item 2001 (at X15 = BaseReg + bounds_off):
+    --   [0] args_str_start, [8] env_str_start, [16] env_str_end,
+    --   [24] argv_ptrs_start, [32] envp_ptrs_start, [40] envp_ptrs_end
+    ++ insns [
+      mov_reg Reg.X23 Reg.X0,         -- ptr cursor
+      add_reg Reg.X24 Reg.X0 Reg.X21  -- str cursor
+    ]
+    ++ image_ptr Reg.X14 bounds_off
+    ++ insns [
+      str_uoff Bits64 Reg.X24 Reg.X14 0, -- args_str_start
+      str_uoff Bits64 Reg.X23 Reg.X14 3, -- argv_ptrs_start
+      mov_reg Reg.X9 Reg.X19
+    ]
+    ++ copy_list
+    ++ insns [
+      str_uoff Bits64 Reg.X24 Reg.X14 1, -- env_str_start
+      str_uoff Bits64 Reg.X23 Reg.X14 4, -- envp_ptrs_start
+      mov_reg Reg.X9 Reg.X20
+    ]
+    ++ copy_list
+    ++ insns [
+      str_uoff Bits64 Reg.X24 Reg.X14 2, -- env_str_end
+      str_uoff Bits64 Reg.X23 Reg.X14 5  -- envp_ptrs_end
+    ]
+    -- 3. Initialize Rattle runtime registers and call main
+    ++ insns [ movz TlsReg 0 0, movz Fp 0 0 ]
+    ++ sub_const LimitReg Reg.Sp 0x70_0000
+    ++ image_ptr Reg.X16 main_off
+    ++ insn (blr Reg.X16)
+    -- 4. Exit with main's return value in X0
+    ++ call_import imports_off imp_exit
+    ++ insn (brk 0)
+
+-- ---- On-demand runtime definitions lookup (supports all 305 Rattle syscalls automatically)
+
+abbrev pub core_runtime_items : List Item
+core_runtime_items = [
+  routine_item Start,
+  routine_item Panic,
+  routine_item Overflow,
+  routine_item MapPages,
+  routine_item UnmapPages,
+  routine_item RemapPages,
+  routine_item Wait,
+  routine_item Wake,
+  routine_item Spawn,
+  routine_item Settings,
+  routine_item IgnoreAction,
+  static_item 2001
+]
+
+unfoldable pub runtime_definition_for :
+    Sizes → Places → (main : Symbol) → Symbol → Option Definition
+runtime_definition_for sizes places main symbol =
+    let imports_off = imports_start sizes in
+    let start_off = place_or_zero places (routine_item Start) in
+    let main_off : ℕ = elim main [ Symbol.Function n ↦ n | _ ↦ 0 ] in
+    let ptrs_start = marker_offset sizes PointersStart in
+    let ptrs_end = marker_offset sizes PointersEnd in
+    let bounds_off = place_or_zero places (static_item 2001) in
+    let locals_start = marker_offset sizes LocalsStart in
+    let locals_size = end_of_image sizes - locals_start in
+    elim symbol [
+      | Symbol.Runtime Start ↦
+          some (as_code_def (Symbol.Runtime Start)
+            (start_code imports_off start_off main_off ptrs_start ptrs_end bounds_off))
+      | Symbol.Runtime Panic ↦ some (as_code_def (Symbol.Runtime Panic) trap_code)
+      | Symbol.Runtime Overflow ↦ some (as_code_def (Symbol.Runtime Overflow) trap_code)
+      | Symbol.Runtime MapPages ↦
+          some (as_code_def (Symbol.Runtime MapPages) (map_pages_code imports_off))
+      | Symbol.Runtime UnmapPages ↦
+          some (as_code_def (Symbol.Runtime UnmapPages) (unmap_pages_code imports_off))
+      | Symbol.Runtime RemapPages ↦
+          some (as_code_def (Symbol.Runtime RemapPages) (remap_pages_code imports_off))
+      | Symbol.Runtime Wait ↦ some (as_code_def (Symbol.Runtime Wait) (wait_code imports_off))
+      | Symbol.Runtime Wake ↦ some (as_code_def (Symbol.Runtime Wake) (wake_code imports_off))
+      | Symbol.Runtime Spawn ↦
+          some (as_code_def (Symbol.Runtime Spawn)
+            (spawn_code imports_off locals_start locals_size))
+      | Symbol.Runtime Settings ↦ some (as_zeroed_def (Symbol.Runtime Settings) (112 + table_space) 8)
+      | Symbol.Runtime IgnoreAction ↦ some (as_zeroed_def (Symbol.Runtime IgnoreAction) 32 8)
+      | Symbol.Runtime (SystemCall id) ↦
+          some (as_code_def (Symbol.Runtime (SystemCall id)) (syscall_code imports_off id))
+      | Symbol.Static id ↦
+          elim (eqb id 2001) [
+            | true ↦ some (as_zeroed_def bounds_symbol 48 8)
+            | false ↦ none
+          ]
+      | _ ↦ none
+    ]

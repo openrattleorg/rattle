@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Pure-AnTT 64-bit ARM64 Mach-O executable format emitter for Apple Silicon macOS.
+-- Emits:
+--   1. Page 0 (16 KiB): mach_header_64 + load commands (__PAGEZERO, __TEXT, __DATA, __LINKEDIT,
+--      LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE, LC_SYMTAB, LC_DYSYMTAB,
+--      LC_LOAD_DYLINKER, LC_BUILD_VERSION, LC_MAIN, LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib)
+--   2. Imports page (16 KiB): __DATA __got slots encoded as DYLD_CHAINED_PTR_64_BIND entries
+--   3. __LINKEDIT blob: chained fixups header/starts/imports/symbols + empty exports trie + strtab
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.link.types use Bss, Text
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Text use codes
+from RattleLemmas.Widths use w16, w32, w64
+from RattleMacOS.Darwin use import_count, symbol_offsets, symbol_table_bytes
+from RattleMacOS.Directory use end_of_image, imports_start, in_pages, page_size, start_of
+from RattleMini.Linker.Directory use Sizes
+from native.Bool use eqb
+from native.List use length, replicate
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub image_base : ℕ
+image_base = 0x1_0000_0000
+
+-- Pad byte list with zeros to a multiple of `align`.
+abbrev pub pad_to : (align : ℕ) → List ℕ → List ℕ
+pad_to align bs =
+    let rem = length bs % align in
+    elim (eqb rem 0) [ true ↦ bs | false ↦ bs ++ replicate (align - rem) 0 ]
+
+-- Fixed-width 16-byte NUL-padded ASCII name (for segname / sectname).
+abbrev pub name16 : String → List ℕ
+name16 s =
+    let bs = codes s in
+    bs ++ replicate (16 - length bs) 0
+
+-- ---- Chained Fixups (__LINKEDIT)
+
+-- DYLD_CHAINED_IMPORT (32-bit): lib_ordinal:8 (1 = libSystem.B.dylib) | weak:1 (0) | name_offset:23
+abbrev pub chained_import : (name_offset : ℕ) → ℕ
+chained_import name_offset = 1 + (name_offset % 0x80_0000) * 512
+
+-- DYLD_CHAINED_PTR_64_BIND (64-bit): ordinal:24 | addend:8 (0) | reserved:19 (0) | next:12 | bind:1 (1)
+abbrev pub chained_bind64 : (ordinal next_stride4 : ℕ) → ℕ
+chained_bind64 ordinal next_stride4 =
+    (ordinal % 0x100_0000) + (next_stride4 % 4096) * 2 ^ 51 + 2 ^ 63
+
+unfoldable pub bind_slots_from : (idx remaining : ℕ) → List ℕ
+bind_slots_from _ zero = []
+bind_slots_from idx (suc zero) = to_le_bytes w64 (chained_bind64 idx 0)
+bind_slots_from idx (suc (suc k)) =
+    to_le_bytes w64 (chained_bind64 idx 2) ++ bind_slots_from (suc idx) (suc k)
+
+-- The 16 KiB __DATA __got page containing all bound libSystem.B.dylib pointers.
+unfoldable pub imports_page : List ℕ
+imports_page =
+    let used = bind_slots_from 0 import_count in
+    used ++ replicate (page_size - length used) 0
+
+-- Build the LC_DYLD_CHAINED_FIXUPS payload (aligned to 8 bytes).
+unfoldable pub fixups_bytes : (data_seg_offset : ℕ) → List ℕ
+fixups_bytes data_seg_offset =
+    -- dyld_chained_starts_in_segment (24 bytes):
+    --   size=24, page_size=16384, pointer_format=6 (DYLD_CHAINED_PTR_64_OFFSET),
+    --   segment_offset=data_seg_offset, max_valid_pointer=0, page_count=1, page_start[0]=0
+    let starts_in_seg =
+      to_le_bytes w32 24
+      ++ flat_map (to_le_bytes w16) [ page_size, 6 ]
+      ++ to_le_bytes w64 data_seg_offset
+      ++ to_le_bytes w32 0
+      ++ flat_map (to_le_bytes w16) [ 1, 0 ] in
+    -- dyld_chained_starts_in_image (20 bytes):
+    --   seg_count = 4 (__PAGEZERO=0, __TEXT=1, __DATA=2, __LINKEDIT=3)
+    --   seg_info_offset = [0, 0, 20, 0]
+    let starts_in_img = flat_map (to_le_bytes w32) [ 4, 0, 0, 20, 0 ] ++ starts_in_seg in
+    let starts_offset : ℕ = 32 in
+    let imports_offset = starts_offset + length starts_in_img in
+    let imports_table = flat_map (λ off. to_le_bytes w32 (chained_import off)) symbol_offsets in
+    let symbols_offset = imports_offset + length imports_table in
+    -- dyld_chained_fixups_header (28 bytes) + 4 pad bytes = 32 bytes
+    let header =
+      flat_map (to_le_bytes w32)
+        [ 0, starts_offset, imports_offset, symbols_offset, import_count, 1, 0, 0 ] in
+    pad_to 8 (header ++ starts_in_img ++ imports_table ++ symbol_table_bytes)
+
+abbrev pub exports_bytes : List ℕ
+exports_bytes = replicate 8 0
+
+abbrev pub strtab_bytes : List ℕ
+strtab_bytes = replicate 8 0
+
+unfoldable pub linkedit_bytes : Sizes → List ℕ
+linkedit_bytes sizes =
+    pad_to 8 (fixups_bytes (imports_start sizes) ++ exports_bytes ++ strtab_bytes)
+
+-- ---- Load commands
+
+abbrev pub sect64 : (sect seg : String) (addr size offset align flags : ℕ) → List ℕ
+sect64 sect seg addr size offset align flags =
+    name16 sect
+    ++ name16 seg
+    ++ flat_map (to_le_bytes w64) [ addr, size ]
+    ++ flat_map (to_le_bytes w32) [ offset, align, 0, 0, flags, 0, 0, 0 ]
+
+abbrev pub lc_segment64 :
+    (name : String) (vmaddr vmsize fileoff filesize maxprot initprot nsects : ℕ) → List ℕ → List ℕ
+lc_segment64 name vmaddr vmsize fileoff filesize maxprot initprot nsects sects =
+    flat_map (to_le_bytes w32) [ 0x19, 72 + length sects ]
+    ++ name16 name
+    ++ flat_map (to_le_bytes w64) [ vmaddr, vmsize, fileoff, filesize ]
+    ++ flat_map (to_le_bytes w32) [ maxprot, initprot, nsects, 0 ]
+    ++ sects
+
+abbrev pub lc_dylinker : String → List ℕ
+lc_dylinker path =
+    let str = codes path ++ [ 0 ] in
+    let raw_size = 12 + length str in
+    let rem = raw_size % 8 in
+    let pad : ℕ = elim (eqb rem 0) [ true ↦ 0 | false ↦ 8 - rem ] in
+    flat_map (to_le_bytes w32) [ 0xE, raw_size + pad, 12 ] ++ str ++ replicate pad 0
+
+abbrev pub lc_load_dylib : String → List ℕ
+lc_load_dylib path =
+    let body = pad_to 8 (codes path ++ [ 0 ]) in
+    flat_map (to_le_bytes w32) [ 0xC, 24 + length body, 24, 2, 0x054F_0000, 0x0001_0000 ] ++ body
+
+abbrev pub lc_linkedit_data : (cmd dataoff datasize : ℕ) → List ℕ
+lc_linkedit_data cmd dataoff datasize = flat_map (to_le_bytes w32) [ cmd, 16, dataoff, datasize ]
+
+abbrev pub lc_symtab : (symoff stroff strsize : ℕ) → List ℕ
+lc_symtab symoff stroff strsize = flat_map (to_le_bytes w32) [ 0x2, 24, symoff, 0, stroff, strsize ]
+
+abbrev pub lc_dysymtab : List ℕ
+lc_dysymtab = flat_map (to_le_bytes w32) (0xB ∷ 80 ∷ replicate 18 0)
+
+abbrev pub lc_build_version : List ℕ
+lc_build_version =
+    -- platform=1 (MACOS), minos=15.0.0, sdk=15.0.0, ntools=0
+    flat_map (to_le_bytes w32) [ 0x32, 24, 1, 0x000F_0000, 0x000F_0000, 0 ]
+
+abbrev pub lc_main : (entryoff stacksize : ℕ) → List ℕ
+lc_main entryoff stacksize =
+    flat_map (to_le_bytes w32) [ 0x8000_0028, 24 ] ++ flat_map (to_le_bytes w64) [ entryoff, stacksize ]
+
+-- Page 0 (16 KiB): Mach-O 64-bit header + 12 load commands + zero padding.
+unfoldable pub header_page : Sizes → (entry_offset : ℕ) → List ℕ
+header_page sizes entry =
+    let text_start = start_of sizes Text in
+    let data_seg_off = imports_start sizes in
+    let text_size = data_seg_off - text_start in
+    let bss_start = start_of sizes Bss in
+    let img_end = end_of_image sizes in
+    let fixups = fixups_bytes data_seg_off in
+    let fixups_off = bss_start in
+    let exports_off = fixups_off + length fixups in
+    let str_off = exports_off + length exports_bytes in
+    let linkedit_size = length (linkedit_bytes sizes) in
+    let linkedit_vmsize = in_pages linkedit_size in
+    let text_sect =
+      sect64 "__text" "__TEXT" (image_base + text_start) text_size text_start 2 0x8000_0400 in
+    let got_sect =
+      sect64 "__got" "__DATA" (image_base + data_seg_off) (8 * import_count) data_seg_off 3 0x6 in
+    let lcs : List (List ℕ) = [
+      lc_segment64 "__PAGEZERO" 0 image_base 0 0 0 0 0 [],
+      lc_segment64 "__TEXT" image_base data_seg_off 0 data_seg_off 5 5 1 text_sect,
+      lc_segment64 "__DATA" (image_base + data_seg_off) (img_end - data_seg_off) data_seg_off
+        (bss_start - data_seg_off) 3 3 1 got_sect,
+      lc_segment64 "__LINKEDIT" (image_base + img_end) linkedit_vmsize bss_start linkedit_size 1 1
+        0 [],
+      lc_linkedit_data 0x8000_0034 fixups_off (length fixups),
+      lc_linkedit_data 0x8000_0033 exports_off (length exports_bytes),
+      lc_symtab str_off str_off (length strtab_bytes),
+      lc_dysymtab,
+      lc_dylinker "/usr/lib/dyld",
+      lc_build_version,
+      lc_main entry 0,
+      lc_load_dylib "/usr/lib/libSystem.B.dylib"
+    ] in
+    let lc_all = flat_map (λ x. x) lcs in
+    -- mach_header_64: MH_MAGIC_64, CPU_TYPE_ARM64, subtype=0, MH_EXECUTE=2, ncmds, sizeofcmds,
+    -- flags = MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE (0x0020_0085), reserved=0
+    let mach_hdr =
+      flat_map (to_le_bytes w32)
+        [ 0xFEED_FACF, 0x0100_000C, 0, 2, length lcs, length lc_all, 0x0020_0085, 0 ] in
+    let raw = mach_hdr ++ lc_all in
+    raw ++ replicate (page_size - length raw) 0

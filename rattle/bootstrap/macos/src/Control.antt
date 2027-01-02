@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- ARM64 MIR function body compiler (control flow, intrinsics, system calls, atomics, floats).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64, LockedOp
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use context_of
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use all, bind, is_some, only_if, traverse, ◌>>=◌
+from RattleLanguage.Syntax use
+    Arms, Body, Function, FunctionId, FunctionRef, Intrinsic, Operand, Rvalue, Statement, Ty, abort,
+    arm, assign, atomic_load, atomic_store, block, call, compare_exchange, constant, exit, fence,
+    fetch, intrinsic, label, loop, map_pages, otherwise, remap_pages, return, skip, spawn, swap,
+    switch, system_call, unmap_pages, unreachable, wait, wake, with_storage, with_witness, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Callee
+from RattleMacOS.Atomics use exchange_code, fence_code, fetch_code, load_code, update_code
+from RattleMacOS.Calls use
+    Passed, a_number, as_word, function_call, go_to, keep_result, or_invalid, prologue,
+    return_code, routine_call, stub
+from RattleMacOS.Code use
+    Code, given, invalid, is_valid, jump, jump_back, jump_size, nothing, size_of, ◌++◌
+from RattleMacOS.Commands use command_code, jump_over
+from RattleMacOS.Floats use float_code
+from RattleMacOS.Words use jump_if_zero
+from RattleMini.Control use
+    bits_of, is_one_of, plan_for, routine_named, storage_at, trap_for
+from RattleMini.Frames use Home, Plan
+from RattleMini.Item use Places, routine_item
+from RattleMini.Numbers use Number
+from RattleMini.Objects use alignment, size
+use RattleMini.Operands
+use RattleMini.Simple
+from RattleMini.Words use Word, below, store
+from native.Bool use leb, ltb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+from std.Option use Option, none, some
+
+mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) where
+  unfoldable pub branch : (test : Word) (if_nonzero if_zero : Code) → Code
+  branch test first second =
+      let skips = first ++ jump_over (size_of second) in
+      jump_if_zero places test 0 (size_of skips) ++ skips ++ second
+
+  abbrev pub before : (second : Code) (position : ℕ) → ℕ
+  before second position = position + size_of second + size_of (jump_over (size_of second))
+
+  unfoldable pub in_words : Runtime → List Operand → (more : List Passed) → Home → Option Code
+  in_words routine operands more home =
+      bind (traverse (as_word context plan) operands)
+        λ passed. some (routine_call context plan places routine (append passed more) home)
+
+  abbrev pub intrinsic_code : Intrinsic → List Operand → Home → (top : ℕ) → Option Code
+  intrinsic_code map_pages [ a ] home _ = in_words Runtime.MapPages [ a ] [] home
+  intrinsic_code unmap_pages [ a, b ] home _ = in_words Runtime.UnmapPages [ a, b ] [] home
+  intrinsic_code remap_pages [ a, b, c ] home _ = in_words Runtime.RemapPages [ a, b, c ] [] home
+  intrinsic_code spawn [ a, b, c ] home _ = in_words Runtime.Spawn [ a, b, c ] [] home
+  intrinsic_code wait [ a, b ] home _ =
+      in_words Runtime.Wait [ a, b ] [ a_number 0, a_number 0 ] home
+  intrinsic_code wait [ a, b, c ] home _ =
+      in_words Runtime.Wait [ a, b, constant Ty.bool 1, c ] [] home
+  intrinsic_code wake [ a ] home _ = in_words Runtime.Wake [ a ] [ a_number (2 ^ 32 - 1) ] home
+  intrinsic_code wake [ a, b ] home _ = in_words Runtime.Wake [ a, b ] [] home
+  intrinsic_code (system_call name) operands home _ =
+      in_words (routine_named name) (take 6 operands) [] home
+  intrinsic_code (atomic_load _ ty) [ a ] home _ = load_code context plan ty home a
+  intrinsic_code (atomic_store _ ty) [ a, b ] home _ =
+      update_code context plan ty home LockedOp.Swap a b
+  intrinsic_code (swap _ ty) [ a, b ] home _ = update_code context plan ty home LockedOp.Swap a b
+  intrinsic_code (compare_exchange _ ty) [ a, b, c ] home _ =
+      exchange_code context plan ty home a b c
+  intrinsic_code (fetch op _ ty) [ a, b ] home _ = fetch_code context plan ty home op a b
+  intrinsic_code fence [] home _ = some (fence_code ++ keep_result home)
+  intrinsic_code _ _ _ _ = none
+
+  abbrev pub special : Rvalue → Home → (top : ℕ) → Option Code
+  special (intrinsic name operands) home top = intrinsic_code name operands home top
+  special rvalue home _ = float_code context plan rvalue home
+
+  unfoldable pub simply : Statement → (otherwise_try : Unit {0} → Option Code) → Code
+  simply statement other = elim (Simple.simple context plan places statement) [
+    | some command ↦ command_code places command
+    | none ↦ or_invalid (other tt)
+  ]
+
+  unfoldable pub call_statement : (to : ℕ) → FunctionRef → List Operand → (top : ℕ) → Option Code
+  call_statement to name arguments top = do
+    home ← plan.home to
+    target ← Operands.callee_code context plan places name
+    function_call context plan places target arguments home top
+
+  unfoldable pub begin_storage : (pointer : ℕ) → Ty → (top : ℕ) → Option (Code × ℕ)
+  begin_storage pointer ty top = do
+    home ← plan.home pointer
+    own ← concrete context ty
+    bytes ← size context.declarations own
+    align ← alignment context.declarations own
+    let at = storage_at context top bytes align
+    only_if (leb at.0 plan.limit && ltb 0 align)
+        (command_code places (store Bits64 (below home.depth) at.1), at.0)
+
+  unfoldable mutual
+    pub run_statement : Statement → (top : ℕ) (exits : List ℕ) (position : ℕ) → Code
+    run_statement (assign to rvalue) top _ _ =
+        simply (assign to rvalue) λ _. bind (plan.home to) λ home. special rvalue home top
+    run_statement (call to name arguments) top _ _ =
+        or_invalid (call_statement to name arguments top)
+    run_statement (with_storage pointer ty body) top exits position =
+        elim (begin_storage pointer ty top) [
+          | some it ↦ it.0 ++ run_body body it.1 exits position
+          | none ↦ invalid
+        ]
+    run_statement (with_witness _ _ _ _ _) _ _ _ = go_to places (routine_item Runtime.Overflow)
+    run_statement (Statement.cond condition on_true on_false) top exits position =
+        elim (Operands.read context plan places condition) [
+          | some test ↦
+              let later = run_body on_false top exits position in
+              branch test.low (run_body on_true top exits (before later position)) later
+          | none ↦ invalid
+        ]
+    run_statement (switch a arms) top exits position = elim (bits_of places context plan result a) [
+      | some bits ↦ run_arms arms bits.0 bits.1 top exits position
+      | none ↦ invalid
+    ]
+    run_statement (block body) top exits position = run_body body top (position ∷ exits) position
+    run_statement (loop body) top exits position =
+        let inner = run_body body top ((position + jump_size) ∷ exits) (position + jump_size) in
+        inner ++ jump_back (size_of inner + jump_size)
+    run_statement (exit depth) _ exits position = elim (get_elem? exits depth) [
+      | some target ↦ given (leb target position) (jump (position - target))
+      | none ↦ invalid
+    ]
+    run_statement (return a) _ _ _ = or_invalid (return_code context plan places result a)
+    run_statement (label _) _ _ _ = nothing
+    run_statement (abort kind) _ _ _ = go_to places (trap_for kind)
+    run_statement unreachable _ _ _ = nothing
+    run_statement statement _ _ _ = simply statement λ _. none
+
+    pub run_body : Body → (top : ℕ) (exits : List ℕ) (position : ℕ) → Code
+    run_body skip _ _ _ = nothing
+    run_body (first ⨾ rest) top exits position = elim (late_method first) [
+      | some _ ↦ go_to places (routine_item Runtime.Overflow)
+      | none ↦
+          let later = run_body rest top exits position in
+          run_statement first top exits (position + size_of later) ++ later
+    ]
+
+    pub run_arms :
+        Arms → (is_long : Bool) → Number → (top : ℕ) (exits : List ℕ) (position : ℕ) → Code
+    run_arms (otherwise body) _ _ top exits position = run_body body top exits position
+    run_arms (arm keys body rest) is_long bits top exits position =
+        let later = run_arms rest is_long bits top exits position in
+        branch (is_one_of is_long bits keys) (run_body body top exits (before later position)) later
+
+mod _ (declarations : Declarations) (places : Places) where
+  unfoldable pub compiled_in : Context → Function → (start : ℕ) → Option Code
+  compiled_in context f start = do
+    _ ← only_if (all is_some context.environment) tt
+    result ← concrete context f.result
+    _ ← size declarations result
+    plan ← plan_for context f
+    some (
+        prologue places plan (length f.parameters) start
+        ++ run_body places context plan result f.body plan.homes_end [] 0)
+
+  unfoldable pub compiled : Option Function → Callee → (start : ℕ) → Code
+  compiled found callee start = or_invalid do
+    f ← found
+    context ← context_of declarations f callee.generic_args
+    compiled_in context f start
+
+  unfoldable pub or_stub : Code → (start : ℕ) → Code
+  or_stub code start = elim (is_valid code) [ true ↦ code | false ↦ stub places start ]
+
+  unfoldable pub function_code :
+      (functions : FunctionId → Option Function) → Callee → (start : ℕ) → Code
+  function_code functions callee start = or_stub (compiled (functions callee.id) callee start) start

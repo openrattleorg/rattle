@@ -1,0 +1,219 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Puts compiled pieces into an image: gives each a place, and writes the places into what refers to them.
+
+use crate::arm64::{b_rel, bl_rel, movk, movz};
+use crate::buf::FixupKind;
+use crate::bytes::{align_up, push_u64};
+use crate::canon::CanonTarget;
+use crate::piece::{Code, Data};
+use std::collections::HashMap;
+
+/// How far a branch instruction reaches in each direction.
+pub(crate) const BRANCH_REACH: u64 = 0x0800_0000;
+
+/// The bytes that a pointer takes in the table that the program relocates itself with.
+pub(crate) const POINTER_ENTRY_SIZE: u64 = 24;
+
+/// How many bytes each part of an image has.
+#[derive(Clone, Copy)]
+pub(crate) struct Sizes {
+    pub(crate) pointers: u64,
+    pub(crate) constants: u64,
+    pub(crate) code: u64,
+    pub(crate) data: u64,
+    pub(crate) zeroed: u64,
+    pub(crate) locals: u64,
+}
+
+/// Where each part of an image starts.
+#[derive(Clone, Copy)]
+pub(crate) struct Layout {
+    pub(crate) pointers_start: u64,
+    pub(crate) pointers_end: u64,
+    pub(crate) rodata_start: u64,
+    pub(crate) text_start: u64,
+    pub(crate) imports_start: u64,
+    pub(crate) data_start: u64,
+    pub(crate) bss_start: u64,
+    pub(crate) locals_start: u64,
+    pub(crate) end_of_image: u64,
+}
+
+/// The bytes of an image's parts.
+#[derive(Clone, Copy)]
+pub(crate) struct Contents<'a> {
+    /// Where the program starts.
+    pub(crate) entry: u64,
+    pub(crate) pointers: &'a [u8],
+    pub(crate) constants: &'a [u8],
+    pub(crate) code: &'a [u8],
+    pub(crate) data: &'a [u8],
+}
+
+/// A number for each target. The kinds that [`crate::canon`] numbers from zero have a vector.
+#[derive(Drop)]
+pub(crate) struct TargetMap {
+    functions: Vec<u64>,
+    descriptors: Vec<u64>,
+    tables: Vec<u64>,
+    syscalls: Vec<u64>,
+    others: HashMap<CanonTarget, u64>,
+}
+
+const ABSENT: u64 = u64::MAX;
+
+impl TargetMap {
+    /// Starts an empty map of image offsets keyed by canonical targets.
+    pub(crate) fn new() -> Self {
+        TargetMap {
+            functions: Vec::new(),
+            descriptors: Vec::new(),
+            tables: Vec::new(),
+            syscalls: Vec::new(),
+            others: HashMap::new(),
+        }
+    }
+
+    /// Whether the target had no number yet.
+    #[partial]
+    pub(crate) fn insert(&mut self, target: CanonTarget, number: u64) -> bool {
+        let (numbers, id) = match target {
+            CanonTarget::Function(id) => (&mut self.functions, id),
+            CanonTarget::Descriptor(id) => (&mut self.descriptors, id),
+            CanonTarget::Table(id) => (&mut self.tables, id),
+            CanonTarget::Syscall(id) => (&mut self.syscalls, id),
+            other => return self.others.insert(other, number).is_none(),
+        };
+        while numbers.len() <= id as usize {
+            numbers.push(ABSENT);
+        }
+        let Some(slot) = numbers.get_mut(id as usize) else {
+            return false;
+        };
+        let is_new = *slot == ABSENT;
+        *slot = number;
+        is_new
+    }
+
+    /// Looks up an assigned image offset, treating an unfilled vector slot as absent.
+    pub(crate) fn get(&self, target: CanonTarget) -> Option<u64> {
+        let (numbers, id) = match target {
+            CanonTarget::Function(id) => (&self.functions, id),
+            CanonTarget::Descriptor(id) => (&self.descriptors, id),
+            CanonTarget::Table(id) => (&self.tables, id),
+            CanonTarget::Syscall(id) => (&self.syscalls, id),
+            other => return self.others.get(&other).copied(),
+        };
+        numbers.get(id as usize).copied().filter(|&number| number != ABSENT)
+    }
+}
+
+/// The items of one section and where each starts in it.
+#[derive(Drop)]
+pub(crate) struct Section {
+    pub(crate) items: Vec<(CanonTarget, u64)>,
+    pub(crate) size: u64,
+}
+
+impl Section {
+    /// Starts section placement at offset zero with no items.
+    pub(crate) fn new() -> Self {
+        Section { items: Vec::new(), size: 0 }
+    }
+
+    /// Reserves an aligned item range and advances the next free section offset.
+    pub(crate) fn push(&mut self, target: CanonTarget, size: u64, align: u64) {
+        let start = align_up(self.size, align);
+        self.items.push((target, start));
+        self.size = start.wrapping_add(size);
+    }
+
+    /// Records where the items are in an image that has this section at `start`.
+    #[partial]
+    pub(crate) fn place(&self, start: u64, places: &mut TargetMap) {
+        for &(target, offset) in &self.items {
+            places.insert(target, start.wrapping_add(offset));
+        }
+    }
+}
+
+/// The bytes of a section that starts at `start` in the image.
+#[derive(Drop)]
+pub(crate) struct SectionBytes {
+    start: u64,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl SectionBytes {
+    /// Allocates capacity for a section located at the given image offset.
+    pub(crate) fn new(start: u64, size: u64) -> Self {
+        SectionBytes { start, bytes: Vec::with_capacity(size as usize) }
+    }
+
+    /// Appends a routine and patches direct branches and 32-bit item offsets against the final layout.
+    #[partial]
+    pub(crate) fn push_code(&mut self, code: &Code, places: &TargetMap) -> Result<(), String> {
+        let first = self.bytes.len();
+        self.bytes.extend_from_slice(&code.bytes);
+        for fixup in &code.fixups {
+            let target = place_of(places, fixup.target)?;
+            let at = first.wrapping_add(fixup.at);
+            match fixup.kind {
+                FixupKind::Branch { link } => {
+                    let from = self.start.wrapping_add(at as u64);
+                    let distance = target.wrapping_sub(from) as i64;
+                    let reach = BRANCH_REACH as i64;
+                    if distance < reach.wrapping_neg() || distance >= reach || (distance & 3) != 0 {
+                        return Err(String::from("arm64: text branch out of range"));
+                    }
+                    let words = distance >> 2;
+                    self.set_word(at, if link { bl_rel(words) } else { b_rel(words) });
+                }
+                FixupKind::U32Offset { rd, addend } => {
+                    let offset = target.wrapping_add(addend);
+                    if offset > 0xFFFF_FFFF {
+                        return Err(String::from("arm64: image exceeds 4 GiB offset limit"));
+                    }
+                    self.set_word(at, movz(rd, (offset & 0xFFFF) as u32, 0));
+                    self.set_word(at.wrapping_add(4), movk(rd, (offset >> 16) as u32, 1));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Overwrites a reserved little-endian instruction word at a byte offset within the section.
+    fn set_word(&mut self, at: usize, word: u32) {
+        if let Some(slot) = self.bytes.get_mut(at..at.wrapping_add(4)) {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    /// Adds a data item at `offset`, and the places that hold pointers to `table`.
+    #[partial]
+    pub(crate) fn push_data(
+        &mut self,
+        offset: u64,
+        data: &Data,
+        places: &TargetMap,
+        kind: u64,
+        table: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        self.bytes.resize(offset as usize, 0);
+        self.bytes.extend_from_slice(&data.bytes);
+        for pointer in &data.pointers {
+            let target = place_of(places, pointer.target)?;
+            push_u64(table, self.start.wrapping_add(offset).wrapping_add(pointer.at));
+            push_u64(table, kind);
+            push_u64(table, target.wrapping_add(pointer.addend));
+        }
+        Ok(())
+    }
+}
+
+/// Reports an unresolved reference if the layout assigned no offset to the target.
+fn place_of(places: &TargetMap, target: CanonTarget) -> Result<u64, String> {
+    places.get(target).ok_or_else(|| String::from("arm64: a reference to an item without a place"))
+}

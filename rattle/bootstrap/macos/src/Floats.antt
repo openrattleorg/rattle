@@ -1,0 +1,83 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- ARM64 scalar IEEE-754 floating-point operations (D0/S0 and D1/S1).
+-- On ARM64, FCMP sets NZCV such that:
+--   Eq -> equal (false on NaN)
+--   Ne -> not equal (true on NaN!)
+--   Gt -> greater than (false on NaN)
+--   Ge -> greater or equal (false on NaN)
+--   Mi -> strictly less than (false on NaN!)
+--   Ls -> less or equal (false on NaN!)
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Context, concrete
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, Operand, Rvalue, Ty, add, binary, cast, div, eq, ge, gt, le, lt, mul, ne,
+    rounding_cast, sub
+from RattleLanguage.Types use Concrete, scalar
+from RattleMacOS.Arm64 use
+    Cond, Reg, cset, fadd, fcmp, fcvt_d2s, fcvt_s2d, fdiv, fmov_from_gpr, fmov_to_gpr, fmul, fsub
+from RattleMacOS.Calls use as_word, keep_result, put
+from RattleMacOS.Code use Code, insn, insns, ◌++◌
+from RattleMini.Frames use Home, Plan
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub is_double_fmt : Format → Bool
+is_double_fmt binary32 = false
+is_double_fmt binary64 = true
+
+abbrev pub precision_of : Concrete → Option Bool
+precision_of (scalar (Ty.float format)) = some (is_double_fmt format)
+precision_of (scalar (Ty.maybe_nan format)) = some (is_double_fmt format)
+precision_of _ = none
+
+abbrev pub compare_fp : Cond → Bool → List ℕ
+compare_fp c d = [ fcmp d 0 1, cset Reg.X0 c ]
+
+abbrev pub instructions : BinaryOp → Bool → Option (List ℕ)
+instructions (add _) d = some [ fadd d 0 0 1, fmov_to_gpr d Reg.X0 0 ]
+instructions (sub _) d = some [ fsub d 0 0 1, fmov_to_gpr d Reg.X0 0 ]
+instructions (mul _) d = some [ fmul d 0 0 1, fmov_to_gpr d Reg.X0 0 ]
+instructions (div _) d = some [ fdiv d 0 0 1, fmov_to_gpr d Reg.X0 0 ]
+instructions eq d = some (compare_fp Cond.Eq d)
+instructions ne d = some (compare_fp Cond.Ne d)
+instructions gt d = some (compare_fp Cond.Gt d)
+instructions ge d = some (compare_fp Cond.Ge d)
+instructions lt d = some (compare_fp Cond.Mi d)
+instructions le d = some (compare_fp Cond.Ls d)
+instructions _ _ = none
+
+abbrev pub conversion : (from to : Bool) → Option (List ℕ)
+conversion false true = some [ fcvt_s2d 1 0, fmov_to_gpr true Reg.X0 1 ]
+conversion true false = some [ fcvt_d2s 1 0, fmov_to_gpr false Reg.X0 1 ]
+conversion d _ = some [ fmov_to_gpr d Reg.X0 0 ]
+
+mod _ (context : Context) (plan : Plan) where
+  unfoldable pub in_fp : Bool → (freg : ℕ) → Operand → Option Code
+  in_fp d f a = bind (as_word context plan a) λ it. some (put Reg.X0 it ++ insn (fmov_from_gpr d f Reg.X0))
+
+  unfoldable pub float_code : Rvalue → (result : Home) → Option Code
+  float_code (binary op ty a b) result = do
+    d ← concrete context ty >>= precision_of
+    code ← instructions op d
+    first ← in_fp d 0 a
+    second ← in_fp d 1 b
+    some (first ++ second ++ insns code ++ keep_result result)
+  float_code (cast from to a) result = do
+    old ← concrete context from >>= precision_of
+    new ← concrete context to >>= precision_of
+    code ← conversion old new
+    first ← in_fp old 0 a
+    some (first ++ insns code ++ keep_result result)
+  float_code (rounding_cast _ from to a) result = do
+    old ← concrete context from >>= precision_of
+    new ← concrete context to >>= precision_of
+    code ← conversion old new
+    first ← in_fp old 0 a
+    some (first ++ insns code ++ keep_result result)
+  float_code _ _ = none

@@ -1,0 +1,260 @@
+# Builds the compiler for Apple Silicon, checks that it reproduces itself, and runs the programs that it builds on
+# macOS and on ARM64 Linux.
+#
+# GitHub has few Macs to lend, and a job that waits too long for one is cancelled. So no pull request and no push asks
+# for one: there an x86-64 Linux machine builds this tree's compiler for macOS with the compiler that bootstrap.yml
+# built on main (rattle/bootstrap/macos/cross.sh). Four times a day, and on request for any branch, a Mac takes that
+# compiler, which builds itself again, to the same bytes, and runs the tests. Once a week, and on request with
+# from_source, a Mac builds everything from source with no compiler given.
+name: macOS port
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+    paths: &paths
+      - "rattle/**"
+      - "antt/**"
+      - "x86-model/**"
+      - ".github/workflows/macos.yml"
+      - ".github/scripts/platform_lanes.py"
+      - "!**.md"
+      - "!antt/mathlib/**"
+  push:
+    branches: [main]
+    paths: *paths
+  schedule:
+    - cron: "41 1,7,13,19 * * *"
+    - cron: "41 3 * * 0"   # from source; the jobs below compare this text
+  workflow_dispatch:
+    inputs:
+      from_source:
+        description: Build everything from source on a Mac, with no compiler given (hours)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Adding any other label must not cancel a run, so that event gets a group of its own. The event is in the name since a
+# push to main would otherwise replace a timer's run that waits.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'platforms' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Main always builds, a pull request only
+  # when platform_lanes.py finds a platform change or it has the label platforms.
+  gate:
+    name: does this need the macOS port
+    if: github.event.action != 'labeled' || github.event.label.name == 'platforms'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read   # the description, for pr_box.py
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+    steps:
+      - name: The base's copy of the box check, never the pull request's own
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Its author ran tools/check.py (the line in the description)
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          [ -f base/.github/scripts/pr_box.py ] || { echo "::notice::pr_box.py is not on the base yet"; exit 0; }
+          python3 -B base/.github/scripts/pr_box.py "$PR"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
+        shell: bash   # with pipefail, so a crash of the question is red
+        run: |
+          # LABELS is split into words on purpose: one argument a label.
+          # shellcheck disable=SC2086
+          python3 -B .github/scripts/platform_lanes.py "$EVENT" "$BASE" "$HEAD" $LABELS | tee -a "$GITHUB_OUTPUT"
+
+  cross:
+    name: Build the compiler for macOS, on Linux
+    needs: gate
+    if: needs.gate.outputs.build == 'true' && github.event.schedule != '41 3 * * 0' && !inputs.from_source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read   # the compiler, an artifact of bootstrap.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # With the library of the same commit, which cross.sh needs: a compiler doesn't know a newer one's lang items.
+      # bootstrap.yml runs only on this repository's own branches, and only its runs after a push to main count: those
+      # leave the compiler under the name that last-compiler.yml gives it.
+      - name: Get the compiler that bootstrap.yml built on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          read -r run commit < <(gh run list --workflow bootstrap.yml --branch main --event push --status success --limit 1 \
+            --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"')
+          echo "the compiler of $commit, from run $run"
+          gh run download "$run" --name compiler --dir "$RUNNER_TEMP/given"
+          chmod +x "$RUNNER_TEMP/given/rattle"
+          git fetch -q --depth 1 origin "$commit"
+          mkdir "$RUNNER_TEMP/sources"
+          git archive "$commit" rattle/library | tar -C "$RUNNER_TEMP/sources" -xf -
+      - name: Install the pinned toolchain
+        working-directory: antt
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build the compiler for macOS
+        run: |
+          rattle/bootstrap/macos/cross.sh "$RUNNER_TEMP/given/rattle" "$RUNNER_TEMP/sources/rattle/library"
+          tar -cf cross.tar build/stage3/rattle build/stage3/antt.shims rattle/build/compiler
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cross
+          path: cross.tar
+          retention-days: 3
+
+  macos:
+    name: Build and test on macOS
+    needs: [gate, cross]
+    if: needs.gate.outputs.build == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cross
+      - name: Unpack the compiler
+        run: |
+          tar -xf cross.tar
+          python3 -B rattle/bootstrap/macos/generate_mounts.py
+      - name: Restore the prover's library
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/stage3/libantt_facade.dylib
+          key: facade-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('antt/crates/**', 'antt/kernels/**', 'antt/third_party/**', 'antt/lib/**', 'antt/Cargo.*', 'antt/rust-toolchain.toml', 'rattle/compiler/antt-facade/**', 'rattle/bootstrap/macos/build_rattle.py', 'build/stage3/antt.shims') }}
+      - name: The compiler builds itself, to the same bytes
+        run: python3 -B rattle/bootstrap/macos/build_rattle.py reproduce -j 3
+      # Its fourth part, the proofs of Stage 0, has run on Linux: there is no antt here.
+      - name: Self-test
+        run: ./rattle/bootstrap/macos/rattle-macos self-test
+
+      - name: Build the ARM64 Linux programs
+        run: |
+          out="$PWD/build/linux"
+          mkdir -p "$out"
+          tests=bootstrap/macos/tests
+          cd rattle
+          build() {
+            local name=$1 source=$2 level=$3
+            shift 3
+            ../build/rattle build --unproved --target aarch64-linux "$@" \
+              --crate-name "$name" --output "$out/$name-$level" --threads 3 \
+              --library-crates core,os,access,heap,global,alloc,std \
+              core=library/core/src/lib.rt \
+              os=library/os/src/lib.rt,core \
+              global=library/global/src/lib.rt,core \
+              access=library/access/src/lib.rt,core,os \
+              alloc=library/alloc/src/lib.rt,core,global \
+              heap=library/heap/src/lib.rt,core,os,access,alloc \
+              std=library/std/src/lib.rt,core,os,access,heap,global,alloc \
+              "$name=$source,core,os,std"
+          }
+          for program in suite:linux_arm64_suite fs_test:fs_test; do
+            name=${program%%:*}
+            source="$tests/${program#*:}/src/main.rt"
+            build "$name" "$source" baseline --baseline
+            build "$name" "$source" o3 -O3 --whole-program --no-fallback
+          done
+          ./bootstrap/macos/rattle-macos prove "$tests/proved_demo/proved_demo.rt" -o "$out/proved_demo" \
+            --proof "Lib.antt=$tests/proved_demo/proofs.antt" --target aarch64-linux
+          tar -C "$out" -cf ../build/linux.tar .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-programs
+          path: build/linux.tar
+          retention-days: 3
+
+  linux:
+    name: Run the programs on ARM64 Linux
+    needs: macos
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-programs
+      - name: Run
+        run: |
+          tar -xf linux.tar
+          for level in baseline o3; do
+            echo "== $level"
+            RATTLE_ARM64_TEST=verified_ok timeout 120 "./suite-$level" alpha beta42
+            timeout 60 "./fs_test-$level"
+          done
+          status=0
+          ./proved_demo || status=$?
+          echo "proved_demo: exit $status (expected 42)"
+          [ "$status" = 42 ]
+
+  source:
+    name: Build from source on macOS
+    needs: gate
+    if: needs.gate.outputs.build == 'true' && (github.event.schedule == '41 3 * * 0' || inputs.from_source)
+    runs-on: macos-15
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore antt
+        id: antt
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: antt/target/release/antt
+          key: antt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('antt/crates/**', 'antt/kernels/**', 'antt/tools/agda2antt/**', 'antt/third_party/**', 'antt/lib/**', 'antt/Cargo.*', 'antt/rust-toolchain.toml') }}
+
+      - name: Build antt
+        if: steps.antt.outputs.cache-hit != 'true'
+        working-directory: antt
+        run: cargo build --release --locked --bin antt
+
+      # No downloaded compiler: Stage 0 (AnTT) builds Stage 1 from this tree, so the
+      # library's lang items always match the compiler that reads them.
+      - name: Build Stage 1 from source through Stage 0
+        run: |
+          python3 -B rattle/bootstrap/macos/generate_mounts.py
+          python3 -B rattle/bootstrap/macos/generate_sources.py
+          python3 -B rattle/bootstrap/macos/build_rattle.py write-manifest compiler/cli/bootstrap build/stage1/bootstrap.crates
+          python3 -B rattle/bootstrap/macos/compile.py -j 3 --work build/stage1/bootstrap.work \
+            build/stage1/bootstrap.crates build/stage1/bootstrap
+
+      - name: Self-host Stage 2 to Stage 4 until it reproduces itself
+        run: python3 -B rattle/bootstrap/macos/build_rattle.py self-host build/stage1/bootstrap -j 3
+
+      - name: Self-test
+        run: ./rattle/bootstrap/macos/rattle-macos self-test

@@ -1,0 +1,363 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Focused regression suite for:
+//! 1. `std::os::linux::flock` (both Linux `SYS_flock` and Darwin `libSystem._flock` with
+//!    `LOCK_SH`/`LOCK_EX`/`LOCK_NB`/`LOCK_UN` and `-EAGAIN` / `-EBADF` errno translation),
+//!    plus `O_NOFOLLOW` (`-ELOOP`), `rename`, and `unlink`.
+//! 2. Linux `fork` (`SYS_fork` on x86_64 / `clone(SIGCHLD, 0, 0, 0, 0)` on aarch64),
+//!    `execve` (real argv + envp execution + `-ENOENT` error return), and
+//!    `wait4` (specific PID and `-1` any-child sign-extension + exit status decoding).
+
+#![targets("x86_64-linux")]
+
+use std::io::Write;
+use std::os::linux;
+use std::process::ExitCode;
+
+const O_RDONLY: u32 = 0;
+const O_RDWR: u32 = 2;
+const O_CREAT: u32 = 0x40;
+const O_TRUNC: u32 = 0x200;
+const O_NOFOLLOW: u32 = 0x2_0000;
+
+const LOCK_SH: u32 = 1;
+const LOCK_EX: u32 = 2;
+const LOCK_NB: u32 = 4;
+const LOCK_UN: u32 = 8;
+
+const ECHILD: isize = -10;
+const EAGAIN: isize = -11;
+const EBADF: isize = -9;
+const ENOENT: isize = -2;
+const ENOSYS: isize = -38;
+const ELOOP: isize = -40;
+
+#[unconfined]
+fn join_cstr(dir: &str, name: &str) -> Vec<u8> {
+    let mut s = format!("{dir}/{name}");
+    s.push('\0');
+    s.into_bytes()
+}
+
+#[unconfined]
+fn check_flock_and_fs(tmp_dir: &str) -> Result<(), u8> {
+    let f1 = join_cstr(tmp_dir, "test.lock");
+    let f2 = join_cstr(tmp_dir, "test_renamed.lock");
+    let sym = join_cstr(tmp_dir, "test.sym");
+    let _ = linux::unlink(&sym);
+    let _ = linux::unlink(&f1);
+    let _ = linux::unlink(&f2);
+
+    // Two independent open file descriptions on the same file contend under flock(2)
+    // on both Linux and macOS Darwin.
+    let fd1 = linux::open(&f1, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600);
+    if fd1 < 0 {
+        return Err(1);
+    }
+    let fd2 = linux::open(&f1, O_RDWR | O_NOFOLLOW, 0);
+    if fd2 < 0 {
+        let _ = unsafe { linux::close(fd1 as u32) };
+        return Err(2);
+    }
+    let u1 = fd1 as u32;
+    let u2 = fd2 as u32;
+
+    // 1. Exclusive lock on fd1 blocks LOCK_EX|LOCK_NB and LOCK_SH|LOCK_NB on fd2 with -EAGAIN (-11).
+    if linux::flock(u1, LOCK_EX | LOCK_NB) != 0 {
+        return Err(3);
+    }
+    if linux::flock(u2, LOCK_EX | LOCK_NB) != EAGAIN {
+        return Err(4);
+    }
+    if linux::flock(u2, LOCK_SH | LOCK_NB) != EAGAIN {
+        return Err(5);
+    }
+
+    // 2. Downgrade fd1 to LOCK_SH -> fd2 can also acquire LOCK_SH, but cannot upgrade to LOCK_EX.
+    if linux::flock(u1, LOCK_SH | LOCK_NB) != 0 {
+        return Err(6);
+    }
+    if linux::flock(u2, LOCK_SH | LOCK_NB) != 0 {
+        return Err(7);
+    }
+    if linux::flock(u2, LOCK_EX | LOCK_NB) != EAGAIN {
+        return Err(8);
+    }
+
+    // 3. Unlock fd1 -> fd2 can now upgrade to LOCK_EX, blocking fd1.
+    if linux::flock(u1, LOCK_UN) != 0 {
+        return Err(9);
+    }
+    if linux::flock(u2, LOCK_EX | LOCK_NB) != 0 {
+        return Err(10);
+    }
+    if linux::flock(u1, LOCK_EX | LOCK_NB) != EAGAIN {
+        return Err(11);
+    }
+    if linux::flock(u2, LOCK_UN) != 0 {
+        return Err(12);
+    }
+
+    // 4. Invalid fd must return -EBADF (-9).
+    if linux::flock(99999, LOCK_EX) != EBADF {
+        return Err(13);
+    }
+
+    let _ = unsafe { linux::close(u1) };
+    let _ = unsafe { linux::close(u2) };
+
+    // 5. O_NOFOLLOW must refuse symlinks with -ELOOP (-40), and rename/unlink must succeed.
+    if linux::symlinkat(&f1, 0xFFFF_FF9C, &sym) != 0 {
+        return Err(14);
+    }
+    let sym_fd = linux::open(&sym, O_RDONLY | O_NOFOLLOW, 0);
+    if sym_fd != ELOOP {
+        if sym_fd >= 0 {
+            let _ = unsafe { linux::close(sym_fd as u32) };
+        }
+        return Err(15);
+    }
+    if linux::unlink(&sym) != 0 {
+        return Err(16);
+    }
+    if linux::rename(&f1, &f2) != 0 {
+        return Err(17);
+    }
+    if linux::unlink(&f2) != 0 {
+        return Err(18);
+    }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn check_fork_execve_wait4(tmp_dir: &str) -> Result<bool, u8> {
+    // Probe wait4(-1, ...): returns -ENOSYS on Darwin, -ECHILD on Linux when no children exist.
+    let mut probe_status: i32 = 0;
+    let probe = unsafe { linux::wait4(-1, &mut probe_status as *mut i32, 0, 0 as *mut u8) };
+    if probe == ENOSYS {
+        // Confirm fork also cleanly returns -ENOSYS on Darwin.
+        if unsafe { linux::fork() } != ENOSYS {
+            return Err(20);
+        }
+        return Ok(false);
+    }
+    if probe != ECHILD {
+        return Err(21);
+    }
+
+    // 1. fork + exit_group(42) + wait4(specific_pid)
+    let pid1 = unsafe { linux::fork() };
+    if pid1 < 0 {
+        return Err(22);
+    }
+    if pid1 == 0 {
+        linux::exit_group(42);
+    }
+    let mut status1: i32 = 0;
+    let reaped1 = unsafe { linux::wait4(pid1 as i32, &mut status1 as *mut i32, 0, 0 as *mut u8) };
+    if reaped1 != pid1 {
+        return Err(23);
+    }
+    // WIFEXITED(s) <=> (s & 0x7f) == 0, WEXITSTATUS(s) <=> (s >> 8) & 0xff
+    if (status1 & 0x7f) != 0 || ((status1 >> 8) & 0xff) != 42 {
+        return Err(24);
+    }
+
+    // 2. fork + pipe + dup2 + execve("/bin/sh", ...) + wait4(-1)
+    let mut pipe_raw = [0u8; 8];
+    if linux::pipe(&mut pipe_raw) != 0 {
+        return Err(25);
+    }
+    let rfd = u32::from_le_bytes([pipe_raw[0], pipe_raw[1], pipe_raw[2], pipe_raw[3]]);
+    let wfd = u32::from_le_bytes([pipe_raw[4], pipe_raw[5], pipe_raw[6], pipe_raw[7]]);
+
+    let pid2 = unsafe { linux::fork() };
+    if pid2 < 0 {
+        return Err(26);
+    }
+    if pid2 == 0 {
+        let _ = unsafe { linux::close(rfd) };
+        if unsafe { linux::dup2(wfd, 1) } != 1 {
+            linux::exit_group(125);
+        }
+        let _ = unsafe { linux::close(wfd) };
+
+        let sh = b"/bin/sh\0";
+        let dash_c = b"-c\0";
+        let script = b"printf 'EXEC_OK:%s:%s' \"$1\" \"$RATTLE_EXEC_ENV\"\0";
+        let arg0_sub = b"_\0";
+        let arg1_sub = b"arg42\0";
+        let env0 = b"RATTLE_EXEC_ENV=env99\0";
+
+        let argv: [*const u8; 6] = [
+            sh.as_ptr(),
+            dash_c.as_ptr(),
+            script.as_ptr(),
+            arg0_sub.as_ptr(),
+            arg1_sub.as_ptr(),
+            0 as *const u8,
+        ];
+        let envp: [*const u8; 2] = [env0.as_ptr(), 0 as *const u8];
+        let _ = unsafe { linux::execve(sh.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+        linux::exit_group(126);
+    }
+
+    let _ = unsafe { linux::close(wfd) };
+    let mut captured = [0u8; 64];
+    let mut got_len: usize = 0;
+    loop {
+        if got_len >= captured.len() {
+            break;
+        }
+        let n = linux::read(rfd, &mut captured[got_len..]);
+        if n <= 0 {
+            break;
+        }
+        got_len += n as usize;
+    }
+    let _ = unsafe { linux::close(rfd) };
+
+    let mut status2: i32 = 0;
+    let reaped2 = unsafe { linux::wait4(-1, &mut status2 as *mut i32, 0, 0 as *mut u8) };
+    if reaped2 != pid2 {
+        return Err(27);
+    }
+    if (status2 & 0x7f) != 0 || ((status2 >> 8) & 0xff) != 0 {
+        return Err(28);
+    }
+    let expected = b"EXEC_OK:arg42:env99";
+    if got_len != expected.len() || &captured[..got_len] != expected {
+        return Err(29);
+    }
+
+    // 3. execve error return on nonexistent binary must return -ENOENT (-2)
+    let bad_path = b"/nonexistent_rattle_exec_target_xyz\0";
+    let bad_argv: [*const u8; 2] = [bad_path.as_ptr(), 0 as *const u8];
+    let empty_envp: [*const u8; 1] = [0 as *const u8];
+    let err_rc = unsafe { linux::execve(bad_path.as_ptr(), bad_argv.as_ptr(), empty_envp.as_ptr()) };
+    if err_rc != ENOENT {
+        return Err(30);
+    }
+
+    // 4. Cross-process flock contention across fork + wait4
+    let lock_path = join_cstr(tmp_dir, "fork.lock");
+    let _ = linux::unlink(&lock_path);
+    let pfd = linux::open(&lock_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600);
+    if pfd < 0 {
+        return Err(31);
+    }
+    if linux::flock(pfd as u32, LOCK_EX | LOCK_NB) != 0 {
+        return Err(32);
+    }
+
+    let pid3 = unsafe { linux::fork() };
+    if pid3 < 0 {
+        return Err(33);
+    }
+    if pid3 == 0 {
+        // Open a fresh file description in the child to contend with parent's LOCK_EX
+        let cfd = linux::open(&lock_path, O_RDWR | O_NOFOLLOW, 0);
+        if cfd < 0 {
+            linux::exit_group(90);
+        }
+        let rc = linux::flock(cfd as u32, LOCK_EX | LOCK_NB);
+        let _ = unsafe { linux::close(cfd as u32) };
+        if rc == EAGAIN {
+            linux::exit_group(11);
+        }
+        linux::exit_group(91);
+    }
+    let mut status3: i32 = 0;
+    let reaped3 = unsafe { linux::wait4(pid3 as i32, &mut status3 as *mut i32, 0, 0 as *mut u8) };
+    if reaped3 != pid3 || ((status3 >> 8) & 0xff) != 11 {
+        return Err(34);
+    }
+
+    // Release parent lock -> next forked child must succeed in acquiring LOCK_EX|LOCK_NB
+    if linux::flock(pfd as u32, LOCK_UN) != 0 {
+        return Err(35);
+    }
+    let pid4 = unsafe { linux::fork() };
+    if pid4 < 0 {
+        return Err(36);
+    }
+    if pid4 == 0 {
+        let cfd = linux::open(&lock_path, O_RDWR | O_NOFOLLOW, 0);
+        if cfd < 0 {
+            linux::exit_group(92);
+        }
+        let rc = linux::flock(cfd as u32, LOCK_EX | LOCK_NB);
+        let _ = linux::flock(cfd as u32, LOCK_UN);
+        let _ = unsafe { linux::close(cfd as u32) };
+        if rc == 0 {
+            linux::exit_group(0);
+        }
+        linux::exit_group(93);
+    }
+    let mut status4: i32 = 0;
+    let reaped4 = unsafe { linux::wait4(pid4 as i32, &mut status4 as *mut i32, 0, 0 as *mut u8) };
+    let _ = unsafe { linux::close(pfd as u32) };
+    let _ = linux::unlink(&lock_path);
+    if reaped4 != pid4 || ((status4 >> 8) & 0xff) != 0 {
+        return Err(37);
+    }
+
+    Ok(true)
+}
+
+#[partial]
+#[unconfined]
+fn main() -> ExitCode {
+    let pid = linux::getpid();
+    let mut tmp_dir = String::new();
+    let mut dir_bytes: Vec<u8> = Vec::new();
+    let mut attempt: u32 = 0;
+    loop {
+        if attempt >= 1000 {
+            let _ = writeln!(std::io::stderr(), "FAIL mkdir: exhausted unique directory attempts");
+            return ExitCode::from(99);
+        }
+        let candidate = format!("/tmp/rattle_exec_flock_{pid}_{attempt}");
+        let mut cstr = candidate.clone();
+        cstr.push('\0');
+        let bytes = cstr.into_bytes();
+        let mk = linux::mkdir(&bytes, 0o700);
+        if mk == 0 {
+            tmp_dir = candidate;
+            dir_bytes = bytes;
+            break;
+        }
+        // Retry with a new name on EEXIST (-17) so a pre-existing directory/symlink is never reused.
+        if mk != -17 {
+            let _ = writeln!(std::io::stderr(), "FAIL mkdir {candidate}: {mk}");
+            return ExitCode::from(99);
+        }
+        attempt += 1;
+    }
+
+    if let Err(code) = check_flock_and_fs(&tmp_dir) {
+        let _ = linux::rmdir(&dir_bytes);
+        let _ = writeln!(std::io::stderr(), "FAIL check_flock_and_fs code={code}");
+        return ExitCode::from(code);
+    }
+    let _ = writeln!(std::io::stdout(), "[PASS] flock (LOCK_EX/LOCK_SH/LOCK_NB/LOCK_UN/-EAGAIN/-EBADF) + O_NOFOLLOW/rename/unlink");
+
+    let exit_code = match check_fork_execve_wait4(&tmp_dir) {
+        Ok(true) => {
+            let _ = writeln!(std::io::stdout(), "[PASS] fork + execve + wait4 (specific pid, -1, argv/envp, -ENOENT, cross-process flock)");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            let _ = writeln!(std::io::stdout(), "[PASS] fork/wait4 return -ENOSYS on Darwin arm64-macos (expected)");
+            ExitCode::SUCCESS
+        }
+        Err(code) => {
+            let _ = writeln!(std::io::stderr(), "FAIL check_fork_execve_wait4 code={code}");
+            ExitCode::from(code)
+        }
+    };
+    let _ = linux::rmdir(&dir_bytes);
+    exit_code
+}

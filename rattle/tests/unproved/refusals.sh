@@ -46,6 +46,11 @@ for name in core os access heap global alloc std; do
     refuses 'only a crate in `--library-crates`' interface --library-crates other --crate-name $name app.rt
 done
 
+# The objects that unwind are x86-64 code.
+for target in arm64-macos aarch64-linux; do
+    refuses 'no panic unwinds on ARM64 yet' build --unproved --panic unwind --target "$target" "core=$core" app=app.rt,core
+done
+
 # The flag can't skip a verdict.
 refuses 'takes `--unproved`' verdict --unproved
 
@@ -65,6 +70,8 @@ says target-list << 'END'
 x86_64-linux
 x86_64-windows
 wasm32-unknown-unknown
+arm64-macos
+aarch64-linux
 END
 says compiler-path <<< "$(realpath "$rattle")"
 says cfg --crate-name app --feature app/fast --feature other/slow --no-debug-assertions app --tests << 'END'
@@ -119,6 +126,40 @@ target_has_atomic="ptr"
 target_os="unknown"
 target_pointer_width="64"
 target_vendor="unknown"
+END
+says cfg --target arm64-macos --no-debug-assertions app --crate-name app << 'END'
+panic="abort"
+target_abi=""
+target_arch="aarch64"
+target_endian="little"
+target_env=""
+target_family="unix"
+target_has_atomic="16"
+target_has_atomic="32"
+target_has_atomic="64"
+target_has_atomic="8"
+target_has_atomic="ptr"
+target_os="macos"
+target_pointer_width="64"
+target_vendor="apple"
+unix
+END
+says cfg --target aarch64-linux --no-debug-assertions app --crate-name app << 'END'
+panic="abort"
+target_abi=""
+target_arch="aarch64"
+target_endian="little"
+target_env=""
+target_family="unix"
+target_has_atomic="16"
+target_has_atomic="32"
+target_has_atomic="64"
+target_has_atomic="8"
+target_has_atomic="ptr"
+target_os="linux"
+target_pointer_width="64"
+target_vendor="unknown"
+unix
 END
 says cfg --target windows <<< "error: unknown target \`windows\`"
 says sysroot <<< "error: \`--print\` takes \`target-list\`, \`cfg\` or \`compiler-path\`, and not \`sysroot\`"

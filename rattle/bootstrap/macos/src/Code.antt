@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- ARM64 machine code as a balanced rope of 4-byte instruction words, plus high-level emitters
+-- (64-bit constant loading, arbitrary signed-offset loads/stores, PC-relative branches).
+
+from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Width
+from Rattle.object.specs.Code use little_endian
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleMacOS.Arm64 use
+    Cond, Reg, add_imm, add_imm12, add_reg, add_sp_reg, b_cond, b_rel, invert_cond, ldr_uoff, ldur,
+    movk, movz, str_uoff, stur, sub_imm, sub_imm12, sub_reg, sub_sp_reg, width_bytes
+from RattleMini.Item use Item
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+
+mutual
+  pub data Code : Type 0 where
+    of_size : (size : ℕ) → Parts → Code
+
+  pub data Parts : Type 0 where
+    bytes_in : ℕ → Parts
+    both : (first second : Code) → Parts
+    need : Item → Parts
+    failure : Parts
+
+abbrev pub piece : (size number : ℕ) → Code
+piece size n = of_size size (bytes_in n)
+
+abbrev pub mention : Item → Code
+mention item = of_size 0 (need item)
+
+abbrev pub invalid : Code
+invalid = of_size 0 failure
+
+abbrev pub size_of : Code → ℕ
+size_of (of_size size _) = size
+
+unfoldable pub is_valid : Code → Bool
+is_valid (of_size _ (bytes_in _)) = true
+is_valid (of_size size (both first second)) = elim (eqb size (size_of first + size_of second)) [
+  | true ↦ elim (is_valid first) [ true ↦ is_valid second | false ↦ false ]
+  | false ↦ false
+]
+is_valid (of_size size (need _)) = eqb size 0
+is_valid (of_size _ failure) = false
+
+unfoldable pub bytes_before : Code → (rest : List ℕ) → List ℕ
+bytes_before (of_size size (bytes_in n)) rest = append (little_endian size n) rest
+bytes_before (of_size _ (both first second)) rest = bytes_before first (bytes_before second rest)
+bytes_before _ rest = rest
+
+abbrev pub bytes_of : Code → List ℕ
+bytes_of code = bytes_before code []
+
+unfoldable pub mentions_before : Code → (rest : List Item) → List Item
+mentions_before (of_size _ (both first second)) rest =
+    mentions_before first (mentions_before second rest)
+mentions_before (of_size _ (need item)) rest = item ∷ rest
+mentions_before _ rest = rest
+
+abbrev pub merged : (size low high : ℕ) → ℕ
+merged size low high = let unit = 256 ^ size in low % unit + unit * high
+
+abbrev pub longest_piece : ℕ
+longest_piece = 200
+
+unfoldable pub ahead_of : (size n : ℕ) (first rest whole : Code) → Parts
+ahead_of size n (of_size more (bytes_in high)) rest whole = elim (compare more longest_piece) [
+  | Ordering.lt ↦ both (piece (size + more) (merged size n high)) rest
+  | _ ↦ both (piece size n) whole
+]
+ahead_of size n _ _ whole = both (piece size n) whole
+
+unfoldable pub before : (size n : ℕ) → Code → Parts
+before size n (of_size more (bytes_in high)) = elim (compare more longest_piece) [
+  | Ordering.lt ↦ bytes_in (merged size n high)
+  | _ ↦ both (piece size n) (piece more high)
+]
+before size n (of_size total (both first rest)) =
+    ahead_of size n first rest (of_size total (both first rest))
+before size n other = both (piece size n) other
+
+unfoldable pub parts_of : Code → Code → Parts
+parts_of (of_size size (bytes_in n)) b = before size n b
+parts_of a b = both a b
+
+infixr 65 ◌++◌
+unfoldable pub ◌++◌ : Code → Code → Code
+a ++ b = of_size (size_of a + size_of b) (parts_of a b)
+
+unfoldable pub nothing : Code
+nothing = piece 0 0
+
+abbrev pub concat : List Code → Code
+concat [] = nothing
+concat (first ∷ rest) = first ++ concat rest
+
+unfoldable pub given : Bool → Code → Code
+given true code = code
+given false _ = invalid
+
+-- ---- Instruction emission
+
+unfoldable pub insn : ℕ → Code
+insn word = piece 4 (word % 0x1_0000_0000)
+
+abbrev pub insns : List ℕ → Code
+insns [] = nothing
+insns (first ∷ rest) = insn first ++ insns rest
+
+-- ---- 64-bit constant loading (1 to 4 instructions)
+
+unfoldable pub load_imm_chunks : Reg → (fuel value hw : ℕ) (started : Bool) → Code
+load_imm_chunks rd zero _ _ false = insn (movz rd 0 0)
+load_imm_chunks _ zero _ _ true = nothing
+load_imm_chunks rd (suc fuel) val hw started =
+    let chunk = val % 65536 in
+    let rest = val / 65536 in
+    elim (eqb chunk 0) [
+      | true ↦ load_imm_chunks rd fuel rest (suc hw) started
+      | false ↦
+          let here : Code =
+            elim started [ false ↦ insn (movz rd chunk hw) | true ↦ insn (movk rd chunk hw) ] in
+          here ++ load_imm_chunks rd fuel rest (suc hw) true
+    ]
+
+unfoldable pub load_imm : Reg → ℕ → Code
+load_imm rd n = load_imm_chunks rd 4 (n % 2 ^ 64) 0 false
+
+-- ---- Arbitrary constant add/sub (uses X15 as scratch only if offset >= 2^24)
+
+abbrev pub is_sp : Reg → Bool
+is_sp Reg.Sp = true
+is_sp _ = false
+
+unfoldable pub add_const : Reg → Reg → ℕ → Code
+add_const rd rn n =
+    let m = n % 2 ^ 64 in
+    elim (ltb m 4096) [
+      | true ↦ insn (add_imm rd rn m)
+      | false ↦ elim (ltb m 0x100_0000) [
+        | true ↦
+            let hi = m / 4096 in
+            let lo = m % 4096 in
+            elim (eqb lo 0) [
+              | true ↦ insn (add_imm12 rd rn hi)
+              | false ↦ insn (add_imm12 rd rn hi) ++ insn (add_imm rd rd lo)
+            ]
+        | false ↦
+            load_imm Reg.X15 m
+            ++ elim (is_sp rn) [
+              | true ↦ insn (add_sp_reg rd rn Reg.X15)
+              | false ↦ insn (add_reg rd rn Reg.X15)
+            ]
+      ]
+    ]
+
+unfoldable pub sub_const : Reg → Reg → ℕ → Code
+sub_const rd rn n =
+    let m = n % 2 ^ 64 in
+    elim (ltb m 4096) [
+      | true ↦ insn (sub_imm rd rn m)
+      | false ↦ elim (ltb m 0x100_0000) [
+        | true ↦
+            let hi = m / 4096 in
+            let lo = m % 4096 in
+            elim (eqb lo 0) [
+              | true ↦ insn (sub_imm12 rd rn hi)
+              | false ↦ insn (sub_imm12 rd rn hi) ++ insn (sub_imm rd rd lo)
+            ]
+        | false ↦
+            load_imm Reg.X15 m
+            ++ elim (is_sp rn) [
+              | true ↦ insn (sub_sp_reg rd rn Reg.X15)
+              | false ↦ insn (sub_reg rd rn Reg.X15)
+            ]
+      ]
+    ]
+
+-- ---- Arbitrary signed-offset load and store (uses X15 as scratch when out of immediate range)
+
+unfoldable pub load_pos : Width → Reg → Reg → ℕ → Code
+load_pos w rt rn off =
+    let step = width_bytes w in
+    elim (eqb (off % step) 0 && ltb (off / step) 4096) [
+      | true ↦ insn (ldr_uoff w rt rn (off / step))
+      | false ↦ elim (ltb off 256) [
+        | true ↦ insn (ldur w rt rn (pos off))
+        | false ↦ add_const Reg.X15 rn off ++ insn (ldr_uoff w rt Reg.X15 0)
+      ]
+    ]
+
+unfoldable pub store_pos : Width → Reg → Reg → ℕ → Code
+store_pos w rt rn off =
+    let step = width_bytes w in
+    elim (eqb (off % step) 0 && ltb (off / step) 4096) [
+      | true ↦ insn (str_uoff w rt rn (off / step))
+      | false ↦ elim (ltb off 256) [
+        | true ↦ insn (stur w rt rn (pos off))
+        | false ↦ add_const Reg.X15 rn off ++ insn (str_uoff w rt Reg.X15 0)
+      ]
+    ]
+
+unfoldable pub load_neg : Width → Reg → Reg → ℕ → Code
+load_neg w rt rn depth = elim (leb depth 256) [
+  | true ↦ elim depth [
+    | zero ↦ insn (ldr_uoff w rt rn 0)
+    | suc k ↦ insn (ldur w rt rn (negsuc k))
+  ]
+  | false ↦ sub_const Reg.X15 rn depth ++ insn (ldr_uoff w rt Reg.X15 0)
+]
+
+unfoldable pub store_neg : Width → Reg → Reg → ℕ → Code
+store_neg w rt rn depth = elim (leb depth 256) [
+  | true ↦ elim depth [
+    | zero ↦ insn (str_uoff w rt rn 0)
+    | suc k ↦ insn (stur w rt rn (negsuc k))
+  ]
+  | false ↦ sub_const Reg.X15 rn depth ++ insn (str_uoff w rt Reg.X15 0)
+]
+
+unfoldable pub load_at : Width → Reg → Reg → ℤ → Code
+load_at w rt rn (pos off) = load_pos w rt rn off
+load_at w rt rn (negsuc k) = load_neg w rt rn (suc k)
+
+unfoldable pub store_at : Width → Reg → Reg → ℤ → Code
+store_at w rt rn (pos off) = store_pos w rt rn off
+store_at w rt rn (negsuc k) = store_neg w rt rn (suc k)
+
+-- ---- Branches (ARM64 B/B.cond count from the branch instruction's own PC)
+
+abbrev pub jump_size : ℕ
+jump_size = 4
+
+abbrev pub jump_if_size : ℕ
+jump_if_size = 4
+
+-- Skip `distance` bytes AFTER this 4-byte branch.
+unfoldable pub jump : (distance : ℕ) → Code
+jump distance =
+    given (eqb (distance % 4) 0 && ltb distance 0x07FF_FFFC)
+      (insn (b_rel (pos (distance / 4 + 1))))
+
+-- Jump backwards `distance` bytes from the END of this 4-byte branch.
+unfoldable pub jump_back : (distance : ℕ) → Code
+jump_back distance =
+    given (eqb (distance % 4) 0 && (ltb 0 distance && ltb distance 0x07FF_FFFC))
+      (elim (distance / 4) [
+        | zero ↦ invalid
+        | suc zero ↦ insn (b_rel (pos 0))
+        | suc (suc k) ↦ insn (b_rel (negsuc k))
+      ])
+
+-- Conditional forward skip of `distance` bytes AFTER this instruction.
+-- Uses 1 instruction (4 bytes) when distance < 1 MiB, or 2 instructions (8 bytes) up to 128 MiB.
+unfoldable pub jump_if : Cond → (distance : ℕ) → Code
+jump_if c distance =
+    given (eqb (distance % 4) 0 && ltb distance 0x07FF_FFF8)
+      (elim (ltb distance 0xF_FFF0) [
+        | true ↦ insn (b_cond c (pos (distance / 4 + 1)))
+        | false ↦ insn (b_cond (invert_cond c) (pos 2)) ++ insn (b_rel (pos (distance / 4 + 1)))
+      ])

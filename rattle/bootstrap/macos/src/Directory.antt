@@ -1,0 +1,86 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- 16 KiB-aligned Mach-O section directory for Apple Silicon macOS.
+-- Reuses RattleMini.Linker.Directory's Hints, Entries, Batch, hash, and lookup trees.
+
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌/◌
+from Rattle.link.types use
+    Bss, Data, Pointers, Rodata, Tables, Text, ThreadLocals, section-Section as Section
+from Rattle.object.types use
+    FirstLocal, LoadAddress, LocalsAlign, LocalsEnd, LocalsStart, PointersEnd, PointersStart,
+    symbol-Marker as Marker, symbol-Symbol as Symbol
+from RattleMini.Item use local_item, routine_item, static_item
+from RattleMini.Linker.Directory use Hints, Sizes, places
+from std.Option use none, some
+
+abbrev pub page_size : ℕ
+page_size = 16384
+
+abbrev pub in_pages : (size : ℕ) → ℕ
+in_pages size = (size / page_size + 1) * page_size
+
+-- Start of the __DATA segment (begins with the 1-page __got Imports table).
+abbrev pub imports_start : Sizes → ℕ
+imports_start sizes =
+    let rodata = page_size + in_pages sizes.pointers in
+    let text = rodata + in_pages sizes.rodata in
+    text + in_pages sizes.text
+
+-- Section offsets from image load address (`__TEXT` vmaddr = 0x100000000 + ASLR slide).
+-- Layout:
+--   0x0000 .. 0x4000       Mach-O header & load commands (__TEXT)
+--   Pointers               static pointer relocation table (__TEXT)
+--   Rodata                 constants (__TEXT)
+--   Text                   ARM64 machine code (__TEXT)
+--   Imports (16 KiB)       libSystem.B.dylib GOT chained fixups (__DATA, file-backed)
+--   Data                   mutable statics (__DATA, file-backed)
+--   Bss                    zero-initialized statics (__DATA, zerofill)
+--   Tables (16 KiB)        empty tables page (__DATA, zerofill)
+--   ThreadLocals           main thread TLS template (__DATA, zerofill)
+abbrev pub start_of : Sizes → Section → ℕ
+start_of sizes section =
+    let rodata = page_size + in_pages sizes.pointers in
+    let text = rodata + in_pages sizes.rodata in
+    let imports = text + in_pages sizes.text in
+    let variables = imports + page_size in
+    let bss = variables + in_pages sizes.variables in
+    let tables = bss + in_pages sizes.bss in
+    elim section [
+      | Pointers ↦ page_size
+      | Rodata ↦ rodata
+      | Text ↦ text
+      | Data ↦ variables
+      | Bss ↦ bss
+      | Tables ↦ tables
+      | ThreadLocals ↦ tables + page_size
+    ]
+
+abbrev pub end_of_image : Sizes → ℕ
+end_of_image sizes = start_of sizes ThreadLocals + in_pages sizes.locals
+
+abbrev pub marker_offset : Sizes → Marker → ℕ
+marker_offset _ LoadAddress = 0
+marker_offset _ PointersStart = page_size
+marker_offset sizes PointersEnd = page_size + sizes.pointers
+marker_offset sizes LocalsStart = start_of sizes ThreadLocals
+marker_offset sizes FirstLocal = start_of sizes ThreadLocals
+marker_offset sizes LocalsEnd = end_of_image sizes
+marker_offset _ LocalsAlign = page_size
+
+mod _ (hints : Hints) where
+  abbrev pub place_or_zero : RattleMini.Item.Item → ℕ
+  place_or_zero item = elim (places hints item) [ some offset ↦ offset | none ↦ 0 ]
+
+  abbrev pub claimed_offset : Symbol → ℕ
+  claimed_offset (Symbol.Function offset) = offset
+  claimed_offset (Symbol.Descriptors offset) = offset
+  claimed_offset (Symbol.Recipe offset) = offset
+  claimed_offset (Symbol.Static id) = place_or_zero (static_item id)
+  claimed_offset (Symbol.ThreadLocal id) = place_or_zero (local_item id)
+  claimed_offset (Symbol.Runtime routine) = place_or_zero (routine_item routine)
+  claimed_offset (Symbol.Marker it) = marker_offset hints.sizes it
+  claimed_offset _ = 0
+
+  unfoldable pub offset_of : Symbol → ℕ
+  offset_of symbol = min (claimed_offset symbol) (end_of_image hints.sizes)

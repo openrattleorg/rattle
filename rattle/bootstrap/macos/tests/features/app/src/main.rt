@@ -1,0 +1,169 @@
+struct Big {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+fn sum8_big(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> Big {
+    Big {
+        a: a + b,
+        b: c + d,
+        c: e + f,
+        d: g + h,
+    }
+}
+
+fn check_u128() -> u8 {
+    let x: u128 = 1000000000000000000000000u128;
+    let y: u128 = 1000000000000u128;
+    let q: u128 = x / y;
+    let r: u128 = x % 97u128;
+    if q != 1000000000000u128 { return 1; }
+    if r != 75u128 { return 2; }
+    0
+}
+
+fn check_floats() -> u8 {
+    let a: f64 = 3.5;
+    let b: f64 = 2.0;
+    let c: f64 = (a + b) * 4.0 / 2.0 - 1.0;
+    if !(c == 10.0) { return 10; }
+    if c < 9.5 { return 11; }
+    if c > 10.5 { return 12; }
+    let s: f32 = c as f32;
+    let d: f64 = s as f64;
+    if d != 10.0 { return 13; }
+    let nan: f64 = 0.0 / 0.0;
+    if nan == nan { return 14; }
+    if !(nan != nan) { return 15; }
+    if nan < 0.0 { return 16; }
+    if nan > 0.0 { return 17; }
+    0
+}
+
+fn check_bits() -> u8 {
+    if core::clz::<u64>(0x0010_0000_0000_0000u64) != 11 { return 20; }
+    if core::ctz::<u64>(0x0010_0000_0000_0000u64) != 52 { return 21; }
+    if core::popcnt::<u64>(0xF0F0_0F0F_AA55_1234u64) != 29 { return 22; }
+    0
+}
+
+fn check_atomics() -> u8 {
+    let mut cell: u64 = 10;
+    let p: *mut u64 = &mut cell;
+    let pc: *const u64 = p as *const u64;
+    unsafe {
+        if core::atomic_load::<u64>(pc) != 10 { return 30; }
+        let old1 = core::fetch_add::<u64>(p, 5);
+        if old1 != 10 { return 31; }
+        if core::atomic_load::<u64>(pc) != 15 { return 32; }
+        let old2 = core::cas::<u64>(p, 15, 42);
+        if old2 != 15 { return 33; }
+        let old3 = core::cas::<u64>(p, 99, 100);
+        if old3 != 42 { return 34; }
+        let old4 = core::swap::<u64>(p, 7);
+        if old4 != 42 { return 35; }
+        if core::atomic_load::<u64>(pc) != 7 { return 36; }
+    }
+    0
+}
+
+fn check_pages_and_mem() -> u8 {
+    unsafe {
+        let p: *mut u8 = core::map_pages(16384);
+        let pa: usize = core::addr::<u8>(p as *const u8);
+        if pa == 0 { return 40; }
+        core::memset_bytes(p, 0xAB, 200);
+        core::store_ptr::<u8>(p, 0x11);
+        let p10: *mut u8 = core::with_addr::<u8>(p as *const u8, pa + 10);
+        let p11: *mut u8 = core::with_addr::<u8>(p as *const u8, pa + 11);
+        core::memmove_bytes::<u8>(p10, p as *const u8, 100);
+        if core::load_ptr::<u8>(p10 as *const u8) != 0x11 { return 41; }
+        if core::load_ptr::<u8>(p11 as *const u8) != 0xAB { return 42; }
+        let p2: *mut u8 = core::remap_pages(p, 16384, 32768);
+        let p2a: usize = core::addr::<u8>(p2 as *const u8);
+        if p2a == 0 { return 43; }
+        let q10: *mut u8 = core::with_addr::<u8>(p2 as *const u8, p2a + 10);
+        let q11: *mut u8 = core::with_addr::<u8>(p2 as *const u8, p2a + 11);
+        if core::load_ptr::<u8>(q10 as *const u8) != 0x11 { return 44; }
+        if core::load_ptr::<u8>(q11 as *const u8) != 0xAB { return 45; }
+        if core::memcmp_bytes(q10 as *const u8, q10 as *const u8, 50) != 0 { return 46; }
+        core::unmap_pages(p2, 32768);
+    }
+    0
+}
+
+fn worker(arg: *mut u8) {
+    let flag: *mut u32 = unsafe { core::retype::<*mut u8, *mut u32>(arg) };
+    unsafe {
+        core::atomic_store::<u32>(flag, 77);
+        core::wake_u32(flag as *const u32);
+    }
+}
+
+fn check_threads_and_futex() -> u8 {
+    let mut flag: u32 = 0;
+    let p: *mut u32 = &mut flag;
+    let pc: *const u32 = p as *const u32;
+    unsafe {
+        let arg: *mut u8 = core::retype::<*mut u32, *mut u8>(p);
+        if !core::spawn_thread(worker, arg, 0) { return 60; }
+        while core::atomic_load::<u32>(pc) == 0 {
+            core::wait_u32(pc, 0);
+        }
+        if core::atomic_load::<u32>(pc) != 77 { return 61; }
+    }
+    0
+}
+
+#[unconfined]
+fn check_darwin_fs_syscalls() -> u8 {
+    let path: [u8; 27] = [
+        47, 116, 109, 112, 47,
+        114, 97, 116, 116, 108, 101, 95,
+        109, 97, 99, 111, 115, 95,
+        116, 101, 115, 116, 46, 116, 120, 116, 0
+    ];
+    let pathp: *const u8 = &path[0];
+    let fd_res: isize = unsafe { std::openat(0xFFFF_FF9Cu32, pathp, 0x242u32, 420u32, 27usize) };
+    if fd_res < 0 { return 50; }
+    let fd: u32 = fd_res as u32;
+    let send: [u8; 24] = [
+        65, 76, 76, 32, 55, 32, 83, 85, 73, 84, 69, 83, 32,
+        80, 65, 83, 83, 69, 68, 32, 79, 75, 33, 10
+    ];
+    let sendp: *const u8 = &send[0];
+    if unsafe { std::write(fd, sendp, 24usize) } != 24isize { return 51; }
+    if unsafe { std::lseek(fd, 0usize, 0u32) } != 0isize { return 52; }
+    let recvp: *mut u8 = unsafe { core::map_pages(4096) };
+    if unsafe { std::read(fd, recvp, 24usize) } != 24isize { return 53; }
+    if unsafe { std::close(fd) } != 0isize { return 54; }
+    if unsafe { std::unlinkat(0xFFFF_FF9Cu32, pathp, 0u32, 27usize) } != 0isize { return 55; }
+    let b0: u8 = unsafe { core::load_ptr::<u8>(recvp as *const u8) };
+    if b0 != 65 { return 56; }
+    unsafe { std::write(1u32, recvp as *const u8, 24usize) };
+    unsafe { core::unmap_pages(recvp, 4096) };
+    0
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let big = sum8_big(1, 2, 3, 4, 5, 6, 7, 8);
+    if big.a != 3 || big.b != 7 || big.c != 11 || big.d != 15 { return 1; }
+    let r1 = check_u128();
+    if r1 != 0 { return r1; }
+    let r2 = check_floats();
+    if r2 != 0 { return r2; }
+    let r3 = check_bits();
+    if r3 != 0 { return r3; }
+    let r4 = check_atomics();
+    if r4 != 0 { return r4; }
+    let r5 = check_pages_and_mem();
+    if r5 != 0 { return r5; }
+    let r6 = check_threads_and_futex();
+    if r6 != 0 { return r6; }
+    let r7 = check_darwin_fs_syscalls();
+    if r7 != 0 { return r7; }
+    0
+}

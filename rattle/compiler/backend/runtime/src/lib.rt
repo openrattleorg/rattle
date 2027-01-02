@@ -48,7 +48,7 @@ pub use config::RuntimeConfig;
 pub use fills::{Fills, Hole};
 pub use launch::MAX_STACK_BYTES;
 pub use library::set_up_library;
-use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
+use object::{Batch, Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
 pub use pages::map_stack;
 pub use thread::{
     enter_region, fill_in_pointers, find_region_size, find_stack_end, find_thread_pointer, load_locals_size,
@@ -95,7 +95,8 @@ pub fn object(
     with_start(main, calls, fills, start, tables, reserve)
 }
 
-/// The same for a link with no theorem, whose program libc may start.
+/// The same for a link with no theorem, whose program libc may start, and may make the calls that no theorem
+/// allows.
 pub fn unproved_object(
     main: Declaration,
     starter: Starter,
@@ -126,7 +127,11 @@ pub fn unproved_object(
             fills,
         ),
     };
-    with_start(main, calls, fills, start, tables, reserve)
+    let object = with_start(main, calls, fills, start, tables, reserve);
+    let imports = object.imports().to_vec();
+    let mut batches = object.into_batches();
+    batches.push(Batch::new(system_calls(calls::UNPROVED_CALLS, calls)));
+    Object::from_batches(batches, imports)
 }
 
 /// At least a page. The linker refuses a size that is too large.
@@ -253,8 +258,10 @@ fn report_if_wanted(wanted: &Calls) -> Vec<Definition>
 }
 
 fn system_calls(calls: &[(&str, u16, u8)], wanted: &Calls) -> Vec<Definition>
-    requires { map (λ call. (call.0.now, call.1, call.2)) calls.now ≡ map routine_for allowed }
-    ensures { HasAllowedCalls (wanted_by wanted.now) result }
+    ensures {
+        map (λ call. (call.0.now, call.1, call.2)) calls.now ≡ map routine_for allowed
+        → HasAllowedCalls (wanted_by wanted.now) result
+    }
 {
     let mut definitions = Vec::new();
     for call in calls {

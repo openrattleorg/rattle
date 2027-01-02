@@ -1,0 +1,461 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Names for a program's items that stay the same from one link to the next.
+//!
+//! A layout table numbers types in the order that it meets them, and an [`Interner`] numbers callees the
+//! same way, so neither number outlives its table. [`Canon`] gives each type, monomorphized callee and
+//! system call one number for as long as the program's types are the same, and [`CanonTarget`] is what a
+//! compiled piece refers to.
+
+use crate::buf::*;
+use crate::data::{CalleeKey, Interner};
+use base::ItemId;
+use layout::{Concrete, Types, View};
+use mir::{Generics, List, Term, TermBuf, Ty};
+use std::collections::HashMap;
+
+/// An item of the image, by a name that lasts.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CanonTarget {
+    Function(u32),
+    Descriptor(u32),
+    Table(u32),
+    Static(u64),
+    Local(u64),
+    Runtime(u64),
+    Syscall(u32),
+    ForeignAdapter(u64),
+}
+
+/// The types that both a layout table and [`Canon`] have a number for.
+#[derive(Drop)]
+pub(crate) struct KnownTypes {
+    concrete: HashMap<u32, Concrete>,
+    canonical: HashMap<Concrete, u32>,
+}
+
+impl KnownTypes {
+    /// Starts an empty cache of translations between one layout table and the persistent numbering.
+    pub(crate) fn new() -> Self {
+        KnownTypes { concrete: HashMap::new(), canonical: HashMap::new() }
+    }
+}
+
+/// The names of what one routine or data item refers to, in the order that it was first met.
+#[derive(Drop)]
+pub(crate) struct Mentions {
+    pub(crate) order: Vec<CanonTarget>,
+    names: HashMap<ItemKey, CanonTarget>,
+}
+
+impl Mentions {
+    /// Converts a piece's reference to its persistent name, with runtime IDs already in canonical form.
+    pub(crate) fn target(&self, key: ItemKey) -> Result<CanonTarget, String> {
+        if key.kind == KIND_RUNTIME {
+            return Ok(CanonTarget::Runtime(key.id));
+        }
+        self.names.get(&key).copied().ok_or_else(
+            || format!("arm64: item kind {} id {} was not interned", key.kind, key.id),
+        )
+    }
+}
+
+/// The names that a program's types, callees and system calls have.
+#[derive(Drop)]
+pub(crate) struct Canon {
+    types: CanonTypes,
+    callees: CanonCallees,
+    syscalls: CanonSyscalls,
+}
+
+impl Canon {
+    /// Starts the persistent number tables used across compatible link rounds.
+    pub(crate) fn new() -> Self {
+        Canon {
+            types: CanonTypes::new(),
+            callees: CanonCallees::new(),
+            syscalls: CanonSyscalls::new(),
+        }
+    }
+
+    /// The function `id`, which has no generic arguments.
+    pub(crate) fn plain_function(&mut self, id: ItemId) -> u32 {
+        self.callees.intern(id, Vec::new())
+    }
+
+    /// Looks up the source item ID shared by all instantiations of a canonical callee.
+    pub(crate) fn function(&self, callee: u32) -> Option<ItemId> {
+        Some(self.callees.items.get(callee as usize)?.id)
+    }
+
+    /// How deeply the generic arguments of a function nest.
+    pub(crate) fn depth(&self, callee: u32) -> u32 {
+        match self.callees.items.get(callee as usize) {
+            Some(key) => self.types.deepest(&key.args),
+            None => 0,
+        }
+    }
+
+    /// Looks up the original system-call name for a canonical call number.
+    pub(crate) fn syscall(&self, call: u32) -> Option<&str> {
+        Some(self.syscalls.names.get(call as usize)?.as_str())
+    }
+
+    /// The generic arguments of a function, in the numbering of `types`.
+    #[partial]
+    pub(crate) fn arguments(
+        &self,
+        callee: u32,
+        types: &mut Types<'_>,
+        known: &mut KnownTypes,
+    ) -> Result<Vec<Concrete>, String> {
+        let Some(key) = self.callees.items.get(callee as usize) else {
+            return Err(String::from("arm64: missing canonical callee"));
+        };
+        let mut arguments = Vec::with_capacity(key.args.len());
+        for &argument in &key.args {
+            arguments.push(self.types.to_concrete(argument, types, known)?);
+        }
+        Ok(arguments)
+    }
+
+    /// A type or witness, in the numbering of `types`.
+    #[partial]
+    pub(crate) fn concrete(
+        &self,
+        id: u32,
+        types: &mut Types<'_>,
+        known: &mut KnownTypes,
+    ) -> Result<Concrete, String> {
+        self.types.to_concrete(id, types, known)
+    }
+
+    /// Names everything that `interner` met.
+    #[partial]
+    pub(crate) fn mentions(
+        &mut self,
+        interner: &Interner,
+        types: &Types<'_>,
+        known: &mut KnownTypes,
+    ) -> Result<Mentions, String> {
+        let mut order = Vec::with_capacity(interner.worklist.len());
+        let mut names = HashMap::new();
+        for &key in &interner.worklist {
+            let target = self.name(key, interner, types, known)?;
+            order.push(target);
+            names.insert(key, target);
+        }
+        Ok(Mentions { order, names })
+    }
+
+    /// Translates a worklist key using the interner and layout table that produced it.
+    #[partial]
+    fn name(
+        &mut self,
+        key: ItemKey,
+        interner: &Interner,
+        types: &Types<'_>,
+        known: &mut KnownTypes,
+    ) -> Result<CanonTarget, String> {
+        let position = key.id as usize;
+        let named = match key.kind {
+            KIND_FUNCTION => interner.callees.get(position).map(
+                |callee| CanonTarget::Function(self.callee(callee, types, known)),
+            ),
+            KIND_DESCRIPTOR => interner.callees.get(position).map(
+                |callee| CanonTarget::Descriptor(self.callee(callee, types, known)),
+            ),
+            KIND_TABLE => interner.tables.get(position).map(
+                |&table| CanonTarget::Table(self.types.from_concrete(types, table, known)),
+            ),
+            KIND_SYSCALL => interner.syscalls.get(position).map(
+                |name| CanonTarget::Syscall(self.syscalls.intern(name.as_str())),
+            ),
+            KIND_FOREIGN_ADAPTER => interner.foreign_adapters.get(position).map(
+                |adapter| CanonTarget::ForeignAdapter(adapter.to_bits()),
+            ),
+            KIND_STATIC => Some(CanonTarget::Static(key.id)),
+            KIND_LOCAL => Some(CanonTarget::Local(key.id)),
+            KIND_RUNTIME => Some(CanonTarget::Runtime(key.id)),
+            _ => None,
+        };
+        named.ok_or_else(
+            || format!("arm64: item kind {} id {} is not in its interner", key.kind, key.id),
+        )
+    }
+
+    /// Interns an instantiated function under its item ID and table-independent argument IDs.
+    #[partial]
+    fn callee(&mut self, callee: &CalleeKey, types: &Types<'_>, known: &mut KnownTypes) -> u32 {
+        let mut arguments = Vec::with_capacity(callee.args.len());
+        for &argument in &callee.args {
+            arguments.push(self.types.from_concrete(types, argument, known));
+        }
+        self.callees.intern(callee.id, arguments)
+    }
+}
+
+/// Table-independent structural representation of a `layout::Concrete` handle.
+#[derive(Clone, PartialEq, Eq, Hash, Drop)]
+enum CanonNode {
+    Scalar(Ty),
+    Array(u32, u64),
+    Simd(u32, u64),
+    MaybeUninit(u32),
+    Const(u64),
+    Instance(ItemId, Vec<u32>),
+    Witness(ItemId, Vec<u32>),
+}
+
+/// Persistent canonical type table (stable across rounds while `type_impl_map` is compatible).
+#[derive(Drop)]
+struct CanonTypes {
+    map: HashMap<CanonNode, u32>,
+    nodes: Vec<CanonNode>,
+    /// How many types are around the innermost one of each node.
+    depths: Vec<u32>,
+}
+
+impl CanonTypes {
+    /// Starts an empty structural type table with a parallel depth cache.
+    fn new() -> Self {
+        CanonTypes {
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            depths: Vec::new(),
+        }
+    }
+
+    /// Deduplicates a structural type and caches its nesting depth for instantiation limits.
+    fn intern(&mut self, node: CanonNode) -> u32 {
+        if let Some(&id) = self.map.get(&node) {
+            return id;
+        }
+        let id = self.nodes.len() as u32;
+        let depth = match &node {
+            CanonNode::Scalar(_) | CanonNode::Const(_) => 0,
+            CanonNode::Array(inner, _) | CanonNode::Simd(inner, _) | CanonNode::MaybeUninit(inner) => {
+                self.deepest(&[*inner]).wrapping_add(1)
+            }
+            // What takes no arguments adds no level, as in `measure_key_procedure` in
+            // compiler/backend/abi/tables/runtime.
+            CanonNode::Instance(_, arguments) | CanonNode::Witness(_, arguments) => {
+                if arguments.is_empty() { 0 } else { self.deepest(arguments).wrapping_add(1) }
+            }
+        };
+        self.depths.push(depth);
+        self.nodes.push(node.clone());
+        self.map.insert(node, id);
+        id
+    }
+
+    /// Finds the maximum cached argument depth, using zero for empty or missing entries.
+    fn deepest(&self, ids: &[u32]) -> u32 {
+        let mut deepest: u32 = 0;
+        for &id in ids {
+            deepest = deepest.max(self.depths.get(id as usize).copied().unwrap_or(0));
+        }
+        deepest
+    }
+
+    /// Recursively names a layout type or witness and caches the layout handle for later lookups.
+    #[partial]
+    fn from_concrete(
+        &mut self,
+        types: &Types<'_>,
+        c: Concrete,
+        known: &mut KnownTypes,
+    ) -> u32 {
+        if let Some(&id) = known.canonical.get(&c) {
+            return id;
+        }
+        let node = match types.view(c) {
+            View::Scalar(ty) => CanonNode::Scalar(ty),
+            View::Const(n) => CanonNode::Const(n),
+            View::Array(elem, len) => {
+                let eid = self.from_concrete(types, elem, known);
+                CanonNode::Array(eid, len)
+            }
+            View::Simd(lane, count) => {
+                let lid = self.from_concrete(types, lane, known);
+                CanonNode::Simd(lid, count)
+            }
+            View::MaybeUninit(inner) => {
+                let iid = self.from_concrete(types, inner, known);
+                CanonNode::MaybeUninit(iid)
+            }
+            View::Instance(item_id) => {
+                let raw_args = types.arguments_of(c);
+                let mut arg_ids = Vec::with_capacity(raw_args.len());
+                for a in raw_args {
+                    arg_ids.push(self.from_concrete(types, a, known));
+                }
+                CanonNode::Instance(item_id, arg_ids)
+            }
+            View::Witness(item_id) => {
+                let raw_args = types.arguments_of(c);
+                let mut arg_ids = Vec::with_capacity(raw_args.len());
+                for a in raw_args {
+                    arg_ids.push(self.from_concrete(types, a, known));
+                }
+                CanonNode::Witness(item_id, arg_ids)
+            }
+        };
+        let id = self.intern(node);
+        known.canonical.insert(c, id);
+        id
+    }
+
+    /// Rebuilds a canonical type or witness as MIR terms, sharing subterms within the buffer.
+    #[partial]
+    fn emit_term(
+        &self,
+        id: u32,
+        buf: &mut TermBuf,
+        local: &mut HashMap<u32, u32>,
+        emitted: &mut Vec<(u32, u32)>,
+    ) -> Result<u32, String> {
+        if let Some(&tidx) = local.get(&id) {
+            return Ok(tidx);
+        }
+        let Some(node) = self.nodes.get(id as usize) else {
+            return Err(String::from("arm64: missing canonical type node"));
+        };
+        let tidx = match node {
+            CanonNode::Scalar(ty) => buf.push(&Term::Type(*ty)),
+            CanonNode::Const(n) => buf.push(&Term::Const(*n)),
+            CanonNode::Array(elem, len) => {
+                let ei = self.emit_term(*elem, buf, local, emitted)?;
+                buf.push(&Term::FixedArray(Ty::Term(ei), *len))
+            }
+            CanonNode::Simd(lane, count) => {
+                let li = self.emit_term(*lane, buf, local, emitted)?;
+                if *count <= u32::MAX as u64 {
+                    buf.push(&Term::FixedSimd(Ty::Term(li), *count as u32))
+                } else {
+                    let ci = buf.push(&Term::Const(*count));
+                    buf.push(&Term::Simd(li, ci))
+                }
+            }
+            CanonNode::MaybeUninit(inner) => {
+                let ii = self.emit_term(*inner, buf, local, emitted)?;
+                buf.push(&Term::MaybeUninit(Ty::Term(ii)))
+            }
+            CanonNode::Instance(item_id, args) => {
+                let mut arg_tidxs = Vec::with_capacity(args.len());
+                for &a in args {
+                    arg_tidxs.push(self.emit_term(a, buf, local, emitted)?);
+                }
+                buf.push(&Term::Named(*item_id, List::new(arg_tidxs.as_slice())))
+            }
+            CanonNode::Witness(item_id, args) => {
+                let mut arg_tidxs = Vec::with_capacity(args.len());
+                for &a in args {
+                    arg_tidxs.push(self.emit_term(a, buf, local, emitted)?);
+                }
+                buf.push(&Term::Impl(*item_id, List::new(arg_tidxs.as_slice())))
+            }
+        };
+        local.insert(id, tidx);
+        emitted.push((id, tidx));
+        Ok(tidx)
+    }
+
+    /// Instantiates a canonical type or witness in the active layout table and caches both directions.
+    #[partial]
+    fn to_concrete(
+        &self,
+        id: u32,
+        types: &mut Types<'_>,
+        known: &mut KnownTypes,
+    ) -> Result<Concrete, String> {
+        if let Some(&c) = known.concrete.get(&id) {
+            return Ok(c);
+        }
+        let mut buf = TermBuf::new();
+        let mut local: HashMap<u32, u32> = HashMap::new();
+        let mut emitted: Vec<(u32, u32)> = Vec::new();
+        let root_tidx = self.emit_term(id, &mut buf, &mut local, &mut emitted)?;
+        let generics = Generics {
+            parameter_count: 0,
+            terms: buf.as_list(),
+        };
+        let env = types
+            .instantiate(&generics, &[])
+            .map_err(|_| String::from("arm64: materialize canonical type failed"))?;
+        for &(cid, tidx) in &emitted {
+            if let Ok(c) = env.lookup(tidx) {
+                known.concrete.insert(cid, c);
+                known.canonical.insert(c, cid);
+            }
+        }
+        env.lookup(root_tidx)
+            .map_err(|_| String::from("arm64: canonical type lookup failed"))
+    }
+}
+
+/// Persistent canonical callee table mapping `(ItemId, Vec<CanonTypeId>)` -> dense `u32`.
+#[derive(Clone, PartialEq, Eq, Hash, Drop)]
+struct CanonCalleeKey {
+    id: ItemId,
+    args: Vec<u32>,
+}
+
+/// Stores stable indices for each distinct function and canonical argument list.
+#[derive(Drop)]
+struct CanonCallees {
+    map: HashMap<CanonCalleeKey, u32>,
+    items: Vec<CanonCalleeKey>,
+}
+
+impl CanonCallees {
+    /// Starts the table of function instantiations used by the persistent linker.
+    fn new() -> Self {
+        CanonCallees {
+            map: HashMap::new(),
+            items: Vec::new(),
+        }
+    }
+
+    /// Returns the existing dense callee number or assigns the next one for a new instantiation.
+    fn intern(&mut self, id: ItemId, args: Vec<u32>) -> u32 {
+        let key = CanonCalleeKey { id, args };
+        if let Some(&ccid) = self.map.get(&key) {
+            return ccid;
+        }
+        let ccid = self.items.len() as u32;
+        self.items.push(key.clone());
+        self.map.insert(key, ccid);
+        ccid
+    }
+}
+
+/// Persistent syscall name interner.
+#[derive(Drop)]
+struct CanonSyscalls {
+    map: HashMap<String, u32>,
+    names: Vec<String>,
+}
+
+impl CanonSyscalls {
+    /// Starts the table that preserves system-call names between link rounds.
+    fn new() -> Self {
+        CanonSyscalls {
+            map: HashMap::new(),
+            names: Vec::new(),
+        }
+    }
+
+    /// Returns a stable dense number for a system-call name, assigning it on first encounter.
+    fn intern(&mut self, name: &str) -> u32 {
+        let s = String::from(name);
+        if let Some(&sid) = self.map.get(&s) {
+            return sid;
+        }
+        let sid = self.names.len() as u32;
+        self.names.push(s.clone());
+        self.map.insert(s, sid);
+        sid
+    }
+}

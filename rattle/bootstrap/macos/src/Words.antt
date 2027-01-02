@@ -1,0 +1,323 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- ARM64 code generation for RattleMini.Words expressions.
+-- Working registers: X0 (primary), X1 (secondary), X2..X7 (multi-word/loop regs).
+-- Temporaries live at [SP + 8 * depth] (inside the reserved 256-byte frame region, zero red zone).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64, Bits8
+from RattleIntegers.Integer use negative, pos, ℤ
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleMacOS.Arm64 use
+    BaseReg, Cond, Fp, Reg, TlsReg, add_imm, add_reg, adcs_reg, adds_reg, addv_8b, and_reg,
+    asr_imm, asrv, clz, cmp_imm, cmp_reg, cnt_8b, cset, eor_reg, fmov_from_gpr, ldr_uoff, lsl_imm,
+    lslv, lsr_imm, lsrv, mov_reg, movz, msub, mul, orr_reg, rbit, sbc_reg, sbcs_reg, sub_imm,
+    sub_reg, subs_reg, sxt, udiv, umov_b0, umulh, uxt
+from RattleMacOS.Code use
+    Code, add_const, given, insn, insns, invalid, jump, jump_back, jump_if, jump_if_size,
+    jump_size, load_at, load_imm, size_of, store_pos, sub_const, ◌++◌
+from RattleMacOS.Runtime use load_u32_fixed
+from RattleMini.Frames use temporary_bytes
+from RattleMini.Item use Item, Places
+from RattleMini.Words use
+    Binary, Half, Unary, Word, above, add, address_of, and, below, binary, choose, compare_bytes,
+    count_ones, divide, high, is_below, is_equal, is_less, leading_zeros, load, long_quotient,
+    long_remainder, low, multiply, multiply_high, number, or, remainder, shift_left, shift_right,
+    shift_right_signed, sign_extend_from, subtract, thread_pointer, trailing_zeros, unary, xor,
+    zero_extend
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Frame-relative addresses
+
+pub record FrameAddr : Type 0 where
+  pub base : Reg
+  pub offset : ℤ
+
+abbrev pub over : Reg → ℕ → FrameAddr
+over r off = record { base = r; offset = pos off }
+
+abbrev pub under : Reg → ℕ → FrameAddr
+under r off = record { base = r; offset = negative off }
+
+-- ---- Temporaries in [SP + 8*depth] (inside the allocated frame, never below SP)
+
+unfoldable pub spill : (depth : ℕ) → Code
+spill depth =
+    given (leb (8 * depth + 8) temporary_bytes) (store_pos Bits64 Reg.X0 Reg.Sp (8 * depth))
+
+unfoldable pub reload : Reg → (depth : ℕ) → Code
+reload r depth = insn (ldr_uoff Bits64 r Reg.Sp depth)
+
+-- ---- Operands that fit directly
+
+unfoldable pub small_imm12 : Word → Option ℕ
+small_imm12 (number n) = only_if (ltb n 4096) n
+small_imm12 _ = none
+
+unfoldable pub small_u32 : Word → Option ℕ
+small_u32 (number n) = only_if (ltb n (2 ^ 31)) n
+small_u32 _ = none
+
+unfoldable pub displacement : Binary → Word → Option ℕ
+displacement add b = small_u32 b
+displacement _ _ = none
+
+unfoldable pub depth_of : Word → Option ℕ
+depth_of (below offset) = some offset
+depth_of _ = none
+
+unfoldable pub frame_address : Word → Option FrameAddr
+frame_address (below offset) = some (under Fp offset)
+frame_address (above offset) = some (over Fp offset)
+frame_address (binary op a b) =
+    bind (depth_of a)
+      λ offset. bind (displacement op b) λ n. only_if (leb n offset) (under Fp (offset - n))
+frame_address _ = none
+
+-- ---- Operators
+
+unfoldable pub unary_code : Unary → Reg → Code
+unary_code (zero_extend w) r = insn (uxt w r r)
+unary_code (sign_extend_from w) r = insn (sxt w r r)
+unary_code leading_zeros r = insn (clz r r)
+unary_code trailing_zeros r = insns [ rbit r r, clz r r ]
+unary_code count_ones r =
+    insns [ fmov_from_gpr true 0 r, cnt_8b 0 0, addv_8b 0 0, umov_b0 r 0 ]
+
+abbrev pub flag_reg : Cond → Reg → Reg → Code
+flag_reg c r other = insns [ cmp_reg r other, cset r c ]
+
+abbrev pub flag_imm : Cond → Reg → ℕ → Code
+flag_imm c r imm = insns [ cmp_imm r imm, cset r c ]
+
+-- Direct single-register immediate operations (no second register needed)
+unfoldable pub direct : Binary → (b : Word) → Option (Reg → Code)
+direct add b = bind (small_imm12 b) λ n. some λ r. insn (add_imm r r n)
+direct subtract b = bind (small_imm12 b) λ n. some λ r. insn (sub_imm r r n)
+direct is_equal b = bind (small_imm12 b) λ n. some λ r. flag_imm Cond.Eq r n
+direct is_below b = bind (small_imm12 b) λ n. some λ r. flag_imm Cond.Lo r n
+direct is_less b = bind (small_imm12 b) λ n. some λ r. flag_imm Cond.Lt r n
+direct shift_left b = bind (small_u32 b) λ n. some λ r. insn (lsl_imm r r (n % 64))
+direct shift_right b = bind (small_u32 b) λ n. some λ r. insn (lsr_imm r r (n % 64))
+direct shift_right_signed b = bind (small_u32 b) λ n. some λ r. insn (asr_imm r r (n % 64))
+direct _ _ = none
+
+-- Binary operations with first operand in X0, second operand in X1, result in X0.
+unfoldable pub on_registers : Binary → Code
+on_registers add = insn (add_reg Reg.X0 Reg.X0 Reg.X1)
+on_registers subtract = insn (sub_reg Reg.X0 Reg.X0 Reg.X1)
+on_registers multiply = insn (mul Reg.X0 Reg.X0 Reg.X1)
+on_registers multiply_high = insn (umulh Reg.X0 Reg.X0 Reg.X1)
+on_registers divide = insn (udiv Reg.X0 Reg.X0 Reg.X1)
+on_registers remainder = insns [ udiv Reg.X2 Reg.X0 Reg.X1, msub Reg.X0 Reg.X2 Reg.X1 Reg.X0 ]
+on_registers and = insn (and_reg Reg.X0 Reg.X0 Reg.X1)
+on_registers or = insn (orr_reg Reg.X0 Reg.X0 Reg.X1)
+on_registers xor = insn (eor_reg Reg.X0 Reg.X0 Reg.X1)
+on_registers shift_left = insn (lslv Reg.X0 Reg.X0 Reg.X1)
+on_registers shift_right = insn (lsrv Reg.X0 Reg.X0 Reg.X1)
+on_registers shift_right_signed = insn (asrv Reg.X0 Reg.X0 Reg.X1)
+on_registers is_equal = flag_reg Cond.Eq Reg.X0 Reg.X1
+on_registers is_below = flag_reg Cond.Lo Reg.X0 Reg.X1
+on_registers is_less = flag_reg Cond.Lt Reg.X0 Reg.X1
+
+unfoldable pub fails_if : Binary → Option Cond
+fails_if is_equal = some Cond.Ne
+fails_if is_below = some Cond.Hs
+fails_if is_less = some Cond.Ge
+fails_if _ = none
+
+-- ---- Loops (128-bit division and byte comparison)
+
+unfoldable pub until_zero : Reg → (body : Code) → Code
+until_zero r body =
+    let test = insn (cmp_imm r 0) in
+    test
+    ++ jump_if Cond.Eq (size_of body + jump_size)
+    ++ body
+    ++ jump_back (size_of test + jump_if_size + size_of body + jump_size)
+
+-- Shift (X4:X3:X2:X0) left by 1 bit.
+abbrev pub double : Code
+double =
+    insns [
+      adds_reg Reg.X0 Reg.X0 Reg.X0,
+      adcs_reg Reg.X2 Reg.X2 Reg.X2,
+      adcs_reg Reg.X3 Reg.X3 Reg.X3,
+      adcs_reg Reg.X4 Reg.X4 Reg.X4
+    ]
+
+-- Compare (X4:X3) against divisor (X5:X1). Sets C=0 (Cond.Lo) iff (X4:X3) < (X5:X1).
+abbrev pub compare_long : Code
+compare_long = insns [ subs_reg Reg.Xzr Reg.X3 Reg.X1, sbcs_reg Reg.Xzr Reg.X4 Reg.X5 ]
+
+-- Subtract (X5:X1) from (X4:X3) and set bit 0 of quotient X0.
+abbrev pub take_divisor : Code
+take_divisor =
+    insns [ subs_reg Reg.X3 Reg.X3 Reg.X1, sbc_reg Reg.X4 Reg.X4 Reg.X5, add_imm Reg.X0 Reg.X0 1 ]
+
+unfoldable pub division_step : Code
+division_step =
+    double
+    ++ compare_long
+    ++ jump_if Cond.Lo (size_of take_divisor)
+    ++ take_divisor
+    ++ insn (sub_imm Reg.X6 Reg.X6 1)
+
+-- Divides unsigned 128-bit X2:X0 by X5:X1; quotient in X2:X0, remainder in X4:X3.
+unfoldable pub long_division : Code
+long_division =
+    insns [ movz Reg.X3 0 0, movz Reg.X4 0 0, movz Reg.X6 128 0 ] ++ until_zero Reg.X6 division_step
+
+abbrev pub in_half : Half → (low_word high_word : Reg) → Code
+in_half low r _ = insn (mov_reg Reg.X0 r)
+in_half high _ r = insn (mov_reg Reg.X0 r)
+
+-- Compare X1 bytes at X4 (left) and X3 (right); result in X0 (-1, 0, or 1).
+abbrev pub next_byte : Code
+next_byte =
+    insns [ movz Reg.X0 0 0, add_imm Reg.X4 Reg.X4 1, add_imm Reg.X3 Reg.X3 1, sub_imm Reg.X1 Reg.X1 1 ]
+
+unfoldable pub comparison_step : Code
+comparison_step =
+    let unless_above = jump_if Cond.Hi (size_of next_byte + jump_size) ++ next_byte in
+    let unless_below = insn (movz Reg.X0 1 0) ++ unless_above in
+    insns [
+      ldr_uoff Bits8 Reg.X2 Reg.X4 0,
+      ldr_uoff Bits8 Reg.X5 Reg.X3 0,
+      cmp_reg Reg.X2 Reg.X5
+    ]
+    ++ load_imm Reg.X0 (2 ^ 64 - 1)
+    ++ jump_if Cond.Lo (size_of unless_below + jump_size)
+    ++ unless_below
+
+abbrev pub next_word : Code
+next_word = insns [ add_imm Reg.X4 Reg.X4 8, add_imm Reg.X3 Reg.X3 8, sub_imm Reg.X1 Reg.X1 8 ]
+
+unfoldable pub skip_equal_words : Code
+skip_equal_words =
+    let test = insn (cmp_imm Reg.X1 8) in
+    let body =
+      insns [ ldr_uoff Bits64 Reg.X2 Reg.X4 0, ldr_uoff Bits64 Reg.X5 Reg.X3 0, cmp_reg Reg.X2 Reg.X5 ]
+      ++ jump_if Cond.Ne (size_of next_word + jump_size)
+      ++ next_word in
+    test
+    ++ jump_if Cond.Lo (size_of body + jump_size)
+    ++ body
+    ++ jump_back (size_of test + jump_if_size + size_of body + jump_size)
+
+unfoldable pub comparison : Code
+comparison =
+    insns [ mov_reg Reg.X4 Reg.X0, movz Reg.X0 0 0 ]
+    ++ skip_equal_words
+    ++ until_zero Reg.X1 comparison_step
+
+-- ---- Word expression compiler
+
+unfoldable pub is_chain : Word → Bool
+is_chain (load _ address) = is_chain address
+is_chain (unary _ a) = is_chain a
+is_chain (binary op a b) = is_some (direct op b) && is_chain a
+is_chain (choose _ _ _) = false
+is_chain (long_quotient _ _ _ _ _) = false
+is_chain (long_remainder _ _ _ _ _) = false
+is_chain (compare_bytes _ _ _) = false
+is_chain _ = true
+
+abbrev pub Target : Type 0
+Target = Reg → (depth : ℕ) → Code
+
+-- Evaluates first into X0 and second into X1.
+unfoldable pub operands : (first second : Target) (second_is_chain : Bool) (depth : ℕ) → Code
+operands first second true depth = first Reg.X0 depth ++ second Reg.X1 depth
+operands first second false depth =
+    (second Reg.X0 depth ++ spill depth) ++ first Reg.X0 (depth + 1) ++ reload Reg.X1 depth
+
+unfoldable pub long_operands : (a b c d : Target) (depth : ℕ) → Code
+long_operands a b c d depth =
+    (d Reg.X0 depth ++ spill depth)
+    ++ (c Reg.X0 (depth + 1) ++ spill (depth + 1))
+    ++ (b Reg.X0 (depth + 2) ++ spill (depth + 2))
+    ++ a Reg.X0 (depth + 3)
+    ++ reload Reg.X5 depth
+    ++ reload Reg.X1 (depth + 1)
+    ++ reload Reg.X2 (depth + 2)
+
+unfoldable pub comparing : (first second : Target) → Word → (depth : ℕ) → Code
+comparing first second b depth = elim (small_imm12 b) [
+  | some n ↦ first Reg.X0 depth ++ insn (cmp_imm Reg.X0 n)
+  | none ↦ operands first second (is_chain b) depth ++ insn (cmp_reg Reg.X0 Reg.X1)
+]
+
+unfoldable pub skipping : Option (Code × Cond) → Target → (depth distance : ℕ) → Code
+skipping (some compared) _ _ distance = compared.0 ++ jump_if compared.1 distance
+skipping none test depth distance =
+    test Reg.X0 depth ++ insn (cmp_imm Reg.X0 0) ++ jump_if Cond.Eq distance
+
+mod _ (places : Places) where
+  -- Size-invariant 12-byte computation of `BaseReg + offset_of(item)` into `r`.
+  unfoldable pub item_address : Reg → Item → Code
+  item_address r item = RattleMacOS.Code.mention item ++ elim (places item) [
+    | some offset ↦
+        given (ltb offset (2 ^ 31))
+          (load_u32_fixed r offset ++ insn (add_reg r BaseReg r))
+    | none ↦ invalid
+  ]
+
+  unfoldable mutual
+    pub into : Word → Target
+    into (number n) r _ = load_imm r (n % 2 ^ 64)
+    into (below offset) r _ = sub_const r Fp offset
+    into (above offset) r _ = add_const r Fp offset
+    into (address_of item) r _ = item_address r item
+    into thread_pointer r _ = insn (mov_reg r TlsReg)
+    into (load w address) r depth = elim (frame_address address) [
+      | some it ↦ load_at w r it.base it.offset
+      | none ↦ elim (based address r depth) [
+        | some it ↦ it.0 ++ load_at w r r (pos it.1)
+        | none ↦ into address r depth ++ insn (ldr_uoff w r r 0)
+      ]
+    ]
+    into (unary op a) r depth = into a r depth ++ unary_code op r
+    into (binary op a b) r depth = elim (direct op b) [
+      | some code ↦ into a r depth ++ code r
+      | none ↦ operands (into a) (into b) (is_chain b) depth ++ on_registers op
+    ]
+    into (choose test a b) _ depth =
+        let first = into a Reg.X0 depth in
+        let second = into b Reg.X0 depth in
+        skipping (compared test depth) (into test) depth (size_of first + jump_size)
+        ++ first
+        ++ jump (size_of second)
+        ++ second
+    into (long_quotient half a b c d) _ depth =
+        long_operands (into a) (into b) (into c) (into d) depth
+        ++ long_division
+        ++ in_half half Reg.X0 Reg.X2
+    into (long_remainder half a b c d) _ depth =
+        long_operands (into a) (into b) (into c) (into d) depth
+        ++ long_division
+        ++ in_half half Reg.X3 Reg.X4
+    into (compare_bytes left right count) _ depth =
+        (into right Reg.X0 depth ++ spill depth)
+        ++ operands (into left) (into count) (is_chain count) (depth + 1)
+        ++ reload Reg.X3 depth
+        ++ comparison
+
+    pub based : Word → Reg → (depth : ℕ) → Option (Code × ℕ)
+    based (binary op a b) r depth = bind (displacement op b) λ n. some (into a r depth, n)
+    based _ _ _ = none
+
+    pub compared : Word → (depth : ℕ) → Option (Code × Cond)
+    compared (binary op a b) depth =
+        bind (fails_if op) λ c. some (comparing (into a) (into b) b depth, c)
+    compared _ _ = none
+
+  abbrev pub word_code : Word → (depth : ℕ) → Code
+  word_code word = into word Reg.X0
+
+  abbrev pub jump_if_zero : Word → (depth distance : ℕ) → Code
+  jump_if_zero test depth = skipping (compared test depth) (into test) depth

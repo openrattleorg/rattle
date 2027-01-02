@@ -1,0 +1,300 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle SHA-256 and Apple Silicon ad-hoc `LC_CODE_SIGNATURE` SuperBlob builder.
+//! Produces deterministic, kernel-accepted arm64 Mach-O signatures without invoking `codesign`.
+
+macro_rules! sha_round {
+    ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $w:ident) => {{
+        let s1 = (($e >> 6) | ($e << 26)) ^ (($e >> 11) | ($e << 21)) ^ (($e >> 25) | ($e << 7));
+        let ch = ($e & $f) ^ ((!$e) & $g);
+        let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add($k).wrapping_add($w);
+        let s0 = (($a >> 2) | ($a << 30)) ^ (($a >> 13) | ($a << 19)) ^ (($a >> 22) | ($a << 10));
+        let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+        $d = $d.wrapping_add(t1);
+        $h = t1.wrapping_add(s0).wrapping_add(maj);
+    }};
+}
+
+macro_rules! sha_sched {
+    ($w0:ident, $w1:ident, $w9:ident, $w14:ident) => {{
+        let s0 = (($w1 >> 7) | ($w1 << 25)) ^ (($w1 >> 18) | ($w1 << 14)) ^ ($w1 >> 3);
+        let s1 = (($w14 >> 17) | ($w14 << 15)) ^ (($w14 >> 19) | ($w14 << 13)) ^ ($w14 >> 10);
+        $w0 = $w0.wrapping_add(s0).wrapping_add($w9).wrapping_add(s1);
+    }};
+}
+
+macro_rules! sha_sched_block16 {
+    (
+        $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident,
+        $w0:ident, $w1:ident, $w2:ident, $w3:ident, $w4:ident, $w5:ident, $w6:ident, $w7:ident,
+        $w8:ident, $w9:ident, $w10:ident, $w11:ident, $w12:ident, $w13:ident, $w14:ident, $w15:ident,
+        $k0:expr, $k1:expr, $k2:expr, $k3:expr, $k4:expr, $k5:expr, $k6:expr, $k7:expr,
+        $k8:expr, $k9:expr, $k10:expr, $k11:expr, $k12:expr, $k13:expr, $k14:expr, $k15:expr
+    ) => {{
+        sha_sched!($w0, $w1, $w9, $w14);
+        sha_round!($a, $b, $c, $d, $e, $f, $g, $h, $k0, $w0);
+        sha_sched!($w1, $w2, $w10, $w15);
+        sha_round!($h, $a, $b, $c, $d, $e, $f, $g, $k1, $w1);
+        sha_sched!($w2, $w3, $w11, $w0);
+        sha_round!($g, $h, $a, $b, $c, $d, $e, $f, $k2, $w2);
+        sha_sched!($w3, $w4, $w12, $w1);
+        sha_round!($f, $g, $h, $a, $b, $c, $d, $e, $k3, $w3);
+        sha_sched!($w4, $w5, $w13, $w2);
+        sha_round!($e, $f, $g, $h, $a, $b, $c, $d, $k4, $w4);
+        sha_sched!($w5, $w6, $w14, $w3);
+        sha_round!($d, $e, $f, $g, $h, $a, $b, $c, $k5, $w5);
+        sha_sched!($w6, $w7, $w15, $w4);
+        sha_round!($c, $d, $e, $f, $g, $h, $a, $b, $k6, $w6);
+        sha_sched!($w7, $w8, $w0, $w5);
+        sha_round!($b, $c, $d, $e, $f, $g, $h, $a, $k7, $w7);
+        sha_sched!($w8, $w9, $w1, $w6);
+        sha_round!($a, $b, $c, $d, $e, $f, $g, $h, $k8, $w8);
+        sha_sched!($w9, $w10, $w2, $w7);
+        sha_round!($h, $a, $b, $c, $d, $e, $f, $g, $k9, $w9);
+        sha_sched!($w10, $w11, $w3, $w8);
+        sha_round!($g, $h, $a, $b, $c, $d, $e, $f, $k10, $w10);
+        sha_sched!($w11, $w12, $w4, $w9);
+        sha_round!($f, $g, $h, $a, $b, $c, $d, $e, $k11, $w11);
+        sha_sched!($w12, $w13, $w5, $w10);
+        sha_round!($e, $f, $g, $h, $a, $b, $c, $d, $k12, $w12);
+        sha_sched!($w13, $w14, $w6, $w11);
+        sha_round!($d, $e, $f, $g, $h, $a, $b, $c, $k13, $w13);
+        sha_sched!($w14, $w15, $w7, $w12);
+        sha_round!($c, $d, $e, $f, $g, $h, $a, $b, $k14, $w14);
+        sha_sched!($w15, $w0, $w8, $w13);
+        sha_round!($b, $c, $d, $e, $f, $g, $h, $a, $k15, $w15);
+    }};
+}
+
+/// Writes one byte of the block being padded, ignoring an index outside it.
+fn set_u8(a: &mut [u8], i: usize, v: u8) {
+    if let Some(slot) = a.get_mut(i) {
+        *slot = v;
+    }
+}
+
+/// Mixes one 64-byte block into the eight words of the running hash.
+fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let &[
+        b0, b1, b2, b3, b4, b5, b6, b7,
+        b8, b9, b10, b11, b12, b13, b14, b15,
+        b16, b17, b18, b19, b20, b21, b22, b23,
+        b24, b25, b26, b27, b28, b29, b30, b31,
+        b32, b33, b34, b35, b36, b37, b38, b39,
+        b40, b41, b42, b43, b44, b45, b46, b47,
+        b48, b49, b50, b51, b52, b53, b54, b55,
+        b56, b57, b58, b59, b60, b61, b62, b63,
+    ] = block;
+
+    let mut w0 = ((b0 as u32) << 24) | ((b1 as u32) << 16) | ((b2 as u32) << 8) | (b3 as u32);
+    let mut w1 = ((b4 as u32) << 24) | ((b5 as u32) << 16) | ((b6 as u32) << 8) | (b7 as u32);
+    let mut w2 = ((b8 as u32) << 24) | ((b9 as u32) << 16) | ((b10 as u32) << 8) | (b11 as u32);
+    let mut w3 = ((b12 as u32) << 24) | ((b13 as u32) << 16) | ((b14 as u32) << 8) | (b15 as u32);
+    let mut w4 = ((b16 as u32) << 24) | ((b17 as u32) << 16) | ((b18 as u32) << 8) | (b19 as u32);
+    let mut w5 = ((b20 as u32) << 24) | ((b21 as u32) << 16) | ((b22 as u32) << 8) | (b23 as u32);
+    let mut w6 = ((b24 as u32) << 24) | ((b25 as u32) << 16) | ((b26 as u32) << 8) | (b27 as u32);
+    let mut w7 = ((b28 as u32) << 24) | ((b29 as u32) << 16) | ((b30 as u32) << 8) | (b31 as u32);
+    let mut w8 = ((b32 as u32) << 24) | ((b33 as u32) << 16) | ((b34 as u32) << 8) | (b35 as u32);
+    let mut w9 = ((b36 as u32) << 24) | ((b37 as u32) << 16) | ((b38 as u32) << 8) | (b39 as u32);
+    let mut w10 = ((b40 as u32) << 24) | ((b41 as u32) << 16) | ((b42 as u32) << 8) | (b43 as u32);
+    let mut w11 = ((b44 as u32) << 24) | ((b45 as u32) << 16) | ((b46 as u32) << 8) | (b47 as u32);
+    let mut w12 = ((b48 as u32) << 24) | ((b49 as u32) << 16) | ((b50 as u32) << 8) | (b51 as u32);
+    let mut w13 = ((b52 as u32) << 24) | ((b53 as u32) << 16) | ((b54 as u32) << 8) | (b55 as u32);
+    let mut w14 = ((b56 as u32) << 24) | ((b57 as u32) << 16) | ((b58 as u32) << 8) | (b59 as u32);
+    let mut w15 = ((b60 as u32) << 24) | ((b61 as u32) << 16) | ((b62 as u32) << 8) | (b63 as u32);
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+
+    sha_round!(a, b, c, d, e, f, g, h, 0x428a2f98u32, w0);
+    sha_round!(h, a, b, c, d, e, f, g, 0x71374491u32, w1);
+    sha_round!(g, h, a, b, c, d, e, f, 0xb5c0fbcfu32, w2);
+    sha_round!(f, g, h, a, b, c, d, e, 0xe9b5dba5u32, w3);
+    sha_round!(e, f, g, h, a, b, c, d, 0x3956c25bu32, w4);
+    sha_round!(d, e, f, g, h, a, b, c, 0x59f111f1u32, w5);
+    sha_round!(c, d, e, f, g, h, a, b, 0x923f82a4u32, w6);
+    sha_round!(b, c, d, e, f, g, h, a, 0xab1c5ed5u32, w7);
+    sha_round!(a, b, c, d, e, f, g, h, 0xd807aa98u32, w8);
+    sha_round!(h, a, b, c, d, e, f, g, 0x12835b01u32, w9);
+    sha_round!(g, h, a, b, c, d, e, f, 0x243185beu32, w10);
+    sha_round!(f, g, h, a, b, c, d, e, 0x550c7dc3u32, w11);
+    sha_round!(e, f, g, h, a, b, c, d, 0x72be5d74u32, w12);
+    sha_round!(d, e, f, g, h, a, b, c, 0x80deb1feu32, w13);
+    sha_round!(c, d, e, f, g, h, a, b, 0x9bdc06a7u32, w14);
+    sha_round!(b, c, d, e, f, g, h, a, 0xc19bf174u32, w15);
+
+    sha_sched_block16!(
+        a, b, c, d, e, f, g, h,
+        w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32
+    );
+
+    sha_sched_block16!(
+        a, b, c, d, e, f, g, h,
+        w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32
+    );
+
+    sha_sched_block16!(
+        a, b, c, d, e, f, g, h,
+        w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32
+    );
+
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = *state;
+    *state = [
+        s0.wrapping_add(a),
+        s1.wrapping_add(b),
+        s2.wrapping_add(c),
+        s3.wrapping_add(d),
+        s4.wrapping_add(e),
+        s5.wrapping_add(f),
+        s6.wrapping_add(g),
+        s7.wrapping_add(h),
+    ];
+}
+
+/// Returns the SHA-256 digest of `data`, for code signatures and build identifiers.
+#[partial]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let len = data.len();
+    let mut rest = data;
+    while let Some((chunk, tail)) = rest.split_first_chunk::<64>() {
+        compress(&mut state, chunk);
+        rest = tail;
+    }
+
+    let rem = rest.len();
+    let mut block = [0u8; 64];
+    let mut j: usize = 0;
+    while j < rem {
+        set_u8(&mut block, j, *rest.get(j).unwrap_or(&0));
+        j = j.wrapping_add(1);
+    }
+    if rem < 64 {
+        set_u8(&mut block, rem, 0x80);
+    }
+    if rem >= 56 {
+        compress(&mut state, &block);
+        block = [0u8; 64];
+    }
+    let bit_len = (len as u64).wrapping_mul(8);
+    let mut k: usize = 0;
+    while k < 8 {
+        let shift = (7usize.wrapping_sub(k)).wrapping_mul(8) as u32;
+        set_u8(&mut block, 56usize.wrapping_add(k), (bit_len.wrapping_shr(shift) & 0xFF) as u8);
+        k = k.wrapping_add(1);
+    }
+    compress(&mut state, &block);
+
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = state;
+    [
+        ((s0 >> 24) & 0xFF) as u8, ((s0 >> 16) & 0xFF) as u8, ((s0 >> 8) & 0xFF) as u8, (s0 & 0xFF) as u8,
+        ((s1 >> 24) & 0xFF) as u8, ((s1 >> 16) & 0xFF) as u8, ((s1 >> 8) & 0xFF) as u8, (s1 & 0xFF) as u8,
+        ((s2 >> 24) & 0xFF) as u8, ((s2 >> 16) & 0xFF) as u8, ((s2 >> 8) & 0xFF) as u8, (s2 & 0xFF) as u8,
+        ((s3 >> 24) & 0xFF) as u8, ((s3 >> 16) & 0xFF) as u8, ((s3 >> 8) & 0xFF) as u8, (s3 & 0xFF) as u8,
+        ((s4 >> 24) & 0xFF) as u8, ((s4 >> 16) & 0xFF) as u8, ((s4 >> 8) & 0xFF) as u8, (s4 & 0xFF) as u8,
+        ((s5 >> 24) & 0xFF) as u8, ((s5 >> 16) & 0xFF) as u8, ((s5 >> 8) & 0xFF) as u8, (s5 & 0xFF) as u8,
+        ((s6 >> 24) & 0xFF) as u8, ((s6 >> 16) & 0xFF) as u8, ((s6 >> 8) & 0xFF) as u8, (s6 & 0xFF) as u8,
+        ((s7 >> 24) & 0xFF) as u8, ((s7 >> 16) & 0xFF) as u8, ((s7 >> 8) & 0xFF) as u8, (s7 & 0xFF) as u8,
+    ]
+}
+
+/// Appends a 32-bit field in the big-endian order of code signatures.
+fn push_be32(out: &mut Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push((v & 0xFF) as u8);
+}
+
+/// Appends a 64-bit field in the big-endian order of code signatures.
+fn push_be64(out: &mut Vec<u8>, v: u64) {
+    push_be32(out, ((v >> 32) & 0xFFFF_FFFF) as u32);
+    push_be32(out, (v & 0xFFFF_FFFF) as u32);
+}
+
+const IDENT: &[u8] = b"rattle\0";
+
+/// Exact padded byte size of our ad-hoc `LC_CODE_SIGNATURE` SuperBlob for a binary of `code_limit` bytes.
+pub fn signature_size(code_limit: u64) -> u64 {
+    let n_code = code_limit.wrapping_add(16383) >> 14;
+    let cd_len = 88u64.wrapping_add(IDENT.len() as u64).wrapping_add(n_code.wrapping_mul(32));
+    let sb_len = 20u64.wrapping_add(cd_len);
+    sb_len.wrapping_add(15) & !15u64
+}
+
+/// Build the exact Apple Silicon ad-hoc linker-signed (`CS_ADHOC | CS_LINKER_SIGNED = 0x20002`)
+/// `LC_CODE_SIGNATURE` SuperBlob over `binary[0..code_limit]`.
+#[partial]
+pub fn build_code_signature(binary: &[u8], code_limit: u64, exec_seg_limit: u64) -> Vec<u8> {
+    let n_code = code_limit.wrapping_add(16383) >> 14;
+    let cd_ident_off: u32 = 88;
+    let cd_hash_off: u32 = cd_ident_off.wrapping_add(IDENT.len() as u32);
+    let cd_len: u32 = cd_hash_off.wrapping_add((n_code as u32).wrapping_mul(32));
+    let sb_len: u32 = 20u32.wrapping_add(cd_len);
+    let padded = signature_size(code_limit) as usize;
+
+    let mut out = Vec::with_capacity(padded);
+    // CS_SuperBlob header (12 bytes) + 1 CS_BlobIndex (8 bytes)
+    push_be32(&mut out, 0xFADE_0CC0); // CSMAGIC_EMBEDDED_SIGNATURE
+    push_be32(&mut out, sb_len);
+    push_be32(&mut out, 1); // count = 1 (CodeDirectory)
+    push_be32(&mut out, 0); // CSSLOT_CODEDIRECTORY
+    push_be32(&mut out, 20); // offset of CodeDirectory
+
+    // CS_CodeDirectory header (88 bytes, version 0x00020400)
+    push_be32(&mut out, 0xFADE_0C02); // CSMAGIC_CODEDIRECTORY
+    push_be32(&mut out, cd_len);
+    push_be32(&mut out, 0x0002_0400); // version
+    push_be32(&mut out, 0x0002_0002); // CS_ADHOC | CS_LINKER_SIGNED
+    push_be32(&mut out, cd_hash_off);
+    push_be32(&mut out, cd_ident_off);
+    push_be32(&mut out, 0); // nSpecialSlots
+    push_be32(&mut out, n_code as u32);
+    push_be32(&mut out, code_limit as u32);
+    out.push(32); // hashSize = SHA256
+    out.push(2); // hashType = CS_HASHTYPE_SHA256
+    out.push(0); // platform
+    out.push(14); // pageSize = log2(16384)
+    push_be32(&mut out, 0); // spare2
+    push_be32(&mut out, 0); // scatterOffset
+    push_be32(&mut out, 0); // teamOffset
+    push_be32(&mut out, 0); // spare3
+    push_be64(&mut out, 0); // codeLimit64
+    push_be64(&mut out, 0); // execSegBase (__TEXT fileoff = 0)
+    push_be64(&mut out, exec_seg_limit); // execSegLimit (__TEXT filesize)
+    push_be64(&mut out, 1); // execSegFlags = CS_EXECSEG_MAIN_BINARY
+
+    out.extend_from_slice(IDENT);
+
+    // Per-16KiB-page SHA-256 hashes over binary[0..code_limit]
+    let limit = code_limit as usize;
+    let mut page: usize = 0;
+    while page < n_code as usize {
+        let start = page.wrapping_mul(16384);
+        let end = start.wrapping_add(16384).min(limit).min(binary.len());
+        let slice = binary.get(start..end).unwrap_or(&[]);
+        let digest = sha256(slice);
+        out.extend_from_slice(&digest);
+        page = page.wrapping_add(1);
+    }
+
+    while out.len() < padded {
+        out.push(0);
+    }
+    out
+}

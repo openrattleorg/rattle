@@ -712,6 +712,9 @@ CONTROLS = [
     # A cfg(windows) change no longer counts, so a pull request that can break Windows skips the lane.
     ("scripts/platform_lanes.py", "(windows|unix|target_os", "(unix|target_os",
      "test_platform_lanes", "test_a_changed_line_that_names_a_platform_builds"),
+    # Pull requests wait for a Mac to test the macOS port.
+    ("workflows/macos.yml", "needs.gate.outputs.build == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')",
+     "needs.gate.outputs.build == 'true'", "test_platform_lanes", "test_no_pull_request_and_no_push_asks_for_a_mac"),
     # A rule with no check slips through: only refs that are listed get looked at.
     ("scripts/floor_docs.py", "        for k in sorted(body - set(enforcement)):\n", "        for k in sorted(set()):\n",
      "test_floor_docs", "test_a_rule_with_no_check_is_refused"),

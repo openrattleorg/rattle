@@ -1,0 +1,219 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks that the ARM64 backend refuses MIR that it has no code for, and says why.
+//!
+//! The front end makes none of this MIR. The refusals that a source program can get are tested in
+//! `bootstrap/macos/tests/generator`.
+
+mod declared;
+
+use arm64_macos::{Arm64Cpu, Arm64Os, Program, compile_program};
+use base::{ItemId, Name};
+use codegen::{Named, Unit};
+use declared::{declarations, forwarding, holder, no_constants, no_method, no_part, uneven};
+use limits::CompilationConfig;
+use mir::Operand::{Constant, Copy};
+use mir::{
+    BinaryOp, BodyBuf, Entry, Format, Function, FunctionRef, Generics, GenericArg, IntTy, Intrinsic,
+    List, Mode, Operand, Ordering, PackedFunction, Place, Projection, Rvalue, Statement, Term,
+    TermBuf, Ty, UnaryOp, VectorOp,
+};
+
+const STATUS: Ty = Ty::Int(IntTy::U8);
+
+const U32: Ty = Ty::Int(IntTy::U32);
+
+const U64: Ty = Ty::Int(IntTy::U64);
+
+const U128: Ty = Ty::Int(IntTy::U128);
+
+const F32: Ty = Ty::Float(Format::Binary32);
+
+const TERM: Ty = Ty::Term(0);
+
+const NULL: Operand = Constant(Ty::RawPointer, 0);
+
+fn main() {
+    let sum = Rvalue::Binary(BinaryOp::Add(Mode::Wrapping), U32, Copy(0), Copy(0));
+    show("a sum", &[], &[U32], &Statement::Assign(0, sum));
+    let huge = [Term::FixedArray(U64, u64::MAX)];
+    show("a type that is too large", &huge, &[Ty::Usize], &Statement::Assign(0, Rvalue::SizeOf(TERM)));
+
+    not_yet();
+    operations();
+    places();
+    types();
+    constants();
+    tables();
+}
+
+fn not_yet() {
+    println!("\nnot yet:");
+    let operators = [
+        ("deposit", BinaryOp::BitDeposit),
+        ("extract", BinaryOp::BitExtract),
+        ("carry-less product", BinaryOp::CarrylessMul),
+    ];
+    for (name, op) in operators {
+        binary(&format!("{} in 64 bits", name), op, U64);
+        binary(&format!("{} in 128 bits", name), op, U128);
+        let each = Rvalue::Binary(op, U32, Copy(0), Copy(0));
+        lanes(&format!("{} in lanes", name), VectorOp::EachLane(each));
+    }
+    lanes("rounds", VectorOp::Sha256Rounds(Copy(0), Copy(0)));
+    lanes("schedule", VectorOp::Sha256Schedule(Copy(0)));
+}
+
+fn operations() {
+    println!("\noperations:");
+    unary("negated bool", UnaryOp::Neg, Ty::Bool);
+    unary("negated unit", UnaryOp::Neg, Ty::Unit);
+    unary("root of an integer", UnaryOp::Sqrt(Mode::Strict), U32);
+    unary("root of a wide integer", UnaryOp::Sqrt(Mode::Strict), U128);
+    unary("bits of a float", UnaryOp::CountOnes, F32);
+    binary("sum of units", BinaryOp::Add(Mode::Strict), Ty::Unit);
+    binary("sign of an integer", BinaryOp::CopySign, U32);
+    binary("sign of a wide integer", BinaryOp::CopySign, U128);
+    binary("shifted float", BinaryOp::Shl(Mode::Wrapping), F32);
+    lanes("sizes", VectorOp::EachLane(Rvalue::SizeOf(U32)));
+    lanes("fences", VectorOp::EachLane(Rvalue::Intrinsic(Intrinsic::Fence, List::empty())));
+    let operands = [NULL, Copy(0)];
+    let fetch = Intrinsic::Fetch(BinaryOp::Mul(Mode::Wrapping), Ordering::SeqCst, U32);
+    let product = Rvalue::Intrinsic(fetch, List::new(&operands));
+    show("atomic product", &[], &[U32], &Statement::Assign(0, product));
+}
+
+fn places() {
+    println!("\nplaces:");
+    assign("no such local", &[], Rvalue::Operand(Copy(7)));
+    show("no such exit", &[], &[], &Statement::Exit(5));
+    show("no such label", &[], &[], &Statement::Label(3));
+    load("field of a number", Projection::Field(0, 3));
+    load("element of a number", Projection::Element(Constant(Ty::Usize, 0)));
+    assign("part of a number", &[], Rvalue::Extract(Copy(0), 0, 3));
+    assign("variant of a number", &[], Rvalue::VariantOf(Copy(0)));
+    assign("number from fields", &[], Rvalue::Construct(U32, 0, List::empty()));
+}
+
+fn types() {
+    println!("\ntypes:");
+    let nowhere = ItemId::root("nowhere");
+    assign("no such term", &[], Rvalue::SizeOf(Ty::Term(9)));
+    assign("no such type", &[Term::Named(nowhere, List::empty())], Rvalue::SizeOf(TERM));
+    assign("alignment of three", &[Term::Named(uneven(), List::empty())], Rvalue::SizeOf(TERM));
+    let arguments = [0];
+    let mut held = vec![Term::Type(U32)];
+    for level in 0..declared::LEVELS {
+        held.push(Term::Named(holder(level), List::new(&arguments)));
+    }
+    let top = Rvalue::SizeOf(Ty::Term(declared::LEVELS));
+    assign("two of each at every level", &held, top);
+    let from_table = [GenericArg::FromTable(NULL)];
+    let callee = FunctionRef::Function(main_id(), List::new(&from_table));
+    let call = Statement::Call(0, callee, List::empty());
+    show("argument from a table", &[], &[STATUS], &call);
+}
+
+fn constants() {
+    println!("\nconstants:");
+    assign("type as a number", &[Term::Type(U32)], Rvalue::ConstValue(0));
+    read("of a type", Term::Type(U32));
+    read("of no such impl", Term::Impl(ItemId::root("nowhere"), List::empty()));
+    read("of an impl without any", Term::Impl(no_constants(), List::empty()));
+    read("that is itself", Term::Impl(forwarding(), List::empty()));
+}
+
+fn tables() {
+    println!("\ntables:");
+    let nowhere = ItemId::root("nowhere");
+    table("no such type", Term::Named(nowhere, List::empty()));
+    table("no such method", Term::Impl(no_method(), List::empty()));
+    table("no such part", Term::Impl(no_part(), List::empty()));
+}
+
+fn unary(name: &str, op: UnaryOp, ty: Ty) {
+    let value = Rvalue::Unary(op, ty, Copy(0));
+    show(name, &[], &[ty], &Statement::Assign(0, value));
+}
+
+fn binary(name: &str, op: BinaryOp, ty: Ty) {
+    let value = Rvalue::Binary(op, ty, Copy(0), Copy(0));
+    show(name, &[], &[ty], &Statement::Assign(0, value));
+}
+
+fn lanes(name: &str, op: VectorOp<'_>) {
+    show(name, &[Term::FixedSimd(U32, 4)], &[TERM], &Statement::Vector(0, op));
+}
+
+fn load(name: &str, projection: Projection) {
+    let projections = [projection];
+    let place = Place {
+        pointer: NULL,
+        ty: U32,
+        projections: List::new(&projections),
+    };
+    assign(name, &[], Rvalue::Load(place));
+}
+
+fn read(name: &str, witness: Term<'_>) {
+    let constant = Statement::ReadConstant(0, GenericArg::Known(0), declared::trait_id(), 0);
+    show(name, &[witness], &[U32], &constant);
+}
+
+fn table(name: &str, term: Term<'_>) {
+    show(name, &[term], &[Ty::RawPointer], &Statement::Assign(0, Rvalue::TablePointer(0)));
+}
+
+fn assign(name: &str, terms: &[Term<'_>], value: Rvalue<'_>) {
+    show(name, terms, &[U32], &Statement::Assign(0, value));
+}
+
+/// Prints what comes of a program whose `main` has this statement.
+fn show(name: &str, terms: &[Term<'_>], variables: &[Ty], statement: &Statement<'_>) {
+    let mut body = BodyBuf::new();
+    body.push(statement);
+    body.push(&Statement::Return(Constant(STATUS, 0)));
+    let mut buffer = TermBuf::new();
+    for term in terms {
+        buffer.push(term);
+    }
+    let function = PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: buffer.as_list(),
+        },
+        parameters: List::empty(),
+        result: STATUS,
+        variables: List::new(variables),
+        entry: Entry::Start,
+        body: body.as_body(),
+    });
+    let functions = vec![Named::new(main_id(), Name::new("main"), function)];
+    let units = [Unit::new(functions, declarations())];
+    let (linux, mac) = (compiled(Arm64Os::Linux, &units), compiled(Arm64Os::Macos, &units));
+    println!("{}: {}", name, linux);
+    if mac != linux {
+        println!("{} on macOS: {}", name, mac);
+    }
+}
+
+fn compiled(os: Arm64Os, units: &[Unit]) -> String {
+    let program = Program {
+        units,
+        original: None,
+        crossings: &[],
+        main_crate: "app",
+        dylib: None,
+        dynamic_linker: None,
+        limits: CompilationConfig::default(),
+    };
+    match compile_program(os, Arm64Cpu::Armv80A, &program) {
+        Ok(_) => String::from("it is built"),
+        Err(why) => why,
+    }
+}
+
+fn main_id() -> ItemId {
+    ItemId::root("app").child("main")
+}

@@ -1,0 +1,30 @@
+#![targets("x86_64-linux")]
+
+//! What becomes of a system call on a Mac. The exit code is 55, or the number of the first check that failed.
+//! The folder that it runs in has a file `original` with twelve bytes, and a link to it.
+
+use std::fs;
+use std::os::linux;
+use std::path::Path;
+use std::process::ExitCode;
+
+/// `main` doesn't reach this, so its calls don't matter.
+#[unconfined]
+pub fn waits() -> isize {
+    linux::epoll_create1(0)
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    // `readlink` is made as it is.
+    match fs::read_link("link") {
+        Ok(path) if path.as_path() == Path::new("original") => {}
+        _ => return ExitCode::from(1),
+    }
+    // `copy_file_range` isn't there, so this goes through a buffer.
+    if !matches!(fs::copy("original", "copy"), Ok(12)) { return ExitCode::from(2); }
+    if !matches!(fs::read("copy"), Ok(bytes) if bytes.as_slice() == b"twelve bytes") { return ExitCode::from(3); }
+    // `statx` isn't there, so this uses `stat`.
+    if !matches!(fs::metadata("copy"), Ok(status) if status.len() == 12) { return ExitCode::from(4); }
+    ExitCode::from(55)
+}

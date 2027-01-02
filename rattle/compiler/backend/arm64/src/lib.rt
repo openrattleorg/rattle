@@ -1,0 +1,104 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The ARM64 backend: makes executables for macOS (Mach-O, signed ad hoc) and Linux (ELF) from MIR
+//! [`Unit`]s, without an assembler, a linker or a signing tool. No theorem covers it.
+//!
+//! - `index` finds the items of a program in its units.
+//! - `linker` finds what `main` reaches, has it compiled, and makes the image. `incremental` tells it what
+//!   changed since the last round.
+//! - `canon` gives items names that stay the same between functions and rounds; `piece` is the code or
+//!   data of one item under such names; `image` places pieces and writes addresses into them.
+//! - `emit` and `ops` compile functions, `data` encodes statics and tables, `arm64` and `buf` encode
+//!   instructions.
+//! - `target` is the only place that tells systems apart. `darwin` and `darwin_runtime` are for macOS and
+//!   `linux_runtime` is for Linux; `runtime` is for both. `macho` (with `sha256`) and `linux_elf` write
+//!   the files, with `bytes`.
+//! - `foreign_adapter` calls C functions.
+
+#![targets("x86_64-linux", "x86_64-windows")]
+#![total(derives)]
+#![never_panics]
+
+mod arm64;
+mod buf;
+mod bytes;
+mod canon;
+mod darwin;
+mod darwin_runtime;
+mod data;
+mod emit;
+mod foreign_adapter;
+mod image;
+mod incremental;
+mod index;
+mod linker;
+mod linux_elf;
+mod linux_runtime;
+mod macho;
+mod ops;
+mod piece;
+mod runtime;
+mod sha256;
+mod target;
+
+pub use incremental::Arm64Incremental;
+pub use target::{Arm64Cpu, Arm64Os};
+
+use crate::index::{Index, adapter_of};
+use crate::linker::{Linker, Request};
+use codegen::Unit;
+pub use foreign::Crossing;
+use limits::CompilationConfig;
+
+/// A whole program, for [`compile_program`].
+#[derive(Drop)]
+pub struct Program<'a> {
+    pub units: &'a [Unit],
+    /// The units before an optimizer took out what no function mentions. Types and foreign functions
+    /// are looked up there too.
+    pub original: Option<&'a [Unit]>,
+    /// Foreign functions whose crossings come from a verdict, not from the units.
+    pub crossings: &'a [&'a Crossing],
+    pub main_crate: &'a str,
+    /// The library that has the program's foreign functions.
+    pub dylib: Option<&'a str>,
+    /// The program that loads a Linux executable, if it isn't the usual one.
+    pub dynamic_linker: Option<&'a str>,
+    pub limits: CompilationConfig,
+}
+
+/// Compiles and links a program, and gives the bytes of its executable.
+#[partial]
+pub fn compile_program(
+    os: Arm64Os,
+    cpu: Arm64Cpu,
+    program: &Program<'_>,
+) -> Result<Vec<u8>, String> {
+    let mut index = Index::new(program.limits);
+    // Only the optimized MIR path supplies the pre-optimization units.
+    index.optimize_integers = program.original.is_some();
+    for unit in program.original.unwrap_or(&[]) {
+        index.add_types(unit);
+        index.add_crossings(unit);
+    }
+    let mut units: Vec<&Unit> = Vec::with_capacity(program.units.len());
+    for (position, unit) in program.units.iter().enumerate() {
+        index.add_items(position, unit);
+        index.add_types(unit);
+        index.add_crossings(unit);
+        units.push(unit);
+    }
+    for &crossing in program.crossings {
+        if let Some(adapter) = adapter_of(crossing) {
+            index.add_adapter(adapter);
+        }
+    }
+    let request = Request {
+        main_crate: program.main_crate,
+        verdicts: program.crossings,
+        dylib: program.dylib,
+        dynamic_linker: program.dynamic_linker,
+    };
+    Linker::new(os, cpu).link(&index, &units, &request)
+}

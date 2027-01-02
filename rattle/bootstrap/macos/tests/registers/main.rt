@@ -1,0 +1,180 @@
+// Exercise mixed-width homes, indirect reads, small wrappers, loops and stack arguments.
+#[derive(Drop)]
+struct Small {
+    x: u8,
+    y: u8,
+}
+
+#[derive(Drop)]
+struct Wide {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+#[inline(never)]
+fn rotate(s: Small, n: u8) -> Small {
+    Small { x: s.y + n, y: s.x }
+}
+
+#[inline(never)]
+fn update(value: &mut u64, extra: u64) {
+    *value = *value + extra;
+}
+
+#[inline(never)]
+fn multi(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> Wide {
+    Wide { a: a * h, b: b * g, c: c * f, d: d * e }
+}
+
+#[inline(never)]
+fn check(n: u64) -> u8 {
+    let mut total = 0u64;
+    let mut i = 0u64;
+    let mut p = Small { x: 250, y: 17 };
+    while i < n {
+        let w = multi(i, i + 1, i + 2, i + 3, 4, 5, 6, 7);
+        let mut j = 0u64;
+        let mut k = w.a + w.c;
+        while j < i {
+            if j % 2 == 0 {
+                update(&mut k, w.b);
+            } else {
+                update(&mut k, w.d);
+            }
+            j = j + 1;
+        }
+        p = rotate(p, 0);
+        update(&mut total, k);
+        i = i + 1;
+    }
+    if p.x != 17 || p.y != 250 { return 1; }
+    if total != 1870 { return 2; }
+    0
+}
+
+// The pair begins four bytes into the record. Its second member overlaps
+// the next eight-byte slot. The record is consumed in two different widths.
+#[derive(Drop)]
+struct Pair {
+    a: u32,
+    b: u32,
+}
+
+#[derive(Drop)]
+enum Record {
+    End,
+    Value(Pair),
+}
+
+#[derive(Drop)]
+struct WithTail {
+    record: Record,
+    after: Wide,
+}
+
+#[inline(never)]
+fn carry(pair: Pair) -> WithTail {
+    WithTail {
+        record: Record::Value(pair),
+        after: multi(1, 2, 3, 4, 5, 6, 7, 8),
+    }
+}
+
+#[derive(Drop)]
+struct Three {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+#[inline(never)]
+fn poly(p: &Three, q: &Three) -> f64 {
+    let a = p.y * q.z - p.z * q.y;
+    let b = p.z * q.x - p.x * q.z;
+    let c = p.x * q.y - p.y * q.x;
+    let s = a * a + b * b + c * c;
+    let t = p.x * q.x + p.y * q.y + p.z * q.z;
+    (s + t * t) / (p.x * p.x + p.y * p.y + p.z * p.z)
+}
+
+#[inline(never)]
+fn vector_test(points: &[Three; 3], i: usize) -> u8 {
+    let p = &points[i];
+    let q = &points[2];
+    let x = poly(p, q);
+    if x != 194.0 || poly(q, p) != 50.0 { return 5; }
+    let z = -0.0f64 / x;
+    if unsafe { core::retype::<f64, u64>(z) } != 0x8000_0000_0000_0000 { return 6; }
+    0
+}
+
+// Both loop-carried and newly defined values straddle conditional jumps.
+// The final sum also depends on each iteration that skips its first store.
+#[inline(never)]
+fn nested(n: u64, stop: f64) -> u64 {
+    let mut saved = 5u64;
+    let mut total = 0u64;
+    let mut i = 0u64;
+    while i < n {
+        i = i + 1;
+        let y = (i + 3) * (i + 7);
+        if i % 4 == 0 { continue; }
+        if i % 5 == 0 { saved = saved + i; }
+        let mut here = 0u64;
+        let mut j = 0u64;
+        while j < i {
+            j = j + 1;
+            if j % 3 == 0 { continue; }
+            let value = j * saved + y;
+            if (value as f64) > stop { break; }
+            here = here + value;
+        }
+        total = total + here + i;
+    }
+    total
+}
+
+// Distinct multiplier and addend catch incorrect register fields in MADD.
+// Compare a word and a sum against limits on both sides of the sign bit.
+// Expected totals use unbounded arithmetic with only the state truncated.
+#[inline(never)]
+fn integer_loop(mut state: u64, limit: u32) -> bool {
+    let mut count = 0u64;
+    let mut sum = 0u64;
+    let mut i = 0u32;
+    while i < 100003 {
+        state = (state * 1103515245 + 1234567) & 4294967295;
+        let x = state as u32;
+        let y = i * 37813;
+        if x <= limit && x <= 4294967295u32 - y {
+            count += 1;
+            sum += (x + y) as u64;
+        }
+        i += 1;
+    }
+    state == 2278058361 && count == 55067 && sum == 155731154461133
+}
+
+#[unconfined]
+fn main() -> u8 {
+    if !integer_loop(0xfedcba98, 0xdedcba98) { return 8; }
+    let v = carry(Pair { a: 19, b: 0xfeed_2468 });
+    match v.record {
+        Record::End => return 3,
+        Record::Value(k) => {
+            if k.a != 19 || k.b != 0xfeed_2468 { return 3; }
+        }
+    }
+    if v.after.d != 20 { return 4; }
+    let points = [
+        Three { x: 1.0, y: 2.0, z: 3.0 },
+        Three { x: -3.0, y: 4.0, z: 5.0 },
+        Three { x: 7.0, y: -8.0, z: 9.0 },
+    ];
+    let result = vector_test(&points, 1);
+    if result != 0 { return result; }
+    if nested(39, 2100.0) != 235184 { return 7; }
+    check(9)
+}

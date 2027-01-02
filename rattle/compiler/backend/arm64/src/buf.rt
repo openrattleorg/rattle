@@ -1,0 +1,678 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Fast single-pass ARM64 instruction buffer with O(1) labels, link-time fixups, and memory helpers.
+
+use crate::arm64::*;
+
+mod copies;
+mod promote;
+
+/// A symbolic item in the linked Mach-O image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ItemKey {
+    pub kind: u8,
+    pub id: u64,
+    pub extra: u64,
+}
+
+/// The runtime item `id`, one of the `RT_` and `MARKER_` numbers.
+pub fn rt_key(id: u64) -> ItemKey {
+    ItemKey {
+        kind: KIND_RUNTIME,
+        id,
+        extra: 0,
+    }
+}
+
+pub const KIND_FUNCTION: u8 = 1;
+pub const KIND_DESCRIPTOR: u8 = 2;
+pub const KIND_TABLE: u8 = 3;
+pub const KIND_STATIC: u8 = 4;
+pub const KIND_LOCAL: u8 = 5;
+pub const KIND_RUNTIME: u8 = 6;
+pub const KIND_SYSCALL: u8 = 7;
+pub const KIND_FOREIGN_ADAPTER: u8 = 8;
+
+/// Built-in runtime routine IDs (used with `KIND_RUNTIME`).
+pub const RT_START: u64 = 1;
+pub const RT_PANIC: u64 = 2;
+pub const RT_OVERFLOW: u64 = 3;
+pub const RT_MAP_PAGES: u64 = 4;
+pub const RT_UNMAP_PAGES: u64 = 5;
+pub const RT_REMAP_PAGES: u64 = 6;
+pub const RT_WAIT: u64 = 7;
+pub const RT_WAKE: u64 = 8;
+pub const RT_SPAWN: u64 = 9;
+pub const RT_SETTINGS: u64 = 10;
+pub const RT_BOUNDS: u64 = 12; // static_item 2001 (argv/envp bounds, 48 bytes)
+
+/// Markers resolved directly from Mach-O section directory offsets.
+pub const MARKER_POINTERS_START: u64 = 100;
+pub const MARKER_POINTERS_END: u64 = 101;
+pub const MARKER_IMPORTS_START: u64 = 102;
+pub const MARKER_LOCALS_START: u64 = 103;
+pub const MARKER_LOCALS_SIZE: u64 = 104;
+pub const MARKER_START_OFF: u64 = 105;
+
+/// Chooses the instruction fields the linker fills once the target has an image offset.
+#[derive(Clone, Copy)]
+pub enum FixupKind {
+    /// Signed PC-relative B or BL to another text item.
+    Branch { link: bool },
+    /// Patch `movz rd, #lo; movk rd, #hi, lsl #16` at `word_idx`..`word_idx+2` with `item_offset + addend`.
+    U32Offset { rd: u32, addend: u64 },
+}
+
+/// Records an unresolved reference at a word index relative to its code buffer.
+#[derive(Clone, Copy)]
+pub struct Fixup {
+    pub word_idx: usize,
+    pub target: ItemKey,
+    pub kind: FixupKind,
+}
+
+/// Selects the local PC-relative encoding, with the register or flags that it tests, or the register that ADR writes.
+#[derive(Clone, Copy)]
+enum BranchKind {
+    B,
+    Cond(Cond),
+    Cbz(u32),
+    Cbnz(u32),
+    /// A MIR conditional consumes X0. Neither successor relies on this scratch value.
+    Test(bool),
+    Flags(u32),
+    Adr(u32),
+}
+
+/// Ties a reserved instruction word to a label in the same buffer.
+#[derive(Clone, Copy)]
+struct BranchPatch {
+    word_idx: usize,
+    label: usize,
+    kind: BranchKind,
+}
+
+/// Why a function has no code.
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    /// The program is right, and the generator can't make this yet.
+    NotYet(&'static str),
+    /// No program that was checked has this.
+    Malformed(&'static str),
+}
+
+impl Refusal {
+    /// Formats a diagnostic that distinguishes unsupported generation from malformed checked input.
+    pub fn message(self) -> String {
+        match self {
+            Refusal::NotYet(what) => format!(
+                "error: the program needs {what}, which the compiler can't make for ARM64 yet",
+            ),
+            Refusal::Malformed(what) => format!(
+                "internal error: the ARM64 generator was given {what}, which no checked program has",
+            ),
+        }
+    }
+}
+
+/// Resizable 32-bit ARM64 instruction stream with labels and link-time relocations.
+#[derive(Drop)]
+pub struct CodeBuf {
+    pub words: Vec<u32>,
+    pub fixups: Vec<Fixup>,
+    labels: Vec<Option<usize>>,
+    patches: Vec<BranchPatch>,
+    pub short_branches: bool,
+    /// FP - SP inside an ordinary function. Zero in hand-written runtime code.
+    pub frame: u64,
+    /// A label can have other incoming edges. Never forward across one.
+    after_label: usize,
+    // Frame addresses materialized by the emitter may be used indirectly.
+    escaped: Vec<u64>,
+    variable_sp: bool,
+    refused: Option<Refusal>,
+}
+
+impl CodeBuf {
+    pub fn new() -> Self {
+        CodeBuf {
+            words: Vec::new(),
+            fixups: Vec::new(),
+            labels: Vec::new(),
+            patches: Vec::new(),
+            short_branches: false,
+            frame: 0,
+            after_label: 0,
+            escaped: Vec::new(),
+            variable_sp: false,
+            refused: None,
+        }
+    }
+
+    /// Notes something that the generator can't make yet. No program gets the code of this buffer then:
+    /// `emit::compile_function` gives an error instead.
+    pub fn refuse(&mut self, what: &'static str) {
+        self.note(Refusal::NotYet(what));
+    }
+
+    /// The same for something that no checked program has.
+    pub fn malformed(&mut self, what: &'static str) {
+        self.note(Refusal::Malformed(what));
+    }
+
+    /// The first refusal is the one to report.
+    fn note(&mut self, refusal: Refusal) {
+        if self.refused.is_none() {
+            self.refused = Some(refusal);
+        }
+    }
+
+    /// Returns the first generation failure so the caller can discard the function's code.
+    pub fn refused(&self) -> Option<Refusal> {
+        self.refused
+    }
+
+    /// Takes back the instructions from `start` on. Nothing before them may branch to a label among them.
+    #[partial]
+    pub fn take_back(&mut self, start: usize) {
+        self.words.truncate(start);
+        while matches!(self.fixups.last(), Some(fixup) if fixup.word_idx >= start) {
+            let _ = self.fixups.pop();
+        }
+        while matches!(self.patches.last(), Some(patch) if patch.word_idx >= start) {
+            let _ = self.patches.pop();
+        }
+        self.after_label = start;
+    }
+
+    /// Appends one already encoded instruction word without resolving pending references.
+    pub fn emit(&mut self, insn: u32) {
+        self.words.push(insn);
+    }
+
+    /// Reserves an unbound label for a later call to bind.
+    pub fn new_label(&mut self) -> usize {
+        let id = self.labels.len();
+        self.labels.push(None);
+        id
+    }
+
+    pub fn bind(&mut self, label: usize) {
+        self.after_label = self.words.len();
+        if let Some(slot) = self.labels.get_mut(label) {
+            *slot = Some(self.words.len());
+        }
+    }
+
+    /// Reserves an unconditional branch to be patched once the local label has an offset.
+    pub fn b(&mut self, label: usize) {
+        let word_idx = self.words.len();
+        self.words.push(NOP);
+        self.patches.push(BranchPatch {
+            word_idx,
+            label,
+            kind: BranchKind::B,
+        });
+    }
+
+    /// Reserves a branch on the current NZCV condition to a local label.
+    pub fn b_cond(&mut self, cond: Cond, label: usize) {
+        let word_idx = self.words.len();
+        self.words.push(NOP);
+        self.patches.push(BranchPatch {
+            word_idx,
+            label,
+            kind: BranchKind::Cond(cond),
+        });
+    }
+
+    /// Reserves a local branch that tests the full 64 bits of the given register for zero.
+    pub fn cbz(&mut self, rt: u32, label: usize) {
+        let word_idx = self.words.len();
+        self.words.push(NOP);
+        self.patches.push(BranchPatch {
+            word_idx,
+            label,
+            kind: BranchKind::Cbz(rt),
+        });
+    }
+
+    /// Reserves a MIR branch on X0 whose successors can discard X0, allowing a direct flags branch.
+    pub fn test(&mut self, nonzero: bool, label: usize) {
+        let word_idx = self.words.len();
+        self.words.push(NOP);
+        self.patches.push(BranchPatch { word_idx, label, kind: BranchKind::Test(nonzero) });
+    }
+
+    /// Reserves a local branch that tests the full 64 bits of the given register for a nonzero value.
+    pub fn cbnz(&mut self, rt: u32, label: usize) {
+        let word_idx = self.words.len();
+        self.words.push(NOP);
+        self.patches.push(BranchPatch {
+            word_idx,
+            label,
+            kind: BranchKind::Cbnz(rt),
+        });
+    }
+
+    /// Reserves an ADR into rd for a local label whose byte displacement must fit 21 signed bits.
+    pub fn adr_label(&mut self, rd: u32, label: usize) {
+        let word_idx = self.words.len();
+        self.words.push(NOP);
+        self.patches.push(BranchPatch {
+            word_idx,
+            label,
+            kind: BranchKind::Adr(rd),
+        });
+    }
+
+    /// Resolve all internal label branches inside this function/routine.
+    #[partial]
+    pub fn resolve_labels(&mut self) {
+        let mut i: usize = 0;
+        while i < self.patches.len() {
+            if let Some(patch) = self.patches.get(i).copied() {
+                if let Some(Some(target_idx)) = self.labels.get(patch.label).copied() {
+                    let delta_words = (target_idx as i64).wrapping_sub(patch.word_idx as i64);
+                    let encoded = match patch.kind {
+                        BranchKind::B => b_rel(delta_words),
+                        BranchKind::Cond(c) => b_cond(c, delta_words),
+                        BranchKind::Cbz(rt) => cbz(rt, delta_words),
+                        BranchKind::Cbnz(rt) => cbnz(rt, delta_words),
+                        BranchKind::Test(true) => cbnz(X0, delta_words),
+                        BranchKind::Test(false) => cbz(X0, delta_words),
+                        BranchKind::Flags(bits) => b_cond(Cond::Eq, delta_words) | bits,
+                        BranchKind::Adr(rd) => adr(rd, delta_words.wrapping_mul(4)),
+                    };
+                    if let Some(slot) = self.words.get_mut(patch.word_idx) {
+                        *slot = encoded;
+                    }
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+    }
+
+    /// Load a 64-bit constant into `rd` using minimal movz/movk instructions.
+    pub fn load_imm(&mut self, rd: u32, val: u64) {
+        let c0 = (val & 0xFFFF) as u32;
+        let c1 = ((val >> 16) & 0xFFFF) as u32;
+        let c2 = ((val >> 32) & 0xFFFF) as u32;
+        let c3 = ((val >> 48) & 0xFFFF) as u32;
+        if val == u64::MAX {
+            self.emit(movn(rd, 0, 0));
+            return;
+        }
+        // Start with the first nonzero halfword. Values like 1.0 use one MOVZ.
+        if c0 != 0 || val == 0 {
+            self.emit(movz(rd, c0, 0));
+            if c1 != 0 { self.emit(movk(rd, c1, 1)); }
+        } else if c1 != 0 {
+            self.emit(movz(rd, c1, 1));
+        } else if c2 != 0 {
+            self.emit(movz(rd, c2, 2));
+            if c3 != 0 { self.emit(movk(rd, c3, 3)); }
+            return;
+        } else {
+            self.emit(movz(rd, c3, 3));
+            return;
+        }
+        if c2 != 0 { self.emit(movk(rd, c2, 2)); }
+        if c3 != 0 { self.emit(movk(rd, c3, 3)); }
+    }
+
+    /// Fixed 8-byte load of a 32-bit link-time offset (`item_offset + addend`) into `rd`.
+    pub fn load_item_offset(&mut self, rd: u32, target: ItemKey, addend: u64) {
+        let word_idx = self.words.len();
+        self.emit(movz(rd, 0, 0));
+        self.emit(movk(rd, 0, 1));
+        self.fixups.push(Fixup {
+            word_idx,
+            target,
+            kind: FixupKind::U32Offset { rd, addend },
+        });
+    }
+
+    /// Fixed 12-byte load of `BaseReg + item_offset + addend` into `rd`.
+    pub fn load_item_addr(&mut self, rd: u32, target: ItemKey, addend: u64) {
+        self.load_item_offset(rd, target, addend);
+        self.emit(add_reg(rd, BASE_REG, rd));
+    }
+
+    /// Reserves a direct linker relocation or emits an indirect branch through X16 using BASE_REG.
+    fn branch_to(&mut self, target: ItemKey, link: bool) {
+        if self.short_branches {
+            let word_idx = self.words.len();
+            self.fixups.push(Fixup { word_idx, target, kind: FixupKind::Branch { link } });
+            self.emit(0);
+        } else {
+            self.load_item_addr(X16, target, 0);
+            self.emit(if link { blr(X16) } else { br(X16) });
+        }
+    }
+
+    /// Transfers control to a linked item without setting LR, using X16 for the indirect form.
+    pub fn jump_item(&mut self, target: ItemKey) {
+        self.branch_to(target, false);
+    }
+
+    /// Calls a linked item and sets LR, using X16 for the indirect form.
+    pub fn call_item(&mut self, target: ItemKey) {
+        self.branch_to(target, true);
+    }
+
+    /// Call Mach-O GOT import slot `slot` via `BaseReg + imports_start + 8 * slot`.
+    /// Preserves X0..X7 and all callee-saved registers; uses X16 as scratch.
+    pub fn call_import(&mut self, slot: u32) {
+        let imports_key = ItemKey {
+            kind: KIND_RUNTIME,
+            id: MARKER_IMPORTS_START,
+            extra: 0,
+        };
+        self.load_item_offset(X16, imports_key, (slot as u64).wrapping_mul(8));
+        self.emit(add_reg(X16, BASE_REG, X16));
+        self.emit(ldr_uoff(Width::B64, X16, X16, 0));
+        self.emit(blr(X16));
+    }
+
+    /// `rd = rn + n` (safe when `rd` or `rn` is SP; uses X15 as scratch if `n >= 4096`).
+    pub fn add_const(&mut self, rd: u32, rn: u32, n: u64) {
+        if n == 0 {
+            if rd != rn {
+                self.emit(mov_sp(rd, rn));
+            }
+        } else if n < 4096 {
+            self.emit(add_imm(rd, rn, n as u32));
+        } else if n < 0x100_0000 {
+            let hi = (n >> 12) as u32;
+            let lo = (n & 0xFFF) as u32;
+            self.emit(add_imm12(rd, rn, hi));
+            if lo != 0 {
+                self.emit(add_imm(rd, rd, lo));
+            }
+        } else {
+            self.load_imm(X15, n);
+            self.emit(add_sp_reg(rd, rn, X15));
+        }
+    }
+
+    /// `rd = rn - n` (safe when `rd` or `rn` is SP; uses X15 as scratch if `n >= 4096`).
+    pub fn sub_const(&mut self, rd: u32, rn: u32, n: u64) {
+        if self.frame != 0 {
+            if rn == FP {
+                self.escaped.push(n);
+            } else if rd == SP && rn == SP {
+                self.variable_sp = true;
+            }
+        }
+        if n == 0 {
+            if rd != rn {
+                self.emit(mov_sp(rd, rn));
+            }
+        } else if n < 4096 {
+            self.emit(sub_imm(rd, rn, n as u32));
+        } else if n < 0x100_0000 {
+            let hi = (n >> 12) as u32;
+            let lo = (n & 0xFFF) as u32;
+            self.emit(sub_imm12(rd, rn, hi));
+            if lo != 0 {
+                self.emit(sub_imm(rd, rd, lo));
+            }
+        } else {
+            self.load_imm(X15, n);
+            self.emit(sub_sp_reg(rd, rn, X15));
+        }
+    }
+
+    /// Indexing arrays and slices often needs only an ADD with a shifted operand.
+    pub fn add_index(&mut self, base: u32, index: u32, stride: u64) {
+        if stride.is_power_of_two() {
+            self.emit(add_reg(base, base, index) | (stride.trailing_zeros() << 10));
+        } else {
+            self.load_imm(X12, stride);
+            // MADD base, index, X12, base.
+            self.emit(0x9b00_0000 | (X12 << 16) | (base << 10) | (index << 5) | base);
+        }
+    }
+
+    /// Most deep homes fit the unsigned scaled displacement from SP.
+    /// Keep small FP-relative and unaligned accesses on the existing path.
+    fn stack_offset(&self, w: Width, base: u32, off: i64) -> Option<u32> {
+        if base != FP || off >= -256 || self.frame == 0 {
+            return None;
+        }
+        let from_sp = self.frame.wrapping_add(off as u64);
+        if (from_sp & w.bytes().wrapping_sub(1)) == 0 && (from_sp >> w.bits()) < 4096 {
+            Some((from_sp >> w.bits()) as u32)
+        } else {
+            None
+        }
+    }
+
+    /// A stack store followed immediately by a load of exactly that slot.
+    /// A narrow reload must still clear the high bits of the destination.
+    fn forwarded(&mut self, store: u32, w: Width, rt: u32) -> bool {
+        if self.words.len() <= self.after_label {
+            return false;
+        }
+        let Some(&last) = self.words.last() else { return false; };
+        if (last & !31u32) != store {
+            return false;
+        }
+        let src = last & 31;
+        if src != rt || w != Width::B64 {
+            self.emit(uxt(w, rt, src));
+        }
+        true
+    }
+
+    /// Load `w` bytes from `[base + off]` into `rt` (uses X15 as scratch for large/unaligned offsets).
+    pub fn load_at(&mut self, w: Width, rt: u32, base: u32, off: i64) {
+        if let Some(offset) = self.stack_offset(w, base, off) {
+            if !self.forwarded(str_uoff(w, 0, SP, offset), w, rt) {
+                self.emit(ldr_uoff(w, rt, SP, offset));
+            }
+            return;
+        }
+        if self.frame != 0 && base == FP && off >= -256 && off < 0
+            && self.forwarded(stur(w, 0, FP, off), w, rt) {
+            return;
+        }
+        let mask = w.bytes().wrapping_sub(1);
+        let shift = w.bits();
+        if off >= 0 && ((off as u64) & mask) == 0 && ((off as u64) >> shift) < 4096 {
+            self.emit(ldr_uoff(w, rt, base, ((off as u64) >> shift) as u32));
+        } else if off >= -256 && off <= 255 {
+            self.emit(ldur(w, rt, base, off));
+        } else if off >= 0 {
+            self.add_const(X15, base, off as u64);
+            self.emit(ldr_uoff(w, rt, X15, 0));
+        } else {
+            self.sub_const(X15, base, (0i64.wrapping_sub(off)) as u64);
+            self.emit(ldr_uoff(w, rt, X15, 0));
+        }
+    }
+
+    /// Store `w` bytes from `rt` into `[base + off]` (uses X15 as scratch for large/unaligned offsets).
+    pub fn store_at(&mut self, w: Width, rt: u32, base: u32, off: i64) {
+        if let Some(offset) = self.stack_offset(w, base, off) {
+            self.emit(str_uoff(w, rt, SP, offset));
+            return;
+        }
+        let mask = w.bytes().wrapping_sub(1);
+        let shift = w.bits();
+        if off >= 0 && ((off as u64) & mask) == 0 && ((off as u64) >> shift) < 4096 {
+            self.emit(str_uoff(w, rt, base, ((off as u64) >> shift) as u32));
+        } else if off >= -256 && off <= 255 {
+            self.emit(stur(w, rt, base, off));
+        } else if off >= 0 {
+            self.add_const(X15, base, off as u64);
+            self.emit(str_uoff(w, rt, X15, 0));
+        } else {
+            self.sub_const(X15, base, (0i64.wrapping_sub(off)) as u64);
+            self.emit(str_uoff(w, rt, X15, 0));
+        }
+    }
+
+    /// Inline copy of `size` bytes from `[src_reg + src_off]` to `[dst_reg + dst_off]`.
+    /// Clobbers X9 and X15, and above 64 bytes X10, X11, X12, and X13 as well.
+    #[partial]
+    pub fn copy_fixed(&mut self, dst: u32, dst_off: i64, src: u32, src_off: i64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        if size <= 64 {
+            let mut done: u64 = 0;
+            while done < size {
+                let left = size.wrapping_sub(done);
+                let w = if left >= 8 {
+                    Width::B64
+                } else if left >= 4 {
+                    Width::B32
+                } else if left >= 2 {
+                    Width::B16
+                } else {
+                    Width::B8
+                };
+                self.load_at(w, X9, src, src_off.wrapping_add(done as i64));
+                self.store_at(w, X9, dst, dst_off.wrapping_add(done as i64));
+                done = done.wrapping_add(w.bytes());
+            }
+            return;
+        }
+        // Loop copy for large structs/arrays: X10=dst, X11=src, X12=count
+        let src_reg = if src == X10 {
+            self.emit(mov_reg(X13, X10));
+            X13
+        } else {
+            src
+        };
+        if dst_off >= 0 {
+            self.add_const(X10, dst, dst_off as u64);
+        } else {
+            self.sub_const(X10, dst, (0i64.wrapping_sub(dst_off)) as u64);
+        }
+        if src_off >= 0 {
+            self.add_const(X11, src_reg, src_off as u64);
+        } else {
+            self.sub_const(X11, src_reg, (0i64.wrapping_sub(src_off)) as u64);
+        }
+        self.load_imm(X12, size);
+        self.emit_memcpy_up(X10, X11, X12);
+    }
+
+    /// Forward copy loop: `dst` (clobbered), `src` (clobbered), `count` (clobbered); scratch X9.
+    pub fn emit_memcpy_up(&mut self, dst: u32, src: u32, count: u32) {
+        let l_words = self.new_label();
+        let l_bytes = self.new_label();
+        let l_done = self.new_label();
+
+        self.bind(l_words);
+        self.emit(cmp_imm(count, 8));
+        self.b_cond(Cond::Lo, l_bytes);
+        self.emit(ldr_uoff(Width::B64, X9, src, 0));
+        self.emit(str_uoff(Width::B64, X9, dst, 0));
+        self.emit(add_imm(src, src, 8));
+        self.emit(add_imm(dst, dst, 8));
+        self.emit(sub_imm(count, count, 8));
+        self.b(l_words);
+
+        self.bind(l_bytes);
+        self.cbz(count, l_done);
+        self.emit(ldr_uoff(Width::B8, X9, src, 0));
+        self.emit(str_uoff(Width::B8, X9, dst, 0));
+        self.emit(add_imm(src, src, 1));
+        self.emit(add_imm(dst, dst, 1));
+        self.emit(sub_imm(count, count, 1));
+        self.b(l_bytes);
+
+        self.bind(l_done);
+    }
+
+    /// Overlapping memmove: `dst`, `src`, `count` (all clobbered); scratch X9, X14.
+    pub fn emit_memmove(&mut self, dst: u32, src: u32, count: u32) {
+        let l_down = self.new_label();
+        let l_down_loop = self.new_label();
+        let l_done = self.new_label();
+
+        self.emit(sub_reg(X14, dst, src));
+        self.emit(cmp_reg(X14, count));
+        self.b_cond(Cond::Lo, l_down);
+        self.emit_memcpy_up(dst, src, count);
+        self.b(l_done);
+
+        self.bind(l_down);
+        self.emit(add_reg(dst, dst, count));
+        self.emit(add_reg(src, src, count));
+        self.bind(l_down_loop);
+        self.cbz(count, l_done);
+        self.emit(sub_imm(src, src, 1));
+        self.emit(sub_imm(dst, dst, 1));
+        self.emit(ldr_uoff(Width::B8, X9, src, 0));
+        self.emit(str_uoff(Width::B8, X9, dst, 0));
+        self.emit(sub_imm(count, count, 1));
+        self.b(l_down_loop);
+
+        self.bind(l_done);
+    }
+
+    /// Fill `count` bytes at `dst` with byte value in `val` (all clobbered); scratch X9, X14.
+    pub fn emit_memset(&mut self, dst: u32, val: u32, count: u32) {
+        let l_words = self.new_label();
+        let l_bytes = self.new_label();
+        let l_done = self.new_label();
+
+        self.emit(uxt(Width::B8, X9, val));
+        self.load_imm(X14, 0x0101_0101_0101_0101);
+        self.emit(mul(X9, X9, X14));
+
+        self.bind(l_words);
+        self.emit(cmp_imm(count, 8));
+        self.b_cond(Cond::Lo, l_bytes);
+        self.emit(str_uoff(Width::B64, X9, dst, 0));
+        self.emit(add_imm(dst, dst, 8));
+        self.emit(sub_imm(count, count, 8));
+        self.b(l_words);
+
+        self.bind(l_bytes);
+        self.cbz(count, l_done);
+        self.emit(str_uoff(Width::B8, X9, dst, 0));
+        self.emit(add_imm(dst, dst, 1));
+        self.emit(sub_imm(count, count, 1));
+        self.b(l_bytes);
+
+        self.bind(l_done);
+    }
+
+    /// Compare `count` bytes at `a` and `b`, result in `X0`: the byte of an `i8` -1, 0, or 1, zero-extended.
+    /// Clobbers `a`, `b`, `count`, X2, X3, X9, X14.
+    pub fn emit_memcmp(&mut self, a: u32, b: u32, count: u32) {
+        let l_loop = self.new_label();
+        let l_diff = self.new_label();
+        let l_done = self.new_label();
+
+        self.bind(l_loop);
+        self.cbz(count, l_done);
+        self.emit(ldr_uoff(Width::B8, X9, a, 0));
+        self.emit(ldr_uoff(Width::B8, X14, b, 0));
+        self.emit(cmp_reg(X9, X14));
+        self.b_cond(Cond::Ne, l_diff);
+        self.emit(add_imm(a, a, 1));
+        self.emit(add_imm(b, b, 1));
+        self.emit(sub_imm(count, count, 1));
+        self.b(l_loop);
+
+        self.bind(l_diff);
+        self.emit(cset(X2, Cond::Hi));
+        self.emit(cset(X3, Cond::Lo));
+        self.emit(sub_reg(X0, X2, X3));
+        self.emit(uxt(Width::B8, X0, X0));
+        let l_end = self.new_label();
+        self.b(l_end);
+
+        self.bind(l_done);
+        self.emit(movz(X0, 0, 0));
+        self.bind(l_end);
+    }
+}

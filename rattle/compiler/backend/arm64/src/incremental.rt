@@ -1,0 +1,170 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Links a program again after some of its units changed.
+//!
+//! This file knows only what changed and what that makes stale. The [`Linker`] does the same work as for a
+//! program that is built once, and finds the pieces that are still good in its cache.
+
+use crate::index::{Index, crossing_in, is_data};
+use crate::linker::{Linker, Request};
+use crate::{Arm64Cpu, Arm64Os};
+use base::ItemId;
+use codegen::Unit;
+use limits::CompilationConfig;
+use mir::{Declaration, PackedDeclaration, PackedFunction};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// Keeps the compiled pieces of a program between the rounds of `--incremental` and `--watch`.
+#[derive(Drop)]
+pub struct Arm64Incremental {
+    units: Vec<Arc<Unit>>,
+    index: Index,
+    linker: Linker,
+}
+
+/// What changed units make stale.
+#[derive(Drop)]
+struct Changes {
+    /// Functions, statics and thread-locals that are new or different.
+    items: HashSet<u64>,
+    /// A type or an impl that was there is different or gone. A new one makes nothing stale.
+    types: bool,
+    crossings: bool,
+}
+
+impl Arm64Incremental {
+    /// Starts with an empty unit index and a reusable linker bound to the selected OS and CPU.
+    pub fn new(os: Arm64Os, cpu: Arm64Cpu, limits: CompilationConfig) -> Self {
+        Arm64Incremental {
+            units: Vec::new(),
+            index: Index::new(limits),
+            linker: Linker::new(os, cpu),
+        }
+    }
+
+    /// Links all units into an executable. Its bytes are a clean build's.
+    #[partial]
+    pub fn compile(
+        &mut self,
+        units: &[Arc<Unit>],
+        main_crate: &str,
+        dylib: Option<&str>,
+        dynamic_linker: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        self.update(units);
+        let mut all: Vec<&Unit> = Vec::with_capacity(self.units.len());
+        for unit in &self.units {
+            all.push(&**unit);
+        }
+        let request = Request { main_crate, verdicts: &[], dylib, dynamic_linker };
+        self.linker.link(&self.index, &all, &request)
+    }
+
+    /// Takes over the units that aren't the same as in the last round.
+    #[partial]
+    fn update(&mut self, units: &[Arc<Unit>]) {
+        // Units have no names here, so another number of them is another program.
+        if units.len() != self.units.len() {
+            self.units.clear();
+            self.index.forget_items();
+            self.index.forget_types();
+            self.index.forget_crossings();
+            self.linker.forget_all();
+            for (position, unit) in units.iter().enumerate() {
+                self.index.add_items(position, unit);
+                self.index.add_types(unit);
+                self.index.add_crossings(unit);
+                self.units.push(Arc::clone(unit));
+            }
+            return;
+        }
+
+        let mut changes = Changes { items: HashSet::new(), types: false, crossings: false };
+        for (position, new) in units.iter().enumerate() {
+            let Some(slot) = self.units.get_mut(position) else {
+                continue;
+            };
+            if Arc::ptr_eq(slot, new) {
+                continue;
+            }
+            changes.add(slot, new);
+            self.index.remove_items(position, slot);
+            self.index.add_items(position, new);
+            self.index.add_types(new);
+            *slot = Arc::clone(new);
+        }
+
+        if changes.types {
+            self.index.forget_types();
+            for unit in &self.units {
+                self.index.add_types(unit);
+            }
+            self.linker.forget_all();
+        } else {
+            self.linker.forget_items(&changes.items);
+        }
+        if changes.crossings {
+            self.index.forget_crossings();
+            for unit in &self.units {
+                self.index.add_crossings(unit);
+            }
+            self.linker.forget_calls();
+        }
+    }
+}
+
+impl Changes {
+    /// Records added or changed functions and classifies changed declarations for cache invalidation.
+    #[partial]
+    fn add(&mut self, old: &Unit, new: &Unit) {
+        let mut functions: HashMap<u64, &PackedFunction> = HashMap::new();
+        for function in old.functions() {
+            functions.insert(function.id().to_bits(), function.item());
+        }
+        for function in new.functions() {
+            let id = function.id().to_bits();
+            if !matches!(functions.get(&id), Some(old) if old.is_same(function.item())) {
+                self.items.insert(id);
+            }
+        }
+
+        let mut declarations: HashMap<u64, &PackedDeclaration> = HashMap::new();
+        for declaration in old.declarations() {
+            declarations.insert(declaration.id().to_bits(), declaration.item());
+        }
+        for declaration in new.declarations() {
+            let id = declaration.id().to_bits();
+            match declarations.remove(&id) {
+                Some(old) if old.is_same(declaration.item()) => {}
+                Some(old) => self.note(declaration.id(), Some(old), Some(declaration.item())),
+                None => self.note(declaration.id(), None, Some(declaration.item())),
+            }
+        }
+        for (id, old) in &declarations {
+            self.note(ItemId::from_bits(*id), Some(*old), None);
+        }
+    }
+
+    /// Notes a declaration that isn't the same as before, or is only in one of the units.
+    fn note(
+        &mut self,
+        id: ItemId,
+        old: Option<&PackedDeclaration>,
+        new: Option<&PackedDeclaration>,
+    ) {
+        if let Some(old) = old {
+            let was_type = matches!(old.get(), Declaration::Type(_) | Declaration::Impl(_));
+            self.types = self.types || was_type;
+        }
+        if matches!(new, Some(new) if is_data(new)) {
+            self.items.insert(id.to_bits());
+        }
+        for it in [old, new] {
+            if let Some(it) = it {
+                self.crossings = self.crossings || crossing_in(id, it).is_some();
+            }
+        }
+    }
+}

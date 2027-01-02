@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Keep frequently used, non-addressed frame locations in registers. This works
+// on the emitter's own instructions before local and image relocations are set.
+use crate::arm64::*;
+use super::CodeBuf;
+
+/// Tracks the owner and live interval of an eight-byte frame lane considered for register promotion.
+#[derive(Clone, Copy)]
+struct Slot {
+    owner: usize,
+    escapes: bool,
+    ineligible: bool,
+    width: u32,
+    first: usize,
+    last: usize,
+    reads: usize,
+    local: bool,
+    reg: u32,
+}
+
+/// Initializes a frame lane with no owner, recorded accesses, or assigned register.
+fn empty() -> Slot {
+    Slot { owner: 0, escapes: false, ineligible: false, width: 0,
+           first: usize::MAX, last: 0, reads: 0, local: true, reg: 0 }
+}
+
+/// Only decode the two addressing modes emitted directly by load_at/store_at.
+fn access(word: u32, frame: u64) -> Option<(u64, bool, u32)> {
+    let base = (word >> 5) & 31;
+    let width = word >> 30;
+    let depth = if base == FP && (word & 0x3fA0_0c00) == 0x3800_0000 {
+        let raw = ((word >> 12) & 511) as u64;
+        if raw < 256 { return None; }
+        512u64.wrapping_sub(raw)
+    } else if base == SP && (word & 0x3f80_0000) == 0x3900_0000 {
+        frame.wrapping_sub((((word >> 10) & 4095) as u64) << width)
+    } else {
+        return None;
+    };
+    Some((depth, (word & 0x0040_0000) != 0, width))
+}
+
+/// Maps a depth below FP to its eight-byte lane, rounding upward.
+fn index(depth: u64) -> usize {
+    (depth.wrapping_add(7) >> 3) as usize
+}
+
+/// Builds lane ownership for directly accessed frame homes and marks homes whose addresses escaped.
+#[partial]
+fn slots_of(frame: u64, ranges: &[(u64, u64)], escaped: &[u64]) -> Vec<Slot> {
+    let mut slots = vec![empty(); index(frame).wrapping_add(1)];
+    for &(depth, size) in ranges {
+        // A home may consist of multiple eight-byte lanes. Exclude larger
+        // copies because the emitter addresses them indirectly via X10/X11.
+        if size > 0 && size <= 64 {
+            let mut i = 0;
+            while i < size {
+                if let Some(slot) = slots.get_mut(index(depth.wrapping_sub(i))) {
+                    slot.owner = index(depth);
+                }
+                i = i.wrapping_add(8);
+            }
+        }
+    }
+    for &depth in escaped {
+        if let Some(owner) = slots.get(index(depth)).map(|s| s.owner) {
+            if let Some(slot) = slots.get_mut(owner) {
+                slot.escapes = true;
+            }
+        }
+    }
+    slots
+}
+
+/// A fresh value defined in a loop need not occupy a register on the
+/// back edge. Only allow this if no jump can enter the interval after
+/// its defining store without passing through that store.
+fn reenters(s: Slot, incoming: &[(usize, usize)]) -> bool {
+    let first = incoming.partition_point(|edge| edge.0 <= s.first);
+    for &(dest, source) in incoming.iter().skip(first) {
+        if dest > s.last { break; }
+        if source < s.first || source > s.last { return true; }
+    }
+    false
+}
+
+/// Chooses volatile registers for eligible local lanes and X19..X25 for longer intervals, returning the callee-save extent.
+#[partial]
+fn assign(
+    slots: &mut [Slot],
+    loops: &[(usize, usize)],
+    incoming: &[(usize, usize)],
+    wide: bool,
+) -> u32 {
+    let mut order: Vec<(usize, usize)> = Vec::new();
+    for i in 0..slots.len() {
+        let Some(mut s) = slots.get(i).copied() else { continue; };
+        if s.first == usize::MAX || s.ineligible || s.owner == 0
+            || slots.get(s.owner).map(|v| v.escapes).unwrap_or(true) {
+            continue;
+        }
+        if s.reads == 0 {
+            if let Some(slot) = slots.get_mut(i) {
+                slot.reg = XZR;
+            }
+            continue;
+        }
+        // A jump that bypasses the first store might need a value left by
+        // an earlier iteration. Keep that register through the entire loop.
+        if !s.local && !loops.is_empty() && reenters(s, incoming) {
+            for &(a, b) in loops {
+                if a <= s.last && s.first <= b {
+                    s.first = s.first.min(a);
+                    s.last = s.last.max(b);
+                }
+            }
+        }
+        order.push((s.first, i));
+        if let Some(slot) = slots.get_mut(i) { *slot = s; }
+    }
+    order.sort_unstable_by_key(|v| v.0);
+    let mut live = [0usize; 11];
+    let mut occupied = [0usize; 11];
+    let mut quality = [0usize; 11];
+    let mut used = 0;
+    for &(start, i) in &order {
+        let Some(slot) = slots.get(i).copied() else { continue; };
+        let span = slot.last.wrapping_sub(start).max(6);
+        let value = slot.reads.wrapping_add(1).wrapping_mul(4096).checked_div(span).unwrap_or(0);
+        let mut low = value;
+        let mut best = None;
+        for n in 0usize..11 {
+            // X17 and X8 are free within a straight-line section. X6 and X7
+            // are also free if the function never generates a wide operation.
+            if n < 4 && (!slot.local || (wide && n >= 2)) { continue; }
+            if let Some(&until) = live.get(n) {
+                if until <= start {
+                    best = Some(n);
+                    break;
+                }
+                let benefit = *quality.get(n).unwrap_or(&usize::MAX);
+                if benefit < low {
+                    low = benefit;
+                    best = Some(n);
+                }
+            }
+        }
+        if let Some(n) = best {
+            if let (Some(until), Some(owner), Some(score)) =
+                (live.get_mut(n), occupied.get_mut(n), quality.get_mut(n)) {
+                if *until > start {
+                    if let Some(prior) = slots.get_mut(*owner) { prior.reg = 0; }
+                }
+                *until = slot.last.wrapping_add(1);
+                *owner = i;
+                *score = value;
+                if let Some(here) = slots.get_mut(i) {
+                    here.reg = match n {
+                        0 => X17,
+                        1 => X8,
+                        2 => X6,
+                        3 => X7,
+                        _ => X19.wrapping_add((n as u32).wrapping_sub(4)),
+                    };
+                }
+                used = used.max((n as u32).saturating_sub(3));
+            }
+        }
+    }
+    used
+}
+
+/// Emits saves or restores for the allocated X19..X25 extent in the reserved space below FP.
+fn preserve(words: &mut Vec<u32>, count: u32, restore: bool) {
+    // The 56 bytes below the return buffer pointer are free after assigning
+    // arguments directly from X0..X5. The last single register lives at -64.
+    for i in 0u32..3 {
+        let delta = i.wrapping_mul(2);
+        if delta < count {
+            let r = X19.wrapping_add(delta);
+            let off = (-3i64).wrapping_sub(delta as i64);
+            words.push(if restore {
+                ldp_off(r, r.wrapping_add(1), FP, off)
+            } else {
+                stp_off(r, r.wrapping_add(1), FP, off)
+            });
+        }
+    }
+    if count == 7 {
+        words.push(if restore { ldur(Width::B64, X25, FP, -64) } else { stur(Width::B64, X25, FP, -64) });
+    }
+}
+
+impl CodeBuf {
+    /// Replaces eligible nonescaping frame accesses with register moves and inserts callee saves before reindexing the buffer.
+    #[partial]
+    pub fn promote(&mut self, entry: usize, ranges: &[(u64, u64)]) {
+        if self.variable_sp || self.frame > 32768 || ranges.is_empty() { return; }
+        let mut slots = slots_of(self.frame, ranges, &self.escaped);
+        let mut split = vec![false; self.words.len().wrapping_add(1)];
+        let mut loops: Vec<(usize, usize)> = Vec::new();
+        for label in &self.labels {
+            if let Some(pos) = label {
+                if let Some(flag) = split.get_mut(*pos) { *flag = true; }
+            }
+        }
+        let mut incoming = Vec::new();
+        for edge in &self.patches {
+            if let Some(flag) = split.get_mut(edge.word_idx.wrapping_add(1)) { *flag = true; }
+            if let Some(Some(dest)) = self.labels.get(edge.label) {
+                incoming.push((*dest, edge.word_idx));
+                if *dest < edge.word_idx {
+                    loops.push((*dest, edge.word_idx));
+                }
+            }
+        }
+        for fix in &self.fixups {
+            if let Some(flag) = split.get_mut(fix.word_idx.wrapping_add(1)) { *flag = true; }
+        }
+        let mut wide = false;
+        let mut block = entry;
+        for (pc, &word) in self.words.iter().enumerate() {
+            if *split.get(pc).unwrap_or(&false) { block = pc; }
+            if word == blr(X16) || word == RET || (word & 31) == RES_REG {
+                block = pc.wrapping_add(1);
+            }
+            if (word & 31) == X6 || (word & 31) == X7 { wide = true; }
+            if let Some((depth, load, width)) = access(word, self.frame) {
+                if depth & 7 != 0 {
+                    // An unaligned store can overlap two adjacent lanes.
+                    if let Some(owner) = slots.get(index(depth)).map(|s| s.owner) {
+                        if let Some(home) = slots.get_mut(owner) { home.escapes = true; }
+                    }
+                }
+                if let Some(slot) = slots.get_mut(index(depth)) {
+                    if slot.first == usize::MAX {
+                        slot.first = pc;
+                        slot.width = width;
+                        // Never substitute an uninitialized register for memory.
+                        if load { slot.ineligible = true; }
+                    }
+                    if depth & 7 != 0 || width != slot.width { slot.ineligible = true; }
+                    if slot.first < block { slot.local = false; }
+                    if load { slot.reads = slot.reads.wrapping_add(1); }
+                    slot.last = pc;
+                }
+            }
+        }
+        // Back edges are emitted in increasing order of their end. Merge nested
+        // and intersecting loops before extending intervals.
+        let mut joined: Vec<(usize, usize)> = Vec::new();
+        for &(a, b) in &loops {
+            let mut left = a;
+            while let Some(&(start, end)) = joined.last() {
+                if end < left { break; }
+                left = left.min(start);
+                let _ = joined.pop();
+            }
+            joined.push((left, b));
+        }
+        if !joined.is_empty() { incoming.sort_unstable_by_key(|edge| edge.0); }
+        let used = assign(&mut slots, &joined, &incoming, wide);
+        let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
+        let mut out = Vec::with_capacity(self.words.len());
+        for (pc, &word) in self.words.iter().enumerate() {
+            if pc == entry { preserve(&mut out, used, false); }
+            now.push(out.len());
+            if word == mov_sp(SP, FP) { preserve(&mut out, used, true); }
+            if let Some((depth, load, width)) = access(word, self.frame) {
+                let reg = slots.get(index(depth)).map(|s| s.reg).unwrap_or(0);
+                if reg == XZR { continue; }
+                let rt = word & 31;
+                if reg != 0 {
+                    if load {
+                        out.push(mov_reg(rt, reg));
+                    } else {
+                        out.push(uxt(Width::from_bytes(1u64 << width), reg, rt));
+                    }
+                    continue;
+                }
+            }
+            out.push(word);
+        }
+        now.push(out.len());
+        self.reindex(&now);
+        self.words = out;
+    }
+}

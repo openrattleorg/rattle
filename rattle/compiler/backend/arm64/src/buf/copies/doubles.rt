@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{BranchKind, COPY, DATA, DEST, LEFT, RIGHT, CodeBuf, fields};
+use crate::arm64::*;
+
+/// The scalar emitter uses D0 and D1 as scratch, returning a value in X0.
+/// Within a basic block, D16..D31 can retain results across such operations.
+/// Calls and unknown words end the lifetime of all cached values.
+fn double_op(words: &[u32], targets: &[bool], i: usize) -> Option<(u32, u32, u32)> {
+    let a = *words.get(i)?;
+    if (a & !0x3e0) != fmov_from_gpr(true, 0, 0) { return None; }
+    let b = *words.get(i.wrapping_add(1))?;
+    if (b & !0x3e0) != fmov_from_gpr(true, 1, 0) { return None; }
+    let op = *words.get(i.wrapping_add(2))?;
+    let compare = op == fcmp(true, 0, 1);
+    if !compare && op != fmul(true, 0, 0, 1) && op != fsub(true, 0, 0, 1)
+        && op != fadd(true, 0, 0, 1) && op != fdiv(true, 0, 0, 1) { return None; }
+    if !compare && *words.get(i.wrapping_add(3))? != fmov_to_gpr(true, X0, 0) { return None; }
+    let len = if compare { 3 } else { 4 };
+    for d in 1..len {
+        if *targets.get(i.wrapping_add(d))? { return None; }
+    }
+    Some(((a >> 5) & 31, (b >> 5) & 31, op))
+}
+
+/// Walks GPR liveness backward to drop dead moves or retarget loads directly to their D registers.
+#[partial]
+fn remove_dead(
+    words: &mut [u32],
+    targets: &[bool],
+    remove: &mut [bool],
+    transfers: &mut [u32],
+    tests: &[u8],
+) {
+    let mut live = u32::MAX;
+    for (i, instruction) in words.iter_mut().enumerate().rev() {
+        let w = *instruction;
+        let usage = fields(w);
+        if usage == 0 {
+            // MIR conditional successors only receive stack slots and
+            // preserved registers. X0 is needed for a register test only.
+            let preserved = u32::MAX << 18;
+            live = match tests.get(i).copied() {
+                Some(1) => preserved | (1 << X0),
+                Some(2) => preserved,
+                _ => u32::MAX,
+            };
+        }
+        let rd = w & 31;
+        let bit = 1u32 << rd;
+        if let Some(dest) = transfers.get_mut(i) {
+            if *dest != 0 && live & bit == 0 {
+                // LDR/LDUR of an eight-byte value directly into a D register.
+                *instruction = (w & !31u32) | 0x0400_0000 | *dest;
+                *dest = 0;
+            }
+        }
+        let erasable = usage & COPY != 0 || w & 0xffff_fc00 == 0x9e66_0000;
+        if !remove.get(i).copied().unwrap_or(true) {
+            if erasable && rd != XZR && live & bit == 0 {
+                if let Some(flag) = remove.get_mut(i) { *flag = true; }
+            } else {
+                if rd != XZR && usage & DEST != 0 { live &= !bit; }
+                if usage & LEFT != 0 { live |= 1u32 << ((w >> 5) & 31); }
+                if usage & RIGHT != 0 { live |= 1u32 << ((w >> 16) & 31); }
+                if usage & DATA != 0 { live |= bit; }
+            }
+        }
+        if targets.get(i).copied().unwrap_or(true) { live = u32::MAX; }
+    }
+}
+
+impl CodeBuf {
+    /// Keeps reusable scalar doubles in D16..D31 within each block and materializes any still-needed GPR values.
+    #[partial]
+    pub(super) fn keep_doubles(&mut self) {
+        let mut targets = vec![false; self.words.len()];
+        for label in &self.labels {
+            if let Some(pos) = label {
+                if let Some(flag) = targets.get_mut(*pos) { *flag = true; }
+            }
+        }
+        let mut remove = vec![false; self.words.len()];
+        let mut regs = [0usize; 32];
+        let mut loaded = [usize::MAX; 16];
+        let mut transfers = vec![0u32; self.words.len()];
+        // A register remembers the last result or load it still represents.
+        // Reuse a D register only while its stamp is in the last 16 assignments
+        // and no earlier than the last label, call or unknown instruction.
+        let mut sequence = 1usize;
+        let mut first = 1usize;
+        let mut i = 0usize;
+        while let Some(&w) = self.words.get(i) {
+            if targets.get(i).copied().unwrap_or(true) { first = sequence; }
+            if let Some((a, b, mut op)) = double_op(&self.words, &targets, i) {
+                let compare = op == fcmp(true, 0, 1);
+                for (source, shift, pc) in [(a, 5, i), (b, 16, i.wrapping_add(1))] {
+                    let stamp = regs.get(source as usize).copied().unwrap_or(0);
+                    if stamp >= first && sequence.wrapping_sub(stamp) <= 16 {
+                        let fp = 16 | ((stamp & 15) as u32);
+                        op = (op & !(31u32 << shift)) | (fp << shift);
+                        if let Some(&site) = loaded.get(stamp & 15) {
+                            if let Some(dest) = transfers.get_mut(site) { *dest = fp; }
+                        }
+                        if let Some(flag) = remove.get_mut(pc) { *flag = true; }
+                    }
+                }
+                if compare {
+                    if let Some(word) = self.words.get_mut(i.wrapping_add(2)) { *word = op; }
+                    i = i.wrapping_add(3);
+                    continue;
+                }
+                let result = 16 | ((sequence & 15) as u32);
+                if let Some(word) = self.words.get_mut(i.wrapping_add(2)) { *word = op | result; }
+                if let Some(word) = self.words.get_mut(i.wrapping_add(3)) {
+                    *word = fmov_to_gpr(true, X0, result);
+                }
+                if let Some(loc) = loaded.get_mut(sequence & 15) { *loc = usize::MAX; }
+                regs[0] = sequence;
+                sequence = sequence.wrapping_add(1);
+                i = i.wrapping_add(4);
+                continue;
+            }
+            let usage = fields(w);
+            if usage == 0 { first = sequence; }
+            if usage & DEST != 0 && (w & 31) != XZR {
+                let stamp = if w & 0xffc0_0000 == 0xf940_0000 || w & 0xffe0_0c00 == 0xf840_0000 {
+                    let id = sequence;
+                    if let Some(loc) = loaded.get_mut(sequence & 15) { *loc = i; }
+                    sequence = sequence.wrapping_add(1);
+                    id
+                } else if usage & COPY != 0 {
+                    *regs.get(((w >> 16) & 31) as usize).unwrap_or(&0)
+                } else { 0 };
+                if let Some(reg) = regs.get_mut((w & 31) as usize) { *reg = stamp; }
+            }
+            i = i.wrapping_add(1);
+        }
+        // Loads whose integer value is dead become floating-point loads.
+        // If the integer value is still live, preserve it and copy the bits.
+        let mut tests = vec![0u8; self.words.len()];
+        for patch in &self.patches {
+            if let Some(kind) = tests.get_mut(patch.word_idx) {
+                *kind = match patch.kind {
+                    BranchKind::Test(_) => 1,
+                    BranchKind::Flags(_) => 2,
+                    _ => 0,
+                };
+            }
+        }
+        remove_dead(&mut self.words, &targets, &mut remove, &mut transfers, &tests);
+        let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
+        let mut out = Vec::with_capacity(self.words.len());
+        for (pc, &word) in self.words.iter().enumerate() {
+            now.push(out.len());
+            if !*remove.get(pc).unwrap_or(&false) { out.push(word); }
+            let dest = *transfers.get(pc).unwrap_or(&0);
+            if dest != 0 { out.push(fmov_from_gpr(true, dest, word & 31)); }
+        }
+        now.push(out.len());
+        self.reindex(&now);
+        self.words = out;
+    }
+}

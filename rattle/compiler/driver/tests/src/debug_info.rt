@@ -1,0 +1,40 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `build -g` is refused for the ARM64 targets, whose backend writes no line tables, and not silently ignored.
+
+use cli::arguments::Arguments;
+
+/// Whether the command line asks for line tables, or the message that refuses it.
+fn has_debug_info(more: &[&str]) -> Result<bool, String> {
+    let mut all = vec!["build", "--crate-name", "app", "--output", "app", "--unproved"];
+    all.extend(more.iter().copied());
+    all.extend(["core=core/lib.rt", "app=main.rt,core"]);
+    let all: Vec<String> = all.iter().map(|it| String::from(*it)).collect();
+    match Arguments::parse_on(&all, false) {
+        Ok(arguments) => Ok(arguments.has_debug_info),
+        Err(message) => Err(message),
+    }
+}
+
+#[test]
+fn the_arm64_targets_refuse_line_tables() {
+    for target in ["arm64-macos", "aarch64-linux"] {
+        assert_eq!(has_debug_info(&["--target", target]), Ok(false), "{target}");
+        // The target is known only once every option is read, so the order doesn't matter.
+        for options in [["-g", "--target", target], ["--target", target, "-g"]] {
+            match has_debug_info(&options) {
+                Err(message) => {
+                    assert!(message.contains("the ARM64 backend writes no line tables"), "{target}: {message}")
+                }
+                Ok(_) => panic!("took -g for {target}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn x86_64_linux_still_takes_line_tables() {
+    assert_eq!(has_debug_info(&["-g"]), Ok(true));
+    assert_eq!(has_debug_info(&["-g", "--target", "x86_64-linux"]), Ok(true));
+}

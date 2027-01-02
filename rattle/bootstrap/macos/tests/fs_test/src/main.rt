@@ -1,0 +1,131 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests Darwin filesystem, metadata, fstat, newfstatat, statx (->ENOSYS fallback),
+//! pread64, renameat2 (dual AT_FDCWD), unlinkat, open, and getdents64 (___getdirentries64 in-place)
+//! through full Rattle `std` on Apple Silicon macOS.
+
+#![targets("x86_64-linux")]
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::linux;
+use std::os::unix::fs::FileExt;
+use std::process::ExitCode;
+
+#[unconfined]
+fn main() -> ExitCode {
+    let f1 = "/tmp/rattle_macos_fs_alpha.txt";
+    let f2 = "/tmp/rattle_macos_fs_beta.txt";
+    let payload = "Hello Darwin Rattle std!\n";
+
+    let _ = fs::remove_file(f1);
+    let _ = fs::remove_file(f2);
+
+    // 1. std::fs::write + std::fs::read_to_string (openat, write, fstat, read, close)
+    if fs::write(f1, payload).is_err() {
+        return ExitCode::from(1);
+    }
+    let Ok(read_back) = fs::read_to_string(f1) else {
+        return ExitCode::from(2);
+    };
+    if read_back.as_str() != payload {
+        return ExitCode::from(3);
+    }
+
+    // 2. std::fs::metadata (statx -> ENOSYS fallback -> newfstatat + Darwin->Linux struct stat)
+    let Ok(fmeta) = fs::metadata(f1) else {
+        return ExitCode::from(4);
+    };
+    if !fmeta.is_file() || fmeta.len() != 25 {
+        return ExitCode::from(5);
+    }
+
+    // 3. File::metadata (fstat + Darwin->Linux struct stat) + pread64
+    let Ok(fh) = File::open(f1) else {
+        return ExitCode::from(6);
+    };
+    let Ok(hmeta) = fh.metadata() else {
+        return ExitCode::from(7);
+    };
+    if !hmeta.is_file() || hmeta.len() != 25 {
+        return ExitCode::from(8);
+    }
+    let mut part = [0u8; 6];
+    if fh.read_exact_at(&mut part, 6).is_err() {
+        return ExitCode::from(9);
+    }
+    if &part != b"Darwin" {
+        return ExitCode::from(10);
+    }
+    drop(fh);
+
+    // 4. std::fs::rename (renameat2 dual AT_FDCWD translation)
+    if fs::rename(f1, f2).is_err() {
+        return ExitCode::from(11);
+    }
+    if fs::metadata(f1).is_ok() {
+        return ExitCode::from(12);
+    }
+    let Ok(f2meta) = fs::metadata(f2) else {
+        return ExitCode::from(13);
+    };
+    if !f2meta.is_file() || f2meta.len() != 25 {
+        return ExitCode::from(14);
+    }
+
+    // 5. std::os::linux::open("/tmp\0", O_RDONLY | O_DIRECTORY, 0) + getdents64 (in-place Darwin->Linux conversion)
+    let dfd = linux::open(b"/tmp\0", 0x1_0000, 0);
+    if dfd < 0 {
+        return ExitCode::from(15);
+    }
+    let mut dbuf = [0u8; 4096];
+    let mut saw_beta = false;
+    loop {
+        let n = linux::getdents64(dfd as u32, &mut dbuf, 4096);
+        if n < 0 {
+            let _ = unsafe { linux::close(dfd as u32) };
+            return ExitCode::from(16);
+        }
+        if n == 0 {
+            break;
+        }
+        let total = n as usize;
+        let mut off: usize = 0;
+        while off + 20 <= total {
+            let reclen = (dbuf[off + 16] as usize) | ((dbuf[off + 17] as usize) << 8);
+            if reclen == 0 || off + reclen > total {
+                break;
+            }
+            let dtype = dbuf[off + 18];
+            let mut end = off + 19;
+            while end < off + reclen && dbuf[end] != 0 {
+                end += 1;
+            }
+            let name = &dbuf[off + 19..end];
+            if name == b"rattle_macos_fs_beta.txt" {
+                if dtype != 8 {
+                    let _ = unsafe { linux::close(dfd as u32) };
+                    return ExitCode::from(17);
+                }
+                saw_beta = true;
+            }
+            off += reclen;
+        }
+    }
+    let _ = unsafe { linux::close(dfd as u32) };
+    if !saw_beta {
+        return ExitCode::from(18);
+    }
+
+    // 6. remove_file (unlinkat)
+    if fs::remove_file(f2).is_err() {
+        return ExitCode::from(19);
+    }
+    if fs::metadata(f2).is_ok() {
+        return ExitCode::from(20);
+    }
+
+    let _ = std::io::stdout().write_all(b"ALL DARWIN FS/STAT/GETDENTS64/RENAME SYSCALLS PASSED!\n");
+    ExitCode::SUCCESS
+}

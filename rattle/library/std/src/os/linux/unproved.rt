@@ -1,0 +1,106 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! System calls that start or replace a process, map a file or share a ring with the kernel. The logic has no
+//! model of them, so a program that reaches one gets no verdict.
+
+mod raw {
+    /// Replaces the process using a NUL-terminated path and null-terminated argument and environment pointer arrays.
+    #[system_call = "execve"]
+    pub unsafe fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> isize;
+
+    /// Returns zero in the child, its PID in the parent, or negative errno on failure.
+    #[system_call = "fork"]
+    pub unsafe fn fork() -> isize;
+
+    /// Writes child status and optional resource usage, returning the PID, zero for WNOHANG, or negative errno.
+    #[system_call = "wait4"]
+    pub unsafe fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut u8) -> isize;
+
+    /// Creates a ring using a caller-supplied io_uring_params buffer for both input and output.
+    #[system_call = "io_uring_setup"]
+    pub unsafe fn io_uring_setup(entries: u32, params: *mut u8) -> isize;
+
+    /// Submits entries or waits for completions on the ring, with optional signal data passed as a pointer and size.
+    #[system_call = "io_uring_enter"]
+    pub unsafe fn io_uring_enter(fd: u32, to_submit: u32, min_complete: u32, flags: u32, sig: *const u8, sz: usize) -> isize;
+
+    /// Passes an opcode-specific pointer and count whose validity and lifetime the caller must ensure.
+    #[system_call = "io_uring_register"]
+    pub unsafe fn io_uring_register(fd: u32, opcode: u32, arg: *const u8, nr_args: u32) -> isize;
+
+    /// Maps a descriptor using the given offset, returning the mapped address or negative errno.
+    #[system_call = "mmap_fd"]
+    pub unsafe fn mmap_fd(addr: usize, len: usize, prot: u32, flags: u32, fd: u32, offset: usize) -> isize;
+
+    /// Releases a mapped range specified by its raw address and byte length.
+    #[system_call = "munmap_raw"]
+    pub unsafe fn munmap_raw(addr: usize, len: usize) -> isize;
+}
+
+/// Replace the current process image with the executable at `path` (NUL-terminated C string),
+/// passing NUL-terminated `argv` and `envp` pointer arrays.
+#[partial]
+#[unconfined]
+pub unsafe fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> isize {
+    unsafe { raw::execve(path, argv, envp) }
+}
+
+/// Create a child process (`SYS_fork` on x86_64-linux; `clone(SIGCHLD, 0, ...)` on aarch64-linux).
+/// Returns `0` in the child, child PID in the parent, or `-errno` on error.
+#[partial]
+#[unconfined]
+pub unsafe fn fork() -> isize {
+    unsafe { raw::fork() }
+}
+
+/// Wait for a child process to change state (`pid` = specific PID, `-1` for any child, etc.).
+/// Returns child PID, `0` (`WNOHANG`), or `-errno` on error.
+#[partial]
+#[unconfined]
+pub unsafe fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut u8) -> isize {
+    unsafe { raw::wait4(pid, status, options, rusage) }
+}
+
+/// Set up a Linux `io_uring` instance (`params` must hold at least 120 bytes for `io_uring_params`).
+#[partial]
+#[unconfined]
+pub fn io_uring_setup(entries: u32, params: &mut [u8]) -> isize {
+    if params.len() < 120 {
+        return -22;
+    }
+    unsafe { raw::io_uring_setup(entries, params.as_mut_ptr()) }
+}
+
+/// Submit SQEs and/or wait for CQEs on a Linux `io_uring` fd.
+#[partial]
+#[unconfined]
+pub fn io_uring_enter(fd: u32, to_submit: u32, min_complete: u32, flags: u32) -> isize {
+    unsafe { raw::io_uring_enter(fd, to_submit, min_complete, flags, 0 as *const u8, 0) }
+}
+
+/// Register buffers, files, or ring options on a Linux `io_uring` fd. With some opcodes, the kernel
+/// writes to `arg`, or keeps using the memory that it names after this returns.
+#[partial]
+#[unconfined]
+pub unsafe fn io_uring_register(fd: u32, opcode: u32, arg: Option<&[u8]>, nr_args: u32) -> isize {
+    let ptr = match arg {
+        Some(it) => it.as_ptr(),
+        None => 0 as *const u8,
+    };
+    unsafe { raw::io_uring_register(fd, opcode, ptr, nr_args) }
+}
+
+/// Map a file descriptor (such as an `io_uring` ring fd) into process memory.
+#[partial]
+#[unconfined]
+pub unsafe fn mmap_fd(addr: usize, len: usize, prot: u32, flags: u32, fd: u32, offset: usize) -> isize {
+    unsafe { raw::mmap_fd(addr, len, prot, flags, fd, offset) }
+}
+
+/// Unmap a raw address range previously mapped via `mmap_fd`.
+#[partial]
+#[unconfined]
+pub unsafe fn munmap_raw(addr: usize, len: usize) -> isize {
+    unsafe { raw::munmap_raw(addr, len) }
+}

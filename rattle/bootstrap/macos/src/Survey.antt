@@ -1,0 +1,204 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Surveys reachable items and computes exact ARM64 code sizes and data layouts for Mach-O linking.
+-- Discovers only the Darwin SystemCall adapters actually referenced by the program!
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
+from Prim.Native.String use String, slice, ◌++◌
+from Rattle.object.specs.Contents use align_of, size_of as contents_size
+from Rattle.object.types use
+    SystemCall, contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    IntTy, Ty, bool, float, i128, i16, i32, i64, i8, int, maybe_nan, non_null, raw_pointer, u128,
+    u16, u32, u64, u8
+from RattleLanguage.Types use
+    Concrete, GenericArgs, a_const, array_of, instance_of, maybe_uninit_of, next_arg, no_args,
+    scalar, simd_of, to_args, witness_of
+from RattleLanguage.Value use Callee
+from RattleMacOS.Calls use stub
+from RattleMacOS.Code use Code, is_valid, mentions_before, size_of
+from RattleMacOS.Control use compiled
+from RattleMacOS.Program use anywhere
+from RattleMacOS.Runtime use core_runtime_items, runtime_definition_for
+from RattleMini.Chunks use Datum, contents_of, needs_in, total
+from RattleMini.Data use descriptor_datum, local_contents, static_datum, table_datum
+from RattleMini.Item use
+    Item, descriptor_item, function_item, local_item, routine_item, static_item, table_item
+from RattleMini.Linker.Directory use Sizes, hash
+from RattleMini.Linker.Slots use is_from_runtime
+from RattleMini.Source use Source
+from RattleMini.Survey use callee
+from RattleMini.Symbols use symbol_at
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Text formatting for survey items
+
+digits : (fuel n : ℕ) → String
+digits zero _ = ""
+digits (suc fuel) n =
+    let last = slice "0123456789" (n % 10) (n % 10 + 1) in
+    elim (ltb n 10) [ true ↦ last | false ↦ digits fuel (n / 10) ++ last ]
+
+decimal : ℕ → String
+decimal = digits 200
+
+int_name : IntTy → String
+int_name u8 = "M.u8"
+int_name u16 = "M.u16"
+int_name u32 = "M.u32"
+int_name u64 = "M.u64"
+int_name u128 = "M.u128"
+int_name i8 = "M.i8"
+int_name i16 = "M.i16"
+int_name i32 = "M.i32"
+int_name i64 = "M.i64"
+int_name i128 = "M.i128"
+
+format_name : Format → String
+format_name binary32 = "binary32"
+format_name binary64 = "binary64"
+
+scalar_text : Ty → String
+scalar_text (int ty) = "(M.int " ++ (int_name ty ++ ")")
+scalar_text (float format) = "(M.float " ++ (format_name format ++ ")")
+scalar_text (maybe_nan format) = "(M.maybe_nan " ++ (format_name format ++ ")")
+scalar_text bool = "M.bool"
+scalar_text raw_pointer = "M.raw_pointer"
+scalar_text non_null = "M.non_null"
+scalar_text _ = "M.unit"
+
+applied : (name first second : String) → String
+applied name first second = "(" ++ (name ++ (" " ++ (first ++ (" " ++ (second ++ ")")))))
+
+mutual
+  type_text : Concrete → String
+  type_text (scalar ty) = "(C.scalar " ++ (scalar_text ty ++ ")")
+  type_text (array_of element count) = applied "C.array_of" (type_text element) (decimal count)
+  type_text (simd_of lane count) = applied "C.simd_of" (type_text lane) (decimal count)
+  type_text (maybe_uninit_of inner) = "(C.maybe_uninit_of " ++ (type_text inner ++ ")")
+  type_text (a_const n) = "(C.a_const " ++ (decimal n ++ ")")
+  type_text (instance_of id arguments) =
+      applied "C.instance_of" (decimal id) (arguments_text arguments)
+  type_text (witness_of id arguments) =
+      applied "C.witness_of" (decimal id) (arguments_text arguments)
+
+  arguments_text : GenericArgs → String
+  arguments_text no_args = "C.no_args"
+  arguments_text (next_arg first rest) =
+      applied "C.next_arg" (type_text first) (arguments_text rest)
+
+callee_text : Callee → String
+callee_text it = applied "callee" (decimal it.id) (arguments_text (to_args it.generic_args))
+
+routine_text : Runtime → String
+routine_text Runtime.Start = "R.Start"
+routine_text Runtime.Overflow = "R.Overflow"
+routine_text Runtime.Panic = "R.Panic"
+routine_text Runtime.MapPages = "R.MapPages"
+routine_text Runtime.UnmapPages = "R.UnmapPages"
+routine_text Runtime.RemapPages = "R.RemapPages"
+routine_text Runtime.Spawn = "R.Spawn"
+routine_text Runtime.Wait = "R.Wait"
+routine_text Runtime.Wake = "R.Wake"
+routine_text Runtime.Settings = "R.Settings"
+routine_text Runtime.IgnoreAction = "R.IgnoreAction"
+routine_text (Runtime.SystemCall id) = "(R.SystemCall " ++ (decimal id ++ ")")
+routine_text _ = "none"
+
+item_text : Item → String
+item_text (function_item it) = "function_item " ++ callee_text it
+item_text (descriptor_item it) = "descriptor_item " ++ callee_text it
+item_text (table_item it) = "table_item " ++ type_text it
+item_text (static_item id) = "static_item " ++ decimal id
+item_text (local_item id) = "local_item " ++ decimal id
+item_text (routine_item it) = "routine_item " ++ routine_text it
+
+-- ---- Survey logic
+
+abbrev pub dummy_sizes : Sizes
+dummy_sizes = record { pointers = 0; rodata = 0; text = 0; variables = 0; bss = 0; locals = 0 }
+
+-- Core runtime items are already in `survey_runtime`, but SystemCall routines are pulled in on demand!
+abbrev pub is_preseeded : Item → Bool
+is_preseeded (routine_item (SystemCall _)) = false
+is_preseeded item = is_from_runtime item
+
+needs : List Item → String
+needs [] = ""
+needs (first ∷ rest) = elim (is_preseeded first) [
+  | true ↦ needs rest
+  | false ↦ "needs " ++ (item_text first ++ (";" ++ needs rest))
+]
+
+words : List String → String
+words [] = ";"
+words (first ∷ rest) = first ++ (" " ++ words rest)
+
+line : (kind : String) (size align pointers : ℕ) → Item → String
+line kind size align pointers item =
+    words
+      [ kind, decimal (hash item), decimal size, decimal align, decimal pointers, item_text item ]
+
+of_datum : Item → Option Datum → String
+of_datum item none = line "missing" 0 1 0 item
+of_datum item (some it) =
+    let kind : String = elim (contents_of anywhere it) [
+      | some (Kinds.Zeroed _ _) ↦ "zeros"
+      | some (Kinds.Variable _) ↦ "data"
+      | _ ↦ elim (needs_in it.chunks) [ [] ↦ "constant" | _ ↦ "data" ]
+    ] in
+    line kind (total it.chunks) it.align (length (needs_in it.chunks)) item
+    ++ needs (needs_in it.chunks)
+
+of_code : Item → Code → String
+of_code item code = elim (is_valid code) [
+  | true ↦ line "code" (size_of code) 1 0 item ++ needs (mentions_before code [])
+  | false ↦ line "stub" (size_of (stub anywhere 0)) 1 0 item
+]
+
+of_runtime_item : Item → String
+of_runtime_item item = elim (runtime_definition_for dummy_sizes anywhere (Symbol.Function 0) (symbol_at item 0)) [
+  | some def ↦
+      let kind : String = elim def.contents [ Kinds.Code _ ↦ "code" | _ ↦ "zeros" ] in
+      line kind (contents_size def.contents) (align_of def.contents) 0 item
+  | none ↦ line "missing" 0 1 0 item
+]
+
+mod _ (source : Source) where
+  survey_one : Item → String
+  survey_one (function_item it) = elim (source.functions it.id) [
+    | some f ↦ of_code (function_item it) (compiled source.declarations anywhere (some f) it 0)
+    | none ↦ line "missing" 0 1 0 (function_item it)
+  ]
+  survey_one (descriptor_item it) = of_datum (descriptor_item it) (some (descriptor_datum it))
+  survey_one (table_item it) = of_datum (table_item it) (table_datum source.declarations it)
+  survey_one (static_item id) =
+      of_datum (static_item id)
+        (bind (source.statics id) (static_datum source.declarations (λ _. true) anywhere))
+  survey_one (local_item id) = elim (local_contents source.declarations id) [
+    | some (Kinds.ThreadLocal size align) ↦ line "local" size align 0 (local_item id)
+    | _ ↦ line "missing" 0 1 0 (local_item id)
+  ]
+  survey_one (routine_item (SystemCall id)) = of_runtime_item (routine_item (SystemCall id))
+  survey_one _ = ""
+
+  pub survey : List Item → List String
+  survey [] = []
+  survey (first ∷ rest) = survey_one first ∷ survey rest
+
+map_runtime : List Item → List String
+map_runtime [] = []
+map_runtime (first ∷ rest) = of_runtime_item first ∷ map_runtime rest
+
+pub survey_runtime : List String
+survey_runtime = map_runtime core_runtime_items
+
+pub first_need : Source → List String
+first_need source = [ needs [ function_item (callee source.main no_args) ] ]

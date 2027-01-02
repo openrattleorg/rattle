@@ -1,0 +1,177 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the runtime of every system has: its memory, the traps, and the parts of the routine that starts a
+//! program which need nothing from the system.
+
+use crate::arm64::*;
+use crate::buf::*;
+
+/// The program's `main`, which only the routine that starts the program refers to.
+pub(crate) const MAIN: ItemKey = ItemKey { kind: KIND_FUNCTION, id: 0, extra: 0 };
+
+/// The number of the signal that writing to a pipe with no reader raises, on Linux and macOS.
+pub(crate) const SIGPIPE: u32 = 13;
+
+/// The room at the end of a thread's stack that is not for its calls: the runtime's own, a guard, and what a
+/// foreign function that the program calls may need.
+pub(crate) const STACK_MARGIN: u64 = 0x4_0000;
+
+/// The size and alignment of a runtime item that is memory, not code.
+pub(crate) fn cell(id: u64) -> Option<(u64, u64)> {
+    match id {
+        RT_SETTINGS => Some((4208, 16)),
+        RT_BOUNDS => Some((48, 8)),
+        _ => None,
+    }
+}
+
+/// A panic ends the program with `SIGILL`, as on x86-64.
+pub(crate) fn emit_panic() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.emit(UDF);
+    b
+}
+
+/// Running out of room ends the program with `SIGTRAP`, as on x86-64.
+pub(crate) fn emit_overflow() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.emit(brk(2));
+    b
+}
+
+/// Makes the stack size in `size` that a thread asks for, all of which is for its calls, the size of its
+/// stack: 0 means 8 MiB, and less than 2 MiB means that. It goes to `refused` for more than 16 TiB, so that
+/// rounding up can't wrap. The stack also has `STACK_MARGIN`, and whole pages of each system.
+pub(crate) fn emit_stack_size(b: &mut CodeBuf, size: u32, refused: usize) {
+    let asked = b.new_label();
+    let enough = b.new_label();
+    b.cbnz(size, asked);
+    b.load_imm(size, 0x80_0000);
+    b.bind(asked);
+    b.load_imm(X9, 0x0000_1000_0000_0000);
+    b.emit(cmp_reg(size, X9));
+    b.b_cond(Cond::Hi, refused);
+    b.load_imm(X9, 0x20_0000);
+    b.emit(cmp_reg(size, X9));
+    b.b_cond(Cond::Hs, enough);
+    b.emit(mov_reg(size, X9));
+    b.bind(enough);
+    b.load_imm(X9, STACK_MARGIN.wrapping_add(0xFFFF));
+    b.emit(add_reg(size, size, X9));
+    b.load_imm(X9, !0xFFFF);
+    b.emit(and_reg(size, size, X9));
+}
+
+/// Finds where the image is. It has to be the first code of the routine that starts the program.
+pub(crate) fn emit_image_base(b: &mut CodeBuf) {
+    b.emit(adr(BASE_REG, 0));
+    b.load_item_offset(X9, rt_key(MARKER_START_OFF), 0);
+    b.emit(sub_reg(BASE_REG, BASE_REG, X9));
+}
+
+/// Adds the image's address to each pointer that the image has in its data.
+pub(crate) fn emit_relocations(b: &mut CodeBuf) {
+    let reloc_loop = b.new_label();
+    let reloc_done = b.new_label();
+    b.load_item_addr(X9, rt_key(MARKER_POINTERS_START), 0);
+    b.load_item_addr(X10, rt_key(MARKER_POINTERS_END), 0);
+    b.bind(reloc_loop);
+    b.emit(cmp_reg(X9, X10));
+    b.b_cond(Cond::Eq, reloc_done);
+    b.emit(ldr_uoff(Width::B64, X11, X9, 0));
+    b.emit(ldr_uoff(Width::B64, X12, X9, 2));
+    b.emit(add_reg(X11, X11, BASE_REG));
+    b.emit(add_reg(X12, X12, BASE_REG));
+    b.emit(str_uoff(Width::B64, X12, X11, 0));
+    b.emit(add_imm(X9, X9, 24));
+    b.b(reloc_loop);
+    b.bind(reloc_done);
+}
+
+/// Gives in `X1` how much memory [`emit_copy_arguments`] needs for `argv` (`X19`) and `envp` (`X20`).
+pub(crate) fn emit_arguments_size(b: &mut CodeBuf) {
+    b.emit(movz(X21, 0, 0));
+    b.emit(movz(X22, 0, 0));
+    b.emit(mov_reg(X9, X19));
+    emit_count_list(b);
+    b.emit(mov_reg(X9, X20));
+    emit_count_list(b);
+
+    b.emit(add_reg(X1, X21, X22));
+    b.emit(add_imm(X1, X1, 16));
+}
+
+/// Copies `argv` (`X19`) and `envp` (`X20`) to the new memory at `X0`, and stores where they are in
+/// `RT_BOUNDS`. It has to follow [`emit_arguments_size`], with nothing between them that changes `X21`.
+pub(crate) fn emit_copy_arguments(b: &mut CodeBuf) {
+    b.emit(mov_reg(X23, X0));
+    b.emit(add_reg(X24, X0, X21));
+    b.load_item_addr(X14, rt_key(RT_BOUNDS), 0);
+    b.emit(str_uoff(Width::B64, X24, X14, 0));
+    b.emit(str_uoff(Width::B64, X23, X14, 3));
+    b.emit(mov_reg(X9, X19));
+    emit_copy_list(b);
+    b.emit(str_uoff(Width::B64, X24, X14, 1));
+    b.emit(str_uoff(Width::B64, X23, X14, 4));
+    b.emit(mov_reg(X9, X20));
+    emit_copy_list(b);
+    b.emit(str_uoff(Width::B64, X24, X14, 2));
+    b.emit(str_uoff(Width::B64, X23, X14, 5));
+}
+
+/// Adds the bytes that a list of strings (`X9`) needs: its pointers to `X21` and its text to `X22`.
+fn emit_count_list(b: &mut CodeBuf) {
+    let empty = b.new_label();
+    let str_loop = b.new_label();
+    let byte_loop = b.new_label();
+    let byte_done = b.new_label();
+
+    b.cbz(X9, empty);
+    b.bind(str_loop);
+    b.emit(ldr_uoff(Width::B64, X10, X9, 0));
+    b.cbz(X10, empty);
+    b.bind(byte_loop);
+    b.emit(ldr_uoff(Width::B8, X11, X10, 0));
+    b.cbz(X11, byte_done);
+    b.emit(add_imm(X10, X10, 1));
+    b.emit(add_imm(X22, X22, 1));
+    b.b(byte_loop);
+    b.bind(byte_done);
+    b.emit(add_imm(X22, X22, 1));
+    b.emit(add_imm(X9, X9, 8));
+    b.emit(add_imm(X21, X21, 8));
+    b.b(str_loop);
+    b.bind(empty);
+    b.emit(add_imm(X21, X21, 8));
+}
+
+/// Copies a list of strings (`X9`), its pointers to `X23` and its text to `X24`.
+fn emit_copy_list(b: &mut CodeBuf) {
+    let empty = b.new_label();
+    let str_loop = b.new_label();
+    let byte_loop = b.new_label();
+    let byte_done = b.new_label();
+
+    b.cbz(X9, empty);
+    b.bind(str_loop);
+    b.emit(ldr_uoff(Width::B64, X10, X9, 0));
+    b.cbz(X10, empty);
+    b.emit(str_uoff(Width::B64, X24, X23, 0));
+    b.emit(add_imm(X23, X23, 8));
+    b.bind(byte_loop);
+    b.emit(ldr_uoff(Width::B8, X11, X10, 0));
+    b.cbz(X11, byte_done);
+    b.emit(str_uoff(Width::B8, X11, X24, 0));
+    b.emit(add_imm(X10, X10, 1));
+    b.emit(add_imm(X24, X24, 1));
+    b.b(byte_loop);
+    b.bind(byte_done);
+    b.emit(str_uoff(Width::B8, XZR, X24, 0));
+    b.emit(add_imm(X24, X24, 1));
+    b.emit(add_imm(X9, X9, 8));
+    b.b(str_loop);
+    b.bind(empty);
+    b.emit(str_uoff(Width::B64, XZR, X23, 0));
+    b.emit(add_imm(X23, X23, 8));
+}

@@ -9,9 +9,10 @@ use super::jobs::{self, Below};
 use super::kept::{Kept, Step, Turn};
 use super::sources::Finding;
 use super::specialized::{Export, Specialized};
-use base::ItemId;
+use base::{ItemId, Name};
 use cli::arguments::{Arguments, has_name};
 use cli::{disk, steps};
+use codegen::Unit;
 use driver::Loaded;
 use limits::FILES_PER_LOOK;
 use object::Object;
@@ -31,6 +32,14 @@ struct Round<'a> {
     error: Option<(usize, String)>,
 }
 
+/// What a build makes of a crate by itself.
+#[derive(Clone, Copy)]
+enum Output {
+    Object,
+    /// Its MIR alone, which the ARM64 backend compiles with every other crate's.
+    Arm64Unit,
+}
+
 /// The built crates that some crate's dependencies start with, which are loaded once.
 #[derive(Drop)]
 pub struct Bases {
@@ -38,6 +47,7 @@ pub struct Bases {
 }
 
 impl Bases {
+    /// Starts the cache of loaded dependency prefixes shared across incremental rounds.
     #[never_panics]
     pub fn new() -> Self {
         Bases { all: Vec::new() }
@@ -100,6 +110,21 @@ pub fn run(
     }
 }
 
+/// Gives every crate's MIR `Unit` and foreign function names, in order, skipping x86 codegen.
+#[never_panics]
+#[unconfined]
+pub fn run_arm64(
+    listed: &[Crate<'_>],
+    crates: &mut Vec<Option<Kept>>,
+    bases: &mut Bases,
+    arguments: &Arguments<'_>,
+    pool: &Pool,
+) -> Result<(Vec<Arc<Unit>>, Vec<Name>), String> {
+    look(listed, crates, true, pool);
+    settle(&*listed, crates, bases, Output::Arm64Unit, pool)?;
+    arm64_units_of(crates, arguments.unwinds)
+}
+
 /// Finds changed source files and, when asked, the files of built crates.
 #[never_panics]
 #[unconfined]
@@ -154,6 +179,23 @@ fn update<'a>(
     offered: &mut Vec<Export>,
     pool: &Pool,
 ) -> Result<bool, String> {
+    let mut round = settle(listed, crates, bases, Output::Object, pool)?;
+
+    let turns = to_specialize(listed, crates, offered);
+    round.take(turns, crates, pool);
+    Ok(round.error.is_none())
+}
+
+/// Brings every crate's interfaces up to date, and then what a build makes of each crate by itself.
+#[never_panics]
+#[unconfined]
+fn settle<'a>(
+    listed: &'a [Crate<'a>],
+    crates: &mut Vec<Option<Kept>>,
+    bases: &mut Bases,
+    output: Output,
+    pool: &Pool,
+) -> Result<Round<'a>, String> {
     let mut round = Round {
         waiting: listed.iter().collect(),
         finished: Vec::new(),
@@ -171,17 +213,14 @@ fn update<'a>(
 
     bases.keep_current(&round.published);
 
-    let turns = round.stale_objects(crates);
+    let turns = round.stale(output, crates);
     round.take(turns, crates, pool);
     round.note_damage(listed);
 
-    if let Some((_, report)) = round.error.take() {
-        return Err(report);
+    match round.error.take() {
+        Some((_, report)) => Err(report),
+        None => Ok(round),
     }
-
-    let turns = to_specialize(listed, crates, offered);
-    round.take(turns, crates, pool);
-    Ok(round.error.is_none())
 }
 
 impl<'a> Round<'a> {
@@ -209,12 +248,20 @@ impl<'a> Round<'a> {
         turns
     }
 
+    /// Drains the finished crates and schedules those missing the output required by the current build.
     #[never_panics]
-    fn stale_objects(&mut self, crates: &mut Vec<Option<Kept>>) -> Vec<Turn<'a>> {
+    fn stale(&mut self, output: Output, crates: &mut Vec<Option<Kept>>) -> Vec<Turn<'a>> {
         let mut turns = Vec::new();
         for listed in std::mem::replace(&mut self.finished, Vec::new()) {
-            if object_at(listed.position, crates).is_none() {
-                add_turn(listed, Step::Object, crates, &mut turns);
+            let (has_any, step) = match output {
+                Output::Object => (object_at(listed.position, crates).is_some(), Step::Object),
+                Output::Arm64Unit => (
+                    arm64_unit_at(listed.position, crates).is_some(),
+                    Step::Arm64Mir,
+                ),
+            };
+            if !has_any {
+                add_turn(listed, step, crates, &mut turns);
             }
         }
         turns
@@ -381,6 +428,31 @@ fn put_back(kept: Kept, position: usize, crates: &mut Vec<Option<Kept>>) {
 #[never_panics]
 fn object_at(position: usize, crates: &[Option<Kept>]) -> Option<Arc<Object>> {
     crates.get(position)?.as_ref()?.object.clone()
+}
+
+/// Clones the cached ARM64 MIR unit at a crate's schedule position when available.
+#[never_panics]
+fn arm64_unit_at(position: usize, crates: &[Option<Kept>]) -> Option<Arc<Unit>> {
+    crates.get(position)?.as_ref()?.arm64.as_ref()?.unit.clone()
+}
+
+/// Collects the available ARM64 units and foreign names in crate order after checking version compatibility.
+#[never_panics]
+fn arm64_units_of(crates: &[Option<Kept>], unwinds: bool) -> Result<(Vec<Arc<Unit>>, Vec<Name>), String> {
+    let (mut versions, mut units, mut foreign) = (Vec::new(), Vec::new(), Vec::new());
+    for it in crates {
+        if let Some(kept) = it
+            && let Some(arm64) = &kept.arm64
+            && let Some(unit) = &arm64.unit
+        {
+            versions.push(kept.versions.copy());
+            units.push(Arc::clone(unit));
+            foreign.append(&mut arm64.foreign.clone());
+        }
+    }
+
+    steps::check_versions(&versions, unwinds)?;
+    Ok((units, foreign))
 }
 
 #[never_panics]

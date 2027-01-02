@@ -1,0 +1,66 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- ARM64 LSE atomics (native on all Apple Silicon): LDAR, SWPAL, LDADDAL, CASAL, DMB ISH.
+
+from Prim.Native.Nat use ℕ, ◌/◌
+from Rattle.assembler.specs.Instructions use LockedOp, Width
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use BinaryOp, Operand, Ty, add, sub, wrapping
+from RattleLanguage.Value use width
+from RattleMacOS.Arm64 use Reg, casal, dmb_ish, ldaddal, ldar, neg_reg, swpal
+from RattleMacOS.Code use Code, insn, insns, ◌++◌
+from RattleMacOS.Calls use as_word, keep_result, put
+from RattleMini.Frames use Home, Plan
+from RattleMini.Objects use as_integer, width_for
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+unfoldable pub fence_code : Code
+fence_code = insn dmb_ish
+
+mod _ (context : Context) (plan : Plan) (ty : Ty) (result : Home) where
+  unfoldable pub atomic_width : Option Width
+  atomic_width = bind (concrete context ty >>= as_integer) λ own. width_for (width own / 8)
+
+  unfoldable pub at_pointer : (pointer : Operand) → (Width → Option Code) → Option Code
+  at_pointer pointer next = do
+    address ← as_word context plan pointer
+    code ← atomic_width >>= next
+    some (put Reg.X1 address ++ code)
+
+  unfoldable pub load_code : (pointer : Operand) → Option Code
+  load_code pointer =
+      at_pointer pointer λ w. some (insn (ldar w Reg.X0 Reg.X1) ++ keep_result result)
+
+  -- Store / Swap / FetchAdd: value in X2, address in X1, old value returned in X0.
+  unfoldable pub update_code : LockedOp → (pointer new : Operand) → Option Code
+  update_code op pointer new = at_pointer pointer λ w.
+      bind (as_word context plan new) λ it.
+        let atomic_insn : ℕ = elim op [
+          | LockedOp.Swap ↦ swpal w Reg.X2 Reg.X0 Reg.X1
+          | LockedOp.Add ↦ ldaddal w Reg.X2 Reg.X0 Reg.X1
+          | LockedOp.CompareSwap ↦ swpal w Reg.X2 Reg.X0 Reg.X1
+        ] in
+        some (put Reg.X2 it ++ insn atomic_insn ++ keep_result result)
+
+  unfoldable pub subtract_code : (pointer amount : Operand) → Option Code
+  subtract_code pointer amount = at_pointer pointer λ w.
+      bind (as_word context plan amount) λ it.
+        some (
+          put Reg.X2 it
+          ++ insns [ neg_reg Reg.X2 Reg.X2, ldaddal w Reg.X2 Reg.X0 Reg.X1 ]
+          ++ keep_result result)
+
+  -- CASAL X0, X2, [X1]: compares [X1] with X0; if equal stores X2; writes old [X1] into X0!
+  unfoldable pub exchange_code : (pointer expected new : Operand) → Option Code
+  exchange_code pointer expected new = at_pointer pointer λ w. do
+    old ← as_word context plan expected
+    it ← as_word context plan new
+    some (put Reg.X0 old ++ put Reg.X2 it ++ insn (casal w Reg.X0 Reg.X2 Reg.X1) ++ keep_result result)
+
+  abbrev pub fetch_code : BinaryOp → (pointer operand : Operand) → Option Code
+  fetch_code (add wrapping) pointer operand = update_code LockedOp.Add pointer operand
+  fetch_code (sub wrapping) pointer operand = subtract_code pointer operand
+  fetch_code _ _ _ = none

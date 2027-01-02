@@ -1,0 +1,458 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AArch64 (arm64) ISA types and 32-bit little-endian instruction encoder for Apple Silicon macOS.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from std.Bool use Bool, false, true
+
+-- ---- Registers
+
+pub data Reg : Type 0 where
+  X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 X18 X19 X20 X21 X22 X23 X24 X25 X26
+    X27 X28 X29 X30 Xzr Sp : Reg
+
+abbrev pub reg_num : Reg → ℕ
+reg_num X0 = 0
+reg_num X1 = 1
+reg_num X2 = 2
+reg_num X3 = 3
+reg_num X4 = 4
+reg_num X5 = 5
+reg_num X6 = 6
+reg_num X7 = 7
+reg_num X8 = 8
+reg_num X9 = 9
+reg_num X10 = 10
+reg_num X11 = 11
+reg_num X12 = 12
+reg_num X13 = 13
+reg_num X14 = 14
+reg_num X15 = 15
+reg_num X16 = 16
+reg_num X17 = 17
+reg_num X18 = 18
+reg_num X19 = 19
+reg_num X20 = 20
+reg_num X21 = 21
+reg_num X22 = 22
+reg_num X23 = 23
+reg_num X24 = 24
+reg_num X25 = 25
+reg_num X26 = 26
+reg_num X27 = 27
+reg_num X28 = 28
+reg_num X29 = 29
+reg_num X30 = 30
+reg_num Xzr = 31
+reg_num Sp = 31
+
+-- Internal Rattle ABI dedicated registers (all AAPCS64 callee-saved across libSystem calls):
+--   X29 = frame pointer (fp)
+--   X30 = link register (lr)
+--   X26 = thread-local base pointer (corresponds to R14 on x86-64)
+--   X27 = image load base address (Mach-O __TEXT vmaddr + ASLR slide)
+--   X28 = stack limit (corresponds to R15 on x86-64)
+--   X8  = hidden indirect-result pointer (corresponds to R11 on x86-64)
+abbrev pub Fp : Reg
+Fp = X29
+
+abbrev pub Lr : Reg
+Lr = X30
+
+abbrev pub TlsReg : Reg
+TlsReg = X26
+
+abbrev pub BaseReg : Reg
+BaseReg = X27
+
+abbrev pub LimitReg : Reg
+LimitReg = X28
+
+abbrev pub ResReg : Reg
+ResReg = X8
+
+abbrev pub arg_reg : ℕ → Reg
+arg_reg zero = X0
+arg_reg (suc zero) = X1
+arg_reg (suc (suc zero)) = X2
+arg_reg (suc (suc (suc zero))) = X3
+arg_reg (suc (suc (suc (suc zero)))) = X4
+arg_reg (suc (suc (suc (suc (suc zero))))) = X5
+arg_reg _ = X0
+
+-- ---- Conditions
+
+pub data Cond : Type 0 where
+  Eq Ne Hs Lo Mi Pl Vs Vc Hi Ls Ge Lt Gt Le : Cond
+
+abbrev pub cond_code : Cond → ℕ
+cond_code Eq = 0
+cond_code Ne = 1
+cond_code Hs = 2
+cond_code Lo = 3
+cond_code Mi = 4
+cond_code Pl = 5
+cond_code Vs = 6
+cond_code Vc = 7
+cond_code Hi = 8
+cond_code Ls = 9
+cond_code Ge = 10
+cond_code Lt = 11
+cond_code Gt = 12
+cond_code Le = 13
+
+abbrev pub invert_cond : Cond → Cond
+invert_cond Eq = Ne
+invert_cond Ne = Eq
+invert_cond Hs = Lo
+invert_cond Lo = Hs
+invert_cond Mi = Pl
+invert_cond Pl = Mi
+invert_cond Vs = Vc
+invert_cond Vc = Vs
+invert_cond Hi = Ls
+invert_cond Ls = Hi
+invert_cond Ge = Lt
+invert_cond Lt = Ge
+invert_cond Gt = Le
+invert_cond Le = Gt
+
+-- ---- Helpers for bit-packing 32-bit instructions
+
+abbrev pub width_bits : Width → ℕ
+width_bits Bits8 = 0
+width_bits Bits16 = 1
+width_bits Bits32 = 2
+width_bits Bits64 = 3
+
+abbrev pub width_bytes : Width → ℕ
+width_bytes Bits8 = 1
+width_bytes Bits16 = 2
+width_bytes Bits32 = 4
+width_bytes Bits64 = 8
+
+-- Two's complement unsigned representation of `z` in `bits` bits.
+abbrev pub signed_bits : (bits : ℕ) → ℤ → ℕ
+signed_bits bits (pos n) = n % 2 ^ bits
+signed_bits bits (negsuc n) = (2 ^ bits - (n + 1) % 2 ^ bits) % 2 ^ bits
+
+abbrev pub rd_rn : Reg → Reg → ℕ
+rd_rn rd rn = reg_num rn * 32 + reg_num rd
+
+abbrev pub rd_rn_rm : Reg → Reg → Reg → ℕ
+rd_rn_rm rd rn rm = reg_num rm * 65536 + reg_num rn * 32 + reg_num rd
+
+abbrev pub rd_rn_imm12 : Reg → Reg → ℕ → ℕ
+rd_rn_imm12 rd rn imm = (imm % 4096) * 1024 + reg_num rn * 32 + reg_num rd
+
+-- ---- Encoders returning exact 32-bit little-endian instruction words
+
+-- Move wide immediates (64-bit)
+abbrev pub movz : Reg → (imm16 hw : ℕ) → ℕ
+movz rd imm16 hw = 0xD280_0000 + (hw % 4) * 0x20_0000 + (imm16 % 65536) * 32 + reg_num rd
+
+abbrev pub movk : Reg → (imm16 hw : ℕ) → ℕ
+movk rd imm16 hw = 0xF280_0000 + (hw % 4) * 0x20_0000 + (imm16 % 65536) * 32 + reg_num rd
+
+abbrev pub movn : Reg → (imm16 hw : ℕ) → ℕ
+movn rd imm16 hw = 0x9280_0000 + (hw % 4) * 0x20_0000 + (imm16 % 65536) * 32 + reg_num rd
+
+-- Add / Sub immediate (64-bit; works with SP!)
+abbrev pub add_imm : Reg → Reg → ℕ → ℕ
+add_imm rd rn imm = 0x9100_0000 + rd_rn_imm12 rd rn imm
+
+abbrev pub add_imm12 : Reg → Reg → ℕ → ℕ
+add_imm12 rd rn imm = 0x9140_0000 + rd_rn_imm12 rd rn imm
+
+abbrev pub sub_imm : Reg → Reg → ℕ → ℕ
+sub_imm rd rn imm = 0xD100_0000 + rd_rn_imm12 rd rn imm
+
+abbrev pub sub_imm12 : Reg → Reg → ℕ → ℕ
+sub_imm12 rd rn imm = 0xD140_0000 + rd_rn_imm12 rd rn imm
+
+abbrev pub adds_imm : Reg → Reg → ℕ → ℕ
+adds_imm rd rn imm = 0xB100_0000 + rd_rn_imm12 rd rn imm
+
+abbrev pub subs_imm : Reg → Reg → ℕ → ℕ
+subs_imm rd rn imm = 0xF100_0000 + rd_rn_imm12 rd rn imm
+
+abbrev pub cmp_imm : Reg → ℕ → ℕ
+cmp_imm rn imm = subs_imm Xzr rn imm
+
+abbrev pub cmn_imm : Reg → ℕ → ℕ
+cmn_imm rn imm = adds_imm Xzr rn imm
+
+-- Move register (handles SP via ADD #0, otherwise ORR Xzr)
+abbrev pub mov_reg : Reg → Reg → ℕ
+mov_reg Sp rn = add_imm Sp rn 0
+mov_reg rd Sp = add_imm rd Sp 0
+mov_reg rd rm = 0xAA00_03E0 + reg_num rm * 65536 + reg_num rd
+
+-- PC-relative addressing
+abbrev pub adr : Reg → ℤ → ℕ
+adr rd delta =
+    let imm = signed_bits 21 delta in
+    let lo = imm % 4 in
+    let hi = imm / 4 in
+    lo * 0x2000_0000 + 0x1000_0000 + hi * 32 + reg_num rd
+
+abbrev pub adrp : Reg → ℤ → ℕ
+adrp rd page_delta =
+    let imm = signed_bits 21 page_delta in
+    let lo = imm % 4 in
+    let hi = imm / 4 in
+    0x9000_0000 + lo * 0x2000_0000 + hi * 32 + reg_num rd
+
+-- ALU register (64-bit)
+abbrev pub add_reg : Reg → Reg → Reg → ℕ
+add_reg rd rn rm = 0x8B00_0000 + rd_rn_rm rd rn rm
+
+-- Extended register add/sub (works with SP as rn!)
+abbrev pub add_sp_reg : Reg → Reg → Reg → ℕ
+add_sp_reg rd rn rm = 0x8B20_6000 + rd_rn_rm rd rn rm
+
+abbrev pub sub_sp_reg : Reg → Reg → Reg → ℕ
+sub_sp_reg rd rn rm = 0xCB20_6000 + rd_rn_rm rd rn rm
+
+abbrev pub adds_reg : Reg → Reg → Reg → ℕ
+adds_reg rd rn rm = 0xAB00_0000 + rd_rn_rm rd rn rm
+
+abbrev pub adc_reg : Reg → Reg → Reg → ℕ
+adc_reg rd rn rm = 0x9A00_0000 + rd_rn_rm rd rn rm
+
+abbrev pub adcs_reg : Reg → Reg → Reg → ℕ
+adcs_reg rd rn rm = 0xBA00_0000 + rd_rn_rm rd rn rm
+
+abbrev pub sub_reg : Reg → Reg → Reg → ℕ
+sub_reg rd rn rm = 0xCB00_0000 + rd_rn_rm rd rn rm
+
+abbrev pub subs_reg : Reg → Reg → Reg → ℕ
+subs_reg rd rn rm = 0xEB00_0000 + rd_rn_rm rd rn rm
+
+abbrev pub sbc_reg : Reg → Reg → Reg → ℕ
+sbc_reg rd rn rm = 0xDA00_0000 + rd_rn_rm rd rn rm
+
+abbrev pub sbcs_reg : Reg → Reg → Reg → ℕ
+sbcs_reg rd rn rm = 0xFA00_0000 + rd_rn_rm rd rn rm
+
+abbrev pub cmp_reg : Reg → Reg → ℕ
+cmp_reg rn rm = subs_reg Xzr rn rm
+
+abbrev pub neg_reg : Reg → Reg → ℕ
+neg_reg rd rm = sub_reg rd Xzr rm
+
+abbrev pub and_reg : Reg → Reg → Reg → ℕ
+and_reg rd rn rm = 0x8A00_0000 + rd_rn_rm rd rn rm
+
+abbrev pub orr_reg : Reg → Reg → Reg → ℕ
+orr_reg rd rn rm = 0xAA00_0000 + rd_rn_rm rd rn rm
+
+abbrev pub eor_reg : Reg → Reg → Reg → ℕ
+eor_reg rd rn rm = 0xCA00_0000 + rd_rn_rm rd rn rm
+
+-- Variable shifts (64-bit, masked mod 64 by hardware)
+abbrev pub lslv : Reg → Reg → Reg → ℕ
+lslv rd rn rm = 0x9AC0_2000 + rd_rn_rm rd rn rm
+
+abbrev pub lsrv : Reg → Reg → Reg → ℕ
+lsrv rd rn rm = 0x9AC0_2400 + rd_rn_rm rd rn rm
+
+abbrev pub asrv : Reg → Reg → Reg → ℕ
+asrv rd rn rm = 0x9AC0_2800 + rd_rn_rm rd rn rm
+
+-- Bitfield / immediate shifts / zero-extend / sign-extend (64-bit)
+abbrev pub ubfm64 : Reg → Reg → (immr imms : ℕ) → ℕ
+ubfm64 rd rn immr imms = 0xD340_0000 + (immr % 64) * 65536 + (imms % 64) * 1024 + rd_rn rd rn
+
+abbrev pub sbfm64 : Reg → Reg → (immr imms : ℕ) → ℕ
+sbfm64 rd rn immr imms = 0x9340_0000 + (immr % 64) * 65536 + (imms % 64) * 1024 + rd_rn rd rn
+
+abbrev pub uxt : Width → Reg → Reg → ℕ
+uxt Bits8 rd rn = ubfm64 rd rn 0 7
+uxt Bits16 rd rn = ubfm64 rd rn 0 15
+uxt Bits32 rd rn = ubfm64 rd rn 0 31
+uxt Bits64 rd rn = mov_reg rd rn
+
+abbrev pub sxt : Width → Reg → Reg → ℕ
+sxt Bits8 rd rn = sbfm64 rd rn 0 7
+sxt Bits16 rd rn = sbfm64 rd rn 0 15
+sxt Bits32 rd rn = sbfm64 rd rn 0 31
+sxt Bits64 rd rn = mov_reg rd rn
+
+abbrev pub lsr_imm : Reg → Reg → ℕ → ℕ
+lsr_imm rd rn k = ubfm64 rd rn (k % 64) 63
+
+abbrev pub asr_imm : Reg → Reg → ℕ → ℕ
+asr_imm rd rn k = sbfm64 rd rn (k % 64) 63
+
+abbrev pub lsl_imm : Reg → Reg → ℕ → ℕ
+lsl_imm rd rn zero = mov_reg rd rn
+lsl_imm rd rn (suc k) = let s = suc k % 64 in ubfm64 rd rn ((64 - s) % 64) (63 - s)
+
+-- Multiply / Divide (64-bit)
+abbrev pub mul : Reg → Reg → Reg → ℕ
+mul rd rn rm = 0x9B00_7C00 + rd_rn_rm rd rn rm
+
+abbrev pub umulh : Reg → Reg → Reg → ℕ
+umulh rd rn rm = 0x9BC0_7C00 + rd_rn_rm rd rn rm
+
+abbrev pub udiv : Reg → Reg → Reg → ℕ
+udiv rd rn rm = 0x9AC0_0800 + rd_rn_rm rd rn rm
+
+abbrev pub sdiv : Reg → Reg → Reg → ℕ
+sdiv rd rn rm = 0x9AC0_0C00 + rd_rn_rm rd rn rm
+
+abbrev pub msub : Reg → Reg → Reg → Reg → ℕ
+msub rd rn rm ra = 0x9B00_8000 + reg_num rm * 65536 + reg_num ra * 1024 + rd_rn rd rn
+
+-- Bit counting
+abbrev pub clz : Reg → Reg → ℕ
+clz rd rn = 0xDAC0_1000 + rd_rn rd rn
+
+abbrev pub rbit : Reg → Reg → ℕ
+rbit rd rn = 0xDAC0_0000 + rd_rn rd rn
+
+-- Conditional set (0 or 1 in rd)
+abbrev pub cset : Reg → Cond → ℕ
+cset rd c = 0x9A9F_07E0 + cond_code (invert_cond c) * 4096 + reg_num rd
+
+-- ---- Loads and Stores
+
+-- Unsigned offset (imm12 is already scaled by width_bytes)
+abbrev pub ldr_uoff : Width → Reg → Reg → ℕ → ℕ
+ldr_uoff w rt rn scaled = width_bits w * 0x4000_0000 + 0x3940_0000 + rd_rn_imm12 rt rn scaled
+
+abbrev pub str_uoff : Width → Reg → Reg → ℕ → ℕ
+str_uoff w rt rn scaled = width_bits w * 0x4000_0000 + 0x3900_0000 + rd_rn_imm12 rt rn scaled
+
+-- Signed unscaled offset (imm9 in [-256, 255])
+abbrev pub ldur : Width → Reg → Reg → ℤ → ℕ
+ldur w rt rn offset =
+    width_bits w * 0x4000_0000 + 0x3840_0000 + signed_bits 9 offset * 4096 + rd_rn rt rn
+
+abbrev pub stur : Width → Reg → Reg → ℤ → ℕ
+stur w rt rn offset =
+    width_bits w * 0x4000_0000 + 0x3800_0000 + signed_bits 9 offset * 4096 + rd_rn rt rn
+
+-- Register pair load/store (64-bit, imm7 scaled by 8)
+abbrev pub stp_pre : Reg → Reg → Reg → ℤ → ℕ
+stp_pre rt rt2 rn offset_words =
+    0xA980_0000 + signed_bits 7 offset_words * 32768 + reg_num rt2 * 1024 + rd_rn rt rn
+
+abbrev pub ldp_post : Reg → Reg → Reg → ℤ → ℕ
+ldp_post rt rt2 rn offset_words =
+    0xA8C0_0000 + signed_bits 7 offset_words * 32768 + reg_num rt2 * 1024 + rd_rn rt rn
+
+abbrev pub stp_off : Reg → Reg → Reg → ℤ → ℕ
+stp_off rt rt2 rn offset_words =
+    0xA900_0000 + signed_bits 7 offset_words * 32768 + reg_num rt2 * 1024 + rd_rn rt rn
+
+abbrev pub ldp_off : Reg → Reg → Reg → ℤ → ℕ
+ldp_off rt rt2 rn offset_words =
+    0xA940_0000 + signed_bits 7 offset_words * 32768 + reg_num rt2 * 1024 + rd_rn rt rn
+
+-- ---- Branches and Traps
+
+-- PC-relative branch (offset in 4-byte instructions)
+abbrev pub b_rel : ℤ → ℕ
+b_rel words = 0x1400_0000 + signed_bits 26 words
+
+abbrev pub bl_rel : ℤ → ℕ
+bl_rel words = 0x9400_0000 + signed_bits 26 words
+
+abbrev pub b_cond : Cond → ℤ → ℕ
+b_cond c words = 0x5400_0000 + signed_bits 19 words * 32 + cond_code c
+
+abbrev pub cbz : Reg → ℤ → ℕ
+cbz rt words = 0xB400_0000 + signed_bits 19 words * 32 + reg_num rt
+
+abbrev pub cbnz : Reg → ℤ → ℕ
+cbnz rt words = 0xB500_0000 + signed_bits 19 words * 32 + reg_num rt
+
+abbrev pub br : Reg → ℕ
+br rn = 0xD61F_0000 + reg_num rn * 32
+
+abbrev pub blr : Reg → ℕ
+blr rn = 0xD63F_0000 + reg_num rn * 32
+
+abbrev pub ret : ℕ
+ret = 0xD65F_03C0
+
+abbrev pub brk : ℕ → ℕ
+brk imm16 = 0xD420_0000 + (imm16 % 65536) * 32
+
+abbrev pub nop : ℕ
+nop = 0xD503_201F
+
+-- ---- Atomics (ARMv8.1 LSE, native on all Apple Silicon) & Memory Barriers
+
+abbrev pub dmb_ish : ℕ
+dmb_ish = 0xD503_3BBF
+
+abbrev pub ldar : Width → Reg → Reg → ℕ
+ldar w rt rn = width_bits w * 0x4000_0000 + 0x08DF_FC00 + rd_rn rt rn
+
+abbrev pub stlr : Width → Reg → Reg → ℕ
+stlr w rt rn = width_bits w * 0x4000_0000 + 0x089F_FC00 + rd_rn rt rn
+
+-- Atomic swap (acquire-release): stores rs to [rn], returns old value in rt.
+abbrev pub swpal : Width → Reg → Reg → Reg → ℕ
+swpal w rs rt rn = width_bits w * 0x4000_0000 + 0x38E0_8000 + reg_num rs * 65536 + rd_rn rt rn
+
+-- Atomic add (acquire-release): adds rs to [rn], returns old value in rt.
+abbrev pub ldaddal : Width → Reg → Reg → Reg → ℕ
+ldaddal w rs rt rn = width_bits w * 0x4000_0000 + 0x38E0_0000 + reg_num rs * 65536 + rd_rn rt rn
+
+-- Atomic compare-and-swap (acquire-release): compares [rn] with rs, if eq stores rt; old value written to rs.
+abbrev pub casal : Width → Reg → Reg → Reg → ℕ
+casal w rs rt rn = width_bits w * 0x4000_0000 + 0x08E0_FC00 + reg_num rs * 65536 + rd_rn rt rn
+
+-- ---- Scalar Floating-Point and NEON popcount
+
+abbrev pub ftype : (is_double : Bool) → ℕ
+ftype false = 0
+ftype true = 0x40_0000
+
+-- GPR -> FP register (W->S for single, X->D for double)
+abbrev pub fmov_from_gpr : (is_double : Bool) → (fd : ℕ) → Reg → ℕ
+fmov_from_gpr false fd rn = 0x1E27_0000 + reg_num rn * 32 + fd % 32
+fmov_from_gpr true fd rn = 0x9E67_0000 + reg_num rn * 32 + fd % 32
+
+-- FP register -> GPR (S->W zero-extended to X, D->X)
+abbrev pub fmov_to_gpr : (is_double : Bool) → Reg → (fn : ℕ) → ℕ
+fmov_to_gpr false rd fn = 0x1E26_0000 + (fn % 32) * 32 + reg_num rd
+fmov_to_gpr true rd fn = 0x9E66_0000 + (fn % 32) * 32 + reg_num rd
+
+abbrev pub fadd : (is_double : Bool) → (fd fn fm : ℕ) → ℕ
+fadd d fd fn fm = 0x1E20_2800 + ftype d + (fm % 32) * 65536 + (fn % 32) * 32 + fd % 32
+
+abbrev pub fsub : (is_double : Bool) → (fd fn fm : ℕ) → ℕ
+fsub d fd fn fm = 0x1E20_3800 + ftype d + (fm % 32) * 65536 + (fn % 32) * 32 + fd % 32
+
+abbrev pub fmul : (is_double : Bool) → (fd fn fm : ℕ) → ℕ
+fmul d fd fn fm = 0x1E20_0800 + ftype d + (fm % 32) * 65536 + (fn % 32) * 32 + fd % 32
+
+abbrev pub fdiv : (is_double : Bool) → (fd fn fm : ℕ) → ℕ
+fdiv d fd fn fm = 0x1E20_1800 + ftype d + (fm % 32) * 65536 + (fn % 32) * 32 + fd % 32
+
+abbrev pub fcmp : (is_double : Bool) → (fn fm : ℕ) → ℕ
+fcmp d fn fm = 0x1E20_2000 + ftype d + (fm % 32) * 65536 + (fn % 32) * 32
+
+abbrev pub fcvt_s2d : (fd fn : ℕ) → ℕ
+fcvt_s2d fd fn = 0x1E22_C000 + (fn % 32) * 32 + fd % 32
+
+abbrev pub fcvt_d2s : (fd fn : ℕ) → ℕ
+fcvt_d2s fd fn = 0x1E62_4000 + (fn % 32) * 32 + fd % 32
+
+-- NEON popcount sequence: cnt v0.8b, v0.8b; addv b0, v0.8b; umov w_rd, v0.b[0]
+abbrev pub cnt_8b : (vd vn : ℕ) → ℕ
+cnt_8b vd vn = 0x0E20_5800 + (vn % 32) * 32 + vd % 32
+
+abbrev pub addv_8b : (vd vn : ℕ) → ℕ
+addv_8b vd vn = 0x0E31_B800 + (vn % 32) * 32 + vd % 32
+
+abbrev pub umov_b0 : Reg → (vn : ℕ) → ℕ
+umov_b0 rd vn = 0x0E01_3C00 + (vn % 32) * 32 + reg_num rd

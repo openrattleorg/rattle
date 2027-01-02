@@ -1,0 +1,1453 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Zero-dependency Linux `aarch64` (`svc #0`) runtime routines and `asm-generic` syscall adapters.
+//!
+//! Covers process startup (`_start`), static-PIE pointer relocation, `argv`/`envp` bounds setup,
+//! `prlimit64` stack limit probing, `mmap`/`munmap`/`mremap` page management, `futex` wait/wake,
+//! raw `clone` thread spawning with guard page + per-thread TLS + register-only exit, and direct
+//! `svc #0` syscall emission with x86-64->aarch64 `O_*` flag remapping, 128->144 byte `struct stat`
+//! repacking, and legacy syscall lowering.
+
+use crate::arm64::*;
+use crate::buf::*;
+use crate::runtime;
+
+/// Return the 7 fixed base libc GOT imports for dynamic-PIE ARM64 Linux executables.
+///
+/// - glibc / musl boot via `__libc_start_main`
+/// - Android Bionic (`/system/bin/linker64`) boots via `__libc_init`
+pub fn base_imports(is_bionic: bool) -> [&'static str; 7] {
+    [
+        if is_bionic { "__libc_init" } else { "__libc_start_main" },
+        "exit",
+        "pthread_create",
+        "pthread_detach",
+        "pthread_attr_init",
+        "pthread_attr_setstacksize",
+        "pthread_attr_destroy",
+    ]
+}
+
+// Where these imports are in the list.
+pub const LINUX_IMP_LIBC_START_MAIN: u32 = 0;
+pub const LINUX_IMP_EXIT: u32 = 1;
+pub const LINUX_IMP_PTHREAD_CREATE: u32 = 2;
+pub const LINUX_IMP_PTHREAD_DETACH: u32 = 3;
+pub const LINUX_IMP_PTHREAD_ATTR_INIT: u32 = 4;
+pub const LINUX_IMP_PTHREAD_ATTR_SETSTACKSIZE: u32 = 5;
+pub const LINUX_IMP_PTHREAD_ATTR_DESTROY: u32 = 6;
+
+// ---- Linux aarch64 (asm-generic) syscall numbers (passed in X8)
+
+const SYS_GETCWD: u32 = 17;
+const SYS_EVENTFD2: u32 = 19;
+const SYS_EPOLL_CREATE1: u32 = 20;
+const SYS_EPOLL_CTL: u32 = 21;
+const SYS_EPOLL_PWAIT: u32 = 22;
+const SYS_DUP: u32 = 23;
+const SYS_DUP3: u32 = 24;
+const SYS_FCNTL: u32 = 25;
+const SYS_INOTIFY_INIT1: u32 = 26;
+const SYS_INOTIFY_ADD_WATCH: u32 = 27;
+const SYS_INOTIFY_RM_WATCH: u32 = 28;
+const SYS_IOCTL: u32 = 29;
+const SYS_FLOCK: u32 = 32;
+const SYS_MKDIRAT: u32 = 34;
+const SYS_UNLINKAT: u32 = 35;
+const SYS_SYMLINKAT: u32 = 36;
+const SYS_LINKAT: u32 = 37;
+const SYS_STATFS: u32 = 43;
+const SYS_FSTATFS: u32 = 44;
+const SYS_FTRUNCATE: u32 = 46;
+const SYS_FALLOCATE: u32 = 47;
+const SYS_FACCESSAT: u32 = 48;
+const SYS_CHDIR: u32 = 49;
+const SYS_FCHDIR: u32 = 50;
+const SYS_CHROOT: u32 = 51;
+const SYS_FCHMOD: u32 = 52;
+const SYS_FCHMODAT: u32 = 53;
+const SYS_FCHOWNAT: u32 = 54;
+const SYS_FCHOWN: u32 = 55;
+const SYS_OPENAT: u32 = 56;
+const SYS_CLOSE: u32 = 57;
+const SYS_PIPE2: u32 = 59;
+const SYS_GETDENTS64: u32 = 61;
+const SYS_LSEEK: u32 = 62;
+const SYS_READ: u32 = 63;
+const SYS_WRITE: u32 = 64;
+const SYS_READV: u32 = 65;
+const SYS_WRITEV: u32 = 66;
+const SYS_PREAD64: u32 = 67;
+const SYS_PWRITE64: u32 = 68;
+const SYS_PREADV: u32 = 69;
+const SYS_PWRITEV: u32 = 70;
+const SYS_SENDFILE: u32 = 71;
+const SYS_PSELECT6: u32 = 72;
+const SYS_PPOLL: u32 = 73;
+const SYS_SIGNALFD4: u32 = 74;
+const SYS_SPLICE: u32 = 76;
+const SYS_TEE: u32 = 77;
+const SYS_READLINKAT: u32 = 78;
+const SYS_NEWFSTATAT: u32 = 79;
+const SYS_FSTAT: u32 = 80;
+const SYS_SYNC: u32 = 81;
+const SYS_FSYNC: u32 = 82;
+const SYS_FDATASYNC: u32 = 83;
+const SYS_TIMERFD_CREATE: u32 = 85;
+const SYS_TIMERFD_SETTIME: u32 = 86;
+const SYS_TIMERFD_GETTIME: u32 = 87;
+const SYS_UTIMENSAT: u32 = 88;
+const SYS_EXIT: u32 = 93;
+const SYS_EXIT_GROUP: u32 = 94;
+const SYS_FUTEX: u32 = 98;
+const SYS_NANOSLEEP: u32 = 101;
+const SYS_CLOCK_GETTIME: u32 = 113;
+const SYS_CLOCK_GETRES: u32 = 114;
+const SYS_CLOCK_NANOSLEEP: u32 = 115;
+const SYS_SCHED_GETAFFINITY: u32 = 123;
+const SYS_SCHED_YIELD: u32 = 124;
+const SYS_KILL: u32 = 129;
+const SYS_RT_SIGACTION: u32 = 134;
+const SYS_RT_SIGPROCMASK: u32 = 135;
+const SYS_UNAME: u32 = 160;
+const SYS_UMASK: u32 = 166;
+const SYS_PRCTL: u32 = 167;
+const SYS_GETPID: u32 = 172;
+const SYS_GETPPID: u32 = 173;
+const SYS_GETUID: u32 = 174;
+const SYS_GETEUID: u32 = 175;
+const SYS_GETGID: u32 = 176;
+const SYS_GETEGID: u32 = 177;
+const SYS_GETTID: u32 = 178;
+const SYS_SOCKET: u32 = 198;
+const SYS_SOCKETPAIR: u32 = 199;
+const SYS_BIND: u32 = 200;
+const SYS_LISTEN: u32 = 201;
+const SYS_ACCEPT: u32 = 202;
+const SYS_CONNECT: u32 = 203;
+const SYS_GETSOCKNAME: u32 = 204;
+const SYS_GETPEERNAME: u32 = 205;
+const SYS_SENDTO: u32 = 206;
+const SYS_RECVFROM: u32 = 207;
+const SYS_SETSOCKOPT: u32 = 208;
+const SYS_GETSOCKOPT: u32 = 209;
+const SYS_SHUTDOWN: u32 = 210;
+const SYS_SENDMSG: u32 = 211;
+const SYS_RECVMSG: u32 = 212;
+const SYS_MUNMAP: u32 = 215;
+const SYS_MREMAP: u32 = 216;
+const SYS_CLONE: u32 = 220;
+const SYS_EXECVE: u32 = 221;
+const SYS_MMAP: u32 = 222;
+const SYS_MPROTECT: u32 = 226;
+const SYS_ACCEPT4: u32 = 242;
+const SYS_WAIT4: u32 = 260;
+const SYS_PRLIMIT64: u32 = 261;
+const SYS_SYNCFS: u32 = 267;
+const SYS_RENAMEAT2: u32 = 276;
+const SYS_GETRANDOM: u32 = 278;
+const SYS_MEMFD_CREATE: u32 = 279;
+const SYS_COPY_FILE_RANGE: u32 = 285;
+const SYS_PREADV2: u32 = 286;
+const SYS_PWRITEV2: u32 = 287;
+const SYS_STATX: u32 = 291;
+const SYS_IO_URING_SETUP: u32 = 425;
+const SYS_IO_URING_ENTER: u32 = 426;
+const SYS_IO_URING_REGISTER: u32 = 427;
+const SYS_PIDFD_OPEN: u32 = 434;
+const SYS_CLOSE_RANGE: u32 = 436;
+const SYS_FACCESSAT2: u32 = 439;
+const SYS_EPOLL_PWAIT2: u32 = 441;
+const SYS_FCHMODAT2: u32 = 452;
+
+// Linux ABI constants (verified on linux/arm64 kernel headers)
+const PROT_NONE: u32 = 0;
+const PROT_RW: u32 = 3; // PROT_READ | PROT_WRITE
+const MAP_PRIV_ANON: u32 = 0x22; // MAP_PRIVATE | MAP_ANONYMOUS
+const MREMAP_MAYMOVE: u32 = 1;
+const FUTEX_WAIT_PRIVATE: u32 = 128;
+const FUTEX_WAKE_PRIVATE: u32 = 129;
+const RLIMIT_STACK: u32 = 3;
+const AT_REMOVEDIR: u32 = 0x200;
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+const F_GETFD: u32 = 1;
+const SIGCHLD: u32 = 17;
+// CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM
+const CLONE_THREAD_FLAGS: u64 = 0x0005_0F00;
+// 64 KiB guard page / stack granularity (portable across 4K/16K/64K kernels)
+const GUARD_BYTES: u64 = 0x10000;
+
+/// Emits SVC #0 with the call number in X8, arguments in X0..X5, and the Linux result in X0.
+fn emit_svc(b: &mut CodeBuf, nr: u32) {
+    b.emit(movz(X8, nr, 0));
+    b.emit(svc(0));
+}
+
+/// Branch to `label` if Linux syscall return in `X0` is in `[-4095 .. -1]` (`X0 + 4095 >= 2^64`).
+fn branch_if_linux_err(b: &mut CodeBuf, label: usize) {
+    b.emit(cmn_imm(X0, 4095));
+    b.b_cond(Cond::Hs, label);
+}
+
+/// Branch to `label` if Linux syscall return in `X0` is NOT an error.
+fn branch_if_linux_ok(b: &mut CodeBuf, label: usize) {
+    b.emit(cmn_imm(X0, 4095));
+    b.b_cond(Cond::Lo, label);
+}
+
+/// Materializes the current-directory sentinel -100 in the requested register.
+fn load_at_fdcwd(b: &mut CodeBuf, rd: u32) {
+    // -100 = !99 = movn rd, #99
+    b.emit(movn(rd, 99, 0));
+}
+
+// ---- Memory management routines
+
+/// Emits anonymous mmap using the byte count in X0 and returns an address or null in X0.
+pub fn emit_map_pages() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let nz = b.new_label();
+    let ok = b.new_label();
+    b.cbnz(X0, nz);
+    b.emit(movz(X0, 1, 0));
+    b.bind(nz);
+    b.emit(mov_reg(X1, X0));
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X2, PROT_RW, 0));
+    b.emit(movz(X3, MAP_PRIV_ANON, 0));
+    b.emit(movn(X4, 0, 0)); // fd = -1
+    b.emit(movz(X5, 0, 0)); // offset = 0
+    emit_svc(&mut b, SYS_MMAP);
+    branch_if_linux_ok(&mut b, ok);
+    b.emit(movz(X0, 0, 0));
+    b.bind(ok);
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+/// Emits munmap using X0 as the address and X1 as the length, with zero length treated as a no-op.
+pub fn emit_unmap_pages() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let done = b.new_label();
+    b.cbz(X1, done);
+    emit_svc(&mut b, SYS_MUNMAP);
+    b.bind(done);
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+/// Emits moving mremap for X0 with old and new sizes in X1 and X2, returning null for zero lengths or errors.
+pub fn emit_remap_pages() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let fail = b.new_label();
+    let done = b.new_label();
+    b.cbz(X1, fail);
+    b.cbz(X2, fail);
+    b.emit(movz(X3, MREMAP_MAYMOVE, 0));
+    b.emit(movz(X4, 0, 0));
+    emit_svc(&mut b, SYS_MREMAP);
+    branch_if_linux_ok(&mut b, done);
+    b.bind(fail);
+    b.emit(movz(X0, 0, 0));
+    b.bind(done);
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+// ---- Synchronization (Linux futex)
+
+/// Emits a private futex wait for address X0 and expected value X1, using X2 and X3 for an optional relative timeout.
+pub fn emit_wait() -> CodeBuf {
+    // ABI: X0=addr, X1=expected (u32), X2=has_timeout (bool), X3=timeout_ns (u64)
+    let mut b = CodeBuf::new();
+    let forever = b.new_label();
+    let do_yield = b.new_label();
+
+    b.emit(uxt(Width::B8, X2, X2));
+    b.cbz(X2, forever);
+    b.cbz(X3, do_yield);
+
+    // Timed wait: build relative struct timespec { tv_sec, tv_nsec } on stack
+    b.emit(sub_imm(SP, SP, 16));
+    b.load_imm(X9, 1_000_000_000);
+    b.emit(udiv(X10, X3, X9));
+    b.emit(msub(X11, X10, X9, X3));
+    b.emit(str_uoff(Width::B64, X10, SP, 0));
+    b.emit(str_uoff(Width::B64, X11, SP, 1));
+    b.emit(uxt(Width::B32, X2, X1)); // val = expected
+    b.emit(movz(X1, FUTEX_WAIT_PRIVATE, 0));
+    b.emit(mov_sp(X3, SP)); // &timespec
+    b.emit(movz(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    emit_svc(&mut b, SYS_FUTEX);
+    b.emit(add_imm(SP, SP, 16));
+    b.emit(RET);
+
+    b.bind(do_yield);
+    emit_svc(&mut b, SYS_SCHED_YIELD);
+    b.emit(RET);
+
+    b.bind(forever);
+    b.emit(uxt(Width::B32, X2, X1)); // val = expected
+    b.emit(movz(X1, FUTEX_WAIT_PRIVATE, 0));
+    b.emit(movz(X3, 0, 0)); // timeout = NULL
+    b.emit(movz(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    emit_svc(&mut b, SYS_FUTEX);
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+/// Emits a private futex wake at X0 for the low 32 bits of X1, skipping zero and clamping to INT_MAX.
+pub fn emit_wake() -> CodeBuf {
+    // ABI: X0=addr, X1=count (u32; u32::MAX means wake_all)
+    let mut b = CodeBuf::new();
+    let done = b.new_label();
+    b.emit(uxt(Width::B32, X2, X1));
+    b.cbz(X2, done);
+    // Linux futex(FUTEX_WAKE_PRIVATE) takes signed int count; clamp > INT_MAX to INT_MAX!
+    b.load_imm(X9, 0x7FFF_FFFF);
+    b.emit(cmp_reg(X2, X9));
+    b.emit(csel(X2, X9, X2, Cond::Hi));
+    b.emit(movz(X1, FUTEX_WAKE_PRIVATE, 0));
+    b.emit(movz(X3, 0, 0));
+    b.emit(movz(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    emit_svc(&mut b, SYS_FUTEX);
+    b.bind(done);
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+// ---- Thread spawning (raw Linux `clone` + guard page + per-thread TLS + register-only exit)
+
+/// Emits clone and child setup for descriptor, argument, and stack size in X0..X2, returning success in the parent's X0.
+pub fn emit_spawn() -> CodeBuf {
+    // ABI: X0=entry_desc, X1=arg, X2=stack_size -> X0=1 (ok) or 0 (fail)
+    let mut b = CodeBuf::new();
+    let skip_tls = b.new_label();
+    let child_entry = b.new_label();
+    let no_tls_free = b.new_label();
+    let clone_fail = b.new_label();
+    let fail_no_tls_unmap = b.new_label();
+    let fail_unmap_stack = b.new_label();
+    let fail_early = b.new_label();
+    let ret_spawn = b.new_label();
+
+    // Parent frame: save FP, LR, X19..X25 (80 bytes, 16-byte aligned)
+    b.emit(stp_pre(FP, LR, SP, -10));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(stp_off(X23, X24, SP, 6));
+    b.emit(str_uoff(Width::B64, X25, SP, 8));
+    b.emit(mov_sp(FP, SP));
+
+    b.emit(mov_reg(X19, X0)); // entry_desc
+    b.emit(mov_reg(X20, X1)); // arg
+    b.emit(mov_reg(X21, X2)); // requested stack_size
+
+    runtime::emit_stack_size(&mut b, X21, fail_early);
+    b.emit(mov_reg(X22, X21)); // X22 = total_size, whose lowest 64 KiB are the guard
+
+    // mmap stack
+    b.emit(movz(X0, 0, 0));
+    b.emit(mov_reg(X1, X22));
+    b.emit(movz(X2, PROT_RW, 0));
+    b.emit(movz(X3, MAP_PRIV_ANON, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    emit_svc(&mut b, SYS_MMAP);
+    branch_if_linux_err(&mut b, fail_early);
+    b.emit(mov_reg(X23, X0)); // X23 = stack_base
+
+    // Guard bottom 64 KiB with PROT_NONE
+    b.emit(mov_reg(X0, X23));
+    b.load_imm(X1, GUARD_BYTES);
+    b.emit(movz(X2, PROT_NONE, 0));
+    emit_svc(&mut b, SYS_MPROTECT);
+    branch_if_linux_err(&mut b, fail_unmap_stack);
+
+    // Allocate per-thread TLS if MARKER_LOCALS_SIZE > 0
+    b.emit(movz(X24, 0, 0)); // tls_base
+    b.emit(movz(X25, 0, 0)); // tls_delta
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_SIZE), 0);
+    b.cbz(X9, skip_tls);
+    b.emit(movz(X0, 0, 0));
+    b.emit(mov_reg(X1, X9));
+    b.emit(movz(X2, PROT_RW, 0));
+    b.emit(movz(X3, MAP_PRIV_ANON, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    emit_svc(&mut b, SYS_MMAP);
+    branch_if_linux_err(&mut b, fail_unmap_stack);
+    b.emit(mov_reg(X24, X0)); // tls_base
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_START), 0);
+    b.emit(add_reg(X9, BASE_REG, X9));
+    b.emit(sub_reg(X25, X24, X9)); // tls_delta = tls_base - (BASE_REG + locals_start)
+
+    b.bind(skip_tls);
+    // Write 8-word launch frame at top of child stack (64 bytes, 16-byte aligned)
+    b.emit(add_reg(X1, X23, X22));
+    b.emit(sub_imm(X1, X1, 64)); // X1 = child_sp
+    b.emit(str_uoff(Width::B64, X19, X1, 0));      // entry_desc
+    b.emit(str_uoff(Width::B64, X20, X1, 1));      // arg
+    b.emit(str_uoff(Width::B64, BASE_REG, X1, 2)); // BASE_REG
+    b.emit(str_uoff(Width::B64, X25, X1, 3));      // tls_delta
+    b.emit(str_uoff(Width::B64, X24, X1, 4));      // tls_base
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_SIZE), 0);
+    b.emit(str_uoff(Width::B64, X9, X1, 5));       // tls_size
+    b.emit(str_uoff(Width::B64, X23, X1, 6));      // stack_base
+    b.emit(str_uoff(Width::B64, X22, X1, 7));      // total_size
+
+    // clone(CLONE_THREAD_FLAGS, child_sp, 0, 0, 0)
+    b.load_imm(X0, CLONE_THREAD_FLAGS);
+    b.emit(movz(X2, 0, 0));
+    b.emit(movz(X3, 0, 0));
+    b.emit(movz(X4, 0, 0));
+    emit_svc(&mut b, SYS_CLONE);
+    b.cbz(X0, child_entry);
+    branch_if_linux_err(&mut b, clone_fail);
+
+    // Parent success
+    b.emit(movz(X0, 1, 0));
+    b.b(ret_spawn);
+
+    // Parent error cleanup
+    b.bind(clone_fail);
+    b.cbz(X24, fail_no_tls_unmap);
+    b.emit(mov_reg(X0, X24));
+    b.load_item_offset(X1, rt_key(MARKER_LOCALS_SIZE), 0);
+    emit_svc(&mut b, SYS_MUNMAP);
+    b.bind(fail_no_tls_unmap);
+
+    b.bind(fail_unmap_stack);
+    b.emit(mov_reg(X0, X23));
+    b.emit(mov_reg(X1, X22));
+    emit_svc(&mut b, SYS_MUNMAP);
+
+    b.bind(fail_early);
+    b.emit(movz(X0, 0, 0));
+
+    b.bind(ret_spawn);
+    b.emit(ldr_uoff(Width::B64, X25, SP, 8));
+    b.emit(ldp_off(X23, X24, SP, 6));
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 10));
+    b.emit(RET);
+
+    // ---- Child thread entry (X0 == 0, SP == child_sp)
+    b.bind(child_entry);
+    b.emit(ldr_uoff(Width::B64, X19, SP, 0));      // entry_desc
+    b.emit(ldr_uoff(Width::B64, X0, SP, 1));       // arg
+    b.emit(ldr_uoff(Width::B64, BASE_REG, SP, 2)); // BASE_REG
+    b.emit(ldr_uoff(Width::B64, TLS_REG, SP, 3));  // TLS_REG
+    b.emit(ldr_uoff(Width::B64, X20, SP, 4));      // tls_base
+    b.emit(ldr_uoff(Width::B64, X21, SP, 5));      // tls_size
+    b.emit(ldr_uoff(Width::B64, X22, SP, 6));      // stack_base
+    b.emit(ldr_uoff(Width::B64, X23, SP, 7));      // total_size
+    b.emit(add_imm(SP, SP, 64));
+    b.emit(movz(FP, 0, 0));
+    b.emit(movz(LR, 0, 0));
+    // LIMIT_REG = stack_base + STACK_MARGIN, which has the guard
+    b.load_imm(X9, runtime::STACK_MARGIN);
+    b.emit(add_reg(LIMIT_REG, X22, X9));
+
+    // Invoke *(entry_desc - 8)(arg)
+    b.emit(ldur(Width::B64, X16, X19, -8));
+    b.emit(blr(X16));
+
+    // Unmap per-thread TLS if allocated
+    b.cbz(X20, no_tls_free);
+    b.emit(mov_reg(X0, X20));
+    b.emit(mov_reg(X1, X21));
+    emit_svc(&mut b, SYS_MUNMAP);
+    b.bind(no_tls_free);
+
+    // Register-only stack munmap + SYS_exit(0) — ZERO stack memory accesses after munmap!
+    b.emit(mov_reg(X0, X22));
+    b.emit(mov_reg(X1, X23));
+    emit_svc(&mut b, SYS_MUNMAP);
+    b.emit(movz(X0, 0, 0));
+    emit_svc(&mut b, SYS_EXIT);
+    b.emit(brk(0));
+
+    b.resolve_labels();
+    b
+}
+
+// ---- Syscall adapters
+
+/// Remap x86-64 `O_*` flags in `X2` to `aarch64` Linux `O_*` flags:
+/// - x86 `O_DIRECT` (0x4000)    <-> aarch64 `O_DIRECTORY` (0x4000)
+/// - x86 `O_LARGEFILE` (0x8000) <-> aarch64 `O_NOFOLLOW`  (0x8000)
+/// - x86 `O_DIRECTORY` (0x10000)<-> aarch64 `O_DIRECT`    (0x10000)
+/// - x86 `O_NOFOLLOW` (0x20000) <-> aarch64 `O_LARGEFILE` (0x20000)
+fn remap_open_flags_x2(b: &mut CodeBuf) {
+    b.emit(uxt(Width::B32, X9, X2));
+    b.load_imm(X10, 0xFFFC_3FFF);
+    b.emit(and_reg(X10, X9, X10)); // keep all identical bits
+    b.emit(movz(X11, 0xC000, 0));
+    b.emit(and_reg(X11, X9, X11));
+    b.emit(lsl_imm(X11, X11, 2)); // bits 14..15 -> bits 16..17
+    b.emit(orr_reg(X10, X10, X11));
+    b.emit(movz(X11, 3, 1)); // 0x30000
+    b.emit(and_reg(X11, X9, X11));
+    b.emit(lsr_imm(X11, X11, 2)); // bits 16..17 -> bits 14..15
+    b.emit(orr_reg(X2, X10, X11));
+}
+
+/// Repack 128-byte Linux `aarch64` (`asm-generic`) `struct stat` at `X19`
+/// into Rattle `std`'s 144-byte `x86_64` `struct stat` at `X20`.
+#[partial]
+fn emit_repack_linux_stat(b: &mut CodeBuf) {
+    // Zero 144 bytes (18 * 8) at X20
+    let mut i: u32 = 0;
+    while i < 18 {
+        b.emit(str_uoff(Width::B64, XZR, X20, i));
+        i = i.wrapping_add(1);
+    }
+    // st_dev: aarch64[0] (u64) -> x86[0] (u64)
+    b.emit(ldr_uoff(Width::B64, X9, X19, 0));
+    b.emit(str_uoff(Width::B64, X9, X20, 0));
+    // st_ino: aarch64[8] (u64) -> x86[8] (u64)
+    b.emit(ldr_uoff(Width::B64, X9, X19, 1));
+    b.emit(str_uoff(Width::B64, X9, X20, 1));
+    // st_nlink: aarch64[20] (u32, scaled=5) -> x86[16] (u64, scaled=2)
+    b.emit(ldr_uoff(Width::B32, X9, X19, 5));
+    b.emit(str_uoff(Width::B64, X9, X20, 2));
+    // st_mode: aarch64[16] (u32, scaled=4) -> x86[24] (u32, scaled=6)
+    b.emit(ldr_uoff(Width::B32, X9, X19, 4));
+    b.emit(str_uoff(Width::B32, X9, X20, 6));
+    // st_uid: aarch64[24] (u32, scaled=6) -> x86[28] (u32, scaled=7)
+    b.emit(ldr_uoff(Width::B32, X9, X19, 6));
+    b.emit(str_uoff(Width::B32, X9, X20, 7));
+    // st_gid: aarch64[28] (u32, scaled=7) -> x86[32] (u32, scaled=8)
+    b.emit(ldr_uoff(Width::B32, X9, X19, 7));
+    b.emit(str_uoff(Width::B32, X9, X20, 8));
+    // st_rdev: aarch64[32] (u64, scaled=4) -> x86[40] (u64, scaled=5)
+    b.emit(ldr_uoff(Width::B64, X9, X19, 4));
+    b.emit(str_uoff(Width::B64, X9, X20, 5));
+    // st_size: aarch64[48] (i64, scaled=6) -> x86[48] (i64, scaled=6)
+    b.emit(ldr_uoff(Width::B64, X9, X19, 6));
+    b.emit(str_uoff(Width::B64, X9, X20, 6));
+    // st_blksize: aarch64[56] (i32, scaled=14) -> x86[56] (i64, scaled=7)
+    b.emit(ldr_uoff(Width::B32, X9, X19, 14));
+    b.emit(str_uoff(Width::B64, X9, X20, 7));
+    // st_blocks: aarch64[64] (i64, scaled=8) -> x86[64] (i64, scaled=8)
+    b.emit(ldr_uoff(Width::B64, X9, X19, 8));
+    b.emit(str_uoff(Width::B64, X9, X20, 8));
+    // st_atim / st_mtim / st_ctim (offsets 72..120 identical on aarch64 & x86_64)
+    let mut t: u32 = 9;
+    while t <= 14 {
+        b.emit(ldr_uoff(Width::B64, X9, X19, t));
+        b.emit(str_uoff(Width::B64, X9, X20, t));
+        t = t.wrapping_add(1);
+    }
+}
+
+/// Calls stat, repacks successful data from X19 into X20, then restores both registers and returns the status in X0.
+fn emit_stat_epilogue(b: &mut CodeBuf, nr: u32) {
+    let on_err = b.new_label();
+    emit_svc(b, nr);
+    b.cbnz(X0, on_err);
+    emit_repack_linux_stat(b);
+    b.bind(on_err);
+    b.emit(ldp_off(X19, X20, SP, 0));
+    b.emit(add_imm(SP, SP, 160));
+    b.emit(RET);
+}
+
+/// Most events one `epoll_wait` hands over. The kernel keeps the rest ready for the next call.
+const EPOLL_MAX_EVENTS: u32 = 128;
+/// Saved X19/X20, then `EPOLL_MAX_EVENTS` aarch64 events of 16 bytes.
+const EPOLL_WAIT_FRAME: u32 = 2064;
+
+/// `epoll_ctl` with an event: widen Rattle `std`'s packed 12-byte x86-64 `struct epoll_event`
+/// (data at 4) at `X3` to the 16-byte aarch64 one (data at 8).
+fn emit_epoll_ctl_with_event(b: &mut CodeBuf) {
+    let no_event = b.new_label();
+    b.cbz(X3, no_event);
+    b.emit(sub_imm(SP, SP, 16));
+    b.emit(ldr_uoff(Width::B32, X9, X3, 0));
+    b.emit(str_uoff(Width::B64, X9, SP, 0));
+    b.emit(ldur(Width::B64, X9, X3, 4));
+    b.emit(str_uoff(Width::B64, X9, SP, 1));
+    b.emit(mov_sp(X3, SP));
+    emit_svc(b, SYS_EPOLL_CTL);
+    b.emit(add_imm(SP, SP, 16));
+    b.emit(RET);
+    b.bind(no_event);
+    emit_svc(b, SYS_EPOLL_CTL);
+    b.emit(RET);
+}
+
+/// `epoll_pwait`/`epoll_pwait2`: the kernel writes 16-byte events, but the caller's buffer at `X1`
+/// holds `X2` packed events of 12 bytes. Receive them on the stack and pack them into the buffer.
+fn emit_epoll_wait(b: &mut CodeBuf, nr: u32) {
+    let copy_loop = b.new_label();
+    let done = b.new_label();
+    b.emit(sub_imm(SP, SP, EPOLL_WAIT_FRAME));
+    b.emit(stp_off(X19, X20, SP, 0));
+    b.emit(mov_reg(X19, X1));
+    // Signed, so that the kernel still refuses a negative count
+    b.emit(sxt(Width::B32, X2, X2));
+    b.emit(movz(X9, EPOLL_MAX_EVENTS, 0));
+    b.emit(cmp_reg(X2, X9));
+    b.emit(csel(X2, X9, X2, Cond::Gt));
+    b.emit(add_imm(X1, SP, 16));
+    emit_svc(b, nr);
+    b.emit(cmp_imm(X0, 0));
+    b.b_cond(Cond::Le, done);
+    b.emit(mov_reg(X9, X0)); // events left
+    b.emit(add_imm(X10, SP, 16));
+    b.bind(copy_loop);
+    b.emit(ldr_uoff(Width::B32, X11, X10, 0));
+    b.emit(str_uoff(Width::B32, X11, X19, 0));
+    b.emit(ldr_uoff(Width::B64, X11, X10, 1));
+    b.emit(stur(Width::B64, X11, X19, 4));
+    b.emit(add_imm(X10, X10, 16));
+    b.emit(add_imm(X19, X19, 12));
+    b.emit(sub_imm(X9, X9, 1));
+    b.cbnz(X9, copy_loop);
+    b.bind(done);
+    b.emit(ldp_off(X19, X20, SP, 0));
+    b.emit(add_imm(SP, SP, EPOLL_WAIT_FRAME));
+    b.emit(RET);
+}
+
+/// Maps call names and ABI-compatible name families to kernel numbers for wrappers without argument adaptation.
+fn lookup_direct_syscall(name: &str) -> Option<u32> {
+    if name.starts_with("setsockopt_") {
+        return Some(SYS_SETSOCKOPT);
+    }
+    if name.starts_with("getsockopt_") {
+        return Some(SYS_GETSOCKOPT);
+    }
+    if name.starts_with("fcntl_") {
+        return Some(SYS_FCNTL);
+    }
+    if name.starts_with("ioctl_") {
+        return Some(SYS_IOCTL);
+    }
+    if name.starts_with("prctl_") {
+        return Some(SYS_PRCTL);
+    }
+    match name {
+        "read" => Some(SYS_READ),
+        "write" => Some(SYS_WRITE),
+        "readv" => Some(SYS_READV),
+        "writev" => Some(SYS_WRITEV),
+        "pread64" => Some(SYS_PREAD64),
+        "pwrite64" => Some(SYS_PWRITE64),
+        "preadv" => Some(SYS_PREADV),
+        "pwritev" => Some(SYS_PWRITEV),
+        "preadv2" => Some(SYS_PREADV2),
+        "pwritev2" => Some(SYS_PWRITEV2),
+        "sendfile" => Some(SYS_SENDFILE),
+        "copy_file_range" => Some(SYS_COPY_FILE_RANGE),
+        "splice" => Some(SYS_SPLICE),
+        "tee" => Some(SYS_TEE),
+        "close" => Some(SYS_CLOSE),
+        "close_range_cloexec" => Some(SYS_CLOSE_RANGE),
+        "dup" => Some(SYS_DUP),
+        "dup3" => Some(SYS_DUP3),
+        "lseek" => Some(SYS_LSEEK),
+        "getcwd" => Some(SYS_GETCWD),
+        "getdents64" => Some(SYS_GETDENTS64),
+        "chdir" => Some(SYS_CHDIR),
+        "fchdir" => Some(SYS_FCHDIR),
+        "chroot" => Some(SYS_CHROOT),
+        "umask" => Some(SYS_UMASK),
+        "fsync" => Some(SYS_FSYNC),
+        "fdatasync" => Some(SYS_FDATASYNC),
+        "sync" => Some(SYS_SYNC),
+        "syncfs" => Some(SYS_SYNCFS),
+        "ftruncate" => Some(SYS_FTRUNCATE),
+        "fallocate" => Some(SYS_FALLOCATE),
+        "fchmod" => Some(SYS_FCHMOD),
+        "fchown" => Some(SYS_FCHOWN),
+        "flock" => Some(SYS_FLOCK),
+        "pipe2" => Some(SYS_PIPE2),
+        "eventfd2" => Some(SYS_EVENTFD2),
+        "epoll_create1" => Some(SYS_EPOLL_CREATE1),
+        "epoll_ctl_del" => Some(SYS_EPOLL_CTL), // takes no event
+        "io_uring_setup" => Some(SYS_IO_URING_SETUP),
+        "io_uring_enter" => Some(SYS_IO_URING_ENTER),
+        "io_uring_register" => Some(SYS_IO_URING_REGISTER),
+        "mmap_fd" => Some(SYS_MMAP),
+        "munmap_raw" => Some(SYS_MUNMAP),
+        "inotify_init1" => Some(SYS_INOTIFY_INIT1),
+        "inotify_add_watch" => Some(SYS_INOTIFY_ADD_WATCH),
+        "inotify_rm_watch" => Some(SYS_INOTIFY_RM_WATCH),
+        "timerfd_create" => Some(SYS_TIMERFD_CREATE),
+        "timerfd_settime" => Some(SYS_TIMERFD_SETTIME),
+        "timerfd_gettime" => Some(SYS_TIMERFD_GETTIME),
+        "signalfd4" => Some(SYS_SIGNALFD4),
+        "rt_sigprocmask_block" => Some(SYS_RT_SIGPROCMASK),
+        "pidfd_open" => Some(SYS_PIDFD_OPEN),
+        "memfd_create" => Some(SYS_MEMFD_CREATE),
+        "statfs" => Some(SYS_STATFS),
+        "fstatfs" => Some(SYS_FSTATFS),
+        "socket" => Some(SYS_SOCKET),
+        "socketpair" => Some(SYS_SOCKETPAIR),
+        "bind" => Some(SYS_BIND),
+        "listen" => Some(SYS_LISTEN),
+        "accept" => Some(SYS_ACCEPT),
+        "accept4" | "accept4_no_address" => Some(SYS_ACCEPT4),
+        "connect" => Some(SYS_CONNECT),
+        "getsockname" => Some(SYS_GETSOCKNAME),
+        "getpeername" => Some(SYS_GETPEERNAME),
+        "sendto" => Some(SYS_SENDTO),
+        "recvfrom" | "recvfrom_no_address" => Some(SYS_RECVFROM),
+        "setsockopt" => Some(SYS_SETSOCKOPT),
+        "getsockopt" => Some(SYS_GETSOCKOPT),
+        "shutdown" => Some(SYS_SHUTDOWN),
+        "sendmsg" => Some(SYS_SENDMSG),
+        "recvmsg" => Some(SYS_RECVMSG),
+        "fcntl" => Some(SYS_FCNTL),
+        "ioctl" => Some(SYS_IOCTL),
+        "nanosleep" => Some(SYS_NANOSLEEP),
+        "clock_gettime" => Some(SYS_CLOCK_GETTIME),
+        "clock_getres" => Some(SYS_CLOCK_GETRES),
+        "clock_nanosleep" => Some(SYS_CLOCK_NANOSLEEP),
+        "ppoll" => Some(SYS_PPOLL),
+        "pselect6" => Some(SYS_PSELECT6),
+        "sched_getaffinity" => Some(SYS_SCHED_GETAFFINITY),
+        "sched_yield" => Some(SYS_SCHED_YIELD),
+        "kill" => Some(SYS_KILL),
+        "uname" => Some(SYS_UNAME),
+        "getpid" => Some(SYS_GETPID),
+        "getppid" => Some(SYS_GETPPID),
+        "getuid" => Some(SYS_GETUID),
+        "geteuid" => Some(SYS_GETEUID),
+        "getgid" => Some(SYS_GETGID),
+        "getegid" => Some(SYS_GETEGID),
+        "gettid" => Some(SYS_GETTID),
+        "prlimit64" => Some(SYS_PRLIMIT64),
+        "getrandom" => Some(SYS_GETRANDOM),
+        "execve" => Some(SYS_EXECVE),
+        _ => None,
+    }
+}
+
+/// Gives the reason if a program must not have the call.
+pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
+    let mut b = CodeBuf::new();
+
+    if let Some(nr) = lookup_direct_syscall(name) {
+        emit_svc(&mut b, nr);
+        b.emit(RET);
+        return Ok(b);
+    }
+
+    match name {
+        "exit_group" => {
+            emit_svc(&mut b, SYS_EXIT_GROUP);
+            b.emit(brk(0));
+        }
+        "report" => {
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            b.emit(movz(X0, 2, 0));
+            emit_svc(&mut b, SYS_WRITE);
+            b.emit(RET);
+        }
+        // ---- open / openat with x86_64 -> aarch64 O_* flag remapping
+        "open" => {
+            b.emit(mov_reg(X3, X2));
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            remap_open_flags_x2(&mut b);
+            emit_svc(&mut b, SYS_OPENAT);
+            b.emit(RET);
+        }
+        "openat" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            remap_open_flags_x2(&mut b);
+            emit_svc(&mut b, SYS_OPENAT);
+            b.emit(RET);
+        }
+        // ---- stat family: 128-byte aarch64 -> 144-byte x86_64 layout repack
+        "fstat" => {
+            b.emit(sub_imm(SP, SP, 160));
+            b.emit(stp_off(X19, X20, SP, 0));
+            b.emit(mov_reg(X20, X1));
+            b.emit(add_imm(X19, SP, 16));
+            b.emit(mov_reg(X1, X19));
+            emit_stat_epilogue(&mut b, SYS_FSTAT);
+        }
+        "stat" => {
+            b.emit(sub_imm(SP, SP, 160));
+            b.emit(stp_off(X19, X20, SP, 0));
+            b.emit(mov_reg(X20, X1));
+            b.emit(add_imm(X19, SP, 16));
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            b.emit(mov_reg(X2, X19));
+            b.emit(movz(X3, 0, 0));
+            emit_stat_epilogue(&mut b, SYS_NEWFSTATAT);
+        }
+        "lstat" => {
+            b.emit(sub_imm(SP, SP, 160));
+            b.emit(stp_off(X19, X20, SP, 0));
+            b.emit(mov_reg(X20, X1));
+            b.emit(add_imm(X19, SP, 16));
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            b.emit(mov_reg(X2, X19));
+            b.emit(movz(X3, AT_SYMLINK_NOFOLLOW, 0));
+            emit_stat_epilogue(&mut b, SYS_NEWFSTATAT);
+        }
+        "newfstatat" => {
+            b.emit(sub_imm(SP, SP, 160));
+            b.emit(stp_off(X19, X20, SP, 0));
+            b.emit(mov_reg(X20, X2));
+            b.emit(add_imm(X19, SP, 16));
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(mov_reg(X2, X19));
+            emit_stat_epilogue(&mut b, SYS_NEWFSTATAT);
+        }
+        // ---- *at syscalls with sign-extended dirfd (AT_FDCWD = -100)
+        "mkdirat" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            emit_svc(&mut b, SYS_MKDIRAT);
+            b.emit(RET);
+        }
+        "unlinkat" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            emit_svc(&mut b, SYS_UNLINKAT);
+            b.emit(RET);
+        }
+        "symlinkat" => {
+            b.emit(sxt(Width::B32, X1, X1));
+            emit_svc(&mut b, SYS_SYMLINKAT);
+            b.emit(RET);
+        }
+        "linkat" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(sxt(Width::B32, X2, X2));
+            emit_svc(&mut b, SYS_LINKAT);
+            b.emit(RET);
+        }
+        "renameat" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(sxt(Width::B32, X2, X2));
+            b.emit(movz(X4, 0, 0));
+            emit_svc(&mut b, SYS_RENAMEAT2);
+            b.emit(RET);
+        }
+        "renameat2" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(sxt(Width::B32, X2, X2));
+            emit_svc(&mut b, SYS_RENAMEAT2);
+            b.emit(RET);
+        }
+        "faccessat" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            emit_svc(&mut b, SYS_FACCESSAT);
+            b.emit(RET);
+        }
+        "faccessat2" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            emit_svc(&mut b, SYS_FACCESSAT2);
+            b.emit(RET);
+        }
+        "fchmodat" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            emit_svc(&mut b, SYS_FCHMODAT);
+            b.emit(RET);
+        }
+        "fchmodat2" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            emit_svc(&mut b, SYS_FCHMODAT2);
+            b.emit(RET);
+        }
+        "fchownat" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            emit_svc(&mut b, SYS_FCHOWNAT);
+            b.emit(RET);
+        }
+        "readlinkat" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            emit_svc(&mut b, SYS_READLINKAT);
+            b.emit(RET);
+        }
+        "utimensat" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            emit_svc(&mut b, SYS_UTIMENSAT);
+            b.emit(RET);
+        }
+        "statx" => {
+            b.emit(sxt(Width::B32, X0, X0));
+            emit_svc(&mut b, SYS_STATX);
+            b.emit(RET);
+        }
+        // ---- Removed legacy x86-64 syscalls lowered to asm-generic equivalents
+        "mkdir" => {
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            emit_svc(&mut b, SYS_MKDIRAT);
+            b.emit(RET);
+        }
+        "rmdir" => {
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            b.emit(movz(X2, AT_REMOVEDIR, 0));
+            emit_svc(&mut b, SYS_UNLINKAT);
+            b.emit(RET);
+        }
+        "unlink" => {
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            b.emit(movz(X2, 0, 0));
+            emit_svc(&mut b, SYS_UNLINKAT);
+            b.emit(RET);
+        }
+        "rename" => {
+            b.emit(mov_reg(X3, X1));
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            load_at_fdcwd(&mut b, X2);
+            b.emit(movz(X4, 0, 0));
+            emit_svc(&mut b, SYS_RENAMEAT2);
+            b.emit(RET);
+        }
+        "link" => {
+            b.emit(mov_reg(X3, X1));
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            load_at_fdcwd(&mut b, X2);
+            b.emit(movz(X4, 0, 0));
+            emit_svc(&mut b, SYS_LINKAT);
+            b.emit(RET);
+        }
+        "symlink" => {
+            b.emit(mov_reg(X2, X1));
+            load_at_fdcwd(&mut b, X1);
+            emit_svc(&mut b, SYS_SYMLINKAT);
+            b.emit(RET);
+        }
+        "readlink" => {
+            b.emit(mov_reg(X3, X2));
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            emit_svc(&mut b, SYS_READLINKAT);
+            b.emit(RET);
+        }
+        "access" => {
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            emit_svc(&mut b, SYS_FACCESSAT);
+            b.emit(RET);
+        }
+        "chmod" => {
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            emit_svc(&mut b, SYS_FCHMODAT);
+            b.emit(RET);
+        }
+        "chown" => {
+            b.emit(mov_reg(X3, X2));
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            b.emit(movz(X4, 0, 0));
+            emit_svc(&mut b, SYS_FCHOWNAT);
+            b.emit(RET);
+        }
+        "lchown" => {
+            b.emit(mov_reg(X3, X2));
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            load_at_fdcwd(&mut b, X0);
+            b.emit(movz(X4, AT_SYMLINK_NOFOLLOW, 0));
+            emit_svc(&mut b, SYS_FCHOWNAT);
+            b.emit(RET);
+        }
+        "dup2" => {
+            let do_dup3 = b.new_label();
+            let done = b.new_label();
+            b.emit(uxt(Width::B32, X0, X0));
+            b.emit(uxt(Width::B32, X1, X1));
+            b.emit(cmp_reg(X0, X1));
+            b.b_cond(Cond::Ne, do_dup3);
+            // POSIX dup2(fd, fd): verify fd is open via fcntl(fd, F_GETFD) and return fd
+            b.emit(mov_reg(X9, X0));
+            b.emit(movz(X1, F_GETFD, 0));
+            b.emit(movz(X2, 0, 0));
+            emit_svc(&mut b, SYS_FCNTL);
+            branch_if_linux_err(&mut b, done);
+            b.emit(mov_reg(X0, X9));
+            b.b(done);
+            b.bind(do_dup3);
+            b.emit(movz(X2, 0, 0));
+            emit_svc(&mut b, SYS_DUP3);
+            b.bind(done);
+            b.emit(RET);
+        }
+        "pipe" => {
+            b.emit(movz(X1, 0, 0));
+            emit_svc(&mut b, SYS_PIPE2);
+            b.emit(RET);
+        }
+        "poll" => {
+            let inf_timeout = b.new_label();
+            let do_ppoll = b.new_label();
+            b.emit(sub_imm(SP, SP, 16));
+            b.emit(sxt(Width::B32, X2, X2));
+            b.emit(cmp_imm(X2, 0));
+            b.b_cond(Cond::Lt, inf_timeout);
+            b.load_imm(X9, 1000);
+            b.emit(udiv(X10, X2, X9));
+            b.emit(msub(X11, X10, X9, X2));
+            b.load_imm(X12, 1_000_000);
+            b.emit(mul(X11, X11, X12));
+            b.emit(str_uoff(Width::B64, X10, SP, 0));
+            b.emit(str_uoff(Width::B64, X11, SP, 1));
+            b.emit(mov_sp(X2, SP));
+            b.b(do_ppoll);
+            b.bind(inf_timeout);
+            b.emit(movz(X2, 0, 0));
+            b.bind(do_ppoll);
+            b.emit(movz(X3, 0, 0));
+            b.emit(movz(X4, 8, 0)); // sizeof(sigset_t) = 8
+            emit_svc(&mut b, SYS_PPOLL);
+            b.emit(add_imm(SP, SP, 16));
+            b.emit(RET);
+        }
+        "epoll_create" => {
+            b.emit(movz(X0, 0, 0));
+            emit_svc(&mut b, SYS_EPOLL_CREATE1);
+            b.emit(RET);
+        }
+        "epoll_wait" => {
+            b.emit(movz(X4, 0, 0));
+            b.emit(movz(X5, 8, 0));
+            emit_epoll_wait(&mut b, SYS_EPOLL_PWAIT);
+        }
+        // ---- epoll: 12-byte x86_64 <-> 16-byte aarch64 `struct epoll_event`
+        "epoll_pwait" => emit_epoll_wait(&mut b, SYS_EPOLL_PWAIT),
+        "epoll_pwait2" => emit_epoll_wait(&mut b, SYS_EPOLL_PWAIT2),
+        "epoll_ctl_add" | "epoll_ctl_mod" => emit_epoll_ctl_with_event(&mut b),
+        "eventfd" => {
+            b.emit(movz(X1, 0, 0));
+            emit_svc(&mut b, SYS_EVENTFD2);
+            b.emit(RET);
+        }
+        "inotify_init" => {
+            b.emit(movz(X0, 0, 0));
+            emit_svc(&mut b, SYS_INOTIFY_INIT1);
+            b.emit(RET);
+        }
+        "fork" => {
+            // Linux aarch64 asm-generic has no SYS_fork; fork() is clone(SIGCHLD, 0, 0, 0, 0).
+            b.emit(movz(X0, SIGCHLD, 0));
+            b.emit(movz(X1, 0, 0));
+            b.emit(movz(X2, 0, 0));
+            b.emit(movz(X3, 0, 0));
+            b.emit(movz(X4, 0, 0));
+            emit_svc(&mut b, SYS_CLONE);
+            b.emit(RET);
+        }
+        "wait4" => {
+            // Sign-extend 32-bit pid_t (e.g. -1 for any child) and options int for Linux aarch64 ABI.
+            b.emit(sxt(Width::B32, X0, X0));
+            b.emit(sxt(Width::B32, X2, X2));
+            emit_svc(&mut b, SYS_WAIT4);
+            b.emit(RET);
+        }
+        _ => return Err("the compiler can't translate it for Linux on ARM64 yet"),
+    }
+
+    b.resolve_labels();
+    Ok(b)
+}
+
+// ---- Linux ELF static-PIE `_start` entrypoint
+
+/// Copy `argv` (`X19`) and `envp` (`X20`) into anonymous `mmap` memory, populate `RT_BOUNDS`,
+/// and probe `prlimit64(RLIMIT_STACK)` to place `LIMIT_REG` safely below `ulimit -s`.
+fn emit_init_bounds_and_limit(b: &mut CodeBuf) {
+    let mmap_ok = b.new_label();
+    let use_default_stack = b.new_label();
+    let stack_not_huge = b.new_label();
+    let stack_tiny = b.new_label();
+    let stack_budget_ready = b.new_label();
+    let limit_ok = b.new_label();
+
+    // Copy argv & envp into mmap'd buffer and store 6 bounds in RT_BOUNDS
+    runtime::emit_arguments_size(b);
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X2, PROT_RW, 0));
+    b.emit(movz(X3, MAP_PRIV_ANON, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    emit_svc(b, SYS_MMAP);
+    branch_if_linux_ok(b, mmap_ok);
+    b.emit(brk(2));
+    b.bind(mmap_ok);
+
+    runtime::emit_copy_arguments(b);
+
+    // Query prlimit64(0, RLIMIT_STACK=3, NULL, &rlim) to set LIMIT_REG safely below ulimit -s
+    b.emit(sub_imm(SP, SP, 16));
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X1, RLIMIT_STACK, 0));
+    b.emit(movz(X2, 0, 0));
+    b.emit(mov_sp(X3, SP));
+    emit_svc(b, SYS_PRLIMIT64);
+    branch_if_linux_err(b, use_default_stack);
+    b.emit(ldr_uoff(Width::B64, X9, SP, 0)); // rlim_cur
+    b.emit(cmn_imm(X9, 1));                  // RLIM_INFINITY (u64::MAX)?
+    b.b_cond(Cond::Eq, use_default_stack);
+    // Clamp upper bound to 32 MiB
+    b.load_imm(X10, 0x200_0000);
+    b.emit(cmp_reg(X9, X10));
+    b.b_cond(Cond::Ls, stack_not_huge);
+    b.emit(mov_reg(X9, X10));
+    b.bind(stack_not_huge);
+    // If rlim_cur < 1 MiB, budget = rlim_cur / 2; else rlim_cur - 512 KiB
+    b.load_imm(X10, 0x10_0000);
+    b.emit(cmp_reg(X9, X10));
+    b.b_cond(Cond::Lo, stack_tiny);
+    b.load_imm(X10, 0x8_0000);
+    b.emit(sub_reg(X9, X9, X10));
+    b.b(stack_budget_ready);
+
+    b.bind(stack_tiny);
+    b.emit(lsr_imm(X9, X9, 1));
+    b.b(stack_budget_ready);
+
+    b.bind(use_default_stack);
+    b.load_imm(X9, 0x78_0000); // 7.5 MiB default budget (under standard 8 MiB ulimit -s)
+
+    b.bind(stack_budget_ready);
+    b.emit(add_imm(SP, SP, 16));
+    b.emit(mov_sp(X10, SP));
+    b.emit(movz(LIMIT_REG, 0, 0));
+    b.emit(cmp_reg(X10, X9));
+    b.b_cond(Cond::Ls, limit_ok);
+    b.emit(sub_reg(LIMIT_REG, X10, X9));
+    b.bind(limit_ok);
+}
+
+/// Ignores `SIGPIPE`, so that writing to a pipe with no reader is an error, as on x86-64.
+fn emit_ignore_sigpipe(b: &mut CodeBuf) {
+    // The kernel's `sigaction`: the handler `SIG_IGN`, and no flags, restorer or mask.
+    b.emit(movz(X9, 1, 0));
+    b.emit(stp_pre(X9, XZR, SP, -4));
+    b.emit(stp_off(XZR, XZR, SP, 2));
+    b.emit(movz(X0, runtime::SIGPIPE, 0));
+    b.emit(mov_sp(X1, SP));
+    b.emit(movz(X2, 0, 0));
+    b.emit(movz(X3, 8, 0));
+    emit_svc(b, SYS_RT_SIGACTION);
+    b.emit(add_imm(SP, SP, 32));
+}
+
+/// Emits the freestanding ELF entry that reads argv and envp from the initial SP, initializes Rattle state, and exits with main's X0.
+pub fn emit_start(main_key: ItemKey) -> CodeBuf {
+    let mut b = CodeBuf::new();
+
+    // 0. Compute PIE load base: BASE_REG = adr(0) - MARKER_START_OFF
+    runtime::emit_image_base(&mut b);
+
+    // Read Linux ELF initial stack: argc = [SP], argv = SP + 8, envp = argv + (argc + 1) * 8
+    b.emit(ldr_uoff(Width::B64, X9, SP, 0));
+    b.emit(add_imm(X19, SP, 8));
+    b.emit(add_imm(X10, X9, 1));
+    b.emit(lsl_imm(X10, X10, 3));
+    b.emit(add_reg(X20, X19, X10));
+
+    // 1. Relocate all static pointers in [PointersStart .. PointersEnd)
+    runtime::emit_relocations(&mut b);
+
+    // 2-3. Copy argv/envp bounds and set stack limit
+    emit_init_bounds_and_limit(&mut b);
+    emit_ignore_sigpipe(&mut b);
+
+    // 4. Zero TLS_REG / FP, call `main`, and exit via SYS_exit_group(94)
+    b.emit(movz(TLS_REG, 0, 0));
+    b.emit(movz(FP, 0, 0));
+    b.call_item(main_key);
+    emit_svc(&mut b, SYS_EXIT_GROUP);
+    b.emit(brk(0));
+    b.resolve_labels();
+    b
+}
+
+/// Dynamic-PIE Linux `_start` booting through glibc/musl `__libc_start_main` or Android Bionic `__libc_init`.
+///
+/// The dynamic linker has already applied all `R_AARCH64_RELATIVE` and `R_AARCH64_GLOB_DAT`
+/// relocations before jumping here, with `X0 = rtld_fini` (glibc/musl) and `[SP] = argc`.
+/// Booting through libc initializes `__environ`, `malloc`, stdio, `atexit`, and main-thread
+/// `TPIDR_EL0` before entering `rattle_c_main(argc, argv, envp)`.
+pub fn emit_start_dynamic(main_key: ItemKey, is_bionic: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let start_label = b.new_label();
+    let c_main = b.new_label();
+
+    // ---- _start (word 0 == BASE_REG + MARKER_START_OFF)
+    b.bind(start_label);
+    runtime::emit_image_base(&mut b);
+
+    b.emit(movz(FP, 0, 0));
+    b.emit(movz(LR, 0, 0));
+    if is_bionic {
+        // Android Bionic: void __libc_init(void* raw_args, void (*onexit)(void),
+        //                                  int (*slingshot)(int, char**, char**),
+        //                                  structors_array_t const * const structors)
+        b.emit(mov_sp(X0, SP));               // arg0: raw_args = initial SP
+        b.emit(movz(X1, 0, 0));               // arg1: onexit = NULL
+        b.adr_label(X2, c_main);              // arg2: slingshot = rattle_c_main
+        b.emit(sub_imm(SP, SP, 32));          // 32-byte zeroed structors_array_t
+        b.emit(stp_off(XZR, XZR, SP, 0));
+        b.emit(stp_off(XZR, XZR, SP, 2));
+        b.emit(mov_sp(X3, SP));               // arg3: &structors
+        b.call_import(LINUX_IMP_LIBC_START_MAIN); // slot 0 = __libc_init
+    } else {
+        b.emit(mov_reg(X5, X0));                  // arg5: rtld_fini
+        b.adr_label(X0, c_main);                  // arg0: main
+        b.emit(ldr_uoff(Width::B64, X1, SP, 0));  // arg1: argc
+        b.emit(add_imm(X2, SP, 8));               // arg2: argv
+        b.emit(movz(X3, 0, 0));                   // arg3: init = NULL
+        b.emit(movz(X4, 0, 0));                   // arg4: fini = NULL
+        b.emit(mov_sp(X6, SP));                   // arg6: stack_end
+        b.call_import(LINUX_IMP_LIBC_START_MAIN);
+    }
+    b.emit(brk(0));
+
+    // ---- int rattle_c_main(int argc, char **argv, char **envp)
+    b.bind(c_main);
+    b.emit(stp_pre(FP, LR, SP, -12));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(stp_off(X23, X24, SP, 6));
+    b.emit(stp_off(X25, TLS_REG, SP, 8));
+    b.emit(stp_off(BASE_REG, LIMIT_REG, SP, 10));
+    b.emit(mov_sp(FP, SP));
+
+    b.emit(mov_reg(X19, X1)); // argv
+    b.emit(mov_reg(X20, X2)); // envp
+
+    // Recompute BASE_REG relative to word 0 of RT_START
+    b.adr_label(BASE_REG, start_label);
+    b.load_item_offset(X9, rt_key(MARKER_START_OFF), 0);
+    b.emit(sub_reg(BASE_REG, BASE_REG, X9));
+
+    emit_init_bounds_and_limit(&mut b);
+    emit_ignore_sigpipe(&mut b);
+
+    b.emit(movz(TLS_REG, 0, 0));
+    b.call_item(main_key);
+    b.emit(uxt(Width::B8, X0, X0));
+
+    // Return status to __libc_start_main (which runs exit(status), stdio flush, and .so fini)
+    b.emit(ldp_off(BASE_REG, LIMIT_REG, SP, 10));
+    b.emit(ldp_off(X25, TLS_REG, SP, 8));
+    b.emit(ldp_off(X23, X24, SP, 6));
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 12));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+/// Dynamic-PIE Linux thread spawning via `libc`'s `pthread_create` + `pthread_detach`.
+///
+/// Gives every Rattle worker thread a genuine glibc/musl `TPIDR_EL0` TCB so concurrent calls
+/// into foreign shared libraries (`malloc`, `errno`, `pthread_self`, Rust `std` TLS in
+/// `libantt_facade.so`) execute safely without sharing the main thread's TCB.
+pub fn emit_spawn_dynamic() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let fail_early = b.new_label();
+    let skip_tls = b.new_label();
+    let attr_fail = b.new_label();
+    let create_fail = b.new_label();
+    let fail_no_tls_free = b.new_label();
+    let ret_spawn = b.new_label();
+    let trampoline = b.new_label();
+    let limit_ok = b.new_label();
+    let no_tls_free = b.new_label();
+
+    // Parent frame: 208 bytes (-26 * 8):
+    //   [SP+0..64]   saved FP, LR, X19..X24
+    //   [SP+64..72]  pthread_t tid
+    //   [SP+80..208] pthread_attr_t attr (128 bytes; glibc is 64 B, musl is 56 B)
+    b.emit(stp_pre(FP, LR, SP, -26));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(stp_off(X23, X24, SP, 6));
+    b.emit(mov_sp(FP, SP));
+
+    b.emit(mov_reg(X19, X0)); // entry_desc
+    b.emit(mov_reg(X20, X1)); // arg
+    b.emit(mov_reg(X21, X2)); // requested stack_size
+
+    // Allocate 4096-byte launch block via SYS_MMAP
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X1, 4096, 0));
+    b.emit(movz(X2, PROT_RW, 0));
+    b.emit(movz(X3, MAP_PRIV_ANON, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    emit_svc(&mut b, SYS_MMAP);
+    branch_if_linux_err(&mut b, fail_early);
+
+    b.emit(mov_reg(X22, X0)); // launch_block
+    b.emit(movz(X23, 0, 0));  // tls_base
+    b.emit(movz(X24, 0, 0));  // tls_delta
+
+    // Allocate per-thread Rattle TLS if MARKER_LOCALS_SIZE > 0
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_SIZE), 0);
+    b.cbz(X9, skip_tls);
+    b.emit(movz(X0, 0, 0));
+    b.emit(mov_reg(X1, X9));
+    b.emit(movz(X2, PROT_RW, 0));
+    b.emit(movz(X3, MAP_PRIV_ANON, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    emit_svc(&mut b, SYS_MMAP);
+    branch_if_linux_err(&mut b, fail_no_tls_free);
+    b.emit(mov_reg(X23, X0));
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_START), 0);
+    b.emit(add_reg(X9, BASE_REG, X9));
+    b.emit(sub_reg(X24, X23, X9));
+
+    b.bind(skip_tls);
+    runtime::emit_stack_size(&mut b, X21, create_fail);
+
+    // Fill launch block: [0]=entry_desc, [8]=arg, [16]=BASE_REG, [24]=tls_delta, [32]=tls_base, [40]=tls_size, [48]=stack_size
+    b.emit(str_uoff(Width::B64, X19, X22, 0));
+    b.emit(str_uoff(Width::B64, X20, X22, 1));
+    b.emit(str_uoff(Width::B64, BASE_REG, X22, 2));
+    b.emit(str_uoff(Width::B64, X24, X22, 3));
+    b.emit(str_uoff(Width::B64, X23, X22, 4));
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_SIZE), 0);
+    b.emit(str_uoff(Width::B64, X9, X22, 5));
+    b.emit(str_uoff(Width::B64, X21, X22, 6));
+
+    // pthread_attr_init(&attr at [SP+80])
+    b.emit(add_imm(X0, SP, 80));
+    b.call_import(LINUX_IMP_PTHREAD_ATTR_INIT);
+    b.cbnz(X0, create_fail);
+
+    // pthread_attr_setstacksize(&attr, stack_size)
+    b.emit(add_imm(X0, SP, 80));
+    b.emit(mov_reg(X1, X21));
+    b.call_import(LINUX_IMP_PTHREAD_ATTR_SETSTACKSIZE);
+    b.cbnz(X0, attr_fail);
+
+    // pthread_create(&tid at [SP+64], &attr at [SP+80], trampoline, launch_block)
+    b.emit(add_imm(X0, SP, 64));
+    b.emit(add_imm(X1, SP, 80));
+    b.adr_label(X2, trampoline);
+    b.emit(mov_reg(X3, X22));
+    b.call_import(LINUX_IMP_PTHREAD_CREATE);
+    b.emit(mov_reg(X19, X0));
+
+    // pthread_attr_destroy(&attr)
+    b.emit(add_imm(X0, SP, 80));
+    b.call_import(LINUX_IMP_PTHREAD_ATTR_DESTROY);
+
+    b.cbnz(X19, create_fail);
+    // pthread_detach(tid)
+    b.emit(ldr_uoff(Width::B64, X0, SP, 8));
+    b.call_import(LINUX_IMP_PTHREAD_DETACH);
+    b.emit(movz(X0, 1, 0));
+    b.b(ret_spawn);
+
+    b.bind(attr_fail);
+    b.emit(add_imm(X0, SP, 80));
+    b.call_import(LINUX_IMP_PTHREAD_ATTR_DESTROY);
+
+    b.bind(create_fail);
+    b.cbz(X23, fail_no_tls_free);
+    b.emit(mov_reg(X0, X23));
+    b.load_item_offset(X1, rt_key(MARKER_LOCALS_SIZE), 0);
+    emit_svc(&mut b, SYS_MUNMAP);
+
+    b.bind(fail_no_tls_free);
+    b.emit(mov_reg(X0, X22));
+    b.emit(movz(X1, 4096, 0));
+    emit_svc(&mut b, SYS_MUNMAP);
+
+    b.bind(fail_early);
+    b.emit(movz(X0, 0, 0));
+
+    b.bind(ret_spawn);
+    b.emit(ldp_off(X23, X24, SP, 6));
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 26));
+    b.emit(RET);
+
+    // ---- Child pthread trampoline: void *trampoline(void *launch_block)
+    b.bind(trampoline);
+    b.emit(stp_pre(FP, LR, SP, -12));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(stp_off(X23, X24, SP, 6));
+    b.emit(stp_off(X25, TLS_REG, SP, 8));
+    b.emit(stp_off(BASE_REG, LIMIT_REG, SP, 10));
+    b.emit(mov_sp(FP, SP));
+
+    b.emit(ldr_uoff(Width::B64, X19, X0, 0));      // entry_desc
+    b.emit(ldr_uoff(Width::B64, X20, X0, 1));      // arg
+    b.emit(ldr_uoff(Width::B64, BASE_REG, X0, 2)); // BASE_REG
+    b.emit(ldr_uoff(Width::B64, TLS_REG, X0, 3));  // TLS_REG
+    b.emit(ldr_uoff(Width::B64, X21, X0, 4));      // tls_base
+    b.emit(ldr_uoff(Width::B64, X22, X0, 5));      // tls_size
+    b.emit(ldr_uoff(Width::B64, X23, X0, 6));      // stack_size
+
+    // Free launch block now that all fields are in registers
+    b.emit(movz(X1, 4096, 0));
+    emit_svc(&mut b, SYS_MUNMAP);
+
+    // Compute LIMIT_REG = SP - (stack_size - STACK_MARGIN), clamped at 0
+    b.load_imm(X10, runtime::STACK_MARGIN);
+    b.emit(sub_reg(X9, X23, X10));
+    b.emit(mov_sp(X10, SP));
+    b.emit(movz(LIMIT_REG, 0, 0));
+    b.emit(cmp_reg(X10, X9));
+    b.b_cond(Cond::Ls, limit_ok);
+    b.emit(sub_reg(LIMIT_REG, X10, X9));
+    b.bind(limit_ok);
+
+    // Invoke *(entry_desc - 8)(arg)
+    b.emit(mov_reg(X0, X20));
+    b.emit(ldur(Width::B64, X16, X19, -8));
+    b.emit(blr(X16));
+
+    // Free per-thread Rattle TLS if allocated
+    b.cbz(X21, no_tls_free);
+    b.emit(mov_reg(X0, X21));
+    b.emit(mov_reg(X1, X22));
+    emit_svc(&mut b, SYS_MUNMAP);
+    b.bind(no_tls_free);
+
+    // Return NULL cleanly to glibc/musl pthread teardown
+    b.emit(movz(X0, 0, 0));
+    b.emit(ldp_off(BASE_REG, LIMIT_REG, SP, 10));
+    b.emit(ldp_off(X25, TLS_REG, SP, 8));
+    b.emit(ldp_off(X23, X24, SP, 6));
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 12));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}

@@ -1,0 +1,64 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+// The remainder of two floats is C's `fmod`: exact, with the dividend's sign. What `a / b` rounds
+// to must not show in it. The expected bits are those that rustc gives.
+
+use std::hint::black_box;
+use std::process::ExitCode;
+
+fn is(a: f64, b: f64, bits: u64) -> bool {
+    (black_box(a) % black_box(b)).to_bits() == bits
+}
+
+fn is_narrow(a: f32, b: f32, bits: u32) -> bool {
+    (black_box(a) % black_box(b)).to_bits() == bits
+}
+
+fn no_remainder(a: f64, b: f64) -> bool {
+    let r = black_box(a) % black_box(b);
+    r != r
+}
+
+// The loop of the remainder must leave the values around it alone.
+fn sum_of_remainders() -> f64 {
+    let mut total = 0.0f64;
+    let mut i = 0u32;
+    while i < 1000 {
+        let x = i as f64;
+        total = total + (x * 0.5) % 7.0 + x;
+        i += 1;
+    }
+    total
+}
+
+fn main() -> ExitCode {
+    let wide = is(5.5, 2.0, 0x3FF8_0000_0000_0000)
+        & is(1e17, 3.0, 0x3FF0_0000_0000_0000)
+        & is(5.3e20, 7.0, 0x4014_0000_0000_0000)
+        & is(1.0, 0.1, 0x3FB9_9999_9999_9996)
+        & is(1e308, 1e-308, 0x0002_8401_CF53_D610)
+        & is(3.0, 1e308, 0x4008_0000_0000_0000);
+    if !wide { return ExitCode::from(1); }
+
+    let signs = is(-5.0, 5.0, 0x8000_0000_0000_0000)
+        & is(5.0, -5.0, 0)
+        & is(-5.5, 2.0, 0xBFF8_0000_0000_0000)
+        & is(5.0, f64::INFINITY, 0x4014_0000_0000_0000);
+    if !signs { return ExitCode::from(2); }
+
+    let invalid = no_remainder(1.0, 0.0)
+        & no_remainder(f64::INFINITY, 2.0)
+        & no_remainder(f64::NAN, 2.0)
+        & no_remainder(2.0, f64::NAN);
+    if !invalid { return ExitCode::from(3); }
+
+    let narrow = is_narrow(1e17, 3.0, 0x3F80_0000)
+        & is_narrow(1.0, 0.1, 0x3DCC_CCCB)
+        & is_narrow(16777216.0, 3.3, 0x4042_B714)
+        & is_narrow(-1.0, 1.0, 0x8000_0000);
+    if !narrow { return ExitCode::from(4); }
+
+    if sum_of_remainders() != 502738.0 { return ExitCode::from(5); }
+    ExitCode::from(55)
+}

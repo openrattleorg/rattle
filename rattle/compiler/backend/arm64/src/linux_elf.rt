@@ -1,0 +1,775 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! 64-bit ELF64 (`EM_AARCH64`, `ET_DYN`) executable emitter for `aarch64-linux` with
+//! 64 KiB segment alignment (portable across 4K, 16K, and 64K ARM64 Linux kernels)
+//! and strict W^X permissions (`R`, `RX`, `RW`, non-executable `PT_GNU_STACK`).
+//!
+//! Supports two modes:
+//! - **Static-PIE** (default when there are no foreign imports or `--image`): 4 Phdrs,
+//!   zero `PT_INTERP`, zero libc dependency, runnable `FROM scratch`.
+//! - **Dynamic-PIE** (when foreign imports or `--image` are present): 8 Phdrs
+//!   (`PT_PHDR`, `PT_INTERP`, 3× `PT_LOAD`, `PT_DYNAMIC`, `PT_NOTE` GNU build-id, `PT_GNU_STACK`),
+//!   eager `R_AARCH64_RELATIVE` + `R_AARCH64_GLOB_DAT` binding via `.rela.dyn` and `.got`
+//!   (zero PLT stubs needed), `DT_NEEDED`, and `DT_RUNPATH`.
+
+use crate::bytes::*;
+use crate::image::{Contents, Layout, Sizes};
+use crate::sha256;
+
+/// 64 KiB segment alignment guarantees strict W^X non-overlapping mappings on
+/// 4 KiB, 16 KiB, and 64 KiB ARM64 Linux kernels alike.
+pub const ELF_PAGE_SIZE: u64 = 0x10000;
+const SECTION_ALIGN: u64 = 4096;
+
+/// Default AArch64 Linux ABI dynamic linker path (glibc).
+pub const DEFAULT_INTERP_PATH: &str = "/lib/ld-linux-aarch64.so.1";
+const DEFAULT_INTERP_BYTES: &[u8] = b"/lib/ld-linux-aarch64.so.1\0";
+
+/// Linux dynamic libc flavor inferred from the ELF `PT_INTERP` path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LinuxLibc {
+    Glibc,
+    Musl,
+    Bionic,
+}
+
+/// Detect the target libc flavor from an ELF `PT_INTERP` path (`--dynamic-linker`).
+pub fn detect_libc(interp: Option<&str>) -> LinuxLibc {
+    let Some(path) = interp else {
+        return LinuxLibc::Glibc;
+    };
+    // A folder's name says nothing about the linker.
+    let name = match path.rsplit_once('/') {
+        Some((_, name)) => name,
+        None => path,
+    };
+    if name.contains("musl") {
+        LinuxLibc::Musl
+    } else if name == "linker64" || path.starts_with("/system/bin/") {
+        LinuxLibc::Bionic
+    } else {
+        LinuxLibc::Glibc
+    }
+}
+
+const ET_DYN: u16 = 3;
+const EM_AARCH64: u16 = 183;
+
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_NOTE: u32 = 4;
+const PT_PHDR: u32 = 6;
+const PT_GNU_STACK: u32 = 0x6474_E551;
+
+const NT_GNU_BUILD_ID: u32 = 3;
+/// 12-byte Elf64_Nhdr + 4-byte "GNU\0" + 20-byte deterministic SHA-256 build ID.
+const BUILD_ID_NOTE_SIZE: u64 = 36;
+
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+const DT_HASH: u64 = 4;
+const DT_STRTAB: u64 = 5;
+const DT_SYMTAB: u64 = 6;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELAENT: u64 = 9;
+const DT_STRSZ: u64 = 10;
+const DT_SYMENT: u64 = 11;
+const DT_RUNPATH: u64 = 29;
+const DT_FLAGS: u64 = 30;
+const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
+
+const DF_BIND_NOW: u64 = 0x8;
+const DF_1_NOW: u64 = 0x0000_0001;
+const DF_1_PIE: u64 = 0x0800_0000;
+
+/// AArch64 ELF relocation types.
+pub const R_AARCH64_GLOB_DAT: u64 = 1025;
+pub const R_AARCH64_RELATIVE: u64 = 1027;
+
+const STB_GLOBAL: u8 = 1;
+const STT_FUNC: u8 = 2;
+const SYM_INFO_GLOBAL_FUNC: u8 = (STB_GLOBAL << 4) | STT_FUNC;
+
+const EHDR_SIZE: u64 = 64;
+const PHDR_SIZE: u64 = 56;
+const SYM_SIZE: u64 = 24;
+const RELA_SIZE: u64 = 24;
+const DYN_SIZE: u64 = 16;
+
+/// Rounds a load segment boundary up to a page and reserves a page even for zero.
+fn align_seg(n: u64) -> u64 {
+    if n == 0 {
+        ELF_PAGE_SIZE
+    } else {
+        align_up(n, ELF_PAGE_SIZE)
+    }
+}
+
+/// Appends one ELF64 program header using the virtual address for p_paddr as well.
+fn push_phdr(
+    out: &mut Vec<u8>,
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+) {
+    push_u32(out, p_type);
+    push_u32(out, p_flags);
+    push_u64(out, p_offset);
+    push_u64(out, p_vaddr);
+    push_u64(out, p_vaddr); // p_paddr
+    push_u64(out, p_filesz);
+    push_u64(out, p_memsz);
+    push_u64(out, p_align);
+}
+
+/// Writes the ELF64 ARM64 PIE header with an entry offset and program headers immediately after it.
+#[partial]
+fn push_ehdr(out: &mut Vec<u8>, entry_offset: u64, phnum: u16) {
+    out.push(0x7F);
+    out.push(b'E');
+    out.push(b'L');
+    out.push(b'F');
+    out.push(2); // ELFCLASS64
+    out.push(1); // ELFDATA2LSB
+    out.push(1); // EV_CURRENT
+    out.push(0); // ELFOSABI_NONE
+    out.push(0); // EI_ABIVERSION
+    let mut pad_i: usize = 0;
+    while pad_i < 7 {
+        out.push(0);
+        pad_i = pad_i.wrapping_add(1);
+    }
+    push_u16(out, ET_DYN);       // e_type: PIE
+    push_u16(out, EM_AARCH64);   // e_machine
+    push_u32(out, 1);            // e_version
+    push_u64(out, entry_offset); // e_entry
+    push_u64(out, EHDR_SIZE);    // e_phoff
+    push_u64(out, 0);            // e_shoff
+    push_u32(out, 0);            // e_flags
+    push_u16(out, EHDR_SIZE as u16); // e_ehsize
+    push_u16(out, PHDR_SIZE as u16); // e_phentsize
+    push_u16(out, phnum);        // e_phnum
+    push_u16(out, 0);            // e_shentsize
+    push_u16(out, 0);            // e_shnum
+    push_u16(out, 0);            // e_shstrndx
+}
+
+/// Precomputed read-only dynamic ELF64 metadata (`.interp`, `.dynsym`, `.hash`, `.dynstr`)
+/// and `.dynamic` / `.got` layout for dynamic-PIE ARM64 Linux executables.
+#[derive(Drop)]
+pub struct DynamicPlan {
+    pub note_off: u64,
+    pub interp_off: u64,
+    pub interp_len: u64,
+    pub interp_bytes: Vec<u8>,
+    pub dynsym_off: u64,
+    pub hash_off: u64,
+    pub dynstr_off: u64,
+    pub dynstr_len: u64,
+    pub rela_off: u64,
+    pub rela_len: u64,
+    pub rw_start: u64,
+    pub dynamic_size: u64,
+    pub import_count: usize,
+    pub dynsym_bytes: Vec<u8>,
+    pub hash_bytes: Vec<u8>,
+    pub dynstr_bytes: Vec<u8>,
+    pub needed_offs: Vec<u64>,
+    pub runpath_off: Option<u64>,
+}
+
+/// Checks whether the needed-library list already contains an exact soname.
+#[partial]
+fn contains_str(list: &[String], target: &str) -> bool {
+    let mut i: usize = 0;
+    while i < list.len() {
+        if let Some(item) = list.get(i) {
+            if item.as_str() == target {
+                return true;
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    false
+}
+
+/// Split an optional `--image <path>` into `(DT_NEEDED list, optional DT_RUNPATH)`.
+///
+/// Appends the system C/math/pthread sonames matching the target `LinuxLibc` flavor:
+/// - `Glibc`: `libc.so.6`, `libm.so.6`, `libpthread.so.0`
+/// - `Musl`: `libc.musl-aarch64.so.1` (bundles libc, libm, and pthreads)
+/// - `Bionic`: `libc.so`, `libm.so`
+#[partial]
+fn resolve_needed_and_runpath(
+    foreign_lib: Option<&str>,
+    libc: LinuxLibc,
+) -> (Vec<String>, Option<String>) {
+    let mut needed: Vec<String> = Vec::new();
+    let mut runpath: Option<String> = None;
+
+    if let Some(path) = foreign_lib {
+        if !path.is_empty() {
+            let bytes = path.as_bytes();
+            let mut last_slash: Option<usize> = None;
+            let mut idx: usize = 0;
+            while idx < bytes.len() {
+                if *bytes.get(idx).unwrap_or(&0) == b'/' {
+                    last_slash = Some(idx);
+                }
+                idx = idx.wrapping_add(1);
+            }
+            if let Some(slash) = last_slash {
+                let dir = path.get(0..slash).unwrap_or("");
+                let base = path.get(slash.wrapping_add(1)..).unwrap_or("");
+                if !base.is_empty() {
+                    needed.push(String::from(base));
+                    let is_origin_dir = dir == "$ORIGIN" || dir.get(0..8) == Some("$ORIGIN/");
+                    let is_abs_dir = *dir.as_bytes().get(0).unwrap_or(&0) == b'/';
+                    if is_origin_dir {
+                        runpath = Some(String::from(dir));
+                    } else if is_abs_dir {
+                        runpath = Some(format!("{dir}:$ORIGIN"));
+                    } else {
+                        // Never emit `.` or relative working-directory paths into DT_RUNPATH:
+                        // glibc/musl search DT_RUNPATH before system libraries, so a relative
+                        // entry would allow CWD library hijacking. `$ORIGIN` alone resolves
+                        // libraries placed beside the executable safely.
+                        runpath = Some(String::from("$ORIGIN"));
+                    }
+                } else {
+                    needed.push(String::from(path));
+                    runpath = Some(String::from("$ORIGIN"));
+                }
+            } else {
+                needed.push(String::from(path));
+                runpath = Some(String::from("$ORIGIN"));
+            }
+        }
+    }
+
+    match libc {
+        LinuxLibc::Glibc => {
+            if !contains_str(&needed, "libc.so.6") {
+                needed.push(String::from("libc.so.6"));
+            }
+            if !contains_str(&needed, "libm.so.6") {
+                needed.push(String::from("libm.so.6"));
+            }
+            if !contains_str(&needed, "libpthread.so.0") {
+                needed.push(String::from("libpthread.so.0"));
+            }
+        }
+        LinuxLibc::Musl => {
+            if !contains_str(&needed, "libc.musl-aarch64.so.1") {
+                needed.push(String::from("libc.musl-aarch64.so.1"));
+            }
+        }
+        LinuxLibc::Bionic => {
+            if !contains_str(&needed, "libc.so") {
+                needed.push(String::from("libc.so"));
+            }
+            if !contains_str(&needed, "libm.so") {
+                needed.push(String::from("libm.so"));
+            }
+        }
+    }
+
+    (needed, runpath)
+}
+
+/// Compute 64 KiB-aligned static-PIE ELF64 layout offsets.
+///
+/// - Segment 0 (`PF_R`):      `[0 .. rodata_end)` containing ELF header, 4 Phdrs, `pointers`, `.rodata`
+/// - Segment 1 (`PF_R|PF_X`): `[text_start .. text_end)` containing `.text`
+/// - Segment 2 (`PF_R|PF_W`): `[data_start .. end_of_image)` containing `.data` (`filesz`) + `.bss` + `locals` (`memsz`)
+pub(crate) fn layout(sizes: Sizes) -> Layout {
+    let pointers_start: u64 = SECTION_ALIGN;
+    let pointers_end = pointers_start.wrapping_add(sizes.pointers);
+    let rodata_start = align_up(pointers_end, SECTION_ALIGN);
+    let rodata_end = rodata_start.wrapping_add(sizes.constants);
+
+    let text_start = align_seg(rodata_end.max(SECTION_ALIGN));
+    let text_end = text_start.wrapping_add(sizes.code.max(4));
+
+    let data_start = align_seg(text_end);
+    let data_file_len = sizes.data.max(16);
+    let bss_start = align_up(data_start.wrapping_add(data_file_len), SECTION_ALIGN);
+    let locals_start = align_up(bss_start.wrapping_add(sizes.zeroed), SECTION_ALIGN);
+    let end_of_image = locals_start.wrapping_add(sizes.locals.max(16));
+
+    Layout {
+        pointers_start,
+        pointers_end,
+        rodata_start,
+        text_start,
+        imports_start: 0,
+        data_start,
+        bss_start,
+        locals_start,
+        end_of_image,
+    }
+}
+
+/// Compute 64 KiB-aligned dynamic-PIE ELF64 layout offsets and dynamic tables.
+///
+/// - Segment 0 (`PF_R`):      `[0 .. rodata_end)` containing Ehdr, 7 Phdrs, `.interp`, `.dynsym`, `.hash`, `.dynstr`, `.rela.dyn`, `.rodata`
+/// - Segment 1 (`PF_R|PF_X`): `[text_start .. text_end)` containing `.text`
+/// - Segment 2 (`PF_R|PF_W`): `[rw_start .. end_of_image)` containing `.dynamic`, `.got` (`imports_start`), `.data` (`filesz`) + `.bss` + `locals` (`memsz`)
+#[partial]
+pub(crate) fn dynamic_layout(
+    sizes: Sizes,
+    imports: &[String],
+    foreign_lib: Option<&str>,
+    dynamic_linker: Option<&str>,
+) -> (Layout, DynamicPlan) {
+    let libc = detect_libc(dynamic_linker);
+    let interp_str = dynamic_linker.unwrap_or(DEFAULT_INTERP_PATH);
+    let mut interp_bytes: Vec<u8> = Vec::with_capacity(interp_str.len().wrapping_add(1));
+    interp_bytes.extend_from_slice(interp_str.as_bytes());
+    interp_bytes.push(0);
+
+    let (needed, runpath) = resolve_needed_and_runpath(foreign_lib, libc);
+
+    // Build `.dynstr` and record offsets for DT_NEEDED, DT_RUNPATH, and `.dynsym`
+    let mut dynstr_bytes: Vec<u8> = Vec::new();
+    dynstr_bytes.push(0); // mandatory NUL at index 0
+
+    let mut needed_offs: Vec<u64> = Vec::with_capacity(needed.len());
+    let mut i: usize = 0;
+    while i < needed.len() {
+        if let Some(lib) = needed.get(i) {
+            needed_offs.push(dynstr_bytes.len() as u64);
+            dynstr_bytes.extend_from_slice(lib.as_bytes());
+            dynstr_bytes.push(0);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    let runpath_off = if let Some(ref rp) = runpath {
+        let off = dynstr_bytes.len() as u64;
+        dynstr_bytes.extend_from_slice(rp.as_bytes());
+        dynstr_bytes.push(0);
+        Some(off)
+    } else {
+        None
+    };
+
+    let mut sym_name_offs: Vec<u32> = Vec::with_capacity(imports.len());
+    i = 0;
+    while i < imports.len() {
+        if let Some(sym) = imports.get(i) {
+            sym_name_offs.push(dynstr_bytes.len() as u32);
+            dynstr_bytes.extend_from_slice(sym.as_bytes());
+            dynstr_bytes.push(0);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    // Build `.dynsym`: index 0 = STN_UNDEF, indices 1..=N = imported symbols
+    let sym_count = imports.len().wrapping_add(1);
+    let mut dynsym_bytes: Vec<u8> = Vec::with_capacity(sym_count.wrapping_mul(SYM_SIZE as usize));
+    i = 0;
+    while i < SYM_SIZE as usize {
+        dynsym_bytes.push(0);
+        i = i.wrapping_add(1);
+    }
+    i = 0;
+    while i < imports.len() {
+        let name_off = *sym_name_offs.get(i).unwrap_or(&0);
+        push_u32(&mut dynsym_bytes, name_off);
+        dynsym_bytes.push(SYM_INFO_GLOBAL_FUNC); // st_info
+        dynsym_bytes.push(0);                    // st_other (STV_DEFAULT)
+        push_u16(&mut dynsym_bytes, 0);          // st_shndx (SHN_UNDEF)
+        push_u64(&mut dynsym_bytes, 0);          // st_value
+        push_u64(&mut dynsym_bytes, 0);          // st_size
+        i = i.wrapping_add(1);
+    }
+
+    // Build SysV `.hash` (nbucket=1, nchain=sym_count, all 0 since we export no symbols)
+    let mut hash_bytes: Vec<u8> = Vec::with_capacity(sym_count.wrapping_add(3).wrapping_mul(4));
+    push_u32(&mut hash_bytes, 1);
+    push_u32(&mut hash_bytes, sym_count as u32);
+    push_u32(&mut hash_bytes, 0); // bucket[0]
+    i = 0;
+    while i < sym_count {
+        push_u32(&mut hash_bytes, 0);
+        i = i.wrapping_add(1);
+    }
+
+    // Place RO metadata immediately after Ehdr + 8 Phdrs (offset 512)
+    let phnum_dyn: u64 = 8;
+    let note_off = EHDR_SIZE.wrapping_add(phnum_dyn.wrapping_mul(PHDR_SIZE));
+    let interp_off = note_off.wrapping_add(BUILD_ID_NOTE_SIZE);
+    let interp_len = interp_bytes.len() as u64;
+    let dynsym_off = align_up(interp_off.wrapping_add(interp_len), 8);
+    let hash_off = align_up(dynsym_off.wrapping_add(dynsym_bytes.len() as u64), 4);
+    let dynstr_off = hash_off.wrapping_add(hash_bytes.len() as u64);
+    let dynstr_len = dynstr_bytes.len() as u64;
+    let dynstr_end = dynstr_off.wrapping_add(dynstr_len);
+
+    // `.rela.dyn` holds `pointers` (R_AARCH64_RELATIVE) followed by GOT imports (R_AARCH64_GLOB_DAT)
+    let pointers_start = align_up(dynstr_end, SECTION_ALIGN);
+    let pointers_end = pointers_start.wrapping_add(sizes.pointers);
+    let got_rela_bytes = (imports.len() as u64).wrapping_mul(RELA_SIZE);
+    let rela_off = pointers_start;
+    let rela_len = sizes.pointers.wrapping_add(got_rela_bytes);
+    let rela_end = rela_off.wrapping_add(rela_len);
+
+    let rodata_start = align_up(rela_end, SECTION_ALIGN);
+    let rodata_end = rodata_start.wrapping_add(sizes.constants);
+
+    let text_start = align_seg(rodata_end.max(SECTION_ALIGN));
+    let text_end = text_start.wrapping_add(sizes.code.max(4));
+
+    // RW segment: `.dynamic` -> `.got` (`imports_start`) -> `.data` -> `.bss` -> `locals`
+    let rw_start = align_seg(text_end);
+    let dyn_entries: u64 = (needed_offs.len() as u64)
+        .wrapping_add(if runpath_off.is_some() { 1 } else { 0 })
+        .wrapping_add(11);
+    let dynamic_size = dyn_entries.wrapping_mul(DYN_SIZE);
+
+    let imports_start = align_up(rw_start.wrapping_add(dynamic_size), 16);
+    let got_bytes = (imports.len() as u64).wrapping_mul(8);
+    let data_start = align_up(imports_start.wrapping_add(got_bytes), SECTION_ALIGN);
+    let data_file_len = sizes.data.max(16);
+    let bss_start = align_up(data_start.wrapping_add(data_file_len), SECTION_ALIGN);
+    let locals_start = align_up(bss_start.wrapping_add(sizes.zeroed), SECTION_ALIGN);
+    let end_of_image = locals_start.wrapping_add(sizes.locals.max(16));
+
+    let layout = Layout {
+        pointers_start,
+        pointers_end,
+        rodata_start,
+        text_start,
+        imports_start,
+        data_start,
+        bss_start,
+        locals_start,
+        end_of_image,
+    };
+    let plan = DynamicPlan {
+        note_off,
+        interp_off,
+        interp_len,
+        interp_bytes,
+        dynsym_off,
+        hash_off,
+        dynstr_off,
+        dynstr_len,
+        rela_off,
+        rela_len,
+        rw_start,
+        dynamic_size,
+        import_count: imports.len(),
+        dynsym_bytes,
+        hash_bytes,
+        dynstr_bytes,
+        needed_offs,
+        runpath_off,
+    };
+    (layout, plan)
+}
+
+/// Assemble a complete, zero-dependency 64-bit static-PIE ELF executable for `aarch64-linux`.
+#[partial]
+pub fn emit_executable(
+    layout: Layout,
+    contents: &Contents<'_>,
+) -> Vec<u8> {
+    let Contents { entry: entry_offset, pointers, constants: rodata, code: text, data } = *contents;
+    let seg0_end = layout
+        .rodata_start
+        .wrapping_add(rodata.len() as u64)
+        .max(SECTION_ALIGN);
+    let text_len = (text.len() as u64).max(4);
+    let data_file_len = (data.len() as u64).max(16);
+    let data_mem_len = layout
+        .end_of_image
+        .wrapping_sub(layout.data_start)
+        .max(data_file_len);
+    let total_file_size = layout.data_start.wrapping_add(data_file_len);
+
+    let mut out = Vec::with_capacity(total_file_size as usize);
+
+    push_ehdr(&mut out, entry_offset, 4);
+
+    // ---- 4 Elf64_Phdr entries (224 bytes; offset 64..288)
+    // 0: PT_LOAD (PF_R) — headers + pointers + rodata
+    push_phdr(&mut out, PT_LOAD, PF_R, 0, 0, seg0_end, seg0_end, ELF_PAGE_SIZE);
+    // 1: PT_LOAD (PF_R | PF_X) — .text
+    push_phdr(
+        &mut out,
+        PT_LOAD,
+        PF_R | PF_X,
+        layout.text_start,
+        layout.text_start,
+        text_len,
+        text_len,
+        ELF_PAGE_SIZE,
+    );
+    // 2: PT_LOAD (PF_R | PF_W) — .data (filesz) + .bss + locals (memsz)
+    push_phdr(
+        &mut out,
+        PT_LOAD,
+        PF_R | PF_W,
+        layout.data_start,
+        layout.data_start,
+        data_file_len,
+        data_mem_len,
+        ELF_PAGE_SIZE,
+    );
+    // 3: PT_GNU_STACK (PF_R | PF_W) — strictly non-executable stack
+    push_phdr(&mut out, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16);
+
+    pad_to(&mut out, layout.pointers_start);
+    out.extend_from_slice(pointers);
+
+    pad_to(&mut out, layout.rodata_start);
+    out.extend_from_slice(rodata);
+
+    pad_to(&mut out, layout.text_start);
+    out.extend_from_slice(text);
+
+    pad_to(&mut out, layout.data_start);
+    out.extend_from_slice(data);
+    pad_to(&mut out, total_file_size);
+
+    out
+}
+
+/// Compute a deterministic 20-byte GNU Build ID from the image contents (mirrors `macho::compute_uuid`).
+#[partial]
+fn compute_build_id(
+    entry_offset: u64,
+    pointers: &[u8],
+    rodata: &[u8],
+    text: &[u8],
+    data: &[u8],
+    dynstr: &[u8],
+    interp_bytes: &[u8],
+) -> [u8; 20] {
+    let mut seed = Vec::with_capacity(200);
+    seed.extend_from_slice(&sha256::sha256(text));
+    seed.extend_from_slice(&sha256::sha256(rodata));
+    seed.extend_from_slice(&sha256::sha256(data));
+    seed.extend_from_slice(&sha256::sha256(pointers));
+    seed.extend_from_slice(&sha256::sha256(dynstr));
+    push_u64(&mut seed, entry_offset);
+    if interp_bytes != DEFAULT_INTERP_BYTES {
+        seed.extend_from_slice(&sha256::sha256(interp_bytes));
+    }
+    let digest = sha256::sha256(&seed);
+    let mut id = [0u8; 20];
+    let mut i: usize = 0;
+    while i < 20 {
+        if let (Some(slot), Some(&b)) = (id.get_mut(i), digest.get(i)) {
+            *slot = b;
+        }
+        i = i.wrapping_add(1);
+    }
+    id
+}
+
+/// Assemble a complete 64-bit dynamic-PIE ELF executable for `aarch64-linux`.
+#[partial]
+pub fn emit_dynamic_executable(
+    layout: Layout,
+    plan: &DynamicPlan,
+    contents: &Contents<'_>,
+) -> Vec<u8> {
+    let Contents { entry: entry_offset, pointers, constants: rodata, code: text, data } = *contents;
+    let seg0_end = layout
+        .rodata_start
+        .wrapping_add(rodata.len() as u64)
+        .max(SECTION_ALIGN);
+    let text_len = (text.len() as u64).max(4);
+    let data_file_len = (data.len() as u64).max(16);
+    let total_file_size = layout.data_start.wrapping_add(data_file_len);
+    let rw_filesz = total_file_size.wrapping_sub(plan.rw_start);
+    let rw_memsz = layout
+        .end_of_image
+        .wrapping_sub(plan.rw_start)
+        .max(rw_filesz);
+
+    let build_id = compute_build_id(
+        entry_offset,
+        pointers,
+        rodata,
+        text,
+        data,
+        &plan.dynstr_bytes,
+        &plan.interp_bytes,
+    );
+
+    let mut out = Vec::with_capacity(total_file_size as usize);
+
+    let phnum: u16 = 8;
+    push_ehdr(&mut out, entry_offset, phnum);
+
+    // ---- 8 Elf64_Phdr entries (448 bytes; offset 64..512)
+    // 0: PT_PHDR — required by ld-linux-aarch64.so.1 to compute PIE load bias
+    let phdr_bytes = (phnum as u64).wrapping_mul(PHDR_SIZE);
+    push_phdr(&mut out, PT_PHDR, PF_R, EHDR_SIZE, EHDR_SIZE, phdr_bytes, phdr_bytes, 8);
+    // 1: PT_INTERP — /lib/ld-linux-aarch64.so.1
+    push_phdr(
+        &mut out,
+        PT_INTERP,
+        PF_R,
+        plan.interp_off,
+        plan.interp_off,
+        plan.interp_len,
+        plan.interp_len,
+        1,
+    );
+    // 2: PT_LOAD (PF_R) — headers, .note.gnu.build-id, .interp, .dynsym, .hash, .dynstr, .rela.dyn, .rodata
+    push_phdr(&mut out, PT_LOAD, PF_R, 0, 0, seg0_end, seg0_end, ELF_PAGE_SIZE);
+    // 3: PT_LOAD (PF_R | PF_X) — .text
+    push_phdr(
+        &mut out,
+        PT_LOAD,
+        PF_R | PF_X,
+        layout.text_start,
+        layout.text_start,
+        text_len,
+        text_len,
+        ELF_PAGE_SIZE,
+    );
+    // 4: PT_LOAD (PF_R | PF_W) — .dynamic, .got, .data (filesz) + .bss + locals (memsz)
+    push_phdr(
+        &mut out,
+        PT_LOAD,
+        PF_R | PF_W,
+        plan.rw_start,
+        plan.rw_start,
+        rw_filesz,
+        rw_memsz,
+        ELF_PAGE_SIZE,
+    );
+    // 5: PT_DYNAMIC — .dynamic table inside RW segment
+    push_phdr(
+        &mut out,
+        PT_DYNAMIC,
+        PF_R | PF_W,
+        plan.rw_start,
+        plan.rw_start,
+        plan.dynamic_size,
+        plan.dynamic_size,
+        8,
+    );
+    // 6: PT_NOTE — deterministic NT_GNU_BUILD_ID (required by AnTT cache/verdict identification)
+    push_phdr(
+        &mut out,
+        PT_NOTE,
+        PF_R,
+        plan.note_off,
+        plan.note_off,
+        BUILD_ID_NOTE_SIZE,
+        BUILD_ID_NOTE_SIZE,
+        4,
+    );
+    // 7: PT_GNU_STACK (PF_R | PF_W) — strictly non-executable stack
+    push_phdr(&mut out, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16);
+
+    // .note.gnu.build-id (36 bytes at plan.note_off)
+    pad_to(&mut out, plan.note_off);
+    push_u32(&mut out, 4);               // n_namesz ("GNU\0")
+    push_u32(&mut out, 20);              // n_descsz (20-byte SHA-256 prefix)
+    push_u32(&mut out, NT_GNU_BUILD_ID); // n_type = 3
+    out.extend_from_slice(b"GNU\0");
+    out.extend_from_slice(&build_id);
+
+    // .interp
+    pad_to(&mut out, plan.interp_off);
+    out.extend_from_slice(&plan.interp_bytes);
+
+    // .dynsym
+    pad_to(&mut out, plan.dynsym_off);
+    out.extend_from_slice(&plan.dynsym_bytes);
+
+    // .hash
+    pad_to(&mut out, plan.hash_off);
+    out.extend_from_slice(&plan.hash_bytes);
+
+    // .dynstr
+    pad_to(&mut out, plan.dynstr_off);
+    out.extend_from_slice(&plan.dynstr_bytes);
+
+    // .rela.dyn: internal R_AARCH64_RELATIVE entries + R_AARCH64_GLOB_DAT entries for GOT slots
+    pad_to(&mut out, plan.rela_off);
+    out.extend_from_slice(pointers);
+    let mut i: usize = 0;
+    while i < plan.import_count {
+        let got_slot_off = layout.imports_start.wrapping_add((i as u64).wrapping_mul(8));
+        let sym_idx = (i as u64).wrapping_add(1);
+        let r_info = (sym_idx << 32) | R_AARCH64_GLOB_DAT;
+        push_u64(&mut out, got_slot_off);
+        push_u64(&mut out, r_info);
+        push_u64(&mut out, 0); // r_addend
+        i = i.wrapping_add(1);
+    }
+
+    // .rodata
+    pad_to(&mut out, layout.rodata_start);
+    out.extend_from_slice(rodata);
+
+    // .text
+    pad_to(&mut out, layout.text_start);
+    out.extend_from_slice(text);
+
+    // .dynamic (at plan.rw_start)
+    pad_to(&mut out, plan.rw_start);
+    i = 0;
+    while i < plan.needed_offs.len() {
+        if let Some(&off) = plan.needed_offs.get(i) {
+            push_u64(&mut out, DT_NEEDED);
+            push_u64(&mut out, off);
+        }
+        i = i.wrapping_add(1);
+    }
+    if let Some(rp_off) = plan.runpath_off {
+        push_u64(&mut out, DT_RUNPATH);
+        push_u64(&mut out, rp_off);
+    }
+    push_u64(&mut out, DT_HASH);
+    push_u64(&mut out, plan.hash_off);
+    push_u64(&mut out, DT_STRTAB);
+    push_u64(&mut out, plan.dynstr_off);
+    push_u64(&mut out, DT_SYMTAB);
+    push_u64(&mut out, plan.dynsym_off);
+    push_u64(&mut out, DT_STRSZ);
+    push_u64(&mut out, plan.dynstr_len);
+    push_u64(&mut out, DT_SYMENT);
+    push_u64(&mut out, SYM_SIZE);
+    push_u64(&mut out, DT_RELA);
+    push_u64(&mut out, plan.rela_off);
+    push_u64(&mut out, DT_RELASZ);
+    push_u64(&mut out, plan.rela_len);
+    push_u64(&mut out, DT_RELAENT);
+    push_u64(&mut out, RELA_SIZE);
+    push_u64(&mut out, DT_FLAGS);
+    push_u64(&mut out, DF_BIND_NOW);
+    push_u64(&mut out, DT_FLAGS_1);
+    push_u64(&mut out, DF_1_PIE | DF_1_NOW);
+    push_u64(&mut out, DT_NULL);
+    push_u64(&mut out, 0);
+
+    // .got (zero-initialized slots at layout.imports_start; populated by ld.so via R_AARCH64_GLOB_DAT)
+    pad_to(&mut out, layout.data_start);
+
+    // .data (at least 16 bytes)
+    out.extend_from_slice(data);
+    pad_to(&mut out, total_file_size);
+
+    out
+}

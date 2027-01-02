@@ -1,0 +1,88 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Connects Rattle MIR (`Source`) to the ARM64 code generator, Darwin runtime, and Mach-O linker.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.object.specs.Object use Definition
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use contents-Contents as Kinds, symbol-Symbol as Symbol
+from RattleLanguage.Options use all, bind, is_some, only_if
+from RattleLanguage.Syntax use Function, StaticId
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Callee
+from RattleMacOS.Code use Code, bytes_of, is_valid
+from RattleMacOS.Control use compiled, or_stub
+use RattleMacOS.Linker
+from RattleMacOS.Runtime use runtime_definition_for
+from RattleMini.Chunks use contents_of
+from RattleMini.Data use descriptor_datum, local_contents, static_datum, table_datum
+from RattleMini.Item use
+    Item, Places, descriptor_item, function_item, local_item, static_item, table_item
+from RattleMini.Linker.Directory use Hints, places
+from RattleMini.Program use are_distinct, is_among, is_like_main, main_callee
+from RattleMini.Source use Source
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, []
+from std.Option use Option, none, some
+
+abbrev pub as_contents : Code → Contents
+as_contents code = Kinds.Code (record { bytes = bytes_of code; relocations = [] })
+
+abbrev pub anywhere : Places
+anywhere _ = some 0
+
+unfoldable pub may_keep : Declarations → Option Function → Callee → Code → Option (Unit {0})
+may_keep _ (some f) callee code = elim (is_valid code) [
+  | true ↦ some tt
+  | false ↦ only_if (eqb (length callee.generic_args) f.generics.parameter_count) tt
+]
+may_keep _ none _ _ = none
+
+mod _ (source : Source) (ids : List StaticId) where
+  mod _ (known : Places) where
+    unfoldable pub code_for : Item → (offset : ℕ) → Option Code
+    code_for (function_item callee) offset =
+        let found = source.functions callee.id in
+        let body = compiled source.declarations known found callee offset in
+        bind (may_keep source.declarations found callee body) λ _.
+          let code = or_stub source.declarations known body offset in only_if (is_valid code) code
+    code_for _ _ = none
+
+    unfoldable pub define : Item → (offset : ℕ) → Option Contents
+    define (function_item callee) offset =
+        bind (code_for (function_item callee) offset) λ code. some (as_contents code)
+    define (descriptor_item callee) _ = contents_of known (descriptor_datum callee)
+    define (table_item it) _ = bind (table_datum source.declarations it) (contents_of known)
+    define (static_item id) _ = bind (only_if (is_among ids id) tt) λ _.
+        bind (source.statics id)
+          λ it. bind (static_datum source.declarations (is_among ids) known it) (contents_of known)
+    define (local_item id) _ = local_contents source.declarations id
+    define _ _ = none
+
+    abbrev pub has_static : StaticId → Bool
+    has_static id = elim (source.statics id) [
+      | some it ↦ eqb it.id id && (not (eqb id 2001) && is_some (known (static_item id)))
+      | none ↦ false
+    ]
+
+    unfoldable pub is_complete : Bool
+    is_complete =
+        elim (source.functions source.main) [ some f ↦ is_like_main f | none ↦ false ]
+        && (is_some (known (function_item (main_callee source)))
+            && (all has_static ids && are_distinct ids))
+
+  mod _ (hints : Hints) where
+    abbrev pub runtime_for : Symbol → Option Definition
+    runtime_for sym =
+        bind (places hints (function_item (main_callee source)))
+          λ main_off. runtime_definition_for hints.sizes (places hints) (Symbol.Function main_off) sym
+
+    abbrev pub linked_piece : (index : ℕ) → Option (List ℕ)
+    linked_piece = Linker.piece hints runtime_for (define (places hints))
+
+    unfoldable pub piece : (index : ℕ) → Option (List ℕ)
+    piece zero = elim (is_complete (places hints)) [ true ↦ linked_piece 0 | false ↦ none ]
+    piece (suc index) = linked_piece (suc index)

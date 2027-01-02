@@ -11,20 +11,26 @@ use super::executable::Executable;
 use super::kept::Kept;
 use super::round::{self, Bases};
 use super::specialized::Export;
+use arm64_macos::Arm64Incremental;
 use cli::arguments::Arguments;
+use cli::{disk, steps};
+use codegen::Unit;
 use driver::Scratches;
 use limits::{
     WATCH_GLANCE_FILES, WATCH_GLANCE_MILLISECONDS, WATCH_LONGEST_LOOK_MILLISECONDS,
     WATCH_PAUSE_MILLISECONDS, WATCH_PAUSE_PER_LOOK,
 };
+use object::Rope;
 use pool::Pool;
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 #[never_panics]
 #[unconfined]
 pub fn run(arguments: &Arguments<'_>, listed: &[Crate<'_>], pool: &Pool) -> Result<(), String> {
+    let mut arm64 = arguments.arm64().map(|(os, cpu)| Arm64Incremental::new(os, cpu, arguments.limits));
     let mut build = Build {
         crates: Vec::new(),
         bases: Bases::new(),
@@ -38,11 +44,12 @@ pub fn run(arguments: &Arguments<'_>, listed: &[Crate<'_>], pool: &Pool) -> Resu
         build.crates.push(Some(kept));
     }
 
-    let outcome = build.serve(arguments, listed, pool);
+    let outcome = build.serve(&mut arm64, arguments, listed, pool);
     let cleaned = build.executable.clean_up();
 
     // The process is about to exit, so freeing this would only waste time.
     std::mem::forget(build);
+    std::mem::forget(arm64);
     outcome.and(cleaned)
 }
 
@@ -59,10 +66,13 @@ struct Build {
 }
 
 impl Build {
+    /// `arm64` is present only for `--target arm64-macos | aarch64-linux`. It isn't a field, since the ARM64
+    /// backend has no proof: dropping a `Build` would then be allowed to do anything.
     #[never_panics]
     #[unconfined]
     fn serve(
         &mut self,
+        arm64: &mut Option<Arm64Incremental>,
         arguments: &Arguments<'_>,
         listed: &[Crate<'_>],
         pool: &Pool,
@@ -73,7 +83,7 @@ impl Build {
         }
 
         loop {
-            let outcome = self.rebuild(arguments, listed, pool);
+            let outcome = self.rebuild(arm64, arguments, listed, pool);
             match self.answer_and_wait(&outcome, arguments.watches, listed, pool) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -160,10 +170,15 @@ impl Build {
     #[unconfined]
     fn rebuild(
         &mut self,
+        arm64: &mut Option<Arm64Incremental>,
         arguments: &Arguments<'_>,
         listed: &[Crate<'_>],
         pool: &Pool,
     ) -> Result<(), String> {
+        if let Some(backend) = arm64 {
+            return rebuild_arm64(backend, &mut self.crates, &mut self.bases, arguments, listed, pool);
+        }
+
         self.executable.set_aside()?;
 
         let objects = round::run(
@@ -200,6 +215,37 @@ impl Build {
         }
         has_any
     }
+}
+
+/// Links again from every crate's MIR, of which the backend keeps what it made at the last round.
+#[never_panics]
+#[unconfined]
+fn rebuild_arm64(
+    backend: &mut Arm64Incremental,
+    crates: &mut Vec<Option<Kept>>,
+    bases: &mut Bases,
+    arguments: &Arguments<'_>,
+    listed: &[Crate<'_>],
+    pool: &Pool,
+) -> Result<(), String> {
+    // A failed round leaves no executable of an earlier one.
+    disk::remove_old(arguments.output)?;
+
+    let (units, foreign) = round::run_arm64(listed, crates, bases, arguments, pool)?;
+    for unit in &units {
+        crate::foreign::check_ids(unit, &foreign)?;
+    }
+    let all: Vec<&Unit> = units.iter().map(|it| &**it).collect();
+    steps::check_ids(&all, arguments.crate_name)?;
+
+    let image = backend.compile(
+        &units,
+        arguments.crate_name,
+        arguments.image,
+        arguments.dynamic_linker,
+    )?;
+    disk::write_executable(arguments.output, &Rope::from_vec(image))?;
+    super::note_unproved(arguments)
 }
 
 #[never_panics]

@@ -1,0 +1,1953 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! ARM64 code generation for scalar integer, 128-bit integer, floating-point, wide, and atomic operations.
+
+use crate::arm64::*;
+use crate::buf::*;
+use mir::{BinaryOp, Format, IntTy, Mode, Rounding, Ty, UnaryOp, WideOp};
+
+/// Selects the machine operand width, capping 128-bit integer types at one 64-bit limb.
+pub fn int_width(ity: IntTy) -> Width {
+    match ity {
+        IntTy::U8 | IntTy::I8 => Width::B8,
+        IntTy::U16 | IntTy::I16 => Width::B16,
+        IntTy::U32 | IntTy::I32 => Width::B32,
+        IntTy::U64 | IntTy::I64 | IntTy::U128 | IntTy::I128 => Width::B64,
+    }
+}
+
+/// Returns the MIR width, including 128, for shift and overflow limits.
+pub fn int_bits(ity: IntTy) -> u32 {
+    ity.width()
+}
+
+/// Selects signed extension, comparison, and division from the MIR integer type.
+pub fn is_int_signed(ity: IntTy) -> bool {
+    ity.is_signed()
+}
+
+/// Clears excess high bits for narrow integers or copies one full GPR.
+pub fn mask_int(b: &mut CodeBuf, rd: u32, rn: u32, ity: IntTy) {
+    let w = int_width(ity);
+    if !matches!(w, Width::B64) {
+        b.emit(uxt(w, rd, rn));
+    } else if rd != rn {
+        b.emit(mov_reg(rd, rn));
+    }
+}
+
+/// Fills high bits from the source sign for signed integers and with zero for unsigned integers.
+pub fn extend_int(b: &mut CodeBuf, rd: u32, rn: u32, ity: IntTy) {
+    let w = int_width(ity);
+    if ity.is_signed() {
+        if !matches!(w, Width::B64) {
+            b.emit(sxt(w, rd, rn));
+        } else if rd != rn {
+            b.emit(mov_reg(rd, rn));
+        }
+    } else {
+        mask_int(b, rd, rn, ity);
+    }
+}
+
+/// Returns a sign-extended lower bound for a signed scalar integer up to 64 bits.
+fn signed_min(ity: IntTy) -> u64 {
+    match ity {
+        IntTy::I8 => 0xFFFF_FFFF_FFFF_FF80,
+        IntTy::I16 => 0xFFFF_FFFF_FFFF_8000,
+        IntTy::I32 => 0xFFFF_FFFF_8000_0000,
+        IntTy::I64 => 0x8000_0000_0000_0000,
+        _ => 0,
+    }
+}
+
+/// Returns the upper clamp value for a signed scalar integer up to 64 bits.
+fn signed_max(ity: IntTy) -> u64 {
+    match ity {
+        IntTy::I8 => 0x7F,
+        IntTy::I16 => 0x7FFF,
+        IntTy::I32 => 0x7FFF_FFFF,
+        IntTy::I64 => 0x7FFF_FFFF_FFFF_FFFF,
+        _ => u64::MAX,
+    }
+}
+
+/// Returns the all-ones bound for the width of an unsigned scalar integer.
+fn unsigned_max(ity: IntTy) -> u64 {
+    match ity {
+        IntTy::U8 => 0xFF,
+        IntTy::U16 => 0xFFFF,
+        IntTy::U32 => 0xFFFF_FFFF,
+        IntTy::U64 => u64::MAX,
+        _ => u64::MAX,
+    }
+}
+
+/// What the refusals of integer operations name.
+const PICKED_BITS: &str = "bits that a mask picks";
+const CARRYLESS_MUL: &str = "carry-less multiplication";
+
+// ---- Scalar <= 64-bit Unary Ops (input in X0, output in X0; clobbers X1..X4, X9..X14)
+
+/// Dispatches a word unary operation in X0 by scalar type, with FP scratch V0 where needed.
+pub fn emit_unary_scalar(b: &mut CodeBuf, op: UnaryOp, ty: Ty) {
+    match ty {
+        Ty::Bool => match op {
+            UnaryOp::Not => {
+                b.emit(movz(X9, 1, 0));
+                b.emit(eor_reg(X0, X0, X9));
+                b.emit(uxt(Width::B8, X0, X0));
+            }
+            _ => b.malformed("this operation on a single value"),
+        },
+        Ty::Float(fmt) | Ty::MaybeNan(fmt) => emit_unary_float(b, op, fmt),
+        Ty::Usize => emit_unary_int(b, op, IntTy::U64),
+        Ty::Isize => emit_unary_int(b, op, IntTy::I64),
+        Ty::Int(ity) => emit_unary_int(b, op, ity),
+        _ => b.malformed("this operation on a single value"),
+    }
+}
+
+/// Rewrites X0 with an integer unary result at its declared width, using X9 and V0 on selected paths.
+fn emit_unary_int(b: &mut CodeBuf, op: UnaryOp, ity: IntTy) {
+    let bits = int_bits(ity);
+    match op {
+        UnaryOp::Neg => {
+            b.emit(neg_reg(X0, X0));
+            mask_int(b, X0, X0, ity);
+        }
+        UnaryOp::Not => {
+            b.emit(mvn_reg(X0, X0));
+            mask_int(b, X0, X0, ity);
+        }
+        UnaryOp::Abs(mode) => {
+            if ity.is_signed() {
+                extend_int(b, X0, X0, ity);
+                let pos_l = b.new_label();
+                b.emit(cmp_imm(X0, 0));
+                b.b_cond(Cond::Ge, pos_l);
+                if matches!(mode, Mode::Saturating) {
+                    b.load_imm(X9, signed_min(ity));
+                    let not_min = b.new_label();
+                    b.emit(cmp_reg(X0, X9));
+                    b.b_cond(Cond::Ne, not_min);
+                    b.load_imm(X0, signed_max(ity));
+                    b.b(pos_l);
+                    b.bind(not_min);
+                }
+                b.emit(neg_reg(X0, X0));
+                b.bind(pos_l);
+                mask_int(b, X0, X0, ity);
+            } else {
+                mask_int(b, X0, X0, ity);
+            }
+        }
+        UnaryOp::LeadingZeros => {
+            mask_int(b, X0, X0, ity);
+            if bits < 64 {
+                b.emit(lsl_imm(X0, X0, 64u32.wrapping_sub(bits)));
+                b.emit(clz(X0, X0));
+                // If input was 0, clz gave 64 -> clamp to `bits`
+                b.emit(cmp_imm(X0, bits));
+                let ok = b.new_label();
+                b.b_cond(Cond::Ls, ok);
+                b.emit(movz(X0, bits, 0));
+                b.bind(ok);
+            } else {
+                b.emit(clz(X0, X0));
+            }
+        }
+        UnaryOp::TrailingZeros => {
+            mask_int(b, X0, X0, ity);
+            if bits < 64 {
+                // Set bit `bits` so 0 gives exactly `bits`!
+                b.load_imm(X9, 1u64.wrapping_shl(bits));
+                b.emit(orr_reg(X0, X0, X9));
+            }
+            b.emit(rbit(X0, X0));
+            b.emit(clz(X0, X0));
+        }
+        UnaryOp::CountOnes => {
+            mask_int(b, X0, X0, ity);
+            b.emit(fmov_from_gpr(true, 0, X0));
+            b.emit(cnt_8b(0, 0));
+            b.emit(addv_8b(0, 0));
+            b.emit(umov_b0(X0, 0));
+        }
+        UnaryOp::SwapBytes => match bits {
+            8 => b.emit(uxt(Width::B8, X0, X0)),
+            16 => {
+                b.emit(rev16(X0, X0));
+                b.emit(uxt(Width::B16, X0, X0));
+            }
+            32 => {
+                b.emit(rev32(X0, X0));
+                b.emit(uxt(Width::B32, X0, X0));
+            }
+            _ => b.emit(rev64(X0, X0)),
+        },
+        UnaryOp::ReverseBits => {
+            mask_int(b, X0, X0, ity);
+            b.emit(rbit(X0, X0));
+            if bits < 64 {
+                b.emit(lsr_imm(X0, X0, 64u32.wrapping_sub(bits)));
+            }
+        }
+        _ => b.malformed("this operation on an integer"),
+    }
+}
+
+/// Uses V0 to operate on FP bits in X0 and returns result bits or a boolean in X0.
+fn emit_unary_float(b: &mut CodeBuf, op: UnaryOp, fmt: Format) {
+    let d = matches!(fmt, Format::Binary64);
+    b.emit(fmov_from_gpr(d, 0, X0));
+    match op {
+        UnaryOp::Neg => {
+            b.emit(fneg(d, 0, 0));
+            b.emit(fmov_to_gpr(d, X0, 0));
+        }
+        UnaryOp::Abs(_) => {
+            b.emit(fabs(d, 0, 0));
+            b.emit(fmov_to_gpr(d, X0, 0));
+        }
+        UnaryOp::Sqrt(_) => {
+            b.emit(fsqrt(d, 0, 0));
+            b.emit(fmov_to_gpr(d, X0, 0));
+        }
+        UnaryOp::IsNan => {
+            b.emit(fcmp(d, 0, 0));
+            b.emit(cset(X0, Cond::Vs));
+        }
+        UnaryOp::Canonical => {
+            // Keep the original bits (including signed zero) unless unordered.
+            // A conditional select avoids a branch at every MaybeNan::to_bits.
+            b.emit(fcmp(d, 0, 0));
+            b.emit(if d { movz(X9, 0x7ff8, 3) } else { movz(X9, 0x7fc0, 1) });
+            b.emit(csel(X0, X0, X9, Cond::Vc));
+        }
+        UnaryOp::ToWhole(_, rounding) => {
+            match rounding {
+                Rounding::TowardZero => b.emit(frintz(d, 0, 0)),
+                Rounding::TowardNegative => b.emit(frintm(d, 0, 0)),
+                Rounding::TowardPositive => b.emit(frintp(d, 0, 0)),
+                Rounding::TiesAway => b.emit(frinta(d, 0, 0)),
+                Rounding::TiesEven => b.emit(frintn(d, 0, 0)),
+            }
+            b.emit(fmov_to_gpr(d, X0, 0));
+        }
+        _ => b.malformed("this operation on a float"),
+    }
+}
+
+// ---- Scalar <= 64-bit Binary Ops (inputs in X0, X1; output in X0; clobbers X2..X4, X9..X14)
+
+/// Dispatches word operations on X0 and X1 by scalar type and leaves the result in X0.
+pub fn emit_binary_scalar(b: &mut CodeBuf, op: BinaryOp, ty: Ty) {
+    match ty {
+        Ty::Bool => {
+            if matches!(op, BinaryOp::BitNand) {
+                b.emit(and_reg(X0, X0, X1));
+                b.emit(movz(X9, 1, 0));
+                b.emit(eor_reg(X0, X0, X9));
+            } else {
+                emit_binary_int(b, op, IntTy::U8);
+            }
+        }
+        Ty::RawPointer | Ty::NonNull | Ty::Usize => emit_binary_int(b, op, IntTy::U64),
+        Ty::Isize => emit_binary_int(b, op, IntTy::I64),
+        Ty::Int(ity) => emit_binary_int(b, op, ity),
+        Ty::Float(fmt) | Ty::MaybeNan(fmt) => emit_binary_float(b, op, fmt),
+        _ => b.malformed("this operation on two values"),
+    }
+}
+
+/// Applies integer width and signedness to operands in X0 and X1, leaving the result in X0.
+fn emit_binary_int(b: &mut CodeBuf, op: BinaryOp, ity: IntTy) {
+    let bits = int_bits(ity);
+    let signed = is_int_signed(ity);
+    match op {
+        BinaryOp::Add(Mode::Saturating) => {
+            if signed {
+                extend_int(b, X0, X0, ity);
+                extend_int(b, X1, X1, ity);
+                if bits < 64 {
+                    b.emit(add_reg(X0, X0, X1));
+                    b.load_imm(X9, signed_max(ity));
+                    b.emit(cmp_reg(X0, X9));
+                    b.emit(csel(X0, X9, X0, Cond::Gt));
+                    b.load_imm(X9, signed_min(ity));
+                    b.emit(cmp_reg(X0, X9));
+                    b.emit(csel(X0, X9, X0, Cond::Lt));
+                    mask_int(b, X0, X0, ity);
+                } else {
+                    let ok = b.new_label();
+                    b.emit(adds_reg(X2, X0, X1));
+                    b.b_cond(Cond::Vc, ok);
+                    b.emit(cmp_imm(X1, 0));
+                    b.load_imm(X9, signed_max(ity));
+                    b.load_imm(X10, signed_min(ity));
+                    b.emit(csel(X2, X9, X10, Cond::Ge));
+                    b.bind(ok);
+                    b.emit(mov_reg(X0, X2));
+                }
+            } else {
+                mask_int(b, X0, X0, ity);
+                mask_int(b, X1, X1, ity);
+                b.emit(adds_reg(X2, X0, X1));
+                b.load_imm(X9, unsigned_max(ity));
+                if bits == 64 {
+                    b.emit(csel(X0, X9, X2, Cond::Hs));
+                } else {
+                    b.emit(cmp_reg(X2, X9));
+                    b.emit(csel(X0, X9, X2, Cond::Hi));
+                }
+            }
+        }
+        BinaryOp::Sub(Mode::Saturating) => {
+            if signed {
+                extend_int(b, X0, X0, ity);
+                extend_int(b, X1, X1, ity);
+                if bits < 64 {
+                    b.emit(sub_reg(X0, X0, X1));
+                    b.load_imm(X9, signed_max(ity));
+                    b.emit(cmp_reg(X0, X9));
+                    b.emit(csel(X0, X9, X0, Cond::Gt));
+                    b.load_imm(X9, signed_min(ity));
+                    b.emit(cmp_reg(X0, X9));
+                    b.emit(csel(X0, X9, X0, Cond::Lt));
+                    mask_int(b, X0, X0, ity);
+                } else {
+                    let ok = b.new_label();
+                    b.emit(subs_reg(X2, X0, X1));
+                    b.b_cond(Cond::Vc, ok);
+                    b.emit(cmp_imm(X1, 0));
+                    b.load_imm(X9, signed_min(ity));
+                    b.load_imm(X10, signed_max(ity));
+                    b.emit(csel(X2, X9, X10, Cond::Ge));
+                    b.bind(ok);
+                    b.emit(mov_reg(X0, X2));
+                }
+            } else {
+                mask_int(b, X0, X0, ity);
+                mask_int(b, X1, X1, ity);
+                b.emit(subs_reg(X2, X0, X1));
+                b.emit(movz(X9, 0, 0));
+                b.emit(csel(X0, X2, X9, Cond::Hs));
+            }
+        }
+        BinaryOp::Mul(Mode::Saturating) => {
+            if signed {
+                extend_int(b, X0, X0, ity);
+                extend_int(b, X1, X1, ity);
+                if bits < 64 {
+                    b.emit(mul(X0, X0, X1));
+                    b.load_imm(X9, signed_max(ity));
+                    b.emit(cmp_reg(X0, X9));
+                    b.emit(csel(X0, X9, X0, Cond::Gt));
+                    b.load_imm(X9, signed_min(ity));
+                    b.emit(cmp_reg(X0, X9));
+                    b.emit(csel(X0, X9, X0, Cond::Lt));
+                    mask_int(b, X0, X0, ity);
+                } else {
+                    b.emit(mul(X2, X0, X1));
+                    b.emit(smulh(X3, X0, X1));
+                    b.emit(asr_imm(X9, X2, 63));
+                    let ok = b.new_label();
+                    b.emit(cmp_reg(X3, X9));
+                    b.b_cond(Cond::Eq, ok);
+                    b.emit(eor_reg(X10, X0, X1));
+                    b.emit(cmp_imm(X10, 0));
+                    b.load_imm(X9, signed_max(ity));
+                    b.load_imm(X10, signed_min(ity));
+                    b.emit(csel(X2, X9, X10, Cond::Ge));
+                    b.bind(ok);
+                    b.emit(mov_reg(X0, X2));
+                }
+            } else {
+                mask_int(b, X0, X0, ity);
+                mask_int(b, X1, X1, ity);
+                b.emit(mul(X2, X0, X1));
+                b.load_imm(X9, unsigned_max(ity));
+                if bits == 64 {
+                    b.emit(umulh(X3, X0, X1));
+                    b.emit(cmp_imm(X3, 0));
+                    b.emit(csel(X0, X2, X9, Cond::Eq));
+                } else {
+                    b.emit(cmp_reg(X2, X9));
+                    b.emit(csel(X0, X9, X2, Cond::Hi));
+                }
+            }
+        }
+        BinaryOp::Add(_) => {
+            b.emit(add_reg(X0, X0, X1));
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::Sub(_) => {
+            b.emit(sub_reg(X0, X0, X1));
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::Mul(_) => {
+            b.emit(mul(X0, X0, X1));
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::Div(_) => {
+            extend_int(b, X0, X0, ity);
+            extend_int(b, X1, X1, ity);
+            let nz = b.new_label();
+            b.cbnz(X1, nz);
+            b.jump_item(rt_key(RT_PANIC));
+            b.bind(nz);
+            if signed && matches!(op, BinaryOp::Div(Mode::Saturating)) {
+                emit_saturating_sdiv(b, ity);
+            } else if signed {
+                b.emit(sdiv(X0, X0, X1));
+            } else {
+                b.emit(udiv(X0, X0, X1));
+            }
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::Rem(_) => {
+            extend_int(b, X0, X0, ity);
+            extend_int(b, X1, X1, ity);
+            let nz = b.new_label();
+            b.cbnz(X1, nz);
+            b.jump_item(rt_key(RT_PANIC));
+            b.bind(nz);
+            if signed {
+                b.emit(sdiv(X2, X0, X1));
+            } else {
+                b.emit(udiv(X2, X0, X1));
+            }
+            b.emit(msub(X0, X2, X1, X0));
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::BitAnd => {
+            b.emit(and_reg(X0, X0, X1));
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::BitOr => {
+            b.emit(orr_reg(X0, X0, X1));
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::BitXor => {
+            b.emit(eor_reg(X0, X0, X1));
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::BitNand => {
+            b.emit(and_reg(X0, X0, X1));
+            b.emit(mvn_reg(X0, X0));
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::Shl(_) => {
+            mask_int(b, X0, X0, ity);
+            b.load_imm(X9, (bits.wrapping_sub(1)) as u64);
+            b.emit(and_reg(X1, X1, X9));
+            b.emit(lslv(X0, X0, X1));
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::Shr(_) => {
+            extend_int(b, X0, X0, ity);
+            b.load_imm(X9, (bits.wrapping_sub(1)) as u64);
+            b.emit(and_reg(X1, X1, X9));
+            if signed {
+                b.emit(asrv(X0, X0, X1));
+            } else {
+                b.emit(lsrv(X0, X0, X1));
+            }
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::RotateLeft => {
+            mask_int(b, X0, X0, ity);
+            b.load_imm(X9, (bits.wrapping_sub(1)) as u64);
+            b.emit(and_reg(X1, X1, X9));
+            b.emit(movz(X9, bits, 0));
+            b.emit(sub_reg(X2, X9, X1));
+            b.load_imm(X9, (bits.wrapping_sub(1)) as u64);
+            b.emit(and_reg(X2, X2, X9));
+            if bits == 64 {
+                b.emit(rorv(X0, X0, X2));
+            } else if bits == 32 {
+                b.emit(rorv32(X0, X0, X2));
+            } else {
+                // (x << s) | (x >> (bits - s)) when s != 0
+                let done = b.new_label();
+                b.cbz(X1, done);
+                b.emit(lslv(X3, X0, X1));
+                b.emit(lsrv(X4, X0, X2));
+                b.emit(orr_reg(X0, X3, X4));
+                b.bind(done);
+                mask_int(b, X0, X0, ity);
+            }
+        }
+        BinaryOp::RotateRight => {
+            mask_int(b, X0, X0, ity);
+            b.load_imm(X9, (bits.wrapping_sub(1)) as u64);
+            b.emit(and_reg(X1, X1, X9));
+            if bits == 64 {
+                b.emit(rorv(X0, X0, X1));
+            } else if bits == 32 {
+                b.emit(rorv32(X0, X0, X1));
+            } else {
+                let done = b.new_label();
+                b.cbz(X1, done);
+                b.emit(movz(X9, bits, 0));
+                b.emit(sub_reg(X2, X9, X1));
+                b.emit(lsrv(X3, X0, X1));
+                b.emit(lslv(X4, X0, X2));
+                b.emit(orr_reg(X0, X3, X4));
+                b.bind(done);
+                mask_int(b, X0, X0, ity);
+            }
+        }
+        BinaryOp::Min(_) | BinaryOp::Minimum(_) => {
+            extend_int(b, X0, X0, ity);
+            extend_int(b, X1, X1, ity);
+            b.emit(cmp_reg(X0, X1));
+            let c = if signed { Cond::Lt } else { Cond::Lo };
+            b.emit(csel(X0, X0, X1, c));
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::Max(_) | BinaryOp::Maximum(_) => {
+            extend_int(b, X0, X0, ity);
+            extend_int(b, X1, X1, ity);
+            b.emit(cmp_reg(X0, X1));
+            let c = if signed { Cond::Gt } else { Cond::Hi };
+            b.emit(csel(X0, X0, X1, c));
+            mask_int(b, X0, X0, ity);
+        }
+        BinaryOp::Eq => {
+            mask_int(b, X0, X0, ity);
+            mask_int(b, X1, X1, ity);
+            b.emit(cmp_reg(X0, X1));
+            b.emit(cset(X0, Cond::Eq));
+        }
+        BinaryOp::Ne => {
+            mask_int(b, X0, X0, ity);
+            mask_int(b, X1, X1, ity);
+            b.emit(cmp_reg(X0, X1));
+            b.emit(cset(X0, Cond::Ne));
+        }
+        BinaryOp::Lt => {
+            extend_int(b, X0, X0, ity);
+            extend_int(b, X1, X1, ity);
+            b.emit(cmp_reg(X0, X1));
+            b.emit(cset(X0, if signed { Cond::Lt } else { Cond::Lo }));
+        }
+        BinaryOp::Le => {
+            extend_int(b, X0, X0, ity);
+            extend_int(b, X1, X1, ity);
+            b.emit(cmp_reg(X0, X1));
+            b.emit(cset(X0, if signed { Cond::Le } else { Cond::Ls }));
+        }
+        BinaryOp::Gt => {
+            extend_int(b, X0, X0, ity);
+            extend_int(b, X1, X1, ity);
+            b.emit(cmp_reg(X0, X1));
+            b.emit(cset(X0, if signed { Cond::Gt } else { Cond::Hi }));
+        }
+        BinaryOp::Ge => {
+            extend_int(b, X0, X0, ity);
+            extend_int(b, X1, X1, ity);
+            b.emit(cmp_reg(X0, X1));
+            b.emit(cset(X0, if signed { Cond::Ge } else { Cond::Hs }));
+        }
+        BinaryOp::ThreeWay => {
+            extend_int(b, X0, X0, ity);
+            extend_int(b, X1, X1, ity);
+            b.emit(cmp_reg(X0, X1));
+            b.emit(cset(X2, if signed { Cond::Gt } else { Cond::Hi }));
+            b.emit(cset(X3, if signed { Cond::Lt } else { Cond::Lo }));
+            b.emit(sub_reg(X0, X2, X3));
+            b.emit(uxt(Width::B8, X0, X0));
+        }
+        BinaryOp::BitDeposit | BinaryOp::BitExtract => b.refuse(PICKED_BITS),
+        BinaryOp::CarrylessMul => b.refuse(CARRYLESS_MUL),
+        _ => b.malformed("this operation on two integers"),
+    }
+}
+
+/// Divides X0 by X1, which isn't zero. Only `MIN / -1` overflows, and it gives `MAX`.
+fn emit_saturating_sdiv(b: &mut CodeBuf, ity: IntTy) {
+    if int_bits(ity) < 64 {
+        // The quotient is exact in 64 bits.
+        b.emit(sdiv(X0, X0, X1));
+        b.load_imm(X9, signed_max(ity));
+        b.emit(cmp_reg(X0, X9));
+        b.emit(csel(X0, X9, X0, Cond::Gt));
+    } else {
+        // `sdiv` wraps to MIN, the only negative quotient of two negative numbers. One less is MAX.
+        b.emit(sdiv(X9, X0, X1));
+        b.emit(and_reg(X10, X0, X1));
+        b.emit(and_reg(X10, X10, X9));
+        b.emit(lsr_imm(X10, X10, 63));
+        b.emit(sub_reg(X0, X9, X10));
+    }
+}
+
+/// Leaves the remainder of the float in X0 by the one in X1 in X0, like C's `fmod`. It is the code
+/// of `float_remainder` in `codegen/baseline`, and calls nothing, so it needs no library.
+///
+/// Every step of the long division is exact. It doubles the divisor, undoes a doubling, or
+/// subtracts two numbers within a factor of two of each other. Without their signs, floats are
+/// ordered as their bits are. X1 is the divisor, X2 what is left, X3 the divisor's multiple, X4
+/// the dividend's sign and X9 a constant.
+fn emit_float_remainder(b: &mut CodeBuf, d: bool) {
+    let (sign, infinity, canonical_nan, half) = if d {
+        (0x8000_0000_0000_0000u64, 0x7FF0_0000_0000_0000u64, 0x7FF8_0000_0000_0000u64, 0x3FE0_0000_0000_0000u64)
+    } else {
+        (0x8000_0000u64, 0x7F80_0000u64, 0x7FC0_0000u64, 0x3F00_0000u64)
+    };
+    let double = b.new_label();
+    let subtract = b.new_label();
+    let halve = b.new_label();
+    let done = b.new_label();
+
+    // Clear both signs, and keep the dividend's.
+    b.load_imm(X9, sign);
+    b.emit(and_reg(X4, X0, X9));
+    b.load_imm(X9, sign.wrapping_sub(1));
+    b.emit(and_reg(X0, X0, X9));
+    b.emit(and_reg(X1, X1, X9));
+
+    // There is no remainder of an infinity or a NaN, or by a zero or a NaN.
+    b.load_imm(X2, canonical_nan);
+    b.load_imm(X9, infinity);
+    b.emit(cmp_reg(X0, X9));
+    b.b_cond(Cond::Hs, done);
+    b.emit(cmp_reg(X1, X9));
+    b.b_cond(Cond::Hi, done);
+    b.cbz(X1, done);
+
+    b.emit(mov_reg(X2, X0));
+    b.emit(mov_reg(X0, X1));
+    b.bind(double);
+    b.emit(mov_reg(X3, X0));
+    b.emit(fmov_from_gpr(d, 0, X0));
+    b.emit(fadd(d, 0, 0, 0));
+    b.emit(fmov_to_gpr(d, X0, 0));
+    b.emit(cmp_reg(X0, X2));
+    b.b_cond(Cond::Ls, double);
+
+    b.load_imm(X9, half);
+    b.b(subtract);
+    b.bind(halve);
+    b.emit(cmp_reg(X3, X1));
+    b.b_cond(Cond::Eq, done);
+    b.emit(fmov_from_gpr(d, 0, X3));
+    b.emit(fmov_from_gpr(d, 1, X9));
+    b.emit(fmul(d, 0, 0, 1));
+    b.emit(fmov_to_gpr(d, X3, 0));
+    b.bind(subtract);
+    b.emit(cmp_reg(X2, X3));
+    b.b_cond(Cond::Lo, halve);
+    b.emit(fmov_from_gpr(d, 0, X2));
+    b.emit(fmov_from_gpr(d, 1, X3));
+    b.emit(fsub(d, 0, 0, 1));
+    b.emit(fmov_to_gpr(d, X2, 0));
+    b.b(halve);
+
+    b.bind(done);
+    b.emit(orr_reg(X0, X2, X4));
+}
+
+/// Uses FP scratch V0 and V1 for operands in X0 and X1, returning bits or a comparison result in X0.
+fn emit_binary_float(b: &mut CodeBuf, op: BinaryOp, fmt: Format) {
+    let d = matches!(fmt, Format::Binary64);
+    if matches!(op, BinaryOp::Rem(_)) {
+        emit_float_remainder(b, d);
+        return;
+    }
+    if matches!(op, BinaryOp::CopySign) {
+        if d {
+            b.load_imm(X9, 0x7FFF_FFFF_FFFF_FFFF);
+            b.load_imm(X10, 0x8000_0000_0000_0000);
+        } else {
+            b.load_imm(X9, 0x7FFF_FFFF);
+            b.load_imm(X10, 0x8000_0000);
+        }
+        b.emit(and_reg(X0, X0, X9));
+        b.emit(and_reg(X1, X1, X10));
+        b.emit(orr_reg(X0, X0, X1));
+        return;
+    }
+
+    b.emit(fmov_from_gpr(d, 0, X0));
+    b.emit(fmov_from_gpr(d, 1, X1));
+    match op {
+        BinaryOp::Add(_) => {
+            b.emit(fadd(d, 0, 0, 1));
+            b.emit(fmov_to_gpr(d, X0, 0));
+        }
+        BinaryOp::Sub(_) => {
+            b.emit(fsub(d, 0, 0, 1));
+            b.emit(fmov_to_gpr(d, X0, 0));
+        }
+        BinaryOp::Mul(_) => {
+            b.emit(fmul(d, 0, 0, 1));
+            b.emit(fmov_to_gpr(d, X0, 0));
+        }
+        BinaryOp::Div(_) => {
+            b.emit(fdiv(d, 0, 0, 1));
+            b.emit(fmov_to_gpr(d, X0, 0));
+        }
+        BinaryOp::Min(_) => {
+            // `y` if `x` is a NaN or `y < x`, else `x`. `fminnm` differs on two zeros and on a signaling NaN.
+            // The test for a NaN comes first: `keep_doubles` may drop the moves to D0 and D1 if `fcmp D0, D1`
+            // follows them at once, and then D0 can't be read again.
+            b.emit(fcmp(d, 0, 0));
+            b.emit(csel(X0, X1, X0, Cond::Vs));
+            b.emit(fcmp(d, 0, 1));
+            b.emit(csel(X0, X1, X0, Cond::Gt));
+        }
+        BinaryOp::Max(_) => {
+            // `y` if `x` is a NaN or `x < y`, else `x`, in the same order as `Min`.
+            b.emit(fcmp(d, 0, 0));
+            b.emit(csel(X0, X1, X0, Cond::Vs));
+            b.emit(fcmp(d, 0, 1));
+            b.emit(csel(X0, X1, X0, Cond::Mi));
+        }
+        BinaryOp::Minimum(_) => {
+            b.emit(fmin(d, 0, 0, 1));
+            b.emit(fmov_to_gpr(d, X0, 0));
+        }
+        BinaryOp::Maximum(_) => {
+            b.emit(fmax(d, 0, 0, 1));
+            b.emit(fmov_to_gpr(d, X0, 0));
+        }
+        BinaryOp::Eq => {
+            b.emit(fcmp(d, 0, 1));
+            b.emit(cset(X0, Cond::Eq));
+        }
+        BinaryOp::Ne => {
+            b.emit(fcmp(d, 0, 1));
+            b.emit(cset(X0, Cond::Ne));
+        }
+        BinaryOp::Lt => {
+            b.emit(fcmp(d, 0, 1));
+            b.emit(cset(X0, Cond::Mi));
+        }
+        BinaryOp::Le => {
+            b.emit(fcmp(d, 0, 1));
+            b.emit(cset(X0, Cond::Ls));
+        }
+        BinaryOp::Gt => {
+            b.emit(fcmp(d, 0, 1));
+            b.emit(cset(X0, Cond::Gt));
+        }
+        BinaryOp::Ge => {
+            b.emit(fcmp(d, 0, 1));
+            b.emit(cset(X0, Cond::Ge));
+        }
+        _ => b.malformed("this operation on two floats"),
+    }
+}
+
+// ---- 128-bit Integer Ops
+// Convention: operand A in (X0=lo, X1=hi), operand B in (X2=lo, X3=hi); result in (X0=lo, X1=hi).
+
+/// Operates on low and high limbs in X0 and X1, using X2, X3, X9, and V0 on selected paths.
+pub fn emit_unary_128(b: &mut CodeBuf, op: UnaryOp, signed: bool) {
+    match op {
+        UnaryOp::Neg => {
+            b.emit(subs_reg(X0, XZR, X0));
+            b.emit(sbc_reg(X1, XZR, X1));
+        }
+        UnaryOp::Not => {
+            b.emit(mvn_reg(X0, X0));
+            b.emit(mvn_reg(X1, X1));
+        }
+        UnaryOp::Abs(mode) => {
+            if signed {
+                let pos_l = b.new_label();
+                b.emit(cmp_imm(X1, 0));
+                b.b_cond(Cond::Ge, pos_l);
+                if matches!(mode, Mode::Saturating) {
+                    let not_min = b.new_label();
+                    b.cbnz(X0, not_min);
+                    b.load_imm(X9, 0x8000_0000_0000_0000);
+                    b.emit(cmp_reg(X1, X9));
+                    b.b_cond(Cond::Ne, not_min);
+                    b.load_imm(X0, u64::MAX);
+                    b.load_imm(X1, 0x7FFF_FFFF_FFFF_FFFF);
+                    b.b(pos_l);
+                    b.bind(not_min);
+                }
+                b.emit(subs_reg(X0, XZR, X0));
+                b.emit(sbc_reg(X1, XZR, X1));
+                b.bind(pos_l);
+            }
+        }
+        UnaryOp::LeadingZeros => {
+            let hi_nz = b.new_label();
+            let done = b.new_label();
+            b.cbnz(X1, hi_nz);
+            b.emit(clz(X0, X0));
+            b.emit(add_imm(X0, X0, 64));
+            b.emit(movz(X1, 0, 0));
+            b.b(done);
+            b.bind(hi_nz);
+            b.emit(clz(X0, X1));
+            b.emit(movz(X1, 0, 0));
+            b.bind(done);
+        }
+        UnaryOp::TrailingZeros => {
+            let lo_nz = b.new_label();
+            let done = b.new_label();
+            b.cbnz(X0, lo_nz);
+            b.emit(rbit(X0, X1));
+            b.emit(clz(X0, X0));
+            b.emit(add_imm(X0, X0, 64));
+            b.emit(movz(X1, 0, 0));
+            b.b(done);
+            b.bind(lo_nz);
+            b.emit(rbit(X0, X0));
+            b.emit(clz(X0, X0));
+            b.emit(movz(X1, 0, 0));
+            b.bind(done);
+        }
+        UnaryOp::CountOnes => {
+            b.emit(fmov_from_gpr(true, 0, X0));
+            b.emit(cnt_8b(0, 0));
+            b.emit(addv_8b(0, 0));
+            b.emit(umov_b0(X2, 0));
+            b.emit(fmov_from_gpr(true, 0, X1));
+            b.emit(cnt_8b(0, 0));
+            b.emit(addv_8b(0, 0));
+            b.emit(umov_b0(X3, 0));
+            b.emit(add_reg(X0, X2, X3));
+            b.emit(movz(X1, 0, 0));
+        }
+        UnaryOp::SwapBytes => {
+            b.emit(rev64(X2, X0));
+            b.emit(rev64(X0, X1));
+            b.emit(mov_reg(X1, X2));
+        }
+        UnaryOp::ReverseBits => {
+            b.emit(rbit(X2, X0));
+            b.emit(rbit(X0, X1));
+            b.emit(mov_reg(X1, X2));
+        }
+        _ => b.malformed("this operation on a 128-bit integer"),
+    }
+}
+
+/// Unsigned 128-bit restoring division: (X0, X1) / (X2, X3) -> quot (X4, X5), rem (X6, X7).
+fn emit_udiv128(b: &mut CodeBuf) {
+    let nz = b.new_label();
+    let loop_l = b.new_label();
+    let no_sub = b.new_label();
+    let do_sub = b.new_label();
+
+    // Trap if divisor == 0
+    b.emit(orr_reg(X9, X2, X3));
+    b.cbnz(X9, nz);
+    b.jump_item(rt_key(RT_PANIC));
+    b.bind(nz);
+
+    b.emit(movz(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.emit(movz(X6, 0, 0));
+    b.emit(movz(X7, 0, 0));
+    b.emit(movz(X12, 128, 0));
+
+    b.bind(loop_l);
+    // Shift rem=(X6,X7) left by 1, bringing in top bit of dividend (X1 >> 63)
+    b.emit(lsr_imm(X9, X1, 63));
+    b.emit(lsr_imm(X10, X6, 63));
+    b.emit(lsl_imm(X7, X7, 1));
+    b.emit(orr_reg(X7, X7, X10));
+    b.emit(lsl_imm(X6, X6, 1));
+    b.emit(orr_reg(X6, X6, X9));
+
+    // Shift dividend (X0, X1) left by 1
+    b.emit(lsr_imm(X9, X0, 63));
+    b.emit(lsl_imm(X1, X1, 1));
+    b.emit(orr_reg(X1, X1, X9));
+    b.emit(lsl_imm(X0, X0, 1));
+
+    // Shift quotient (X4, X5) left by 1
+    b.emit(lsr_imm(X9, X4, 63));
+    b.emit(lsl_imm(X5, X5, 1));
+    b.emit(orr_reg(X5, X5, X9));
+    b.emit(lsl_imm(X4, X4, 1));
+
+    // If rem >= div: rem -= div; quot |= 1
+    b.emit(cmp_reg(X7, X3));
+    b.b_cond(Cond::Lo, no_sub);
+    b.b_cond(Cond::Hi, do_sub);
+    b.emit(cmp_reg(X6, X2));
+    b.b_cond(Cond::Lo, no_sub);
+
+    b.bind(do_sub);
+    b.emit(subs_reg(X6, X6, X2));
+    b.emit(sbc_reg(X7, X7, X3));
+    b.emit(add_imm(X4, X4, 1));
+
+    b.bind(no_sub);
+    b.emit(sub_imm(X12, X12, 1));
+    b.cbnz(X12, loop_l);
+}
+
+/// Exact 128x128 -> 256-bit multiplication:
+/// Inputs: A = (X0, X1), B = (X2, X3) (preserved).
+/// Output: 256-bit product in (X4, X5, X6, X7) from least to most significant 64-bit limb.
+/// Clobbers X9..X12.
+pub fn emit_mul_256(b: &mut CodeBuf, signed: bool) {
+    // Unsigned partial products:
+    // (X4, X5, X6, X7) starts as (p00_lo, p00_hi, p01_hi, p11_hi)
+    b.emit(mul(X4, X0, X2));
+    b.emit(umulh(X5, X0, X2));
+    b.emit(mul(X9, X0, X3));
+    b.emit(umulh(X6, X0, X3));
+    b.emit(mul(X10, X1, X2));
+    b.emit(umulh(X11, X1, X2));
+    b.emit(mul(X12, X1, X3));
+    b.emit(umulh(X7, X1, X3));
+
+    // Accumulate cross terms with full carry chain into (X5, X6, X7)
+    b.emit(adds_reg(X5, X5, X9));
+    b.emit(adcs_reg(X6, X6, X11));
+    b.emit(adc_reg(X7, X7, XZR));
+    b.emit(adds_reg(X5, X5, X10));
+    b.emit(adcs_reg(X6, X6, X12));
+    b.emit(adc_reg(X7, X7, XZR));
+
+    if signed {
+        // S = U - (a < 0 ? B : 0) * 2^128 - (b < 0 ? A : 0) * 2^128
+        b.emit(asr_imm(X9, X1, 63));
+        b.emit(and_reg(X10, X2, X9));
+        b.emit(and_reg(X11, X3, X9));
+        b.emit(subs_reg(X6, X6, X10));
+        b.emit(sbc_reg(X7, X7, X11));
+
+        b.emit(asr_imm(X9, X3, 63));
+        b.emit(and_reg(X10, X0, X9));
+        b.emit(and_reg(X11, X1, X9));
+        b.emit(subs_reg(X6, X6, X10));
+        b.emit(sbc_reg(X7, X7, X11));
+    }
+}
+
+/// Takes low/high pairs in X0:X1 and X2:X3, or a shift count in X2, and returns a pair in X0:X1 or a comparison in X0.
+pub fn emit_binary_128(b: &mut CodeBuf, op: BinaryOp, signed: bool) {
+    match op {
+        BinaryOp::Add(Mode::Saturating) => {
+            let ok = b.new_label();
+            b.emit(adds_reg(X4, X0, X2));
+            b.emit(adcs_reg(X5, X1, X3));
+            if signed {
+                b.b_cond(Cond::Vc, ok);
+                b.emit(cmp_imm(X3, 0));
+                b.load_imm(X9, u64::MAX);
+                b.load_imm(X10, 0);
+                b.emit(csel(X4, X9, X10, Cond::Ge));
+                b.load_imm(X9, 0x7FFF_FFFF_FFFF_FFFF);
+                b.load_imm(X10, 0x8000_0000_0000_0000);
+                b.emit(csel(X5, X9, X10, Cond::Ge));
+            } else {
+                b.b_cond(Cond::Lo, ok);
+                b.load_imm(X4, u64::MAX);
+                b.load_imm(X5, u64::MAX);
+            }
+            b.bind(ok);
+            b.emit(mov_reg(X0, X4));
+            b.emit(mov_reg(X1, X5));
+        }
+        BinaryOp::Sub(Mode::Saturating) => {
+            let ok = b.new_label();
+            b.emit(subs_reg(X4, X0, X2));
+            b.emit(sbcs_reg(X5, X1, X3));
+            if signed {
+                b.b_cond(Cond::Vc, ok);
+                b.emit(cmp_imm(X3, 0));
+                b.load_imm(X9, 0);
+                b.load_imm(X10, u64::MAX);
+                b.emit(csel(X4, X9, X10, Cond::Ge));
+                b.load_imm(X9, 0x8000_0000_0000_0000);
+                b.load_imm(X10, 0x7FFF_FFFF_FFFF_FFFF);
+                b.emit(csel(X5, X9, X10, Cond::Ge));
+            } else {
+                b.b_cond(Cond::Hs, ok);
+                b.emit(movz(X4, 0, 0));
+                b.emit(movz(X5, 0, 0));
+            }
+            b.bind(ok);
+            b.emit(mov_reg(X0, X4));
+            b.emit(mov_reg(X1, X5));
+        }
+        BinaryOp::Mul(Mode::Saturating) => {
+            emit_mul_256(b, signed);
+            let ok = b.new_label();
+            if signed {
+                b.emit(asr_imm(X9, X5, 63));
+                b.emit(eor_reg(X10, X6, X9));
+                b.emit(eor_reg(X11, X7, X9));
+                b.emit(orr_reg(X10, X10, X11));
+                b.cbz(X10, ok);
+                b.emit(eor_reg(X9, X1, X3));
+                b.emit(cmp_imm(X9, 0));
+                b.load_imm(X9, u64::MAX);
+                b.load_imm(X10, 0);
+                b.emit(csel(X4, X9, X10, Cond::Ge));
+                b.load_imm(X9, 0x7FFF_FFFF_FFFF_FFFF);
+                b.load_imm(X10, 0x8000_0000_0000_0000);
+                b.emit(csel(X5, X9, X10, Cond::Ge));
+            } else {
+                b.emit(orr_reg(X9, X6, X7));
+                b.cbz(X9, ok);
+                b.load_imm(X4, u64::MAX);
+                b.load_imm(X5, u64::MAX);
+            }
+            b.bind(ok);
+            b.emit(mov_reg(X0, X4));
+            b.emit(mov_reg(X1, X5));
+        }
+        BinaryOp::Add(_) => {
+            b.emit(adds_reg(X0, X0, X2));
+            b.emit(adc_reg(X1, X1, X3));
+        }
+        BinaryOp::Sub(_) => {
+            b.emit(subs_reg(X0, X0, X2));
+            b.emit(sbc_reg(X1, X1, X3));
+        }
+        BinaryOp::Mul(_) => {
+            b.emit(umulh(X9, X0, X2));
+            b.emit(mul(X10, X0, X3));
+            b.emit(mul(X11, X1, X2));
+            b.emit(mul(X0, X0, X2));
+            b.emit(add_reg(X1, X9, X10));
+            b.emit(add_reg(X1, X1, X11));
+        }
+        BinaryOp::Div(_) | BinaryOp::Rem(_) => {
+            let is_rem = matches!(op, BinaryOp::Rem(_));
+            if !signed {
+                emit_udiv128(b);
+                if is_rem {
+                    b.emit(mov_reg(X0, X6));
+                    b.emit(mov_reg(X1, X7));
+                } else {
+                    b.emit(mov_reg(X0, X4));
+                    b.emit(mov_reg(X1, X5));
+                }
+            } else {
+                // Save signs in X13 (bit 0 = dividend neg, bit 1 = quot neg)
+                b.emit(lsr_imm(X13, X1, 63));
+                b.emit(lsr_imm(X14, X3, 63));
+                b.emit(eor_reg(X14, X13, X14));
+                b.emit(lsl_imm(X14, X14, 1));
+                b.emit(orr_reg(X13, X13, X14));
+
+                let a_pos = b.new_label();
+                b.emit(cmp_imm(X1, 0));
+                b.b_cond(Cond::Ge, a_pos);
+                b.emit(subs_reg(X0, XZR, X0));
+                b.emit(sbc_reg(X1, XZR, X1));
+                b.bind(a_pos);
+
+                let b_pos = b.new_label();
+                b.emit(cmp_imm(X3, 0));
+                b.b_cond(Cond::Ge, b_pos);
+                b.emit(subs_reg(X2, XZR, X2));
+                b.emit(sbc_reg(X3, XZR, X3));
+                b.bind(b_pos);
+
+                emit_udiv128(b);
+                if is_rem {
+                    b.emit(mov_reg(X0, X6));
+                    b.emit(mov_reg(X1, X7));
+                    let done = b.new_label();
+                    b.emit(movz(X9, 1, 0));
+                    b.emit(and_reg(X9, X13, X9));
+                    b.cbz(X9, done);
+                    b.emit(subs_reg(X0, XZR, X0));
+                    b.emit(sbc_reg(X1, XZR, X1));
+                    b.bind(done);
+                } else {
+                    b.emit(mov_reg(X0, X4));
+                    b.emit(mov_reg(X1, X5));
+                    let done = b.new_label();
+                    let not_negative = b.new_label();
+                    b.emit(movz(X9, 2, 0));
+                    b.emit(and_reg(X9, X13, X9));
+                    b.cbz(X9, not_negative);
+                    b.emit(subs_reg(X0, XZR, X0));
+                    b.emit(sbc_reg(X1, XZR, X1));
+                    if matches!(op, BinaryOp::Div(Mode::Saturating)) {
+                        // `MIN / -1` is 2^127, one more than MAX.
+                        b.b(done);
+                        b.bind(not_negative);
+                        b.emit(cmp_imm(X1, 0));
+                        b.b_cond(Cond::Ge, done);
+                        b.load_imm(X0, u64::MAX);
+                        b.load_imm(X1, 0x7FFF_FFFF_FFFF_FFFF);
+                    } else {
+                        b.bind(not_negative);
+                    }
+                    b.bind(done);
+                }
+            }
+        }
+        BinaryOp::BitAnd => {
+            b.emit(and_reg(X0, X0, X2));
+            b.emit(and_reg(X1, X1, X3));
+        }
+        BinaryOp::BitOr => {
+            b.emit(orr_reg(X0, X0, X2));
+            b.emit(orr_reg(X1, X1, X3));
+        }
+        BinaryOp::BitXor => {
+            b.emit(eor_reg(X0, X0, X2));
+            b.emit(eor_reg(X1, X1, X3));
+        }
+        BinaryOp::BitNand => {
+            b.emit(and_reg(X0, X0, X2));
+            b.emit(mvn_reg(X0, X0));
+            b.emit(and_reg(X1, X1, X3));
+            b.emit(mvn_reg(X1, X1));
+        }
+        BinaryOp::RotateLeft => {
+            // Shift amount in X2 (mod 128); result = (a << s) | (a >> (128 - s))
+            let ge64 = b.new_label();
+            let done = b.new_label();
+            b.load_imm(X9, 127);
+            b.emit(and_reg(X2, X2, X9));
+            b.cbz(X2, done);
+            b.emit(cmp_imm(X2, 64));
+            b.b_cond(Cond::Hs, ge64);
+            // 1..63: new_lo = (lo << s) | (hi >> (64-s)), new_hi = (hi << s) | (lo >> (64-s))
+            b.emit(movz(X9, 64, 0));
+            b.emit(sub_reg(X9, X9, X2));
+            b.emit(lslv(X4, X0, X2));
+            b.emit(lsrv(X5, X1, X9));
+            b.emit(orr_reg(X4, X4, X5));
+            b.emit(lslv(X5, X1, X2));
+            b.emit(lsrv(X6, X0, X9));
+            b.emit(orr_reg(X1, X5, X6));
+            b.emit(mov_reg(X0, X4));
+            b.b(done);
+            b.bind(ge64);
+            // Swap halves first, then rotate left by (s - 64)
+            b.emit(mov_reg(X4, X0));
+            b.emit(mov_reg(X0, X1));
+            b.emit(mov_reg(X1, X4));
+            b.emit(sub_imm(X2, X2, 64));
+            b.cbz(X2, done);
+            b.emit(movz(X9, 64, 0));
+            b.emit(sub_reg(X9, X9, X2));
+            b.emit(lslv(X4, X0, X2));
+            b.emit(lsrv(X5, X1, X9));
+            b.emit(orr_reg(X4, X4, X5));
+            b.emit(lslv(X5, X1, X2));
+            b.emit(lsrv(X6, X0, X9));
+            b.emit(orr_reg(X1, X5, X6));
+            b.emit(mov_reg(X0, X4));
+            b.bind(done);
+        }
+        BinaryOp::RotateRight => {
+            // Rotate right by s == rotate left by (128 - (s & 127)) & 127
+            let done = b.new_label();
+            let ge64 = b.new_label();
+            b.load_imm(X9, 127);
+            b.emit(and_reg(X2, X2, X9));
+            b.cbz(X2, done);
+            b.emit(movz(X9, 128, 0));
+            b.emit(sub_reg(X2, X9, X2));
+            b.emit(cmp_imm(X2, 64));
+            b.b_cond(Cond::Hs, ge64);
+            b.emit(movz(X9, 64, 0));
+            b.emit(sub_reg(X9, X9, X2));
+            b.emit(lslv(X4, X0, X2));
+            b.emit(lsrv(X5, X1, X9));
+            b.emit(orr_reg(X4, X4, X5));
+            b.emit(lslv(X5, X1, X2));
+            b.emit(lsrv(X6, X0, X9));
+            b.emit(orr_reg(X1, X5, X6));
+            b.emit(mov_reg(X0, X4));
+            b.b(done);
+            b.bind(ge64);
+            b.emit(mov_reg(X4, X0));
+            b.emit(mov_reg(X0, X1));
+            b.emit(mov_reg(X1, X4));
+            b.emit(sub_imm(X2, X2, 64));
+            b.cbz(X2, done);
+            b.emit(movz(X9, 64, 0));
+            b.emit(sub_reg(X9, X9, X2));
+            b.emit(lslv(X4, X0, X2));
+            b.emit(lsrv(X5, X1, X9));
+            b.emit(orr_reg(X4, X4, X5));
+            b.emit(lslv(X5, X1, X2));
+            b.emit(lsrv(X6, X0, X9));
+            b.emit(orr_reg(X1, X5, X6));
+            b.emit(mov_reg(X0, X4));
+            b.bind(done);
+        }
+        BinaryOp::Shl(_) => {
+            // Shift amount in X2 (masked mod 128)
+            let ge64 = b.new_label();
+            let done = b.new_label();
+            b.load_imm(X9, 127);
+            b.emit(and_reg(X2, X2, X9));
+            b.cbz(X2, done);
+            b.emit(cmp_imm(X2, 64));
+            b.b_cond(Cond::Hs, ge64);
+            b.emit(movz(X9, 64, 0));
+            b.emit(sub_reg(X9, X9, X2));
+            b.emit(lsrv(X10, X0, X9));
+            b.emit(lslv(X1, X1, X2));
+            b.emit(orr_reg(X1, X1, X10));
+            b.emit(lslv(X0, X0, X2));
+            b.b(done);
+            b.bind(ge64);
+            b.emit(sub_imm(X2, X2, 64));
+            b.emit(lslv(X1, X0, X2));
+            b.emit(movz(X0, 0, 0));
+            b.bind(done);
+        }
+        BinaryOp::Shr(_) => {
+            let ge64 = b.new_label();
+            let done = b.new_label();
+            b.load_imm(X9, 127);
+            b.emit(and_reg(X2, X2, X9));
+            b.cbz(X2, done);
+            b.emit(cmp_imm(X2, 64));
+            b.b_cond(Cond::Hs, ge64);
+            b.emit(movz(X9, 64, 0));
+            b.emit(sub_reg(X9, X9, X2));
+            b.emit(lslv(X10, X1, X9));
+            b.emit(lsrv(X0, X0, X2));
+            b.emit(orr_reg(X0, X0, X10));
+            if signed {
+                b.emit(asrv(X1, X1, X2));
+            } else {
+                b.emit(lsrv(X1, X1, X2));
+            }
+            b.b(done);
+            b.bind(ge64);
+            b.emit(sub_imm(X2, X2, 64));
+            if signed {
+                b.emit(asrv(X0, X1, X2));
+                b.emit(asr_imm(X1, X1, 63));
+            } else {
+                b.emit(lsrv(X0, X1, X2));
+                b.emit(movz(X1, 0, 0));
+            }
+            b.bind(done);
+        }
+        BinaryOp::Eq => {
+            b.emit(eor_reg(X9, X0, X2));
+            b.emit(eor_reg(X10, X1, X3));
+            b.emit(orr_reg(X9, X9, X10));
+            b.emit(cmp_imm(X9, 0));
+            b.emit(cset(X0, Cond::Eq));
+        }
+        BinaryOp::Ne => {
+            b.emit(eor_reg(X9, X0, X2));
+            b.emit(eor_reg(X10, X1, X3));
+            b.emit(orr_reg(X9, X9, X10));
+            b.emit(cmp_imm(X9, 0));
+            b.emit(cset(X0, Cond::Ne));
+        }
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            let hi_eq = b.new_label();
+            let done = b.new_label();
+            b.emit(cmp_reg(X1, X3));
+            b.b_cond(Cond::Eq, hi_eq);
+            let hi_c = match (op, signed) {
+                (BinaryOp::Lt | BinaryOp::Le, true) => Cond::Lt,
+                (BinaryOp::Lt | BinaryOp::Le, false) => Cond::Lo,
+                (_, true) => Cond::Gt,
+                (_, false) => Cond::Hi,
+            };
+            b.emit(cset(X0, hi_c));
+            b.b(done);
+            b.bind(hi_eq);
+            b.emit(cmp_reg(X0, X2));
+            let lo_c = match op {
+                BinaryOp::Lt => Cond::Lo,
+                BinaryOp::Le => Cond::Ls,
+                BinaryOp::Gt => Cond::Hi,
+                _ => Cond::Hs,
+            };
+            b.emit(cset(X0, lo_c));
+            b.bind(done);
+        }
+        BinaryOp::Min(_) | BinaryOp::Minimum(_) | BinaryOp::Max(_) | BinaryOp::Maximum(_) => {
+            let take_b = b.new_label();
+            let hi_eq = b.new_label();
+            let done = b.new_label();
+            let is_min = matches!(op, BinaryOp::Min(_) | BinaryOp::Minimum(_));
+            b.emit(cmp_reg(X1, X3));
+            b.b_cond(Cond::Eq, hi_eq);
+            let hi_a_wins = match (is_min, signed) {
+                (true, true) => Cond::Lt,
+                (true, false) => Cond::Lo,
+                (false, true) => Cond::Gt,
+                (false, false) => Cond::Hi,
+            };
+            b.b_cond(hi_a_wins, done);
+            b.b(take_b);
+            b.bind(hi_eq);
+            b.emit(cmp_reg(X0, X2));
+            b.b_cond(if is_min { Cond::Ls } else { Cond::Hs }, done);
+            b.bind(take_b);
+            b.emit(mov_reg(X0, X2));
+            b.emit(mov_reg(X1, X3));
+            b.bind(done);
+        }
+        BinaryOp::ThreeWay => {
+            let hi_eq = b.new_label();
+            let done = b.new_label();
+            b.emit(cmp_reg(X1, X3));
+            b.b_cond(Cond::Eq, hi_eq);
+            b.emit(cset(X4, if signed { Cond::Gt } else { Cond::Hi }));
+            b.emit(cset(X5, if signed { Cond::Lt } else { Cond::Lo }));
+            b.emit(sub_reg(X0, X4, X5));
+            b.emit(uxt(Width::B8, X0, X0));
+            b.b(done);
+            b.bind(hi_eq);
+            b.emit(cmp_reg(X0, X2));
+            b.emit(cset(X4, Cond::Hi));
+            b.emit(cset(X5, Cond::Lo));
+            b.emit(sub_reg(X0, X4, X5));
+            b.emit(uxt(Width::B8, X0, X0));
+            b.bind(done);
+        }
+        BinaryOp::BitDeposit | BinaryOp::BitExtract => b.refuse(PICKED_BITS),
+        BinaryOp::CarrylessMul => b.refuse(CARRYLESS_MUL),
+        _ => b.malformed("this operation on two 128-bit integers"),
+    }
+}
+
+// ---- Wide Ops (`OverflowingAdd`, `OverflowingSub`, `OverflowingMul`, `WideningMul`, `WideningCarrylessMul`)
+// Scalar inputs: X0=a, X1=b, X3=carry/borrow (or addend c, 0 if unused), X4=addend d (0 if unused).
+// Outputs: primary in X0, secondary (bool or hi) in X2.
+
+/// Reads X0 and X1 plus carry or addends in X3 and X4 when used, returning the primary result in X0 and the second in X2.
+pub fn emit_wide_scalar(b: &mut CodeBuf, op: WideOp, ity: IntTy) {
+    let bits = int_bits(ity);
+    let signed = is_int_signed(ity);
+    match op {
+        WideOp::OverflowingAdd => {
+            if bits == 64 {
+                if signed {
+                    b.emit(asr_imm(X9, X0, 63));
+                    b.emit(asr_imm(X10, X1, 63));
+                    b.emit(adds_reg(X0, X0, X1));
+                    b.emit(adc_reg(X9, X9, X10));
+                    b.emit(adds_reg(X0, X0, X3));
+                    b.emit(adc_reg(X9, X9, XZR));
+                    b.emit(asr_imm(X10, X0, 63));
+                    b.emit(cmp_reg(X9, X10));
+                    b.emit(cset(X2, Cond::Ne));
+                } else {
+                    b.emit(adds_reg(X9, X0, X1));
+                    b.emit(cset(X2, Cond::Hs));
+                    b.emit(adds_reg(X0, X9, X3));
+                    b.emit(cset(X10, Cond::Hs));
+                    b.emit(orr_reg(X2, X2, X10));
+                }
+            } else {
+                extend_int(b, X0, X0, ity);
+                extend_int(b, X1, X1, ity);
+                b.emit(add_reg(X9, X0, X1));
+                b.emit(add_reg(X9, X9, X3));
+                extend_int(b, X10, X9, ity);
+                b.emit(cmp_reg(X9, X10));
+                b.emit(cset(X2, Cond::Ne));
+                mask_int(b, X0, X9, ity);
+            }
+        }
+        WideOp::OverflowingSub => {
+            if bits == 64 {
+                if signed {
+                    b.emit(asr_imm(X9, X0, 63));
+                    b.emit(asr_imm(X10, X1, 63));
+                    b.emit(subs_reg(X0, X0, X1));
+                    b.emit(sbc_reg(X9, X9, X10));
+                    b.emit(subs_reg(X0, X0, X3));
+                    b.emit(sbc_reg(X9, X9, XZR));
+                    b.emit(asr_imm(X10, X0, 63));
+                    b.emit(cmp_reg(X9, X10));
+                    b.emit(cset(X2, Cond::Ne));
+                } else {
+                    b.emit(subs_reg(X9, X0, X1));
+                    b.emit(cset(X2, Cond::Lo));
+                    b.emit(subs_reg(X0, X9, X3));
+                    b.emit(cset(X10, Cond::Lo));
+                    b.emit(orr_reg(X2, X2, X10));
+                }
+            } else {
+                extend_int(b, X0, X0, ity);
+                extend_int(b, X1, X1, ity);
+                b.emit(sub_reg(X9, X0, X1));
+                b.emit(sub_reg(X9, X9, X3));
+                extend_int(b, X10, X9, ity);
+                b.emit(cmp_reg(X9, X10));
+                b.emit(cset(X2, Cond::Ne));
+                mask_int(b, X0, X9, ity);
+            }
+        }
+        WideOp::OverflowingMul => {
+            if bits == 64 {
+                b.emit(mul(X9, X0, X1));
+                if signed {
+                    b.emit(smulh(X10, X0, X1));
+                    b.emit(asr_imm(X11, X9, 63));
+                    b.emit(cmp_reg(X10, X11));
+                    b.emit(cset(X2, Cond::Ne));
+                } else {
+                    b.emit(umulh(X10, X0, X1));
+                    b.emit(cmp_imm(X10, 0));
+                    b.emit(cset(X2, Cond::Ne));
+                }
+                b.emit(mov_reg(X0, X9));
+            } else {
+                extend_int(b, X0, X0, ity);
+                extend_int(b, X1, X1, ity);
+                b.emit(mul(X9, X0, X1));
+                extend_int(b, X10, X9, ity);
+                b.emit(cmp_reg(X9, X10));
+                b.emit(cset(X2, Cond::Ne));
+                mask_int(b, X0, X9, ity);
+            }
+        }
+        WideOp::WideningMul => {
+            if bits == 64 {
+                b.emit(mul(X9, X0, X1));
+                if signed {
+                    b.emit(smulh(X2, X0, X1));
+                    b.emit(asr_imm(X10, X3, 63));
+                    b.emit(adds_reg(X9, X9, X3));
+                    b.emit(adc_reg(X2, X2, X10));
+                    b.emit(asr_imm(X10, X4, 63));
+                    b.emit(adds_reg(X9, X9, X4));
+                    b.emit(adc_reg(X2, X2, X10));
+                } else {
+                    b.emit(umulh(X2, X0, X1));
+                    b.emit(adds_reg(X9, X9, X3));
+                    b.emit(adc_reg(X2, X2, XZR));
+                    b.emit(adds_reg(X9, X9, X4));
+                    b.emit(adc_reg(X2, X2, XZR));
+                }
+                b.emit(mov_reg(X0, X9));
+            } else {
+                extend_int(b, X0, X0, ity);
+                extend_int(b, X1, X1, ity);
+                extend_int(b, X3, X3, ity);
+                extend_int(b, X4, X4, ity);
+                b.emit(mul(X9, X0, X1));
+                b.emit(add_reg(X9, X9, X3));
+                b.emit(add_reg(X9, X9, X4));
+                b.emit(lsr_imm(X2, X9, bits));
+                mask_int(b, X2, X2, ity);
+                mask_int(b, X0, X9, ity);
+            }
+        }
+        WideOp::WideningCarrylessMul => {
+            mask_int(b, X0, X0, ity);
+            mask_int(b, X1, X1, ity);
+            b.emit(movz(X9, 0, 0));  // lo
+            b.emit(movz(X2, 0, 0));  // hi
+            b.emit(movz(X10, 0, 0)); // place = 0
+            let lp = b.new_label();
+            let skip = b.new_label();
+            let done = b.new_label();
+            b.bind(lp);
+            b.emit(cmp_imm(X10, bits));
+            b.b_cond(Cond::Hs, done);
+            b.emit(lsrv(X11, X1, X10));
+            b.emit(movz(X12, 1, 0));
+            b.emit(and_reg(X11, X11, X12));
+            b.cbz(X11, skip);
+            b.emit(lslv(X11, X0, X10));
+            b.emit(eor_reg(X9, X9, X11));
+            b.cbz(X10, skip);
+            b.emit(movz(X12, bits, 0));
+            b.emit(sub_reg(X12, X12, X10));
+            b.emit(lsrv(X11, X0, X12));
+            b.emit(eor_reg(X2, X2, X11));
+            b.bind(skip);
+            b.emit(add_imm(X10, X10, 1));
+            b.b(lp);
+            b.bind(done);
+            mask_int(b, X0, X9, ity);
+            mask_int(b, X2, X2, ity);
+        }
+    }
+}
+
+// ---- Scalar Casts (input in X0, output in X0)
+
+/// Converts the bits in X0 between word-sized scalar types, using V0 or X9 when needed.
+pub fn emit_cast_scalar(b: &mut CodeBuf, from: Ty, to: Ty, saturating: bool) {
+    let from_f = match from {
+        Ty::Float(f) | Ty::MaybeNan(f) => Some(f),
+        _ => None,
+    };
+    let to_f = match to {
+        Ty::Float(f) | Ty::MaybeNan(f) => Some(f),
+        _ => None,
+    };
+
+    match (from_f, to_f) {
+        (Some(ff), Some(tf)) => {
+            match (ff, tf) {
+                (Format::Binary32, Format::Binary32) | (Format::Binary64, Format::Binary64) => {}
+                (Format::Binary32, Format::Binary64) => {
+                    b.emit(fmov_from_gpr(false, 0, X0));
+                    b.emit(fcvt_s2d(0, 0));
+                    b.emit(fmov_to_gpr(true, X0, 0));
+                }
+                (Format::Binary64, Format::Binary32) => {
+                    b.emit(fmov_from_gpr(true, 0, X0));
+                    b.emit(fcvt_d2s(0, 0));
+                    b.emit(fmov_to_gpr(false, X0, 0));
+                }
+            }
+        }
+        (Some(ff), None) => {
+            // Float -> Int (ARM64 FCVTZS / FCVTZU already saturate on NaN->0 and out-of-range!)
+            let d = matches!(ff, Format::Binary64);
+            let ity = match to {
+                Ty::Int(i) => i,
+                Ty::Usize => IntTy::U64,
+                Ty::Isize => IntTy::I64,
+                _ => IntTy::U64,
+            };
+            b.emit(fmov_from_gpr(d, 0, X0));
+            if ity.is_signed() {
+                b.emit(fcvtzs(true, d, X0, 0));
+                if saturating && int_bits(ity) < 64 {
+                    b.load_imm(X9, signed_max(ity));
+                    b.emit(cmp_reg(X0, X9));
+                    b.emit(csel(X0, X9, X0, Cond::Gt));
+                    b.load_imm(X9, signed_min(ity));
+                    b.emit(cmp_reg(X0, X9));
+                    b.emit(csel(X0, X9, X0, Cond::Lt));
+                }
+            } else {
+                b.emit(fcvtzu(true, d, X0, 0));
+                if saturating && int_bits(ity) < 64 {
+                    b.load_imm(X9, unsigned_max(ity));
+                    b.emit(cmp_reg(X0, X9));
+                    b.emit(csel(X0, X9, X0, Cond::Hi));
+                }
+            }
+            mask_int(b, X0, X0, ity);
+        }
+        (None, Some(tf)) => {
+            // Int -> Float
+            let d = matches!(tf, Format::Binary64);
+            let ity = match from {
+                Ty::Int(i) => i,
+                Ty::Usize => IntTy::U64,
+                Ty::Isize => IntTy::I64,
+                _ => IntTy::U64,
+            };
+            extend_int(b, X0, X0, ity);
+            if ity.is_signed() {
+                b.emit(scvtf(true, d, 0, X0));
+            } else {
+                b.emit(ucvtf(true, d, 0, X0));
+            }
+            b.emit(fmov_to_gpr(d, X0, 0));
+        }
+        (None, None) => {
+            // Int / Bool / Ptr -> Int / Bool / Ptr
+            let from_ity = match from {
+                Ty::Int(i) => Some(i),
+                Ty::Usize | Ty::RawPointer | Ty::NonNull => Some(IntTy::U64),
+                Ty::Isize => Some(IntTy::I64),
+                Ty::Bool => Some(IntTy::U8),
+                _ => None,
+            };
+            let to_ity = match to {
+                Ty::Int(i) => Some(i),
+                Ty::Usize | Ty::RawPointer | Ty::NonNull => Some(IntTy::U64),
+                Ty::Isize => Some(IntTy::I64),
+                Ty::Bool => Some(IntTy::U8),
+                _ => None,
+            };
+            if let (Some(fi), Some(ti)) = (from_ity, to_ity) {
+                if saturating {
+                    extend_int(b, X0, X0, fi);
+                    if fi.is_signed() && !ti.is_signed() {
+                        b.emit(cmp_imm(X0, 0));
+                        b.emit(csel(X0, XZR, X0, Cond::Lt));
+                        if int_bits(ti) < 64 {
+                            b.load_imm(X9, unsigned_max(ti));
+                            b.emit(cmp_reg(X0, X9));
+                            b.emit(csel(X0, X9, X0, Cond::Hi));
+                        }
+                    } else if !fi.is_signed() && ti.is_signed() {
+                        b.load_imm(X9, signed_max(ti));
+                        b.emit(cmp_reg(X0, X9));
+                        b.emit(csel(X0, X9, X0, Cond::Hi));
+                    } else if fi.is_signed() && ti.is_signed() {
+                        if int_bits(ti) < int_bits(fi) {
+                            b.load_imm(X9, signed_max(ti));
+                            b.emit(cmp_reg(X0, X9));
+                            b.emit(csel(X0, X9, X0, Cond::Gt));
+                            b.load_imm(X9, signed_min(ti));
+                            b.emit(cmp_reg(X0, X9));
+                            b.emit(csel(X0, X9, X0, Cond::Lt));
+                        }
+                    } else if int_bits(ti) < int_bits(fi) {
+                        b.load_imm(X9, unsigned_max(ti));
+                        b.emit(cmp_reg(X0, X9));
+                        b.emit(csel(X0, X9, X0, Cond::Hi));
+                    }
+                    mask_int(b, X0, X0, ti);
+                } else {
+                    if int_bits(ti) > int_bits(fi) {
+                        extend_int(b, X0, X0, fi);
+                    }
+                    mask_int(b, X0, X0, ti);
+                }
+            }
+        }
+    }
+}
+
+// ---- Casts to and from 128-bit integers
+//
+// Input in X0 (and X1 for a 128-bit source), result in X0 (and X1 for a 128-bit result). They use X0..X7 and
+// X9..X14, touch no memory and take no branch. A float to an integer clamps and gives 0 for a NaN, which is also
+// right where the language leaves such a cast undefined.
+
+/// Maps an integer-like cast type to the limb rules, treating bool as U8 and isize as I64.
+fn int_ty_of(ty: Ty) -> IntTy {
+    match ty {
+        Ty::Int(i) => i,
+        Ty::Isize => IntTy::I64,
+        Ty::Bool => IntTy::U8,
+        _ => IntTy::U64,
+    }
+}
+
+/// Tells the cast emitter whether the type needs an X0:X1 register pair.
+fn is_128(ty: Ty) -> bool {
+    matches!(ty, Ty::Int(IntTy::U128 | IntTy::I128))
+}
+
+/// Converts between scalar words and pairs using X0 for the low word and X1 for the high word of a 128-bit value.
+pub fn emit_cast_128(b: &mut CodeBuf, from: Ty, to: Ty, saturating: bool) {
+    let from_f = match from {
+        Ty::Float(f) | Ty::MaybeNan(f) => Some(f),
+        _ => None,
+    };
+    let to_f = match to {
+        Ty::Float(f) | Ty::MaybeNan(f) => Some(f),
+        _ => None,
+    };
+    if is_128(from) && is_128(to) {
+        // The same bits, unless the sign decides what the number is.
+        if saturating && from != to {
+            b.emit(cmp_imm(X1, 0));
+            if matches!(to, Ty::Int(IntTy::I128)) {
+                b.load_imm(X9, u64::MAX);
+                b.load_imm(X10, 0x7FFF_FFFF_FFFF_FFFF);
+                b.emit(csel(X0, X9, X0, Cond::Lt));
+                b.emit(csel(X1, X10, X1, Cond::Lt));
+            } else {
+                b.emit(csel(X0, XZR, X0, Cond::Lt));
+                b.emit(csel(X1, XZR, X1, Cond::Lt));
+            }
+        }
+    } else if is_128(from) {
+        let signed = matches!(from, Ty::Int(IntTy::I128));
+        match to_f {
+            Some(tf) => emit_128_to_float(b, signed, matches!(tf, Format::Binary64)),
+            None => {
+                let ti = int_ty_of(to);
+                if saturating {
+                    // First to the range of 64 bits, with the sign of the target, then to the target.
+                    if !signed {
+                        b.emit(cmp_imm(X1, 0));
+                        b.load_imm(X9, u64::MAX);
+                        b.emit(csel(X0, X9, X0, Cond::Ne));
+                        emit_cast_scalar(b, Ty::Int(IntTy::U64), to, true);
+                    } else if ti.is_signed() {
+                        b.emit(asr_imm(X9, X0, 63));
+                        b.emit(cmp_reg(X1, X9));
+                        b.emit(asr_imm(X10, X1, 63));
+                        b.load_imm(X11, 0x7FFF_FFFF_FFFF_FFFF);
+                        b.emit(eor_reg(X10, X10, X11));
+                        b.emit(csel(X0, X0, X10, Cond::Eq));
+                        emit_cast_scalar(b, Ty::Int(IntTy::I64), to, true);
+                    } else {
+                        b.emit(cmp_imm(X1, 0));
+                        b.load_imm(X9, u64::MAX);
+                        b.emit(csel(X0, X9, X0, Cond::Gt));
+                        b.emit(csel(X0, XZR, X0, Cond::Lt));
+                        emit_cast_scalar(b, Ty::Int(IntTy::U64), to, true);
+                    }
+                } else {
+                    mask_int(b, X0, X0, ti);
+                }
+            }
+        }
+    } else {
+        match from_f {
+            Some(ff) => emit_float_to_128(b, matches!(ff, Format::Binary64), matches!(to, Ty::Int(IntTy::I128))),
+            None => {
+                let fi = int_ty_of(from);
+                extend_int(b, X0, X0, fi);
+                if !fi.is_signed() {
+                    b.emit(movz(X1, 0, 0));
+                } else if saturating && matches!(to, Ty::Int(IntTy::U128)) {
+                    b.emit(cmp_imm(X0, 0));
+                    b.emit(csel(X0, XZR, X0, Cond::Lt));
+                    b.emit(movz(X1, 0, 0));
+                } else {
+                    b.emit(asr_imm(X1, X0, 63));
+                }
+            }
+        }
+    }
+}
+
+/// A float to 128 bits, from its bits in X0, with integers only. With `u` the exponent less its bias, a finite
+/// number of at least 1 is `x * 2 ^ (u - 63)` for the 64 bits `x` whose top one is the leading one of the
+/// number. Its whole part is those 64 bits followed by 64 zeros, shifted right by `127 - u`.
+fn emit_float_to_128(b: &mut CodeBuf, double: bool, signed: bool) {
+    if double {
+        b.emit(ubfm64(X2, X0, 52, 62)); // the exponent
+        b.emit(sub_imm(X2, X2, 1023));
+        b.emit(ubfm64(X3, X0, 53, 51)); // the fraction, at the top
+        b.emit(mov_reg(X11, X0)); // the sign
+    } else {
+        b.emit(ubfm64(X2, X0, 23, 30));
+        b.emit(sub_imm(X2, X2, 127));
+        b.emit(ubfm64(X3, X0, 24, 22));
+        b.emit(lsl_imm(X11, X0, 32));
+    }
+    b.emit(movz(X4, 0x8000, 3));
+    b.emit(orr_reg(X3, X3, X4)); // the leading one
+    b.emit(mvn_reg(X5, X2));
+    b.emit(lsrv(X5, X3, X5)); // `x >> (127 - u)`, for the low half if u < 64
+    b.emit(lsl_imm(X6, X3, 1));
+    b.emit(lslv(X6, X6, X2)); // `x << (u - 63)`, for the low half otherwise
+    b.emit(cmp_imm(X2, 64));
+    b.emit(csel(X7, X6, X5, Cond::Ge));
+    b.emit(csel(X6, X5, XZR, Cond::Ge));
+    // Below 1 it is 0.
+    b.emit(cmp_imm(X2, 0));
+    b.emit(csel(X7, XZR, X7, Cond::Lt));
+    b.emit(csel(X6, XZR, X6, Cond::Lt));
+    if signed {
+        b.emit(subs_reg(X9, XZR, X7));
+        b.emit(sbc_reg(X10, XZR, X6));
+        b.emit(cmp_imm(X11, 0));
+        b.emit(csel(X7, X9, X7, Cond::Lt));
+        b.emit(csel(X6, X10, X6, Cond::Lt));
+        // From 2 ^ 127 on, and for an infinity, it is the end of the range that has the sign.
+        b.emit(asr_imm(X12, X11, 63));
+        b.emit(mvn_reg(X13, X12));
+        b.load_imm(X14, 0x7FFF_FFFF_FFFF_FFFF);
+        b.emit(eor_reg(X14, X14, X12));
+        b.emit(cmp_imm(X2, 127));
+        b.emit(csel(X7, X13, X7, Cond::Ge));
+        b.emit(csel(X6, X14, X6, Cond::Ge));
+    } else {
+        b.load_imm(X9, u64::MAX);
+        b.emit(cmp_imm(X2, 128));
+        b.emit(csel(X7, X9, X7, Cond::Ge));
+        b.emit(csel(X6, X9, X6, Cond::Ge));
+        b.emit(cmp_imm(X11, 0));
+        b.emit(csel(X7, XZR, X7, Cond::Lt));
+        b.emit(csel(X6, XZR, X6, Cond::Lt));
+    }
+    // A NaN is above the infinity, with the sign gone.
+    if double {
+        b.emit(lsl_imm(X9, X0, 1));
+        b.emit(movz(X10, 0xFFE0, 3));
+    } else {
+        b.emit(lsl_imm(X9, X0, 33));
+        b.emit(movz(X10, 0xFF00, 3));
+    }
+    b.emit(cmp_reg(X9, X10));
+    b.emit(csel(X0, XZR, X7, Cond::Hi));
+    b.emit(csel(X1, XZR, X6, Cond::Hi));
+}
+
+/// 128 bits to the nearest float, rounded once. The number is shifted up until its top one is at the top, the
+/// top 64 bits get a one at the bottom if the rest is not 0, and one `ucvtf` rounds them, to even, as the
+/// number would be. A multiplication by a power of two, which is exact, puts the point back.
+fn emit_128_to_float(b: &mut CodeBuf, signed: bool, double: bool) {
+    if signed {
+        b.emit(lsr_imm(X7, X1, 63));
+        b.emit(subs_reg(X2, XZR, X0));
+        b.emit(sbc_reg(X3, XZR, X1));
+        b.emit(cmp_imm(X1, 0));
+        b.emit(csel(X0, X2, X0, Cond::Lt));
+        b.emit(csel(X1, X3, X1, Cond::Lt));
+    }
+    b.emit(cmp_imm(X1, 0));
+    b.emit(csel(X2, X0, X1, Cond::Eq)); // the high half, or the low half if that is 0
+    b.emit(csel(X3, XZR, X0, Cond::Eq)); // the rest
+    b.emit(movz(X4, 64, 0));
+    b.emit(csel(X4, X4, XZR, Cond::Eq)); // how far it was moved
+    b.emit(clz(X5, X2));
+    b.emit(lslv(X2, X2, X5));
+    b.emit(lsr_imm(X6, X3, 1));
+    b.emit(mvn_reg(X9, X5));
+    b.emit(lsrv(X6, X6, X9));
+    b.emit(orr_reg(X2, X2, X6));
+    b.emit(lslv(X3, X3, X5));
+    b.emit(cmp_imm(X3, 0));
+    b.emit(cset(X3, Cond::Ne));
+    b.emit(orr_reg(X2, X2, X3));
+    b.emit(ucvtf(true, double, 0, X2));
+    b.emit(add_reg(X4, X4, X5));
+    b.load_imm(X9, if double { 1087 } else { 191 });
+    b.emit(sub_reg(X9, X9, X4));
+    b.emit(lsl_imm(X9, X9, if double { 52 } else { 23 }));
+    b.emit(fmov_from_gpr(double, 1, X9));
+    b.emit(fmul(double, 0, 0, 1));
+    b.emit(fmov_to_gpr(double, X0, 0));
+    if signed {
+        b.emit(lsl_imm(X7, X7, if double { 63 } else { 31 }));
+        b.emit(orr_reg(X0, X0, X7));
+    }
+}
+
+// ---- Atomics (ARMv8.1 LSE or ARMv8.0-A LL/SC; addr in X1, value in X2, expected in X0 for CAS; result in X0)
+
+/// Emits an acquire load from X1 into X0 at the requested width.
+pub fn emit_atomic_load(b: &mut CodeBuf, w: Width) {
+    b.emit(ldar(w, X0, X1));
+}
+
+/// Emits a release store of X2 through X1 at the requested width.
+pub fn emit_atomic_store(b: &mut CodeBuf, w: Width) {
+    b.emit(stlr(w, X2, X1));
+}
+
+/// Stores X2 through X1 and returns the prior value in X0, using X5 for exclusive-store retries on ARMv8.0.
+pub fn emit_atomic_swap(b: &mut CodeBuf, w: Width, armv80: bool) {
+    if armv80 {
+        let retry = b.new_label();
+        b.bind(retry);
+        b.emit(ldaxr(w, X0, X1));
+        b.emit(stlxr(w, X5, X2, X1));
+        b.cbnz(X5, retry);
+    } else {
+        b.emit(swpal(w, X2, X0, X1));
+    }
+}
+
+/// Compares memory at X1 with X0 and conditionally stores X2, returning the old value in X0 and using X3 and X5 for LL/SC.
+pub fn emit_atomic_cas(b: &mut CodeBuf, w: Width, armv80: bool) {
+    if armv80 {
+        // Strong ARMv8.0-A LL/SC CAS: compares [X1] with X0; if equal stores X2; returns old value in X0.
+        let retry = b.new_label();
+        let mismatch = b.new_label();
+        let done = b.new_label();
+        b.emit(uxt(w, X3, X0)); // expected (masked to width w)
+        b.bind(retry);
+        b.emit(ldaxr(w, X0, X1));
+        b.emit(cmp_reg(X0, X3));
+        b.b_cond(Cond::Ne, mismatch);
+        b.emit(stlxr(w, X5, X2, X1));
+        b.cbnz(X5, retry);
+        b.b(done);
+        b.bind(mismatch);
+        b.emit(CLREX);
+        b.bind(done);
+    } else {
+        // casal compares [X1] with X0; if equal stores X2; writes old value back into X0!
+        b.emit(casal(w, X0, X2, X1));
+    }
+}
+
+/// Computes a replacement value in dst from old and rhs, using X9 and X10 for min/max comparisons.
+fn emit_atomic_alu(b: &mut CodeBuf, op: BinaryOp, ity: IntTy, dst: u32, old: u32, rhs: u32) {
+    match op {
+        BinaryOp::Sub(_) => b.emit(sub_reg(dst, old, rhs)),
+        BinaryOp::BitAnd => b.emit(and_reg(dst, old, rhs)),
+        BinaryOp::BitOr => b.emit(orr_reg(dst, old, rhs)),
+        BinaryOp::BitXor => b.emit(eor_reg(dst, old, rhs)),
+        BinaryOp::BitNand => {
+            b.emit(and_reg(dst, old, rhs));
+            b.emit(mvn_reg(dst, dst));
+        }
+        BinaryOp::Min(_) | BinaryOp::Minimum(_) => {
+            extend_int(b, X9, old, ity);
+            extend_int(b, X10, rhs, ity);
+            b.emit(cmp_reg(X9, X10));
+            b.emit(csel(dst, X9, X10, if ity.is_signed() { Cond::Lt } else { Cond::Lo }));
+        }
+        BinaryOp::Max(_) | BinaryOp::Maximum(_) => {
+            extend_int(b, X9, old, ity);
+            extend_int(b, X10, rhs, ity);
+            b.emit(cmp_reg(X9, X10));
+            b.emit(csel(dst, X9, X10, if ity.is_signed() { Cond::Gt } else { Cond::Hi }));
+        }
+        BinaryOp::Add(_) => b.emit(add_reg(dst, old, rhs)),
+        _ => b.malformed("this operation in one atomic step"),
+    }
+}
+
+/// Updates memory at X1 with the operation and operand X2, returning the old value in X0 via LSE or a retry loop.
+pub fn emit_atomic_fetch(b: &mut CodeBuf, op: BinaryOp, ity: IntTy, armv80: bool) {
+    let w = int_width(ity);
+    if armv80 {
+        // ARMv8.0-A LL/SC retry loop: X1 = addr, X2 = rhs; returns old value in X0.
+        let retry = b.new_label();
+        b.bind(retry);
+        b.emit(ldaxr(w, X0, X1));
+        emit_atomic_alu(b, op, ity, X4, X0, X2);
+        b.emit(stlxr(w, X5, X4, X1));
+        b.cbnz(X5, retry);
+        return;
+    }
+    match op {
+        BinaryOp::Add(_) => {
+            b.emit(ldaddal(w, X2, X0, X1));
+        }
+        BinaryOp::Sub(_) => {
+            b.emit(neg_reg(X4, X2));
+            b.emit(ldaddal(w, X4, X0, X1));
+        }
+        BinaryOp::BitAnd => {
+            b.emit(mvn_reg(X4, X2));
+            b.emit(ldclral(w, X4, X0, X1));
+        }
+        BinaryOp::BitOr => {
+            b.emit(ldsetal(w, X2, X0, X1));
+        }
+        BinaryOp::BitXor => {
+            b.emit(ldeoral(w, X2, X0, X1));
+        }
+        BinaryOp::Min(_) | BinaryOp::Minimum(_) => {
+            if ity.is_signed() {
+                b.emit(ldsminal(w, X2, X0, X1));
+            } else {
+                b.emit(lduminal(w, X2, X0, X1));
+            }
+        }
+        BinaryOp::Max(_) | BinaryOp::Maximum(_) => {
+            if ity.is_signed() {
+                b.emit(ldsmaxal(w, X2, X0, X1));
+            } else {
+                b.emit(ldumaxal(w, X2, X0, X1));
+            }
+        }
+        _ => {
+            // General LSE CAS retry loop (e.g. BitNand): X1 = addr, X2 = rhs; returns old value in X0!
+            let retry = b.new_label();
+            b.emit(ldar(w, X0, X1));
+            b.bind(retry);
+            b.emit(mov_reg(X3, X0)); // expected
+            emit_atomic_alu(b, op, ity, X4, X3, X2);
+            b.emit(mov_reg(X0, X3));
+            b.emit(casal(w, X0, X4, X1));
+            mask_int(b, X0, X0, ity);
+            mask_int(b, X3, X3, ity);
+            b.emit(cmp_reg(X0, X3));
+            b.b_cond(Cond::Ne, retry);
+        }
+    }
+}

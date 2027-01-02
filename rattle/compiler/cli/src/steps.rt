@@ -208,6 +208,37 @@ pub fn link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     link_inputs(arguments, inputs, &DebugInfo::new(), pool)
 }
 
+/// Reads saved MIR units, validates their item IDs, and writes an executable for the selected ARM64 target.
+#[unconfined]
+pub fn arm64_link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let Some((os, cpu)) = arguments.arm64() else {
+        return Err(String::from("error: `arm64-link` takes only an ARM64 `--target`"));
+    };
+    let limits = arguments.limits;
+    let mut units = Vec::new();
+    for outcome in pool.map(&arguments.inputs, |path| {
+        disk::read_with_limits::<(Unit, Foreign)>(path, Kind::Mir, limits)
+    }) {
+        let (_, (unit, _)) = outcome?;
+        units.push(unit);
+    }
+    let all: Vec<&Unit> = units.iter().collect();
+    check_ids(&all, arguments.crate_name)?;
+    let program = arm64_macos::Program {
+        units: &units,
+        original: None,
+        crossings: &[],
+        main_crate: arguments.crate_name,
+        dylib: arguments.image,
+        dynamic_linker: arguments.dynamic_linker,
+        limits,
+    };
+    let image = Rope::from_vec(arm64_macos::compile_program(os, cpu, &program)?);
+    let outcome = disk::write_executable(arguments.output, &image);
+    std::mem::forget((units, image));
+    outcome
+}
+
 /// Fails unless the objects fit together, and all were built with this step's `--panic`.
 pub fn check_versions(objects: &[Versions], unwinds: bool) -> Result<(), String> {
     for object in objects {
@@ -367,7 +398,7 @@ fn pruned(objects: Vec<Object>, roots: Vec<ItemId>, pool: &Pool) -> Vec<Object> 
 }
 
 /// Refuses two paths with one id, for a step that joins crates' MIR. `main` counts even if it is missing.
-pub fn check_ids(crates: &[Unit], main_crate: &str) -> Result<(), String> {
+pub fn check_ids(crates: &[&Unit], main_crate: &str) -> Result<(), String> {
     let (main, mut names) = (
         Name::from_string(format!("{main_crate}::main")),
         HashMap::new(),

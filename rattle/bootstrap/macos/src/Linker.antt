@@ -1,0 +1,220 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Pure-AnTT Mach-O 64-bit linker emitting parallel 64-bit word pieces for Apple Silicon macOS.
+-- File layout (16 KiB pages):
+--   [0] Page 0: Mach-O header & load commands (16 KiB)
+--   [1] Pointers + 16 KiB padding
+--   [2] Rodata items + 16 KiB padding
+--   [3] Text items + 16 KiB padding
+--   [4] Imports page (__DATA __got, 16 KiB chained-fixup slots for libSystem.B.dylib)
+--   [5] Data items + 16 KiB padding
+--   [6] __LINKEDIT blob (chained fixups, exports trie, strtab)
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.link.specs.Internal.Sections use same_section, section_of
+from Rattle.link.specs.Link use is_code, suits
+from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals, section-Section as Section
+from Rattle.object.specs.Code use relocate
+from Rattle.object.specs.Contents use align_of, pointers_of, size_of
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    Code as ObjCode, Constant, Start, Variable, contents-Pointer as Pointer,
+    symbol-Symbol as Symbol
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Widths use w64
+from RattleMacOS.Directory use in_pages, offset_of, page_size, start_of
+from RattleMacOS.MachO use header_page, imports_page, linkedit_bytes
+from RattleMini.Item use Item, routine_item
+from RattleMini.Linker.Directory use
+    Batch, Entry, Hints, batches_before, entries_of, places
+from RattleMini.Linker.Slots use is_from_runtime, named, slot_for
+from RattleMini.Symbols use symbol_at
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, replicate
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Job : Type 0 where
+  header : Job
+  pointers : Batch → Job
+  items : Section → Batch → Job
+  padding : (size : ℕ) → Job
+  imports : Job
+  linkedit : Job
+
+abbrev pub are_adjacent : (start end : ℕ) → List Batch → Bool
+are_adjacent start end [] = eqb start end
+are_adjacent start end (first ∷ rest) = eqb first.start start && are_adjacent first.end end rest
+
+abbrev pub pointer_bytes : List Batch → ℕ
+pointer_bytes [] = 0
+pointer_bytes (first ∷ rest) = first.pointers + pointer_bytes rest
+
+unfoldable pub pack : (bytes : List ℕ) → Option (List ℕ)
+pack [] = some []
+pack (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest) =
+    elim (ltb (max (max (max a b) (max c d)) (max (max e f) (max g h))) 256) [
+      | true ↦ bind (pack rest) λ later. some (
+          (((((((h * 256 + g) * 256 + f) * 256 + e) * 256 + d) * 256 + c) * 256 + b) * 256 + a)
+          ∷ later)
+      | false ↦ none
+    ]
+pack _ = none
+
+abbrev pub is_in_file : Section → Bool
+is_in_file Rodata = true
+is_in_file Text = true
+is_in_file Data = true
+is_in_file _ = false
+
+abbrev pub has_place : ℕ → Option ℕ → Bool
+has_place n (some m) = eqb m n
+has_place _ none = false
+
+mod _ (hints : Hints) where
+  abbrev pub batches_in : Section → List Batch
+  batches_in Rodata = batches_before hints.rodata []
+  batches_in Text = batches_before hints.text []
+  batches_in Data = batches_before hints.variables []
+  batches_in Bss = batches_before hints.bss []
+  batches_in ThreadLocals = batches_before hints.locals []
+  batches_in _ = []
+
+  abbrev pub jobs_in : Section → List Job
+  jobs_in section = map (items section) (batches_in section)
+
+  unfoldable pub jobs : List Job
+  jobs =
+      header
+      ∷ (map pointers (batches_in Data)
+          ++ padding hints.sizes.pointers
+            ∷ (jobs_in Rodata
+                ++ padding hints.sizes.rodata
+                  ∷ (jobs_in Text
+                      ++ padding hints.sizes.text
+                        ∷ (imports
+                            ∷ (jobs_in Data
+                                ++ padding hints.sizes.variables
+                                  ∷ [ linkedit ])))))
+
+  abbrev pub is_filled : Section → (size : ℕ) → Bool
+  is_filled section size =
+      let start = start_of hints.sizes section in
+      are_adjacent start (start + size) (batches_in section)
+
+  unfoldable pub is_whole : Bool
+  is_whole =
+      is_filled Rodata hints.sizes.rodata
+      && (is_filled Text hints.sizes.text
+          && (is_filled Data hints.sizes.variables
+              && (is_filled Bss hints.sizes.bss
+                  && (is_filled ThreadLocals hints.sizes.locals
+                      && (eqb (pointer_bytes (batches_in Data)) hints.sizes.pointers
+                          && (ltb
+                                (start_of hints.sizes ThreadLocals
+                                  + in_pages hints.sizes.locals
+                                  + 8 * page_size)
+                                (2 ^ 31)
+                              && is_some (places hints (routine_item Start))))))))
+
+  abbrev pub file_bytes : (start : ℕ) → Contents → List ℕ
+  file_bytes start (ObjCode code) = relocate (offset_of hints) start code.relocations code.bytes
+  file_bytes _ (Constant value) = value.bytes
+  file_bytes _ (Variable value) = value.bytes
+  file_bytes _ _ = []
+
+  abbrev pub pointers_in : Definition → List ℕ
+  pointers_in it =
+      flat_map
+        (λ (pointer : Pointer).
+          flat_map (to_le_bytes w64) [ offset_of hints (symbol_of it) + pointer.offset, 8,
+            offset_of hints pointer.target + pointer.addend ])
+        (pointers_of it.contents)
+
+  abbrev pub is_in_slot : (cursor next start size align : ℕ) → Bool
+  is_in_slot cursor next start size align =
+      leb cursor start
+      && (leb (start + size) next
+          && (ltb start next
+              && (ltb 0 align
+                  && (eqb (2 ^ 63 % align) 0
+                      && (leb align page_size && (eqb (start % align) 0 && eqb (start % 16) 0))))))
+
+  unfoldable pub is_fine : Section → (cursor size : ℕ) → Entry → Definition → Bool
+  is_fine section cursor size at it =
+      let align = align_of it.contents in
+      has_place at.offset (places hints at.item)
+      && (eqb (offset_of hints (symbol_of it)) at.offset
+          && (same_section section (section_of it.contents)
+              && (is_in_slot cursor (cursor + slot_for size align) at.offset size align
+                  && (suits (symbol_of it) it.contents
+                      && ((not (is_code it.contents) || ltb 0 size)
+                          && eqb (length it.declaration.name) 0)))))
+
+  mod _ (runtime_for : Symbol → Option Definition)
+      (define : Item → (offset : ℕ) → Option Contents) where
+    unfoldable pub definition_at : Entry → Option Definition
+    definition_at at = elim (is_from_runtime at.item) [
+      | true ↦ runtime_for (symbol_at at.item at.offset)
+      | false ↦
+          bind (define at.item at.offset)
+            λ contents. some (named (symbol_at at.item at.offset) contents)
+    ]
+
+    unfoldable pub pointer_list : List Entry → Option (List ℕ)
+    pointer_list [] = some []
+    pointer_list (first ∷ rest) =
+        bind (definition_at first)
+          λ it. bind (pointer_list rest) λ later. some (pointers_in it ++ later)
+
+    abbrev pub with_slot :
+        Section → (cursor next start size : ℕ) → Contents → (later : List ℕ) → Option (List ℕ)
+    with_slot section cursor next start size contents later = elim (is_in_file section) [
+      | true ↦
+          let bytes = file_bytes start contents in
+          elim (eqb (length bytes) size) [
+            | true ↦ some (
+                replicate (start - cursor) 0
+                ++ (bytes ++ (replicate (next - (start + size)) 0 ++ later)))
+            | false ↦ none
+          ]
+      | false ↦ some later
+    ]
+
+    unfoldable pub lay : Section → (end cursor : ℕ) → List Entry → Option (List ℕ)
+    lay _ end cursor [] = elim (eqb cursor end) [ true ↦ some [] | false ↦ none ]
+    lay section end cursor (first ∷ rest) = bind (definition_at first) λ it.
+        let size = size_of it.contents in
+        let next = cursor + slot_for size (align_of it.contents) in
+        elim (is_fine section cursor size first it) [
+          | true ↦
+              bind (lay section end next rest)
+                (with_slot section cursor next first.offset size it.contents)
+          | false ↦ none
+        ]
+
+    unfoldable pub bytes_for : Job → Option (List ℕ)
+    bytes_for header =
+        only_if is_whole
+          (header_page hints.sizes (offset_of hints (Symbol.Runtime Start)))
+    bytes_for (pointers batch) =
+        bind (pointer_list (entries_of batch))
+          λ bytes. only_if (eqb (length bytes) batch.pointers) bytes
+    bytes_for (items section batch) = lay section batch.end batch.start (entries_of batch)
+    bytes_for (padding size) = some (replicate (in_pages size - size) 0)
+    bytes_for imports = some imports_page
+    bytes_for linkedit = some (linkedit_bytes hints.sizes)
+
+    unfoldable pub piece_for : Job → Option (List ℕ)
+    piece_for job = bind (bytes_for job) pack
+
+    unfoldable pub piece : (index : ℕ) → Option (List ℕ)
+    piece index = bind (get_elem? jobs index) piece_for
+
+  unfoldable pub piece_count : ℕ
+  piece_count = length jobs

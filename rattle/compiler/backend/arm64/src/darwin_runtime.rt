@@ -1,0 +1,1256 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The runtime routines and system calls of a macOS program, which reach the system through libSystem.
+//! The library's code asks for Linux system calls, so each is made from what macOS has.
+
+use crate::arm64::*;
+use crate::buf::*;
+use crate::darwin::*;
+use crate::runtime;
+
+// ---- Darwin errno conversion (-1 -> -linux_errno)
+
+/// Linux's number for each of Darwin's errors, four to a word. An error that Linux doesn't have gives the
+/// nearest one that it has.
+const LINUX_ERRORS: [u32; 27] = [
+    0x0302_0100, 0x0706_0504, 0x230A_0908, 0x0F0E_0D0C, 0x1312_1110, 0x1716_1514,
+    0x1B1A_1918, 0x1F1E_1D1C, 0x0B22_2120, 0x5958_7273, 0x5D5C_5B5A, 0x6160_5F5E,
+    0x6564_6362, 0x6968_6766, 0x6D6C_6B6A, 0x2428_6F6E, 0x0B27_7170, 0x4274_7A57,
+    0x4747_4747, 0x1626_2547, 0x0505_0D0D, 0x0808_084B, 0x2A2B_7D08, 0x484A_3D54,
+    0x3C3F_433D, 0x265F_3E47, 0x0169_8283,
+];
+
+/// X0 holds Darwin's number of an error, and then Linux's. It uses X9.
+fn map_errno(b: &mut CodeBuf) {
+    let start = b.new_label();
+    let done = b.new_label();
+    b.emit(cmp_imm(X0, 106)); // Darwin's last
+    b.b_cond(Cond::Hi, done);
+    b.emit(adr(X9, 8)); // the table, after the next instruction
+    b.b(start);
+    for word in LINUX_ERRORS {
+        b.emit(word);
+    }
+    b.bind(start);
+    b.emit(add_reg(X9, X9, X0));
+    b.emit(ldr_uoff(Width::B8, X0, X9, 0));
+    b.bind(done);
+}
+
+/// Leaves successful X0 results intact and turns -1 into negative Linux errno via libSystem's errno pointer.
+fn check_posix_error(b: &mut CodeBuf) {
+    let ok = b.new_label();
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Ne, ok);
+    b.call_import(IMP_ERROR);
+    b.emit(ldr_uoff(Width::B32, X0, X0, 0));
+    map_errno(b);
+    b.emit(neg_reg(X0, X0));
+    b.bind(ok);
+}
+
+/// The same after a function that returns an int, whose upper half is not set.
+fn check_int_error(b: &mut CodeBuf) {
+    b.emit(sxt(Width::B32, X0, X0));
+    check_posix_error(b);
+}
+
+// ---- Memory management routines
+
+/// Emits anonymous read-write mapping code taking a byte count in X0 and returning an address or null in X0.
+pub fn emit_map_pages() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let nz = b.new_label();
+    let ok = b.new_label();
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.cbnz(X0, nz);
+    b.emit(movz(X0, 1, 0));
+    b.bind(nz);
+    b.emit(mov_reg(X1, X0));
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X2, 3, 0));      // PROT_READ | PROT_WRITE
+    b.emit(movz(X3, 0x1002, 0)); // MAP_PRIVATE | MAP_ANON
+    b.emit(movn(X4, 0, 0));      // fd = -1
+    b.emit(movz(X5, 0, 0));      // offset = 0
+    b.call_import(IMP_MMAP);
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Ne, ok);
+    b.emit(movz(X0, 0, 0));
+    b.bind(ok);
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+/// Emits munmap of X0 and X1, skipping it when the length in X1 is zero.
+pub fn emit_unmap_pages() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let done = b.new_label();
+    b.emit(cmp_imm(X1, 0));
+    b.b_cond(Cond::Eq, done);
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.call_import(IMP_MUNMAP);
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.bind(done);
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+/// Emits allocate-copy-unmap for X0 with old and new sizes in X1 and X2, returning null on failure or shrink requests.
+pub fn emit_remap_pages() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let fail = b.new_label();
+    let done = b.new_label();
+    b.emit(stp_pre(FP, LR, SP, -6));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(mov_sp(FP, SP));
+    b.emit(mov_reg(X19, X0)); // old_addr
+    b.emit(mov_reg(X20, X1)); // old_size
+    b.emit(mov_reg(X21, X2)); // new_size
+    b.emit(cmp_imm(X20, 0));
+    b.b_cond(Cond::Eq, fail);
+    b.emit(cmp_reg(X20, X21));
+    b.b_cond(Cond::Hi, fail);
+
+    b.emit(mov_reg(X1, X21));
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X2, 3, 0));
+    b.emit(movz(X3, 0x1002, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_MMAP);
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Eq, fail);
+
+    b.emit(mov_reg(X22, X0));
+    b.emit(mov_reg(X10, X22));
+    b.emit(mov_reg(X11, X19));
+    b.emit(mov_reg(X12, X20));
+    b.emit_memcpy_up(X10, X11, X12);
+
+    b.emit(mov_reg(X0, X19));
+    b.emit(mov_reg(X1, X20));
+    b.call_import(IMP_MUNMAP);
+    b.emit(mov_reg(X0, X22));
+    b.b(done);
+
+    b.bind(fail);
+    b.emit(movz(X0, 0, 0));
+    b.bind(done);
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 6));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+// ---- Synchronization (os_sync_wait_on_address / os_sync_wake_by_address)
+
+/// Emits a wait on the 32-bit word at X0 for value X1, using X2 to select timeout mode and X3 for its duration.
+pub fn emit_wait() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let forever = b.new_label();
+    let do_yield = b.new_label();
+    let done = b.new_label();
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.emit(uxt(Width::B8, X2, X2));
+    b.emit(cmp_imm(X2, 0));
+    b.b_cond(Cond::Eq, forever);
+
+    b.emit(cmp_imm(X3, 0));
+    b.b_cond(Cond::Eq, do_yield);
+    b.emit(mov_reg(X5, X3));
+    b.emit(uxt(Width::B32, X1, X1));
+    b.emit(movz(X2, 4, 0));
+    b.emit(movz(X3, 0, 0));
+    b.emit(movz(X4, 32, 0)); // OS_CLOCK_MACH_ABSOLUTE_TIME
+    b.call_import(IMP_WAIT_ADDR_TIMEOUT);
+    b.b(done);
+
+    b.bind(do_yield);
+    b.call_import(IMP_SCHED_YIELD);
+    b.b(done);
+
+    b.bind(forever);
+    b.emit(uxt(Width::B32, X1, X1));
+    b.emit(movz(X2, 4, 0));
+    b.emit(movz(X3, 0, 0));
+    b.call_import(IMP_WAIT_ADDR);
+
+    b.bind(done);
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+/// Emits a wake on the word at X0, choosing wake-any for a low-32-bit count of one in X1 and wake-all otherwise.
+pub fn emit_wake() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let wake_one = b.new_label();
+    let done = b.new_label();
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+    b.emit(uxt(Width::B32, X1, X1));
+    b.emit(cmp_imm(X1, 1));
+    b.b_cond(Cond::Eq, wake_one);
+
+    b.emit(movz(X1, 4, 0));
+    b.emit(movz(X2, 0, 0));
+    b.call_import(IMP_WAKE_ALL);
+    b.b(done);
+
+    b.bind(wake_one);
+    b.emit(movz(X1, 4, 0));
+    b.emit(movz(X2, 0, 0));
+    b.call_import(IMP_WAKE_ANY);
+
+    b.bind(done);
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+// ---- Thread spawning (`pthread_create` + ARM64 trampoline + per-thread TLS)
+
+/// Emits pthread launch and TLS setup using the entry descriptor, argument, and stack size in X0..X2, returning success in X0.
+pub fn emit_spawn() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let fail_early = b.new_label();
+    let skip_tls = b.new_label();
+    let create_fail = b.new_label();
+    let fail_no_tls = b.new_label();
+    let ret_spawn = b.new_label();
+    let trampoline = b.new_label();
+    let no_tls_free = b.new_label();
+
+    b.emit(stp_pre(FP, LR, SP, -18));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(stp_off(X23, X24, SP, 6));
+    b.emit(mov_sp(FP, SP));
+    b.emit(mov_reg(X19, X0)); // entry_desc
+    b.emit(mov_reg(X20, X1)); // arg
+    b.emit(mov_reg(X21, X2)); // stack_size
+
+    // Allocate 4096-byte launch block
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X1, 4096, 0));
+    b.emit(movz(X2, 3, 0));
+    b.emit(movz(X3, 0x1002, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_MMAP);
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Eq, fail_early);
+
+    b.emit(mov_reg(X22, X0));
+    b.emit(movz(X23, 0, 0));
+    b.emit(movz(X24, 0, 0));
+
+    // Allocate per-thread TLS if locals_size > 0
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_SIZE), 0);
+    b.emit(cmp_imm(X9, 0));
+    b.b_cond(Cond::Eq, skip_tls);
+    b.emit(mov_reg(X1, X9));
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X2, 3, 0));
+    b.emit(movz(X3, 0x1002, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_MMAP);
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Eq, fail_no_tls);
+    b.emit(mov_reg(X23, X0));
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_START), 0);
+    b.emit(add_reg(X9, BASE_REG, X9));
+    b.emit(sub_reg(X24, X23, X9));
+
+    b.bind(skip_tls);
+    // Fill launch block: [0]=entry_desc, [8]=arg, [16]=BaseReg, [24]=tls_delta, [32]=tls_base, [40]=tls_size, [48]=stack_size
+    b.emit(str_uoff(Width::B64, X19, X22, 0));
+    b.emit(str_uoff(Width::B64, X20, X22, 1));
+    b.emit(str_uoff(Width::B64, BASE_REG, X22, 2));
+    b.emit(str_uoff(Width::B64, X24, X22, 3));
+    b.emit(str_uoff(Width::B64, X23, X22, 4));
+    b.load_item_offset(X9, rt_key(MARKER_LOCALS_SIZE), 0);
+    b.emit(str_uoff(Width::B64, X9, X22, 5));
+
+    // pthread_attr_init(&attr at [SP+64])
+    b.emit(add_imm(X0, SP, 64));
+    b.call_import(IMP_PTHREAD_ATTR_INIT);
+
+    runtime::emit_stack_size(&mut b, X21, create_fail);
+    b.emit(str_uoff(Width::B64, X21, X22, 6));
+
+    b.emit(add_imm(X0, SP, 64));
+    b.emit(mov_reg(X1, X21));
+    b.call_import(IMP_PTHREAD_ATTR_SETSTACKSIZE);
+    b.cbnz(X0, create_fail);
+
+    b.emit(add_imm(X0, SP, 128));
+    b.emit(add_imm(X1, SP, 64));
+    b.adr_label(X2, trampoline);
+    b.emit(mov_reg(X3, X22));
+    b.call_import(IMP_PTHREAD_CREATE);
+    b.emit(mov_reg(X19, X0));
+    b.emit(add_imm(X0, SP, 64));
+    b.call_import(IMP_PTHREAD_ATTR_DESTROY);
+
+    b.emit(cmp_imm(X19, 0));
+    b.b_cond(Cond::Ne, create_fail);
+    // Nothing joins it, so the system frees its stack when it ends.
+    b.emit(ldr_uoff(Width::B64, X0, SP, 16));
+    b.call_import(IMP_PTHREAD_DETACH);
+    b.emit(movz(X0, 1, 0));
+    b.b(ret_spawn);
+
+    b.bind(create_fail);
+    b.cbz(X23, fail_no_tls);
+    b.emit(mov_reg(X0, X23));
+    b.load_item_offset(X1, rt_key(MARKER_LOCALS_SIZE), 0);
+    b.call_import(IMP_MUNMAP);
+    b.bind(fail_no_tls);
+    b.emit(mov_reg(X0, X22));
+    b.emit(movz(X1, 4096, 0));
+    b.call_import(IMP_MUNMAP);
+
+    b.bind(fail_early);
+    b.emit(movz(X0, 0, 0));
+
+    b.bind(ret_spawn);
+    b.emit(ldp_off(X23, X24, SP, 6));
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 18));
+    b.emit(RET);
+
+    // ---- Thread trampoline (X0 = launch_block)
+    b.bind(trampoline);
+    b.emit(stp_pre(FP, LR, SP, -10));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(stp_off(TLS_REG, BASE_REG, SP, 6));
+    b.emit(stp_off(LIMIT_REG, X23, SP, 8));
+    b.emit(mov_sp(FP, SP));
+    b.emit(mov_reg(X19, X0));
+    b.emit(ldr_uoff(Width::B64, BASE_REG, X19, 2));
+    b.emit(ldr_uoff(Width::B64, TLS_REG, X19, 3));
+    b.emit(ldr_uoff(Width::B64, X20, X19, 4));
+    b.emit(ldr_uoff(Width::B64, X21, X19, 5));
+    // Compute LimitReg = SP - (stack_size - STACK_MARGIN)
+    b.emit(ldr_uoff(Width::B64, X9, X19, 6));
+    b.load_imm(X10, runtime::STACK_MARGIN);
+    b.emit(sub_reg(X9, X9, X10));
+    b.emit(sub_sp_reg(LIMIT_REG, SP, X9));
+
+    b.emit(ldr_uoff(Width::B64, X10, X19, 0)); // entry_desc
+    b.emit(ldr_uoff(Width::B64, X0, X19, 1));  // arg
+    b.emit(ldur(Width::B64, X16, X10, -8));    // *(entry_desc - 8)
+    b.emit(blr(X16));
+
+    b.emit(cmp_imm(X20, 0));
+    b.b_cond(Cond::Eq, no_tls_free);
+    b.emit(mov_reg(X0, X20));
+    b.emit(mov_reg(X1, X21));
+    b.call_import(IMP_MUNMAP);
+    b.bind(no_tls_free);
+
+    b.emit(mov_reg(X0, X19));
+    b.emit(movz(X1, 4096, 0));
+    b.call_import(IMP_MUNMAP);
+
+    b.emit(movz(X0, 0, 0));
+    b.emit(ldp_off(LIMIT_REG, X23, SP, 8));
+    b.emit(ldp_off(TLS_REG, BASE_REG, SP, 6));
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 10));
+    b.emit(RET);
+
+    b.resolve_labels();
+    b
+}
+
+// ---- SystemCall adapters
+
+/// Normalizes a directory descriptor in place and maps Linux AT_FDCWD to Darwin's value, using X9 and NZCV.
+fn fix_dirfd(b: &mut CodeBuf, r: u32) {
+    let ok = b.new_label();
+    b.emit(uxt(Width::B32, r, r));
+    b.load_imm(X9, 0xFFFF_FF9C);
+    b.emit(cmp_reg(r, X9));
+    b.b_cond(Cond::Ne, ok);
+    b.emit(movn(r, 1, 0)); // -2 = Darwin AT_FDCWD
+    b.bind(ok);
+}
+
+/// Tests a Linux flag in X9 and adds its Darwin bit to X10, using X11, X12, and NZCV.
+fn map_flag(b: &mut CodeBuf, lbit: u64, dbit: u64) {
+    let skip = b.new_label();
+    b.load_imm(X11, lbit);
+    b.emit(and_reg(X11, X9, X11));
+    b.emit(cmp_imm(X11, 0));
+    b.b_cond(Cond::Eq, skip);
+    b.load_imm(X12, dbit);
+    b.emit(orr_reg(X10, X10, X12));
+    b.bind(skip);
+}
+
+/// Adapts X0..X3 for Apple openat, placing the variadic mode at SP and returning the converted result in X0.
+fn emit_openat_body(b: &mut CodeBuf) {
+    b.emit(sub_imm(SP, SP, 32));
+    b.emit(stp_off(FP, LR, SP, 2));
+    b.emit(add_imm(FP, SP, 16));
+    b.emit(str_uoff(Width::B64, X3, SP, 0)); // variadic `mode` at [SP+0] on Apple Silicon!
+    fix_dirfd(b, X0);
+    b.emit(mov_reg(X9, X2));
+    b.emit(movz(X11, 3, 0));
+    b.emit(and_reg(X10, X9, X11)); // O_ACCMODE
+    map_flag(b, 0x40, 0x200);       // O_CREAT
+    map_flag(b, 0x80, 0x800);       // O_EXCL
+    map_flag(b, 0x200, 0x400);      // O_TRUNC
+    map_flag(b, 0x400, 0x8);        // O_APPEND
+    map_flag(b, 0x800, 0x4);        // O_NONBLOCK
+    map_flag(b, 0x1_0000, 0x10_0000);   // O_DIRECTORY
+    map_flag(b, 0x2_0000, 0x100);       // O_NOFOLLOW
+    map_flag(b, 0x8_0000, 0x100_0000);  // O_CLOEXEC
+    b.emit(mov_reg(X2, X10));
+    b.call_import(IMP_OPENAT);
+    check_posix_error(b);
+    b.emit(ldp_off(FP, LR, SP, 2));
+    b.emit(add_imm(SP, SP, 32));
+    b.emit(RET);
+}
+
+/// Copies selected Darwin stat fields from X19 into the zeroed 144-byte Rattle buffer at X20 using X9 as scratch.
+#[partial]
+fn emit_translate_stat_buf(b: &mut CodeBuf) {
+    // Zero 144 bytes at X20
+    let mut i: u32 = 0;
+    while i < 18 {
+        b.emit(str_uoff(Width::B64, XZR, X20, i));
+        i = i.wrapping_add(1);
+    }
+    b.emit(ldr_uoff(Width::B32, X9, X19, 0));
+    b.emit(str_uoff(Width::B64, X9, X20, 0)); // st_dev
+    b.emit(ldr_uoff(Width::B64, X9, X19, 1));
+    b.emit(str_uoff(Width::B64, X9, X20, 1)); // st_ino
+    b.emit(ldr_uoff(Width::B16, X9, X19, 3));
+    b.emit(str_uoff(Width::B64, X9, X20, 2)); // st_nlink
+    b.emit(ldr_uoff(Width::B16, X9, X19, 2));
+    b.emit(str_uoff(Width::B32, X9, X20, 6)); // st_mode
+    b.emit(ldr_uoff(Width::B32, X9, X19, 4));
+    b.emit(str_uoff(Width::B32, X9, X20, 7)); // st_uid
+    b.emit(ldr_uoff(Width::B32, X9, X19, 5));
+    b.emit(str_uoff(Width::B32, X9, X20, 8)); // st_gid
+    b.emit(ldr_uoff(Width::B32, X9, X19, 6));
+    b.emit(str_uoff(Width::B64, X9, X20, 5)); // st_rdev
+    b.emit(ldr_uoff(Width::B64, X9, X19, 12));
+    b.emit(str_uoff(Width::B64, X9, X20, 6)); // st_size
+    b.emit(ldr_uoff(Width::B32, X9, X19, 28));
+    b.emit(str_uoff(Width::B64, X9, X20, 7)); // st_blksize
+    b.emit(ldr_uoff(Width::B64, X9, X19, 13));
+    b.emit(str_uoff(Width::B64, X9, X20, 8)); // st_blocks
+    b.emit(ldr_uoff(Width::B64, X9, X19, 4));
+    b.emit(str_uoff(Width::B64, X9, X20, 9)); // st_atime
+    b.emit(ldr_uoff(Width::B64, X9, X19, 5));
+    b.emit(str_uoff(Width::B64, X9, X20, 10)); // st_atime_nsec
+    b.emit(ldr_uoff(Width::B64, X9, X19, 6));
+    b.emit(str_uoff(Width::B64, X9, X20, 11)); // st_mtime
+    b.emit(ldr_uoff(Width::B64, X9, X19, 7));
+    b.emit(str_uoff(Width::B64, X9, X20, 12)); // st_mtime_nsec
+    b.emit(ldr_uoff(Width::B64, X9, X19, 8));
+    b.emit(str_uoff(Width::B64, X9, X20, 13)); // st_ctime
+    b.emit(ldr_uoff(Width::B64, X9, X19, 9));
+    b.emit(str_uoff(Width::B64, X9, X20, 14)); // st_ctime_nsec
+}
+
+/// The flags of a message in the register, which Darwin numbers in its own way. A flag that it doesn't have is
+/// left out: MSG_NOSIGNAL is one, and a program ignores SIGPIPE from its start.
+fn map_message_flags(b: &mut CodeBuf, flags: u32) {
+    b.emit(mov_reg(X9, flags));
+    b.emit(movz(X11, 3, 0));
+    b.emit(and_reg(X10, X9, X11)); // MSG_OOB and MSG_PEEK
+    map_flag(b, 0x40, 0x80);  // MSG_DONTWAIT
+    map_flag(b, 0x80, 0x8);   // MSG_EOR
+    map_flag(b, 0x100, 0x40); // MSG_WAITALL
+    b.emit(mov_reg(flags, X10));
+}
+
+/// Gives a new socket what Linux's flags ask for: O_NONBLOCK (0x800), which is also cleared where they don't,
+/// and O_CLOEXEC (0x80000). Both registers are callee-saved.
+fn apply_descriptor_flags(b: &mut CodeBuf, descriptor: u32, flags: u32) {
+    let done = b.new_label();
+    b.emit(sub_imm(SP, SP, 16));
+    b.emit(lsr_imm(X10, flags, 11));
+    b.emit(movz(X11, 1, 0));
+    b.emit(and_reg(X10, X10, X11));
+    b.emit(str_uoff(Width::B64, X10, SP, 1));
+    b.emit(add_imm(X9, SP, 8));
+    b.emit(str_uoff(Width::B64, X9, SP, 0)); // Darwin takes a variadic argument on the stack.
+    b.emit(mov_reg(X0, descriptor));
+    b.load_imm(X1, 0x8004_667E); // FIONBIO
+    b.call_import(IMP_IOCTL);
+
+    b.emit(lsr_imm(X10, flags, 19));
+    b.emit(movz(X11, 1, 0));
+    b.emit(and_reg(X10, X10, X11));
+    b.cbz(X10, done);
+    b.emit(str_uoff(Width::B64, X10, SP, 0)); // FD_CLOEXEC
+    b.emit(mov_reg(X0, descriptor));
+    b.emit(movz(X1, 2, 0)); // F_SETFD
+    b.call_import(IMP_FCNTL);
+    b.bind(done);
+    b.emit(add_imm(SP, SP, 16));
+}
+
+/// Saves X19 to X22 too.
+fn enter(b: &mut CodeBuf) {
+    b.emit(stp_pre(FP, LR, SP, -6));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, X22, SP, 4));
+    b.emit(mov_sp(FP, SP));
+}
+
+/// Undoes `enter`, and returns.
+fn leave(b: &mut CodeBuf) {
+    b.emit(ldp_off(X21, X22, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 6));
+    b.emit(RET);
+}
+
+/// Calls the import, and gives the address that it writes Linux's form.
+/// Darwin starts an address with its length and a one-byte family, and Linux with a two-byte family:
+/// [16, 2] -> [2, 0], [28, 30] -> [10, 0] and [n, 1] -> [1, 0].
+fn emit_sockaddr_result(b: &mut CodeBuf, imp: u32, addr: u32, len: u32) {
+    let sized = b.new_label();
+    let keep_family = b.new_label();
+    let done = b.new_label();
+
+    b.emit(sub_imm(SP, SP, 48));
+    b.emit(stp_off(FP, LR, SP, 4));
+    b.emit(stp_off(addr, len, SP, 0));
+    // The buffer's size, which the call replaces with the address's whole length.
+    b.emit(movz(X9, 0, 0));
+    b.cbz(len, sized);
+    b.emit(ldr_uoff(Width::B32, X9, len, 0));
+    b.bind(sized);
+    b.emit(str_uoff(Width::B64, X9, SP, 2));
+
+    b.call_import(imp);
+    // Only `recvfrom` returns a whole register.
+    if imp == IMP_RECVFROM {
+        check_posix_error(b);
+    } else {
+        check_int_error(b);
+    }
+
+    b.emit(cmp_imm(X0, 0));
+    b.b_cond(Cond::Lt, done);
+    b.emit(ldp_off(X10, X11, SP, 0));
+    b.cbz(X10, done);
+    b.cbz(X11, done);
+    b.emit(ldr_uoff(Width::B64, X9, SP, 2));
+    b.emit(cmp_imm(X9, 2));
+    b.b_cond(Cond::Lo, done);
+    b.emit(ldr_uoff(Width::B32, X9, X11, 0));
+    b.emit(cmp_imm(X9, 2));
+    b.b_cond(Cond::Lo, done);
+
+    b.emit(ldr_uoff(Width::B8, X9, X10, 1));
+    b.emit(cmp_imm(X9, 30));
+    b.b_cond(Cond::Ne, keep_family);
+    b.emit(movz(X9, 10, 0));
+    b.bind(keep_family);
+    b.emit(str_uoff(Width::B8, X9, X10, 0));
+    b.emit(str_uoff(Width::B8, XZR, X10, 1));
+
+    b.bind(done);
+    b.emit(ldp_off(FP, LR, SP, 4));
+    b.emit(add_imm(SP, SP, 48));
+}
+
+/// Gives the reason if a program must not have the call.
+pub fn emit_syscall(name: &str) -> Result<CodeBuf, &'static str> {
+    let mut b = CodeBuf::new();
+    match lookup_syscall(name) {
+        CallKind::Direct(slot) => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.call_import(slot);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::BufferList(slot) => {
+            let listed = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            // Linux takes a list without buffers, and macOS doesn't: it gets one empty buffer.
+            b.cbnz(X2, listed);
+            b.emit(stp_pre(XZR, XZR, SP, -2));
+            b.emit(mov_sp(X1, SP));
+            b.emit(movz(X2, 1, 0));
+            b.bind(listed);
+            b.call_import(slot);
+            check_posix_error(&mut b);
+            b.emit(mov_sp(SP, FP));
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Dirfd(slot) => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            fix_dirfd(&mut b, X0);
+            b.call_import(slot);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Dirfd2(slot) => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            fix_dirfd(&mut b, X0);
+            fix_dirfd(&mut b, X2);
+            b.call_import(slot);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Symlinkat => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            fix_dirfd(&mut b, X1);
+            b.call_import(IMP_SYMLINKAT);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Unlink => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X1, X0));
+            b.emit(movn(X0, 1, 0)); // -2 = Darwin AT_FDCWD
+            b.emit(movz(X2, 0, 0));
+            b.call_import(IMP_UNLINKAT);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Unlinkat => {
+            let skip = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            fix_dirfd(&mut b, X0);
+            b.emit(movz(X9, 0x200, 0));
+            b.emit(and_reg(X9, X2, X9));
+            b.emit(movz(X2, 0, 0));
+            b.emit(cmp_imm(X9, 0));
+            b.b_cond(Cond::Eq, skip);
+            b.emit(movz(X2, 0x80, 0));
+            b.bind(skip);
+            b.call_import(IMP_UNLINKAT);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Rename => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X3, X1));
+            b.emit(mov_reg(X1, X0));
+            b.emit(movn(X0, 1, 0)); // -2 = Darwin AT_FDCWD
+            b.emit(movn(X2, 1, 0)); // -2 = Darwin AT_FDCWD
+            b.call_import(IMP_RENAMEAT);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Flock => {
+            // Darwin `int flock(int fd, int operation)` shares LOCK_SH=1, LOCK_EX=2, LOCK_NB=4, LOCK_UN=8 with Linux.
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(uxt(Width::B32, X0, X0));
+            b.emit(uxt(Width::B32, X1, X1));
+            b.call_import(IMP_FLOCK);
+            b.emit(sxt(Width::B32, X0, X0));
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Exit => {
+            b.call_import(IMP_EXIT);
+            b.emit(brk(0));
+        }
+        CallKind::Open => {
+            b.emit(mov_reg(X3, X2));
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            b.load_imm(X0, 0xFFFF_FF9C);
+            emit_openat_body(&mut b);
+        }
+        CallKind::Openat => {
+            emit_openat_body(&mut b);
+        }
+        CallKind::Stat(slot) => {
+            let on_err = b.new_label();
+            let done = b.new_label();
+            b.emit(sub_imm(SP, SP, 192));
+            b.emit(stp_off(FP, LR, SP, 0));
+            b.emit(stp_off(X19, X20, SP, 2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X20, X1));
+            b.emit(add_imm(X19, SP, 32));
+            b.emit(mov_reg(X1, X19));
+            b.call_import(slot);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Ne, on_err);
+            emit_translate_stat_buf(&mut b);
+            b.emit(movz(X0, 0, 0));
+            b.b(done);
+            b.bind(on_err);
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_off(X19, X20, SP, 2));
+            b.emit(ldp_off(FP, LR, SP, 0));
+            b.emit(add_imm(SP, SP, 192));
+            b.emit(RET);
+        }
+        CallKind::Newfstatat => {
+            let do_fstatat = b.new_label();
+            let skip_nf = b.new_label();
+            let after_call = b.new_label();
+            let on_err = b.new_label();
+            let done = b.new_label();
+            b.emit(sub_imm(SP, SP, 192));
+            b.emit(stp_off(FP, LR, SP, 0));
+            b.emit(stp_off(X19, X20, SP, 2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X20, X2));
+            b.emit(add_imm(X19, SP, 32));
+            b.load_imm(X9, 0x1000);
+            b.emit(and_reg(X9, X3, X9));
+            b.emit(cmp_imm(X9, 0));
+            b.b_cond(Cond::Eq, do_fstatat);
+            b.emit(mov_reg(X1, X19));
+            b.call_import(IMP_FSTAT);
+            b.b(after_call);
+
+            b.bind(do_fstatat);
+            fix_dirfd(&mut b, X0);
+            b.emit(movz(X9, 0x100, 0));
+            b.emit(and_reg(X9, X3, X9));
+            b.emit(movz(X3, 0, 0));
+            b.emit(cmp_imm(X9, 0));
+            b.b_cond(Cond::Eq, skip_nf);
+            b.emit(movz(X3, 0x20, 0));
+            b.bind(skip_nf);
+            b.emit(mov_reg(X2, X19));
+            b.call_import(IMP_FSTATAT);
+
+            b.bind(after_call);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Ne, on_err);
+            emit_translate_stat_buf(&mut b);
+            b.emit(movz(X0, 0, 0));
+            b.b(done);
+            b.bind(on_err);
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_off(X19, X20, SP, 2));
+            b.emit(ldp_off(FP, LR, SP, 0));
+            b.emit(add_imm(SP, SP, 192));
+            b.emit(RET);
+        }
+        CallKind::Getdents64 => {
+            let on_le = b.new_label();
+            let rec_loop = b.new_label();
+            let copy_loop = b.new_label();
+            let copy_done = b.new_label();
+            let done = b.new_label();
+            b.emit(sub_imm(SP, SP, 64));
+            b.emit(stp_off(FP, LR, SP, 0));
+            b.emit(stp_off(X19, X20, SP, 2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X19, X1));
+            b.emit(str_uoff(Width::B64, XZR, SP, 4));
+            b.emit(uxt(Width::B32, X2, X2));
+            b.emit(add_imm(X3, SP, 32));
+            b.call_import(IMP_GETDIRENTRIES64);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Le, on_le);
+
+            b.emit(mov_reg(X9, X19));
+            b.emit(add_reg(X10, X19, X0));
+            b.bind(rec_loop);
+            b.emit(cmp_reg(X9, X10));
+            b.b_cond(Cond::Hs, done);
+            b.emit(ldr_uoff(Width::B16, X11, X9, 8));
+            b.emit(cmp_imm(X11, 0));
+            b.b_cond(Cond::Eq, done);
+            b.emit(ldr_uoff(Width::B16, X12, X9, 9));
+            b.emit(ldr_uoff(Width::B8, X13, X9, 20));
+            b.emit(str_uoff(Width::B8, X13, X9, 18));
+            b.emit(add_imm(X14, X9, 21));
+            b.emit(add_imm(X15, X9, 19));
+            b.emit(add_imm(X12, X12, 1));
+
+            b.bind(copy_loop);
+            b.emit(cmp_imm(X12, 0));
+            b.b_cond(Cond::Eq, copy_done);
+            b.emit(ldr_uoff(Width::B8, X13, X14, 0));
+            b.emit(str_uoff(Width::B8, X13, X15, 0));
+            b.emit(add_imm(X14, X14, 1));
+            b.emit(add_imm(X15, X15, 1));
+            b.emit(sub_imm(X12, X12, 1));
+            b.b(copy_loop);
+
+            b.bind(copy_done);
+            b.emit(add_reg(X9, X9, X11));
+            b.b(rec_loop);
+
+            b.bind(on_le);
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_off(X19, X20, SP, 2));
+            b.emit(ldp_off(FP, LR, SP, 0));
+            b.emit(add_imm(SP, SP, 64));
+            b.emit(RET);
+        }
+        CallKind::SchedAffinity => {
+            let gt0 = b.new_label();
+            let full_loop = b.new_label();
+            let after_full = b.new_label();
+            let done = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -4));
+            b.emit(stp_off(X19, X20, SP, 2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(mov_reg(X19, X2));
+            b.emit(uxt(Width::B32, X20, X1));
+            b.emit(movz(X0, 58, 0)); // _SC_NPROCESSORS_ONLN
+            b.call_import(IMP_SYSCONF);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Gt, gt0);
+            b.emit(movz(X0, 1, 0));
+            b.bind(gt0);
+
+            b.emit(mov_reg(X9, X0));
+            b.emit(mov_reg(X10, X19));
+            b.emit(mov_reg(X11, X20));
+            b.bind(full_loop);
+            b.emit(cmp_imm(X9, 8));
+            b.b_cond(Cond::Lo, after_full);
+            b.emit(cmp_imm(X11, 0));
+            b.b_cond(Cond::Eq, after_full);
+            b.emit(movz(X12, 0xFF, 0));
+            b.emit(str_uoff(Width::B8, X12, X10, 0));
+            b.emit(add_imm(X10, X10, 1));
+            b.emit(sub_imm(X9, X9, 8));
+            b.emit(sub_imm(X11, X11, 1));
+            b.b(full_loop);
+
+            b.bind(after_full);
+            b.emit(cmp_imm(X9, 0));
+            b.b_cond(Cond::Eq, done);
+            b.emit(cmp_imm(X11, 0));
+            b.b_cond(Cond::Eq, done);
+            b.emit(movz(X12, 1, 0));
+            b.emit(lslv(X12, X12, X9));
+            b.emit(sub_imm(X12, X12, 1));
+            b.emit(str_uoff(Width::B8, X12, X10, 0));
+            b.emit(add_imm(X10, X10, 1));
+
+            b.bind(done);
+            b.emit(sub_reg(X0, X10, X19));
+            b.emit(ldp_off(X19, X20, SP, 2));
+            b.emit(ldp_post(FP, LR, SP, 4));
+            b.emit(RET);
+        }
+        CallKind::Report => {
+            b.emit(mov_reg(X2, X1));
+            b.emit(mov_reg(X1, X0));
+            b.emit(movz(X0, 2, 0));
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.call_import(IMP_WRITE);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Clock => {
+            let skip = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(cmp_imm(X0, 1));
+            b.b_cond(Cond::Ne, skip);
+            b.emit(movz(X0, 6, 0));
+            b.bind(skip);
+            b.call_import(IMP_CLOCK_GETTIME);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Getrandom => {
+            let no_clamp = b.new_label();
+            let on_err = b.new_label();
+            let done = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -4));
+            b.emit(stp_off(X19, X20, SP, 2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(cmp_imm(X1, 256));
+            b.b_cond(Cond::Ls, no_clamp);
+            b.emit(movz(X1, 256, 0));
+            b.bind(no_clamp);
+            b.emit(mov_reg(X19, X1));
+            b.call_import(IMP_GETENTROPY);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Ne, on_err);
+            b.emit(mov_reg(X0, X19));
+            b.b(done);
+            b.bind(on_err);
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_off(X19, X20, SP, 2));
+            b.emit(ldp_post(FP, LR, SP, 4));
+            b.emit(RET);
+        }
+        CallKind::Pipe2 => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.call_import(IMP_PIPE);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Accept(has_flags) => {
+            // Darwin's new socket copies O_NONBLOCK from the one that listens, and Linux's doesn't.
+            let failed = b.new_label();
+            enter(&mut b);
+            b.emit(if has_flags { mov_reg(X20, X3) } else { movz(X20, 0, 0) });
+            emit_sockaddr_result(&mut b, IMP_ACCEPT, X1, X2);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, failed);
+            b.emit(mov_reg(X21, X0));
+            apply_descriptor_flags(&mut b, X21, X20);
+            b.emit(mov_reg(X0, X21));
+            b.bind(failed);
+            leave(&mut b);
+        }
+        CallKind::Ioctl(request) => {
+            b.emit(sub_imm(SP, SP, 32));
+            b.emit(stp_off(FP, LR, SP, 2));
+            b.emit(str_uoff(Width::B64, X2, SP, 0));
+            b.load_imm(X1, request);
+            b.call_import(IMP_IOCTL);
+            check_int_error(&mut b);
+            b.emit(ldp_off(FP, LR, SP, 2));
+            b.emit(add_imm(SP, SP, 32));
+            b.emit(RET);
+        }
+        CallKind::GetsockoptError(level, optname) => {
+            let done = b.new_label();
+            enter(&mut b);
+            b.emit(mov_reg(X19, X3));
+            b.emit(movz(X1, level, 0));
+            b.emit(movz(X2, optname, 0));
+            b.call_import(IMP_GETSOCKOPT);
+            check_int_error(&mut b);
+            b.cbnz(X0, done);
+            b.emit(ldr_uoff(Width::B32, X0, X19, 0));
+            map_errno(&mut b);
+            b.emit(str_uoff(Width::B32, X0, X19, 0));
+            b.emit(movz(X0, 0, 0));
+            b.bind(done);
+            leave(&mut b);
+        }
+        CallKind::Getcwd => {
+            let on_null = b.new_label();
+            let scan = b.new_label();
+            let scan_done = b.new_label();
+            let done = b.new_label();
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.call_import(IMP_GETCWD);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Eq, on_null);
+            b.emit(mov_reg(X9, X0));
+            b.bind(scan);
+            b.emit(ldr_uoff(Width::B8, X10, X9, 0));
+            b.emit(cmp_imm(X10, 0));
+            b.b_cond(Cond::Eq, scan_done);
+            b.emit(add_imm(X9, X9, 1));
+            b.b(scan);
+            b.bind(scan_done);
+            b.emit(sub_reg(X0, X9, X0));
+            b.emit(add_imm(X0, X0, 1));
+            b.b(done);
+            b.bind(on_null);
+            b.emit(movn(X0, 0, 0));
+            check_posix_error(&mut b);
+            b.bind(done);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Socket => {
+            // Translate Linux AF_INET6 (10) -> Darwin AF_INET6 (30), strip Linux
+            // SOCK_NONBLOCK/SOCK_CLOEXEC flags before `_socket`, enable SO_NOSIGPIPE
+            // on Darwin TCP sockets, and apply O_NONBLOCK / FD_CLOEXEC via `_fcntl`.
+            let not_v6 = b.new_label();
+            let on_err = b.new_label();
+            let skip_nosigpipe = b.new_label();
+            let check_nb = b.new_label();
+            let check_cloexec = b.new_label();
+            let ret_fd = b.new_label();
+            let done = b.new_label();
+
+            b.emit(sub_imm(SP, SP, 64));
+            b.emit(stp_off(FP, LR, SP, 2));
+            b.emit(stp_off(X19, X20, SP, 4));
+            b.emit(stp_off(X21, X22, SP, 6));
+
+            // AF_INET6: Linux 10 -> Darwin 30
+            b.emit(cmp_imm(X0, 10));
+            b.b_cond(Cond::Ne, not_v6);
+            b.emit(movz(X0, 30, 0));
+            b.bind(not_v6);
+
+            b.emit(mov_reg(X19, X0)); // translated domain
+            b.emit(mov_reg(X20, X1)); // original type + Linux flags
+            b.emit(movz(X9, 0xff, 0));
+            b.emit(and_reg(X1, X1, X9));
+            b.call_import(IMP_SOCKET);
+            b.emit(cmp_imm(X0, 0));
+            b.b_cond(Cond::Lt, on_err);
+            b.emit(mov_reg(X21, X0)); // fd
+
+            // Apply SO_NOSIGPIPE (0x1022) on AF_INET (2) / AF_INET6 (30) SOCK_STREAM (1).
+            b.emit(movz(X9, 0xff, 0));
+            b.emit(and_reg(X9, X20, X9));
+            b.emit(cmp_imm(X9, 1));
+            b.b_cond(Cond::Ne, check_nb);
+            b.emit(cmp_imm(X19, 2));
+            b.b_cond(Cond::Eq, skip_nosigpipe);
+            b.emit(cmp_imm(X19, 30));
+            b.b_cond(Cond::Ne, check_nb);
+            b.bind(skip_nosigpipe);
+            b.emit(movz(X9, 1, 0));
+            b.emit(str_uoff(Width::B32, X9, SP, 0));
+            b.emit(mov_reg(X0, X21));
+            b.emit(movz(X1, 0xffff, 0)); // Darwin SOL_SOCKET
+            b.emit(movz(X2, 0x1022, 0)); // Darwin SO_NOSIGPIPE
+            b.emit(mov_sp(X3, SP));
+            b.emit(movz(X4, 4, 0));
+            b.call_import(IMP_SETSOCKOPT);
+
+            // Apply O_NONBLOCK (Darwin 4) if Linux SOCK_NONBLOCK (0x800) was requested.
+            b.bind(check_nb);
+            b.emit(movz(X9, 0x800, 0));
+            b.emit(and_reg(X9, X20, X9));
+            b.cbz(X9, check_cloexec);
+            b.emit(movz(X10, 4, 0)); // Darwin O_NONBLOCK
+            b.emit(str_uoff(Width::B64, X10, SP, 0)); // Apple Silicon variadic arg
+            b.emit(mov_reg(X0, X21));
+            b.emit(movz(X1, 4, 0)); // F_SETFL
+            b.call_import(IMP_FCNTL);
+
+            // Apply FD_CLOEXEC (1) if Linux SOCK_CLOEXEC (0x80000) was requested.
+            b.bind(check_cloexec);
+            b.emit(movz(X9, 0x0008, 1)); // 0x80000
+            b.emit(and_reg(X9, X20, X9));
+            b.cbz(X9, ret_fd);
+            b.emit(movz(X10, 1, 0)); // FD_CLOEXEC
+            b.emit(str_uoff(Width::B64, X10, SP, 0)); // Apple Silicon variadic arg
+            b.emit(mov_reg(X0, X21));
+            b.emit(movz(X1, 2, 0)); // F_SETFD
+            b.call_import(IMP_FCNTL);
+
+            b.bind(ret_fd);
+            b.emit(mov_reg(X0, X21));
+            b.b(done);
+
+            b.bind(on_err);
+            check_posix_error(&mut b);
+
+            b.bind(done);
+            b.emit(ldp_off(X21, X22, SP, 6));
+            b.emit(ldp_off(X19, X20, SP, 4));
+            b.emit(ldp_off(FP, LR, SP, 2));
+            b.emit(add_imm(SP, SP, 64));
+            b.emit(RET);
+        }
+        CallKind::SockaddrCall(imp, addr, len) => {
+            // Translate Linux sockaddr_in ([2, 0]) -> Darwin ([16, 2]) and Linux
+            // sockaddr_in6 ([10, 0]) -> Darwin ([28, 30]) into a stack copy while
+            // passing already-Darwin-formatted sockaddrs through unchanged.
+            let passthrough = b.new_label();
+            let copy_loop = b.new_label();
+            let check_v6 = b.new_label();
+            let not_unix = b.new_label();
+            let do_call = b.new_label();
+
+            b.emit(sub_imm(SP, SP, 160));
+            b.emit(stp_off(FP, LR, SP, 16));
+
+            b.cbz(addr, passthrough);
+            b.cbz(len, passthrough);
+            b.emit(cmp_imm(len, 128));
+            b.b_cond(Cond::Hi, passthrough);
+
+            // Copy the address to SP.
+            b.emit(mov_reg(X9, len));
+            b.emit(mov_reg(X10, addr));
+            b.emit(mov_sp(X11, SP));
+            b.bind(copy_loop);
+            b.emit(ldr_uoff(Width::B8, X12, X10, 0));
+            b.emit(str_uoff(Width::B8, X12, X11, 0));
+            b.emit(add_imm(X10, X10, 1));
+            b.emit(add_imm(X11, X11, 1));
+            b.emit(sub_imm(X9, X9, 1));
+            b.cbnz(X9, copy_loop);
+
+            b.emit(ldr_uoff(Width::B8, X9, SP, 0));
+            b.emit(ldr_uoff(Width::B8, X10, SP, 1));
+
+            // Linux AF_INET: len >= 16, b0 == 2, b1 == 0 -> [16, 2]. Linux ignores what follows the
+            // address, but Darwin wants its exact length.
+            b.emit(cmp_imm(len, 16));
+            b.b_cond(Cond::Lo, check_v6);
+            b.emit(cmp_imm(X9, 2));
+            b.b_cond(Cond::Ne, check_v6);
+            b.cbnz(X10, check_v6);
+            b.emit(movz(X11, 16, 0));
+            b.emit(movz(X12, 2, 0));
+            b.emit(str_uoff(Width::B8, X11, SP, 0));
+            b.emit(str_uoff(Width::B8, X12, SP, 1));
+            b.emit(movz(len, 16, 0));
+            b.b(do_call);
+
+            // AF_UNIX: b0 == 1, b1 == 0 -> [len, 1]
+            b.bind(check_v6);
+            b.emit(cmp_imm(X9, 1));
+            b.b_cond(Cond::Ne, not_unix);
+            b.cbnz(X10, do_call);
+            b.emit(str_uoff(Width::B8, len, SP, 0));
+            b.emit(str_uoff(Width::B8, X9, SP, 1));
+            b.b(do_call);
+            b.bind(not_unix);
+
+            // Linux AF_INET6: len >= 28, b0 == 10, b1 == 0 -> [28, 30]
+            b.emit(cmp_imm(len, 28));
+            b.b_cond(Cond::Lo, do_call);
+            b.emit(cmp_imm(X9, 10));
+            b.b_cond(Cond::Ne, do_call);
+            b.cbnz(X10, do_call);
+            b.emit(movz(X11, 28, 0));
+            b.emit(movz(X12, 30, 0));
+            b.emit(str_uoff(Width::B8, X11, SP, 0));
+            b.emit(str_uoff(Width::B8, X12, SP, 1));
+            b.emit(movz(len, 28, 0));
+
+            b.bind(do_call);
+            b.emit(mov_sp(addr, SP));
+
+            b.bind(passthrough);
+            b.call_import(imp);
+            check_posix_error(&mut b);
+            b.emit(ldp_off(FP, LR, SP, 16));
+            b.emit(add_imm(SP, SP, 160));
+            b.emit(RET);
+        }
+        CallKind::SockaddrResult(imp, addr, len) => {
+            if imp == IMP_RECVFROM {
+                map_message_flags(&mut b, X3);
+            }
+            emit_sockaddr_result(&mut b, imp, addr, len);
+            b.emit(RET);
+        }
+        CallKind::RecvfromNoAddress => {
+            // Darwin reads a length even where there is no address.
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            map_message_flags(&mut b, X3);
+            b.emit(movz(X4, 0, 0));
+            b.emit(movz(X5, 0, 0));
+            b.call_import(IMP_RECVFROM);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Setsockopt(level, optname) => {
+            b.emit(stp_pre(FP, LR, SP, -2));
+            b.emit(mov_sp(FP, SP));
+            b.emit(movz(X1, level, 0));
+            b.emit(movz(X2, optname, 0));
+            b.call_import(IMP_SETSOCKOPT);
+            check_posix_error(&mut b);
+            b.emit(ldp_post(FP, LR, SP, 2));
+            b.emit(RET);
+        }
+        CallKind::Absent => {
+            b.emit(movn(X0, 37, 0)); // -38 (-ENOSYS)
+            b.emit(RET);
+        }
+        CallKind::Refused(reason) => return Err(reason),
+    }
+    b.resolve_labels();
+    Ok(b)
+}
+
+// ---- LC_MAIN Entrypoint (`Start`)
+
+/// Emits the dyld entry that consumes argv and envp in X1 and X2, initializes Rattle's reserved registers, and exits with main's X0.
+pub fn emit_start(main_key: ItemKey) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let mmap_ok = b.new_label();
+
+    // VERY FIRST instruction: BaseReg = VA of Start, then subtract start_offset -> image base!
+    runtime::emit_image_base(&mut b);
+    b.emit(mov_reg(X19, X1)); // argv
+    b.emit(mov_reg(X20, X2)); // envp
+
+    // 1. Relocate all static pointers in [PointersStart .. PointersEnd)
+    runtime::emit_relocations(&mut b);
+
+    // 2. Copy argv & envp into mmap'd buffer and store 6 bounds in RT_BOUNDS (static 2001)
+    runtime::emit_arguments_size(&mut b);
+    b.emit(movz(X0, 0, 0));
+    b.emit(movz(X2, 3, 0));
+    b.emit(movz(X3, 0x1002, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    b.call_import(IMP_MMAP);
+    b.emit(cmn_imm(X0, 1));
+    b.b_cond(Cond::Ne, mmap_ok);
+    b.emit(brk(2));
+    b.bind(mmap_ok);
+
+    runtime::emit_copy_arguments(&mut b);
+
+    // 3. Ignore SIGPIPE, so that writing to a pipe with no reader is an error, as on x86-64
+    b.emit(movz(X0, runtime::SIGPIPE, 0));
+    b.emit(movz(X1, 1, 0)); // SIG_IGN
+    b.call_import(IMP_SIGNAL);
+
+    // 4. Init Rattle registers and call `main`
+    b.emit(movz(TLS_REG, 0, 0));
+    b.emit(movz(FP, 0, 0));
+    b.sub_const(LIMIT_REG, SP, 0x1E0_0000); // 30 MiB stack budget on main thread (32 MiB LC_MAIN stack)
+    b.call_item(main_key);
+
+    // 5. Exit with main's return status in X0
+    b.call_import(IMP_EXIT);
+    b.emit(brk(0));
+    b.resolve_labels();
+    b
+}

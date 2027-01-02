@@ -15,8 +15,9 @@ ghost { from std.List use map };
 
 use crate::ids::Ids;
 use crate::{bodies, config, notes};
+use arm64_macos::{Arm64Cpu, Arm64Os, Crossing};
 use backend::{Built, Config, Program, Retry};
-use cli::arguments::Arguments;
+use cli::arguments::{Arguments, Level};
 use cli::{disk, messages, mir_file};
 use codegen::BuildError;
 use object::Rope;
@@ -35,6 +36,21 @@ pub fn write_executable(
     config: RuntimeConfig,
     pool: &Pool,
 ) -> Result<(), String> {
+    if let Some(machine) = arguments.arm64() {
+        let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+        let program = Program {
+            crates: verdict.crates(),
+            hints: &hints,
+            assembly: &[],
+            main: verdict.main(),
+            limits: verdict.limits(),
+            runtime: config,
+        };
+        let image = arm64_image(machine, arguments, program, &[], None, pool)?;
+        ids.with_own()?;
+        note_unproved_code()?;
+        return disk::write_executable(arguments.output, &image);
+    }
     let bytes = executable(arguments, verdict, config, pool)?;
     ids.with_own()?;
 
@@ -45,6 +61,58 @@ pub fn write_executable(
         &error,
     ));
     disk::end_executable(arguments.output, file, &partial, outcome)
+}
+
+/// A verdict on x86-64 covers the bytes that it writes, so one that doesn't says so.
+#[never_panics]
+#[unconfined]
+pub fn note_unproved_code() -> Result<(), String> {
+    disk::note("the verdict covers this program's MIR, but no theorem covers the ARM64 code made from it")
+}
+
+/// The executable of a build or a verdict on ARM64. A verdict is about the MIR, and no theorem covers what
+/// this makes of it. `crossings` are the verdict's foreign functions, and `dylib` is where they are.
+#[never_panics]
+#[unconfined]
+pub fn arm64_image(
+    (os, cpu): (Arm64Os, Arm64Cpu),
+    arguments: &Arguments<'_>,
+    program: Program<'_>,
+    crossings: &[&Crossing],
+    dylib: Option<&str>,
+    pool: &Pool,
+) -> Result<Rope, String> {
+    let optimized = if let Level::O3 = arguments.level() {
+        let mut settings = config::of(arguments).keeping_atomics();
+        // ARM64 makes its own copies of generic code and uses the generic ABI for indirect calls.
+        if let Some(optimizer) = settings.optimizer_mut() {
+            optimizer.budget.specializes_pointers = false;
+        }
+        match worded(arguments, backend::optimized_mir(program, settings, pool)) {
+            Ok(changed) => changed,
+            Err(message) if arguments.refuses_fallback => return Err(message),
+            Err(message) => {
+                disk::note(&format!("note: using original MIR after O3 failed: {message}"))?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (units, original) = match &optimized {
+        Some(changed) => (changed.units.as_slice(), Some(program.crates)),
+        None => (program.crates, None),
+    };
+    let program = arm64_macos::Program {
+        units,
+        original,
+        crossings,
+        main_crate: arguments.crate_name,
+        dylib,
+        dynamic_linker: arguments.dynamic_linker,
+        limits: program.limits,
+    };
+    Ok(Rope::from_vec(arm64_macos::compile_program(os, cpu, &program)?))
 }
 
 /// The last `requires` is for a verdict with an `asm fn`.

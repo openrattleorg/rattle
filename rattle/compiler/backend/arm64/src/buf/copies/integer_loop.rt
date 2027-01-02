@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{BranchKind, CodeBuf, DATA, DEST, LEFT, RIGHT, fields};
+use crate::arm64::*;
+use crate::buf::FixupKind;
+
+// Try a single small loop with no calls, no hidden register uses, no
+// incoming edges except fallthrough and only MIR flag tests as exits.
+// Unused volatile registers then need no saves on entry or exit.
+impl CodeBuf {
+    /// Hoists eligible two-word constants before the function's first loop, if that loop is supported, using
+    /// registers from X2..X15 that the loop doesn't use.
+    #[partial]
+    pub(crate) fn lift_literals(&mut self) {
+        let n = self.words.len();
+        if n >= 262144 { return; }
+        let mut start = n;
+        let mut end = 0usize;
+        for p in &self.patches {
+            if let BranchKind::B = p.kind {
+                if let Some(Some(to)) = self.labels.get(p.label) {
+                    if *to < p.word_idx {
+                        start = *to;
+                        end = p.word_idx;
+                        break;
+                    }
+                }
+            }
+        }
+        if start >= end { return; }
+        let mut locked = vec![false; n];
+        let mut edge = vec![false; n];
+        let mut flags = vec![false; n];
+        for p in &self.patches {
+            let Some(Some(to)) = self.labels.get(p.label) else { return; };
+            let inside = *to >= start && *to <= end;
+            let pc = p.word_idx;
+            if pc < start || pc > end {
+                if inside { return; }
+                continue;
+            }
+            match p.kind {
+                BranchKind::B if inside => {}
+                BranchKind::Flags(_) => {
+                    if let Some(slot) = flags.get_mut(pc) { *slot = true; }
+                }
+                _ => return,
+            }
+            if let Some(slot) = edge.get_mut(pc) { *slot = true; }
+        }
+        for f in &self.fixups {
+            let pc = f.word_idx;
+            if pc >= start && pc <= end {
+                if let FixupKind::Branch { .. } = f.kind { return; }
+                if let Some(slot) = locked.get_mut(pc) { *slot = true; }
+            }
+        }
+        for pos in &self.labels {
+            if let Some(i) = pos {
+                if let Some(slot) = locked.get_mut(i.wrapping_sub(1)) { *slot = true; }
+                if let Some(slot) = locked.get_mut(i.wrapping_sub(2)) { *slot = true; }
+            }
+        }
+        let mut free = 0x0000_fffcu32; // X2..X15
+        let mut live = u32::MAX;
+        let mut after = vec![u32::MAX; n];
+        for i in (start..end).rev() {
+            if edge.get(i).copied().unwrap_or(false) {
+                live = if flags.get(i).copied().unwrap_or(false) { u32::MAX << 18 } else { u32::MAX };
+                continue;
+            }
+            let Some(&w) = self.words.get(i) else { return; };
+            if let Some(slot) = after.get_mut(i) { *slot = live; }
+            let rd = 1u32 << (w & 31);
+            if w & 0xff80_0000 == movk(0, 0, 0) {
+                free &= !rd;
+                live |= rd;
+                continue;
+            }
+            let use_of = fields(w);
+            if use_of == 0 { return; }
+            let mut read = 0u32;
+            if use_of & LEFT != 0 { read |= 1u32 << ((w >> 5) & 31); }
+            if use_of & RIGHT != 0 { read |= 1u32 << ((w >> 16) & 31); }
+            if use_of & DATA != 0 { read |= rd; }
+            if use_of & DEST != 0 {
+                free &= !rd;
+                live &= !rd;
+            }
+            free &= !read;
+            live |= read;
+        }
+        let mut prefix = Vec::new();
+        let mut remove = vec![false; n];
+        for i in start..end {
+            if free == 0 { break; }
+            if locked.get(i).copied().unwrap_or(true) { continue; }
+            let j = i.wrapping_add(1);
+            let k = i.wrapping_add(2);
+            let Some(&a) = self.words.get(i) else { break; };
+            let Some(&b) = self.words.get(j) else { break; };
+            let Some(&c) = self.words.get(k) else { break; };
+            let tmp = a & 31;
+            if tmp == XZR || a & 0xffe0_0000 != movz(0, 0, 0)
+                || b & 0xffe0_001f != movk(tmp, 0, 1) { continue; }
+            // The low-word mask folds into its consumer in the integer pass.
+            if a == movz(tmp, 65535, 0) && b == movk(tmp, 65535, 1) { continue; }
+            let rn = (c >> 5) & 31;
+            let rd = c & 31;
+            if rn == tmp || (c != mul(rd, rn, tmp) && c != add_reg(rd, rn, tmp)
+                && c != sub_reg(rd, rn, tmp) && c != cmp_reg(rn, tmp)) { continue; }
+            if rd != tmp && after.get(k).copied().unwrap_or(u32::MAX) & (1u32 << tmp) != 0 { continue; }
+            let reg = free.trailing_zeros();
+            free &= !(1u32 << reg);
+            prefix.push((a & !31u32) | reg);
+            prefix.push((b & !31u32) | reg);
+            if let Some(f) = remove.get_mut(i) { *f = true; }
+            if let Some(f) = remove.get_mut(j) { *f = true; }
+            if let Some(slot) = self.words.get_mut(k) { *slot = (c & !0x001f_0000) | (reg << 16); }
+        }
+        if prefix.is_empty() { return; }
+        let mut now = Vec::with_capacity(n.wrapping_add(1));
+        let mut out = Vec::with_capacity(n);
+        for (pc, &word) in self.words.iter().enumerate() {
+            if pc == start {
+                for &w in &prefix { out.push(w); }
+            }
+            now.push(out.len());
+            if !remove.get(pc).copied().unwrap_or(false) { out.push(word); }
+        }
+        now.push(out.len());
+        self.reindex(&now);
+        self.words = out;
+    }
+}

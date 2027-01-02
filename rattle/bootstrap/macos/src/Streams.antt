@@ -1,0 +1,62 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- ARM64 memory copy/fill loops: write X2 bytes at X4, reading from X3 or filling with X0.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.assembler.specs.Instructions use Bits64, Bits8, Width
+from RattleIntegers.Integer use negative
+from RattleMacOS.Arm64 use Cond, Reg, add_imm, cmp_imm, ldr_uoff, ldur, str_uoff, stur, sub_imm, width_bytes
+from RattleMacOS.Code use Code, insn, insns, jump_back, jump_if, jump_if_size, jump_size, size_of, ◌++◌
+from std.List use [], ◌∷◌
+
+pub data Way : Type 0 where
+  up down fill : Way
+
+abbrev pub count_down : (bytes : ℕ) → Code
+count_down bytes = insn (sub_imm Reg.X2 Reg.X2 bytes)
+
+abbrev pub turn : Way → Width → Code
+turn up w =
+    let step = width_bytes w in
+    insns [
+      ldr_uoff w Reg.X0 Reg.X3 0,
+      str_uoff w Reg.X0 Reg.X4 0,
+      add_imm Reg.X3 Reg.X3 step,
+      add_imm Reg.X4 Reg.X4 step
+    ]
+    ++ count_down step
+turn down w =
+    let step = width_bytes w in
+    let neg_step = negative step in
+    insns [
+      ldur w Reg.X0 Reg.X3 neg_step,
+      stur w Reg.X0 Reg.X4 neg_step,
+      sub_imm Reg.X3 Reg.X3 step,
+      sub_imm Reg.X4 Reg.X4 step
+    ]
+    ++ count_down step
+turn fill w =
+    let step = width_bytes w in
+    insns [ str_uoff w Reg.X0 Reg.X4 0, add_imm Reg.X4 Reg.X4 step ] ++ count_down step
+
+abbrev pub while_fits : Way → Width → Code
+while_fits way w =
+    let test = insn (cmp_imm Reg.X2 (width_bytes w)) in
+    let body = turn way w in
+    test
+    ++ jump_if Cond.Lo (size_of body + jump_size)
+    ++ body
+    ++ jump_back (size_of test + jump_if_size + size_of body + jump_size)
+
+unfoldable pub bytes_up : Code
+bytes_up = while_fits up Bits8
+
+unfoldable pub all_up : Code
+all_up = while_fits up Bits64 ++ bytes_up
+
+unfoldable pub all_down : Code
+all_down = while_fits down Bits64 ++ while_fits down Bits8
+
+unfoldable pub all_filled : Code
+all_filled = while_fits fill Bits64 ++ while_fits fill Bits8

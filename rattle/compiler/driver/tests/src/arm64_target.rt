@@ -1,0 +1,82 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A step that has nothing to do for an ARM64 target refuses it. `link`, say, writes a program for x86-64.
+
+use cli::arguments::Arguments;
+
+const REFUSED: &str = "error: only `build`, `arm64-link`, `verdict` and the steps that read source and write neither machine code nor a proof take an ARM64 target";
+
+fn parse(words: &[&str]) -> Result<(), String> {
+    let all: Vec<String> = words.iter().map(|it| String::from(*it)).collect();
+    match Arguments::parse_on(&all, false) {
+        Ok(_) => Ok(()),
+        Err(message) => Err(message),
+    }
+}
+
+/// Each step with its options and its input.
+const TAKE_IT: &[&[&str]] = &[
+    &["build", "--unproved", "app=main.rt"],
+    &["interface", "--codegen-output", "app.rtc", "main.rt"],
+    &["codegen-interface", "main.rt"],
+    &["mir", "main.rt"],
+    &["analysis", "main.rt"],
+    &["bodies", "main.rt"],
+    &["expand", "main.rt"],
+    &["lint", "main.rt"],
+    &["test-list", "main.rt"],
+    &["arm64-link", "--unproved", "app.mir"],
+    &["verdict", "app.theorem"],
+];
+const REFUSE_IT: &[&[&str]] = &[
+    &["export", "app.bodies"],
+    &["object", "app.bodies"],
+    &["object", "--baseline", "main.rt"],
+    &["object", "-O3", "app.bodies"],
+    &["imports", "app.object"],
+    &["link", "--unproved", "app.object"],
+    &["archive", "--unproved", "app.object"],
+    &["interpret", "app.mir"],
+    &["logic"],
+    &["contracts", "main.rt"],
+    &["theorem", "main.rt"],
+    &["typing", "app.theorem"],
+];
+
+/// What they write for a program that unwinds goes through the objects, and those are x86-64 code.
+#[test]
+fn no_step_builds_a_part_that_unwinds_for_arm64() {
+    for step in TAKE_IT.iter().filter(|it| it[0] != "mir" && it[0] != "verdict") {
+        let mut words = vec![step[0], "--crate-name", "app", "--output", "app", "--panic", "unwind"];
+        words.extend(step[1..].iter().copied());
+        let refused = Err(String::from(
+            "error: no panic unwinds on ARM64 yet, so an ARM64 target takes no `--panic unwind`",
+        ));
+        // `arm64-link` writes for ARM64 without being told.
+        let expected = if step[0] == "arm64-link" { refused.clone() } else { Ok(()) };
+        assert_eq!(parse(&words), expected, "{words:?}");
+        for target in ["arm64-macos", "aarch64-linux"] {
+            let mut words = words.clone();
+            words.extend(["--target", target]);
+            assert_eq!(parse(&words), refused, "{words:?}");
+        }
+    }
+}
+
+#[test]
+fn a_step_takes_an_arm64_target_or_refuses_it() {
+    for (steps, expected) in [(TAKE_IT, Ok(())), (REFUSE_IT, Err(String::from(REFUSED)))] {
+        for step in steps {
+            let mut words = vec![step[0], "--crate-name", "app", "--output", "app"];
+            words.extend(step[1..].iter().copied());
+            // Without the target, each of them is right.
+            assert_eq!(parse(&words), Ok(()), "{words:?}");
+            for target in ["arm64-macos", "aarch64-linux"] {
+                let mut words = words.clone();
+                words.extend(["--target", target]);
+                assert_eq!(parse(&words), expected, "{words:?}");
+            }
+        }
+    }
+}

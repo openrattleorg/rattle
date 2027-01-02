@@ -1,0 +1,645 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Links a program: finds what its `main` reaches, compiles what has no compiled piece yet, and makes the
+//! image. There is no other way to an image, so a clean build and a later round of an incremental one
+//! differ only in what the cache holds.
+
+use crate::Crossing;
+use crate::buf::*;
+use crate::canon::{Canon, CanonTarget, KnownTypes};
+use crate::data::{self, Interner};
+use crate::emit;
+use crate::image::{
+    BRANCH_REACH, Contents, POINTER_ENTRY_SIZE, Section, SectionBytes, Sizes, TargetMap,
+};
+use crate::index::{Index, adapter_of};
+use crate::piece::{Code, Data, DataSection};
+use crate::runtime;
+use crate::target::{Arm64Cpu, Arm64Os, Imports};
+use base::ItemId;
+use codegen::Unit;
+use layout::{Concrete, Types};
+use mir::{Declaration, Generics, ThreadLocal};
+use std::collections::{HashMap, HashSet};
+
+/// The items that are in every image.
+const ALWAYS: [u64; 11] = [
+    RT_START,
+    RT_PANIC,
+    RT_OVERFLOW,
+    RT_MAP_PAGES,
+    RT_UNMAP_PAGES,
+    RT_REMAP_PAGES,
+    RT_WAIT,
+    RT_WAKE,
+    RT_SPAWN,
+    RT_SETTINGS,
+    RT_BOUNDS,
+];
+
+/// How many copies of one function a program can have. Each set of generic arguments has its own copy, and
+/// a function that calls itself with types made from its own can need more of them than any memory holds.
+const MAX_COPIES: u32 = 1 << 16;
+
+/// What to link, besides the units.
+#[derive(Drop)]
+pub(crate) struct Request<'a> {
+    pub(crate) main_crate: &'a str,
+    /// Foreign functions whose crossings come from a verdict, not from the units.
+    pub(crate) verdicts: &'a [&'a Crossing],
+    /// The library that has the program's foreign functions, if one was named.
+    pub(crate) dylib: Option<&'a str>,
+    pub(crate) dynamic_linker: Option<&'a str>,
+}
+
+/// Makes images for one target, and keeps the pieces that it compiled.
+#[derive(Drop)]
+pub(crate) struct Linker {
+    os: Arm64Os,
+    cpu: Arm64Cpu,
+    /// Calls are single branch instructions, until a program is too large for them.
+    short_branches: bool,
+    cache: Cache,
+}
+
+/// The compiled pieces. All of them are good: whoever changes the program takes out the stale ones.
+#[derive(Drop)]
+struct Cache {
+    canon: Canon,
+    functions: Vec<Option<Code>>,
+    descriptors: Vec<Option<Data>>,
+    tables: Vec<Option<Data>>,
+    statics: HashMap<u64, Data>,
+    /// The size and alignment of each thread-local.
+    locals: HashMap<u64, (u64, u64)>,
+    syscalls: Vec<Option<Code>>,
+    /// An adapter's code has its import's position.
+    adapters: HashMap<(u64, u32), Code>,
+}
+
+impl Cache {
+    /// Starts an empty cache and the canonical numbering shared by its compiled pieces.
+    fn new() -> Self {
+        Cache {
+            canon: Canon::new(),
+            functions: Vec::new(),
+            descriptors: Vec::new(),
+            tables: Vec::new(),
+            statics: HashMap::new(),
+            locals: HashMap::new(),
+            syscalls: Vec::new(),
+            adapters: HashMap::new(),
+        }
+    }
+}
+
+/// Looks up an occupied dense-ID cache entry, allowing holes from invalidation.
+fn slot<T>(pieces: &[Option<T>], id: u32) -> Option<&T> {
+    pieces.get(id as usize)?.as_ref()
+}
+
+/// Extends the dense cache with empty slots before storing a piece under its ID.
+#[partial]
+fn fill<T: Drop>(pieces: &mut Vec<Option<T>>, id: u32, piece: T) {
+    while pieces.len() <= id as usize {
+        pieces.push(None);
+    }
+    if let Some(slot) = pieces.get_mut(id as usize) {
+        *slot = Some(piece);
+    }
+}
+
+impl Linker {
+    /// Binds a linker to an OS and CPU and starts with direct calls enabled.
+    pub(crate) fn new(os: Arm64Os, cpu: Arm64Cpu) -> Self {
+        Linker { os, cpu, short_branches: true, cache: Cache::new() }
+    }
+
+    /// Forgets every piece, as after a change to a type.
+    pub(crate) fn forget_all(&mut self) {
+        self.cache = Cache::new();
+    }
+
+    /// Forgets the pieces of these functions, statics and thread-locals.
+    #[partial]
+    pub(crate) fn forget_items(&mut self, ids: &HashSet<u64>) {
+        for (callee, piece) in self.cache.functions.iter_mut().enumerate() {
+            if let Some(id) = self.cache.canon.function(callee as u32) {
+                if ids.contains(&id.to_bits()) {
+                    *piece = None;
+                }
+            }
+        }
+        for id in ids {
+            self.cache.statics.remove(id);
+            self.cache.locals.remove(id);
+        }
+    }
+
+    /// Forgets the pieces that depend on which functions are foreign.
+    pub(crate) fn forget_calls(&mut self) {
+        self.cache.functions.clear();
+        self.cache.adapters.clear();
+    }
+
+    /// Makes the executable of a program whose items `index` finds in `units`.
+    #[partial]
+    pub(crate) fn link(
+        &mut self,
+        index: &Index,
+        units: &[&Unit],
+        request: &Request<'_>,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(image) = self.link_once(index, units, request)? {
+            return Ok(image);
+        }
+        // The code is too large for single branches, so everything that has calls is compiled again.
+        self.short_branches = false;
+        self.cache.syscalls.clear();
+        self.forget_calls();
+        self.link_once(index, units, request)?.ok_or_else(
+            || String::from("arm64: text image exceeds branch range"),
+        )
+    }
+
+    /// Gives `None` if single branches may not reach across the program's code.
+    #[partial]
+    fn link_once(
+        &mut self,
+        index: &Index,
+        units: &[&Unit],
+        request: &Request<'_>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let main = ItemId::root(request.main_crate).child("main");
+        if index.function(units, main).is_none() {
+            return Err(format!("error: missing `{}::main`", request.main_crate));
+        }
+        let main = CanonTarget::Function(self.cache.canon.plain_function(main));
+        let mut verdicts = HashMap::new();
+        for &crossing in request.verdicts {
+            if let Some(adapter) = adapter_of(crossing) {
+                verdicts.insert(adapter, crossing);
+            }
+        }
+        let mut round = Round {
+            os: self.os,
+            cpu: self.cpu,
+            short_branches: self.short_branches,
+            index,
+            units,
+            request,
+            verdicts,
+            main,
+            cache: &mut self.cache,
+            types: Types::new(index.types()),
+            known: KnownTypes::new(),
+            work: Worklist::new(),
+            reached: Reached::new(),
+            imports: Imports::new(self.os, request),
+            refused: Vec::new(),
+            routines: HashMap::new(),
+            copies: HashMap::new(),
+        };
+        round.walk()?;
+        round.image()
+    }
+}
+
+/// The items to visit, each once.
+#[derive(Drop)]
+struct Worklist {
+    items: Vec<CanonTarget>,
+    seen: TargetMap,
+}
+
+impl Worklist {
+    /// Starts a traversal with no queued or previously reached targets.
+    fn new() -> Self {
+        Worklist { items: Vec::new(), seen: TargetMap::new() }
+    }
+
+    /// Schedules a reachable target only on its first encounter.
+    #[partial]
+    fn add(&mut self, target: CanonTarget) {
+        if self.seen.insert(target, 0) {
+            self.items.push(target);
+        }
+    }
+
+    /// Schedules a piece's dependencies in encounter order without revisiting earlier targets.
+    #[partial]
+    fn add_all(&mut self, targets: &[CanonTarget]) {
+        for &target in targets {
+            self.add(target);
+        }
+    }
+}
+
+/// The items of the image by section, in the order that they were reached.
+#[derive(Drop)]
+struct Reached {
+    code: Vec<CanonTarget>,
+    constants: Vec<CanonTarget>,
+    data: Vec<CanonTarget>,
+    zeroed: Vec<CanonTarget>,
+    locals: Vec<CanonTarget>,
+}
+
+impl Reached {
+    /// Starts empty section lists for one traversal of the program.
+    fn new() -> Self {
+        Reached {
+            code: Vec::new(),
+            constants: Vec::new(),
+            data: Vec::new(),
+            zeroed: Vec::new(),
+            locals: Vec::new(),
+        }
+    }
+
+    /// Records a reached data target under its assigned file or zero-fill section.
+    fn add_data(&mut self, target: CanonTarget, section: DataSection) {
+        match section {
+            DataSection::Constants => self.constants.push(target),
+            DataSection::Data => self.data.push(target),
+            DataSection::Zeroed => self.zeroed.push(target),
+        }
+    }
+}
+
+/// One link.
+#[derive(Drop)]
+struct Round<'a, 'c> {
+    os: Arm64Os,
+    cpu: Arm64Cpu,
+    short_branches: bool,
+    index: &'a Index,
+    units: &'a [&'a Unit],
+    request: &'a Request<'a>,
+    verdicts: HashMap<u64, &'a Crossing>,
+    main: CanonTarget,
+    cache: &'c mut Cache,
+    types: Types<'a>,
+    known: KnownTypes,
+    work: Worklist,
+    reached: Reached,
+    imports: Imports,
+    /// A line for each reached system call that the program must not have.
+    refused: Vec<String>,
+    /// The code of the reached runtime items.
+    routines: HashMap<u64, Code>,
+    /// How many copies of each function were reached.
+    copies: HashMap<ItemId, u32>,
+}
+
+impl<'a, 'c> Round<'a, 'c> {
+    /// Visits everything that `main` and the runtime need.
+    #[partial]
+    fn walk(&mut self) -> Result<(), String> {
+        self.work.add(self.main);
+        for id in ALWAYS {
+            self.work.add(CanonTarget::Runtime(id));
+        }
+        let mut next: usize = 0;
+        while let Some(&target) = self.work.items.get(next) {
+            self.visit(target)?;
+            next = next.wrapping_add(1);
+        }
+        if !self.refused.is_empty() {
+            return Err(format!(
+                "error: the program can reach system calls that it can't make on {}:{}",
+                self.os.name(),
+                self.refused.concat(),
+            ));
+        }
+        self.add_routines();
+        Ok(())
+    }
+
+    /// Compiles or reuses one reached piece, assigns its section, and queues any dependencies.
+    #[partial]
+    fn visit(&mut self, target: CanonTarget) -> Result<(), String> {
+        match target {
+            CanonTarget::Function(callee) => {
+                self.count_copy(callee)?;
+                if slot(&self.cache.functions, callee).is_none() {
+                    let code = self.compile_function(callee)?;
+                    fill(&mut self.cache.functions, callee, code);
+                }
+                self.reached.code.push(target);
+            }
+            CanonTarget::Descriptor(callee) => {
+                if slot(&self.cache.descriptors, callee).is_none() {
+                    fill(&mut self.cache.descriptors, callee, Data::descriptor(callee));
+                }
+            }
+            CanonTarget::Table(id) => {
+                if slot(&self.cache.tables, id).is_none() {
+                    let table = self.encode_table(id)?;
+                    fill(&mut self.cache.tables, id, table);
+                }
+            }
+            CanonTarget::Static(id) => {
+                if !self.cache.statics.contains_key(&id) {
+                    let data = self.encode_static(id)?;
+                    self.cache.statics.insert(id, data);
+                }
+            }
+            CanonTarget::Local(id) => {
+                if !self.cache.locals.contains_key(&id) {
+                    let extent = self.local_extent(id)?;
+                    self.cache.locals.insert(id, extent);
+                }
+                self.reached.locals.push(target);
+            }
+            CanonTarget::Runtime(id) => {
+                if runtime::cell(id).is_some() {
+                    self.reached.zeroed.push(target);
+                } else {
+                    self.reached.code.push(target);
+                }
+            }
+            CanonTarget::Syscall(call) => {
+                if slot(&self.cache.syscalls, call).is_none() {
+                    match self.compile_syscall(call)? {
+                        Some(code) => fill(&mut self.cache.syscalls, call, code),
+                        None => return Ok(()),
+                    }
+                }
+                self.reached.code.push(target);
+            }
+            CanonTarget::ForeignAdapter(adapter) => {
+                self.add_adapter(adapter)?;
+                self.reached.code.push(target);
+            }
+        }
+        match target {
+            CanonTarget::Function(callee) => {
+                if let Some(code) = slot(&self.cache.functions, callee) {
+                    self.work.add_all(&code.needs);
+                }
+            }
+            CanonTarget::Descriptor(_) | CanonTarget::Table(_) | CanonTarget::Static(_) => {
+                let data = data_of(self.cache, target)?;
+                self.work.add_all(&data.needs);
+                self.reached.add_data(target, data.section);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Limits the number of reached instantiations of a source function, including cached copies.
+    #[partial]
+    fn count_copy(&mut self, callee: u32) -> Result<(), String> {
+        let Some(id) = self.cache.canon.function(callee) else {
+            return Err(String::from("arm64: missing canonical callee"));
+        };
+        let copies = self.copies.get(&id).copied().unwrap_or(0).wrapping_add(1);
+        if copies > MAX_COPIES {
+            return Err(format!(
+                "error: the program uses one generic function with more than {MAX_COPIES} sets of types, \
+                 and the compiler makes a copy for each on ARM64; a function that calls itself with types \
+                 made from its own type parameters can cause this",
+            ));
+        }
+        self.copies.insert(id, copies);
+        Ok(())
+    }
+
+    /// Lowers one canonical instantiation and names its fixups, emitting an overflow routine for excessive type depth.
+    #[partial]
+    fn compile_function(&mut self, callee: u32) -> Result<Code, String> {
+        let Some(id) = self.cache.canon.function(callee) else {
+            return Err(String::from("arm64: missing canonical callee"));
+        };
+        let Some(function) = self.index.function(self.units, id) else {
+            return Err(format!("arm64: missing MIR function id={}", id.to_bits()));
+        };
+        if self.cache.canon.depth(callee) > self.index.max_argument_depth() {
+            return Ok(Code::of_routine(&emit::type_overflow(), self.main));
+        }
+        let arguments = self.cache.canon.arguments(callee, &mut self.types, &mut self.known)?;
+        let mut interner = Interner::new();
+        let buf = emit::compile_function(
+            &mut self.types,
+            &function.get(),
+            &arguments,
+            &mut interner,
+            self.index.adapters(),
+            matches!(self.cpu, Arm64Cpu::Armv80A),
+            self.short_branches,
+            self.index.optimize_integers,
+        )?;
+        let mentions = self.cache.canon.mentions(&interner, &self.types, &mut self.known)?;
+        Code::of_function(&buf, mentions)
+    }
+
+    /// Encodes a canonical dispatch witness and translates its references into persistent names.
+    #[partial]
+    fn encode_table(&mut self, id: u32) -> Result<Data, String> {
+        let table: Concrete = self.cache.canon.concrete(id, &mut self.types, &mut self.known)?;
+        let mut interner = Interner::new();
+        let encoded = data::encode_table(&mut self.types, table, &mut interner)?;
+        let mentions = self.cache.canon.mentions(&interner, &self.types, &mut self.known)?;
+        Data::new(encoded, mentions)
+    }
+
+    /// Encodes an indexed static initializer and translates its references into persistent names.
+    #[partial]
+    fn encode_static(&mut self, id: u64) -> Result<Data, String> {
+        let Some(Declaration::Static(item)) = self.index.data(self.units, id).map(|it| it.get()) else {
+            return Err(format!("arm64: missing static declaration id={id}"));
+        };
+        let mut interner = Interner::new();
+        let encoded = data::encode_static(&mut self.types, &item, &mut interner)?;
+        let mentions = self.cache.canon.mentions(&interner, &self.types, &mut self.known)?;
+        Data::new(encoded, mentions)
+    }
+
+    /// Returns the allocation size and alignment of a thread-local, with both at least one.
+    #[partial]
+    fn local_extent(&mut self, id: u64) -> Result<(u64, u64), String> {
+        let Some(Declaration::ThreadLocal(item)) = self.index.data(self.units, id).map(|it| it.get())
+        else {
+            return Err(format!("arm64: missing thread_local declaration id={id}"));
+        };
+        let generics = Generics { parameter_count: 0, terms: item.terms.clone() };
+        let environment = self
+            .types
+            .instantiate(&generics, &[])
+            .map_err(|_| String::from("arm64: thread_local instantiate failed"))?;
+        let ty = environment
+            .resolve(item.ty)
+            .map_err(|_| String::from("arm64: thread_local ty resolve failed"))?;
+        let layout = self
+            .types
+            .layout(ty)
+            .map_err(|_| String::from("arm64: thread_local layout failed"))?;
+        Ok((layout.size().max(1), layout.align().max(1)))
+    }
+
+    /// Gives `None` for a call that the program must not have, and notes it.
+    #[partial]
+    fn compile_syscall(&mut self, call: u32) -> Result<Option<Code>, String> {
+        let Some(name) = self.cache.canon.syscall(call) else {
+            return Err(String::from("arm64: internal missing syscall"));
+        };
+        match self.os.syscall(name) {
+            Ok(buf) => Ok(Some(Code::of_routine(&buf, self.main))),
+            Err(reason) => {
+                self.refused.push(format!("\n  `{name}`: {reason}"));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Selects the foreign crossing and caches its bridge for this link's import slot.
+    #[partial]
+    fn add_adapter(&mut self, adapter: u64) -> Result<(), String> {
+        let crossing = match self.verdicts.get(&adapter) {
+            Some(&crossing) => crossing,
+            None => self.index.crossing(adapter).ok_or_else(
+                || String::from("arm64: internal missing foreign crossing"),
+            )?,
+        };
+        let import = self.imports.add(adapter, crossing, self.request)?;
+        if !self.cache.adapters.contains_key(&(adapter, import)) {
+            let buf = self.os.foreign_adapter(crossing, &mut self.types, import)?;
+            self.cache.adapters.insert((adapter, import), Code::of_routine(&buf, self.main));
+        }
+        Ok(())
+    }
+
+    /// Makes the runtime's code, once it is known whether the program starts in a C library.
+    #[partial]
+    fn add_routines(&mut self) {
+        for id in ALWAYS {
+            if let Some(buf) = self.os.routine(id, self.imports.library) {
+                self.routines.insert(id, Code::of_routine(&buf, self.main));
+            }
+        }
+    }
+
+    /// Finds the compiled text for a reached routine, using the current import slot for adapters.
+    fn code_of(&self, target: CanonTarget) -> Result<&Code, String> {
+        let code = match target {
+            CanonTarget::Function(callee) => slot(&self.cache.functions, callee),
+            CanonTarget::Syscall(call) => slot(&self.cache.syscalls, call),
+            CanonTarget::Runtime(id) => self.routines.get(&id),
+            CanonTarget::ForeignAdapter(adapter) => self.imports.of_adapter(adapter).and_then(
+                |import| self.cache.adapters.get(&(adapter, import)),
+            ),
+            _ => None,
+        };
+        code.ok_or_else(|| String::from("arm64: a reached routine was not compiled"))
+    }
+
+    /// The size and alignment of a reached item.
+    fn extent_of(&self, target: CanonTarget) -> Result<(u64, u64), String> {
+        let extent = match target {
+            CanonTarget::Descriptor(_) | CanonTarget::Table(_) | CanonTarget::Static(_) => {
+                let data = data_of(self.cache, target)?;
+                Some((data.size, data.align))
+            }
+            CanonTarget::Local(id) => self.cache.locals.get(&id).copied(),
+            CanonTarget::Runtime(id) if runtime::cell(id).is_some() => runtime::cell(id),
+            _ => Some((self.code_of(target)?.bytes.len() as u64, 4)),
+        };
+        extent.ok_or_else(|| String::from("arm64: a reached item has no size"))
+    }
+
+    /// Computes aligned section offsets for the reached targets in traversal order.
+    #[partial]
+    fn section(&self, targets: &[CanonTarget]) -> Result<Section, String> {
+        let mut section = Section::new();
+        for &target in targets {
+            let (size, align) = self.extent_of(target)?;
+            section.push(target, size, align);
+        }
+        Ok(section)
+    }
+
+    /// Gives every reached item its place and writes the executable.
+    #[partial]
+    fn image(&self) -> Result<Option<Vec<u8>>, String> {
+        let code = self.section(&self.reached.code)?;
+        if self.short_branches && code.size > BRANCH_REACH {
+            return Ok(None);
+        }
+        let constants = self.section(&self.reached.constants)?;
+        let data = self.section(&self.reached.data)?;
+        let zeroed = self.section(&self.reached.zeroed)?;
+        let locals = self.section(&self.reached.locals)?;
+        let mut pointers: u64 = 0;
+        for &target in &self.reached.data {
+            pointers = pointers.wrapping_add(data_of(self.cache, target)?.pointers.len() as u64);
+        }
+        let sizes = Sizes {
+            pointers: pointers.wrapping_mul(POINTER_ENTRY_SIZE),
+            constants: constants.size,
+            code: code.size,
+            data: data.size,
+            zeroed: zeroed.size,
+            locals: locals.size,
+        };
+        let plan = self.os.plan(sizes, &self.imports, self.request);
+        let layout = plan.layout;
+
+        let mut places = TargetMap::new();
+        constants.place(layout.rodata_start, &mut places);
+        code.place(layout.text_start, &mut places);
+        data.place(layout.data_start, &mut places);
+        zeroed.place(layout.bss_start, &mut places);
+        locals.place(layout.locals_start, &mut places);
+        let entry = places.get(CanonTarget::Runtime(RT_START)).unwrap_or(layout.text_start);
+        for (marker, value) in [
+            (MARKER_POINTERS_START, layout.pointers_start),
+            (MARKER_POINTERS_END, layout.pointers_end),
+            (MARKER_IMPORTS_START, layout.imports_start),
+            (MARKER_LOCALS_START, layout.locals_start),
+            (MARKER_LOCALS_SIZE, locals.size),
+            (MARKER_START_OFF, entry),
+        ] {
+            places.insert(CanonTarget::Runtime(marker), value);
+        }
+
+        let mut text = SectionBytes::new(layout.text_start, code.size);
+        for &(target, _) in &code.items {
+            text.push_code(self.code_of(target)?, &places)?;
+        }
+        let kind = self.os.pointer_kind();
+        let mut table = Vec::with_capacity(sizes.pointers as usize);
+        let mut constant_bytes = SectionBytes::new(layout.rodata_start, constants.size);
+        for &(target, offset) in &constants.items {
+            let item = data_of(self.cache, target)?;
+            constant_bytes.push_data(offset, item, &places, kind, &mut table)?;
+        }
+        let mut data_bytes = SectionBytes::new(layout.data_start, data.size);
+        for &(target, offset) in &data.items {
+            let item = data_of(self.cache, target)?;
+            data_bytes.push_data(offset, item, &places, kind, &mut table)?;
+        }
+
+        let contents = Contents {
+            entry,
+            pointers: &table,
+            constants: &constant_bytes.bytes,
+            code: &text.bytes,
+            data: &data_bytes.bytes,
+        };
+        Ok(Some(self.os.write(&plan, &contents, &self.imports, self.request)))
+    }
+}
+
+/// Looks up the cached bytes and fixups for a reached descriptor, table, or static.
+fn data_of(cache: &Cache, target: CanonTarget) -> Result<&Data, String> {
+    let data = match target {
+        CanonTarget::Descriptor(callee) => slot(&cache.descriptors, callee),
+        CanonTarget::Table(id) => slot(&cache.tables, id),
+        CanonTarget::Static(id) => cache.statics.get(&id),
+        _ => None,
+    };
+    data.ok_or_else(|| String::from("arm64: a reached data item was not encoded"))
+}

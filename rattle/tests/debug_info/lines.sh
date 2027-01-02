@@ -161,6 +161,11 @@ refuses() {
 refuses "only \`build\` takes \`-g\`" link --unproved -g --crate-name app --output linked "$core.rto" app.rto
 refuses "doesn't go with" build --unproved -g --incremental --crate-name app --output kept "core=$core.rti" \
     app=app.rt,core
+for target in arm64-macos aarch64-linux; do
+    refuses "the ARM64 backend writes no line tables" build --unproved -g --target "$target" --crate-name app \
+        --output "app.$target" "core=$core.rti" app=app.rt,core
+    [[ ! -e app.$target ]] || { echo "rattle wrote app.$target after refusing it"; exit 1; }
+done
 
 # Backtraces report the declaration line for each source function when built with -g.
 # The prebuilt std and the startup frame supply no source locations.

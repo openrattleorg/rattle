@@ -1,0 +1,50 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Generic code builds types, one level deeper with each call. By default a type that is laid out can
+//! have 128 levels, and the generic arguments of a function twice as many. The witness of a bound is
+//! such an argument too. What takes no arguments of its own adds no level.
+//!
+//! The first argument says what gets deeper. Each just fits, or with `past` is one level too deep, so
+//! that the program aborts. All backends run this, so that they agree on the depth.
+
+const TYPE_LEVELS: u32 = 128;
+
+struct Behind<T>(*const T);
+
+trait Bound {
+    fn holds() -> bool;
+}
+
+impl Bound for u8 {
+    fn holds() -> bool { true }
+}
+
+impl<T: Bound> Bound for Behind<T> {
+    fn holds() -> bool { T::holds() }
+}
+
+fn lay_out<T>(levels: u32) -> usize {
+    if levels == 0 { size_of::<T>() } else { lay_out::<(u8, T)>(levels - 1) }
+}
+
+fn call<T>(levels: u32) -> bool {
+    levels == 0 || call::<Behind<T>>(levels - 1)
+}
+
+fn bind<T: Bound>(levels: u32) -> bool {
+    if levels == 0 { T::holds() } else { bind::<Behind<T>>(levels - 1) }
+}
+
+fn main() -> u8 {
+    let mut arguments = std::env::args().skip(1);
+    let what = arguments.next().unwrap_or_default();
+    let more = if arguments.next().is_some() { 1 } else { 0 };
+    let fits = match &*what {
+        "type" => lay_out::<u8>(TYPE_LEVELS + more) == TYPE_LEVELS as usize + 1,
+        "argument" => call::<u8>(2 * TYPE_LEVELS + more),
+        "witness" => bind::<u8>(2 * TYPE_LEVELS + more),
+        _ => false,
+    };
+    if fits { 0 } else { 1 }
+}

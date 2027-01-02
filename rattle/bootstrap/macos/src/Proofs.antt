@@ -1,0 +1,120 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Small facts about the Stage 0 RattleMacOS ARM64 / Mach-O backend. None says that the code it makes is right, and the pure-Rattle ARM64 backend is unproved.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+from Rattle.link.types use Bss, Data, Pointers, Rodata, Tables, Text, ThreadLocals
+from RattleIntegers.Integer use negsuc, pos
+from RattleMacOS.Arm64 use
+    Cond, Fp, Lr, Reg, dmb_ish, invert_cond, ldp_post, mov_reg, nop, ret, stp_pre
+from RattleMacOS.Code use Code, insn, is_valid, nothing, size_of, ◌++◌
+from RattleMacOS.Directory use end_of_image, imports_start, page_size, start_of
+from RattleMacOS.MachO use bind_slots_from, fixups_bytes, header_page, imports_page, linkedit_bytes
+from RattleMacOS.Runtime use call_import, image_ptr, load_u32_fixed
+from RattleMini.Linker.Directory use Sizes
+from native.List use length, replicate
+from std.Bool use true
+from std.List use [], take, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ---- 1. ARM64 instruction size & canonical encoding proofs
+
+pub insn_size : (w : ℕ) → size_of (insn w) ≡ 4
+unfolding insn
+insn_size _ = refl
+
+pub insn_valid : (w : ℕ) → is_valid (insn w) ≡ true
+unfolding is_valid insn
+insn_valid _ = refl
+
+pub concat_size : (a b : Code) → size_of (a ++ b) ≡ size_of a + size_of b
+unfolding ◌++◌
+concat_size _ _ = refl
+
+-- Fixed link-time sizes guarantee Survey and Linker always agree on byte offsets.
+pub load_u32_fixed_size : (r : Reg) (n : ℕ) → size_of (load_u32_fixed r n) ≡ 8
+unfolding load_u32_fixed ◌++◌ insn
+load_u32_fixed_size _ _ = refl
+
+pub image_ptr_size : (r : Reg) (off : ℕ) → size_of (image_ptr r off) ≡ 12
+unfolding image_ptr load_u32_fixed ◌++◌ insn
+image_ptr_size _ _ = refl
+
+pub call_import_size : (imports_off slot : ℕ) → size_of (call_import imports_off slot) ≡ 20
+unfolding call_import load_u32_fixed ◌++◌ insn nothing
+call_import_size _ _ = refl
+
+-- Exact canonical ARM64 ABI prologue/epilogue/barrier encodings.
+pub ret_encoding : ret ≡ 0xD65F_03C0
+ret_encoding = refl
+
+pub nop_encoding : nop ≡ 0xD503_201F
+nop_encoding = refl
+
+pub dmb_ish_encoding : dmb_ish ≡ 0xD503_3BBF
+dmb_ish_encoding = refl
+
+pub mov_fp_sp_encoding : mov_reg Fp Reg.Sp ≡ 0x9100_03FD
+mov_fp_sp_encoding = refl
+
+pub mov_sp_fp_encoding : mov_reg Reg.Sp Fp ≡ 0x9100_03BF
+mov_sp_fp_encoding = refl
+
+pub stp_fp_lr_encoding : stp_pre Fp Lr Reg.Sp (negsuc 1) ≡ 0xA9BF_7BFD
+stp_fp_lr_encoding = refl
+
+pub ldp_fp_lr_encoding : ldp_post Fp Lr Reg.Sp (pos 2) ≡ 0xA8C1_7BFD
+ldp_fp_lr_encoding = refl
+
+-- ---- 2. Condition-code inversion is an involution across all 14 ARM64 conditions
+
+pub invert_cond_involutive : (c : Cond) → invert_cond (invert_cond c) ≡ c
+invert_cond_involutive Cond.Eq = refl
+invert_cond_involutive Cond.Ne = refl
+invert_cond_involutive Cond.Hs = refl
+invert_cond_involutive Cond.Lo = refl
+invert_cond_involutive Cond.Mi = refl
+invert_cond_involutive Cond.Pl = refl
+invert_cond_involutive Cond.Vs = refl
+invert_cond_involutive Cond.Vc = refl
+invert_cond_involutive Cond.Hi = refl
+invert_cond_involutive Cond.Ls = refl
+invert_cond_involutive Cond.Ge = refl
+invert_cond_involutive Cond.Lt = refl
+invert_cond_involutive Cond.Gt = refl
+invert_cond_involutive Cond.Le = refl
+
+-- ---- 3. Apple Silicon 16 KiB Mach-O layout & header invariants
+
+pub apple_silicon_page_size : page_size ≡ 16384
+apple_silicon_page_size = refl
+
+pub imports_page_exact_size : length imports_page ≡ 16384
+unfolding imports_page bind_slots_from replicate
+imports_page_exact_size = refl
+
+abbrev sample_sizes : Sizes
+sample_sizes = record { pointers = 0; rodata = 0; text = 1024; variables = 0; bss = 0; locals = 0 }
+
+pub header_page_exact_size : length (header_page sample_sizes 0xC000) ≡ 16384
+unfolding header_page fixups_bytes linkedit_bytes replicate
+header_page_exact_size = refl
+
+-- First 8 bytes of every emitted Mach-O file are MH_MAGIC_64 (0xFEEDFACF) + CPU_TYPE_ARM64 (0x0100000C).
+pub macho_header_magic_and_cpu :
+    take 8 (header_page sample_sizes 0xC000) ≡ [ 0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01 ]
+unfolding header_page fixups_bytes linkedit_bytes replicate
+macho_header_magic_and_cpu = refl
+
+pub sample_sections_16k_aligned :
+    (start_of sample_sizes Pointers % 16384 ≡ 0)
+    × ((start_of sample_sizes Rodata % 16384 ≡ 0)
+        × ((start_of sample_sizes Text % 16384 ≡ 0)
+            × ((imports_start sample_sizes % 16384 ≡ 0)
+                × ((start_of sample_sizes Data % 16384 ≡ 0)
+                    × ((start_of sample_sizes Bss % 16384 ≡ 0)
+                        × ((start_of sample_sizes Tables % 16384 ≡ 0)
+                            × ((start_of sample_sizes ThreadLocals % 16384 ≡ 0)
+                                × (end_of_image sample_sizes % 16384 ≡ 0))))))))
+sample_sections_16k_aligned = (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, refl))))))))

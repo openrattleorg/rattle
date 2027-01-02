@@ -1,0 +1,466 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Comprehensive `aarch64-linux` runtime, ARMv8.0-A atomics, threading/futex/TLS,
+//! filesystem/stat/dir, legacy syscall lowering, and loopback TCP socket verification suite.
+
+#![targets("x86_64-linux")]
+
+use std::env;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::linux;
+use std::os::unix::fs::FileExt;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[thread_local]
+static TLS_MARKER: AtomicU64;
+
+fn check_argv_env() -> Result<(), u8> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 3 {
+        return Err(1);
+    }
+    if args[1].as_str() != "alpha" || args[2].as_str() != "beta42" {
+        return Err(2);
+    }
+    match env::var("RATTLE_ARM64_TEST") {
+        Ok(v) if v.as_str() == "verified_ok" => {}
+        _ => return Err(3),
+    }
+    let cwd = env::current_dir().map_err(|_| 4u8)?;
+    if !cwd.as_path().is_absolute() {
+        return Err(5);
+    }
+    Ok(())
+}
+
+fn check_atomics_all_widths() -> Result<(), u8> {
+    // 8-bit LL/SC atomics (ldaxrb / stlxrb)
+    let a8 = AtomicU8::new(0x10);
+    if a8.fetch_add(5, Ordering::SeqCst) != 0x10 { return Err(10); }
+    if a8.fetch_sub(3, Ordering::SeqCst) != 0x15 { return Err(11); }
+    if a8.fetch_or(0x80, Ordering::SeqCst) != 0x12 { return Err(12); }
+    if a8.fetch_and(0x8F, Ordering::SeqCst) != 0x92 { return Err(13); }
+    if a8.fetch_xor(0x0F, Ordering::SeqCst) != 0x82 { return Err(14); }
+    if a8.swap(0x55, Ordering::SeqCst) != 0x8D { return Err(15); }
+    if a8.compare_exchange(0x54, 0x99, Ordering::SeqCst, Ordering::SeqCst) != Err(0x55) { return Err(16); }
+    if a8.compare_exchange(0x55, 0xAA, Ordering::SeqCst, Ordering::SeqCst) != Ok(0x55) { return Err(17); }
+    if a8.load(Ordering::SeqCst) != 0xAA { return Err(18); }
+
+    // 16-bit LL/SC atomics (ldaxrh / stlxrh)
+    let a16 = AtomicU16::new(0x1000);
+    if a16.fetch_add(0x234, Ordering::SeqCst) != 0x1000 { return Err(19); }
+    if a16.fetch_sub(0x034, Ordering::SeqCst) != 0x1234 { return Err(20); }
+    if a16.compare_exchange(0x1200, 0xBEEF, Ordering::SeqCst, Ordering::SeqCst) != Ok(0x1200) { return Err(21); }
+    if a16.compare_exchange(0x0000, 0x1111, Ordering::SeqCst, Ordering::SeqCst) != Err(0xBEEF) { return Err(22); }
+    if a16.swap(0xCAFE, Ordering::SeqCst) != 0xBEEF { return Err(23); }
+    if a16.load(Ordering::SeqCst) != 0xCAFE { return Err(24); }
+
+    // 32-bit LL/SC atomics (ldaxr w / stlxr w)
+    let a32 = AtomicU32::new(100);
+    if a32.fetch_add(50, Ordering::SeqCst) != 100 { return Err(25); }
+    if a32.fetch_or(0xFF00, Ordering::SeqCst) != 150 { return Err(26); }
+    if a32.compare_exchange(0xFF96, 0x1234_5678, Ordering::SeqCst, Ordering::SeqCst) != Ok(0xFF96) { return Err(27); }
+    if a32.swap(0xDEAD_BEEF, Ordering::SeqCst) != 0x1234_5678 { return Err(28); }
+
+    // 64-bit LL/SC atomics (ldaxr x / stlxr x)
+    let a64 = AtomicU64::new(0x0102_0304_0506_0708);
+    if a64.fetch_add(0x0001_0001_0001_0001, Ordering::SeqCst) != 0x0102_0304_0506_0708 { return Err(29); }
+    if a64.compare_exchange(0x0103_0305_0507_0709, 0xFEDC_BA98_7654_3210, Ordering::SeqCst, Ordering::SeqCst) != Ok(0x0103_0305_0507_0709) { return Err(30); }
+    if a64.load(Ordering::SeqCst) != 0xFEDC_BA98_7654_3210 { return Err(31); }
+    Ok(())
+}
+
+#[unconfined]
+fn check_threads_futex_tls() -> Result<(), u8> {
+    // Set main thread TLS before spawning workers
+    unsafe { TLS_MARKER.store(0xAAAA_0000, Ordering::SeqCst); }
+
+    let num_threads: usize = 8;
+    let iters: u64 = 500;
+    let counter64 = Arc::new(AtomicU64::new(0));
+    let cas_counter = Arc::new(AtomicU32::new(0));
+    let mutex_sum = Arc::new(Mutex::new(0u64));
+    let rw = Arc::new(RwLock::new(10u64));
+    let barrier = Arc::new(Barrier::new(num_threads));
+    let tls_ok = Arc::new(AtomicU32::new(0));
+
+    let mut handles = Vec::new();
+    let mut tid: usize = 0;
+    while tid < num_threads {
+        let c64 = counter64.clone();
+        let c32 = cas_counter.clone();
+        let mx = mutex_sum.clone();
+        let rw_c = rw.clone();
+        let bar = barrier.clone();
+        let tok = tls_ok.clone();
+        let my_tag = 0xBEEF_0000u64 + (tid as u64 + 1);
+        let h = thread::Builder::new()
+            .spawn(move || {
+                // Verify per-thread TLS starts at 0 and stays isolated across barrier + yield
+                let initial = unsafe { TLS_MARKER.load(Ordering::SeqCst) };
+                unsafe { TLS_MARKER.store(my_tag, Ordering::SeqCst); }
+                bar.wait();
+
+                let mut i: u64 = 0;
+                while i < iters {
+                    c64.fetch_add(1, Ordering::SeqCst);
+                    // Contended CAS loop on 32-bit atomic
+                    loop {
+                        let cur = c32.load(Ordering::Relaxed);
+                        if c32.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                            break;
+                        }
+                    }
+                    if i % 50 == 0 {
+                        let mut g = mx.lock();
+                        *g += 1;
+                    }
+                    i += 1;
+                }
+
+                // Exercise RwLock read + write (futex wake_all!)
+                {
+                    let r = rw_c.read();
+                    if *r >= 10 {
+                        drop(r);
+                        let mut w = rw_c.write();
+                        *w += 1;
+                    }
+                }
+
+                bar.wait();
+                let after = unsafe { TLS_MARKER.load(Ordering::SeqCst) };
+                if initial == 0 && after == my_tag {
+                    tok.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .map_err(|_| 40u8)?;
+        handles.push(h);
+        tid += 1;
+    }
+
+    for h in handles {
+        h.join();
+    }
+
+    // Main thread TLS must be completely untouched!
+    if unsafe { TLS_MARKER.load(Ordering::SeqCst) } != 0xAAAA_0000 {
+        return Err(41);
+    }
+    if tls_ok.load(Ordering::SeqCst) != num_threads as u32 {
+        return Err(42);
+    }
+    if counter64.load(Ordering::SeqCst) != (num_threads as u64) * iters {
+        return Err(43);
+    }
+    if cas_counter.load(Ordering::SeqCst) != ((num_threads as u64) * iters) as u32 {
+        return Err(44);
+    }
+    if *mutex_sum.lock() != (num_threads as u64) * (iters / 50) {
+        return Err(45);
+    }
+    if *rw.read() != 10 + (num_threads as u64) {
+        return Err(46);
+    }
+
+    // Exercise Condvar + timed futex wait (park_timeout) + wake_all
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let pair2 = pair.clone();
+    let t0 = Instant::now();
+    thread::park_timeout(Duration::from_millis(15));
+    if t0.elapsed() < Duration::from_millis(5) {
+        return Err(47);
+    }
+    let notifier = thread::Builder::new()
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            let mut flag = pair2.0.lock();
+            *flag = true;
+            pair2.1.notify_all();
+        })
+        .map_err(|_| 48u8)?;
+    {
+        let mut flag = pair.0.lock();
+        while !*flag {
+            flag = pair.1.wait(flag);
+        }
+    }
+    notifier.join();
+    Ok(())
+}
+
+#[unconfined]
+fn check_fs_stat_dir_and_legacy_syscalls() -> Result<(), u8> {
+    let dir = "/tmp/rattle_arm64_suite_dir";
+    let dir_z = b"/tmp/rattle_arm64_suite_dir\0";
+    let file_a = "/tmp/rattle_arm64_suite_dir/a.txt";
+    let file_a_z = b"/tmp/rattle_arm64_suite_dir/a.txt\0";
+    let file_b = "/tmp/rattle_arm64_suite_dir/b.txt";
+    let file_b_z = b"/tmp/rattle_arm64_suite_dir/b.txt\0";
+    let link_p = "/tmp/rattle_arm64_suite_dir/sym.txt";
+    let link_z = b"/tmp/rattle_arm64_suite_dir/sym.txt\0";
+
+    let _ = fs::remove_file(link_p);
+    let _ = fs::remove_file(file_a);
+    let _ = fs::remove_file(file_b);
+    let _ = fs::remove_dir(dir);
+
+    // mkdir (legacy -> mkdirat)
+    if linux::mkdir(dir_z, 0o755) != 0 { return Err(50); }
+
+    let payload = b"Rattle aarch64-linux static-PIE ELF64 works!\n";
+    fs::write(file_a, payload).map_err(|_| 51u8)?;
+
+    // chmod + access (legacy -> fchmodat / faccessat)
+    if linux::chmod(file_a_z, 0o644) != 0 { return Err(52); }
+    if linux::access(file_a_z, 4) != 0 { return Err(53); }
+
+    // Raw stat + fstat + newfstatat (verify 128->144 byte x86_64 layout repack directly!)
+    let mut st_raw = [0u8; 144];
+    if linux::stat(file_a_z, &mut st_raw) != 0 { return Err(54); }
+    let mode_stat = u32::from_le_bytes([st_raw[24], st_raw[25], st_raw[26], st_raw[27]]);
+    let size_stat = u64::from_le_bytes([st_raw[48], st_raw[49], st_raw[50], st_raw[51], st_raw[52], st_raw[53], st_raw[54], st_raw[55]]);
+    let nlink_stat = u64::from_le_bytes([st_raw[16], st_raw[17], st_raw[18], st_raw[19], st_raw[20], st_raw[21], st_raw[22], st_raw[23]]);
+    if (mode_stat & 0o170000) != 0o100000 || size_stat != payload.len() as u64 || nlink_stat < 1 {
+        return Err(55);
+    }
+
+    // symlink + lstat + readlink (legacy -> symlinkat / newfstatat(NOFOLLOW) / readlinkat)
+    if linux::symlink(file_a_z, link_z) != 0 { return Err(56); }
+    let mut lst_raw = [0u8; 144];
+    if linux::lstat(link_z, &mut lst_raw) != 0 { return Err(57); }
+    let mode_lstat = u32::from_le_bytes([lst_raw[24], lst_raw[25], lst_raw[26], lst_raw[27]]);
+    if (mode_lstat & 0o170000) != 0o120000 { return Err(58); } // S_IFLNK
+    let mut rbuf = [0u8; 128];
+    let rlen = linux::readlink(link_z, &mut rbuf, 128);
+    if rlen <= 0 || &rbuf[..rlen as usize] != file_a.as_bytes() { return Err(59); }
+
+    // File::metadata (fstat) + pread64
+    let fh = File::open(file_a).map_err(|_| 60u8)?;
+    let fmeta = fh.metadata().map_err(|_| 61u8)?;
+    if !fmeta.is_file() || fmeta.len() != payload.len() as u64 { return Err(62); }
+    let mut slice = [0u8; 7];
+    fh.read_exact_at(&mut slice, 7).map_err(|_| 63u8)?;
+    if &slice != b"aarch64" { return Err(64); }
+    drop(fh);
+
+    // rename (legacy -> renameat2)
+    if linux::rename(file_a_z, file_b_z) != 0 { return Err(65); }
+
+    // std::fs::read_dir + raw open(O_DIRECTORY = x86 0x10000) + getdents64
+    let mut found_b = false;
+    let mut found_sym = false;
+    let rd = fs::read_dir(dir).map_err(|_| 66u8)?;
+    for entry in rd {
+        let entry = entry.map_err(|_| 67u8)?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name == "b.txt" { found_b = true; }
+            if name == "sym.txt" { found_sym = true; }
+        }
+    }
+    if !found_b || !found_sym { return Err(68); }
+
+    // Verify x86 O_DIRECTORY (0x10000) remaps to aarch64 O_DIRECTORY (0x4000):
+    // Opening a regular file with O_DIRECTORY MUST fail with -ENOTDIR (-20)!
+    let bad_dir = linux::open(file_b_z, 0x1_0000, 0);
+    if bad_dir != -20 { return Err(69); }
+    let good_dir = linux::open(dir_z, 0x1_0000, 0);
+    if good_dir < 0 { return Err(70); }
+    let _ = unsafe { linux::close(good_dir as u32) };
+
+    // pipe + dup2 (both same-fd and different-fd) + poll (legacy -> ppoll)
+    let mut fds = [0u8; 8];
+    if linux::pipe(&mut fds) != 0 { return Err(71); }
+    let rfd = u32::from_le_bytes([fds[0], fds[1], fds[2], fds[3]]);
+    let wfd = u32::from_le_bytes([fds[4], fds[5], fds[6], fds[7]]);
+    // dup2(rfd, rfd) must return rfd
+    if unsafe { linux::dup2(rfd, rfd) } != rfd as isize { return Err(72); }
+    // dup2(wfd, 42) must return 42
+    if unsafe { linux::dup2(wfd, 42) } != 42 { return Err(73); }
+
+    // poll on empty pipe with 15ms timeout must return 0
+    let mut pfd = [0u8; 8];
+    pfd[0..4].copy_from_slice(&rfd.to_le_bytes());
+    pfd[4..6].copy_from_slice(&1u16.to_le_bytes()); // POLLIN
+    if linux::poll(&mut pfd, 1, 15) != 0 { return Err(74); }
+
+    // Write via dup'd fd 42, poll must immediately return 1 with POLLIN
+    if linux::write(42, b"PING") != 4 { return Err(75); }
+    pfd[6] = 0;
+    pfd[7] = 0;
+    if linux::poll(&mut pfd, 1, 1000) != 1 { return Err(76); }
+    let mut pbuf = [0u8; 4];
+    if linux::read(rfd, &mut pbuf) != 4 || &pbuf != b"PING" { return Err(77); }
+    let _ = unsafe { linux::close(42) };
+    let _ = unsafe { linux::close(rfd) };
+    let _ = unsafe { linux::close(wfd) };
+
+    // Cleanup via unlink + rmdir (legacy -> unlinkat)
+    if linux::unlink(link_z) != 0 { return Err(78); }
+    if linux::unlink(file_b_z) != 0 { return Err(79); }
+    if linux::rmdir(dir_z) != 0 { return Err(80); }
+
+    // getrandom + available_parallelism (sched_getaffinity)
+    let mut rnd = [0u8; 16];
+    if linux::getrandom(&mut rnd, 0) != 16 { return Err(81); }
+    let cpus = thread::available_parallelism().map_err(|_| 82u8)?.get();
+    if cpus == 0 { return Err(83); }
+    Ok(())
+}
+
+/// `std` lays out `struct epoll_event` as x86-64 does (12 bytes, data at 4); aarch64 uses 16 bytes, data at 8.
+#[unconfined]
+fn check_epoll_event_layout() -> Result<(), u8> {
+    let ep = linux::epoll_create1(0);
+    if ep < 0 { return Err(101); }
+    let ep = ep as u32;
+
+    // Three eventfds, each registered for EPOLLIN with its own 64-bit data
+    let data: [u64; 3] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC];
+    let mut fds = [0u32; 3];
+    let mut i: usize = 0;
+    while i < 3 {
+        let fd = linux::eventfd2(1, 0); // readable from the start
+        if fd < 0 { return Err(102); }
+        fds[i] = fd as u32;
+        let mut event = [0u8; 12];
+        event[0..4].copy_from_slice(&1u32.to_le_bytes()); // EPOLLIN
+        event[4..12].copy_from_slice(&data[i].to_le_bytes());
+        if linux::epoll_ctl_add(ep, 1, fds[i], Some(&event)) != 0 { return Err(103); }
+        i += 1;
+    }
+
+    // Room for exactly 3 events; nothing past them may change
+    let mut buf = [0xA5u8; 64];
+    if linux::epoll_wait(ep, &mut buf[..36], 3, 1000) != 3 { return Err(104); }
+    let mut j: usize = 36;
+    while j < 64 {
+        if buf[j] != 0xA5 { return Err(105); }
+        j += 1;
+    }
+    let mut seen = [false; 3];
+    let mut k: usize = 0;
+    while k < 3 {
+        let at = k * 12;
+        let events = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+        let got = u64::from_le_bytes([
+            buf[at + 4], buf[at + 5], buf[at + 6], buf[at + 7], buf[at + 8], buf[at + 9], buf[at + 10], buf[at + 11],
+        ]);
+        if events != 1 { return Err(106); }
+        let mut m: usize = 0;
+        while m < 3 {
+            if got == data[m] { seen[m] = true; }
+            m += 1;
+        }
+        k += 1;
+    }
+    if !seen[0] || !seen[1] || !seen[2] { return Err(107); }
+
+    // epoll_ctl_mod replaces the data, and epoll_ctl_del removes the rest
+    let mut event = [0u8; 12];
+    event[0..4].copy_from_slice(&1u32.to_le_bytes());
+    event[4..12].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+    if linux::epoll_ctl_mod(ep, 3, fds[0], Some(&event)) != 0 { return Err(108); }
+    if linux::epoll_ctl_del(ep, 2, fds[1]) != 0 { return Err(109); }
+    if linux::epoll_ctl_del(ep, 2, fds[2]) != 0 { return Err(110); }
+    // More room than one call hands over, so the clamped path runs too
+    let mut big = [0u8; 2400];
+    if linux::epoll_wait(ep, &mut big, 200, 1000) != 1 { return Err(111); }
+    if &big[0..12] != &event { return Err(112); }
+
+    // Nothing ready: a timeout gives 0
+    if linux::epoll_ctl_del(ep, 2, fds[0]) != 0 { return Err(113); }
+    if linux::epoll_wait(ep, &mut buf[..36], 3, 5) != 0 { return Err(114); }
+
+    let mut c: usize = 0;
+    while c < 3 {
+        let _ = unsafe { linux::close(fds[c]) };
+        c += 1;
+    }
+    let _ = unsafe { linux::close(ep) };
+    Ok(())
+}
+
+#[unconfined]
+fn check_tcp_loopback() -> Result<(), u8> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| 90u8)?;
+    let addr = listener.local_addr().map_err(|_| 91u8)?;
+    let client = thread::Builder::new()
+        .spawn(move || -> u8 {
+            let Ok(mut stream) = TcpStream::connect(addr) else {
+                return 92;
+            };
+            if stream.write_all(b"SENTINEL_ARM64_PING").is_err() {
+                return 93;
+            }
+            let mut reply = [0u8; 19];
+            if stream.read_exact(&mut reply).is_err() {
+                return 94;
+            }
+            if &reply != b"SENTINEL_ARM64_PONG" {
+                return 95;
+            }
+            0
+        })
+        .map_err(|_| 96u8)?;
+
+    let (mut conn, _peer) = listener.accept().map_err(|_| 97u8)?;
+    let mut req = [0u8; 19];
+    conn.read_exact(&mut req).map_err(|_| 98u8)?;
+    if &req != b"SENTINEL_ARM64_PING" {
+        return Err(99);
+    }
+    conn.write_all(b"SENTINEL_ARM64_PONG").map_err(|_| 100u8)?;
+    let c_rc = client.join();
+    if c_rc != 0 {
+        return Err(c_rc);
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    if let Err(code) = check_argv_env() {
+        let _ = writeln!(std::io::stderr(), "FAIL check_argv_env code={code}");
+        return ExitCode::from(code);
+    }
+    let _ = writeln!(std::io::stdout(), "[PASS] argv/envp/getcwd");
+
+    if let Err(code) = check_atomics_all_widths() {
+        let _ = writeln!(std::io::stderr(), "FAIL check_atomics_all_widths code={code}");
+        return ExitCode::from(code);
+    }
+    let _ = writeln!(std::io::stdout(), "[PASS] ARMv8.0-A LL/SC atomics (8/16/32/64-bit)");
+
+    if let Err(code) = check_threads_futex_tls() {
+        let _ = writeln!(std::io::stderr(), "FAIL check_threads_futex_tls code={code}");
+        return ExitCode::from(code);
+    }
+    let _ = writeln!(std::io::stdout(), "[PASS] 8-thread clone + futex/Mutex/RwLock/Condvar + TLS isolation");
+
+    if let Err(code) = check_fs_stat_dir_and_legacy_syscalls() {
+        let _ = writeln!(std::io::stderr(), "FAIL check_fs_stat_dir_and_legacy_syscalls code={code}");
+        return ExitCode::from(code);
+    }
+    let _ = writeln!(std::io::stdout(), "[PASS] stat/lstat/fstat + O_DIRECTORY + read_dir + pipe/dup2/poll/symlink + getrandom");
+
+    if let Err(code) = check_epoll_event_layout() {
+        let _ = writeln!(std::io::stderr(), "FAIL check_epoll_event_layout code={code}");
+        return ExitCode::from(code);
+    }
+    let _ = writeln!(std::io::stdout(), "[PASS] epoll_event 12 <-> 16 byte layout (epoll_ctl/epoll_wait)");
+
+    if let Err(code) = check_tcp_loopback() {
+        let _ = writeln!(std::io::stderr(), "FAIL check_tcp_loopback code={code}");
+        return ExitCode::from(code);
+    }
+    let _ = writeln!(std::io::stdout(), "[PASS] loopback TCP socket (bind/listen/accept4/connect/read/write)");
+    ExitCode::SUCCESS
+}

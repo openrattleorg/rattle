@@ -31,7 +31,8 @@ class Decide(unittest.TestCase):
         for f in ("antt/Cargo.lock", "antt/Cargo.toml", "antt/rust-toolchain.toml", "antt/third_party/x/a.c",
                   "antt/crates/antt-native/src/lib.rs", "antt/crates/antt-process-sys/src/win.rs",
                   "antt/crates/antt-core/build.rs", ".github/workflows/platforms.yml",
-                  ".github/scripts/platform_lanes.py"):
+                  ".github/scripts/platform_lanes.py", ".github/workflows/macos.yml",
+                  "rattle/bootstrap/macos/build_rattle.py", "rattle/bootstrap/linux-arm64/build_rattle_linux.py"):
             self.assertTrue(P.needed(PR, set(), [f], ""), f)
 
     def test_a_changed_line_that_names_a_platform_builds(self):
@@ -60,6 +61,35 @@ class Workflow(unittest.TestCase):
         on = self.TEXT[self.TEXT.index("\non:\n"):self.TEXT.index("\npermissions:")]
         self.assertRegex(on, r"push:\n    branches: \[main\]")
         self.assertNotIn("labeled", re.sub(r"(?s)pull_request:.*", "", on))
+
+    def test_another_label_does_not_cancel_a_run(self):
+        self.assertIn("github.event.label.name != 'platforms' && format('-{0}', github.run_id)", self.TEXT)
+        self.assertIn("if: github.event.action != 'labeled' || github.event.label.name == 'platforms'", self.TEXT)
+
+
+
+class MacosWorkflow(unittest.TestCase):
+    """macos.yml's jobs take the same gate as the platform lanes."""
+    TEXT = (ROOT / ".github/workflows/macos.yml").read_text(encoding="utf-8")
+
+    def test_the_macos_job_waits_for_the_gate(self):
+        job = self.TEXT[self.TEXT.index("\n  macos:\n"):]
+        self.assertIn("needs: [gate, cross]", job[:job.index("steps:")])
+        self.assertIn("if: needs.gate.outputs.build == 'true'", job[:job.index("steps:")])
+        self.assertIn("platform_lanes.py", self.TEXT[self.TEXT.index("\n  gate:\n"):self.TEXT.index("\n  cross:\n")])
+
+    def test_no_pull_request_and_no_push_asks_for_a_mac(self):
+        found = re.split(r"(?m)^  (\w+):\n(?=    name: )", self.TEXT[self.TEXT.index("\njobs:\n"):])
+        jobs = dict(zip(found[1::2], found[2::2]))
+        macs = {name: re.search(r"(?m)^    if: (.+)$", text)[1] for name, text in jobs.items() if "runs-on: macos" in text}
+        build = "needs.gate.outputs.build == 'true' && "
+        self.assertEqual(macs, {
+            "macos": build + "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')",
+            "source": build + "(github.event.schedule == '41 3 * * 0' || inputs.from_source)"})
+        # The weekly run is told by its cron text, so the two must agree.
+        self.assertIn('    - cron: "41 3 * * 0"', self.TEXT)
+        self.assertIn("github.event.schedule != '41 3 * * 0' && !inputs.from_source", jobs["cross"])
+        self.assertEqual(self.TEXT.count("macos/compile.py"), jobs["source"].count("macos/compile.py"))
 
     def test_another_label_does_not_cancel_a_run(self):
         self.assertIn("github.event.label.name != 'platforms' && format('-{0}', github.run_id)", self.TEXT)

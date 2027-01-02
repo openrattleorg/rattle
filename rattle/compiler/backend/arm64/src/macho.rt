@@ -1,0 +1,483 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! 16 KiB Apple Silicon 64-bit Mach-O executable emitter with `LC_DYLD_CHAINED_FIXUPS`,
+//! optional second `LC_LOAD_DYLIB` (e.g. `libantt_facade.dylib`), and embedded ad-hoc `LC_CODE_SIGNATURE`.
+
+use crate::bytes::*;
+use crate::image::{Contents, Layout, Sizes};
+use crate::sha256;
+use crate::target::Import;
+
+pub const PAGE_SIZE: u64 = 16384;
+pub const IMAGE_BASE: u64 = 0x1_0000_0000;
+
+/// Rounds a layout size up to a 16 KiB page with a one-page minimum.
+pub fn align_page(n: u64) -> u64 {
+    if n == 0 {
+        PAGE_SIZE
+    } else {
+        (n.wrapping_add(PAGE_SIZE).wrapping_sub(1)) & !(PAGE_SIZE.wrapping_sub(1))
+    }
+}
+
+/// Rounds a link-edit payload offset up to a 16-byte boundary.
+pub fn align16(n: u64) -> u64 {
+    n.wrapping_add(15) & !15u64
+}
+
+/// Writes a Mach-O name field by truncating or zero-padding the input to 16 bytes.
+#[partial]
+fn push_fixed16(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let mut i: usize = 0;
+    while i < 16 {
+        out.push(*bytes.get(i).unwrap_or(&0));
+        i = i.wrapping_add(1);
+    }
+}
+
+/// Build the `__DATA __got` page (16 KiB) with `DYLD_CHAINED_PTR_64_BIND` entries for every import.
+#[partial]
+fn build_imports_page(import_count: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PAGE_SIZE as usize);
+    let mut i: usize = 0;
+    while i < import_count {
+        let next: u64 = if i.wrapping_add(1) < import_count { 2 } else { 0 };
+        let entry: u64 = (1u64 << 63) | (next << 51) | (i as u64);
+        push_u64(&mut out, entry);
+        i = i.wrapping_add(1);
+    }
+    pad_to(&mut out, PAGE_SIZE);
+    out
+}
+
+/// Build the `LC_DYLD_CHAINED_FIXUPS` blob binding all imports across `libSystem` (ord 1) and optional foreign dylib (ord 2).
+#[partial]
+fn build_fixups(imports: &[Import], data_seg_off: u64) -> Vec<u8> {
+    // Build symbol string table (starts with NUL byte so symbol 0 starts at offset 1)
+    let mut symtab = Vec::new();
+    let mut offsets: Vec<u32> = Vec::with_capacity(imports.len());
+    symtab.push(0);
+    let mut i: usize = 0;
+    while i < imports.len() {
+        if let Some(imp) = imports.get(i) {
+            offsets.push(symtab.len() as u32);
+            symtab.extend_from_slice(imp.symbol.as_bytes());
+            symtab.push(0);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    // starts_in_image (40 bytes):
+    //   seg_count = 4 (__PAGEZERO, __TEXT, __DATA, __LINKEDIT)
+    //   seg_info_offset[4] = [0, 0, 20, 0]
+    //   starts_in_segment (24 bytes at offset 20): size=24, page_size=16384, ptr_format=2, seg_offset=data_seg_off, max_valid=0, page_count=1, page_start[0]=0
+    let mut starts = Vec::new();
+    push_u32(&mut starts, 4);
+    push_u32(&mut starts, 0);
+    push_u32(&mut starts, 0);
+    push_u32(&mut starts, 20);
+    push_u32(&mut starts, 0);
+    // starts_in_segment:
+    push_u32(&mut starts, 24);
+    push_u16(&mut starts, PAGE_SIZE as u16);
+    push_u16(&mut starts, 6); // DYLD_CHAINED_PTR_64_OFFSET
+    push_u64(&mut starts, data_seg_off);
+    push_u32(&mut starts, 0);
+    push_u16(&mut starts, 1); // page_count = 1
+    push_u16(&mut starts, 0); // page_start[0] = 0
+
+    let hdr_size: u32 = 32; // 28-byte header + 4-byte pad for 8-byte alignment
+    let starts_off: u32 = hdr_size;
+    let imports_off: u32 = starts_off.wrapping_add(starts.len() as u32);
+    let symbols_off: u32 = imports_off.wrapping_add((imports.len() as u32).wrapping_mul(4));
+
+    let mut out = Vec::new();
+    // dyld_chained_fixups_header (28 bytes) + 4 pad bytes = 32 bytes
+    push_u32(&mut out, 0); // fixups_version = 0
+    push_u32(&mut out, starts_off);
+    push_u32(&mut out, imports_off);
+    push_u32(&mut out, symbols_off);
+    push_u32(&mut out, imports.len() as u32);
+    push_u32(&mut out, 1); // DYLD_CHAINED_IMPORT
+    push_u32(&mut out, 0); // symbols_format = 0 (uncompressed)
+    push_u32(&mut out, 0); // alignment pad
+
+    out.extend_from_slice(&starts);
+
+    i = 0;
+    while i < imports.len() {
+        if let (Some(imp), Some(&name_off)) = (imports.get(i), offsets.get(i)) {
+            let entry = (imp.ordinal as u32) | (name_off << 9);
+            push_u32(&mut out, entry);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    out.extend_from_slice(&symtab);
+    let pad = (8usize.wrapping_sub(out.len() & 7)) & 7;
+    push_zeros(&mut out, pad);
+    out
+}
+
+/// Builds a segment command followed by the caller's already encoded section records.
+fn lc_segment64(
+    name: &str,
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    maxprot: u32,
+    initprot: u32,
+    nsects: u32,
+    sections: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x19); // LC_SEGMENT_64
+    push_u32(&mut out, 72u32.wrapping_add(sections.len() as u32));
+    push_fixed16(&mut out, name);
+    push_u64(&mut out, vmaddr);
+    push_u64(&mut out, vmsize);
+    push_u64(&mut out, fileoff);
+    push_u64(&mut out, filesize);
+    push_u32(&mut out, maxprot);
+    push_u32(&mut out, initprot);
+    push_u32(&mut out, nsects);
+    push_u32(&mut out, 0); // flags
+    out.extend_from_slice(sections);
+    out
+}
+
+/// Encodes a section record whose alignment is a base-two exponent and whose relocation fields are empty.
+fn section64(
+    sectname: &str,
+    segname: &str,
+    addr: u64,
+    size: u64,
+    offset: u32,
+    align_log2: u32,
+    flags: u32,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_fixed16(&mut out, sectname);
+    push_fixed16(&mut out, segname);
+    push_u64(&mut out, addr);
+    push_u64(&mut out, size);
+    push_u32(&mut out, offset);
+    push_u32(&mut out, align_log2);
+    push_u32(&mut out, 0); // reloff
+    push_u32(&mut out, 0); // nreloc
+    push_u32(&mut out, flags);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    out
+}
+
+/// Encodes the common 16-byte command header for a link-edit payload at a file offset.
+fn lc_linkedit_data(cmd: u32, dataoff: u32, datasize: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, cmd);
+    push_u32(&mut out, 16);
+    push_u32(&mut out, dataoff);
+    push_u32(&mut out, datasize);
+    out
+}
+
+/// Describes an empty symbol table and locates its string table.
+fn lc_symtab(symoff: u32, stroff: u32, strsize: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x02); // LC_SYMTAB
+    push_u32(&mut out, 24);
+    push_u32(&mut out, symoff);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, stroff);
+    push_u32(&mut out, strsize);
+    out
+}
+
+/// Emits the empty dynamic symbol table command used by these images.
+fn lc_dysymtab() -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x0B); // LC_DYSYMTAB
+    push_u32(&mut out, 80);
+    push_zeros(&mut out, 72);
+    out
+}
+
+/// Names the image's dynamic loader using a NUL-terminated path and eight-byte command alignment.
+#[partial]
+fn lc_dylinker(path: &str) -> Vec<u8> {
+    let bytes = path.as_bytes();
+    let raw_len = 12usize.wrapping_add(bytes.len()).wrapping_add(1);
+    let total = raw_len.wrapping_add(7) & !7usize;
+    let mut out = Vec::with_capacity(total);
+    push_u32(&mut out, 0x0E); // LC_LOAD_DYLINKER
+    push_u32(&mut out, total as u32);
+    push_u32(&mut out, 12);
+    out.extend_from_slice(bytes);
+    while out.len() < total {
+        out.push(0);
+    }
+    out
+}
+
+/// Stores the supplied 16-byte image identifier in an LC_UUID command.
+fn lc_uuid(uuid: &[u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    push_u32(&mut out, 0x1B); // LC_UUID
+    push_u32(&mut out, 24);
+    out.extend_from_slice(uuid);
+    out
+}
+
+/// Derives a repeatable Mach-O image identifier from the emitted regions and entry offset.
+#[partial]
+fn compute_uuid(
+    entry_offset: u64,
+    pointers: &[u8],
+    rodata: &[u8],
+    text: &[u8],
+    data: &[u8],
+    fixups: &[u8],
+) -> [u8; 16] {
+    let mut seed = Vec::with_capacity(168);
+    seed.extend_from_slice(&sha256::sha256(text));
+    seed.extend_from_slice(&sha256::sha256(rodata));
+    seed.extend_from_slice(&sha256::sha256(data));
+    seed.extend_from_slice(&sha256::sha256(pointers));
+    seed.extend_from_slice(&sha256::sha256(fixups));
+    push_u64(&mut seed, entry_offset);
+    let digest = sha256::sha256(&seed);
+    let mut uuid = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        if let (Some(slot), Some(&b)) = (uuid.get_mut(i), digest.get(i)) {
+            *slot = b;
+        }
+        i = i.wrapping_add(1);
+    }
+    // RFC 4122 deterministic v5-shaped UUID markers
+    if let Some(b6) = uuid.get_mut(6) {
+        *b6 = (*b6 & 0x0F) | 0x50;
+    }
+    if let Some(b8) = uuid.get_mut(8) {
+        *b8 = (*b8 & 0x3F) | 0x80;
+    }
+    uuid
+}
+
+/// Records macOS 15 as both the minimum deployment version and SDK version.
+fn lc_build_version() -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x32); // LC_BUILD_VERSION
+    push_u32(&mut out, 24);
+    push_u32(&mut out, 1); // PLATFORM_MACOS
+    push_u32(&mut out, 0x000F_0000); // minos 15.0.0
+    push_u32(&mut out, 0x000F_0000); // sdk 15.0.0
+    push_u32(&mut out, 0); // ntools
+    out
+}
+
+/// Records the entry's file offset and requests a 32 MiB main-thread stack.
+fn lc_main(entryoff: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x8000_0028); // LC_MAIN
+    push_u32(&mut out, 24);
+    push_u64(&mut out, entryoff);
+    push_u64(&mut out, 0x0200_0000); // 32 MiB main-thread stack
+    out
+}
+
+/// Names a dependent library with a NUL-terminated path and fixed version fields.
+#[partial]
+fn lc_load_dylib(path: &str) -> Vec<u8> {
+    let bytes = path.as_bytes();
+    let raw_len = 24usize.wrapping_add(bytes.len()).wrapping_add(1);
+    let total = raw_len.wrapping_add(7) & !7usize;
+    let mut out = Vec::with_capacity(total);
+    push_u32(&mut out, 0x0C); // LC_LOAD_DYLIB
+    push_u32(&mut out, total as u32);
+    push_u32(&mut out, 24); // name offset
+    push_u32(&mut out, 2); // timestamp
+    push_u32(&mut out, 0x0001_0000); // current_version 1.0.0
+    push_u32(&mut out, 0x0001_0000); // compatibility_version 1.0.0
+    out.extend_from_slice(bytes);
+    while out.len() < total {
+        out.push(0);
+    }
+    out
+}
+
+/// Lays out a file. Every part starts on a page of 16 KiB.
+pub(crate) fn layout(sizes: Sizes) -> Layout {
+    let pointers_start = PAGE_SIZE;
+    let pointers_end = pointers_start.wrapping_add(sizes.pointers);
+    let rodata_start = pointers_start.wrapping_add(align_page(sizes.pointers));
+    let text_start = rodata_start.wrapping_add(align_page(sizes.constants));
+    let imports_start = text_start.wrapping_add(align_page(sizes.code));
+    let data_start = imports_start.wrapping_add(PAGE_SIZE);
+    let bss_start = data_start.wrapping_add(align_page(sizes.data));
+    let locals_start = bss_start.wrapping_add(align_page(sizes.zeroed));
+    let end_of_image = locals_start.wrapping_add(align_page(sizes.locals));
+    Layout {
+        pointers_start,
+        pointers_end,
+        rodata_start,
+        text_start,
+        imports_start,
+        data_start,
+        bss_start,
+        locals_start,
+        end_of_image,
+    }
+}
+
+/// Assemble and self-sign a complete, immediately-executable Apple Silicon 64-bit ARM64 Mach-O binary.
+#[partial]
+pub fn emit_executable(
+    layout: Layout,
+    contents: &Contents<'_>,
+    imports: &[Import],
+    foreign_dylib: Option<&str>,
+) -> Vec<u8> {
+    let Contents { entry: entry_offset, pointers, constants: rodata, code: text, data } = *contents;
+    let imports_page = build_imports_page(imports.len());
+    let fixups = build_fixups(imports, layout.imports_start);
+    let exports_bytes: [u8; 8] = [0; 8];
+    let strtab_bytes: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+    let linkedit_fileoff = layout.bss_start;
+    let fixups_off = linkedit_fileoff as u32;
+    let exports_off = fixups_off.wrapping_add(fixups.len() as u32);
+    let str_off = exports_off.wrapping_add(exports_bytes.len() as u32);
+    let linkedit_raw_end = (str_off as u64).wrapping_add(strtab_bytes.len() as u64);
+    let code_sig_off = align16(linkedit_raw_end);
+    let code_sig_size = sha256::signature_size(code_sig_off);
+    let total_file_size = code_sig_off.wrapping_add(code_sig_size);
+    let linkedit_filesize = total_file_size.wrapping_sub(linkedit_fileoff);
+    let linkedit_vmsize = align_page(linkedit_filesize);
+
+    // Load commands
+    let text_sect = section64(
+        "__text",
+        "__TEXT",
+        IMAGE_BASE.wrapping_add(layout.text_start),
+        layout.imports_start.wrapping_sub(layout.text_start),
+        layout.text_start as u32,
+        2,
+        0x8000_0400, // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    );
+    let got_sect = section64(
+        "__got",
+        "__DATA",
+        IMAGE_BASE.wrapping_add(layout.imports_start),
+        (imports.len() as u64).wrapping_mul(8),
+        layout.imports_start as u32,
+        3,
+        0x0000_0006, // S_NON_LAZY_SYMBOL_POINTERS
+    );
+
+    let mut lcs: Vec<Vec<u8>> = Vec::new();
+    lcs.push(lc_segment64("__PAGEZERO", 0, IMAGE_BASE, 0, 0, 0, 0, 0, &[]));
+    lcs.push(lc_segment64(
+        "__TEXT",
+        IMAGE_BASE,
+        layout.imports_start,
+        0,
+        layout.imports_start,
+        5,
+        5,
+        1,
+        &text_sect,
+    ));
+    lcs.push(lc_segment64(
+        "__DATA",
+        IMAGE_BASE.wrapping_add(layout.imports_start),
+        layout.end_of_image.wrapping_sub(layout.imports_start),
+        layout.imports_start,
+        layout.bss_start.wrapping_sub(layout.imports_start),
+        3,
+        3,
+        1,
+        &got_sect,
+    ));
+    lcs.push(lc_segment64(
+        "__LINKEDIT",
+        IMAGE_BASE.wrapping_add(layout.end_of_image),
+        linkedit_vmsize,
+        linkedit_fileoff,
+        linkedit_filesize,
+        1,
+        1,
+        0,
+        &[],
+    ));
+    lcs.push(lc_linkedit_data(0x8000_0034, fixups_off, fixups.len() as u32)); // LC_DYLD_CHAINED_FIXUPS
+    lcs.push(lc_linkedit_data(0x8000_0033, exports_off, exports_bytes.len() as u32)); // LC_DYLD_EXPORTS_TRIE
+    lcs.push(lc_symtab(str_off, str_off, strtab_bytes.len() as u32));
+    lcs.push(lc_dysymtab());
+    let uuid = compute_uuid(entry_offset, pointers, rodata, text, data, &fixups);
+    lcs.push(lc_dylinker("/usr/lib/dyld"));
+    lcs.push(lc_uuid(&uuid));
+    lcs.push(lc_build_version());
+    lcs.push(lc_main(entry_offset));
+    lcs.push(lc_load_dylib("/usr/lib/libSystem.B.dylib"));
+    if let Some(dylib_path) = foreign_dylib {
+        lcs.push(lc_load_dylib(dylib_path));
+    }
+    lcs.push(lc_linkedit_data(0x1D, code_sig_off as u32, code_sig_size as u32)); // LC_CODE_SIGNATURE
+
+    let mut lc_all = Vec::new();
+    let mut i: usize = 0;
+    while i < lcs.len() {
+        if let Some(lc) = lcs.get(i) {
+            lc_all.extend_from_slice(lc);
+        }
+        i = i.wrapping_add(1);
+    }
+
+    let mut out = Vec::with_capacity(total_file_size as usize);
+    // Page 0: mach_header_64 (32 bytes) + load commands + padding to PAGE_SIZE
+    push_u32(&mut out, 0xFEED_FACF); // MH_MAGIC_64
+    push_u32(&mut out, 0x0100_000C); // CPU_TYPE_ARM64
+    push_u32(&mut out, 0); // CPU_SUBTYPE_ARM64_ALL
+    push_u32(&mut out, 2); // MH_EXECUTE
+    push_u32(&mut out, lcs.len() as u32);
+    push_u32(&mut out, lc_all.len() as u32);
+    push_u32(&mut out, 0x0020_0085); // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    push_u32(&mut out, 0); // reserved
+    out.extend_from_slice(&lc_all);
+    pad_to(&mut out, PAGE_SIZE);
+
+    // Pointers section (padded to rodata_start)
+    out.extend_from_slice(pointers);
+    pad_to(&mut out, layout.rodata_start);
+
+    // Rodata section (padded to text_start)
+    out.extend_from_slice(rodata);
+    pad_to(&mut out, layout.text_start);
+
+    // Text section (padded to imports_start)
+    out.extend_from_slice(text);
+    pad_to(&mut out, layout.imports_start);
+
+    // Imports page (__DATA __got, 16 KiB)
+    out.extend_from_slice(&imports_page);
+
+    // Data section (padded to bss_start = linkedit_fileoff)
+    out.extend_from_slice(data);
+    pad_to(&mut out, layout.bss_start);
+
+    // __LINKEDIT: fixups + exports + strtab + padding to code_sig_off
+    out.extend_from_slice(&fixups);
+    out.extend_from_slice(&exports_bytes);
+    out.extend_from_slice(&strtab_bytes);
+    pad_to(&mut out, code_sig_off);
+
+    // Embedded ad-hoc Apple Silicon LC_CODE_SIGNATURE (zero external codesign needed!)
+    let sig = sha256::build_code_signature(&out, code_sig_off, layout.imports_start);
+    out.extend_from_slice(&sig);
+    out
+}

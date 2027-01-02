@@ -1,0 +1,287 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Comprehensive `aarch64-linux` dynamic linking & AAPCS64 FFI test suite:
+//! - Custom shared library (`libdyn_test.so`) via `--image` + `$ORIGIN` / `DT_RUNPATH`
+//! - Standard `libc.so.6` (`abs`, `strlen` IFUNC, `malloc`/`free`, `htons`, `pthread_self`)
+//! - Standard `libm.so.6` (`ldexp`, `ldexpf`)
+//! - Foreign `bool` return masking
+//! - Linux AAPCS64 8-byte stack argument alignment (>8 args with slices + `bool`s + `u32`)
+//! - `f32`/`f64` scalar args/returns & 10-float stack spill
+//! - HFA structs (`PairF32`, `Vec2`, `Vec4F32`)
+//! - `#[repr(C)]` composites `<=16 B` (`SmallMix`) and `>16 B` (`Wide`, verifying caller-copy + `X8`)
+//! - `u128` even-register alignment
+//! - `.init_array` constructor + `__libc_start_main` glibc `getenv` initialization
+//! - 8-thread `pthread_create` + glibc `malloc`/`free` + `pthread_self` + `#[thread_local]` stress
+
+#![targets("x86_64-linux")]
+
+use std::env;
+use std::ffi::{c_char, c_int, c_void};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+
+#[thread_local]
+static DYN_TLS: AtomicU64;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct PairF32 {
+    a: f32,
+    b: f32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Vec2 {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Vec4F32 {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct SmallMix {
+    tag: u32,
+    val: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Wide {
+    a: u64,
+    b: f64,
+    c: u64,
+}
+
+unsafe extern "C" {
+    // From libdyn_test.so
+    safe fn dyn_add_i32(a: i32, b: i32) -> i32;
+    safe fn dyn_mul_u64(a: u64, b: u64) -> u64;
+    safe fn dyn_dirty_bool(odd: i32) -> bool;
+    safe fn dyn_sum_bytes(data: &[u8]) -> u64;
+    safe fn dyn_check_11_args(
+        a0: u64,
+        s1: &[u8],
+        s2: &[u8],
+        a5: u64,
+        a6: u64,
+        s3: &[u8],
+        flag1: bool,
+        flag2: bool,
+    ) -> u64;
+    safe fn dyn_check_12_mixed(
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+        s0: u8, s1: bool, s2: bool, s3: u32,
+    ) -> u64;
+    safe fn dyn_mix_floats(a: f32, b: f64, k: i32) -> f64;
+    safe fn dyn_sum_10_f64(
+        f0: f64, f1: f64, f2: f64, f3: f64, f4: f64,
+        f5: f64, f64_6: f64, f7: f64, f8: f64, f9: f64,
+    ) -> f64;
+    safe fn dyn_swap_pair_f32(p: PairF32) -> PairF32;
+    safe fn dyn_add_vec2(u: Vec2, v: Vec2) -> Vec2;
+    safe fn dyn_scale_vec4(v: Vec4F32, s: f32) -> Vec4F32;
+    safe fn dyn_bump_small(m: SmallMix) -> SmallMix;
+    safe fn dyn_reverse_wide(w: Wide) -> Wide;
+    safe fn dyn_add_u128_after_u8(tag: u8, x: u128, y: u128) -> u128;
+    safe fn dyn_check_ctor_and_env(name: &[u8]) -> i32;
+
+    // From libc.so.6 and libm.so.6
+    safe fn abs(v: c_int) -> c_int;
+    safe fn ldexp(value: f64, exp: c_int) -> f64;
+    safe fn ldexpf(value: f32, exp: c_int) -> f32;
+    safe fn htons(x: u16) -> u16;
+    fn strlen(s: *const c_char) -> usize;
+    fn malloc(size: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+    safe fn pthread_self() -> usize;
+}
+
+fn check_basic_and_libc() -> Result<(), u8> {
+    if dyn_add_i32(-17, 59) != 42 { return Err(1); }
+    if dyn_mul_u64(1_000_003, 999_983) != 999_985_999_949 { return Err(2); }
+    if !dyn_dirty_bool(1) || dyn_dirty_bool(0) { return Err(3); }
+    if dyn_sum_bytes(b"hello") != 532 { return Err(4); }
+
+    // libc & libm (including IFUNC strlen)
+    if abs(-12345) != 12345 { return Err(5); }
+    if htons(0x1234) != 0x3412 { return Err(6); }
+    if ldexp(1.5, 3) != 12.0 { return Err(7); }
+    if ldexpf(1.25, -2) != 0.3125 { return Err(8); }
+
+    let cstr = b"rattle-aarch64-dynamic\0";
+    let slen = unsafe { strlen(cstr.as_ptr() as *const c_char) };
+    if slen != 22 { return Err(9); }
+
+    // Check argv & envp via Rattle std + C ctor + glibc getenv
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 || args[1].as_str() != "dynarg" { return Err(10); }
+    if dyn_check_ctor_and_env(b"RATTLE_DYN_ENV") != 42 { return Err(11); }
+    Ok(())
+}
+
+fn check_aapcs64_stack_and_abi() -> Result<(), u8> {
+    // 11 C args mirroring add_stored_interface: stack slots [SP+0]=s3.len, [SP+8]=flag1, [SP+16]=flag2
+    let r1 = dyn_check_11_args(10, b"AB", b"CD", 20, 30, b"EF", true, false);
+    // 10+20+30 + (65+66) + 2*(67+68) + 3*(69+70) + 100000 = 60 + 131 + 270 + 417 + 100000 = 100878
+    if r1 != 100878 { return Err(20); }
+    let r2 = dyn_check_11_args(10, b"AB", b"CD", 20, 30, b"EF", false, true);
+    if r2 != 200878 { return Err(21); }
+    let r3 = dyn_check_11_args(10, b"AB", b"CD", 20, 30, b"EF", true, true);
+    if r3 != 300878 { return Err(22); }
+
+    // 12 mixed args with u8, bool, bool, u32 on stack
+    let r4 = dyn_check_12_mixed(1, 2, 3, 4, 5, 6, 7, 8, 9, false, true, 50000);
+    // 36 + 90 + 0 + 2000 + 50000 = 52126
+    if r4 != 52126 { return Err(23); }
+
+    // Floats & 10-float stack spill
+    if dyn_mix_floats(3.5, 1.25, 10) != 18.25 { return Err(24); }
+    let fsum = dyn_sum_10_f64(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.5, 10.5);
+    if fsum != 56.0 { return Err(25); }
+
+    // HFAs: 2x f32 (word), 2x f64 (16B), 4x f32 (16B)
+    let p = dyn_swap_pair_f32(PairF32 { a: 4.0, b: 9.0 });
+    if p.a != 10.0 || p.b != 6.0 { return Err(26); }
+
+    let v2 = dyn_add_vec2(Vec2 { x: 1.5, y: 2.5 }, Vec2 { x: 3.25, y: -0.5 });
+    if v2.x != 4.75 || v2.y != 2.0 { return Err(27); }
+
+    let v4 = dyn_scale_vec4(Vec4F32 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }, 2.5);
+    if v4.x != 2.5 || v4.y != 5.0 || v4.z != 7.5 || v4.w != 10.0 { return Err(28); }
+
+    // Composite <= 16B
+    let sm = dyn_bump_small(SmallMix { tag: 7, val: 900 });
+    if sm.tag != 8 || sm.val != 1000 { return Err(29); }
+
+    // Composite > 16B: verify returned struct AND that caller's `orig` wasn't clobbered!
+    let orig = Wide { a: 111, b: 3.25, c: 999 };
+    let rev = dyn_reverse_wide(orig);
+    if rev.a != 999 || rev.b != 3.75 || rev.c != 111 { return Err(30); }
+    if orig.a != 111 || orig.b != 3.25 || orig.c != 999 { return Err(31); }
+
+    // u128 with AAPCS64 even-register alignment
+    let x: u128 = (1u128 << 80) + 100;
+    let y: u128 = (2u128 << 80) + 200;
+    let z = dyn_add_u128_after_u8(7, x, y);
+    if z != ((3u128 << 80) + 307) { return Err(32); }
+    Ok(())
+}
+
+#[unconfined]
+fn check_multithreaded_pthread_malloc() -> Result<(), u8> {
+    unsafe { DYN_TLS.store(0xCAFE_0000, Ordering::SeqCst); }
+    let main_tid = pthread_self();
+
+    let n: usize = 8;
+    let barrier = Arc::new(Barrier::new(n));
+    let tids = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let ok_count = Arc::new(AtomicU64::new(0));
+
+    let mut handles = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        let bar = barrier.clone();
+        let tids_c = tids.clone();
+        let ok_c = ok_count.clone();
+        let tag = 0x1000_0000u64 + (i as u64 + 1);
+        let h = thread::spawn(move || {
+            let init_tls = unsafe { DYN_TLS.load(Ordering::SeqCst) };
+            unsafe { DYN_TLS.store(tag, Ordering::SeqCst); }
+            bar.wait();
+
+            // Hammer glibc malloc/free concurrently across 8 pthreads
+            let mut k: usize = 1;
+            let mut alloc_ok = true;
+            while k <= 1000 {
+                let sz = (k % 256) + 16;
+                let ptr = unsafe { malloc(sz) };
+                if ptr.is_null() {
+                    alloc_ok = false;
+                    break;
+                }
+                unsafe {
+                    *(ptr as *mut u8) = (k & 0xFF) as u8;
+                    free(ptr);
+                }
+                k += 1;
+            }
+            bar.wait();
+
+            let my_tid = pthread_self();
+            {
+                let mut g = tids_c.lock();
+                g.push(my_tid);
+            }
+            let after_tls = unsafe { DYN_TLS.load(Ordering::SeqCst) };
+            if alloc_ok && init_tls == 0 && after_tls == tag && my_tid != main_tid {
+                ok_c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        handles.push(h);
+        i += 1;
+    }
+
+    for h in handles {
+        h.join();
+    }
+
+    if unsafe { DYN_TLS.load(Ordering::SeqCst) } != 0xCAFE_0000 { return Err(41); }
+    if ok_count.load(Ordering::SeqCst) != n as u64 { return Err(42); }
+
+    // Verify all 8 worker pthreads had pairwise-distinct pthread_self() IDs
+    let g = tids.lock();
+    if g.len() != n { return Err(43); }
+    let mut a: usize = 0;
+    while a < g.len() {
+        let mut b: usize = a + 1;
+        while b < g.len() {
+            if g[a] == g[b] {
+                return Err(44);
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    // Verify huge stack sizes that would wrap 64 KiB rounding fail closed instead of disabling guard
+    if thread::Builder::new().stack_size(usize::MAX).spawn(|| {}).is_ok() {
+        return Err(45);
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    if let Err(code) = check_basic_and_libc() {
+        eprintln!("FAIL basic_and_libc: {code}");
+        return ExitCode::from(code);
+    }
+    println!("[PASS] basic C .so, bool masking, slice, libc IFUNC, libm, ctor+getenv");
+
+    if let Err(code) = check_aapcs64_stack_and_abi() {
+        eprintln!("FAIL aapcs64_stack_and_abi: {code}");
+        return ExitCode::from(code);
+    }
+    println!("[PASS] AAPCS64 11/12-arg Linux stack stride, f32/f64, HFAs, Wide >16B, u128");
+
+    if let Err(code) = check_multithreaded_pthread_malloc() {
+        eprintln!("FAIL multithreaded_pthread_malloc: {code}");
+        return ExitCode::from(code);
+    }
+    println!("[PASS] 8-thread pthread_create + glibc malloc/free + unique pthread_self + TLS");
+
+    println!("ALL AARCH64-LINUX DYNAMIC LINKING SUITES PASSED OK!");
+    ExitCode::SUCCESS
+}

@@ -1,0 +1,522 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Statics, descriptors, vtables (dyn tables), thread locals, interning, and pointer relocations.
+
+use crate::buf::*;
+use base::ItemId;
+use layout::{Concrete, Environment, Types, View};
+use mir::{Constant, Declaration, Generics, Static};
+use std::collections::HashMap;
+
+/// A pointer inside a data/rodata/descriptor/table item that `Start` must relocate by `BaseReg`.
+#[derive(Clone, Copy)]
+pub struct PtrReloc {
+    /// Byte offset inside the containing item where the 8-byte pointer lives.
+    pub offset: u64,
+    /// Target item in the image.
+    pub target: ItemKey,
+    /// Byte addend added to the target item's offset.
+    pub addend: u64,
+}
+
+/// An encoded data item (constant, writable static, descriptor, or table).
+#[derive(Drop)]
+pub struct EncodedData {
+    pub bytes: Vec<u8>,
+    pub align: u64,
+    pub writable: bool,
+    pub relocs: Vec<PtrReloc>,
+}
+
+/// Monomorphized callee key (`ItemId` + concrete generic arguments).
+#[derive(Clone, PartialEq, Eq, Hash, Drop)]
+pub struct CalleeKey {
+    pub id: ItemId,
+    pub args: Vec<Concrete>,
+}
+
+/// Interns monomorphized callees, tables, syscalls, and foreign adapters into compact numeric IDs
+/// and tracks the BFS worklist of items to emit.
+#[derive(Drop)]
+pub struct Interner {
+    callee_map: HashMap<CalleeKey, u64>,
+    pub callees: Vec<CalleeKey>,
+    table_map: HashMap<Concrete, u64>,
+    pub tables: Vec<Concrete>,
+    syscall_map: HashMap<String, u64>,
+    pub syscalls: Vec<String>,
+    foreign_map: HashMap<u64, u64>,
+    pub foreign_adapters: Vec<ItemId>,
+    pub worklist: Vec<ItemKey>,
+    queued: HashMap<ItemKey, bool>,
+}
+
+impl Interner {
+    /// Starts per-piece numbering and an empty worklist of dependencies for the linker.
+    pub fn new() -> Self {
+        Interner {
+            callee_map: HashMap::new(),
+            callees: Vec::new(),
+            table_map: HashMap::new(),
+            tables: Vec::new(),
+            syscall_map: HashMap::new(),
+            syscalls: Vec::new(),
+            foreign_map: HashMap::new(),
+            foreign_adapters: Vec::new(),
+            worklist: Vec::new(),
+            queued: HashMap::new(),
+        }
+    }
+
+    /// Schedules a dependency at its first encounter, preserving worklist order.
+    pub fn enqueue(&mut self, key: ItemKey) {
+        if !self.queued.contains_key(&key) {
+            self.queued.insert(key, true);
+            self.worklist.push(key);
+        }
+    }
+
+    /// Assigns or reuses an instantiation ID and schedules its machine code for emission.
+    pub fn intern_callee(&mut self, id: ItemId, args: Vec<Concrete>) -> u64 {
+        let key = CalleeKey { id, args };
+        if let Some(&cid) = self.callee_map.get(&key) {
+            self.enqueue(ItemKey {
+                kind: KIND_FUNCTION,
+                id: cid,
+                extra: 0,
+            });
+            return cid;
+        }
+        let cid = self.callees.len() as u64;
+        self.callees.push(key.clone());
+        self.callee_map.insert(key, cid);
+        self.enqueue(ItemKey {
+            kind: KIND_FUNCTION,
+            id: cid,
+            extra: 0,
+        });
+        cid
+    }
+
+    /// Shares the callee's ID and schedules both its code and its address descriptor.
+    pub fn intern_descriptor(&mut self, id: ItemId, args: Vec<Concrete>) -> u64 {
+        let cid = self.intern_callee(id, args);
+        self.enqueue(ItemKey {
+            kind: KIND_DESCRIPTOR,
+            id: cid,
+            extra: 0,
+        });
+        cid
+    }
+
+    /// Assigns a local ID to a concrete witness and schedules its dispatch table.
+    pub fn intern_table(&mut self, c: Concrete) -> u64 {
+        if let Some(&tid) = self.table_map.get(&c) {
+            self.enqueue(ItemKey {
+                kind: KIND_TABLE,
+                id: tid,
+                extra: 0,
+            });
+            return tid;
+        }
+        let tid = self.tables.len() as u64;
+        self.tables.push(c);
+        self.table_map.insert(c, tid);
+        self.enqueue(ItemKey {
+            kind: KIND_TABLE,
+            id: tid,
+            extra: 0,
+        });
+        tid
+    }
+
+    /// Assigns a local ID to a system-call name and schedules its runtime wrapper.
+    pub fn intern_syscall(&mut self, name: &str) -> u64 {
+        let s = String::from(name);
+        if let Some(&sid) = self.syscall_map.get(&s) {
+            self.enqueue(ItemKey {
+                kind: KIND_SYSCALL,
+                id: sid,
+                extra: 0,
+            });
+            return sid;
+        }
+        let sid = self.syscalls.len() as u64;
+        self.syscalls.push(s.clone());
+        self.syscall_map.insert(s, sid);
+        self.enqueue(ItemKey {
+            kind: KIND_SYSCALL,
+            id: sid,
+            extra: 0,
+        });
+        sid
+    }
+
+    /// Assigns a local ID to an adapter item and schedules its ABI bridge.
+    pub fn intern_foreign(&mut self, adapter_id: ItemId) -> u64 {
+        let bits = adapter_id.to_bits();
+        if let Some(&fid) = self.foreign_map.get(&bits) {
+            self.enqueue(ItemKey {
+                kind: KIND_FOREIGN_ADAPTER,
+                id: fid,
+                extra: 0,
+            });
+            return fid;
+        }
+        let fid = self.foreign_adapters.len() as u64;
+        self.foreign_adapters.push(adapter_id);
+        self.foreign_map.insert(bits, fid);
+        self.enqueue(ItemKey {
+            kind: KIND_FOREIGN_ADAPTER,
+            id: fid,
+            extra: 0,
+        });
+        fid
+    }
+
+    /// Queues ordinary statics and maps input bounds directly to the runtime slot.
+    pub fn note_static(&mut self, id: ItemId) -> ItemKey {
+        if id == ItemId::input_bounds() {
+            return ItemKey {
+                kind: KIND_RUNTIME,
+                id: RT_BOUNDS,
+                extra: 0,
+            };
+        }
+        let key = ItemKey {
+            kind: KIND_STATIC,
+            id: id.to_bits(),
+            extra: 0,
+        };
+        self.enqueue(key);
+        key
+    }
+
+    /// Queues a thread-local declaration under its source item ID.
+    pub fn note_local(&mut self, id: ItemId) -> ItemKey {
+        let key = ItemKey {
+            kind: KIND_LOCAL,
+            id: id.to_bits(),
+            extra: 0,
+        };
+        self.enqueue(key);
+        key
+    }
+}
+
+/// Write a little-endian integer of `size` bytes (1..=16) into `buf[at..at+size]`.
+#[partial]
+fn write_le(buf: &mut [u8], at: usize, size: usize, mut val: u128) {
+    let mut i: usize = 0;
+    while i < size {
+        if let Some(slot) = buf.get_mut(at.wrapping_add(i)) {
+            *slot = (val & 0xFF) as u8;
+        }
+        val = val >> 8;
+        i = i.wrapping_add(1);
+    }
+}
+
+/// Encode a `mir::Constant` into `buf[base..]` using `layout::Types`.
+#[partial]
+pub fn encode_constant(
+    types: &mut Types<'_>,
+    env: &Environment,
+    ty: Concrete,
+    constant: &Constant<'_>,
+    buf: &mut [u8],
+    base: usize,
+    relocs: &mut Vec<PtrReloc>,
+    interner: &mut Interner,
+) -> Result<(), String> {
+    match constant {
+        Constant::Scalar(_, bits) => {
+            let layout = types
+                .layout(ty)
+                .map_err(|_| String::from("arm64: static scalar layout failed"))?;
+            let sz = layout.size() as usize;
+            if sz > 0 && sz <= 16 {
+                write_le(buf, base, sz, *bits);
+            }
+            Ok(())
+        }
+        Constant::Static(id, addend) => {
+            let key = interner.note_static(*id);
+            relocs.push(PtrReloc {
+                offset: base as u64,
+                target: key,
+                addend: *addend,
+            });
+            Ok(())
+        }
+        Constant::Function(id, arg_indices) => {
+            let mut args = Vec::new();
+            for idx in arg_indices.clone() {
+                let c = env
+                    .lookup(idx)
+                    .map_err(|_| String::from("arm64: fn constant arg lookup failed"))?;
+                args.push(c);
+            }
+            let cid = interner.intern_descriptor(*id, args);
+            relocs.push(PtrReloc {
+                offset: base as u64,
+                target: ItemKey {
+                    kind: KIND_DESCRIPTOR,
+                    id: cid,
+                    extra: 0,
+                },
+                addend: 8,
+            });
+            Ok(())
+        }
+        Constant::Table(term_idx) => {
+            let witness = env
+                .lookup(*term_idx)
+                .map_err(|_| String::from("arm64: table constant lookup failed"))?;
+            let tid = interner.intern_table(witness);
+            relocs.push(PtrReloc {
+                offset: base as u64,
+                target: ItemKey {
+                    kind: KIND_TABLE,
+                    id: tid,
+                    extra: 0,
+                },
+                addend: 0,
+            });
+            Ok(())
+        }
+        Constant::Repeat(_, count, elem) => {
+            let elem_ty = match types.view(ty) {
+                View::Array(e, _) | View::Simd(e, _) => e,
+                _ => return Err(String::from("arm64: repeat constant on non-array/simd")),
+            };
+            let elem_layout = types
+                .layout(elem_ty)
+                .map_err(|_| String::from("arm64: repeat elem layout failed"))?;
+            let step = elem_layout.size() as usize;
+            let elem_c = elem.get();
+            let reloc_before = relocs.len();
+            if *count > 0 {
+                encode_constant(types, env, elem_ty, &elem_c, buf, base, relocs, interner)?;
+                if relocs.len() == reloc_before {
+                    let mut idx: u64 = 1;
+                    while idx < *count {
+                        let dst = base.wrapping_add((idx as usize).wrapping_mul(step));
+                        let mut b: usize = 0;
+                        while b < step {
+                            let byte = *buf.get(base.wrapping_add(b)).unwrap_or(&0);
+                            if let Some(slot) = buf.get_mut(dst.wrapping_add(b)) {
+                                *slot = byte;
+                            }
+                            b = b.wrapping_add(1);
+                        }
+                        idx = idx.wrapping_add(1);
+                    }
+                } else {
+                    let mut idx: u64 = 1;
+                    while idx < *count {
+                        let dst = base.wrapping_add((idx as usize).wrapping_mul(step));
+                        encode_constant(types, env, elem_ty, &elem_c, buf, dst, relocs, interner)?;
+                        idx = idx.wrapping_add(1);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Constant::Aggregate(_, variant, fields) => {
+            if let Some(raw_bytes) = fields.as_bytes() {
+                if !raw_bytes.is_empty() && matches!(types.view(ty), View::Array(_, _)) {
+                    let mut i: usize = 0;
+                    while i < raw_bytes.len() {
+                        if let (Some(&b), Some(slot)) =
+                            (raw_bytes.get(i), buf.get_mut(base.wrapping_add(i)))
+                        {
+                            *slot = b;
+                        }
+                        i = i.wrapping_add(1);
+                    }
+                    return Ok(());
+                }
+            }
+            let _ = types
+                .layout(ty)
+                .map_err(|_| String::from("arm64: aggregate layout failed"))?;
+            if let View::MaybeUninit(inner) = types.view(ty) {
+                for field_const in fields.clone() {
+                    encode_constant(types, env, inner, &field_const, buf, base, relocs, interner)?;
+                    break;
+                }
+                return Ok(());
+            }
+            let (tag_off, tag_sz, tag_val, field_specs): (
+                u64,
+                u64,
+                Option<u64>,
+                Vec<(u64, Concrete)>,
+            ) = {
+                let Some(shape) = types.try_shape(ty) else {
+                    return Ok(());
+                };
+                let t = shape.tag();
+                let tv = shape.tag_of_variant(*variant);
+                let fcount = shape.field_count(*variant).unwrap_or(0);
+                let mut specs = Vec::with_capacity(fcount as usize);
+                let mut fi: u64 = 0;
+                while fi < fcount {
+                    if let Some(pair) = shape.field(*variant, fi) {
+                        specs.push(pair);
+                    }
+                    fi = fi.wrapping_add(1);
+                }
+                (t.offset(), t.size(), tv, specs)
+            };
+
+            if let Some(tv) = tag_val {
+                if tag_sz > 0 {
+                    write_le(
+                        buf,
+                        base.wrapping_add(tag_off as usize),
+                        tag_sz as usize,
+                        tv as u128,
+                    );
+                }
+            }
+
+            let mut fi: usize = 0;
+            for field_const in fields.clone() {
+                if let Some(&(foff, fty)) = field_specs.get(fi) {
+                    encode_constant(
+                        types,
+                        env,
+                        fty,
+                        &field_const,
+                        buf,
+                        base.wrapping_add(foff as usize),
+                        relocs,
+                        interner,
+                    )?;
+                }
+                fi = fi.wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Encode a `mir::Static` declaration into bytes + pointer relocations.
+#[partial]
+pub fn encode_static(
+    types: &mut Types<'_>,
+    item: &Static<'_>,
+    interner: &mut Interner,
+) -> Result<EncodedData, String> {
+    let generics = Generics {
+        parameter_count: 0,
+        terms: item.terms.clone(),
+    };
+    let env = types
+        .instantiate(&generics, &[])
+        .map_err(|_| String::from("arm64: static instantiate failed"))?;
+    let ty = env
+        .resolve(item.ty)
+        .map_err(|_| String::from("arm64: static ty resolve failed"))?;
+    let layout = types
+        .layout(ty)
+        .map_err(|_| String::from("arm64: static layout failed"))?;
+    let size = layout.size() as usize;
+    let align = layout.align().max(1);
+    let mut bytes = vec![0u8; size];
+    let mut relocs = Vec::new();
+    encode_constant(types, &env, ty, &item.initial, &mut bytes, 0, &mut relocs, interner)?;
+    Ok(EncodedData {
+        bytes,
+        align,
+        writable: item.writable,
+        relocs,
+    })
+}
+
+/// Why a table can't be made. A program without this entry would jump to nowhere.
+const NO_ENTRY: &str = "error: the table of a `dyn` value needs a type or method that can't be made";
+
+/// Encode a `Table` item for a concrete `Concrete` (either a `Witness(impl_id)` vtable or a type `[size, align]`).
+#[partial]
+pub fn encode_table(
+    types: &mut Types<'_>,
+    target: Concrete,
+    interner: &mut Interner,
+) -> Result<EncodedData, String> {
+    if let View::Witness(impl_id) = types.view(target) {
+        if let Some(Declaration::Impl(imp)) = types.declaration(impl_id) {
+            let trait_id = imp.trait_id;
+            let mcount = imp.methods.len();
+            let pcount = imp.parts.len();
+            let rows = mcount.max(pcount).wrapping_add(1);
+            let mut bytes = vec![0u8; rows.wrapping_mul(16)];
+            let mut relocs = Vec::new();
+            let mut i: usize = 0;
+            while i < rows {
+                let row_off = (i as u64).wrapping_mul(16);
+                if i < mcount {
+                    let (fn_id, fn_args) = types
+                        .method(target, trait_id, i as u32)
+                        .map_err(|_| String::from(NO_ENTRY))?;
+                    let cid = interner.intern_descriptor(fn_id, fn_args);
+                    relocs.push(PtrReloc {
+                        offset: row_off,
+                        target: ItemKey {
+                            kind: KIND_DESCRIPTOR,
+                            id: cid,
+                            extra: 0,
+                        },
+                        addend: 8,
+                    });
+                }
+                if i < pcount {
+                    match types.part(target, i as u32) {
+                        Ok(part) => {
+                            let tid = interner.intern_table(part);
+                            relocs.push(PtrReloc {
+                                offset: row_off.wrapping_add(8),
+                                target: ItemKey {
+                                    kind: KIND_TABLE,
+                                    id: tid,
+                                    extra: 0,
+                                },
+                                addend: 0,
+                            });
+                        }
+                        // The program aborts if it needs this part, which it may never do.
+                        Err(layout::Error::TooDeep | layout::Error::TooLarge) => {}
+                        Err(_) => return Err(String::from(NO_ENTRY)),
+                    }
+                }
+                i = i.wrapping_add(1);
+            }
+            return Ok(EncodedData {
+                bytes,
+                align: 8,
+                writable: false,
+                relocs,
+            });
+        }
+    }
+
+    let mut bytes = vec![0u8; 16];
+    match types.layout(target) {
+        Ok(layout) => {
+            write_le(&mut bytes, 0, 8, layout.size() as u128);
+            write_le(&mut bytes, 8, 8, layout.align() as u128);
+        }
+        // No layout has an alignment of zero. The program aborts if it needs this one.
+        Err(layout::Error::TooDeep | layout::Error::TooLarge) => {}
+        Err(_) => return Err(String::from(NO_ENTRY)),
+    }
+    Ok(EncodedData {
+        bytes,
+        align: 8,
+        writable: false,
+        relocs: Vec::new(),
+    })
+}

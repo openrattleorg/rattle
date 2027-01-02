@@ -25,7 +25,8 @@ import sys
 LABEL = "platforms"
 PATHS = re.compile(
     r"^antt/(Cargo\.(lock|toml)|rust-toolchain\.toml|\.cargo/|third_party/|crates/antt-(process-sys|native)/)"
-    r"|(^|/)build\.rs$|^\.github/workflows/platforms\.yml$|^\.github/scripts/platform_lanes\.py$")
+    r"|^rattle/bootstrap/(macos|linux-arm64)/"
+    r"|(^|/)build\.rs$|^\.github/workflows/(platforms|macos)\.yml$|^\.github/scripts/platform_lanes\.py$")
 CODE = re.compile(
     r"cfg!?\([^)\n]*\b(windows|unix|target_os|target_arch|target_family|target_env|target_pointer_width)\b"
     r"|std::os::|\blibc::|\bwindows_sys\b|\bwinapi\b|MAIN_SEPARATOR")

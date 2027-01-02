@@ -1,0 +1,2741 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Monomorphizing ARM64 MIR function code generator.
+
+use crate::arm64::*;
+use crate::buf::*;
+use crate::bytes::align_up;
+use crate::data::Interner;
+use crate::ops::*;
+use base::ItemId;
+use layout::{Concrete, Environment, Layout, Types, View};
+use mir::{
+    AbortKind, Arm, BinaryOp, Body, BulkOp, Declaration, Entry, Format, Function, FunctionRef,
+    GenericArg, ImplConstant, IntTy, Intrinsic, List, Local, Mask, Operand, Place, Projection, Rvalue,
+    Statement, TermIndex, Ty, VectorOp,
+};
+use std::collections::HashSet;
+
+/// Why a statement or a function has no code of its own.
+enum Stop {
+    /// A type in it nests too deeply or is too large, so the program aborts when it gets there.
+    TypeOverflow,
+    /// There is no program.
+    Failed(String),
+}
+
+/// Converts invalid checked MIR or layout input into a hard generation error.
+fn malformed(what: &'static str) -> Stop {
+    Stop::Failed(Refusal::Malformed(what).message())
+}
+
+/// What it means that a term has no value, or a type no layout.
+fn no_value(error: layout::Error) -> Stop {
+    match error {
+        layout::Error::TooDeep | layout::Error::TooLarge => Stop::TypeOverflow,
+        layout::Error::TooComplex => Stop::Failed(String::from(
+            "error: a type of the program holds more types than the compiler can lay out",
+        )),
+        layout::Error::Malformed => malformed("a type that means nothing"),
+        layout::Error::BadRepr => malformed("a type whose `repr` can't be followed"),
+        layout::Error::Open => malformed("a type that depends on an unknown type parameter"),
+        layout::Error::Missing(_) => malformed("a type or impl that is declared nowhere"),
+    }
+}
+
+/// The code of a function that aborts because of its types.
+#[partial]
+pub(crate) fn type_overflow() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.jump_item(rt_key(RT_OVERFLOW));
+    b
+}
+
+/// Stack slot info for a local variable or parameter.
+#[derive(Clone, Copy)]
+struct Home {
+    /// Positive byte distance below FP (`[FP - depth]`).
+    depth: u64,
+    size: u64,
+    align: u64,
+    ty: Concrete,
+    is_word: bool,
+}
+
+/// Converts a positive frame depth to the signed displacement used for FP-relative access.
+fn neg_off(d: u64) -> i64 {
+    0i64.wrapping_sub(d as i64)
+}
+
+/// Decides whether the internal ABI can pass a value in one GPR, including wrappers of 1, 2, 4, or 8 bytes.
+pub fn is_word_type(types: &mut Types<'_>, c: Concrete) -> bool {
+    match types.view(c) {
+        View::Scalar(Ty::Int(IntTy::U128 | IntTy::I128)) => false,
+        View::Scalar(_) => true,
+        // The internal ABI can carry a one-word wrapper in the same register
+        // as its contents. Do not read past a packed or zero-sized object.
+        _ => match types.layout(c) {
+            Ok(layout) => matches!(layout.size(), 1 | 2 | 4 | 8),
+            Err(_) => false,
+        },
+    }
+}
+
+/// How deep fresh memory for `WithStorage` reaches, below what is in use to `depth`.
+fn storage_depth(depth: u64, size: u64, align: u64) -> u64 {
+    let next = align_up(depth.wrapping_add(size.max(8)), align.max(8).min(16));
+    // An address in it can then be rounded up to the alignment.
+    if align > 16 { next.wrapping_add(align) } else { next }
+}
+
+/// How deep a constant argument reaches that is passed by its address, below what is in use to `depth`.
+fn constant_depth(depth: u64, size: u64) -> u64 {
+    align_up(depth.wrapping_add(size.max(8)), 16)
+}
+
+/// Measure peak `WithStorage` stack usage and maximum outgoing call stack args in a MIR body.
+#[partial]
+fn measure_body(
+    types: &mut Types<'_>,
+    env: &Environment,
+    body: &Body<'_>,
+    cur_depth: u64,
+    max_depth: &mut u64,
+    max_call_extra: &mut u64,
+) {
+    for stmt in body.clone() {
+        match stmt {
+            Statement::WithStorage(_, ty, inner) => {
+                let (size, align) = match env.resolve(ty).ok().and_then(|c| types.layout(c).ok()) {
+                    Some(l) => (l.size(), l.align()),
+                    None => (8, 8),
+                };
+                let next_depth = storage_depth(cur_depth, size, align);
+                if next_depth > *max_depth {
+                    *max_depth = next_depth;
+                }
+                measure_body(types, env, &inner, next_depth, max_depth, max_call_extra);
+            }
+            Statement::Call(_, _, args) => {
+                let n = args.len() as u64;
+                if n > 6 {
+                    let extra = n.wrapping_sub(6);
+                    if extra > *max_call_extra {
+                        *max_call_extra = extra;
+                    }
+                }
+                // Reserve room for any non-word constant arguments passed by address
+                let mut need = cur_depth;
+                for arg in args.clone() {
+                    if let Operand::Constant(ty, _) | Operand::WideConstant(ty, _) = arg {
+                        if let Ok(c) = env.resolve(ty) {
+                            if !is_word_type(types, c) {
+                                let size = types.layout(c).map(|l| l.size()).unwrap_or(16);
+                                need = constant_depth(need, size);
+                            }
+                        }
+                    }
+                }
+                if need > *max_depth {
+                    *max_depth = need;
+                }
+            }
+            Statement::Cond(_, t, f) => {
+                measure_body(types, env, &t, cur_depth, max_depth, max_call_extra);
+                measure_body(types, env, &f, cur_depth, max_depth, max_call_extra);
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                for arm in arms.clone() {
+                    measure_body(types, env, &arm.body, cur_depth, max_depth, max_call_extra);
+                }
+                measure_body(types, env, &otherwise, cur_depth, max_depth, max_call_extra);
+            }
+            Statement::Block(inner) | Statement::Loop(inner) => {
+                measure_body(types, env, &inner, cur_depth, max_depth, max_call_extra);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Compiler state for one monomorphized function body.
+#[derive(Drop)]
+struct FnCtx<'a, 'b> {
+    types: &'a mut Types<'b>,
+    env: Environment,
+    interner: &'a mut Interner,
+    foreign_adapters: &'a HashSet<u64>,
+    homes: Vec<Home>,
+    result_ty: Concrete,
+    result_size: u64,
+    result_is_word: bool,
+    b: CodeBuf,
+    exits: Vec<usize>,
+    resume_labels: Vec<usize>,
+    /// Scratch slot below FP for temporary evaluations (16 bytes at `[FP - scratch_depth]`).
+    scratch_depth: u64,
+    /// Emit ARMv8.0-A LL/SC atomics (`ldaxr`/`stlxr`) instead of ARMv8.1 LSE.
+    armv80_atomics: bool,
+}
+
+impl<'a, 'b> FnCtx<'a, 'b> {
+    /// Emits a witness-table address into rd from a link-time reference, an operand, or an enclosing table.
+    fn load_generic_table(&mut self, arg: GenericArg, rd: u32) -> Result<(), Stop> {
+        match arg {
+            GenericArg::Known(idx) => {
+                let c = self.term(idx)?;
+                let tid = self.interner.intern_table(c);
+                let key = ItemKey {
+                    kind: KIND_TABLE,
+                    id: tid,
+                    extra: 0,
+                };
+                self.b.load_item_addr(rd, key, 0);
+                Ok(())
+            }
+            GenericArg::FromTable(tab_op) => {
+                self.load_word(tab_op, rd);
+                Ok(())
+            }
+            GenericArg::TablePart(tab_op, pidx) => {
+                self.load_word(tab_op, rd);
+                let poff = (pidx as i64).wrapping_mul(16).wrapping_add(8);
+                self.b.load_at(Width::B64, rd, rd, poff);
+                self.abort_if_zero(rd);
+                Ok(())
+            }
+        }
+    }
+
+    /// Aborts if a table says that a type isn't there.
+    fn abort_if_zero(&mut self, register: u32) {
+        let there = self.b.new_label();
+        self.b.cbnz(register, there);
+        self.b.jump_item(rt_key(RT_OVERFLOW));
+        self.b.bind(there);
+    }
+
+    /// Loads the size and the alignment of a type into X0 and X1.
+    fn load_extent(&mut self, arg: GenericArg) -> Result<(), Stop> {
+        if let GenericArg::Known(index) = arg {
+            let c = self.term(index)?;
+            let layout = self.layout(c)?;
+            self.b.load_imm(X0, layout.size());
+            self.b.load_imm(X1, layout.align());
+            return Ok(());
+        }
+        self.load_generic_table(arg, X9)?;
+        self.b.load_at(Width::B64, X0, X9, 0);
+        self.b.load_at(Width::B64, X1, X9, 8);
+        self.abort_if_zero(X1);
+        Ok(())
+    }
+
+    /// Where a local is kept. One that the function doesn't have gets no code.
+    fn home(&mut self, local: Local) -> Home {
+        match self.homes.get(local as usize) {
+            Some(home) => *home,
+            None => {
+                self.b.malformed("a local that its function doesn't have");
+                Home {
+                    depth: 64,
+                    size: 8,
+                    align: 8,
+                    ty: Concrete::scalar(Ty::Usize),
+                    is_word: true,
+                }
+            }
+        }
+    }
+
+    /// What a generic function's term is, for these arguments.
+    fn term(&self, index: TermIndex) -> Result<Concrete, Stop> {
+        self.env.lookup(index).map_err(no_value)
+    }
+
+    /// Gets a concrete type's layout and maps layout failures to the emitter's stop reasons.
+    fn layout(&mut self, c: Concrete) -> Result<Layout, Stop> {
+        self.types.layout(c).map_err(no_value)
+    }
+
+    /// Gets the byte size needed for copies and frame homes, propagating layout errors.
+    fn size_of(&mut self, c: Concrete) -> Result<u64, Stop> {
+        Ok(self.layout(c)?.size())
+    }
+
+    /// The place of a field in its type.
+    fn offset_of(&mut self, c: Concrete, variant: u32, field: u64) -> Result<u64, Stop> {
+        self.types
+            .try_shape(c)
+            .and_then(|shape| shape.offset(variant, field))
+            .ok_or_else(|| malformed("a field that its type doesn't have"))
+    }
+
+    /// Resolves a MIR type in the current function's generic environment.
+    fn resolve_ty(&self, ty: Ty) -> Result<Concrete, Stop> {
+        self.env.resolve(ty).map_err(no_value)
+    }
+
+    /// Extracts a scalar type for opcode selection, treating other layouts as Usize.
+    fn scalar_ty_of(&self, c: Concrete) -> Ty {
+        match self.types.view(c) {
+            View::Scalar(t) => t,
+            _ => Ty::Usize,
+        }
+    }
+
+    /// Gets a local's instantiated type or resolves the type carried by a constant.
+    fn operand_ty(&mut self, op: Operand) -> Result<Concrete, Stop> {
+        match op {
+            Operand::Copy(l) => Ok(self.home(l).ty),
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => self.resolve_ty(ty),
+        }
+    }
+
+    /// Load a scalar word (`<= 8` bytes) operand into register `rd`.
+    fn load_word(&mut self, op: Operand, rd: u32) {
+        match op {
+            Operand::Copy(l) => {
+                let h = self.home(l);
+                if h.size == 0 {
+                    self.b.emit(movz(rd, 0, 0));
+                } else {
+                    let w = Width::from_bytes(h.size);
+                    self.b.load_at(w, rd, FP, neg_off(h.depth));
+                }
+            }
+            Operand::Constant(_, bits) => {
+                self.b.load_imm(rd, bits);
+            }
+            Operand::WideConstant(_, bits) => {
+                self.b.load_imm(rd, bits as u64);
+            }
+        }
+    }
+
+    /// Load a 128-bit operand into `(lo_reg, hi_reg)`.
+    fn load_128(&mut self, op: Operand, lo: u32, hi: u32) {
+        match op {
+            Operand::Copy(l) => {
+                let h = self.home(l);
+                self.b.load_at(Width::B64, lo, FP, neg_off(h.depth));
+                self.b
+                    .load_at(Width::B64, hi, FP, neg_off(h.depth).wrapping_add(8));
+            }
+            Operand::Constant(_, bits) => {
+                self.b.load_imm(lo, bits);
+                self.b.emit(movz(hi, 0, 0));
+            }
+            Operand::WideConstant(_, bits) => {
+                self.b.load_imm(lo, bits as u64);
+                self.b.load_imm(hi, (bits >> 64) as u64);
+            }
+        }
+    }
+
+    /// Store a scalar word from `rs` into local `to`.
+    fn store_word(&mut self, to: Local, rs: u32) {
+        let h = self.home(to);
+        if h.size > 0 {
+            let w = Width::from_bytes(h.size);
+            self.b.store_at(w, rs, FP, neg_off(h.depth));
+        }
+    }
+
+    /// Store a 128-bit value from `(lo, hi)` into local `to`.
+    fn store_128(&mut self, to: Local, lo: u32, hi: u32) {
+        let h = self.home(to);
+        self.b.store_at(Width::B64, lo, FP, neg_off(h.depth));
+        self.b
+            .store_at(Width::B64, hi, FP, neg_off(h.depth).wrapping_add(8));
+    }
+
+    /// Copy any operand `op` into memory at `[dst_reg + dst_off]`.
+    /// Clobbers X9, X10, X11, X12, X15 (does NOT clobber `dst_reg` unless it is in that set).
+    fn write_operand_to(&mut self, op: Operand, dst_reg: u32, dst_off: i64) -> Result<(), Stop> {
+        let ty = self.operand_ty(op)?;
+        let sz = self.size_of(ty)?;
+        if sz == 0 {
+            return Ok(());
+        }
+        match op {
+            Operand::Copy(l) => {
+                let h = self.home(l);
+                self.b
+                    .copy_fixed(dst_reg, dst_off, FP, neg_off(h.depth), sz);
+            }
+            Operand::Constant(_, bits) => {
+                if sz <= 8 {
+                    self.b.load_imm(X9, bits);
+                    self.b.store_at(Width::from_bytes(sz), X9, dst_reg, dst_off);
+                } else {
+                    // 128-bit or MaybeUninit zero
+                    self.b.load_imm(X9, bits);
+                    self.b.store_at(Width::B64, X9, dst_reg, dst_off);
+                    let mut done: u64 = 8;
+                    while done < sz {
+                        let left = sz.wrapping_sub(done);
+                        let w = if left >= 8 {
+                            Width::B64
+                        } else if left >= 4 {
+                            Width::B32
+                        } else if left >= 2 {
+                            Width::B16
+                        } else {
+                            Width::B8
+                        };
+                        self.b
+                            .store_at(w, XZR, dst_reg, dst_off.wrapping_add(done as i64));
+                        done = done.wrapping_add(w.bytes());
+                    }
+                }
+            }
+            Operand::WideConstant(_, bits) => {
+                self.b.load_imm(X9, bits as u64);
+                self.b.store_at(Width::B64, X9, dst_reg, dst_off);
+                self.b.load_imm(X9, (bits >> 64) as u64);
+                self.b.store_at(Width::B64, X9, dst_reg, dst_off.wrapping_add(8));
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute address of `Place` into `dst_reg`, returning the final concrete `Concrete` type at that place.
+    /// Clobbers X9, X11, X12, X15 (not `dst_reg` if `dst_reg` is X0..X7 or X10).
+    #[partial]
+    fn eval_place(&mut self, place: &Place<'_>, dst_reg: u32) -> Result<Concrete, Stop> {
+        self.load_word(place.pointer, dst_reg);
+        let mut cur_ty = self.resolve_ty(place.ty)?;
+        for proj in place.projections.clone() {
+            match proj {
+                Projection::Field(variant, field_idx) => {
+                    let _ = self.layout(cur_ty)?;
+                    let (foff, fty) = if let View::MaybeUninit(inner) = self.types.view(cur_ty) {
+                        (0u64, inner)
+                    } else {
+                        self.types
+                            .try_shape(cur_ty)
+                            .and_then(|s| s.field(variant, field_idx as u64))
+                            .ok_or_else(|| malformed("a field that its type doesn't have"))?
+                    };
+                    if foff != 0 {
+                        self.b.add_const(dst_reg, dst_reg, foff);
+                    }
+                    cur_ty = fty;
+                }
+                Projection::Element(idx_op) => {
+                    let elem_ty = match self.types.view(cur_ty) {
+                        View::Array(e, _) | View::Simd(e, _) => e,
+                        _ => return Err(malformed("an element of a type that has none")),
+                    };
+                    let elem_sz = self.size_of(elem_ty)?;
+                    if elem_sz > 0 {
+                        self.load_word(idx_op, X11);
+                        self.b.add_index(dst_reg, X11, elem_sz);
+                    }
+                    cur_ty = elem_ty;
+                }
+                Projection::Further(idx_op) => {
+                    let cur_sz = self.size_of(cur_ty)?;
+                    if cur_sz > 0 {
+                        self.load_word(idx_op, X11);
+                        self.b.add_index(dst_reg, X11, cur_sz);
+                    }
+                }
+                Projection::Unaligned => {}
+            }
+        }
+        Ok(cur_ty)
+    }
+
+    /// Read enum variant index of value at `[base + base_off]` of concrete type `ty` into `X0`.
+    #[partial]
+    fn emit_read_variant(
+        &mut self,
+        ty: Concrete,
+        base: u32,
+        base_off: i64,
+    ) -> Result<(), Stop> {
+        let _ = self.layout(ty)?;
+        let (vcount, tag_off, tag_sz, untagged, tags): (
+            u32,
+            u64,
+            u64,
+            Option<u32>,
+            Vec<Option<u64>>,
+        ) = {
+            let Some(shape) = self.types.try_shape(ty) else {
+                return Err(malformed("the variant of a type that has none"));
+            };
+            let vc = shape.variant_count();
+            let t = shape.tag();
+            let mut ts = Vec::with_capacity(vc as usize);
+            let mut vi: u32 = 0;
+            while vi < vc {
+                ts.push(shape.tag_of_variant(vi));
+                vi = vi.wrapping_add(1);
+            }
+            (vc, t.offset(), t.size(), shape.untagged(), ts)
+        };
+
+        if vcount <= 1 || tag_sz == 0 {
+            self.b.emit(movz(X0, untagged.unwrap_or(0), 0));
+            return Ok(());
+        }
+
+        // Load raw tag bytes into X9
+        let w = Width::from_bytes(tag_sz);
+        self.b
+            .load_at(w, X9, base, base_off.wrapping_add(tag_off as i64));
+
+        // Fast path: identity mapping tag_of_variant(v) == Some(v) for all v
+        let mut is_identity = untagged.is_none();
+        let mut vi: usize = 0;
+        while vi < tags.len() {
+            if tags.get(vi).copied().flatten() != Some(vi as u64) {
+                is_identity = false;
+                break;
+            }
+            vi = vi.wrapping_add(1);
+        }
+        if is_identity {
+            self.b.emit(mov_reg(X0, X9));
+            return Ok(());
+        }
+
+        // General niche / explicit discriminant mapping
+        let done = self.b.new_label();
+        self.b.emit(movz(X0, untagged.unwrap_or(0), 0));
+        vi = 0;
+        while vi < tags.len() {
+            if let Some(Some(tv)) = tags.get(vi).copied() {
+                let next = self.b.new_label();
+                self.b.load_imm(X11, tv);
+                self.b.emit(cmp_reg(X9, X11));
+                self.b.b_cond(Cond::Ne, next);
+                self.b.emit(movz(X0, vi as u32, 0));
+                self.b.b(done);
+                self.b.bind(next);
+            }
+            vi = vi.wrapping_add(1);
+        }
+        self.b.bind(done);
+        Ok(())
+    }
+
+    /// Resolve a `FunctionRef` into either a direct `ItemKey` or code address loaded into `X16`.
+    #[partial]
+    fn resolve_callee(&mut self, fref: &FunctionRef<'_>) -> Result<Option<ItemKey>, Stop> {
+        match fref {
+            FunctionRef::Function(id, gargs) => {
+                // Check if this is an extern foreign adapter call (`foreign_id(...)`)!
+                if self.foreign_adapters.contains(&id.to_bits()) {
+                    let fid = self.interner.intern_foreign(*id);
+                    let key = ItemKey {
+                        kind: KIND_FOREIGN_ADAPTER,
+                        id: fid,
+                        extra: 0,
+                    };
+                    return Ok(Some(key));
+                }
+                let mut concrete_args = Vec::new();
+                for ga in gargs.clone() {
+                    match ga {
+                        GenericArg::Known(idx) => {
+                            let c = self.term(idx)?;
+                            concrete_args.push(c);
+                        }
+                        _ => {
+                            return Err(malformed("a direct call with a type that only the running program knows"));
+                        }
+                    }
+                }
+                let cid = self.interner.intern_callee(*id, concrete_args);
+                let key = ItemKey {
+                    kind: KIND_FUNCTION,
+                    id: cid,
+                    extra: 0,
+                };
+                Ok(Some(key))
+            }
+            FunctionRef::Method(witness_arg, trait_id, method_idx, extra_args) => {
+                match *witness_arg {
+                    GenericArg::Known(widx) => {
+                        let witness = self.term(widx)?;
+                        let (fn_id, mut fn_args) = self
+                            .types
+                            .method(witness, *trait_id, *method_idx)
+                            .map_err(no_value)?;
+                        for ea in extra_args.clone() {
+                            if let GenericArg::Known(idx) = ea {
+                                let c = self.term(idx)?;
+                                fn_args.push(c);
+                            }
+                        }
+                        let cid = self.interner.intern_callee(fn_id, fn_args);
+                        let key = ItemKey {
+                            kind: KIND_FUNCTION,
+                            id: cid,
+                            extra: 0,
+                        };
+                        Ok(Some(key))
+                    }
+                    GenericArg::FromTable(tab_op) => {
+                        // Load descriptor ptr from `[table + 16 * method_idx]`, then code ptr from `[desc - 8]`!
+                        self.load_word(tab_op, X16);
+                        let off = (*method_idx as i64).wrapping_mul(16);
+                        self.b.load_at(Width::B64, X16, X16, off);
+                        self.b.emit(ldur(Width::B64, X16, X16, -8));
+                        Ok(None)
+                    }
+                    GenericArg::TablePart(tab_op, part_idx) => {
+                        self.load_word(tab_op, X16);
+                        let poff = (part_idx as i64).wrapping_mul(16).wrapping_add(8);
+                        self.b.load_at(Width::B64, X16, X16, poff);
+                        let moff = (*method_idx as i64).wrapping_mul(16);
+                        self.b.load_at(Width::B64, X16, X16, moff);
+                        self.b.emit(ldur(Width::B64, X16, X16, -8));
+                        Ok(None)
+                    }
+                }
+            }
+            FunctionRef::Indirect(op) => {
+                // Function pointer points to `descriptor + 8`; code pointer is at `[desc - 8]`!
+                self.load_word(*op, X16);
+                self.b.emit(ldur(Width::B64, X16, X16, -8));
+                Ok(None)
+            }
+            FunctionRef::IndirectC(op) => {
+                self.load_word(*op, X16);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Resolve a `FunctionRef` to a function pointer value (`descriptor + 8`) into `X0`.
+    #[partial]
+    fn eval_function_pointer(&mut self, fref: &FunctionRef<'_>) -> Result<(), Stop> {
+        match fref {
+            FunctionRef::Function(id, gargs) => {
+                let mut concrete_args = Vec::new();
+                for ga in gargs.clone() {
+                    if let GenericArg::Known(idx) = ga {
+                        let c = self.term(idx)?;
+                        concrete_args.push(c);
+                    }
+                }
+                let cid = self.interner.intern_descriptor(*id, concrete_args);
+                let key = ItemKey {
+                    kind: KIND_DESCRIPTOR,
+                    id: cid,
+                    extra: 0,
+                };
+                self.b.load_item_addr(X0, key, 8);
+                Ok(())
+            }
+            FunctionRef::Method(witness_arg, trait_id, method_idx, extra_args) => {
+                match *witness_arg {
+                    GenericArg::Known(widx) => {
+                        let witness = self.term(widx)?;
+                        let (fn_id, mut fn_args) = self
+                            .types
+                            .method(witness, *trait_id, *method_idx)
+                            .map_err(no_value)?;
+                        for ea in extra_args.clone() {
+                            if let GenericArg::Known(idx) = ea {
+                                let c = self.term(idx)?;
+                                fn_args.push(c);
+                            }
+                        }
+                        let cid = self.interner.intern_descriptor(fn_id, fn_args);
+                        let key = ItemKey {
+                            kind: KIND_DESCRIPTOR,
+                            id: cid,
+                            extra: 0,
+                        };
+                        self.b.load_item_addr(X0, key, 8);
+                        Ok(())
+                    }
+                    GenericArg::FromTable(tab_op) => {
+                        self.load_word(tab_op, X0);
+                        let off = (*method_idx as i64).wrapping_mul(16);
+                        self.b.load_at(Width::B64, X0, X0, off);
+                        Ok(())
+                    }
+                    GenericArg::TablePart(tab_op, part_idx) => {
+                        self.load_word(tab_op, X0);
+                        let poff = (part_idx as i64).wrapping_mul(16).wrapping_add(8);
+                        self.b.load_at(Width::B64, X0, X0, poff);
+                        let moff = (*method_idx as i64).wrapping_mul(16);
+                        self.b.load_at(Width::B64, X0, X0, moff);
+                        Ok(())
+                    }
+                }
+            }
+            FunctionRef::Indirect(op) | FunctionRef::IndirectC(op) => {
+                self.load_word(*op, X0);
+                Ok(())
+            }
+        }
+    }
+
+    /// Resolve an `ImplConstant` on witness `w` and write it into local `to`.
+    #[partial]
+    fn emit_read_constant(
+        &mut self,
+        to: Local,
+        witness: Concrete,
+        idx: u32,
+        depth: u32,
+    ) -> Result<(), Stop> {
+        if depth > 64 {
+            return Err(malformed("a constant that is defined as itself"));
+        }
+        let View::Witness(impl_id) = self.types.view(witness) else {
+            return Err(malformed("a constant of something that is no impl"));
+        };
+        let Some(Declaration::Impl(imp)) = self.types.declaration(impl_id) else {
+            return Err(malformed("a constant of an impl that is declared nowhere"));
+        };
+        let mut found_const: Option<ImplConstant> = None;
+        let mut ci: u32 = 0;
+        for c in imp.constants.clone() {
+            if ci == idx {
+                found_const = Some(c);
+                break;
+            }
+            ci = ci.wrapping_add(1);
+        }
+        let Some(ic) = found_const else {
+            return Err(malformed("a constant that its impl doesn't have"));
+        };
+        match ic {
+            ImplConstant::InStatic(sid) => {
+                let key = if sid == ItemId::input_bounds() {
+                    rt_key(RT_BOUNDS)
+                } else {
+                    self.interner.note_static(sid)
+                };
+                let h = self.home(to);
+                if h.size > 0 {
+                    self.b.load_item_addr(X11, key, 0);
+                    self.b.copy_fixed(FP, neg_off(h.depth), X11, 0, h.size);
+                }
+                Ok(())
+            }
+            ImplConstant::ConstParameter(tidx) => {
+                let wargs = self.types.arguments_of(witness);
+                let imp_env = self
+                    .types
+                    .instantiate(&imp.generics, &wargs)
+                    .map_err(no_value)?;
+                let val_c = imp_env.lookup(tidx).map_err(no_value)?;
+                let View::Const(n) = self.types.view(val_c) else {
+                    return Err(malformed("a constant whose value is a type"));
+                };
+                self.b.load_imm(X0, n);
+                self.store_word(to, X0);
+                Ok(())
+            }
+            ImplConstant::Forwarded(tidx, _, inner_idx) => {
+                let wargs = self.types.arguments_of(witness);
+                let imp_env = self
+                    .types
+                    .instantiate(&imp.generics, &wargs)
+                    .map_err(no_value)?;
+                let inner_w = imp_env.lookup(tidx).map_err(no_value)?;
+                self.emit_read_constant(to, inner_w, inner_idx, depth.wrapping_add(1))
+            }
+        }
+    }
+
+    /// Lowers a MIR rvalue into its local's frame home, selecting register or memory paths by layout.
+    #[partial]
+    fn emit_assign(&mut self, to: Local, rvalue: &Rvalue<'_>) -> Result<(), Stop> {
+        let h = self.home(to);
+        match rvalue {
+            Rvalue::Operand(op) => {
+                self.write_operand_to(*op, FP, neg_off(h.depth))?;
+            }
+            Rvalue::Unary(op, ty, a) => {
+                let c = self.resolve_ty(*ty)?;
+                let st = self.scalar_ty_of(c);
+                match st {
+                    Ty::Int(IntTy::U128) => {
+                        self.load_128(*a, X0, X1);
+                        emit_unary_128(&mut self.b, *op, false);
+                        if h.size == 16 {
+                            self.store_128(to, X0, X1);
+                        } else {
+                            self.store_word(to, X0);
+                        }
+                    }
+                    Ty::Int(IntTy::I128) => {
+                        self.load_128(*a, X0, X1);
+                        emit_unary_128(&mut self.b, *op, true);
+                        if h.size == 16 {
+                            self.store_128(to, X0, X1);
+                        } else {
+                            self.store_word(to, X0);
+                        }
+                    }
+                    _ => {
+                        self.load_word(*a, X0);
+                        emit_unary_scalar(&mut self.b, *op, st);
+                        self.store_word(to, X0);
+                    }
+                }
+            }
+            Rvalue::Binary(op, ty, a, b_op) => {
+                let c = self.resolve_ty(*ty)?;
+                let st = self.scalar_ty_of(c);
+                match st {
+                    Ty::Int(IntTy::U128) => {
+                        self.load_128(*a, X0, X1);
+                        if matches!(
+                            op,
+                            BinaryOp::Shl(_)
+                                | BinaryOp::Shr(_)
+                                | BinaryOp::RotateLeft
+                                | BinaryOp::RotateRight
+                        ) {
+                            self.load_word(*b_op, X2);
+                        } else {
+                            self.load_128(*b_op, X2, X3);
+                        }
+                        emit_binary_128(&mut self.b, *op, false);
+                        if h.size == 16 {
+                            self.store_128(to, X0, X1);
+                        } else {
+                            self.store_word(to, X0);
+                        }
+                    }
+                    Ty::Int(IntTy::I128) => {
+                        self.load_128(*a, X0, X1);
+                        if matches!(
+                            op,
+                            BinaryOp::Shl(_)
+                                | BinaryOp::Shr(_)
+                                | BinaryOp::RotateLeft
+                                | BinaryOp::RotateRight
+                        ) {
+                            self.load_word(*b_op, X2);
+                        } else {
+                            self.load_128(*b_op, X2, X3);
+                        }
+                        emit_binary_128(&mut self.b, *op, true);
+                        if h.size == 16 {
+                            self.store_128(to, X0, X1);
+                        } else {
+                            self.store_word(to, X0);
+                        }
+                    }
+                    _ => {
+                        self.load_word(*a, X0);
+                        self.load_word(*b_op, X1);
+                        emit_binary_scalar(&mut self.b, *op, st);
+                        self.store_word(to, X0);
+                    }
+                }
+            }
+            Rvalue::MulAdd(_, ty, a, b_op, c_op) => {
+                let concrete = self.resolve_ty(*ty)?;
+                let d = matches!(
+                    self.scalar_ty_of(concrete),
+                    Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64)
+                );
+                self.load_word(*a, X0);
+                self.load_word(*b_op, X1);
+                self.load_word(*c_op, X2);
+                self.b.emit(fmov_from_gpr(d, 0, X0));
+                self.b.emit(fmov_from_gpr(d, 1, X1));
+                self.b.emit(fmov_from_gpr(d, 2, X2));
+                self.b.emit(fmadd(d, 0, 0, 1, 2));
+                self.b.emit(fmov_to_gpr(d, X0, 0));
+                self.store_word(to, X0);
+            }
+            Rvalue::Cast(from_ty, to_ty, a)
+            | Rvalue::TruncatingCast(from_ty, to_ty, a)
+            | Rvalue::SaturatingCast(from_ty, to_ty, a)
+            | Rvalue::RoundingCast(_, from_ty, to_ty, a) => {
+                let sat = matches!(rvalue, Rvalue::SaturatingCast(..));
+                let fc = self.resolve_ty(*from_ty)?;
+                let tc = self.resolve_ty(*to_ty)?;
+                let fs = self.scalar_ty_of(fc);
+                let ts = self.scalar_ty_of(tc);
+                let f128 = matches!(fs, Ty::Int(IntTy::U128 | IntTy::I128));
+                let t128 = matches!(ts, Ty::Int(IntTy::U128 | IntTy::I128));
+                if f128 || t128 {
+                    if f128 {
+                        self.load_128(*a, X0, X1);
+                    } else {
+                        self.load_word(*a, X0);
+                    }
+                    emit_cast_128(&mut self.b, fs, ts, sat);
+                    if t128 {
+                        self.store_128(to, X0, X1);
+                    } else {
+                        self.store_word(to, X0);
+                    }
+                } else {
+                    self.load_word(*a, X0);
+                    emit_cast_scalar(&mut self.b, fs, ts, sat);
+                    self.store_word(to, X0);
+                }
+            }
+            // ChooseBits permits any NaN encoding. Like Rattle's baseline
+            // generator, preserve the actual bits. Canonical is a distinct op.
+            Rvalue::BitCast(_, _, a) | Rvalue::ChooseBits(_, a) => {
+                self.write_operand_to(*a, FP, neg_off(h.depth))?;
+            }
+            Rvalue::Construct(ty, variant, fields) => {
+                let c = self.resolve_ty(*ty)?;
+                let _ = self.layout(c)?;
+                if let View::MaybeUninit(_) = self.types.view(c) {
+                    for fop in fields.clone() {
+                        self.write_operand_to(fop, FP, neg_off(h.depth))?;
+                        break;
+                    }
+                    return Ok(());
+                }
+                let (tag_off, tag_sz, tag_val): (u64, u64, Option<u64>) = {
+                    let Some(shape) = self.types.try_shape(c) else {
+                        return Err(malformed("a value of a type that has no variants"));
+                    };
+                    let t = shape.tag();
+                    (t.offset(), t.size(), shape.tag_of_variant(*variant))
+                };
+
+                let mut fi: u64 = 0;
+                for fop in fields.clone() {
+                    let foff = self.offset_of(c, *variant, fi)?;
+                    self.write_operand_to(fop, FP, neg_off(h.depth).wrapping_add((foff as i64)))?;
+                    fi = fi.wrapping_add(1);
+                }
+                if let Some(tv) = tag_val {
+                    if tag_sz > 0 {
+                        self.b.load_imm(X9, tv);
+                        self.b.store_at(
+                            Width::from_bytes(tag_sz),
+                            X9,
+                            FP,
+                            neg_off(h.depth).wrapping_add((tag_off as i64)),
+                        );
+                    }
+                }
+            }
+            Rvalue::Extract(src_op, variant, field_idx) => {
+                let src_ty = self.operand_ty(*src_op)?;
+                let _ = self.layout(src_ty)?;
+                let foff = self.offset_of(src_ty, *variant, *field_idx as u64)?;
+                if h.size > 0 {
+                    if let Operand::Copy(src_l) = *src_op {
+                        let sh = self.home(src_l);
+                        self.b.copy_fixed(
+                            FP,
+                            neg_off(h.depth),
+                            FP,
+                            neg_off(sh.depth).wrapping_add((foff as i64)),
+                            h.size,
+                        );
+                    }
+                }
+            }
+            Rvalue::VariantOf(src_op) => {
+                let src_ty = self.operand_ty(*src_op)?;
+                if let Operand::Copy(src_l) = *src_op {
+                    let sh = self.home(src_l);
+                    self.emit_read_variant(src_ty, FP, neg_off(sh.depth))?;
+                    self.store_word(to, X0);
+                } else {
+                    self.b.emit(movz(X0, 0, 0));
+                    self.store_word(to, X0);
+                }
+            }
+            Rvalue::Load(place) => {
+                let _pty = self.eval_place(place, X10)?;
+                if h.size > 0 {
+                    self.b.copy_fixed(FP, neg_off(h.depth), X10, 0, h.size);
+                }
+            }
+            Rvalue::AddressOf(place) => {
+                let _ = self.eval_place(place, X0)?;
+                self.store_word(to, X0);
+            }
+            Rvalue::VariantAt(place) => {
+                let pty = self.eval_place(place, X10)?;
+                self.emit_read_variant(pty, X10, 0)?;
+                self.store_word(to, X0);
+            }
+            Rvalue::SizeOf(ty) => {
+                let c = self.resolve_ty(*ty)?;
+                let sz = self.size_of(c)?;
+                self.b.load_imm(X0, sz);
+                self.store_word(to, X0);
+            }
+            Rvalue::AlignOf(ty) => {
+                let c = self.resolve_ty(*ty)?;
+                let al = self.layout(c)?.align();
+                self.b.load_imm(X0, al);
+                self.store_word(to, X0);
+            }
+            Rvalue::SizeFrom(garg) => {
+                self.load_extent(*garg)?;
+                self.store_word(to, X0);
+            }
+            Rvalue::AlignFrom(garg) => {
+                self.load_extent(*garg)?;
+                self.store_word(to, X1);
+            }
+            Rvalue::ConstValue(tidx) => {
+                let c = self.term(*tidx)?;
+                let View::Const(n) = self.types.view(c) else {
+                    return Err(malformed("a constant whose value is a type"));
+                };
+                self.b.load_imm(X0, n);
+                self.store_word(to, X0);
+            }
+            Rvalue::IsSame(a, b_arg) => match (*a, *b_arg) {
+                (GenericArg::Known(ia), GenericArg::Known(ib)) => {
+                    let eq = self.term(ia)? == self.term(ib)?;
+                    self.b.emit(movz(X0, if eq { 1 } else { 0 }, 0));
+                    self.store_word(to, X0);
+                }
+                _ => {
+                    self.load_generic_table(*a, X9)?;
+                    self.load_generic_table(*b_arg, X10)?;
+                    self.b.emit(cmp_reg(X9, X10));
+                    self.b.emit(cset(X0, Cond::Eq));
+                    self.store_word(to, X0);
+                }
+            },
+            Rvalue::FunctionPointer(fref) => {
+                self.eval_function_pointer(fref)?;
+                self.store_word(to, X0);
+            }
+            Rvalue::CFunctionPointer(id) => {
+                let key = ItemKey {
+                    kind: KIND_FOREIGN_ADAPTER,
+                    id: self.interner.intern_foreign(*id),
+                    extra: 0,
+                };
+                self.b.load_item_addr(X0, key, 0);
+                self.store_word(to, X0);
+            }
+            Rvalue::TablePointer(tidx) => {
+                let target = self.term(*tidx)?;
+                let tid = self.interner.intern_table(target);
+                let key = ItemKey {
+                    kind: KIND_TABLE,
+                    id: tid,
+                    extra: 0,
+                };
+                self.b.load_item_addr(X0, key, 0);
+                self.store_word(to, X0);
+            }
+            Rvalue::StaticPointer(id) => {
+                let key = if *id == ItemId::input_bounds() {
+                    rt_key(RT_BOUNDS)
+                } else {
+                    self.interner.note_static(*id)
+                };
+                self.b.load_item_addr(X0, key, 0);
+                self.store_word(to, X0);
+            }
+            Rvalue::ThreadLocalPointer(id) => {
+                let key = self.interner.note_local(*id);
+                self.b.load_item_addr(X0, key, 0);
+                self.b.emit(add_reg(X0, X0, TLS_REG));
+                self.store_word(to, X0);
+            }
+            Rvalue::Intrinsic(intr, args) => {
+                self.emit_intrinsic(to, intr, args)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowers an intrinsic to inline instructions or a runtime call using the destination's result layout.
+    #[partial]
+    fn emit_intrinsic(
+        &mut self,
+        to: Local,
+        intr: &Intrinsic<'_>,
+        args: &mir::List<'_, Operand>,
+    ) -> Result<(), Stop> {
+        let h = self.home(to);
+        let mut ops = Vec::new();
+        for a in args.clone() {
+            ops.push(a);
+        }
+        match intr {
+            Intrinsic::Wide(wop, _pair_ty) => {
+                // Note: `_pair_ty` is the 2-field result struct `(T, bool)` or `(U, T)`, NOT the operand type!
+                let (Some(&a), Some(&b_op)) = (ops.get(0), ops.get(1)) else {
+                    return Ok(());
+                };
+                let op_c = self.operand_ty(a)?;
+                let st = self.scalar_ty_of(op_c);
+                let ity = match st {
+                    Ty::Int(i) => i,
+                    Ty::Usize => IntTy::U64,
+                    Ty::Isize => IntTy::I64,
+                    _ => IntTy::U64,
+                };
+                // Determine output field offsets of the 2-field result struct `h.ty`
+                self.size_of(h.ty)?;
+                let (o0, o1) = (self.offset_of(h.ty, 0, 0)?, self.offset_of(h.ty, 0, 1)?);
+                if matches!(ity, IntTy::U128 | IntTy::I128) {
+                    let signed = ity.is_signed();
+                    self.load_128(a, X0, X1);
+                    self.load_128(b_op, X2, X3);
+                    match *wop {
+                        mir::WideOp::OverflowingAdd => {
+                            if let Some(&carry_op) = ops.get(2) {
+                                self.load_word(carry_op, X12);
+                            } else {
+                                self.b.emit(movz(X12, 0, 0));
+                            }
+                            if signed {
+                                self.b.emit(asr_imm(X9, X1, 63));
+                                self.b.emit(asr_imm(X10, X3, 63));
+                                self.b.emit(adds_reg(X4, X0, X2));
+                                self.b.emit(adcs_reg(X5, X1, X3));
+                                self.b.emit(adc_reg(X6, X9, X10));
+                                self.b.emit(adds_reg(X4, X4, X12));
+                                self.b.emit(adcs_reg(X5, X5, XZR));
+                                self.b.emit(adc_reg(X6, X6, XZR));
+                                self.b.emit(asr_imm(X9, X5, 63));
+                                self.b.emit(cmp_reg(X6, X9));
+                                self.b.emit(cset(X6, Cond::Ne));
+                            } else {
+                                self.b.emit(adds_reg(X4, X0, X2));
+                                self.b.emit(adcs_reg(X5, X1, X3));
+                                self.b.emit(adc_reg(X6, XZR, XZR));
+                                self.b.emit(adds_reg(X4, X4, X12));
+                                self.b.emit(adcs_reg(X5, X5, XZR));
+                                self.b.emit(adc_reg(X6, X6, XZR));
+                                self.b.emit(cmp_imm(X6, 0));
+                                self.b.emit(cset(X6, Cond::Ne));
+                            }
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
+                            self.b.store_at(Width::B8, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                        }
+                        mir::WideOp::OverflowingSub => {
+                            if let Some(&borrow_op) = ops.get(2) {
+                                self.load_word(borrow_op, X12);
+                            } else {
+                                self.b.emit(movz(X12, 0, 0));
+                            }
+                            if signed {
+                                self.b.emit(asr_imm(X9, X1, 63));
+                                self.b.emit(asr_imm(X10, X3, 63));
+                                self.b.emit(subs_reg(X4, X0, X2));
+                                self.b.emit(sbcs_reg(X5, X1, X3));
+                                self.b.emit(sbc_reg(X6, X9, X10));
+                                self.b.emit(subs_reg(X4, X4, X12));
+                                self.b.emit(sbcs_reg(X5, X5, XZR));
+                                self.b.emit(sbc_reg(X6, X6, XZR));
+                                self.b.emit(asr_imm(X9, X5, 63));
+                                self.b.emit(cmp_reg(X6, X9));
+                                self.b.emit(cset(X6, Cond::Ne));
+                            } else {
+                                self.b.emit(subs_reg(X4, X0, X2));
+                                self.b.emit(sbcs_reg(X5, X1, X3));
+                                self.b.emit(cset(X6, Cond::Lo));
+                                self.b.emit(subs_reg(X4, X4, X12));
+                                self.b.emit(sbcs_reg(X5, X5, XZR));
+                                self.b.emit(cset(X9, Cond::Lo));
+                                self.b.emit(orr_reg(X6, X6, X9));
+                            }
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
+                            self.b.store_at(Width::B8, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                        }
+                        mir::WideOp::OverflowingMul => {
+                            emit_mul_256(&mut self.b, signed);
+                            if signed {
+                                self.b.emit(asr_imm(X9, X5, 63));
+                                self.b.emit(eor_reg(X10, X6, X9));
+                                self.b.emit(eor_reg(X11, X7, X9));
+                                self.b.emit(orr_reg(X10, X10, X11));
+                                self.b.emit(cmp_imm(X10, 0));
+                                self.b.emit(cset(X9, Cond::Ne));
+                            } else {
+                                self.b.emit(orr_reg(X10, X6, X7));
+                                self.b.emit(cmp_imm(X10, 0));
+                                self.b.emit(cset(X9, Cond::Ne));
+                            }
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
+                            self.b.store_at(Width::B8, X9, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                        }
+                        mir::WideOp::WideningMul => {
+                            emit_mul_256(&mut self.b, signed);
+                            if let (Some(&c_op), Some(&d_op)) = (ops.get(2), ops.get(3)) {
+                                self.load_128(c_op, X9, X10);
+                                if signed {
+                                    self.b.emit(asr_imm(X11, X10, 63));
+                                    self.b.emit(adds_reg(X4, X4, X9));
+                                    self.b.emit(adcs_reg(X5, X5, X10));
+                                    self.b.emit(adcs_reg(X6, X6, X11));
+                                    self.b.emit(adc_reg(X7, X7, X11));
+                                } else {
+                                    self.b.emit(adds_reg(X4, X4, X9));
+                                    self.b.emit(adcs_reg(X5, X5, X10));
+                                    self.b.emit(adcs_reg(X6, X6, XZR));
+                                    self.b.emit(adc_reg(X7, X7, XZR));
+                                }
+                                self.load_128(d_op, X9, X10);
+                                if signed {
+                                    self.b.emit(asr_imm(X11, X10, 63));
+                                    self.b.emit(adds_reg(X4, X4, X9));
+                                    self.b.emit(adcs_reg(X5, X5, X10));
+                                    self.b.emit(adcs_reg(X6, X6, X11));
+                                    self.b.emit(adc_reg(X7, X7, X11));
+                                } else {
+                                    self.b.emit(adds_reg(X4, X4, X9));
+                                    self.b.emit(adcs_reg(X5, X5, X10));
+                                    self.b.emit(adcs_reg(X6, X6, XZR));
+                                    self.b.emit(adc_reg(X7, X7, XZR));
+                                }
+                            }
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
+                            self.b.store_at(Width::B64, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                            self.b.store_at(Width::B64, X7, FP, neg_off(h.depth).wrapping_add(o1 as i64).wrapping_add(8));
+                        }
+                        mir::WideOp::WideningCarrylessMul => {
+                            // 128x128 carryless multiply: A=(X0,X1), B=(X2,X3) -> low=(X4,X5), high=(X6,X7)
+                            self.b.emit(movz(X4, 0, 0));
+                            self.b.emit(movz(X5, 0, 0));
+                            self.b.emit(movz(X6, 0, 0));
+                            self.b.emit(movz(X7, 0, 0));
+                            self.b.emit(movz(X12, 128, 0));
+                            // Shift accumulator right-to-left using bit 0 of B:
+                            // At iteration k (k = 0..127), shift (X0,X1,X9,X10) left by 1 each step!
+                            self.b.emit(movz(X9, 0, 0));
+                            self.b.emit(movz(X10, 0, 0));
+                            let lp = self.b.new_label();
+                            let skip = self.b.new_label();
+                            self.b.bind(lp);
+                            self.b.emit(movz(X11, 1, 0));
+                            self.b.emit(and_reg(X11, X2, X11));
+                            self.b.cbz(X11, skip);
+                            self.b.emit(eor_reg(X4, X4, X0));
+                            self.b.emit(eor_reg(X5, X5, X1));
+                            self.b.emit(eor_reg(X6, X6, X9));
+                            self.b.emit(eor_reg(X7, X7, X10));
+                            self.b.bind(skip);
+                            // Shift B=(X2,X3) right by 1
+                            self.b.emit(lsl_imm(X11, X3, 63));
+                            self.b.emit(lsr_imm(X2, X2, 1));
+                            self.b.emit(orr_reg(X2, X2, X11));
+                            self.b.emit(lsr_imm(X3, X3, 1));
+                            // Shift A_256=(X0,X1,X9,X10) left by 1
+                            self.b.emit(lsr_imm(X11, X9, 63));
+                            self.b.emit(lsl_imm(X10, X10, 1));
+                            self.b.emit(orr_reg(X10, X10, X11));
+                            self.b.emit(lsr_imm(X11, X1, 63));
+                            self.b.emit(lsl_imm(X9, X9, 1));
+                            self.b.emit(orr_reg(X9, X9, X11));
+                            self.b.emit(lsr_imm(X11, X0, 63));
+                            self.b.emit(lsl_imm(X1, X1, 1));
+                            self.b.emit(orr_reg(X1, X1, X11));
+                            self.b.emit(lsl_imm(X0, X0, 1));
+                            self.b.emit(sub_imm(X12, X12, 1));
+                            self.b.cbnz(X12, lp);
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
+                            self.b.store_at(Width::B64, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                            self.b.store_at(Width::B64, X7, FP, neg_off(h.depth).wrapping_add(o1 as i64).wrapping_add(8));
+                        }
+                    }
+                } else {
+                    self.load_word(a, X0);
+                    self.load_word(b_op, X1);
+                    if let Some(&c_op) = ops.get(2) {
+                        self.load_word(c_op, X3);
+                    } else {
+                        self.b.emit(movz(X3, 0, 0));
+                    }
+                    if let Some(&d_op) = ops.get(3) {
+                        self.load_word(d_op, X4);
+                    } else {
+                        self.b.emit(movz(X4, 0, 0));
+                    }
+                    emit_wide_scalar(&mut self.b, *wop, ity);
+                    let w0 = int_width(ity);
+                    let w1 = if matches!(
+                        wop,
+                        mir::WideOp::WideningMul | mir::WideOp::WideningCarrylessMul
+                    ) {
+                        w0
+                    } else {
+                        Width::B8
+                    };
+                    self.b.store_at(w0, X0, FP, neg_off(h.depth).wrapping_add(o0 as i64));
+                    self.b.store_at(w1, X2, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                }
+            }
+            Intrinsic::Select(_) => {
+                if let (Some(&cond), Some(&t_op), Some(&f_op)) = (ops.get(0), ops.get(1), ops.get(2))
+                {
+                    let l_else = self.b.new_label();
+                    let l_end = self.b.new_label();
+                    self.load_word(cond, X0);
+                    self.b.cbz(X0, l_else);
+                    self.write_operand_to(t_op, FP, neg_off(h.depth))?;
+                    self.b.b(l_end);
+                    self.b.bind(l_else);
+                    self.write_operand_to(f_op, FP, neg_off(h.depth))?;
+                    self.b.bind(l_end);
+                }
+            }
+            Intrinsic::Repeat(_) => {
+                if let Some(&elem_op) = ops.get(0) {
+                    if let View::Array(elem_ty, count) | View::Simd(elem_ty, count) =
+                        self.types.view(h.ty)
+                    {
+                        let esz = self.size_of(elem_ty)?;
+                        if esz > 0 && count > 0 {
+                            self.write_operand_to(elem_op, FP, neg_off(h.depth))?;
+                            if count > 1 {
+                                self.b.sub_const(X11, FP, h.depth);
+                                self.b.add_const(X10, X11, esz);
+                                self.b.load_imm(X12, esz.wrapping_mul(count.wrapping_sub(1)));
+                                // Byte-by-byte forward overlapping spread!
+                                let lp = self.b.new_label();
+                                let done = self.b.new_label();
+                                self.b.bind(lp);
+                                self.b.cbz(X12, done);
+                                self.b.emit(ldr_uoff(Width::B8, X9, X11, 0));
+                                self.b.emit(str_uoff(Width::B8, X9, X10, 0));
+                                self.b.emit(add_imm(X11, X11, 1));
+                                self.b.emit(add_imm(X10, X10, 1));
+                                self.b.emit(sub_imm(X12, X12, 1));
+                                self.b.b(lp);
+                                self.b.bind(done);
+                            }
+                        }
+                    }
+                }
+            }
+            Intrinsic::BlackBox(_) | Intrinsic::Transmute(..) => {
+                if let Some(&a) = ops.get(0) {
+                    self.write_operand_to(a, FP, neg_off(h.depth))?;
+                }
+            }
+            Intrinsic::Addr | Intrinsic::ExposeProvenance | Intrinsic::WithExposedProvenance => {
+                if let Some(&a) = ops.get(0) {
+                    self.load_word(a, X0);
+                    self.store_word(to, X0);
+                }
+            }
+            Intrinsic::WithAddr => {
+                if let Some(&addr_op) = ops.get(1) {
+                    self.load_word(addr_op, X0);
+                    self.store_word(to, X0);
+                }
+            }
+            Intrinsic::Offset => {
+                if let (Some(&ptr), Some(&delta)) = (ops.get(0), ops.get(1)) {
+                    self.load_word(ptr, X0);
+                    self.load_word(delta, X1);
+                    self.b.emit(add_reg(X0, X0, X1));
+                    self.store_word(to, X0);
+                }
+            }
+            Intrinsic::Distance => {
+                if let (Some(&a), Some(&b_op)) = (ops.get(0), ops.get(1)) {
+                    self.load_word(a, X0);
+                    self.load_word(b_op, X1);
+                    self.b.emit(sub_reg(X0, X0, X1));
+                    self.store_word(to, X0);
+                }
+            }
+            Intrinsic::SpinLoop => {
+                self.b.emit(YIELD);
+            }
+            Intrinsic::Prefetch => {
+                self.b.emit(NOP);
+            }
+            Intrinsic::Fence => {
+                self.b.emit(DMB_ISH);
+            }
+            Intrinsic::AtomicLoad(_, ty) => {
+                let c = self.resolve_ty(*ty)?;
+                let sz = self.size_of(c)?;
+                if let Some(&ptr) = ops.get(0) {
+                    self.load_word(ptr, X1);
+                    emit_atomic_load(&mut self.b, Width::from_bytes(sz));
+                    self.store_word(to, X0);
+                }
+            }
+            Intrinsic::AtomicStore(_, ty) => {
+                let c = self.resolve_ty(*ty)?;
+                let sz = self.size_of(c)?;
+                if let (Some(&ptr), Some(&val)) = (ops.get(0), ops.get(1)) {
+                    self.load_word(ptr, X1);
+                    self.load_word(val, X2);
+                    emit_atomic_store(&mut self.b, Width::from_bytes(sz));
+                }
+            }
+            Intrinsic::Swap(_, ty) => {
+                let c = self.resolve_ty(*ty)?;
+                let sz = self.size_of(c)?;
+                if let (Some(&ptr), Some(&val)) = (ops.get(0), ops.get(1)) {
+                    self.load_word(ptr, X1);
+                    self.load_word(val, X2);
+                    emit_atomic_swap(&mut self.b, Width::from_bytes(sz), self.armv80_atomics);
+                    self.store_word(to, X0);
+                }
+            }
+            Intrinsic::CompareExchange(_, ty) => {
+                let c = self.resolve_ty(*ty)?;
+                let sz = self.size_of(c)?;
+                if let (Some(&ptr), Some(&exp), Some(&new_val)) = (ops.get(0), ops.get(1), ops.get(2))
+                {
+                    self.load_word(ptr, X1);
+                    self.load_word(exp, X0);
+                    self.load_word(new_val, X2);
+                    emit_atomic_cas(&mut self.b, Width::from_bytes(sz), self.armv80_atomics);
+                    self.store_word(to, X0);
+                }
+            }
+            Intrinsic::Fetch(bop, _, ty) => {
+                let c = self.resolve_ty(*ty)?;
+                let ity = match self.scalar_ty_of(c) {
+                    Ty::Int(i) => i,
+                    Ty::Bool => IntTy::U8,
+                    Ty::Usize => IntTy::U64,
+                    Ty::Isize => IntTy::I64,
+                    _ => IntTy::U64,
+                };
+                if let (Some(&ptr), Some(&val)) = (ops.get(0), ops.get(1)) {
+                    self.load_word(ptr, X1);
+                    self.load_word(val, X2);
+                    emit_atomic_fetch(&mut self.b, *bop, ity, self.armv80_atomics);
+                    self.store_word(to, X0);
+                }
+            }
+            Intrinsic::MapPages => {
+                if let Some(&sz) = ops.get(0) {
+                    self.load_word(sz, X0);
+                    self.b.call_item(rt_key(RT_MAP_PAGES));
+                    self.store_word(to, X0);
+                }
+            }
+            Intrinsic::UnmapPages => {
+                if let (Some(&addr), Some(&sz)) = (ops.get(0), ops.get(1)) {
+                    self.load_word(addr, X0);
+                    self.load_word(sz, X1);
+                    self.b.call_item(rt_key(RT_UNMAP_PAGES));
+                }
+            }
+            Intrinsic::RemapPages => {
+                if let (Some(&old), Some(&osz), Some(&nsz)) = (ops.get(0), ops.get(1), ops.get(2)) {
+                    self.load_word(old, X0);
+                    self.load_word(osz, X1);
+                    self.load_word(nsz, X2);
+                    self.b.call_item(rt_key(RT_REMAP_PAGES));
+                    self.store_word(to, X0);
+                }
+            }
+            Intrinsic::Spawn => {
+                if let (Some(&entry), Some(&arg), Some(&ssz)) = (ops.get(0), ops.get(1), ops.get(2))
+                {
+                    self.load_word(entry, X0);
+                    self.load_word(arg, X1);
+                    self.load_word(ssz, X2);
+                    self.b.call_item(rt_key(RT_SPAWN));
+                    self.store_word(to, X0);
+                }
+            }
+            Intrinsic::Wait => {
+                if ops.len() == 2 {
+                    if let (Some(&w), Some(&exp)) = (ops.get(0), ops.get(1)) {
+                        self.load_word(w, X0);
+                        self.load_word(exp, X1);
+                        self.b.emit(movz(X2, 0, 0));
+                        self.b.emit(movz(X3, 0, 0));
+                        self.b.call_item(rt_key(RT_WAIT));
+                    }
+                } else if let (Some(&w), Some(&exp), Some(&ns)) =
+                    (ops.get(0), ops.get(1), ops.get(2))
+                {
+                    self.load_word(w, X0);
+                    self.load_word(exp, X1);
+                    self.b.emit(movz(X2, 1, 0));
+                    self.load_word(ns, X3);
+                    self.b.call_item(rt_key(RT_WAIT));
+                }
+            }
+            Intrinsic::Wake => {
+                if ops.len() == 1 {
+                    if let Some(&w) = ops.get(0) {
+                        self.load_word(w, X0);
+                        self.b.load_imm(X1, u32::MAX as u64);
+                        self.b.call_item(rt_key(RT_WAKE));
+                    }
+                } else if let (Some(&w), Some(&cnt)) = (ops.get(0), ops.get(1)) {
+                    self.load_word(w, X0);
+                    self.load_word(cnt, X1);
+                    self.b.call_item(rt_key(RT_WAKE));
+                }
+            }
+            Intrinsic::SystemCall(sc) => {
+                let name = std::str::from_utf8(sc.name()).unwrap_or("");
+                let sid = self.interner.intern_syscall(name);
+                let n = ops.len().min(6);
+                let mut i: usize = 0;
+                while i < n {
+                    if let Some(&op) = ops.get(i) {
+                        self.load_word(op, arg_reg(i));
+                    }
+                    i = i.wrapping_add(1);
+                }
+                self.b.call_item(ItemKey {
+                    kind: KIND_SYSCALL,
+                    id: sid,
+                    extra: 0,
+                });
+                self.store_word(to, X0);
+            }
+            Intrinsic::FunnelShl | Intrinsic::FunnelShr => {
+                if let (Some(&hi), Some(&lo), Some(&sh)) = (ops.get(0), ops.get(1), ops.get(2)) {
+                    if h.size == 16 {
+                        // 128-bit funnel shift: hi=(X0,X1), lo=(X2,X3), sh=X4 (0..127)
+                        self.load_128(hi, X0, X1);
+                        self.load_128(lo, X2, X3);
+                        self.load_word(sh, X4);
+                        self.b.load_imm(X9, 127);
+                        self.b.emit(and_reg(X4, X4, X9));
+                        let done = self.b.new_label();
+                        let ge64 = self.b.new_label();
+                        if matches!(intr, Intrinsic::FunnelShl) {
+                            // result = (hi << sh) | (lo >> (128 - sh))
+                            self.b.cbz(X4, done);
+                            self.b.emit(cmp_imm(X4, 64));
+                            self.b.b_cond(Cond::Hs, ge64);
+                            // 1 <= sh < 64:
+                            // res_hi = (hi_hi << sh) | (hi_lo >> (64 - sh))
+                            // res_lo = (hi_lo << sh) | (lo_hi >> (64 - sh))
+                            self.b.emit(movz(X9, 64, 0));
+                            self.b.emit(sub_reg(X9, X9, X4));
+                            self.b.emit(lslv(X5, X1, X4));
+                            self.b.emit(lsrv(X6, X0, X9));
+                            self.b.emit(orr_reg(X1, X5, X6));
+                            self.b.emit(lslv(X5, X0, X4));
+                            self.b.emit(lsrv(X6, X3, X9));
+                            self.b.emit(orr_reg(X0, X5, X6));
+                            self.b.b(done);
+                            self.b.bind(ge64);
+                            // 64 <= sh < 128; let s = sh - 64 (0..63):
+                            // if s == 0: res = (lo_hi, hi_lo)
+                            // else: res_hi = (hi_lo << s) | (lo_hi >> (64-s)), res_lo = (lo_hi << s) | (lo_lo >> (64-s))
+                            self.b.emit(sub_imm(X4, X4, 64));
+                            let eq64 = self.b.new_label();
+                            self.b.cbz(X4, eq64);
+                            self.b.emit(movz(X9, 64, 0));
+                            self.b.emit(sub_reg(X9, X9, X4));
+                            self.b.emit(lslv(X5, X0, X4));
+                            self.b.emit(lsrv(X6, X3, X9));
+                            self.b.emit(orr_reg(X1, X5, X6));
+                            self.b.emit(lslv(X5, X3, X4));
+                            self.b.emit(lsrv(X6, X2, X9));
+                            self.b.emit(orr_reg(X0, X5, X6));
+                            self.b.b(done);
+                            self.b.bind(eq64);
+                            self.b.emit(mov_reg(X1, X0));
+                            self.b.emit(mov_reg(X0, X3));
+                            self.b.bind(done);
+                        } else {
+                            // FunnelShr: result = (hi << (128 - sh)) | (lo >> sh)
+                            let nz = self.b.new_label();
+                            self.b.cbnz(X4, nz);
+                            self.b.emit(mov_reg(X0, X2));
+                            self.b.emit(mov_reg(X1, X3));
+                            self.b.b(done);
+                            self.b.bind(nz);
+                            self.b.emit(cmp_imm(X4, 64));
+                            self.b.b_cond(Cond::Hs, ge64);
+                            // 1 <= sh < 64:
+                            // res_lo = (lo_lo >> sh) | (lo_hi << (64 - sh))
+                            // res_hi = (lo_hi >> sh) | (hi_lo << (64 - sh))
+                            self.b.emit(movz(X9, 64, 0));
+                            self.b.emit(sub_reg(X9, X9, X4));
+                            self.b.emit(lsrv(X5, X2, X4));
+                            self.b.emit(lslv(X6, X3, X9));
+                            self.b.emit(orr_reg(X5, X5, X6));
+                            self.b.emit(lsrv(X6, X3, X4));
+                            self.b.emit(lslv(X7, X0, X9));
+                            self.b.emit(orr_reg(X1, X6, X7));
+                            self.b.emit(mov_reg(X0, X5));
+                            self.b.b(done);
+                            self.b.bind(ge64);
+                            // 64 <= sh < 128; let s = sh - 64:
+                            // if s == 0: res = (lo_hi, hi_lo)
+                            // else: res_lo = (lo_hi >> s) | (hi_lo << (64-s)), res_hi = (hi_lo >> s) | (hi_hi << (64-s))
+                            self.b.emit(sub_imm(X4, X4, 64));
+                            let eq64 = self.b.new_label();
+                            self.b.cbz(X4, eq64);
+                            self.b.emit(movz(X9, 64, 0));
+                            self.b.emit(sub_reg(X9, X9, X4));
+                            self.b.emit(lsrv(X5, X3, X4));
+                            self.b.emit(lslv(X6, X0, X9));
+                            self.b.emit(orr_reg(X5, X5, X6));
+                            self.b.emit(lsrv(X6, X0, X4));
+                            self.b.emit(lslv(X7, X1, X9));
+                            self.b.emit(orr_reg(X1, X6, X7));
+                            self.b.emit(mov_reg(X0, X5));
+                            self.b.b(done);
+                            self.b.bind(eq64);
+                            self.b.emit(mov_reg(X1, X0));
+                            self.b.emit(mov_reg(X0, X3));
+                            self.b.bind(done);
+                        }
+                        self.store_128(to, X0, X1);
+                    } else {
+                        let bits = (h.size.wrapping_mul(8)) as u32;
+                        self.load_word(hi, X0);
+                        self.load_word(lo, X1);
+                        self.load_word(sh, X2);
+                        self.b.load_imm(X9, (bits.wrapping_sub(1)) as u64);
+                        self.b.emit(and_reg(X2, X2, X9));
+                        let done = self.b.new_label();
+                        self.b.cbz(X2, done);
+                        self.b.emit(movz(X9, bits, 0));
+                        self.b.emit(sub_reg(X3, X9, X2));
+                        if matches!(intr, Intrinsic::FunnelShl) {
+                            self.b.emit(lslv(X0, X0, X2));
+                            self.b.emit(lsrv(X1, X1, X3));
+                            self.b.emit(orr_reg(X0, X0, X1));
+                        } else {
+                            self.b.emit(lsrv(X1, X1, X2));
+                            self.b.emit(lslv(X0, X0, X3));
+                            self.b.emit(orr_reg(X0, X0, X1));
+                        }
+                        self.b.bind(done);
+                        if !matches!(intr, Intrinsic::FunnelShl) {
+                            // When sh==0 for FunnelShr, result is lo (X1)!
+                            let nz = self.b.new_label();
+                            self.b.cbnz(X2, nz);
+                            self.b.emit(mov_reg(X0, X1));
+                            self.b.bind(nz);
+                        }
+                        self.store_word(to, X0);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowers vector values and operations through lane accesses and scalar instructions.
+    #[partial]
+    fn emit_vector(&mut self, to: Local, vop: &VectorOp<'_>) -> Result<(), Stop> {
+        let h = self.home(to);
+        match vop {
+            VectorOp::FromArray(a) | VectorOp::ToArray(a) | VectorOp::Reinterpret(a) => {
+                self.write_operand_to(*a, FP, neg_off(h.depth))?;
+            }
+            VectorOp::GetLane(vec_op, idx_op) => {
+                if let Operand::Copy(vl) = *vec_op {
+                    let vh = self.home(vl);
+                    self.load_word(*idx_op, X11);
+                    self.b.load_imm(X12, h.size);
+                    self.b.emit(mul(X11, X11, X12));
+                    self.b.sub_const(X10, FP, vh.depth);
+                    self.b.emit(add_reg(X10, X10, X11));
+                    self.b.copy_fixed(FP, neg_off(h.depth), X10, 0, h.size);
+                }
+            }
+            VectorOp::SetLane(vec_op, idx_op, val_op) => {
+                self.write_operand_to(*vec_op, FP, neg_off(h.depth))?;
+                if let View::Simd(lane_ty, _) = self.types.view(h.ty) {
+                    let lsz = self.size_of(lane_ty)?;
+                    self.load_word(*idx_op, X11);
+                    self.b.load_imm(X12, lsz);
+                    self.b.emit(mul(X11, X11, X12));
+                    self.b.sub_const(X10, FP, h.depth);
+                    self.b.emit(add_reg(X10, X10, X11));
+                    self.write_operand_to(*val_op, X10, 0)?;
+                }
+            }
+            VectorOp::ToBitmask(mask_op) => {
+                let mty = self.operand_ty(*mask_op)?;
+                if let View::Simd(lane_ty, count) = self.types.view(mty) {
+                    let lsz = self.size_of(lane_ty)?;
+                    let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
+                    let sign_shift = if is_bool {
+                        0
+                    } else {
+                        (lsz.wrapping_mul(8).wrapping_sub(1)) as u32
+                    };
+                    self.b.emit(movz(X0, 0, 0));
+                    let mut i: u64 = 0;
+                    while i < count {
+                        self.load_lane(*mask_op, i, X9)?;
+                        if sign_shift > 0 {
+                            self.b.emit(lsr_imm(X9, X9, sign_shift));
+                        }
+                        self.b.emit(movz(X10, 1, 0));
+                        self.b.emit(and_reg(X9, X9, X10));
+                        if i > 0 {
+                            self.b.emit(lsl_imm(X9, X9, i as u32));
+                        }
+                        self.b.emit(orr_reg(X0, X0, X9));
+                        i = i.wrapping_add(1);
+                    }
+                    self.store_word(to, X0);
+                }
+            }
+            VectorOp::Select(mask, a_op, b_op) => {
+                if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
+                    let lsz = self.size_of(lane_ty)?;
+                    let lw = Width::from_bytes(lsz);
+                    let mut i: u64 = 0;
+                    while i < count {
+                        let off = i.wrapping_mul(lsz) as i64;
+                        self.emit_mask_lane_cond(mask, i)?;
+                        self.load_lane(*a_op, i, X1)?;
+                        self.load_lane(*b_op, i, X2)?;
+                        self.b.emit(cmp_imm(X0, 0));
+                        self.b.emit(csel(X0, X1, X2, Cond::Ne));
+                        self.b.store_at(lw, X0, FP, neg_off(h.depth).wrapping_add(off));
+                        i = i.wrapping_add(1);
+                    }
+                }
+            }
+            VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
+                let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
+                if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
+                    let lsz = self.size_of(lane_ty)?;
+                    let lw = Width::from_bytes(lsz);
+                    let mut i: u64 = 0;
+                    while i < count {
+                        let off = i.wrapping_mul(lsz) as i64;
+                        match inner {
+                            Rvalue::Operand(splat_op) => {
+                                self.load_lane(*splat_op, i, X0)?;
+                            }
+                            Rvalue::Unary(uop, ty, a) => {
+                                let st = self.scalar_ty_of(self.resolve_ty(*ty)?);
+                                self.load_lane(*a, i, X0)?;
+                                emit_unary_scalar(&mut self.b, *uop, st);
+                            }
+                            Rvalue::Binary(bop, ty, a, b_op) => {
+                                let st = self.scalar_ty_of(self.resolve_ty(*ty)?);
+                                self.load_lane(*a, i, X0)?;
+                                self.load_lane(*b_op, i, X1)?;
+                                emit_binary_scalar(&mut self.b, *bop, st);
+                            }
+                            Rvalue::MulAdd(_, ty, a, b_op, c_op) => {
+                                let concrete = self.resolve_ty(*ty)?;
+                                let d = matches!(
+                                    self.scalar_ty_of(concrete),
+                                    Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64)
+                                );
+                                self.load_lane(*a, i, X0)?;
+                                self.load_lane(*b_op, i, X1)?;
+                                self.load_lane(*c_op, i, X2)?;
+                                self.b.emit(fmov_from_gpr(d, 0, X0));
+                                self.b.emit(fmov_from_gpr(d, 1, X1));
+                                self.b.emit(fmov_from_gpr(d, 2, X2));
+                                self.b.emit(fmadd(d, 0, 0, 1, 2));
+                                self.b.emit(fmov_to_gpr(d, X0, 0));
+                            }
+                            Rvalue::Cast(ft, tt, a)
+                            | Rvalue::TruncatingCast(ft, tt, a)
+                            | Rvalue::SaturatingCast(ft, tt, a)
+                            | Rvalue::RoundingCast(_, ft, tt, a) => {
+                                let fs = self.scalar_ty_of(self.resolve_ty(*ft)?);
+                                let ts = self.scalar_ty_of(self.resolve_ty(*tt)?);
+                                self.load_lane(*a, i, X0)?;
+                                emit_cast_scalar(
+                                    &mut self.b,
+                                    fs,
+                                    ts,
+                                    matches!(inner, Rvalue::SaturatingCast(..)),
+                                );
+                            }
+                            Rvalue::BitCast(_, _, a) | Rvalue::ChooseBits(_, a) => {
+                                self.load_lane(*a, i, X0)?;
+                            }
+                            Rvalue::Intrinsic(name, args) => {
+                                let mut ops = Vec::new();
+                                for a in args.clone() {
+                                    ops.push(a);
+                                }
+                                match *name {
+                                    Intrinsic::Offset => {
+                                        if let (Some(&ptr), Some(&delta)) = (ops.get(0), ops.get(1)) {
+                                            self.load_lane(ptr, i, X0)?;
+                                            self.load_lane(delta, i, X1)?;
+                                            self.b.emit(add_reg(X0, X0, X1));
+                                        }
+                                    }
+                                    Intrinsic::Addr
+                                    | Intrinsic::ExposeProvenance
+                                    | Intrinsic::WithExposedProvenance => {
+                                        if let Some(&a) = ops.get(0) {
+                                            self.load_lane(a, i, X0)?;
+                                        }
+                                    }
+                                    Intrinsic::WithAddr => {
+                                        if let Some(&a) = ops.get(1) {
+                                            self.load_lane(a, i, X0)?;
+                                        }
+                                    }
+                                    Intrinsic::FunnelShl | Intrinsic::FunnelShr => {
+                                        if let (Some(&hi), Some(&lo), Some(&sh)) =
+                                            (ops.get(0), ops.get(1), ops.get(2))
+                                        {
+                                            let bits = lsz.wrapping_mul(8) as u32;
+                                            self.load_lane(hi, i, X0)?;
+                                            self.load_lane(lo, i, X1)?;
+                                            self.load_lane(sh, i, X2)?;
+                                            let mask = if bits == 64 {
+                                                u64::MAX
+                                            } else {
+                                                1u64.wrapping_shl(bits).wrapping_sub(1)
+                                            };
+                                            if bits < 64 {
+                                                self.b.load_imm(X9, mask);
+                                                self.b.emit(and_reg(X0, X0, X9));
+                                                self.b.emit(and_reg(X1, X1, X9));
+                                            }
+                                            self.b.load_imm(X9, (bits.wrapping_sub(1)) as u64);
+                                            self.b.emit(and_reg(X2, X2, X9));
+                                            let zero_sh = self.b.new_label();
+                                            let done_sh = self.b.new_label();
+                                            self.b.cbz(X2, zero_sh);
+                                            self.b.load_imm(X3, bits as u64);
+                                            self.b.emit(sub_reg(X3, X3, X2));
+                                            if matches!(*name, Intrinsic::FunnelShl) {
+                                                self.b.emit(lslv(X0, X0, X2));
+                                                self.b.emit(lsrv(X1, X1, X3));
+                                            } else {
+                                                self.b.emit(lsrv(X1, X1, X2));
+                                                self.b.emit(lslv(X0, X0, X3));
+                                            }
+                                            self.b.emit(orr_reg(X0, X0, X1));
+                                            if bits < 64 {
+                                                self.b.load_imm(X9, mask);
+                                                self.b.emit(and_reg(X0, X0, X9));
+                                            }
+                                            self.b.b(done_sh);
+                                            self.b.bind(zero_sh);
+                                            if matches!(*name, Intrinsic::FunnelShr) {
+                                                self.b.emit(mov_reg(X0, X1));
+                                            }
+                                            self.b.bind(done_sh);
+                                        }
+                                    }
+                                    _ => self.b.malformed("this operation on each lane of a vector"),
+                                }
+                            }
+                            _ => self.b.malformed("this operation on each lane of a vector"),
+                        }
+                        if all_ones {
+                            // Convert 0/1 bool in X0 to 0 / all-ones mask!
+                            self.b.emit(neg_reg(X0, X0));
+                        }
+                        self.b.store_at(lw, X0, FP, neg_off(h.depth).wrapping_add(off));
+                        i = i.wrapping_add(1);
+                    }
+                }
+            }
+            VectorOp::LaneIndices => {
+                if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
+                    let lsz = self.size_of(lane_ty)?;
+                    let lw = Width::from_bytes(lsz);
+                    let mut i: u64 = 0;
+                    while i < count {
+                        self.b.load_imm(X0, i);
+                        self.b
+                            .store_at(lw, X0, FP, neg_off(h.depth).wrapping_add((i.wrapping_mul(lsz)) as i64));
+                        i = i.wrapping_add(1);
+                    }
+                }
+            }
+            VectorOp::Shuffle(first, second, indices) => {
+                let fty = self.operand_ty(*first)?;
+                if let (View::Simd(lane_ty, count), View::Simd(_, fcount)) =
+                    (self.types.view(h.ty), self.types.view(fty))
+                {
+                    let lsz = self.size_of(lane_ty)?;
+                    let lw = Width::from_bytes(lsz);
+                    let tmp_bytes = h.size.wrapping_add(15) & !15u64;
+                    if tmp_bytes > 0 {
+                        self.b.sub_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_add(tmp_bytes);
+                    }
+                    let mut i: u64 = 0;
+                    for raw_idx in indices.clone() {
+                        if i >= count {
+                            break;
+                        }
+                        let idx = raw_idx as u64;
+                        if idx < fcount {
+                            self.load_lane(*first, idx, X0)?;
+                        } else {
+                            self.load_lane(*second, idx.wrapping_sub(fcount), X0)?;
+                        }
+                        self.b.store_at(lw, X0, SP, (i.wrapping_mul(lsz)) as i64);
+                        i = i.wrapping_add(1);
+                    }
+                    if h.size > 0 {
+                        self.b.copy_fixed(FP, neg_off(h.depth), SP, 0, h.size);
+                    }
+                    if tmp_bytes > 0 {
+                        self.b.add_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_sub(tmp_bytes);
+                    }
+                }
+            }
+            VectorOp::ShuffleBy(first, second, indices) => {
+                let fty = self.operand_ty(*first)?;
+                if let (
+                    View::Simd(lane_ty, count),
+                    View::Simd(_, fcount),
+                    Operand::Copy(fl),
+                    Operand::Copy(sl),
+                ) = (self.types.view(h.ty), self.types.view(fty), *first, *second)
+                {
+                    let fh = self.home(fl);
+                    let sh = self.home(sl);
+                    let lsz = self.size_of(lane_ty)?;
+                    let lw = Width::from_bytes(lsz);
+                    let tmp_bytes = h.size.wrapping_add(15) & !15u64;
+                    if tmp_bytes > 0 {
+                        self.b.sub_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_add(tmp_bytes);
+                    }
+                    let mut i: u64 = 0;
+                    while i < count {
+                        let use_second = self.b.new_label();
+                        let got_lane = self.b.new_label();
+                        self.load_lane(*indices, i, X11)?;
+                        self.b.load_imm(X12, fcount);
+                        self.b.emit(cmp_reg(X11, X12));
+                        self.b.b_cond(Cond::Hs, use_second);
+                        self.b.load_imm(X12, lsz);
+                        self.b.emit(mul(X11, X11, X12));
+                        self.b.sub_const(X10, FP, fh.depth);
+                        self.b.emit(add_reg(X10, X10, X11));
+                        self.b.load_at(lw, X0, X10, 0);
+                        self.b.b(got_lane);
+
+                        self.b.bind(use_second);
+                        self.b.emit(sub_reg(X11, X11, X12));
+                        self.b.load_imm(X12, lsz);
+                        self.b.emit(mul(X11, X11, X12));
+                        self.b.sub_const(X10, FP, sh.depth);
+                        self.b.emit(add_reg(X10, X10, X11));
+                        self.b.load_at(lw, X0, X10, 0);
+
+                        self.b.bind(got_lane);
+                        self.b.store_at(lw, X0, SP, (i.wrapping_mul(lsz)) as i64);
+                        i = i.wrapping_add(1);
+                    }
+                    if h.size > 0 {
+                        self.b.copy_fixed(FP, neg_off(h.depth), SP, 0, h.size);
+                    }
+                    if tmp_bytes > 0 {
+                        self.b.add_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_sub(tmp_bytes);
+                    }
+                }
+            }
+            VectorOp::Swizzle(block, table, indices) => {
+                let tty = self.operand_ty(*table)?;
+                if let (View::Simd(lane_ty, count), View::Simd(_, tcount), Operand::Copy(tl)) =
+                    (self.types.view(h.ty), self.types.view(tty), *table)
+                {
+                    let th = self.home(tl);
+                    let lsz = self.size_of(lane_ty)?;
+                    let lw = Width::from_bytes(lsz);
+                    let tmp_bytes = h.size.wrapping_add(15) & !15u64;
+                    if tmp_bytes > 0 {
+                        self.b.sub_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_add(tmp_bytes);
+                    }
+                    let mut i: u64 = 0;
+                    while i < count {
+                        let (start, size) = match *block {
+                            Some(bsz) if bsz > 0 => {
+                                let bs = bsz as u64;
+                                (i.wrapping_sub(i.checked_rem(bs).unwrap_or(0)), bs)
+                            }
+                            _ => (0, tcount),
+                        };
+                        let out_of_range = self.b.new_label();
+                        let got_lane = self.b.new_label();
+                        self.load_lane(*indices, i, X11)?;
+                        self.b.load_imm(X12, size);
+                        self.b.emit(cmp_reg(X11, X12));
+                        self.b.b_cond(Cond::Hs, out_of_range);
+                        if start > 0 {
+                            self.b.add_const(X11, X11, start);
+                        }
+                        self.b.load_imm(X12, lsz);
+                        self.b.emit(mul(X11, X11, X12));
+                        self.b.sub_const(X10, FP, th.depth);
+                        self.b.emit(add_reg(X10, X10, X11));
+                        self.b.load_at(lw, X0, X10, 0);
+                        self.b.b(got_lane);
+
+                        self.b.bind(out_of_range);
+                        self.b.emit(movz(X0, 0, 0));
+
+                        self.b.bind(got_lane);
+                        self.b.store_at(lw, X0, SP, (i.wrapping_mul(lsz)) as i64);
+                        i = i.wrapping_add(1);
+                    }
+                    if h.size > 0 {
+                        self.b.copy_fixed(FP, neg_off(h.depth), SP, 0, h.size);
+                    }
+                    if tmp_bytes > 0 {
+                        self.b.add_const(SP, SP, tmp_bytes);
+                        self.b.frame = self.b.frame.wrapping_sub(tmp_bytes);
+                    }
+                }
+            }
+            VectorOp::ToBools(mask) => {
+                if let View::Simd(_, count) = self.types.view(h.ty) {
+                    let mut i: u64 = 0;
+                    while i < count {
+                        self.emit_mask_lane_cond(mask, i)?;
+                        self.b.emit(cmp_imm(X0, 0));
+                        self.b.emit(cset(X0, Cond::Ne));
+                        self.b.store_at(Width::B8, X0, FP, neg_off(h.depth).wrapping_add(i as i64));
+                        i = i.wrapping_add(1);
+                    }
+                }
+            }
+            VectorOp::MaskedLoad(mask, ptr_op, fallback) => {
+                if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
+                    let lsz = self.size_of(lane_ty)?;
+                    let lw = Width::from_bytes(lsz);
+                    let mut i: u64 = 0;
+                    while i < count {
+                        let off = i.wrapping_mul(lsz) as i64;
+                        let inactive = self.b.new_label();
+                        let got = self.b.new_label();
+                        self.emit_mask_lane_cond(mask, i)?;
+                        self.b.cbz(X0, inactive);
+                        self.load_word(*ptr_op, X10);
+                        self.b.load_at(lw, X0, X10, off);
+                        self.b.b(got);
+                        self.b.bind(inactive);
+                        self.load_lane(*fallback, i, X0)?;
+                        self.b.bind(got);
+                        self.b.store_at(lw, X0, FP, neg_off(h.depth).wrapping_add(off));
+                        i = i.wrapping_add(1);
+                    }
+                }
+            }
+            VectorOp::Gather(mask, ptrs_op, fallback) => {
+                if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
+                    let lsz = self.size_of(lane_ty)?;
+                    let lw = Width::from_bytes(lsz);
+                    let mut i: u64 = 0;
+                    while i < count {
+                        let off = i.wrapping_mul(lsz) as i64;
+                        let inactive = self.b.new_label();
+                        let got = self.b.new_label();
+                        self.emit_mask_lane_cond(mask, i)?;
+                        self.b.cbz(X0, inactive);
+                        self.load_lane(*ptrs_op, i, X10)?;
+                        self.b.load_at(lw, X0, X10, 0);
+                        self.b.b(got);
+                        self.b.bind(inactive);
+                        self.load_lane(*fallback, i, X0)?;
+                        self.b.bind(got);
+                        self.b.store_at(lw, X0, FP, neg_off(h.depth).wrapping_add(off));
+                        i = i.wrapping_add(1);
+                    }
+                }
+            }
+            VectorOp::MaskedStore(mask, ptr_op, src_op) => {
+                let sty = self.operand_ty(*src_op)?;
+                if let View::Simd(lane_ty, count) = self.types.view(sty) {
+                    let lsz = self.size_of(lane_ty)?;
+                    let lw = Width::from_bytes(lsz);
+                    let mut i: u64 = 0;
+                    while i < count {
+                        let off = i.wrapping_mul(lsz) as i64;
+                        let skip = self.b.new_label();
+                        self.emit_mask_lane_cond(mask, i)?;
+                        self.b.cbz(X0, skip);
+                        self.load_word(*ptr_op, X10);
+                        self.load_lane(*src_op, i, X0)?;
+                        self.b.store_at(lw, X0, X10, off);
+                        self.b.bind(skip);
+                        i = i.wrapping_add(1);
+                    }
+                }
+            }
+            VectorOp::Scatter(mask, ptrs_op, src_op) => {
+                let sty = self.operand_ty(*src_op)?;
+                if let View::Simd(lane_ty, count) = self.types.view(sty) {
+                    let lsz = self.size_of(lane_ty)?;
+                    let lw = Width::from_bytes(lsz);
+                    let mut i: u64 = 0;
+                    while i < count {
+                        let skip = self.b.new_label();
+                        self.emit_mask_lane_cond(mask, i)?;
+                        self.b.cbz(X0, skip);
+                        self.load_lane(*ptrs_op, i, X10)?;
+                        self.load_lane(*src_op, i, X0)?;
+                        self.b.store_at(lw, X0, X10, 0);
+                        self.b.bind(skip);
+                        i = i.wrapping_add(1);
+                    }
+                }
+            }
+            VectorOp::Fold(bop, start_op, vec_op) => {
+                let vty = self.operand_ty(*vec_op)?;
+                if let View::Simd(lane_ty, count) = self.types.view(vty) {
+                    let st = self.scalar_ty_of(lane_ty);
+                    self.load_word(*start_op, X0);
+                    self.b.store_at(Width::B64, X0, FP, neg_off(self.scratch_depth));
+                    let mut i: u64 = 0;
+                    while i < count {
+                        self.b.load_at(Width::B64, X0, FP, neg_off(self.scratch_depth));
+                        self.load_lane(*vec_op, i, X1)?;
+                        emit_binary_scalar(&mut self.b, *bop, st);
+                        self.b.store_at(Width::B64, X0, FP, neg_off(self.scratch_depth));
+                        i = i.wrapping_add(1);
+                    }
+                    self.b.load_at(Width::B64, X0, FP, neg_off(self.scratch_depth));
+                    self.store_word(to, X0);
+                }
+            }
+            VectorOp::Sha256Rounds(..) | VectorOp::Sha256Schedule(_) => {
+                self.b.refuse("the SHA-256 instructions");
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads a lane from a vector's frame home into dst or broadcasts a scalar operand into dst.
+    fn load_lane(&mut self, op: Operand, lane: u64, dst: u32) -> Result<(), Stop> {
+        let ty = self.operand_ty(op)?;
+        if let (Operand::Copy(l), View::Simd(lane_ty, _)) = (op, self.types.view(ty)) {
+            let lh = self.home(l);
+            let lsz = self.size_of(lane_ty)?;
+            let lw = Width::from_bytes(lsz);
+            self.b
+                .load_at(lw, dst, FP, neg_off(lh.depth).wrapping_add((lane.wrapping_mul(lsz)) as i64));
+        } else {
+            self.load_word(op, dst);
+        }
+        Ok(())
+    }
+
+    /// Leaves a lane's selection test in X0 for a zero branch, using X9 for bit and count tests.
+    fn emit_mask_lane_cond(&mut self, mask: &Mask, lane: u64) -> Result<(), Stop> {
+        match *mask {
+            Mask::TrueLanes(op) => {
+                self.load_lane(op, lane, X0)?;
+            }
+            Mask::TopBits(op) => {
+                let ty = self.operand_ty(op)?;
+                let lsz = match self.types.view(ty) {
+                    View::Simd(lt, _) => self.size_of(lt)?,
+                    _ => 1,
+                };
+                self.load_lane(op, lane, X0)?;
+                self.b.emit(lsr_imm(X0, X0, (lsz.wrapping_mul(8).wrapping_sub(1)) as u32));
+            }
+            Mask::SetBits(op) => {
+                self.load_word(op, X0);
+                self.b.emit(lsr_imm(X0, X0, lane as u32));
+                self.b.emit(movz(X9, 1, 0));
+                self.b.emit(and_reg(X0, X0, X9));
+            }
+            Mask::FirstLanes(op) => {
+                self.load_word(op, X0);
+                self.b.load_imm(X9, lane);
+                self.b.emit(cmp_reg(X9, X0));
+                self.b.emit(cset(X0, Cond::Lo));
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowers byte operations with operands in X10..X12 and stores the compare result from X0.
+    #[partial]
+    #[inline(never)]
+    fn emit_bulk(&mut self, to: Local, bop: BulkOp, args: &List<'_, Operand>) -> Result<(), Stop> {
+        let mut ops = Vec::new();
+        for a in args.clone() {
+            ops.push(a);
+        }
+        match bop {
+            BulkOp::CopyBytes => {
+                if let (Some(&dst), Some(&src), Some(&cnt)) =
+                    (ops.get(0), ops.get(1), ops.get(2))
+                {
+                    self.load_word(dst, X10);
+                    self.load_word(src, X11);
+                    self.load_word(cnt, X12);
+                    self.b.emit_memmove(X10, X11, X12);
+                }
+            }
+            BulkOp::CopyNonoverlapping => {
+                if let (Some(&dst), Some(&src), Some(&cnt)) =
+                    (ops.get(0), ops.get(1), ops.get(2))
+                {
+                    self.load_word(dst, X10);
+                    self.load_word(src, X11);
+                    self.load_word(cnt, X12);
+                    self.b.emit_memcpy_up(X10, X11, X12);
+                }
+            }
+            BulkOp::FillBytes => {
+                if let (Some(&dst), Some(&val), Some(&cnt)) =
+                    (ops.get(0), ops.get(1), ops.get(2))
+                {
+                    self.load_word(dst, X10);
+                    self.load_word(val, X11);
+                    self.load_word(cnt, X12);
+                    self.b.emit_memset(X10, X11, X12);
+                }
+            }
+            BulkOp::CompareBytes => {
+                if let (Some(&a), Some(&b_op), Some(&cnt)) =
+                    (ops.get(0), ops.get(1), ops.get(2))
+                {
+                    self.load_word(a, X10);
+                    self.load_word(b_op, X11);
+                    self.load_word(cnt, X12);
+                    self.b.emit_memcmp(X10, X11, X12);
+                    self.store_word(to, X0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Marshals six argument slots into X0..X5 and the rest onto the stack, using X16 for indirect calls.
+    /// Passes the return buffer in X8 for indirect results and stores word results from X0.
+    #[partial]
+    #[inline(never)]
+    fn emit_call(
+        &mut self,
+        to: Local,
+        fref: &FunctionRef<'_>,
+        args: &List<'_, Operand>,
+        cur_depth: u64,
+    ) -> Result<(), Stop> {
+        // Prepare arguments; place constant non-word args in temp stack above `cur_depth`
+        let mut tmp_depth = cur_depth;
+        let mut arg_ops: Vec<Operand> = Vec::new();
+        for a in args.clone() {
+            arg_ops.push(a);
+        }
+        // Pre-materialize any non-word constant args into stack slots
+        let mut const_depths: Vec<Option<u64>> = Vec::with_capacity(arg_ops.len());
+        let mut ai: usize = 0;
+        while ai < arg_ops.len() {
+            let op = *arg_ops.get(ai).unwrap_or(&Operand::Copy(0));
+            let mut slot = None;
+            if matches!(op, Operand::Constant(..) | Operand::WideConstant(..)) {
+                let ty = self.operand_ty(op)?;
+                if !is_word_type(self.types, ty) {
+                    let sz = self.size_of(ty)?;
+                    tmp_depth = constant_depth(tmp_depth, sz);
+                    self.write_operand_to(op, FP, neg_off(tmp_depth))?;
+                    slot = Some(tmp_depth);
+                }
+            }
+            const_depths.push(slot);
+            ai = ai.wrapping_add(1);
+        }
+
+        // Dynamic calls need X16 before argument setup. Direct calls need no scratch.
+        let direct = self.resolve_callee(&fref)?;
+
+        // Load stack args (index >= 6) into [SP + 8*(i - 6)]
+        ai = 6;
+        while ai < arg_ops.len() {
+            let op = *arg_ops.get(ai).unwrap_or(&Operand::Copy(0));
+            let ty = self.operand_ty(op)?;
+            if is_word_type(self.types, ty) {
+                self.load_word(op, X9);
+            } else if let Some(Some(cd)) = const_depths.get(ai).copied() {
+                self.b.sub_const(X9, FP, cd);
+            } else if let Operand::Copy(l) = op {
+                let depth = self.home(l).depth;
+                self.b.sub_const(X9, FP, depth);
+            }
+            self.b
+                .store_at(Width::B64, X9, SP, ((ai.wrapping_sub(6)) as i64).wrapping_mul(8));
+            ai = ai.wrapping_add(1);
+        }
+
+        // Load register args (index 0..6) into X0..X5
+        let rcount = arg_ops.len().min(6);
+        ai = 0;
+        while ai < rcount {
+            let op = *arg_ops.get(ai).unwrap_or(&Operand::Copy(0));
+            let ty = self.operand_ty(op)?;
+            let reg = arg_reg(ai);
+            if is_word_type(self.types, ty) {
+                self.load_word(op, reg);
+            } else if let Some(Some(cd)) = const_depths.get(ai).copied() {
+                self.b.sub_const(reg, FP, cd);
+            } else if let Operand::Copy(l) = op {
+                let depth = self.home(l).depth;
+                self.b.sub_const(reg, FP, depth);
+            }
+            ai = ai.wrapping_add(1);
+        }
+
+        // Hidden indirect-return pointer in X8 (RES_REG)
+        let rh = self.home(to);
+        if !rh.is_word && rh.size > 0 {
+            self.b.sub_const(RES_REG, FP, rh.depth);
+        }
+        if let Some(key) = direct {
+            self.b.call_item(key);
+        } else {
+            self.b.emit(blr(X16));
+        }
+        if rh.is_word && rh.size > 0 {
+            self.store_word(to, X0);
+        }
+        Ok(())
+    }
+
+    /// Points a local to fresh stack memory, and gives the depth below it.
+    #[partial]
+    #[inline(never)]
+    fn emit_storage(&mut self, ptr_local: Local, ty: Ty, cur_depth: u64) -> Result<u64, Stop> {
+        let c = self.resolve_ty(ty)?;
+        let layout = self.layout(c)?;
+        let al = layout.align();
+        let next_depth = storage_depth(cur_depth, layout.size(), al);
+        self.b.sub_const(X9, FP, next_depth);
+        if al > 16 {
+            self.b.load_imm(X10, al.wrapping_sub(1));
+            self.b.emit(add_reg(X9, X9, X10));
+            self.b.load_imm(X10, !al.wrapping_sub(1));
+            self.b.emit(and_reg(X9, X9, X10));
+        }
+        self.store_word(ptr_local, X9);
+        Ok(next_depth)
+    }
+
+    /// Jumps to the arm that has the value, if one does. Gives each arm's label.
+    #[partial]
+    #[inline(never)]
+    fn emit_switch(&mut self, scrut: Operand, arms: &List<'_, Arm<'_>>) -> Result<Vec<usize>, Stop> {
+        let sty = self.operand_ty(scrut)?;
+        let is_128 = matches!(
+            self.scalar_ty_of(sty),
+            Ty::Int(IntTy::U128 | IntTy::I128)
+        );
+        let mut arm_labels: Vec<usize> = Vec::new();
+        for _ in arms.clone() {
+            arm_labels.push(self.b.new_label());
+        }
+
+        if is_128 {
+            self.load_128(scrut, X0, X1);
+        } else {
+            self.load_word(scrut, X0);
+        }
+
+        let mut ai: usize = 0;
+        for arm in arms.clone() {
+            if let Some(&albl) = arm_labels.get(ai) {
+                for key in arm.keys.clone() {
+                    if is_128 {
+                        let skip = self.b.new_label();
+                        self.b.load_imm(X9, key as u64);
+                        self.b.emit(cmp_reg(X0, X9));
+                        self.b.b_cond(Cond::Ne, skip);
+                        self.b.load_imm(X9, (key >> 64) as u64);
+                        self.b.emit(cmp_reg(X1, X9));
+                        self.b.b_cond(Cond::Eq, albl);
+                        self.b.bind(skip);
+                    } else {
+                        self.b.load_imm(X9, key as u64);
+                        self.b.emit(cmp_reg(X0, X9));
+                        self.b.b_cond(Cond::Eq, albl);
+                    }
+                }
+            }
+            ai = ai.wrapping_add(1);
+        }
+        Ok(arm_labels)
+    }
+
+    /// Returns a word in X0 or copies into the saved caller result buffer loaded into X14, then restores FP and LR.
+    #[partial]
+    #[inline(never)]
+    fn emit_return(&mut self, op: Operand) -> Result<(), Stop> {
+        if self.result_is_word {
+            self.load_word(op, X0);
+        } else if self.result_size > 0 {
+            self.b.load_at(Width::B64, X14, FP, -8);
+            self.write_operand_to(op, X14, 0)?;
+        }
+        self.b.emit(mov_sp(SP, FP));
+        self.b.emit(ldp_post(FP, LR, SP, 2));
+        self.b.emit(RET);
+        Ok(())
+    }
+
+    /// Computes the destination address in X10 and writes the operand there using its layout.
+    #[partial]
+    #[inline(never)]
+    fn emit_store(&mut self, place: &Place<'_>, op: Operand) -> Result<(), Stop> {
+        let _ = self.eval_place(place, X10)?;
+        self.write_operand_to(op, X10, 0)
+    }
+
+    /// Resolves the witness and reads its associated constant into the destination local.
+    #[partial]
+    #[inline(never)]
+    fn emit_constant_of(&mut self, to: Local, witness: TermIndex, index: u32) -> Result<(), Stop> {
+        let witness = self.term(witness)?;
+        self.emit_read_constant(to, witness, index, 0)
+    }
+
+    /// Puts an abort in place of a statement that has a type without a layout. The code of the statement
+    /// began at `start`.
+    #[partial]
+    #[inline(never)]
+    fn settle<T>(&mut self, start: usize, made: Result<T, Stop>) -> Result<Option<T>, Stop> {
+        match made {
+            Ok(it) => Ok(Some(it)),
+            Err(Stop::TypeOverflow) => {
+                self.b.take_back(start);
+                self.b.jump_item(rt_key(RT_OVERFLOW));
+                Ok(None)
+            }
+            Err(failed) => Err(failed),
+        }
+    }
+
+    /// Bodies nest deeply, so this keeps no more on the stack than it needs: the rest is in functions of its own.
+    #[partial]
+    fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), Stop> {
+        for stmt in body.clone() {
+            let start = self.b.words.len();
+            match &stmt {
+                Statement::Assign(to, rval) => {
+                    let made = self.emit_assign(*to, rval);
+                    self.settle(start, made)?;
+                }
+                Statement::Store(place, op) => {
+                    let made = self.emit_store(place, *op);
+                    self.settle(start, made)?;
+                }
+                Statement::Vector(to, vop) => {
+                    let made = self.emit_vector(*to, vop);
+                    self.settle(start, made)?;
+                }
+                Statement::Bulk(to, bop, args) => {
+                    let made = self.emit_bulk(*to, *bop, args);
+                    self.settle(start, made)?;
+                }
+                Statement::Call(to, fref, args) => {
+                    let made = self.emit_call(*to, fref, args, cur_depth);
+                    self.settle(start, made)?;
+                }
+                Statement::ReadConstant(to, warg, _, idx) => {
+                    if let GenericArg::Known(widx) = warg {
+                        let made = self.emit_constant_of(*to, *widx, *idx);
+                        self.settle(start, made)?;
+                    }
+                }
+                Statement::WithStorage(ptr_local, ty, inner) => {
+                    let made = self.emit_storage(*ptr_local, *ty, cur_depth);
+                    // Without the memory, nothing gets to the body.
+                    let next_depth = self.settle(start, made)?.unwrap_or(cur_depth);
+                    self.emit_body(inner, next_depth)?;
+                }
+                Statement::WithWitness(..) => {
+                    self.b.refuse("the type that a `dyn` value hides");
+                }
+                Statement::Cond(test, t_body, f_body) => {
+                    let end = self.b.new_label();
+                    self.load_word(*test, X0);
+                    if f_body.is_empty() {
+                        self.b.test(false, end);
+                        self.emit_body(t_body, cur_depth)?;
+                    } else if t_body.is_empty() {
+                        self.b.test(true, end);
+                        self.emit_body(f_body, cur_depth)?;
+                    } else {
+                        let other = self.b.new_label();
+                        self.b.test(false, other);
+                        self.emit_body(t_body, cur_depth)?;
+                        self.b.b(end);
+                        self.b.bind(other);
+                        self.emit_body(f_body, cur_depth)?;
+                    }
+                    self.b.bind(end);
+                }
+                Statement::Switch(scrut, arms, otherwise) => {
+                    let l_end = self.b.new_label();
+                    let arm_labels = self.emit_switch(*scrut, arms)?;
+
+                    // Fall through to `otherwise`
+                    self.emit_body(otherwise, cur_depth)?;
+                    self.b.b(l_end);
+
+                    for (arm, label) in arms.clone().zip(&arm_labels) {
+                        self.b.bind(*label);
+                        self.emit_body(&arm.body, cur_depth)?;
+                        self.b.b(l_end);
+                    }
+                    self.b.bind(l_end);
+                }
+                Statement::Block(inner) => {
+                    let l_end = self.b.new_label();
+                    self.exits.push(l_end);
+                    self.emit_body(inner, cur_depth)?;
+                    let _ = self.exits.pop();
+                    self.b.bind(l_end);
+                }
+                Statement::Loop(inner) => {
+                    let l_top = self.b.new_label();
+                    self.b.bind(l_top);
+                    self.exits.push(l_top);
+                    self.emit_body(inner, cur_depth)?;
+                    let _ = self.exits.pop();
+                    self.b.b(l_top);
+                }
+                Statement::Exit(depth) => {
+                    let idx = self.exits.len().wrapping_sub(1).wrapping_sub(*depth as usize);
+                    match self.exits.get(idx) {
+                        Some(&target) => self.b.b(target),
+                        None => self.b.malformed("a jump to a place that its function doesn't have"),
+                    }
+                }
+                Statement::Return(op) => {
+                    let made = self.emit_return(*op);
+                    self.settle(start, made)?;
+                }
+                Statement::Label(n) => {
+                    match self.resume_labels.get(*n as usize) {
+                        Some(&lbl) => self.b.bind(lbl),
+                        None => self.b.malformed("a jump to a place that its function doesn't have"),
+                    }
+                }
+                Statement::Abort(kind) => {
+                    let rt = match kind {
+                        AbortKind::UserAbort => RT_PANIC,
+                        _ => RT_OVERFLOW,
+                    };
+                    self.b.jump_item(rt_key(rt));
+                }
+                Statement::Unreachable => {
+                    self.b.emit(brk(3));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Compile one monomorphized MIR `Function` at `generic_args` into an ARM64 `CodeBuf`.
+#[partial]
+pub fn compile_function(
+    types: &mut Types<'_>,
+    func: &Function<'_>,
+    generic_args: &[Concrete],
+    interner: &mut Interner,
+    foreign_adapters: &HashSet<u64>,
+    armv80_atomics: bool,
+    short_branches: bool,
+    optimize_integers: bool,
+) -> Result<CodeBuf, String> {
+    // A table of methods has a generic method without the arguments that only a call knows.
+    if generic_args.len() < func.generics.parameter_count as usize {
+        return Err(Refusal::NotYet("the generic methods of a `dyn` value").message());
+    }
+    let made = generate(
+        types, func, generic_args, interner, foreign_adapters, armv80_atomics, short_branches,
+        optimize_integers,
+    );
+    match made {
+        Ok(code) => Ok(code),
+        Err(Stop::TypeOverflow) => Ok(type_overflow()),
+        Err(Stop::Failed(why)) => Err(why),
+    }
+}
+
+/// Instantiates the function, lays out frame homes, emits MIR, and applies local rewrites before resolving labels.
+#[partial]
+fn generate(
+    types: &mut Types<'_>,
+    func: &Function<'_>,
+    generic_args: &[Concrete],
+    interner: &mut Interner,
+    foreign_adapters: &HashSet<u64>,
+    armv80_atomics: bool,
+    short_branches: bool,
+    optimize_integers: bool,
+) -> Result<CodeBuf, Stop> {
+    let env = types
+        .instantiate(&func.generics, generic_args).map_err(no_value)?;
+    let result_ty = env
+        .resolve(func.result).map_err(no_value)?;
+    let result_layout = types
+        .layout(result_ty).map_err(no_value)?;
+    let result_size = result_layout.size();
+    let result_is_word = is_word_type(types, result_ty);
+
+    // Lay out local homes starting at depth 64 below FP
+    let mut cursor: u64 = 64;
+    let mut homes: Vec<Home> = Vec::new();
+    let param_count = func.parameters.len();
+    for pty in func.parameters.clone() {
+        let c = env
+            .resolve(pty).map_err(no_value)?;
+        let l = types
+            .layout(c).map_err(no_value)?;
+        let sz = l.size();
+        let al = l.align().max(8).min(16);
+        cursor = align_up(cursor.wrapping_add(sz.max(8)), al);
+        homes.push(Home {
+            depth: cursor,
+            size: sz,
+            align: al,
+            ty: c,
+            is_word: is_word_type(types, c),
+        });
+    }
+    for vty in func.variables.clone() {
+        let c = env
+            .resolve(vty).map_err(no_value)?;
+        let l = types
+            .layout(c).map_err(no_value)?;
+        let sz = l.size();
+        let al = l.align().max(8).min(16);
+        cursor = align_up(cursor.wrapping_add(sz.max(8)), al);
+        homes.push(Home {
+            depth: cursor,
+            size: sz,
+            align: al,
+            ty: c,
+            is_word: is_word_type(types, c),
+        });
+    }
+
+    // Reserve 16-byte scratch slot right after homes
+    cursor = align_up(cursor.wrapping_add(16), 16);
+    let scratch_depth = cursor;
+    let mut max_depth = cursor;
+    let mut max_call_extra: u64 = 0;
+    measure_body(types, &env, &func.body, cursor, &mut max_depth, &mut max_call_extra);
+
+    let frame_total = align_up(max_depth.wrapping_add(max_call_extra.wrapping_mul(8)), 16);
+
+    let mut ctx = FnCtx {
+        types,
+        env,
+        interner,
+        foreign_adapters,
+        homes,
+        result_ty,
+        result_size,
+        result_is_word,
+        b: CodeBuf::new(),
+        exits: Vec::new(),
+        resume_labels: Vec::new(),
+        scratch_depth,
+        armv80_atomics,
+    };
+
+    // ---- Prologue: stack limit check, frame setup, then arguments directly to homes.
+    ctx.b.short_branches = short_branches;
+    let ok_stack = ctx.b.new_label();
+    ctx.b.sub_const(X9, SP, frame_total.wrapping_add(16));
+    ctx.b.emit(cmp_reg(X9, LIMIT_REG));
+    ctx.b.b_cond(Cond::Hs, ok_stack);
+    ctx.b.jump_item(rt_key(RT_OVERFLOW));
+    ctx.b.bind(ok_stack);
+
+    ctx.b.emit(stp_pre(FP, LR, SP, -2));
+    ctx.b.emit(mov_sp(FP, SP));
+    ctx.b.sub_const(SP, SP, frame_total);
+    ctx.b.frame = frame_total;
+    let entry = ctx.b.words.len();
+    if !result_is_word && result_size > 0 {
+        ctx.b.store_at(Width::B64, RES_REG, FP, -8);
+    }
+
+    // copy_fixed uses only scratch registers, leaving later X0..X5 inputs intact.
+    let mut pi: usize = 0;
+    while pi < param_count {
+        let h = ctx.home(pi as Local);
+        if h.size > 0 {
+            let source = if pi < 6 {
+                arg_reg(pi)
+            } else {
+                let off = 16i64.wrapping_add(((pi.wrapping_sub(6)) as i64).wrapping_mul(8));
+                ctx.b.load_at(Width::B64, X11, FP, off);
+                X11
+            };
+            if h.is_word {
+                ctx.b.store_at(Width::from_bytes(h.size), source, FP, neg_off(h.depth));
+            } else {
+                ctx.b.copy_fixed(FP, neg_off(h.depth), source, 0, h.size);
+            }
+        }
+        pi = pi.wrapping_add(1);
+    }
+
+    // ---- Coroutine Resume dispatch (if Entry::Resume)
+    if let Entry::Resume(place, tag_local, count) = &func.entry {
+        let mut li: u32 = 0;
+        while li < *count {
+            let lbl = ctx.b.new_label();
+            ctx.resume_labels.push(lbl);
+            li = li.wrapping_add(1);
+        }
+        let _ = ctx.eval_place(place, X10)?;
+        let lh = ctx.home(*tag_local);
+        if lh.size > 0 {
+            let lw = Width::from_bytes(lh.size);
+            ctx.b.load_at(lw, X0, X10, 0);
+            ctx.b.store_at(lw, X0, FP, neg_off(lh.depth));
+        } else {
+            ctx.b.emit(movz(X0, 0, 0));
+        }
+        li = 0;
+        while li < *count {
+            if let Some(&lbl) = ctx.resume_labels.get(li as usize) {
+                ctx.b.load_imm(X9, li as u64);
+                ctx.b.emit(cmp_reg(X0, X9));
+                ctx.b.b_cond(Cond::Eq, lbl);
+            }
+            li = li.wrapping_add(1);
+        }
+        // Resuming at a tag with no label aborts, as after the coroutine has returned.
+        ctx.b.jump_item(rt_key(RT_PANIC));
+    }
+
+    ctx.emit_body(&func.body, cursor)?;
+    if let Some(refusal) = ctx.b.refused() {
+        return Err(Stop::Failed(refusal.message()));
+    }
+    let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
+    ctx.b.promote(entry, &ranges);
+    ctx.b.simplify_copies();
+    if optimize_integers { ctx.b.fold_integers(); }
+    ctx.b.resolve_labels();
+    Ok(ctx.b)
+}

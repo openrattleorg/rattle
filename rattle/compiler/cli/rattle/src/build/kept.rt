@@ -7,12 +7,15 @@ use super::crates::{Crate, Interfaces};
 use super::jobs::{self, Below, Job};
 use super::sources::{Finding, Seen, Sources};
 use super::specialized::{Export, Specialized};
+use super::whole;
 use crate::config;
 use backend::Generator;
+use base::Name;
 use cli::arguments::Arguments;
 use cli::disk;
 use cli::header::Kind;
-use driver::{Scratches, Session};
+use codegen::Unit;
+use driver::{KeptBodies, Scratches, Session};
 use engine::Mode;
 use limits::CompilationConfig;
 use link_versions::Versions;
@@ -21,6 +24,32 @@ use object::Object;
 use pool::Pool;
 use std::ops::Range;
 use std::sync::Arc;
+
+const FOR_X86: &[&str] = &["rti", "rtc", "rto", "rts", "rtg"];
+const FOR_ARM64: &[&str] = &["rti", "rtc", "rtb"];
+
+/// Per-crate MIR kept across ARM64 incremental rounds (skipping x86 codegen/specialization).
+#[derive(Drop)]
+pub struct Arm64Kept {
+    by_batch: KeptBodies,
+    pub unit: Option<Arc<Unit>>,
+    /// Retained across failed rounds so a revert to identical MIR reuses the same `Arc<Unit>`.
+    last_unit: Option<Arc<Unit>>,
+    pub foreign: Vec<Name>,
+}
+
+impl Arm64Kept {
+    /// Starts a crate with no cached MIR batches, linkable unit, or foreign dependencies.
+    #[never_panics]
+    fn new() -> Self {
+        Arm64Kept {
+            by_batch: KeptBodies::new(),
+            unit: None,
+            last_unit: None,
+            foreign: Vec::new(),
+        }
+    }
+}
 
 /// An error leaves no object, so that the next build reports it again.
 #[derive(Drop)]
@@ -34,6 +63,8 @@ pub struct Kept {
     pub versions: Versions,
     pub object: Option<Arc<Object>>,
     pub specialized: Option<Specialized>,
+    /// Present only for `--target arm64-macos | aarch64-linux` incremental builds.
+    pub arm64: Option<Arm64Kept>,
 }
 
 #[derive(Drop)]
@@ -57,6 +88,8 @@ pub enum Step {
     Object,
     /// It comes with what every crate below exports.
     Specialize(Vec<Export>),
+    /// For ARM64 targets, produce only the crate's MIR `Unit` (no x86 codegen).
+    Arm64Mir,
 }
 
 impl<'a> Job for Turn<'a> {
@@ -74,6 +107,7 @@ impl<'a> Job for Turn<'a> {
             Step::Interfaces(below) => kept.update_interfaces(listed, &below, pool),
             Step::Object => kept.compile(pool),
             Step::Specialize(below) => kept.specialize(listed.name, below, pool),
+            Step::Arm64Mir => kept.compile_arm64(pool),
         };
         (listed, kept, outcome)
     }
@@ -83,12 +117,14 @@ impl Kept {
     #[never_panics]
     pub fn new(listed: &Crate<'_>, arguments: &Arguments<'_>, scratches: Scratches) -> Self {
         let (limits, effort) = (arguments.limits, arguments.effort());
+        let is_arm64 = arguments.arm64().is_some();
         let origin = match listed.built() {
             Some(stem) => Origin::Built(BuiltFiles {
                 stem: String::from(stem),
                 limits,
                 stamps: Vec::new(),
                 is_unread: true,
+                extensions: if is_arm64 { FOR_ARM64 } else { FOR_X86 },
             }),
             None => {
                 let mut session = jobs::new_session(Mode::Incremental, listed, limits, effort);
@@ -102,10 +138,11 @@ impl Kept {
             interfaces: None,
             versions: Versions::with_unwinding(arguments.unwinds),
             object: None,
-            specialized: match config::of(arguments).generator() {
+            specialized: match config::of_build(arguments).generator() {
                 Generator::Quick(policy) => Some(Specialized::new(policy, arguments)),
                 _ => None,
             },
+            arm64: is_arm64.then(Arm64Kept::new),
         }
     }
 
@@ -169,7 +206,11 @@ impl Kept {
             }
             Origin::Built(files) => !files.is_unread,
         };
-        is_unchanged && self.object.is_some()
+        let has_output = match &self.arm64 {
+            Some(arm64) => arm64.unit.is_some(),
+            None => self.object.is_some(),
+        };
+        is_unchanged && has_output
     }
 
     /// It keeps a source's object only if that is up to date.
@@ -181,8 +222,13 @@ impl Kept {
         below: &Below,
         pool: &Pool,
     ) -> Result<(), String> {
+        let arm64_unit = self.arm64.as_mut().and_then(|a| a.unit.take());
         let object = self.object.take();
-        if !self.is_edited(listed, below, pool)? && object.is_some() {
+        let had_output = arm64_unit.is_some() || object.is_some();
+        if !self.is_edited(listed, below, pool)? && had_output {
+            if let Some(arm64) = &mut self.arm64 {
+                arm64.unit = arm64_unit;
+            }
             self.object = object;
             return Ok(());
         }
@@ -270,6 +316,49 @@ impl Kept {
         self.object = specialized.object();
         Ok(())
     }
+
+    /// Updates only the crate's MIR `Unit` for ARM64 incremental builds (reusing `Session::bodies_again`
+    /// for source crates, or reading `.rtb` once for prebuilt library crates).
+    #[never_panics]
+    #[unconfined]
+    fn compile_arm64(&mut self, pool: &Pool) -> Result<(), String> {
+        let Some(arm64) = &mut self.arm64 else {
+            return Ok(());
+        };
+        match &mut self.origin {
+            Origin::Source(session) => {
+                let outcome = session.bodies_again(&mut arm64.by_batch, pool);
+                let edited = jobs::worded(session, outcome)?;
+                let new_foreign = edited.rest.foreign().to_vec();
+                if edited.changes.is_empty()
+                    && arm64.last_unit.is_some()
+                    && arm64.foreign == new_foreign
+                {
+                    arm64.unit = arm64.last_unit.clone();
+                    return Ok(());
+                }
+                let (functions, declarations) = arm64.by_batch.items();
+                let unit = Arc::new(whole::unit_of_items(&functions, &declarations)?);
+                arm64.foreign = new_foreign;
+                arm64.last_unit = Some(Arc::clone(&unit));
+                arm64.unit = Some(unit);
+                Ok(())
+            }
+            Origin::Built(files) => {
+                let (mut versions, bodies) =
+                    crate::bodies::read_own(&format!("{}.rtb", files.stem), files.limits)?;
+                if let Some(interfaces) = &self.interfaces {
+                    interfaces.add_to(&mut versions);
+                }
+                let unit = Arc::new(whole::unit_of(&bodies)?);
+                arm64.foreign = bodies.foreign().to_vec();
+                arm64.last_unit = Some(Arc::clone(&unit));
+                arm64.unit = Some(unit);
+                self.versions = versions;
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Gives the last object, if the crate's own MIR is as it was.
@@ -299,6 +388,8 @@ struct BuiltFiles {
     stamps: Vec<Option<Seen>>,
     /// Whether they have changed since a build last got as far as this crate.
     is_unread: bool,
+    /// Of those files that the build reads.
+    extensions: &'static [&'static str],
 }
 
 impl BuiltFiles {
@@ -306,7 +397,7 @@ impl BuiltFiles {
     #[unconfined]
     fn stamps_now(&self) -> Vec<Option<Seen>> {
         let mut stamps = Vec::new();
-        for extension in ["rti", "rtc", "rto", "rts", "rtg"] {
+        for &extension in self.extensions {
             stamps.push(self.stamp(extension));
         }
         stamps

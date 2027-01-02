@@ -1,0 +1,116 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Types and impls that the backend can't use. The programs name them.
+
+use base::{ItemId, Name};
+use codegen::Named;
+use mir::{
+    Declaration, Generics, Impl, ImplConstant, IntTy, List, Method, PackedDeclaration, Repr, Term,
+    TermBuf, Ty, TypeDefinition,
+};
+
+/// Each level of `holder` holds two different types of the one below.
+pub const LEVELS: u32 = 24;
+
+pub fn trait_id() -> ItemId {
+    ItemId::root("trait")
+}
+
+/// A type whose alignment is no power of two.
+pub fn uneven() -> ItemId {
+    ItemId::root("uneven")
+}
+
+pub fn holder(level: u32) -> ItemId {
+    ItemId::root(&format!("holder{}", level))
+}
+
+pub fn no_constants() -> ItemId {
+    ItemId::root("no_constants")
+}
+
+/// Its constant is its own constant.
+pub fn forwarding() -> ItemId {
+    ItemId::root("forwarding")
+}
+
+pub fn no_method() -> ItemId {
+    ItemId::root("no_method")
+}
+
+pub fn no_part() -> ItemId {
+    ItemId::root("no_part")
+}
+
+pub fn declarations() -> Vec<Named<PackedDeclaration>> {
+    let mut all = Vec::new();
+    add(&mut all, uneven(), &Declaration::Type(TypeDefinition {
+        generics: closed(),
+        variants: List::new(&[List::empty()]),
+        repr: Repr { align: 3, ..Repr::default() },
+        hides_niche: false,
+    }));
+    for level in 0..LEVELS {
+        add_holder(&mut all, level);
+    }
+
+    add_impl(&mut all, no_constants(), closed(), &[], &[], &[]);
+    let mut own = TermBuf::new();
+    own.push(&Term::Impl(forwarding(), List::empty()));
+    let generics = Generics { parameter_count: 0, terms: own.as_list() };
+    let constant = ImplConstant::Forwarded(0, trait_id(), 0);
+    add_impl(&mut all, forwarding(), generics, &[], &[constant], &[]);
+    let method = Method { function: ItemId::root("app").child("main"), arguments: List::new(&[9]) };
+    add_impl(&mut all, no_method(), closed(), &[], &[], &[method]);
+    add_impl(&mut all, no_part(), closed(), &[9], &[], &[]);
+    all
+}
+
+/// `struct Holder<T>(Below<[T; 2]>, Below<[T; 3]>)`.
+fn add_holder(all: &mut Vec<Named<PackedDeclaration>>, level: u32) {
+    let mut terms = TermBuf::new();
+    terms.push(&Term::FixedArray(Ty::Term(0), 2));
+    terms.push(&Term::FixedArray(Ty::Term(0), 3));
+    let fields = if level == 0 {
+        [Ty::Term(1), Ty::Term(2)]
+    } else {
+        terms.push(&Term::Named(holder(level - 1), List::new(&[1])));
+        terms.push(&Term::Named(holder(level - 1), List::new(&[2])));
+        [Ty::Term(3), Ty::Term(4)]
+    };
+    add(all, holder(level), &Declaration::Type(TypeDefinition {
+        generics: Generics { parameter_count: 1, terms: terms.as_list() },
+        variants: List::new(&[List::new(&fields)]),
+        repr: Repr::default(),
+        hides_niche: false,
+    }));
+}
+
+fn add_impl(
+    all: &mut Vec<Named<PackedDeclaration>>,
+    id: ItemId,
+    generics: Generics<'_>,
+    parts: &[u32],
+    constants: &[ImplConstant],
+    methods: &[Method<'_>],
+) {
+    add(all, id, &Declaration::Impl(Impl {
+        trait_id: trait_id(),
+        generics,
+        parts: List::new(parts),
+        constants: List::new(constants),
+        methods: List::new(methods),
+    }));
+}
+
+fn add(all: &mut Vec<Named<PackedDeclaration>>, id: ItemId, declaration: &Declaration<'_>) {
+    all.push(Named::new(id, Name::new("item"), PackedDeclaration::new(declaration)));
+}
+
+fn closed() -> Generics<'static> {
+    Generics {
+        parameter_count: 0,
+        terms: List::empty(),
+    }
+}

@@ -1,0 +1,200 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- ARM64 calling convention, prologue/epilogue, stack-limit check, indirect calls, and returns.
+-- Frame layout (exact compatibility with RattleMini.Frames):
+--   [FP + 16 + 8*(i-6)]  incoming stack args (i >= 6)
+--   [FP + 8]             saved LR (X30)
+--   [FP + 0]             saved FP (X29)
+--   [FP - 8]             image_depth (saved BaseReg X27)
+--   [FP - 16]            result_depth (saved ResReg X8)
+--   [FP - 24 .. -64]     spare_depth 0..5 (spilled X0..X5)
+--   [FP - 64 .. -limit]  locals & storage
+--   [SP .. SP + 256)     safe temporaries (never below SP, zero red zone!)
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Convention use padded
+from RattleDenotation.Context use Context, concrete
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Options use bind, only_if, ◌>>=◌
+from RattleLanguage.Syntax use Operand, Ty, constant, copy, i128, u128
+from RattleLanguage.Types use Concrete, scalar
+from RattleMacOS.Arm64 use
+    BaseReg, Cond, Fp, LimitReg, Lr, Reg, ResReg, arg_reg, blr, br, cmp_reg, ldp_post, mov_reg,
+    ret, stp_pre
+from RattleMacOS.Code use
+    Code, given, insn, insns, invalid, jump_if, load_imm, load_neg, nothing, size_of, store_neg,
+    store_pos, sub_const, ◌++◌
+from RattleMacOS.Commands use command_code
+from RattleMacOS.Words use item_address, word_code
+from RattleMini.Frames use
+    Home, Plan, image_depth, result_depth, spare_depth, temporary_bytes
+from RattleMini.Item use Item, Places, routine_item
+from RattleMini.Objects use object, size
+use RattleMini.Operands
+use RattleMini.Words as Words
+from RattleMini.Words use Command, Word, above, address_of, below, load, skip, ◌⨾◌
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub or_invalid : Option Code → Code
+or_invalid (some code) = code
+or_invalid none = invalid
+
+abbrev pub is_word : Concrete → Bool
+is_word (scalar (Ty.int u128)) = false
+is_word (scalar (Ty.int i128)) = false
+is_word (scalar _) = true
+is_word _ = false
+
+-- ---- Argument passing
+
+pub data Passed : Type 0 where
+  word_at address_at : (depth : ℕ) → Passed
+  a_number : ℕ → Passed
+
+unfoldable pub put : Reg → Passed → Code
+put r (word_at depth) = load_neg Bits64 r Fp depth
+put r (address_at depth) = sub_const r Fp depth
+put r (a_number n) = load_imm r (n % 2 ^ 64)
+
+unfoldable pub word_in : Home → Passed
+word_in home = elim home.size [ zero ↦ a_number 0 | suc _ ↦ word_at home.depth ]
+
+unfoldable pub keep_result : Home → Code
+keep_result home = elim home.size [
+  | zero ↦ nothing
+  | suc _ ↦ store_neg Bits64 Reg.X0 Fp home.depth
+]
+
+unfoldable pub pass : (index : ℕ) → Passed → Code
+pass index it = elim (ltb index 6) [
+  | true ↦ put (arg_reg index) it
+  | false ↦ put Reg.X9 it ++ store_pos Bits64 Reg.X9 Reg.Sp (8 * (index - 6))
+]
+
+unfoldable pub pass_all : (index : ℕ) → List Passed → Code
+pass_all _ [] = nothing
+pass_all index (first ∷ rest) = pass index first ++ pass_all (suc index) rest
+
+-- Restore SP = FP, pop (FP, LR), return via LR.
+unfoldable pub leave : Code
+leave = insns [ mov_reg Reg.Sp Fp, ldp_post Fp Lr Reg.Sp (pos 2), ret ]
+
+mod _ (places : Places) where
+  unfoldable pub go_to : Item → Code
+  go_to item = item_address places Reg.X16 item ++ insn (br Reg.X16)
+
+  -- Stub for an uncompiled function: jumps straight to Runtime.Overflow (fixed 16 bytes).
+  unfoldable pub stub : (start : ℕ) → Code
+  stub _ = go_to (routine_item Runtime.Overflow)
+
+  unfoldable pub call_code : Plan → (target : Word) → List Passed → (result : Home) → Code
+  call_code plan target passed result =
+      given (leb (plan.limit + 8 * (length passed - 6)) plan.size)
+        (word_code places target 0 ++ insn (mov_reg Reg.X16 Reg.X0))
+      ++ pass_all 0 passed
+      ++ sub_const ResReg Fp result.depth
+      ++ insn (blr Reg.X16)
+
+-- ---- Function prologue
+
+abbrev pub incoming : (index : ℕ) → Word
+incoming index = elim (ltb index 6) [
+  | true ↦ below (spare_depth index)
+  | false ↦ above (16 + 8 * (index - 6))
+]
+
+unfoldable pub spill_registers : (count : ℕ) → Code
+spill_registers zero = nothing
+spill_registers (suc index) = spill_registers index ++ elim (ltb index 6) [
+  | true ↦ store_neg Bits64 (arg_reg index) Fp (spare_depth index)
+  | false ↦ nothing
+]
+
+unfoldable pub receive : (index : ℕ) → Home → Command
+receive index home = elim (is_word home.type) [
+  | true ↦ Words.copy home.size (below home.depth) (incoming index)
+  | false ↦ Words.copy home.size (below home.depth) (load Bits64 (incoming index))
+]
+
+unfoldable pub receive_all : Plan → (count : ℕ) → Option Command
+receive_all _ zero = some skip
+receive_all plan (suc index) = do
+  earlier ← receive_all plan index
+  home ← plan.home index
+  some (earlier ⨾ receive index home)
+
+unfoldable pub prologue : Places → Plan → (parameters start : ℕ) → Code
+prologue places plan parameters _ =
+    let frame_total = plan.size + temporary_bytes in
+    let overflow_jump = go_to places (routine_item Runtime.Overflow) in
+    let check =
+      sub_const Reg.X9 Reg.Sp (frame_total + 16)
+      ++ insn (cmp_reg Reg.X9 LimitReg)
+      ++ jump_if Cond.Hs (size_of overflow_jump)
+      ++ overflow_jump in
+    let link =
+      insns [ stp_pre Fp Lr Reg.Sp (negsuc 1), mov_reg Fp Reg.Sp ]
+      ++ sub_const Reg.Sp Reg.Sp frame_total
+      ++ store_neg Bits64 BaseReg Fp image_depth
+      ++ store_neg Bits64 ResReg Fp result_depth in
+    check
+    ++ link
+    ++ spill_registers parameters
+    ++ or_invalid (bind (receive_all plan parameters) λ it. some (command_code places it))
+
+pub record Laid : Type 0 where
+  pub command : Command
+  pub passed : List Passed
+
+mod _ (context : Context) (plan : Plan) where
+  unfoldable pub as_word : Operand → Option Passed
+  as_word (copy local) = bind (plan.home local) λ home. only_if (is_word home.type) (word_in home)
+  as_word (constant ty bits) =
+      bind (concrete context ty) λ own. only_if (is_word own) (a_number bits)
+
+mod _ (context : Context) (plan : Plan) (places : Places) where
+  unfoldable pub lay : List Operand → (top : ℕ) → Option Laid
+  lay [] _ = some (record { command = skip; passed = [] })
+  lay (first ∷ rest) top = elim (as_word context plan first) [
+    | some it ↦ bind (lay rest top) λ later. some (record later { passed = it ∷ later.passed })
+    | none ↦ elim first [
+      | copy local ↦ do
+        home ← plan.home local
+        later ← lay rest top
+        some (record later { passed = address_at home.depth ∷ later.passed })
+      | constant ty bits ↦ do
+        own ← concrete context ty
+        bytes ← size context.declarations own
+        depth ← only_if (leb (top + padded bytes) plan.limit) (top + padded bytes)
+        writes ← Operands.write context plan places (constant ty bits) (object (below depth) own)
+        later ← lay rest depth
+        some (record { command = writes ⨾ later.command; passed = address_at depth ∷ later.passed })
+    ]
+  ]
+
+  unfoldable pub function_call :
+      (target : Word) → List Operand → (result : Home) (top : ℕ) → Option Code
+  function_call target arguments result top = bind (lay arguments top) λ laid. some (
+      command_code places laid.command
+      ++ call_code places plan target laid.passed result
+      ++ elim (is_word result.type) [ true ↦ keep_result result | false ↦ nothing ])
+
+  unfoldable pub routine_call : Runtime → List Passed → (result : Home) → Code
+  routine_call routine passed result =
+      call_code places plan (address_of (routine_item routine)) passed result ++ keep_result result
+
+  unfoldable pub return_code : (result : Concrete) → Operand → Option Code
+  return_code result a = elim (is_word result) [
+    | true ↦ bind (as_word context plan a) λ it. some (put Reg.X0 it ++ leave)
+    | false ↦
+        bind
+          (Operands.write context plan places a (object (load Bits64 (below result_depth)) result))
+          λ writes. some (command_code places writes ++ leave)
+  ]

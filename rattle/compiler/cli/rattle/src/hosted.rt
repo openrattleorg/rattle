@@ -7,6 +7,7 @@
 
 use crate::ids::Ids;
 use crate::{axioms, bodies, config, proved};
+use arm64_macos::{Arm64Cpu, Arm64Os, Crossing};
 use backend::Program;
 use cli::arguments::Arguments;
 use cli::steps::{image_error, link_error};
@@ -28,18 +29,46 @@ pub fn write_executable(
     pool: &Pool,
 ) -> Result<(), String> {
     axioms::check(&arguments.axioms, verdict.imports())?;
-    let bytes = executable(arguments, verdict, pool)?;
+    let bytes = match arguments.arm64() {
+        Some(machine) => arm64_executable(machine, arguments, verdict, pool)?,
+        None => executable(arguments, verdict, pool)?,
+    };
     ids.with_own()?;
 
     // No executable is left without its list.
     let list = axioms::list(verdict.imports(), logic_axioms);
     disk::note(list.trim_end())?;
+    if arguments.arm64().is_some() {
+        proved::note_unproved_code()?;
+    }
     disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
     if let Err(message) = disk::write_executable(arguments.output, &bytes) {
         disk::remove_old(&disk::axioms_beside(arguments.output))?;
         return Err(message);
     }
     Ok(())
+}
+
+/// The ARM64 backend writes the adapters and the stubs itself.
+#[never_panics]
+#[unconfined]
+fn arm64_executable(
+    machine: (Arm64Os, Arm64Cpu),
+    arguments: &Arguments<'_>,
+    verdict: &ConditionalVerdict,
+    pool: &Pool,
+) -> Result<Rope, String> {
+    let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+    let program = Program {
+        crates: verdict.crates(),
+        hints: &hints,
+        assembly: &[],
+        main: verdict.main(),
+        limits: verdict.limits(),
+        runtime: arguments.runtime(),
+    };
+    let crossings: Vec<&Crossing> = verdict.imports().iter().map(|it| it.crossing()).collect();
+    proved::arm64_image(machine, arguments, program, &crossings, arguments.image, pool)
 }
 
 #[never_panics]
