@@ -625,3 +625,41 @@ fn let_chains_and_match_let_guard(s: S, o: Option<u8>, a: bool, b: bool, c: bool
         ]
     );
 }
+
+#[test]
+fn keeps_clause_named_conditions_and_earlier_if_live() {
+    let src = "\
+fn clause_words_as_values(a: bool, b: bool, c: bool, n: u8, canceled: bool, spec: bool, always: u8, e: Option<u8>, x: u8, y: u8) -> bool {
+    if !canceled {
+        let _ = x == y;
+    }
+    if a && spec {
+        let _ = x == y;
+    }
+    if a || spec {
+        let _ = x == y;
+    }
+    if n == always {
+        let _ = x == y;
+    }
+    for v in &spec {
+        let _ = v == y;
+    }
+    if a && b {
+        f();
+    }
+    if c && let Some(d) = e {
+        return d == y;
+    }
+    let _g = |m: u8| -> bool requires { m < 10 } { m == 1 };
+    false
+}
+";
+    let report = scan(src, &ScanOptions::default());
+    assert!(report.errors.is_empty());
+    let found: Vec<&str> = report.sites.iter().map(|s| s.original.as_str()).collect();
+    assert_eq!(
+        found,
+        vec!["==", "&&", "==", "||", "==", "==", "==", "==", "&&", "==", "=="]
+    );
+}

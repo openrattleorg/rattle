@@ -33,6 +33,8 @@ enum TokKind {
     Colon,
     ColonColon,
     FatArrow,
+    Arrow,
+    Pipe,
     Bang,
     Eq,
     Question,
@@ -69,6 +71,7 @@ enum BraceKind {
     TypeDef,
     ExternBlock,
     ContractSkip,
+    ClosureContractSkip,
     GhostSkip,
     DeclSkip,
     Module,
@@ -687,8 +690,10 @@ fn lex(source: &str) -> (Vec<Token>, Vec<Directive>) {
             (TokKind::OrOr, 2)
         } else if rest.starts_with(b">>") {
             (TokKind::Shr, 2)
-        } else if rest.starts_with(b"<<") || rest.starts_with(b"->") || rest.starts_with(b"..") {
+        } else if rest.starts_with(b"<<") || rest.starts_with(b"..") {
             (TokKind::Other, 2)
+        } else if rest.starts_with(b"->") {
+            (TokKind::Arrow, 2)
         } else if rest.starts_with(b"=>") {
             (TokKind::FatArrow, 2)
         } else if rest.starts_with(b"::") {
@@ -718,6 +723,7 @@ fn lex(source: &str) -> (Vec<Token>, Vec<Directive>) {
                 b':' => TokKind::Colon,
                 b'!' => TokKind::Bang,
                 b'=' => TokKind::Eq,
+                b'|' => TokKind::Pipe,
                 b'?' => TokKind::Question,
                 b'.' => TokKind::Dot,
                 _ => TokKind::Other,
@@ -804,16 +810,8 @@ fn starts_contract_clause(tokens: &[Token], idx: usize) -> bool {
         && matches!(next_kind, Some(TokKind::LBrace | TokKind::Ident(_)))
 }
 
-/// Returns true when `tokens[idx]` starts a closure or inline contract clause followed by `[name] {`.
-fn starts_inline_contract(tokens: &[Token], idx: usize, prev: Option<&Token>) -> bool {
-    if matches!(prev.map(|t| &t.kind), Some(TokKind::Dot)) {
-        return false;
-    }
-    if let Some(TokKind::Ident(w)) = prev.map(|t| &t.kind) {
-        if matches!(w.as_str(), "if" | "while" | "match" | "return" | "else" | "in") {
-            return false;
-        }
-    }
+/// Returns true when `tokens[idx]` starts a contract clause (`at_clause`) followed by `[name] {`.
+fn starts_closure_contract(tokens: &[Token], idx: usize) -> bool {
     if !starts_contract_clause(tokens, idx) {
         return false;
     }
@@ -826,7 +824,7 @@ fn starts_inline_contract(tokens: &[Token], idx: usize, prev: Option<&Token>) ->
     }
 }
 
-/// Returns true when a base-depth `&& let` follows `tokens[start]` before a condition terminator.
+/// Returns true when a base-depth `&& let` follows `tokens[i]` before the condition ends.
 fn has_let_ahead_in_cond(tokens: &[Token], mut i: usize) -> bool {
     let mut p = 0usize;
     let mut b = 0usize;
@@ -847,7 +845,12 @@ fn has_let_ahead_in_cond(tokens: &[Token], mut i: usize) -> bool {
                 }
                 b -= 1;
             }
-            TokKind::LBrace => br += 1,
+            TokKind::LBrace => {
+                if p == 0 && b == 0 && br == 0 {
+                    return false;
+                }
+                br += 1;
+            }
             TokKind::RBrace => {
                 if br == 0 {
                     return false;
@@ -977,6 +980,10 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
     let mut pending_type_def = false;
     let mut pending_module = false;
     let mut pending_ghost = false;
+    let mut in_closure_params = false;
+    let mut after_closure_head = false;
+    let mut in_closure_ret = false;
+    let mut closure_ret_base: Option<(usize, usize, usize)> = None;
     let mut pending_closure_contract = false;
     let mut pending_match = false;
     let mut pending_match_just_seen = false;
@@ -1290,6 +1297,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                     | BraceKind::TypeDef
                     | BraceKind::DeclSkip
                     | BraceKind::ContractSkip
+                    | BraceKind::ClosureContractSkip
                     | BraceKind::GhostSkip
             )
         ) {
@@ -1322,8 +1330,10 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                     bracket_base: bracket_depth,
                 }),
                 TokKind::RBrace => {
-                    let popped = pop_frame(&mut frames, &mut report);
-                    if popped.map(|f| f.kind) != Some(BraceKind::ContractSkip) {
+                    let popped = pop_frame(&mut frames, &mut report).map(|f| f.kind);
+                    if popped == Some(BraceKind::ClosureContractSkip) {
+                        after_closure_head = true;
+                    } else if popped != Some(BraceKind::ContractSkip) {
                         at_stmt_or_item_start = true;
                     }
                 }
@@ -1691,6 +1701,88 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
             }
         }
 
+        // Track closure parameter lists, optional return types, and contracts immediately after them.
+        if in_closure_params {
+            match tok.kind {
+                TokKind::Pipe => {
+                    in_closure_params = false;
+                    after_closure_head = true;
+                }
+                TokKind::LParen => paren_depth += 1,
+                TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokKind::LBracket => bracket_depth += 1,
+                TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                TokKind::Semi => in_closure_params = false,
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+        if after_closure_head {
+            if tok.kind == TokKind::Arrow {
+                after_closure_head = false;
+                in_closure_ret = true;
+                closure_ret_base = Some((frames.len(), paren_depth, bracket_depth));
+                idx += 1;
+                continue;
+            }
+            if starts_closure_contract(&tokens, idx) {
+                after_closure_head = false;
+                pending_closure_contract = true;
+                idx += 1;
+                continue;
+            }
+            after_closure_head = false;
+        }
+        if in_closure_ret {
+            let at_ret_base = closure_ret_base == Some((frames.len(), paren_depth, bracket_depth));
+            if at_ret_base && starts_closure_contract(&tokens, idx) {
+                in_closure_ret = false;
+                closure_ret_base = None;
+                pending_closure_contract = true;
+                idx += 1;
+                continue;
+            }
+            if at_ret_base
+                && matches!(
+                    tok.kind,
+                    TokKind::LBrace | TokKind::Semi | TokKind::Comma | TokKind::RParen | TokKind::RBracket
+                )
+            {
+                in_closure_ret = false;
+                closure_ret_base = None;
+            } else {
+                match tok.kind {
+                    TokKind::LParen => paren_depth += 1,
+                    TokKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                    TokKind::LBracket => bracket_depth += 1,
+                    TokKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                    _ => {}
+                }
+                idx += 1;
+                continue;
+            }
+        }
+        let in_match_pat_now = frames
+            .iter()
+            .rev()
+            .take_while(|f| f.kind != BraceKind::FnBody)
+            .any(|f| f.kind == BraceKind::Match && f.in_pattern);
+        let starts_closure =
+            !in_match_pat_now && !pending_closure_contract && !prev.map_or(false, |p| can_end_expr(&p.kind));
+        if starts_closure && tok.kind == TokKind::OrOr {
+            after_closure_head = true;
+            at_stmt_or_item_start = false;
+            idx += 1;
+            continue;
+        }
+        if starts_closure && tok.kind == TokKind::Pipe {
+            in_closure_params = true;
+            at_stmt_or_item_start = false;
+            idx += 1;
+            continue;
+        }
+
         // Recognize `pub` / `unsafe` / `async` visibility/qualifier prefixes at stmt/item start.
         if at_stmt_or_item_start {
             if let TokKind::Ident(word) = &tok.kind {
@@ -1720,11 +1812,6 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                 decl_brace_base = frames.len();
                 decl_paren_base = paren_depth;
                 decl_bracket_base = bracket_depth;
-                at_stmt_or_item_start = false;
-                idx += 1;
-                continue;
-            } else if starts_inline_contract(&tokens, idx, prev) {
-                pending_closure_contract = true;
                 at_stmt_or_item_start = false;
                 idx += 1;
                 continue;
@@ -1906,7 +1993,7 @@ pub(crate) fn scan_source(source: &str, options: &ScanOptions) -> ScanReport {
                 let inherited = frames.last().and_then(|f| f.enclosing_fn.clone());
                 let kind = if pending_closure_contract {
                     pending_closure_contract = false;
-                    BraceKind::ContractSkip
+                    BraceKind::ClosureContractSkip
                 } else if pending_extern {
                     pending_extern = false;
                     BraceKind::ExternBlock

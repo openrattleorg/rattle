@@ -12,7 +12,7 @@ No unsafe code, no filesystem calls, no network calls, no child processes, and d
   - `eq_neg`: `==` ↔ `!=`
 - **Syntax-aware skip zones:**
   - line comments (`//`), nested block comments (`/* /* */ */`), strings (`"..."`, `b"..."`, `c"..."`), raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`), char/byte literals including escaped quotes (`'\''`, distinguished from lifetimes `'a`), raw identifiers (`r#type`, `r#match`), and Unicode identifiers,
-  - crate-level `#![cfg(test)]` (skips the whole file) and module-level `#![cfg(test)]` (skips only that module), plus outer `#[cfg(test)]` items, statements (`let`, expressions), struct/enum fields (including `pub`/`pub(crate)`), and match arms; attribute matching parses the top-level `cfg(test)` form instead of substring matching so `#[doc = "cfg(test)"]` and `#[cfg_attr(..., cfg(test))]` are never skipped,
+  - crate-level `#![cfg(test)]` (skips the whole file) and module-level `#![cfg(test)]` (skips only that module), plus outer `#[cfg(test)]` items, statements (`let`, expressions), struct/enum fields (including `pub`/`pub(crate)`), and match arms; attribute matching parses only the exact top-level `cfg(test)` form instead of substring matching so `#[doc = "cfg(test)"]` and `#[cfg_attr(..., cfg(test))]` are never skipped (compound forms such as `#[cfg(all(test, unix))]` are not skipped in Phase 1),
   - `#[...]` / `#![...]` attributes (including raw strings and char literals inside attributes), `include_str!` / `include_bytes!`,
   - `use`, `mod name;`, `extern { ... }`, `type`, `const` (not `const [unsafe] [extern ["ABI"]] fn`, `*const`, `&raw const`, or `<const N: usize>`), `static`, `struct`/`enum`/`union` definitions (not `.union(...)` method calls), `trait`/`impl` headers, `fn` signatures and closure contracts (including generics, lifetimes, const-generic braces, `where`, and Rattle's `at_clause` contract clauses: `requires`, `ensures`, `ghost`, `for "label"`, `always`, `canceled`, `panics_only_if`, `spec`, `total_if`), `ghost { ... }` blocks, `let` type annotations (not struct-pattern fields `let S { a: b } = s;`), and `match`-arm patterns before `=>` (match guards before `=>` are also skipped in Phase 1),
   - generic argument lists after `::` (including nested `foo::<Vec < u8 >>()` and const-generic `{ ... }` braces), prefix `&&x` double borrows, `&& let` and `if let`/`while let` chains (including struct patterns `if let S { a } = s && ...` and leading `if a && b && let ...`), zero-arg `||`/`move ||`/`async ||` closures, unspaced `<`/`>` generics,
@@ -26,9 +26,10 @@ Bare `<` and `>` require ASCII whitespace on both sides and a value-producing pr
 ## Deferred to Later Phases
 
 - Known minor token-scanner edge cases deferred to a follow-up Phase 1 PR (avoiding unbounded ad-hoc parser growth here):
-  - `stack/mutants/src/scan.rt:1014`: malformed `// mutants:` comments inside `g::< ... >()` or match guards are still diagnosed without including `turbofish_depth` / `in_match_pattern` in `currently_skipped`.
-  - `stack/mutants/src/scan.rt:1529`: const-generic braces inside an `impl S<{ 1 == 1 }>` declaration nested inside a function body end header skipping early.
-  - `stack/mutants/src/scan.rt:1955`: a comma-free `if`/`else` match arm immediately before a guarded arm does not restore `in_pattern`.
+  - `stack/mutants/src/scan.rt`: malformed `// mutants:` comments inside `g::< ... >()` or match guards are still diagnosed without including `turbofish_depth` / `in_match_pattern` in `currently_skipped`.
+  - `stack/mutants/src/scan.rt`: const-generic braces inside an `impl S<{ 1 == 1 }>` declaration nested inside a function body end header skipping early.
+  - `stack/mutants/src/scan.rt`: a comma-free block match arm (`if`/`else`, `match`, `loop`, `for`, or `while`) immediately before a guarded arm does not restore `in_pattern`.
+  - `<=` after a cast (`x as usize <= n` mutated to `x as usize < n`, e.g. `stack/compress/src/deflate.rt:126`), which Rust parses as generic arguments.
 - Diff filtering (`--diff` / `--lines` / `--fn`), outcome scorer (`score_bps`, fail-closed thresholds, ratchets), and Markdown reporting (follow-up Phase 1 PRs).
 - Mutant schemata (Phase 2, after measuring speedup on pure crates).
 - Child-process execution / CLI runner (waits for `std::process::Command` from RFC 1604).
