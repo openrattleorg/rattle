@@ -179,6 +179,17 @@ fn a_wrapped_router_answers_as_the_bare_router_does() {
 }
 
 #[test]
+fn a_wrapped_router_asks_its_predicates_first() {
+    let by_head = Box::new(|_: &Call| Response::text(200, "by its head")) as Handler;
+    let routes = routes().route_when(|request: &Request| request.header("x-kind") == Some("call"), by_head);
+    let wrapped = Stack::new().router(routes);
+    let out = exchange(&wrapped, "GET /hi HTTP/1.1\r\nHost: a\r\nX-Kind: call\r\nConnection: close\r\n\r\n");
+    assert!(out.ends_with("by its head"), "{out}");
+    let out = exchange(&wrapped, "GET /hi HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    assert!(out.starts_with("HTTP/1.1 200 ") && !out.ends_with("by its head"), "{out}");
+}
+
+#[test]
 fn layers_see_a_404_and_a_405_and_a_panic_skips_them() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let routes = routes().route("GET", "/panic", Box::new(|_: &Call| -> Response { panic!("handler bug") }) as Handler);

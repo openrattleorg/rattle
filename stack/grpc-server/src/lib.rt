@@ -30,6 +30,8 @@ pub struct Incoming {
 
 impl Incoming {
     /// The remaining budget, including time spent receiving the request body.
+    /// A call that waited for another one on its connection counts from the
+    /// end of that wait: the server reads its head only then.
     /// `None` means the client gave no deadline and zero means it has passed.
     pub fn time_left(&self) -> Option<Duration> {
         self.deadline.map(|deadline: Deadline| deadline.left())
@@ -175,11 +177,8 @@ fn read_message(body: &[u8], limit: usize) -> Result<Vec<u8>, Code> {
         Ok(None) => return Err(Code::Internal), // cut off
         Err(status) => return Err(status.code),
     };
-    match reader.next() {
-        Ok(None) if reader.is_empty() => Ok(message),
-        Ok(Some(_)) => Err(Code::Unimplemented),
-        _ => Err(Code::Internal),
-    }
+    // Whatever follows belongs to a second message, whole or not.
+    if reader.is_empty() { Ok(message) } else { Err(Code::Unimplemented) }
 }
 
 /// A spot held until a timed handler's work finishes.

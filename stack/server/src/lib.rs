@@ -177,7 +177,8 @@ impl Call<'_> {
         self.params.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
 
-    /// When the server received this HTTP/2 request's head, before the body.
+    /// When the server read this HTTP/2 request's head, before the body. It
+    /// doesn't read while a handler runs on the same connection.
     /// Available on the connection's thread during the handler call.
     pub fn received_at(&self) -> Option<Instant> {
         if self.request.version == (2, 0) { h2::received_at() } else { None }

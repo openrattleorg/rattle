@@ -41,7 +41,7 @@ An HTTP/1.1 connection is kept for up to 100 requests, and pipelined requests ar
 
 ## HTTP/2
 
-The same port speaks HTTP/2 with prior knowledge ([RFC 9113 section 3.3](https://www.rfc-editor.org/rfc/rfc9113#section-3.3)). A client that starts with the 24-byte preface `PRI * HTTP/2.0 ...` gets HTTP/2, and any other first bytes get HTTP/1.1. A route can serve both. On HTTP/2, `:method`, `:path` and `:authority` become the method, the path and query, and `Host`. Several `cookie` fields become one. The request version is `(2, 0)`, and `Call::received_at` gives the time when the head arrived. The server sends the response as HTTP/2 frames.
+The same port speaks HTTP/2 with prior knowledge ([RFC 9113 section 3.3](https://www.rfc-editor.org/rfc/rfc9113#section-3.3)). A client that starts with the 24-byte preface `PRI * HTTP/2.0 ...` gets HTTP/2, and any other first bytes get HTTP/1.1. A route can serve both. On HTTP/2, `:method`, `:path` and `:authority` become the method, the path and query, and `Host`. Several `cookie` fields become one. The request version is `(2, 0)`, and `Call::received_at` gives the time when the server read the head, which for a request that waited for another one on its connection is after that wait. The server sends the response as HTTP/2 frames.
 
 | What | How |
 |---|---|
