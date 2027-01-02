@@ -59,11 +59,13 @@ pub fn rewrite(html: &str, hashed: impl Fn(&str) -> Option<String>, import_map: 
             at = rest.find("-->").map_or(html.len(), |end| start + end + 3);
             continue;
         }
-        if rest.starts_with("<!") || rest.starts_with("<?") || rest.starts_with("</") {
+        if rest.starts_with("</") {
             let name = html[start + 2..tag_name_end(bytes, start + 2).max(start + 2)].to_ascii_lowercase();
             if let Some(begun) = inside.iter().rposition(|open| *open == name) {
                 inside.truncate(begun);
             }
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") || rest.starts_with("</") {
             at = rest.find('>').map_or(html.len(), |end| start + end + 1);
             continue;
         }
@@ -99,14 +101,16 @@ pub fn rewrite(html: &str, hashed: impl Fn(&str) -> Option<String>, import_map: 
             Ok(())
         };
         at = attributes(html, name_end, &mut found)?;
-        if tag == "textarea" {
+        // Straight in an SVG, `title` and `textarea` are elements like any other.
+        let in_svg = inside.last().is_some_and(|open| open == "svg");
+        if tag == "textarea" && !in_svg {
             // Markup in the initial value is text until the matching end tag.
             at = find_raw_text_end(html, at, &tag).unwrap_or(html.len());
             continue;
         }
         if tag == "title" {
             // So is a page's title. In an SVG, `<title/>` has no text and no end tag.
-            let closed = inside.last().is_some_and(|open| open == "svg") && html[..at].ends_with("/>");
+            let closed = in_svg && html[..at].ends_with("/>");
             if titles_end && !closed {
                 match find_raw_text_end(html, at, &tag) {
                     Some(end) => at = end,

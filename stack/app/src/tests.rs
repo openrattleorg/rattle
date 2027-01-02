@@ -425,6 +425,11 @@ fn a_tag_in_a_title_is_text() {
         ("<svg><foreignObject><title/> <script src=assets/none.js></title></foreignObject><title/></svg>", "<title>x</title>"),
         ("<svg><desc><title/> <script src=assets/none.js></title></desc></svg>", "<title>x</title>"),
         ("<svg><foreignObject><svg><title/></svg></foreignObject></svg>", "<title>x</title>"),
+        // Only an end tag closes a drawing.
+        ("<svg><!svg><?svg><title/></svg>", "<title>x</title>"),
+        // A text area in a drawing is no text area, and one in the HTML inside of it is.
+        ("<svg><textarea/></svg>", ""),
+        ("<svg><foreignObject><textarea/> <script src=assets/none.js></textarea></foreignObject></svg>", ""),
     ] {
         let html = format!(r#"{sample}<script type=module src="assets/app.js"></script>{after}"#);
         let map = r#"{"imports":{}}"#;

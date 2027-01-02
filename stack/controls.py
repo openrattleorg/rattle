@@ -24247,7 +24247,7 @@ CONTROLS = [
      "None => titles_end = false,", "None => at = html.len(),",
      "a_tag_in_a_title_is_text"),
     ("app", "app/src/page.rt",
-     "let closed = inside.last().is_some_and(|open| open == \"svg\") && ", "let closed = ",
+     "let closed = in_svg && ", "let closed = ",
      "a_tag_in_a_title_is_text"),
     ("app", "app/src/page.rt",
      "inside.last().is_some_and(|open| open == \"svg\")", "!inside.is_empty()",
@@ -24307,6 +24307,12 @@ CONTROLS = [
      "        for field in fields {\n            if let Some(condition) = &field.condition {",
      "        for field in fields {\n            if let Some(condition) = &field.condition.as_ref().filter(|_| false) {",
      "a_transparent_struct_whose_field_depends_on_the_build_is_left_out"),
+    ("app", "app/src/page.rt", "        if rest.starts_with(\"</\") {\n", "        if rest.starts_with(\"</\") || rest.starts_with(\"<!\") {\n",
+     "a_tag_in_a_title_is_text"),
+    ("app", "app/src/page.rt", "if tag == \"textarea\" && !in_svg {", "if tag == \"textarea\" {",
+     "a_tag_in_a_title_is_text"),
+    ("app", "app/src/page.rt", "if tag == \"textarea\" && !in_svg {", "if tag == \"textarea\" && inside.is_empty() {",
+     "a_tag_in_a_title_is_text"),
 ]
 
 
