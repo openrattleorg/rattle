@@ -5,7 +5,7 @@
 //! connection: the client preface means HTTP/2, anything else is HTTP/1.1
 //! and is parsed as before. `serve` then runs one `http2::conn::Connection`
 //! over the stream and hands each request to the same router and handler
-//! that HTTP/1.1 uses, so a handler cannot tell which version it serves.
+//! that HTTP/1.1 uses, with `Request::version` set to `(2, 0)`.
 //!
 //! The model is the simplest correct one. Streams are received side by
 //! side (up to `MAX_STREAMS` open at once) but a connection answers them one
@@ -522,7 +522,8 @@ impl<S: Read + Write> Session<'_, S> {
                     Err(Bad::Answer(response)) => self.todo.push_back(Task::Send { stream, response, head, stop_body: !end_stream }),
                     // The handshake of a WebSocket (RFC 8441): it is answered when its turn comes (`connect`), and
                     // what the client sends meanwhile is kept, not taken for a request's body.
-                    Ok((request, _)) if is_handshake(&request) => {
+                    Ok((mut request, _)) if is_handshake(&request) => {
+                        request.version = (2, 0);
                         self.early.insert(stream, Vec::new());
                         self.todo.push_back(Task::Run { stream, request, body: Vec::new() });
                     }
@@ -530,7 +531,8 @@ impl<S: Read + Write> Session<'_, S> {
                         let response = Response::text(413, "body too large");
                         self.todo.push_back(Task::Send { stream, response, head, stop_body: !end_stream });
                     }
-                    Ok((request, declared)) => {
+                    Ok((mut request, declared)) => {
+                        request.version = (2, 0);
                         let open = Open { request, declared, body: Vec::new(), since: Instant::now() };
                         if end_stream {
                             self.finish(stream, open);
@@ -821,6 +823,18 @@ impl<S: Read + Write> Session<'_, S> {
 /// Fields that HTTP/2 does not carry (section 8.2.2).
 const CONNECTION_FIELDS: [&str; 5] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"];
 
+/// Whether a lowercase field name is allowed in response trailers. The
+/// caller must also check that the whole field is a valid response header.
+pub fn allows_trailer_name(lower: &str) -> bool {
+    !(CONNECTION_FIELDS.contains(&lower) || matches!(lower,
+        "content-length" | "host" | "trailer" | "te" |
+        "authorization" | "proxy-authorization" | "www-authenticate" | "proxy-authenticate" | "cookie" | "set-cookie" |
+        "content-encoding" | "content-type" | "content-range" | "content-language" | "content-location" | "content-disposition" |
+        "expect" | "max-forwards" | "range" | "if-match" | "if-none-match" | "if-modified-since" | "if-unmodified-since" | "if-range" |
+        "age" | "cache-control" | "date" | "expires" | "location" | "retry-after" | "vary"
+    ))
+}
+
 /// Trailer fields must pass the response header checks. Fields that affect
 /// framing, routing, authentication, content processing, or request and
 /// response control belong in the head (RFC 9110 section 6.5.1).
@@ -828,13 +842,7 @@ fn trailer_fields(fields: Vec<(String, String)>) -> Option<Vec<Header>> {
     fields.into_iter().map(|(name, value)| {
         Response::check_header(&name, &value).ok()?;
         let lower = name.to_ascii_lowercase();
-        if CONNECTION_FIELDS.contains(&lower.as_str()) || matches!(lower.as_str(),
-            "content-length" | "host" | "trailer" | "te" |
-            "authorization" | "proxy-authorization" | "www-authenticate" | "proxy-authenticate" | "cookie" | "set-cookie" |
-            "content-encoding" | "content-type" | "content-range" | "content-language" | "content-location" | "content-disposition" |
-            "expect" | "max-forwards" | "range" | "if-match" | "if-none-match" | "if-modified-since" | "if-unmodified-since" | "if-range" |
-            "age" | "cache-control" | "date" | "expires" | "location" | "retry-after" | "vary"
-        ) {
+        if !allows_trailer_name(&lower) {
             return None;
         }
         Some(Header::new(lower.as_bytes(), value.as_bytes()))
@@ -846,7 +854,7 @@ fn trailer_fields(fields: Vec<(String, String)>) -> Option<Vec<Header>> {
 pub fn answer_of(router: &Router<Handler>, peer: Option<SocketAddr>, request: &Request, body: &[u8]) -> Response {
     // The handshake of a WebSocket over HTTP/2 goes to the route of the `GET` that it stands for (RFC 8441 section 5).
     let method = if request.method == "HEAD" || is_handshake(request) { "GET" } else { request.method.as_str() };
-    let (found, params) = match router.find(method, &request.path) {
+    let (found, params) = match router.find_request(method, request) {
         Found::Route(handler, params) => (handler, params),
         Found::NotFound => return Response::text(404, "not found"),
         Found::NotAllowed(methods) => {

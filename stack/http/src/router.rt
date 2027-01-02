@@ -12,9 +12,14 @@
 //! gets what no route takes (an unknown path and a known path with another
 //! method alike), and a route always comes before it.
 
+use crate::request::Request;
+
+type Predicate = Box<dyn Fn(&Request) -> bool + Send + Sync>;
+
 pub struct Router<H> {
     routes: Vec<Route<H>>,
     fallback: Option<H>,
+    request_routes: Vec<(Predicate, H)>,
 }
 
 struct Route<H> {
@@ -41,7 +46,7 @@ pub enum Found<'a, H> {
 
 impl<H> Default for Router<H> {
     fn default() -> Self {
-        Router { routes: Vec::new(), fallback: None }
+        Router { routes: Vec::new(), fallback: None, request_routes: Vec::new() }
     }
 }
 
@@ -88,6 +93,24 @@ impl<H> Router<H> {
     pub fn fallback(mut self, handler: H) -> Router<H> {
         self.fallback = Some(handler);
         self
+    }
+
+    /// Adds a route that can inspect the request head. The first matching
+    /// predicate wins, before path routes and the fallback, with no parameters.
+    pub fn route_when(mut self, matches: impl Fn(&Request) -> bool + Send + Sync + 'static, handler: H) -> Router<H> {
+        self.request_routes.push((Box::new(matches), handler));
+        self
+    }
+
+    /// Routes a whole request head. `method` is the method used for path
+    /// routes, such as GET when serving HEAD. Predicates see the original method.
+    pub fn find_request(&self, method: &str, request: &Request) -> Found<'_, H> {
+        for (matches, handler) in &self.request_routes {
+            if matches(request) {
+                return Found::Route(handler, Vec::new());
+            }
+        }
+        self.find(method, &request.path)
     }
 
     /// The handler for a method and a path, or the methods that the path has.

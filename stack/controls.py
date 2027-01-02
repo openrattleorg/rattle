@@ -17159,7 +17159,7 @@ CONTROLS = [
      '"content-length" | "host" | "trailer" | "te" |', '"content-length" | "trailer" | "te" |',
      "h2::bad_trailers_reset_the_stream_after_its_head_and_body"),
     ("server", "server/src/h2.rt",
-     "if CONNECTION_FIELDS.contains(&lower.as_str()) || matches!(lower.as_str(),", "if matches!(lower.as_str(),",
+     "!(CONNECTION_FIELDS.contains(&lower) || matches!(lower,", "!(matches!(lower,",
      "h2::bad_trailers_reset_the_stream_after_its_head_and_body"),
     ("server", "server/src/h2.rt",
      "        match self.conn.send_headers(stream, &fields, true) {",

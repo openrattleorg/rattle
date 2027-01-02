@@ -236,6 +236,25 @@ fn a_fallback_gets_what_no_route_takes_and_never_what_a_route_takes() {
 }
 
 #[test]
+fn a_request_predicate_sees_the_head_and_leaves_other_routes_in_place() {
+    let router = Router::new()
+        .route("GET", "/a/:x", 1)
+        .fallback(9)
+        .route_when(|request: &Request| request.method == "HEAD" && request.header("example") == Some("yes"), 2)
+        .route_when(|request: &Request| request.header("example").is_some(), 3);
+    let mut request = Request {
+        method: "HEAD".into(), path: "/a/q".into(), query: None, version: (1, 1), headers: Vec::new(),
+    };
+    assert_eq!(router.find_request("GET", &request), Found::Route(&1, vec![("x".into(), "q".into())]));
+    request.path = "/missing".into();
+    assert_eq!(router.find_request("GET", &request), Found::Route(&9, vec![]));
+    request.headers.push(("Example".into(), "yes".into()));
+    assert_eq!(router.find_request("GET", &request), Found::Route(&2, vec![]));
+    request.method = "GET".into();
+    assert_eq!(router.find_request("GET", &request), Found::Route(&3, vec![]));
+}
+
+#[test]
 fn a_route_with_a_space_or_a_letter_beyond_ascii_matches_what_a_browser_sends() {
     let router = Router::new()
         .route("GET", "/café", 1)
