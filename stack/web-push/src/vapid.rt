@@ -1,0 +1,89 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The server's key, and the signed header that tells a push service who sends (VAPID, RFC 8292).
+
+use crate::Error;
+use client::url::Url;
+use crypto::p256::SigningKey;
+use crypto::random;
+use json::Value;
+use session::base64url;
+use std::fmt;
+
+/// How long a signed header is good, in seconds: 12 hours. RFC 8292 allows 24, which leaves room for clocks that differ.
+pub const TOKEN_LIFETIME: u64 = 12 * 60 * 60;
+
+/// The server's key. A browser subscribes to one key, so keep it: with a new one, everybody has to subscribe again.
+#[derive(Clone)]
+pub struct Key {
+    secret: [u8; 32],
+    signing: SigningKey,
+}
+
+impl Key {
+    /// A new key. Do this once, and keep `secret()` where the app keeps its secrets.
+    pub fn generate() -> Result<Key, Error> {
+        // Nearly every 32 bytes are a key: 100 misses in a row do not happen.
+        for _ in 0..100 {
+            let secret = random::array().map_err(|_| Error::Random)?;
+            if let Ok(signing) = SigningKey::from_bytes(&secret) {
+                return Ok(Key { secret, signing });
+            }
+        }
+        Err(Error::Random)
+    }
+
+    /// Reads what `secret` gave.
+    pub fn from_secret(text: &str) -> Result<Key, Error> {
+        let secret = base64url::decode(text).ok().and_then(|bytes| <[u8; 32]>::try_from(bytes).ok()).ok_or(Error::Key)?;
+        Ok(Key { secret, signing: SigningKey::from_bytes(&secret).map_err(|_| Error::Key)? })
+    }
+
+    /// The private key in base64url. Who has it can send in the app's name.
+    pub fn secret(&self) -> String {
+        base64url::encode(&self.secret)
+    }
+
+    /// The public key in base64url, which the page gives to `ui_web::push::subscribe`.
+    pub fn public(&self) -> String {
+        base64url::encode(&self.signing.public_key())
+    }
+
+    /// The value of the `Authorization` field for a request to `url` (RFC 8292, section 3).
+    pub(crate) fn header(&self, url: &Url, contact: &str, now: u64) -> String {
+        let scheme = if url.secure { "https" } else { "http" };
+        let origin = format!("{scheme}://{}", url.authority().to_ascii_lowercase());
+        let signed = unsigned(&origin, now.saturating_add(TOKEN_LIFETIME), contact);
+        let signature = base64url::encode(&self.signing.sign(signed.as_bytes()).to_bytes());
+        format!("vapid t={signed}.{signature}, k={}", self.public())
+    }
+}
+
+impl fmt::Debug for Key {
+    /// The public part only.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Key({})", self.public())
+    }
+}
+
+/// The two parts of the token (a JSON Web Token) that are signed: for whom it is, until when, and whom to ask.
+pub(crate) fn unsigned(origin: &str, until: u64, contact: &str) -> String {
+    let text = |text: &str| Value::String(text.to_owned());
+    let part = |fields: Vec<(&str, Value)>| {
+        let fields = fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect::<Vec<_>>();
+        base64url::encode(json::encode(&Value::Object(fields.into())).as_bytes())
+    };
+    let head = part(vec![("typ", text("JWT")), ("alg", text("ES256"))]);
+    let claims = part(vec![("aud", text(origin)), ("exp", Value::Number(until as f64)), ("sub", text(contact))]);
+    format!("{head}.{claims}")
+}
+
+/// Whether a push service can reach somebody at `contact` (RFC 8292, section 2.1).
+pub(crate) fn is_contact(contact: &str) -> bool {
+    let mail = contact.strip_prefix("mailto:").is_some_and(|address| address.split_once('@').is_some_and(|(name, host)| !name.is_empty() && !host.is_empty()));
+    let page = contact.starts_with("https://") && Url::parse(contact).is_ok();
+    (mail || page) && contact.bytes().all(|b| b.is_ascii_graphic())
+}

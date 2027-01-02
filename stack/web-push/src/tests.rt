@@ -1,0 +1,364 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use crate::encrypt::encrypt_with;
+use crate::service::Service;
+use crate::vapid::{is_contact, unsigned};
+use crate::*;
+use client::url::Url;
+use client::Options;
+use crypto::ecdh_p256::SecretKey;
+use crypto::gcm::Aes128Gcm;
+use crypto::hkdf;
+use crypto::p256::{Signature, VerifyingKey};
+use json::Value;
+use session::base64url::{decode, encode};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread::JoinHandle;
+
+const NOW: u64 = 1_800_000_000;
+const CONTACT: &str = "mailto:push@example.com";
+
+// RFC 8291, section 5 and appendix A.
+const TEXT: &str = "When I grow up, I want to be a watermelon";
+const RECEIVER: &str = "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94";
+const RECEIVER_PUBLIC: &str = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+const AUTH: &str = "BTBZMqHH6r4Tts7J_aSIgg";
+const ONCE: &str = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw";
+const SALT: &str = "DGv6ra1nlYgDCS1FRnbzlw";
+const BODY: &str = "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN";
+
+// RFC 8292, section 2.4.
+const TOKEN: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJodHRwczovL3B1c2guZXhhbXBsZS5uZXQiLCJleHAiOjE0NTM1MjM3NjgsInN1YiI6Im1haWx0bzpwdXNoQGV4YW1wbGUuY29tIn0.i3CYb7t4xfxCDquptFOepC9GAu_HLGkMlMuCGSK2rpiUfnK9ojFwDXb1JrErtmysazNjjvW2L9OkSSHzvoD1oA";
+const TOKEN_KEY: &str = "BA1Hxzyi1RUM1b5wjxsn7nGxAszw2u61m164i3MrAIxHF6YK5h4SDYic-dRuU_RCPCfA5aq9ojSwk5Y2EmClBPs";
+
+fn bytes<const N: usize>(text: &str) -> [u8; N] {
+    decode(text).unwrap().try_into().unwrap()
+}
+
+/// What a browser with the RFC's key gives for this address.
+fn json_at(endpoint: &str) -> String {
+    format!(r#"{{"endpoint":"{endpoint}","expirationTime":null,"keys":{{"p256dh":"{RECEIVER_PUBLIC}","auth":"{AUTH}"}}}}"#)
+}
+
+fn at(endpoint: &str) -> Subscription {
+    Subscription::read(&json_at(endpoint)).unwrap()
+}
+
+/// The browser's side, written from RFC 8291 and apart from `encrypt`.
+fn open(body: &[u8]) -> Vec<u8> {
+    let (salt, rest) = body.split_at(16);
+    assert_eq!(&rest[..5], [0, 0, 16, 0, 65], "the record size and the length of the key");
+    let (sender, sealed) = rest[5..].split_at(65);
+    let shared = SecretKey::from_bytes(&bytes(RECEIVER)).unwrap().shared_secret(sender).unwrap();
+    let mut info = b"WebPush: info\0".to_vec();
+    info.extend(decode(RECEIVER_PUBLIC).unwrap());
+    info.extend(sender);
+    let mut input = [0; 32];
+    hkdf::expand(&hkdf::extract(&decode(AUTH).unwrap(), &shared), &info, &mut input).unwrap();
+    let secret = hkdf::extract(salt, &input);
+    let (mut key, mut nonce) = ([0; 16], [0; 12]);
+    hkdf::expand(&secret, b"Content-Encoding: aes128gcm\0", &mut key).unwrap();
+    hkdf::expand(&secret, b"Content-Encoding: nonce\0", &mut nonce).unwrap();
+    let mut text = Aes128Gcm::new(&key).open(&nonce, b"", sealed).unwrap();
+    assert_eq!(text.pop(), Some(2), "the mark of the last record");
+    text
+}
+
+#[test]
+fn the_example_of_rfc_8291() {
+    let subscription = at("https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV");
+    let once = SecretKey::from_bytes(&bytes(ONCE)).unwrap();
+    let body = encrypt_with(&subscription, TEXT.as_bytes(), &once, &bytes(SALT)).unwrap();
+    assert_eq!(encode(&body), BODY);
+    assert_eq!(open(&body), TEXT.as_bytes());
+}
+
+#[test]
+fn each_message_has_a_new_key_and_a_new_salt() {
+    let subscription = at("https://push.example.net/a");
+    let [one, two] = [(); 2].map(|_| encrypt(&subscription, b"the same").unwrap());
+    assert_eq!((open(&one), open(&two)), (b"the same".to_vec(), b"the same".to_vec()));
+    assert_ne!(one[..16], two[..16], "the salt");
+    assert_ne!(one[21..86], two[21..86], "the public key");
+}
+
+#[test]
+fn the_longest_message_just_fits() {
+    let subscription = at("https://push.example.net/a");
+    let longest = vec![b'x'; MAX_MESSAGE];
+    let body = encrypt(&subscription, &longest).unwrap();
+    assert_eq!(body.len(), 4096);
+    assert_eq!(open(&body), longest);
+    assert_eq!(encrypt(&subscription, &[longest, vec![b'x']].concat()), Err(Error::TooLong));
+    assert_eq!(open(&encrypt(&subscription, b"").unwrap()), b"");
+}
+
+#[test]
+fn the_example_of_rfc_8292() {
+    let (signed, signature) = TOKEN.rsplit_once('.').unwrap();
+    assert_eq!(unsigned("https://push.example.net", 1_453_523_768, CONTACT), signed);
+    let key = VerifyingKey::from_bytes(&decode(TOKEN_KEY).unwrap()).unwrap();
+    assert_eq!(key.verify(signed.as_bytes(), &Signature::from_bytes(&bytes(signature)).unwrap()), Ok(()));
+}
+
+/// The claims of a header that `key` signed.
+fn claims(header: &str, key: &Key) -> Value {
+    let (token, public) = header.strip_prefix("vapid t=").unwrap().split_once(", k=").unwrap();
+    assert_eq!(public, key.public());
+    let (signed, signature) = token.rsplit_once('.').unwrap();
+    let verifying = VerifyingKey::from_bytes(&decode(public).unwrap()).unwrap();
+    assert_eq!(verifying.verify(signed.as_bytes(), &Signature::from_bytes(&bytes(signature)).unwrap()), Ok(()));
+    let (head, claims) = signed.split_once('.').unwrap();
+    assert_eq!(decode(head).unwrap(), br#"{"typ":"JWT","alg":"ES256"}"#);
+    json::decode(&String::from_utf8(decode(claims).unwrap()).unwrap()).unwrap()
+}
+
+#[test]
+fn a_header_is_for_one_service_and_ends() {
+    let key = Key::generate().unwrap();
+    for (address, origin) in [
+        ("https://Push.example.net/secret/path?q", "https://push.example.net"),
+        ("https://push.example.net:8443/a", "https://push.example.net:8443"),
+        ("http://127.0.0.1:99/a", "http://127.0.0.1:99"),
+    ] {
+        let claims = claims(&key.header(&Url::parse(address).unwrap(), CONTACT, NOW), &key);
+        assert_eq!(claims.get("aud").and_then(Value::as_str), Some(origin));
+        assert_eq!(claims.get("exp").and_then(Value::as_f64), Some((NOW + 12 * 3600) as f64));
+        assert_eq!(claims.get("sub").and_then(Value::as_str), Some(CONTACT));
+    }
+}
+
+#[test]
+fn a_key_is_kept_and_read_back() {
+    let key = Key::generate().unwrap();
+    let kept = Key::from_secret(&key.secret()).unwrap();
+    assert_eq!((kept.public(), kept.secret()), (key.public(), key.secret()));
+    assert_ne!(Key::generate().unwrap().secret(), key.secret());
+    // The RFC's sender key, whose public half the RFC gives too.
+    assert_eq!(Key::from_secret(ONCE).unwrap().public(), encode(&decode(BODY).unwrap()[21..86]));
+    let zero = encode(&[0; 32]);
+    for bad in ["", "?", SALT, zero.as_str(), RECEIVER_PUBLIC] {
+        assert_eq!(Key::from_secret(bad).unwrap_err(), Error::Key, "{bad}");
+    }
+}
+
+#[test]
+fn only_what_a_browser_gives_is_a_subscription() {
+    let good = json_at("https://push.example.net/a");
+    let subscription = Subscription::read(&good).unwrap();
+    assert_eq!(subscription.endpoint(), "https://push.example.net/a");
+    assert_eq!(Subscription::read(&subscription.to_json()), Ok(subscription));
+    let bad = |text: &str| match Subscription::read(text) {
+        Err(Error::Subscription(why)) => why,
+        other => panic!("{text}: {other:?}"),
+    };
+    assert_eq!(bad(""), "it is not JSON");
+    assert_eq!(bad("{}"), "it has no endpoint");
+    assert_eq!(bad(&good.replace("https://", "file://")), "its endpoint is not an address");
+    assert_eq!(bad(&good.replace("p256dh", "other")), "its key does not have 65 bytes");
+    assert_eq!(bad(&good.replace(RECEIVER_PUBLIC, SALT)), "its key does not have 65 bytes");
+    let mut off = decode(RECEIVER_PUBLIC).unwrap();
+    off[64] ^= 1;
+    assert_eq!(bad(&good.replace(RECEIVER_PUBLIC, &encode(&off))), "its key is not a point of P-256");
+    assert_eq!(bad(&good.replace(AUTH, RECEIVER)), "its secret does not have 16 bytes");
+    let long = |length: usize| {
+        let empty = json_at("https://push.example.net/").len();
+        json_at(&format!("https://push.example.net/{}", "a".repeat(length - empty)))
+    };
+    assert!(Subscription::read(&long(MAX_SUBSCRIPTION)).is_ok());
+    assert_eq!(bad(&long(MAX_SUBSCRIPTION + 1)), "it is too long");
+}
+
+#[test]
+fn no_debug_text_holds_a_secret() {
+    let key = Key::from_secret(ONCE).unwrap();
+    let subscription = at("https://push.example.net/a");
+    let sender = Sender::new(key.clone(), CONTACT, &[], Options::default()).unwrap();
+    let text = format!("{key:?} {subscription:?} {sender:?}");
+    assert!(text.contains(&key.public()), "{text}");
+    for secret in [ONCE, AUTH, "push.example.net", &format!("{:?}", bytes::<32>(ONCE)), &format!("{:?}", bytes::<16>(AUTH))] {
+        assert!(!text.contains(secret), "{secret} is in {text}");
+    }
+}
+
+#[test]
+fn a_list_names_whole_hosts() {
+    for bad in [
+        "", "push.example.net", "http://push.example.net", "http://*.localhost", "https://*.net", "https://*", "https://*.",
+        "https://push.example.net/path", "https://push.example.net/?q", "https://push.example.net#f", "https://push.example.net//",
+        "https://a.*.example.net", "https://user@push.example.net", "ftp://push.example.net",
+    ] {
+        assert_eq!(Service::read(bad), Err(Error::Service(bad.into())), "{bad}");
+        assert_eq!(Sender::new(Key::generate().unwrap(), CONTACT, &["https://a.example", bad], Options::default()).unwrap_err(), Error::Service(bad.into()));
+    }
+    let has = |service: &str, address: &str| Service::read(service).unwrap().has(&Url::parse(address).unwrap());
+    for (service, address, listed) in [
+        ("https://push.example.net", "https://push.example.net/a", true),
+        ("https://Push.example.net/", "https://PUSH.example.net:443/a", true),
+        ("https://push.example.net", "https://push.example.net:444/a", false),
+        ("https://push.example.net", "http://push.example.net:443/a", false),
+        ("https://push.example.net", "https://a.push.example.net/a", false),
+        ("https://push.example.net", "https://push.example.net.evil.example/a", false),
+        ("https://push.example.net", "https://evil.example/https://push.example.net", false),
+        ("https://*.example.net", "https://a.b.example.net/a", true),
+        ("https://*.example.net:99", "https://a.example.net:99/a", true),
+        ("https://*.example.net", "https://example.net/a", false),
+        ("https://*.example.net", "https://evilexample.net/a", false),
+        ("http://127.0.0.1:99", "http://127.0.0.1:99/a", true),
+        ("http://127.0.0.1:99", "http://127.0.0.1:98/a", false),
+        ("http://localhost:99", "http://localhost:99/a", true),
+        ("http://[::1]:99", "http://[::1]:99/a", true),
+        ("http://127.0.0.2:99", "http://127.0.0.2:99/a", true),
+        ("http://LOCALHOST:99", "http://localhost:99/a", true),
+    ] {
+        assert_eq!(has(service, address), listed, "{service} {address}");
+    }
+}
+
+#[test]
+fn a_push_service_can_reach_somebody() {
+    for (contact, good) in [
+        (CONTACT, true),
+        ("https://example.com/contact", true),
+        ("push@example.com", false),
+        ("mailto:", false),
+        ("mailto:@example.com", false),
+        ("mailto:push@", false),
+        ("mailto:pu sh@example.com", false),
+        ("mailto:push@example.com\n", false),
+        ("http://example.com", false),
+        ("https://", false),
+    ] {
+        assert_eq!(is_contact(contact), good, "{contact}");
+        assert_eq!(Sender::new(Key::generate().unwrap(), contact, &[], Options::default()).err(), (!good).then_some(Error::Contact));
+    }
+}
+
+/// A push service on this machine that gives one answer. Its address, and the request it got.
+fn service(answer: &'static str) -> (String, JoinHandle<(String, Vec<u8>)>) {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", socket.local_addr().unwrap());
+    let served = std::thread::spawn(move || {
+        let (mut stream, _) = socket.accept().unwrap();
+        let mut got = Vec::new();
+        let mut part = [0; 1024];
+        loop {
+            let n = stream.read(&mut part).unwrap();
+            got.extend(&part[..n]);
+            let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+            let head = String::from_utf8(got[..end].to_vec()).unwrap();
+            let length: usize = field(&head, "content-length").unwrap().parse().unwrap();
+            if got.len() == end + 4 + length {
+                stream.write_all(answer.as_bytes()).unwrap();
+                return (head, got.split_off(end + 4));
+            }
+        }
+    });
+    (origin, served)
+}
+
+fn field<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().filter_map(|line| line.split_once(": ")).find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, value)| value)
+}
+
+fn sender(key: &Key, service: &str) -> Sender {
+    Sender::new(key.clone(), CONTACT, &[service], Options::default()).unwrap()
+}
+
+#[test]
+fn a_request_holds_what_a_push_service_reads() {
+    let key = Key::generate().unwrap();
+    let ask = |message: &Message| {
+        let (origin, served) = service("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+        let sent = sender(&key, &origin).send(&at(&format!("{origin}/push/abc?d")), message, NOW);
+        assert_eq!(sent, Ok(Outcome::Sent));
+        (origin, served.join().unwrap())
+    };
+    let (origin, (head, body)) = ask(&Message { text: TEXT, keep: 90, urgency: Urgency::High, topic: Some("news_1-a") });
+    assert!(head.starts_with("POST /push/abc?d HTTP/1.1\r\n"), "{head}");
+    assert_eq!(field(&head, "TTL"), Some("90"));
+    assert_eq!(field(&head, "Urgency"), Some("high"));
+    assert_eq!(field(&head, "Topic"), Some("news_1-a"));
+    assert_eq!(field(&head, "Content-Encoding"), Some("aes128gcm"));
+    assert_eq!(claims(field(&head, "Authorization").unwrap(), &key).get("aud").and_then(Value::as_str), Some(origin.as_str()));
+    assert_eq!(open(&body), TEXT.as_bytes());
+    for (urgency, name) in [(Urgency::VeryLow, "very-low"), (Urgency::Low, "low"), (Urgency::default(), "normal")] {
+        let (_, (head, _)) = ask(&Message { urgency, ..Message::default() });
+        assert_eq!((field(&head, "Urgency"), field(&head, "TTL"), field(&head, "Topic")), (Some(name), Some("0"), None));
+    }
+}
+
+#[test]
+fn each_answer_is_one_outcome() {
+    for (answer, outcome) in [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", Outcome::Sent),
+        ("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n", Outcome::Sent),
+        ("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", Outcome::Gone),
+        ("HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n", Outcome::Gone),
+        ("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\n\r\n", Outcome::Busy { retry_after: Some(30) }),
+        // `NOW` is 08:00:00 on this day.
+        ("HTTP/1.1 429 Too Many Requests\r\nRetry-After: Fri, 15 Jan 2027 08:01:30 GMT\r\nContent-Length: 0\r\n\r\n", Outcome::Busy { retry_after: Some(90) }),
+        ("HTTP/1.1 429 Too Many Requests\r\nRetry-After: Wed, 23 Dec 2026 10:00:00 GMT\r\nContent-Length: 0\r\n\r\n", Outcome::Busy { retry_after: Some(0) }),
+        ("HTTP/1.1 429 Too Many Requests\r\nRetry-After: Thu, 31 Dec 9998 10:00:00 GMT\r\nContent-Length: 0\r\n\r\n", Outcome::Busy { retry_after: Some(u32::MAX) }),
+        ("HTTP/1.1 429 Too Many Requests\r\nRetry-After: soon\r\nContent-Length: 0\r\n\r\n", Outcome::Busy { retry_after: None }),
+        ("HTTP/1.1 500 No\r\nContent-Length: 0\r\n\r\n", Outcome::Busy { retry_after: None }),
+        ("HTTP/1.1 503 No\r\nContent-Length: 0\r\n\r\n", Outcome::Busy { retry_after: None }),
+        ("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", Outcome::Refused(403)),
+        ("HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n", Outcome::Refused(413)),
+        // Not followed: the listed service must not send the message elsewhere.
+        ("HTTP/1.1 307 Elsewhere\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n", Outcome::Refused(307)),
+    ] {
+        let (origin, served) = service(answer);
+        let sent = sender(&Key::generate().unwrap(), &origin).send(&at(&format!("{origin}/a")), &Message::default(), NOW);
+        assert_eq!(sent, Ok(outcome), "{answer}");
+        served.join().unwrap();
+    }
+}
+
+#[test]
+fn nothing_is_sent_to_an_address_that_is_not_listed() {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", socket.local_addr().unwrap());
+    let subscription = at(&format!("{origin}/a"));
+    let other = sender(&Key::generate().unwrap(), "https://push.example.net");
+    assert_eq!(other.allows(&subscription), Err(Error::NotListed));
+    assert_eq!(other.send(&subscription, &Message::default(), NOW), Err(Error::NotListed));
+    let listed = sender(&Key::generate().unwrap(), &origin);
+    assert_eq!(listed.allows(&subscription), Ok(()));
+    let long = "x".repeat(33);
+    for topic in ["", "a b", "a/b", "a\r\nb", long.as_str()] {
+        assert_eq!(listed.send(&subscription, &Message { topic: Some(topic), ..Message::default() }, NOW), Err(Error::Topic), "{topic:?}");
+    }
+    let text = "x".repeat(MAX_MESSAGE + 1);
+    assert_eq!(listed.send(&subscription, &Message { text: &text, ..Message::default() }, NOW), Err(Error::TooLong));
+    assert_eq!(socket.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "nobody was called");
+}
+
+#[test]
+fn a_notice_holds_what_was_given() {
+    let notice = Notice { title: "Say \"hi\"", body: Some("Now"), tag: Some("t"), icon: Some("/i.png"), url: Some("/news") };
+    assert_eq!(notice.to_json(), r#"{"title":"Say \"hi\"","body":"Now","tag":"t","icon":"/i.png","url":"/news"}"#);
+    assert_eq!(Notice { title: "Hi", ..Notice::default() }.to_json(), r#"{"title":"Hi"}"#);
+}
+
+#[test]
+fn no_part_of_the_code_can_panic_by_construction() {
+    // A program built with Rattle aborts on a panic, so reading what a browser sent must not have a way to one.
+    for (file, source) in [
+        ("encrypt.rt", include_str!("encrypt.rt")),
+        ("lib.rt", include_str!("lib.rt")),
+        ("notice.rt", include_str!("notice.rt")),
+        ("sender.rt", include_str!("sender.rt")),
+        ("service.rt", include_str!("service.rt")),
+        ("subscription.rt", include_str!("subscription.rt")),
+        ("vapid.rt", include_str!("vapid.rt")),
+    ] {
+        let found = no_panic::sites(source);
+        assert!(found.is_empty(), "{file} can panic here: {found:?}");
+    }
+}

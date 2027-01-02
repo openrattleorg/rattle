@@ -43,10 +43,25 @@ impl<'a> Reader<'a> {
         bytes: &'a [u8],
         read: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        let before = self.items_left;
+        let result = self.within_counted(bytes, read);
+        if result.is_err() {
+            self.items_left = before;
+        }
+        result
+    }
+
+    /// Read a complete subslice and charge the entries visited even when it fails.
+    pub(crate) fn within_counted<T>(
+        &mut self,
+        bytes: &'a [u8],
+        read: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let mut nested = Self::new(bytes, self.items_left);
-        let value = read(&mut nested)?;
-        nested.finish()?;
+        let result = read(&mut nested);
         self.items_left = nested.items_left;
+        let value = result?;
+        nested.finish()?;
         Ok(value)
     }
 

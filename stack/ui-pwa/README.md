@@ -45,6 +45,8 @@ Set `app.schemes = vec!["web+notes".into()]`, or `--scheme web+notes` on the com
 | Gives a navigation it cannot fetch the shell page | A link opened offline still shows the app |
 | Is named by a digest of every file's name and bytes, each with its length | Any change, and only a change, makes a new version |
 | Deletes only older `ui-pwa2-` caches for its own scope when it takes over | Other apps' caches (including legacy `ui-pwa-` ones) are left alone, and legacy activators cannot delete this worker's cache |
+| Shows every push message as a notification, whatever is in it | A browser ends the subscription of a site that stays silent |
+| Opens the address in the message at a click, or brings it to the front, if it is on the app's own origin, and the app's first page if not | A message cannot name another site. Where that page itself leads, such as by a redirect, is the app's matter |
 | Waits until `apply()` is called, then the page reloads once | An update never interrupts what the user is doing |
 
 `write` makes `manifest.webmanifest` itself, so it need not be among the files. If it is, the one that is written counts, not one that lies there already.
@@ -52,6 +54,8 @@ Set `app.schemes = vec!["web+notes".into()]`, or `--scheme web+notes` on the com
 A kept page is shown until the update is applied, also at `/` and with any query. So don't list a page that your server makes anew for each visit.
 
 A path that is empty, absolute, climbs with `..`, or needs escaping in a URL is refused, and nothing is written. Each file is written beside its place and then moved there, so a host never serves half a worker.
+
+The page subscribes with [`ui_web::push`](../ui-web/README.md#push-messages) and the server sends with [`web-push`](../web-push/README.md), whose `Notice` is what the worker reads.
 
 ## Run the tests
 

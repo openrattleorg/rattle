@@ -1,0 +1,152 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Push messages, which reach the person when the site is not open: subscribe this browser to them (`subscribe`), end
+//! that (`unsubscribe`) and look what holds now (`current`), over `script`. Issue #1461.
+//!
+//! Owns: the snippets that talk to the browser, and reading their answers.
+//! Never absorbs: showing a message, which the service worker of `ui-pwa` does; sending one, which is `web_push` on the
+//! server; or the channel rules, which stay `script`'s.
+//!
+//! The properties it keeps, tested in `tests/push.rt`: the person is asked by
+//! `subscribe` and by nothing else, no is an answer like any other, and the server's key is written as JSON, so none
+//! adds code to a snippet. Two calls that change the subscription run one after
+//! the other, so an `unsubscribe` also ends what a `subscribe` before it is
+//! still asking for.
+
+use crate::js::Answer;
+use crate::script::{ScriptError, run};
+use json::{Value, encode};
+
+/// What came back on the channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Update {
+    /// This browser gets the messages. The text is its address and keys as JSON: send it to the app's server, for
+    /// `web_push::Subscription::read`. Who has it can only send with the server's key, but do not show it around.
+    Subscribed(String),
+    /// This browser gets none. After `unsubscribe`, the address that is over, so that the server can delete it.
+    Unsubscribed(Option<String>),
+    /// The person said no, now or before, or took their yes back. Browsers do not ask them again.
+    Denied,
+    /// The person closed the question without an answer.
+    Dismissed,
+    /// The page has no service worker, which has to show the messages: see `ui-pwa`.
+    NoWorker,
+    /// This browser has no push messages, or the page is not on https.
+    Unsupported,
+    /// It could not be done, with the browser's reason: no connection to its push service, or a key that is none.
+    Failed(String),
+}
+
+impl Update {
+    /// Reads the detail of a custom event on the channel. `None` when it is not one that these snippets send.
+    pub fn read(detail: &str) -> Option<Update> {
+        let value = match Answer::read(detail)? {
+            Answer::Message(_) => return None,
+            Answer::Done(value) => value,
+            Answer::Failed(why) => return Some(Update::Failed(why)),
+        };
+        if let Some(text) = value.get("subscribed") {
+            return Some(Update::Subscribed(text.as_str()?.to_owned()));
+        }
+        if let Some(address) = value.get("unsubscribed") {
+            return Some(Update::Unsubscribed(Some(address.as_str()?.to_owned())));
+        }
+        match value.as_str()? {
+            "none" => Some(Update::Unsubscribed(None)),
+            "denied" => Some(Update::Denied),
+            "dismissed" => Some(Update::Dismissed),
+            "no worker" => Some(Update::NoWorker),
+            "unsupported" => Some(Update::Unsupported),
+            _ => None,
+        }
+    }
+}
+
+/// How each snippet starts: `found` is the page's service worker.
+const FIND: &str = "const kind = globalThis.Notification;
+if (!kind || !globalThis.PushManager || !navigator.serviceWorker) return \"unsupported\";
+const found = await navigator.serviceWorker.getRegistration();
+if (!found) return \"no worker\";
+";
+
+/// What stands before the code of a snippet that changes or reads the subscription, with `LEAVE` behind it: the page's
+/// snippets of this kind take turns, whatever channel they answer on.
+const ENTER: &str = "const turns = globalThis[Symbol.for(\"ui-web.push\")] ??= {last: null};
+const before = turns.last;
+let done;
+turns.last = new Promise(next => { done = next; });
+try {
+await before;
+";
+
+/// The end of what `ENTER` begins, also after an answer or an error.
+const LEAVE: &str = "\n} finally { done(); }";
+
+/// The snippet `subscribe` sends.
+pub(crate) fn subscribe_snippet(server_key: &str) -> String {
+    format!("const text = {};\n{ENTER}{FIND}{SUBSCRIBE}{LEAVE}", encode(&Value::String(server_key.to_owned())))
+}
+
+/// The snippet `unsubscribe` sends.
+pub(crate) fn unsubscribe_snippet() -> String {
+    format!("{ENTER}{FIND}{UNSUBSCRIBE}{LEAVE}")
+}
+
+// A subscription belongs to one server key. One with an older key is ended,
+// since the browser would refuse the new one.
+const SUBSCRIBE: &str = r#"const answer = await kind.requestPermission();
+if (answer !== "granted") return answer === "denied" ? "denied" : "dismissed";
+const worker = found.installing ?? found.waiting;
+while (!found.active) {
+    if (worker?.state !== "installing" && worker?.state !== "installed") throw new Error("the service worker did not start");
+    await new Promise(next => worker.addEventListener("statechange", next, {once: true}));
+}
+const key = Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+let held = await found.pushManager.getSubscription();
+const own = new Uint8Array(held?.options.applicationServerKey ?? []);
+if (held && key.join() !== own.join()) {
+    await held.unsubscribe();
+    held = null;
+}
+held ??= await found.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: key});
+return {subscribed: JSON.stringify(held)};"#;
+
+/// What follows `FIND` in the snippet that `unsubscribe` sends.
+const UNSUBSCRIBE: &str = r#"const held = await found.pushManager.getSubscription();
+if (!held) return "none";
+await held.unsubscribe();
+return {unsubscribed: held.endpoint};"#;
+
+/// What follows `FIND` in the snippet that `current` sends.
+const CURRENT: &str = r#"if (kind.permission === "denied") return "denied";
+const held = await found.pushManager.getSubscription();
+return held ? {subscribed: JSON.stringify(held)} : "none";"#;
+
+/// Subscribes this browser to messages from the server that has `server_key`, the text of `web_push::Key::public`. The
+/// browser asks the person if they never answered, so call it from a click on something that says what they will
+/// get. The `Update` comes back on `channel`.
+pub fn subscribe(channel: &str, server_key: &str) -> Result<(), ScriptError> {
+    run(channel, &subscribe_snippet(server_key))
+}
+
+/// Ends the subscription, which answers `Unsubscribed`. If a `subscribe` is not done yet, this waits for it, so it also
+/// waits while the person is being asked. The permission stays, so the person is not asked again when
+/// they subscribe later.
+pub fn unsubscribe(channel: &str) -> Result<(), ScriptError> {
+    run(channel, &unsubscribe_snippet())
+}
+
+/// The snippet `current` sends. It takes its turn too, or it could say that nothing holds while the person is asked.
+pub(crate) fn current_snippet() -> String {
+    format!("{ENTER}{FIND}{CURRENT}{LEAVE}")
+}
+
+/// Tells what holds now, and asks nobody: `Subscribed`, `Unsubscribed(None)`, or `Denied` once the person took the
+/// permission back. If a `subscribe` or an `unsubscribe` is not done yet, this waits for it. Call it in the first event of each visit (in `ui_start` it is `ScriptError::NoPage`), and send what
+/// is `Subscribed` to the server again: a browser may change the address by itself.
+pub fn current(channel: &str) -> Result<(), ScriptError> {
+    run(channel, &current_snippet())
+}

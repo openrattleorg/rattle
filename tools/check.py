@@ -6,7 +6,7 @@
     python3 tools/check.py            # everything your change needs
     python3 tools/check.py --quick    # only the repo checks, a few minutes
     python3 tools/check.py --shell-syntax   # only parse tracked shell scripts, offline
-    python3 tools/check.py --before-ci   # only what CI does not run for your pull request, and the repo checks
+    python3 tools/check.py --before-ci   # only the quick checks, and what CI does not run for your pull request
     python3 tools/check.py --list     # name the steps, run nothing
     python3 tools/check.py --merge-of COMMIT   # HEAD is COMMIT merged with main: name COMMIT in the result
 
@@ -18,7 +18,8 @@ When everything passed it prints one ticked line. Put it in the pull request's
 description: without it CI starts no long job and nothing merges (pr_box.py).
 
 --before-ci leaves out each step that a job behind `ci-ok` runs on the pull
-request (test_check.py compares the two), and its line says so. A failure in
+request (test_check.py compares the two), and its line says so. The quick checks
+of the whole tree stay in, though CI has them too: they take seconds. A failure in
 one of those then shows on the pull request and not here.
 
 A step that cannot run on this machine (no Chrome, no bash on Windows) is
@@ -129,11 +130,11 @@ def repo_steps(base, upstream, files):
     tree = [Step(c.name, tree_checks.command(c, base, upstream), missing=tree_checks.missing(c, upstream))
             for c in tree_checks.CHECKS if not c.warns]
     steps = tree + [
-        Step("unit tests of the repo checks", script("repo_tests.py", "run", *scope["repo_tests"].split())),
+        Step("unit tests of the repo checks", script("repo_tests.py", "run", *scope["repo_tests"].split()), job="repo"),
         Step("no key or token in a commit", script("no_secrets.py", base, "HEAD")),
     ]
     if scope["repo_controls"] != repo_tests.NONE:
-        steps.append(Step("planted CI bugs are caught", script("ci_controls.py", *scope["repo_controls"].split())))
+        steps.append(Step("planted CI bugs are caught", script("ci_controls.py", *scope["repo_controls"].split()), job="repo"))
     return steps
 
 

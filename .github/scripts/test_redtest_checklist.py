@@ -27,7 +27,7 @@ class Classify(unittest.TestCase):
         self.assertEqual(r.classify("antt/crates/antt-lsp/src/position.rs"), "production")
 
     def test_a_patched_vendored_file_is_ours(self):
-        with mock.patch.object(r, "PATCHED", ["antt/third_party/x/*.antt"]):
+        with mock.patch.object(r, "PATCHED", r.plain_and_patterns(["antt/third_party/x/*.antt"])):
             self.assertEqual(r.classify("antt/third_party/x/a.antt"), "production")
             self.assertEqual(r.module_of("antt/third_party/x/a.antt"), "patched-vendored")
             self.assertEqual(r.classify("antt/third_party/x/a.rs"), "vendored")

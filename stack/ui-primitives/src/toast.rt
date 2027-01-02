@@ -4,7 +4,7 @@
 //! unless it has none, has a close button, and Escape closes the newest.
 
 use crate::part::Part;
-use crate::Key;
+use crate::key::Key;
 use ui::element::{BuildError, Element};
 
 /// How urgent a toast is, which decides how it is announced.

@@ -7,7 +7,8 @@
 //! behind.
 
 use crate::part::{bool_text, open_text, Part};
-use crate::{Key, Reply, Target};
+use crate::key::Key;
+use crate::reply::{Reply, Target};
 use ui::element::{BuildError, Element};
 
 /// A link: its text and where it leads.

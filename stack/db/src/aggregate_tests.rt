@@ -388,3 +388,80 @@ fn check_grouped_accepts_grouping_columns_and_rejects_others() {
     let plus = Expr::Binary(Op::Add, Box::new(sum), Box::new(Expr::Column("b".into())));
     assert!(aggregate::check_grouped(&plus, &group).is_err());
 }
+
+#[test]
+fn has_agg_finds_aggregates_at_any_depth() {
+    let col = || Expr::Column("x".into());
+    for agg in [Agg::Sum, Agg::Avg, Agg::Min, Agg::Max] {
+        assert!(aggregate::has_agg(&Expr::Agg(agg, Box::new(col()))), "{agg:?}");
+    }
+    assert!(aggregate::has_agg(&Expr::Count(None)));
+    assert!(aggregate::has_agg(&Expr::Count(Some(Box::new(col())))));
+
+    for plain in [Expr::Value(int(1)), Expr::Value(Value::Null), Expr::Param(0), col()] {
+        assert!(!aggregate::has_agg(&plain), "{plain:?}");
+    }
+
+    assert!(aggregate::has_agg(&Expr::Not(Box::new(Expr::Count(None)))));
+    assert!(!aggregate::has_agg(&Expr::Not(Box::new(col()))));
+    assert!(aggregate::has_agg(&Expr::Neg(Box::new(Expr::Agg(Agg::Sum, Box::new(col()))))));
+    assert!(!aggregate::has_agg(&Expr::Neg(Box::new(Expr::Value(int(1))))));
+    assert!(aggregate::has_agg(&Expr::IsNull(Box::new(Expr::Agg(Agg::Max, Box::new(col()))), true)));
+    assert!(!aggregate::has_agg(&Expr::IsNull(Box::new(col()), false)));
+
+    let rhs = Expr::Binary(Op::Add, Box::new(Expr::Value(int(1))), Box::new(Expr::Count(None)));
+    let lhs = Expr::Binary(Op::Add, Box::new(Expr::Count(None)), Box::new(Expr::Value(int(1))));
+    let neither = Expr::Binary(Op::Add, Box::new(col()), Box::new(Expr::Value(int(1))));
+    assert!(aggregate::has_agg(&rhs));
+    assert!(aggregate::has_agg(&lhs));
+    assert!(!aggregate::has_agg(&neither));
+}
+
+#[test]
+fn check_grouped_handles_group_expressions_counts_and_unary_wrappers() {
+    let a_plus_one = Expr::Binary(Op::Add, Box::new(Expr::Column("a".into())), Box::new(Expr::Value(int(1))));
+    let a_plus_two = Expr::Binary(Op::Add, Box::new(Expr::Column("a".into())), Box::new(Expr::Value(int(2))));
+    let expr_group = vec![a_plus_one.clone()];
+    assert_eq!(aggregate::check_grouped(&a_plus_one, &expr_group), Ok(()));
+    assert_eq!(
+        aggregate::check_grouped(&a_plus_two, &expr_group).unwrap_err(),
+        "column a must be in GROUP BY or inside an aggregate"
+    );
+    assert_eq!(
+        aggregate::check_grouped(&Expr::Column("a".into()), &expr_group).unwrap_err(),
+        "column a must be in GROUP BY or inside an aggregate"
+    );
+    assert_eq!(
+        aggregate::check_grouped(&Expr::Neg(Box::new(a_plus_one)), &expr_group).unwrap_err(),
+        "column a must be in GROUP BY or inside an aggregate"
+    );
+
+    for ok_without_group in [
+        Expr::Count(None),
+        Expr::Count(Some(Box::new(Expr::Column("b".into())))),
+        Expr::Value(int(1)),
+        Expr::Param(0),
+    ] {
+        assert_eq!(aggregate::check_grouped(&ok_without_group, &[]), Ok(()), "{ok_without_group:?}");
+    }
+
+    let col_group = vec![Expr::Column("a".into())];
+    for wrapped_ok in [
+        Expr::Not(Box::new(Expr::Column("a".into()))),
+        Expr::Neg(Box::new(Expr::Column("a".into()))),
+        Expr::IsNull(Box::new(Expr::Column("a".into())), false),
+    ] {
+        assert_eq!(aggregate::check_grouped(&wrapped_ok, &col_group), Ok(()), "{wrapped_ok:?}");
+    }
+    for wrapped_err in [
+        Expr::Not(Box::new(Expr::Column("b".into()))),
+        Expr::Neg(Box::new(Expr::Column("b".into()))),
+        Expr::IsNull(Box::new(Expr::Column("b".into())), true),
+    ] {
+        assert_eq!(
+            aggregate::check_grouped(&wrapped_err, &col_group).unwrap_err(),
+            "column b must be in GROUP BY or inside an aggregate",
+            "{wrapped_err:?}"
+        );
+    }
+}

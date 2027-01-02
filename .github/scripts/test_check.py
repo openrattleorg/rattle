@@ -118,17 +118,17 @@ class SameAsCi(unittest.TestCase):
         # what no required job runs is not left out. Both are read from the two lists themselves.
         jobs_named = set()
         for files in self.CHANGES:
-            ci, repo = Ci(files), len(C.steps_for(files, "BASE", "UP", quick=True))
+            ci, tree = Ci(files), len(C.before_ci(C.steps_for(files, "BASE", "UP", quick=True))[0])
             here, left = C.before_ci(C.steps_for(files, "BASE", "UP"))
             for step in left:
                 self.assertIn((step.cwd, plain(step.cmd)), ci.commands(step.job), f"{files}: {step.name}")
                 self.assertIn(step.job, ci.required)
                 self.assertNotIn("continue-on-error", ci.jobs[step.job])
                 jobs_named.add(step.job)
-            for step in here[repo:]:
-                for job in ("antt", "stack", "stack-rattle"):
+            for step in here[tree:]:
+                for job in ("repo", "antt", "stack", "stack-rattle"):
                     self.assertNotIn((step.cwd, plain(step.cmd)), ci.commands(job), f"{files}: {step.name}")
-        self.assertEqual(jobs_named, {"antt", "stack", "stack-rattle"})
+        self.assertEqual(jobs_named, {"repo", "antt", "stack", "stack-rattle"})
 
     def test_every_folder_of_python_tests_in_stack_has_a_step(self):
         folders = {p.parent.relative_to(ROOT).as_posix() for p in (ROOT / "stack").glob("*/tests/test_*.py")}
@@ -350,14 +350,16 @@ class Report(unittest.TestCase):
         code, said = self.run_main(0, "--before-ci", files="stack/ui-web/src/lib.rs")
         self.assertEqual((code, pr_box.named(said)), (0, ["0123456789ab"]))
         self.assertIn("`tools/check.py --before-ci` passed at", said)
-        self.assertEqual(self.ran, [s.name for s in C.repo_steps("BASE", "UP", ["stack/ui-web/src/lib.rs"]) if not s.missing])
-        self.assertRegex(said, "left to the pull request's CI: stack crate tests, .*cargo rattle")
+        self.assertEqual(self.ran, [c.name for c in C.tree_checks.CHECKS if not c.warns and not C.tree_checks.missing(c, "UP")]
+                         + ["no key or token in a commit"])
+        self.assertRegex(said, "left to the pull request's CI: unit tests of the repo checks, .*stack crate tests, .*cargo rattle")
 
     def test_before_ci_runs_what_no_job_of_ci_runs(self):
         with mock.patch.object(C.shutil, "which", lambda name: name), mock.patch.object(C.tree_checks, "missing", lambda *_: None):
             self.run_main(0, "--before-ci", files="antt/lib/x.antt\n.github/scripts/plan.py")
         self.assertIn("format of antt", self.ran)
-        self.assertIn("planted CI bugs are caught", self.ran)
+        self.assertIn("no key or token in a commit", self.ran)
+        self.assertNotIn("planted CI bugs are caught", self.ran)
         self.assertNotIn("release build", self.ran)
 
     def test_a_branch_that_conflicts_with_main_gets_no_line(self):

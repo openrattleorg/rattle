@@ -4,7 +4,8 @@
 //! the trigger's name. It holds text only, never controls.
 
 use crate::part::{open_text, Part};
-use crate::{Key, Reply};
+use crate::key::Key;
+use crate::reply::Reply;
 use ui::element::{BuildError, Element};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

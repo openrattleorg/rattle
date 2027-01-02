@@ -1,0 +1,48 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The push services that the app lists, and whether an address is at one of them.
+
+use crate::Error;
+use client::url::Url;
+
+/// One entry of the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Service {
+    /// The host in small letters; with `below`, what follows `*.`.
+    host: String,
+    port: u16,
+    secure: bool,
+    below: bool,
+}
+
+impl Service {
+    /// Reads `https://push.example.net` or `https://*.push.example.net`, each with a port if it is not 443, or
+    /// `http://` with an address of this machine.
+    pub(crate) fn read(text: &str) -> Result<Service, Error> {
+        let bad = || Error::Service(text.to_owned());
+        let (plain, below) = match text.strip_prefix("https://*.") {
+            Some(rest) => (format!("https://{rest}"), true),
+            None => (text.to_owned(), false),
+        };
+        let url = Url::parse(&plain).map_err(|_| bad())?;
+        // No path, no query and no fragment: they would look like a limit, and are none.
+        let whole = plain.strip_suffix('/').unwrap_or(&plain).matches(['/', '?', '#']).count() == 2;
+        if !whole || !url.is_private() || (below && !url.host.contains('.')) {
+            return Err(bad());
+        }
+        Ok(Service { host: url.host.to_ascii_lowercase(), port: url.port, secure: url.secure, below })
+    }
+
+    /// Whether the URL belongs to this service.
+    pub(crate) fn has(&self, url: &Url) -> bool {
+        let host = url.host.to_ascii_lowercase();
+        let named = match self.below {
+            true => host.strip_suffix(&self.host).is_some_and(|rest| rest.ends_with('.')),
+            false => host == self.host,
+        };
+        named && url.port == self.port && url.secure == self.secure
+    }
+}

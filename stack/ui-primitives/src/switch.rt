@@ -2,7 +2,7 @@
 //! disabled; it is announced as a switch, on or off.
 
 use crate::part::{bool_text, Part};
-use crate::Key;
+use crate::key::Key;
 use ui::element::{BuildError, Element};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

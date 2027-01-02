@@ -6,7 +6,7 @@
 //! `ui::a11y::focus_order`, so the trap follows whatever the body holds.
 
 use crate::part::{open_text, Part};
-use crate::Key;
+use crate::key::Key;
 use ui::a11y::{focus_order, next_focus};
 use ui::diff::Path;
 use ui::element::{BuildError, Element};

@@ -14,6 +14,7 @@
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -90,18 +91,25 @@ def check(root, files):
     rules = [(re.compile(re.escape(entry["name"]), re.IGNORECASE), set(entry["kept_only_in"]))
              for entry in retired]
     matches = [[] for _ in rules]
-    # One search of each file for any of the names, and the search for each name only in a file that has one: the
-    # tree has tens of thousands of files, and nearly all of them have none.
-    any_name = re.compile("|".join(re.escape(entry["name"]) for entry in retired), re.IGNORECASE)
+    # The search for each name runs only in a file that has one of them: the tree has tens of thousands of files, and
+    # nearly all of them have none. Whether a file has one is asked of its bytes, all in small letters; the same
+    # question as one pattern took most of the time of this check.
+    names = [entry["name"].lower().encode("utf-8") for entry in retired]
     for path in files:
         if path == "NAMING.yaml" or all(path in kept for _, kept in rules):
             continue
         try:
-            body = (root / path).read_text(encoding="utf-8")
-        except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
-            body = ""
-        if not (any_name.search(path) or any_name.search(body)):
+            with open(os.path.join(root, path), "rb") as file:
+                raw = file.read()
+        except (FileNotFoundError, IsADirectoryError):
+            raw = b""
+        small = path.lower().encode("utf-8") + b"\n" + raw.lower()
+        if not any(name in small for name in names):
             continue
+        try:
+            body = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            body = ""
         for (pattern, kept), found in zip(rules, matches):
             if path not in kept and (pattern.search(path) or pattern.search(body)):
                 found.append(path)

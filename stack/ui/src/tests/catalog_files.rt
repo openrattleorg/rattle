@@ -1,0 +1,153 @@
+#![dialect(Rust)]
+
+use crate::i18n::Catalog;
+use crate::i18n::plural::{Plural, forms};
+
+const ENGLISH: &str = "\u{feff}# What the shop says.
+title = Welcome
+  sum = 1 + 1 = 2
+
+path=C:\\\\new\\nline two
+empty =
+files.one = {number} file
+files.other = {number} files
+";
+
+#[test]
+fn a_file_without_a_message_adds_its_language() {
+    for file in ["", "# Nothing yet.\n"] {
+        let mut catalog = Catalog::new("en").with("en", "title", "Welcome");
+        assert_eq!(catalog.load("de", file), Ok(()));
+        let missing: Vec<(String, String)> = catalog.missing().into_iter().map(|it| (it.locale, it.key)).collect();
+        assert_eq!(missing, [("de".to_string(), "title".to_string())], "{file:?}");
+        assert!(catalog.load("fr", "no sign").is_err());
+        assert_eq!(catalog.missing().len(), 1, "a file with a bad line adds no language");
+    }
+}
+
+#[test]
+fn a_language_is_read_from_its_file() {
+    let mut catalog = Catalog::new("en").with("en", "title", "Old").with("en", "kept", "Kept");
+    assert_eq!(catalog.load("EN", ENGLISH), Ok(()));
+    assert_eq!(catalog.load("de", "title = Willkommen\r\n\r\nsum = Zwei  \r\n"), Ok(()));
+    for (key, message) in [
+        ("title", "Welcome"),
+        ("sum", "1 + 1 = 2"),
+        ("path", "C:\\new\nline two"),
+        ("empty", ""),
+        ("kept", "Kept"),
+    ] {
+        assert_eq!(catalog.translate("en", key), Some(message), "{key}");
+    }
+    assert_eq!(catalog.format_plural("en", "files", 2, &[]), "2 files");
+    assert_eq!(catalog.text("de", "title"), "Willkommen");
+    assert_eq!(catalog.text("de", "sum"), "Zwei");
+}
+
+#[test]
+fn a_bad_line_is_named_and_none_of_its_file_is_added() {
+    let mut catalog = Catalog::new("en");
+    for (file, error) in [
+        ("a = 1\n\n# x\njust words", "line 4: no `=` after the key"),
+        ("a = 1\n = 2", "line 2: no key before the `=`"),
+        ("a = 1\na = 2", "line 2: this key is in the file twice"),
+        ("a = 1\nb = \\t", "line 2: a `\\` that is not `\\n` or `\\\\`"),
+        ("a = 1\nb = end\\", "line 2: a `\\` that is not `\\n` or `\\\\`"),
+    ] {
+        assert_eq!(catalog.load("en", file).unwrap_err().to_string(), error, "{file:?}");
+        assert_eq!(catalog, Catalog::new("en"), "{file:?}");
+    }
+}
+
+fn missing(catalog: &Catalog) -> Vec<String> {
+    catalog.missing().iter().map(|missing| missing.to_string()).collect()
+}
+
+#[test]
+fn every_key_that_a_language_lacks_is_named() {
+    let catalog = Catalog::new("en")
+        .with("en", "title", "Welcome")
+        .with("en", "save", "Save")
+        .with("de", "title", "Willkommen")
+        .with("de", "sav", "Sichern")
+        .with("pl", "title", "")
+        .with("pl", "save", "Zapisz");
+    assert_eq!(missing(&catalog), ["de has no save", "en has no sav", "pl has no sav"]);
+    let whole = Catalog::new("en").with("en", "a", "a").with("de", "a", "a");
+    assert_eq!(missing(&whole), Vec::<String>::new());
+    let empty = Catalog::new("en").with("de", "a", "a");
+    assert_eq!(missing(&empty), ["en has no a"], "the fallback locale has no file yet");
+}
+
+#[test]
+fn a_regional_locale_may_leave_a_key_to_its_language() {
+    let catalog = Catalog::new("en-US")
+        .with("en-US", "color", "color")
+        .with("en-US", "title", "Welcome")
+        .with("en-GB", "color", "colour")
+        .with("fr", "color", "couleur")
+        .with("fr-CA", "title", "Bienvenue")
+        .with("pt-BR", "title", "Bem-vindo");
+    assert_eq!(missing(&catalog), ["fr has no title", "pt-br has no color"]);
+    let catalog = catalog.with("fr", "title", "Bienvenue").with("pt-BR", "color", "cor").with("en-GB", "queue", "Queue");
+    assert_eq!(missing(&catalog), ["en-us has no queue", "fr has no queue", "pt-br has no queue"]);
+    // Both kinds of English lack it: it is for the fallback locale to have.
+    let french = Catalog::new("en-US").with("en-US", "a", "a").with("en-GB", "a", "a").with("fr", "a", "a").with("fr", "b", "b");
+    assert_eq!(missing(&french), ["en-us has no b"]);
+    // The language has a file, so it and not the fallback's region is asked.
+    let english = Catalog::new("en-US").with("en", "a", "a").with("de", "b", "b");
+    assert_eq!(missing(&english), ["de has no a", "en has no b"]);
+}
+
+#[test]
+fn each_language_needs_its_own_plural_forms() {
+    let catalog = Catalog::new("en")
+        .with("en", "files.one", "file")
+        .with("en", "files.other", "files")
+        .with("en", "step.one", "Pay")
+        .with("pl", "files.one", "plik")
+        .with("pl", "files.few", "pliki")
+        .with("pl", "files.many", "plików")
+        .with("pl", "step.one", "Płać")
+        .with("ja", "files.other", "ファイル")
+        .with("ja", "step.one", "支払う");
+    assert_eq!(missing(&catalog), Vec::<String>::new());
+
+    let gaps = catalog
+        .with("ru", "files.one", "файл")
+        .with("ru", "files.other", "файла")
+        .with("ru", "step.one", "Оплатить")
+        .with("ru-KZ", "step.one", "Оплата")
+        .with("cs", "step.one", "Platit")
+        .with("en-GB", "files.other", "files");
+    let expected = [
+        "cs has no files.other", "cs has no files.one", "cs has no files.few",
+        "en-gb has no files.one", "ru has no files.many", "ru has no files.few",
+    ];
+    assert_eq!(missing(&gaps), expected);
+}
+
+#[test]
+fn a_language_needs_the_forms_of_its_whole_numbers() {
+    let mut lines = include_str!("fixtures/plurals.txt").lines();
+    let numbers: Vec<&str> = lines.next().unwrap().split(' ').collect();
+    for line in lines {
+        let (names, letters) = line.split_once('|').unwrap();
+        for name in names.split(' ') {
+            let mut expected = String::new();
+            for (number, letter) in numbers.iter().zip(letters.chars()) {
+                if number.parse::<u32>().is_ok_and(|number| number < 1000) && !expected.contains(letter) {
+                    expected.push(letter);
+                }
+            }
+            let letter = |form| match form {
+                Plural::One => '1',
+                Plural::Two => '2',
+                other => other.name().chars().next().unwrap(),
+            };
+            assert_eq!(forms(name).into_iter().map(letter).collect::<String>(), expected, "{name}");
+        }
+    }
+    assert_eq!(forms("fr"), [Plural::One, Plural::Other], "not its form for millions");
+    assert_eq!(forms("cs"), [Plural::Other, Plural::One, Plural::Few], "not its form for decimals");
+}

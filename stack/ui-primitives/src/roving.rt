@@ -3,7 +3,7 @@
 //! tabs, accordions and selects ("roving" focus: one item takes Tab, the
 //! arrows move between them).
 
-use crate::Key;
+use crate::key::Key;
 
 /// Which arrows move: Up and Down, or Left and Right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

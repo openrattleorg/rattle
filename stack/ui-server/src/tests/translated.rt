@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+
+//! Pages in the language of the request.
+
+use super::{main, serving_with, Page};
+use crate::{languages, translated_pages, HTML};
+use client::request::Request;
+use client::Options;
+use ui::i18n::Catalog;
+use ui_state::i18n::Translations;
+use ui_state::router::Location;
+
+fn asked(fields: &[(&str, &str)]) -> Vec<String> {
+    let request = http::request::Request {
+        method: "GET".into(),
+        path: "/".into(),
+        query: None,
+        version: (1, 1),
+        headers: fields.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect(),
+    };
+    languages(&request)
+}
+
+#[test]
+fn a_requests_languages_are_listed_with_the_best_first() {
+    let field = "Accept-Language";
+    assert_eq!(asked(&[(field, "de-CH, fr;q=0.7, en;q=0.9, *;q=0.5, it;q=0")]), ["de-CH", "en", "fr"]);
+    assert_eq!(asked(&[(field, "fr;q=0.8,de;q=0.8,en")]), ["en", "fr", "de"], "equal ones keep their order");
+    assert_eq!(asked(&[(field, "en;q=0.5"), ("accept", "pl"), ("accept-language", "pl")]), ["pl", "en"]);
+    for nothing in ["", "*", ";;,", "de;q=2"] {
+        assert_eq!(asked(&[(field, nothing)]), Vec::<String>::new(), "{nothing:?}");
+    }
+    assert_eq!(asked(&[]), Vec::<String>::new());
+}
+
+fn draw(location: &Location<Page>, messages: &Translations) -> (u16, ui::element::Element) {
+    match location {
+        Location::Page(route) => (200, main(messages.text("page"), &format!("{route:?}"))),
+        Location::NotFound(path) => (404, main(messages.text("lost"), path)),
+    }
+}
+
+#[test]
+fn a_page_is_served_in_the_first_language_of_the_request_that_the_app_has() {
+    let mut catalog = Catalog::new("en");
+    catalog.load("en", "page = Page\nlost = Not found").unwrap();
+    catalog.load("de", "page = Seite\nlost = Nicht gefunden").unwrap();
+    catalog.load("pt-BR", "page = Página").unwrap();
+    catalog.load("zh-Hant-TW", "page = 頁面").unwrap();
+    catalog.load("es-MX", "page = Hoja").unwrap();
+    catalog.load("es-ES", "page = Página de aquí").unwrap();
+    serving_with(translated_pages::<Page, _>(catalog, draw), |base| {
+        let ask = |method: &str, path: &str, accept: Option<&str>| {
+            let mut request = Request::new(method, &format!("{base}{path}")).unwrap();
+            if let Some(accept) = accept {
+                request = request.header("Accept-Language", accept).unwrap();
+            }
+            client::send(&request, &Options::default()).unwrap()
+        };
+        for (accept, path, status, lang, title) in [
+            (Some("fr, de-AT;q=0.9, en;q=0.8"), "/post/7", 200, "de", "Seite"),
+            (Some("en;q=0.2, de"), "/nowhere", 404, "de", "Nicht gefunden"),
+            (Some("pt"), "/", 200, "pt-br", "Página"),
+            (Some("pt"), "/nowhere", 404, "pt-br", "Not found"),
+            (Some("fr"), "/", 200, "en", "Page"),
+            (Some("de;q=0"), "/", 200, "en", "Page"),
+            (Some("pt, pt-BR;q=0, de;q=0.5"), "/", 200, "de", "Seite"),
+            (Some("es, es-ES;q=0"), "/", 200, "es-mx", "Hoja"),
+            (Some("de-AT, de;q=0, pt;q=0.5"), "/", 200, "pt-br", "Página"),
+            (Some("pt-BR, pt;q=0, de;q=0.5"), "/", 200, "pt-br", "Página"),
+            (Some("de-AT, *;q=0"), "/", 200, "de", "Seite"),
+            (Some("de-AT, fr;q=0"), "/", 200, "de", "Seite"),
+            // The locale's own q counts, and not that of the language that led to it.
+            (Some("zh, zh-Hant;q=0.5, de;q=0.1"), "/", 200, "zh-hant-tw", "頁面"),
+            (Some("zh, zh-Hant;q=0.5, de;q=0.6"), "/", 200, "de", "Seite"),
+            (Some("pt;q=1, pt-BR;q=0.1, de;q=0.9"), "/", 200, "de", "Seite"),
+            (Some("de-AT, de;q=0.3, pt;q=0.5"), "/", 200, "pt-br", "Página"),
+            (Some("pt;q=1, pt-BR;q=0.1, fr;q=0.9"), "/", 200, "pt-br", "Página"),
+            (None, "/", 200, "en", "Page"),
+        ] {
+            let response = ask("GET", path, accept);
+            let html = String::from_utf8(response.body.clone()).unwrap();
+            assert_eq!(response.status, status, "{accept:?} {path}");
+            assert!(html.starts_with(&format!("<!DOCTYPE html><html lang=\"{lang}\">")), "{accept:?} {path}: {html}");
+            assert!(html.contains(&format!("<h1>{title}</h1>")), "{accept:?} {path}: {html}");
+            assert_eq!(response.header("vary"), Some("Accept-Language"), "{accept:?} {path}");
+            assert_eq!(response.header("content-type"), Some(HTML));
+        }
+        // A redirect and a method that reads no page are as in `pages`.
+        let moved = ask("GET", "/old", Some("de"));
+        assert_eq!((moved.status, moved.header("location")), (302, Some("/post/5")));
+        assert_eq!(ask("POST", "/", Some("de")).status, 405);
+    });
+}

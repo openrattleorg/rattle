@@ -1,0 +1,241 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use client::transport::{Transport, connect_tcp, time_left};
+use kafka::messages::{
+    ApiVersion, ApiVersionsRequest, ErrorCode, FetchRequest, ListOffsetsRequest, MetadataRequest, ProduceRequest,
+    Request, decode_response, encode_request,
+};
+use kafka::FrameReader;
+use tls::client::{ClientConfig, ServerName};
+use x509::trust::RootVerifier;
+
+use crate::{BrokerAddress, Cause, Error, Options};
+
+/// The most bytes that the answer to ApiVersions may have.
+pub(super) const HELLO_BYTES: usize = 64 * 1024;
+/// The most entries that the answer to ApiVersions may have.
+pub(super) const HELLO_ENTRIES: usize = 1024;
+
+/// A connection to one Kafka broker. One request can be in progress at a time.
+pub struct Connection {
+    /// Removed when the stream can no longer be used.
+    wire: Option<Transport>,
+    /// Bytes already read from the socket.
+    input: Input,
+    /// The next request number, if one remains.
+    correlation: Option<i32>,
+    /// Broker-advertised versions after initial negotiation.
+    versions: Vec<ApiVersion>,
+    /// Deadlines, client id and wire limits.
+    options: Options,
+}
+
+impl Connection {
+    /// Connects and checks the broker supports all five built-in request versions.
+    pub fn connect(address: &BrokerAddress, options: &Options) -> Result<Self, Error> {
+        let deadline = Instant::now().checked_add(options.connect_timeout)
+            .ok_or(Error::NotSent(Cause::BadTimeout))?;
+        let wire = open(address, options, deadline).map_err(Error::NotSent)?;
+        let mut connection = Self {
+            wire: Some(wire),
+            input: Input::new(),
+            correlation: Some(0),
+            versions: Vec::new(),
+            options: options.clone(),
+        };
+        let request = ApiVersionsRequest {
+            software_name: "rattle-kafka".to_owned(),
+            software_version: "0.1.0".to_owned(),
+        };
+        // This is the only request issued before checking the advertised versions.
+        let answer = connection.exchange(&request, deadline, read_socket)?
+            .ok_or(Error::Unknown(Cause::PartitionResponse))?;
+        connection.versions = answer.api_versions;
+        if answer.error == ErrorCode::UNSUPPORTED_VERSION {
+            connection.require::<ApiVersionsRequest>()?;
+        }
+        if answer.error != ErrorCode::NONE {
+            return Err(Error::Broker(answer.error));
+        }
+        connection.require::<ApiVersionsRequest>()?;
+        connection.require::<MetadataRequest>()?;
+        connection.require::<ProduceRequest>()?;
+        connection.require::<FetchRequest>()?;
+        connection.require::<ListOffsetsRequest>()?;
+        Ok(connection)
+    }
+
+    /// Sends a typed request. A request with no acknowledgment returns `None`.
+    pub fn request<R: Request>(&mut self, request: &R) -> Result<Option<R::Response>, Error> {
+        if self.wire.is_none() {
+            return Err(Error::NotSent(Cause::Closed));
+        }
+        self.require::<R>()?;
+        let deadline = Instant::now().checked_add(self.options.request_timeout)
+            .ok_or(Error::NotSent(Cause::BadTimeout))?;
+        self.exchange(request, deadline, read_socket)
+    }
+
+    /// Whether the connection has ended or has no request numbers left.
+    pub fn is_closed(&self) -> bool {
+        self.wire.is_none() || self.correlation.is_none()
+    }
+
+    /// Whether the next request needs a new connection: this one has ended, or
+    /// its broker sent something while nothing was asked. Brokers close
+    /// connections that are idle for long.
+    pub(super) fn is_stale(&mut self) -> bool {
+        if self.is_closed() || self.input.start != self.input.end {
+            return true;
+        }
+        let Some(wire) = self.wire.as_mut() else { return true };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        !matches!(wire.read(&mut [0u8; 1], deadline, true), Ok(None))
+    }
+
+    /// Compares a request's fixed version with the negotiated range.
+    fn require<R: Request>(&self) -> Result<(), Error> {
+        let available = self.versions.iter()
+            .find(|version: &&ApiVersion| version.api_key == R::API_KEY)
+            .map(|version: &ApiVersion| (version.min_version, version.max_version));
+        if let Some((min, max)) = available {
+            if min <= R::VERSION && R::VERSION <= max {
+                return Ok(());
+            }
+        }
+        Err(Error::UnsupportedVersion {
+            api: api_name(R::API_KEY), api_key: R::API_KEY, requested: (R::VERSION, R::VERSION), available,
+        })
+    }
+
+    /// Uses an absolute deadline for the complete exchange, including a partial response.
+    pub(super) fn exchange<R: Request>(
+        &mut self, request: &R, deadline: Instant,
+        mut read: impl FnMut(&mut Transport, &mut [u8], Instant) -> io::Result<usize>,
+    ) -> Result<Option<R::Response>, Error> {
+        let id = self.correlation.ok_or(Error::NotSent(Cause::CorrelationsExhausted))?;
+        let bytes = encode_request(request, id, self.options.client_id.as_deref())
+            .map_err(|error: kafka::Error| Error::NotSent(Cause::Wire(error)))?;
+        if bytes.len() - 4 > self.options.limits.frame_bytes {
+            return Err(Error::NotSent(Cause::Wire(kafka::Error::FrameLimit)));
+        }
+        time_left(deadline).map_err(|error: io::Error| Error::NotSent(Cause::Io(error.kind())))?;
+        let mut limits = self.options.limits;
+        if self.versions.is_empty() {
+            limits.frame_bytes = limits.frame_bytes.min(HELLO_BYTES);
+            limits.elements = limits.elements.min(HELLO_ENTRIES);
+        }
+        let mut wire = self.wire.take().ok_or(Error::NotSent(Cause::Closed))?;
+        self.correlation = id.checked_add(1);
+        let result = (|| -> Result<Option<R::Response>, Cause> {
+            wire.write(&bytes, Some(deadline)).map_err(io_cause)?;
+            if !request.expects_response() {
+                return Ok(None);
+            }
+            let payload = self.input.response(limits.frame_bytes, |buf: &mut [u8]| {
+                read(&mut wire, buf, deadline)
+            })?;
+            decode_response::<R>(&payload, id, &limits).map(Some).map_err(Cause::Wire)
+        })();
+        if result.is_ok() {
+            self.wire = Some(wire);
+        } else {
+            wire.abort();
+        }
+        result.map_err(Error::Unknown)
+    }
+}
+
+/// Reads application bytes with the current blocking deadline.
+fn read_socket(wire: &mut Transport, bytes: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    wire.read(bytes, deadline, false).map(|read: Option<usize>| read.unwrap_or(0))
+}
+
+/// Opens the transport and uses the chosen address's own host for TLS.
+fn open(address: &BrokerAddress, options: &Options, deadline: Instant) -> Result<Transport, Cause> {
+    if address.host.is_empty() || address.port == 0 {
+        return Err(Cause::BadAddress);
+    }
+    let config = match &options.tls {
+        Some(roots) => {
+            let name = ServerName::parse(&address.host).map_err(|_: tls::client::NameError| Cause::BadAddress)?;
+            Some(Arc::new(ClientConfig::new(name, Box::new(RootVerifier::new(roots.clone())))))
+        }
+        None => None,
+    };
+    let socket = connect_tcp(&address.host, address.port, deadline).map_err(io_cause)?;
+    socket.set_nodelay(true).map_err(io_cause)?;
+    match config {
+        Some(config) => Transport::tls(socket, config, deadline).map_err(|error: tls::stream::ConnectError| {
+            match error {
+                tls::stream::ConnectError::Io(error) => io_cause(error),
+                tls::stream::ConnectError::Tls(error) => Cause::Tls(error),
+            }
+        }),
+        None => Ok(Transport::Plain(socket)),
+    }
+}
+
+/// Maps socket timeouts on either platform to the same public error.
+fn io_cause(error: io::Error) -> Cause {
+    if client::transport::timed_out(&error) {
+        Cause::Io(io::ErrorKind::TimedOut)
+    } else {
+        Cause::Io(error.kind())
+    }
+}
+
+/// Identifies a fixed API in version errors.
+fn api_name(key: i16) -> &'static str {
+    match key {
+        ApiVersionsRequest::API_KEY => "ApiVersions",
+        MetadataRequest::API_KEY => "Metadata",
+        ProduceRequest::API_KEY => "Produce",
+        FetchRequest::API_KEY => "Fetch",
+        ListOffsetsRequest::API_KEY => "ListOffsets",
+        _ => "request",
+    }
+}
+
+/// Holds unread socket bytes across response boundaries.
+pub(super) struct Input {
+    /// Bytes filled by the last read.
+    bytes: [u8; 8192],
+    /// First byte still unconsumed.
+    start: usize,
+    /// End of the populated buffer.
+    end: usize,
+}
+
+impl Input {
+    /// Provides an empty input buffer.
+    pub(super) fn new() -> Self {
+        Self { bytes: [0; 8192], start: 0, end: 0 }
+    }
+
+    /// Reads a complete frame, retaining any bytes that belong to a later response.
+    pub(super) fn response(
+        &mut self, max_bytes: usize, mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    ) -> Result<Vec<u8>, Cause> {
+        let mut frame = FrameReader::new(max_bytes);
+        loop {
+            if self.start == self.end {
+                self.end = read(&mut self.bytes).map_err(io_cause)?;
+                self.start = 0;
+                if self.end == 0 {
+                    return Err(Cause::Io(io::ErrorKind::UnexpectedEof));
+                }
+            }
+            let (used, answer) = frame.push(&self.bytes[self.start..self.end]).map_err(Cause::Wire)?;
+            self.start += used;
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+        }
+    }
+}

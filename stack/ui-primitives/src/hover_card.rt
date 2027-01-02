@@ -12,7 +12,8 @@
 //! Tab goes next. A tip that is only text is a [`tooltip`](crate::tooltip).
 
 use crate::part::{open_text, Part};
-use crate::{Key, Reply, Target};
+use crate::key::Key;
+use crate::reply::{Reply, Target};
 use ui::element::{BuildError, Element};
 
 /// Milliseconds the pointer rests on the link before the card opens.

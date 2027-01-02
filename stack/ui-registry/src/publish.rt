@@ -1,0 +1,427 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Makes a registry from the source of a crate of components: a folder with
+//! the files and their catalog, to be served as it is.
+//!
+//! A component is a public module of `lib.rt` that uses `ui::element`. What it
+//! needs is read from its paths: `crate::part::Part` is the file `part.rt`,
+//! `mod paste;` the file under the module's folder. In the copy, `crate::` is
+//! `super::`, as often as the file is deep, so the files work in any module of
+//! a project. A path to something that is not a module's file, such as a
+//! re-export of `lib.rt`, is an error here: the copy would not build.
+
+use crate::catalog::{check_path, checksum, is_module, Catalog, Component, FILE, MAX_BYTES};
+use crate::{at, Refused};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+/// A module's path from the crate's root, such as `["rich_text", "paste"]`.
+type Module = Vec<String>;
+
+/// How a line that sets the dialect of a module begins.
+const DIALECT: &str = "#![dialect(";
+
+/// One file of the crate, ready to be copied.
+struct Source {
+    text: String,
+    needs: BTreeSet<Module>,
+    crates: BTreeSet<String>,
+}
+
+/// Writes the registry of the crate in `source` (the folder of its `lib.rt`)
+/// into `out`, which is a new folder or an empty one.
+pub fn publish(name: &str, source: &Path, out: &Path) -> Result<Catalog, Refused> {
+    let (catalog, files) = read(name, source)?;
+    // What a reader would refuse is found here and not in a project.
+    let encoded = catalog.encode();
+    Catalog::decode(&encoded)?;
+    if encoded.len() > MAX_BYTES {
+        return Err(Refused(format!("the catalog of {name} has more than {MAX_BYTES} bytes")));
+    }
+    fs::create_dir_all(out).map_err(|error| at(out, error))?;
+    if fs::read_dir(out).map_err(|error| at(out, error))?.next().is_some() {
+        return Err(Refused(format!("{} is not empty", out.display())));
+    }
+    for (path, text) in &files {
+        let to = out.join(path);
+        let folder = to.parent().unwrap_or(out);
+        fs::create_dir_all(folder).map_err(|error| at(folder, error))?;
+        fs::write(&to, text).map_err(|error| at(&to, error))?;
+    }
+    // Last, so a folder with a catalog has every file of it.
+    let to = out.join(FILE);
+    fs::write(&to, encoded).map_err(|error| at(&to, error))?;
+    Ok(catalog)
+}
+
+/// The catalog of the crate in `source` and the text of each of its files.
+pub fn read(name: &str, source: &Path) -> Result<(Catalog, BTreeMap<String, String>), Refused> {
+    let root = without_tests(&text_of(&source.join("lib.rt"))?);
+    let mut known: BTreeMap<Module, Source> = BTreeMap::new();
+    let mut components = Vec::new();
+    for module in modules(&code(&root), "pub mod ") {
+        let start = vec![module.clone()];
+        let mut files = BTreeSet::new();
+        let mut crates = BTreeSet::new();
+        let mut open = vec![start.clone()];
+        while let Some(next) = open.pop() {
+            if !known.contains_key(&next) {
+                known.insert(next.clone(), Source::read(source, &root, &next)?);
+            }
+            if files.insert(next.clone()) {
+                open.extend(known[&next].needs.iter().cloned());
+                crates.extend(known[&next].crates.iter().cloned());
+            }
+        }
+        let text = &known[&start].text;
+        if code(text).contains("ui::element") {
+            components.push(Component {
+                name: module,
+                about: about(text),
+                files: files.iter().map(|file| path(file)).collect(),
+                crates: crates.into_iter().collect(),
+            });
+        }
+    }
+    if components.is_empty() {
+        return Err(Refused(format!("{} has no components", source.display())));
+    }
+    let used: BTreeSet<&String> = components.iter().flat_map(|component| &component.files).collect();
+    let files: BTreeMap<String, String> =
+        known.into_iter().map(|(module, one)| (path(&module), one.text)).filter(|(path, _)| used.contains(path)).collect();
+    let sums = files.iter().map(|(path, text)| (path.clone(), checksum(text.as_bytes()))).collect();
+    Ok((Catalog { name: name.to_string(), components, files: sums }, files))
+}
+
+impl Source {
+    /// Reads the file of `module` under `source`, and finds the modules and crates it uses. `root` is the text of `lib.rt`.
+    fn read(source: &Path, root: &str, module: &Module) -> Result<Source, Refused> {
+        let from = source.join(path(module));
+        check_path(&path(module))?;
+        let text = without_tests(&text_of(&from)?);
+        let scopes = Scopes::read(&code(&text));
+        if let Some(inner) = scopes.lost {
+            let from = from.display();
+            return Err(Refused(format!("{from} uses `crate::` inside of the module {inner:?}, which is written out in the file: move it out")));
+        }
+        let text = relative(&text, module.len());
+        // A module without a dialect of its own has that of the one above, which the copy does not have around it.
+        let text = match dialect(&text) {
+            Some(_) => text,
+            None => with_dialect(&text, inherited(source, root, module)?.as_deref()),
+        };
+        if text.len() > MAX_BYTES {
+            return Err(Refused(format!("{} has more than {MAX_BYTES} bytes", from.display())));
+        }
+        let code = code(&text);
+        let mut needs = BTreeSet::new();
+        for child in modules(&code, "mod ").chain(modules(&code, "pub mod ")) {
+            needs.insert([module.as_slice(), &[child]].concat());
+        }
+        for (up, name) in code.lines().flat_map(supers) {
+            // From here, `super` is the module's parent.
+            let base = module.len().checked_sub(up).map(|depth| &module[..depth]);
+            let target = base.map(|base| [base, &[name.clone()]].concat());
+            match (base, target) {
+                (_, Some(target)) if is_module(&name) && source.join(path(&target)).is_file() => {
+                    needs.insert(target);
+                }
+                // Something in the file of a module above, which is one of the files already.
+                (Some(base), _) if !base.is_empty() => {
+                    needs.insert(base.to_vec());
+                }
+                _ => {
+                    let from = from.display();
+                    return Err(Refused(format!("{from} uses {name:?} of the crate's root, which is not a module's file")));
+                }
+            }
+        }
+        Ok(Source { text, needs, crates: scopes.crates })
+    }
+}
+
+/// What the modules written out in a file change about its paths.
+#[derive(Default)]
+struct Scopes {
+    /// The crates that `use` lines name, and not a module declared beside them.
+    crates: BTreeSet<String>,
+    /// A module written out in the file that has a path from `crate::`. The
+    /// copy's way up is that of the file, so there it would lead elsewhere.
+    lost: Option<String>,
+}
+
+/// One pair of braces, or the file around them all.
+#[derive(Default)]
+struct Block {
+    /// The name, if it is a module.
+    module: Option<String>,
+    declared: BTreeSet<String>,
+    used: BTreeSet<String>,
+}
+
+impl Scopes {
+    /// Reads the code of a file, without its comments and strings.
+    fn read(code: &str) -> Scopes {
+        let mut found = Scopes::default();
+        let mut around: Vec<Block> = Vec::new();
+        let mut here = Block::default();
+        let mut named = None;
+        for line in code.lines() {
+            if let Some(name) = declared(line) {
+                here.declared.insert(name.to_string());
+                named = Some(name.to_string());
+            }
+            here.used.extend(outside(line).map(str::to_string));
+            for (at, c) in line.char_indices() {
+                match c {
+                    '{' => {
+                        let inner = Block { module: named.take(), ..Block::default() };
+                        around.push(std::mem::replace(&mut here, inner));
+                    }
+                    '}' => {
+                        if let Some(outer) = around.pop() {
+                            let inner = std::mem::replace(&mut here, outer);
+                            let left = inner.used.difference(&inner.declared).cloned();
+                            // A function sees the modules declared around it, and a module only its own.
+                            if inner.module.is_some() { found.crates.extend(left) } else { here.used.extend(left) }
+                        }
+                    }
+                    ';' => named = None,
+                    'c' if line[at..].starts_with("crate::") && !line[..at].ends_with(is_name) => {
+                        let module = around.iter().chain([&here]).find_map(|block| block.module.clone());
+                        found.lost = found.lost.or(module);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found.crates.extend(here.used.difference(&here.declared).cloned());
+        found
+    }
+}
+
+/// The file of a module, from the folder of the crate's root.
+fn path(module: &[String]) -> String {
+    format!("{}.rt", module.join("/"))
+}
+
+/// `text` with a space, and the line ends that it has, in the place of each comment, string and character.
+pub(crate) fn code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (is_code, piece) in pieces(text) {
+        if is_code {
+            out.push_str(piece);
+        } else {
+            out.push(' ');
+            out.extend(piece.chars().filter(|&c| c == '\n'));
+        }
+    }
+    out
+}
+
+/// `text` cut into code (`true`) and comments, strings and characters (`false`).
+fn pieces(text: &str) -> Vec<(bool, &str)> {
+    let mut found = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    while at < text.len() {
+        match literal(text, at) {
+            Some(end) => {
+                found.push((true, &text[start..at]));
+                found.push((false, &text[at..end]));
+                (start, at) = (end, end);
+            }
+            None => at += 1,
+        }
+    }
+    found.push((true, &text[start..]));
+    found
+}
+
+/// Where the comment, string or character ends that starts at the byte `at`, if one does.
+fn literal(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    // Every one starts with one of these, so `at` is the start of a letter below.
+    if !b"/\"r'".contains(&bytes[at]) {
+        return None;
+    }
+    let rest = &text[at..];
+    let all = text.len();
+    if rest.starts_with("//") {
+        return Some(rest.find('\n').map_or(all, |end| at + end));
+    }
+    if rest.starts_with("/*") {
+        return Some(block_comment(rest).map_or(all, |end| at + end));
+    }
+    if rest.starts_with('"') {
+        return Some(quoted(rest, b'"').map_or(all, |end| at + end));
+    }
+    if let Some(after) = rest.strip_prefix('\'') {
+        let first = after.chars().next()?;
+        // `'a'` is a character, and `'a` without the second mark a lifetime.
+        let is_character = first == '\\' || after[first.len_utf8()..].starts_with('\'');
+        return if is_character { quoted(rest, b'\'').map(|end| at + end) } else { None };
+    }
+    let after = rest.strip_prefix('r')?;
+    let marks = after.len() - after.trim_start_matches('#').len();
+    let before = text[..at].strip_suffix(['b', 'c']).unwrap_or(&text[..at]);
+    if before.ends_with(is_name) || !after[marks..].starts_with('"') {
+        return None;
+    }
+    let close = format!("\"{}", "#".repeat(marks));
+    let inside = at + 1 + marks + 1;
+    Some(text[inside..].find(&close).map_or(all, |end| inside + end + close.len()))
+}
+
+/// Where the block comment at the start of `text` ends, with those inside it.
+fn block_comment(text: &str) -> Option<usize> {
+    let (mut depth, mut at) = (0, 0);
+    loop {
+        let next = at + text[at..].find(['/', '*'])?;
+        let (step, change) = match text[next..].as_bytes() {
+            [b'/', b'*', ..] => (2, 1),
+            [b'*', b'/', ..] => (2, -1),
+            _ => (1, 0),
+        };
+        depth += change;
+        at = next + step;
+        if depth == 0 {
+            return Some(at);
+        }
+    }
+}
+
+/// Where the string or character at the start of `text` ends, which `mark` begins and ends.
+fn quoted(text: &str, mark: u8) -> Option<usize> {
+    let mut escaped = false;
+    for (at, &byte) in text.as_bytes().iter().enumerate().skip(1) {
+        if !escaped && byte == mark {
+            return Some(at + 1);
+        }
+        escaped = !escaped && byte == b'\\';
+    }
+    None
+}
+
+/// The text of a file, with one form of line end, so the same source has the same checksum on every system.
+fn text_of(from: &Path) -> Result<String, Refused> {
+    Ok(fs::read_to_string(from).map_err(|error| at(from, error))?.replace("\r\n", "\n"))
+}
+
+/// The line of `text` that sets its dialect.
+fn dialect(text: &str) -> Option<String> {
+    code(text).lines().find(|line| line.starts_with(DIALECT)).map(|line| line.trim_end().to_string())
+}
+
+/// The line that sets the dialect of the nearest module above `module` that has one, up to `root`.
+fn inherited(source: &Path, root: &str, module: &Module) -> Result<Option<String>, Refused> {
+    for depth in (1..module.len()).rev() {
+        if let Some(line) = dialect(&text_of(&source.join(path(&module[..depth])))?) {
+            return Ok(Some(line));
+        }
+    }
+    Ok(dialect(root))
+}
+
+/// `text` with `line` behind the comment at its top, where an attribute of a whole file may stand.
+fn with_dialect(text: &str, line: Option<&str>) -> String {
+    let Some(line) = line else { return text.to_string() };
+    let is_top = |line: &&str| line.trim().is_empty() || (line.starts_with("//") && !line.starts_with("//!") && !line.starts_with("///"));
+    let top: usize = text.split_inclusive('\n').take_while(is_top).map(str::len).sum();
+    format!("{}{line}\n\n{}", &text[..top], &text[top..])
+}
+
+/// The modules that `text` declares with `word` at the start of a line, in files of their own.
+fn modules<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = String> + 'a {
+    text.lines().filter_map(move |line| line.strip_prefix(word)?.trim_end().strip_suffix(';').map(str::to_string))
+}
+
+/// `text` without the modules that only its tests have, since their files are not in the copy.
+fn without_tests(text: &str) -> String {
+    let code = code(text);
+    let lines: Vec<&str> = code.lines().map(str::trim_end).collect();
+    let is_mark = |at: usize| {
+        let next = lines.get(at + 1).copied().unwrap_or("");
+        lines.get(at) == Some(&"#[cfg(test)]") && next.ends_with(';') && declared(next).is_some()
+    };
+    let kept = text.split_inclusive('\n').enumerate().filter(|(at, _)| !is_mark(*at) && !at.checked_sub(1).is_some_and(is_mark));
+    kept.map(|(_, line)| line).collect()
+}
+
+/// The module that a line declares, in a file of its own or not.
+fn declared(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let line = line.strip_prefix("pub").map_or(line, |line| line.strip_prefix('(').and_then(|line| line.split_once(')')).map_or(line, |(_, line)| line));
+    let name = line.trim_start().strip_prefix("mod ")?.trim_start();
+    Some(&name[..name.find(|c| !is_name(c)).unwrap_or(name.len())])
+}
+
+/// `text` with `crate::` as the way up from a module this deep. What a
+/// string or a comment says stays as it is.
+fn relative(text: &str, depth: usize) -> String {
+    pieces(text).into_iter().map(|(is_code, piece)| if is_code { upward(piece, depth) } else { piece.to_string() }).collect()
+}
+
+/// One piece of code of `relative`.
+fn upward(code: &str, depth: usize) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(found) = rest.find("crate::") {
+        let (before, after) = rest.split_at(found);
+        out.push_str(before);
+        if before.ends_with(is_name) {
+            out.push_str("crate::");
+        } else {
+            out.push_str(&"super::".repeat(depth));
+        }
+        rest = &after["crate::".len()..];
+    }
+    out + rest
+}
+
+/// Whether `c` can be in a name.
+fn is_name(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Every `super::…::name` of a line: how many times up, and the name (empty for
+/// a brace or a star, which name no module).
+fn supers(line: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find("super::") {
+        let (before, after) = rest.split_at(start);
+        rest = after;
+        // The end of another name, such as `not_super::`.
+        if before.ends_with(is_name) {
+            rest = &rest["super::".len()..];
+            continue;
+        }
+        let mut up = 0;
+        while let Some(after) = rest.strip_prefix("super::") {
+            up += 1;
+            rest = after;
+        }
+        found.push((up, rest.chars().take_while(|&c| is_name(c)).collect()));
+    }
+    found
+}
+
+/// The crate that a `use` line names, unless it is the language's own.
+fn outside(line: &str) -> Option<&str> {
+    let (first, _) = line.trim_start().strip_prefix("use ")?.split_once("::")?;
+    let own = matches!(first, "std" | "core" | "alloc" | "super" | "self" | "crate");
+    (!own && first.chars().all(is_name)).then_some(first)
+}
+
+/// The first sentence of a file's own text: up to a full stop that a capital follows.
+fn about(text: &str) -> String {
+    let own = text.lines().skip_while(|line| !line.starts_with("//!")).map_while(|line| line.strip_prefix("//!"));
+    let first: Vec<&str> = own.map(str::trim).take_while(|line| !line.is_empty()).collect();
+    let all = first.join(" ");
+    let end = all.match_indices(". ").find(|(at, _)| all[at + 2..].starts_with(char::is_uppercase));
+    all[..end.map_or(all.len(), |(at, _)| at + 1)].to_string()
+}

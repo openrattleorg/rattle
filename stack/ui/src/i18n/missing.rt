@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+
+//! The messages that a language lacks.
+
+use super::plural::{Plural, forms};
+use super::{Catalog, language, lookup};
+use std::collections::BTreeSet;
+use std::fmt;
+
+/// A message that some language of the catalog has and `locale` has not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missing {
+    pub locale: String,
+    pub key: String,
+}
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} has no {}", self.locale, self.key)
+    }
+}
+
+impl Catalog {
+    /// Every key that one language has and another lacks, by locale, for a
+    /// test to print. A user of that language would read the fallback
+    /// locale's text, or the bare key when the fallback locale lacks it.
+    ///
+    /// A regional locale may leave a message to its language, or to a
+    /// fallback locale of the same language, so such a key is named once:
+    /// for the locale that it was left to.
+    ///
+    /// When some language has `files.other`, the keys of `files` are plural
+    /// forms, and each language needs those that its own whole numbers take,
+    /// whatever forms the others have. The forms that a language keeps for
+    /// decimals or for millions are not asked for.
+    pub fn missing(&self) -> Vec<Missing> {
+        let keys: BTreeSet<&str> = self.messages.values().flat_map(|of| of.keys()).map(String::as_str).collect();
+        // The plural form that `key` is, as the message it is a form of.
+        let counted = |key: &str| {
+            let (base, _) = key.rsplit_once('.').filter(|(_, form)| Plural::NAMES.contains(form))?;
+            keys.contains(other(base).as_str()).then(|| base.to_string())
+        };
+        let plurals: BTreeSet<String> = keys.iter().filter_map(|key| counted(key)).collect();
+        let mut locales: BTreeSet<&str> = self.messages.keys().map(String::as_str).collect();
+        locales.insert(&self.fallback);
+
+        let mut found = Vec::new();
+        for locale in locales {
+            let mut need = |key: &str, stand_in: Option<&str>| {
+                if self.lacks(locale, key, stand_in) {
+                    found.push(Missing { locale: locale.to_string(), key: key.to_string() });
+                }
+            };
+            for key in keys.iter().filter(|key| counted(key).is_none()) {
+                need(key, None);
+            }
+            let forms = forms(locale);
+            for base in &plurals {
+                for form in &forms {
+                    need(&format!("{base}.{}", form.name()), Some(&other(base)));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether it is for `locale` to have `key`, and it has not. A plural
+    /// form is looked up as `plural` does: the first locale with the form or
+    /// its `stand_in` answers.
+    fn lacks(&self, locale: &str, key: &str, stand_in: Option<&str>) -> bool {
+        let base = language(locale).unwrap_or(locale);
+        let kin = language(&self.fallback).unwrap_or(&self.fallback) == base;
+        let fallback = kin.then_some(self.fallback.as_str());
+        for candidate in [Some(locale), Some(base), fallback].into_iter().flatten() {
+            if lookup(&self.messages, candidate, key).is_some() {
+                return false;
+            }
+            if stand_in.is_some_and(|key| lookup(&self.messages, candidate, key).is_some()) {
+                return candidate == locale;
+            }
+        }
+        let left_to = if self.messages.contains_key(base) { base } else { fallback.unwrap_or(locale) };
+        left_to == locale
+    }
+}
+
+/// The key of the plural form that every language has.
+fn other(base: &str) -> String {
+    format!("{base}.{}", Plural::Other.name())
+}

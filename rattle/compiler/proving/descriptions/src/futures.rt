@@ -489,7 +489,7 @@ impl<'a> Values<'a> {
                     Err(error) => return Draft::Written(Err(error)),
                 }
             }
-            None => self.draft_other_pick(name, item, &anywhere),
+            None => self.draft_other_pick(name, item, &anywhere, &arguments.regions),
         };
         // A pick that a real type shows keeps the caller's lifetimes, as in the statement.
         if self.shown_future(item).is_some() {
@@ -536,14 +536,40 @@ impl<'a> Values<'a> {
             let whole = if self.is_family(value) {
                 in_mir(value)
             } else {
-                // antt checks that MIR's type doesn't depend on the lifetimes.
                 draft(word("given_by_impl"))
                     .apply(description(value))
-                    .apply(lambdas(&["_", "_"], word("refl")))
+                    .apply(self.erases(value))
             };
             picked = whole.let_in(name, picked);
         }
         picked
+    }
+
+    /// That MIR's type doesn't depend on the lifetimes that the pick takes. antt sees that by itself, except for an open
+    /// type of the caller's. Such a type has a proof for any two lists of lifetimes.
+    fn erases(&self, ty: &Value<'a>) -> Term {
+        if let Node::Given(inner, at) = ty.as_added()
+            && let Node::Type(name) = inner.as_added()
+            && self.wholes.contains(&whole_name(name))
+        {
+            let given = |is_static: bool| {
+                let mut regions = Vec::new();
+                for region in at.describe_regions() {
+                    let taken = if is_static {
+                        lambdas(&["_"], word("nil"))
+                    } else {
+                        variable("taken")
+                    };
+                    let context = vec![variable("declarations"), taken];
+                    regions.push(region.apply(call(word("with_arguments"), context)));
+                }
+                list(regions)
+            };
+            let arguments = vec![variable("declarations"), given(false), given(true)];
+            let erases = Term::project(variable(&passed_name(name)), "erases");
+            return lambdas(&["declarations", "taken"], call(erases, arguments));
+        }
+        lambdas(&["_", "_"], word("refl"))
     }
 
     /// What the pick of an impl's result is passed first.
@@ -672,12 +698,14 @@ impl<'a> Values<'a> {
         regions
     }
 
-    /// A pick that the claim binds, or one that a real type shows.
+    /// A pick that the claim binds, or one that a real type shows. Only a type that the latter's bounds leave open
+    /// keeps the item's real lifetimes, which are `regions`.
     fn draft_other_pick(
         &mut self,
         name: &str,
         item: ItemRef<'a>,
         arguments: &Arguments<'a>,
+        regions: &[Region],
     ) -> Draft<'a> {
         let (mut pick, mut has_same_generics) = (variable(bound_name(name)), true);
         let (described, mut is_shown) = (self.described, self.in_shown_pick);
@@ -689,7 +717,9 @@ impl<'a> Values<'a> {
         }
 
         let mut picked = if is_shown {
-            match self.first_in_shown(item, arguments) {
+            let mut own = arguments.clone();
+            own.regions = regions.to_vec();
+            match self.first_in_shown(item, &own) {
                 Ok(first) => self.draft_definition(pick, first, item, arguments),
                 Err(error) => return Draft::Written(Err(error)),
             }

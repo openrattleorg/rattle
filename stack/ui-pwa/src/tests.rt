@@ -264,11 +264,7 @@ fn a_page_asked_for_by_its_folder_or_with_a_query_is_the_kept_one() {
          }})();\n",
         worker("1", &files, "moved.html")
     );
-    let dir = folder("node");
-    fs::write(dir.join("worker.js"), program).unwrap();
-    let run = std::process::Command::new("node").arg(dir.join("worker.js")).output().expect("node runs (the stack tests need Node.js)");
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    let answers = String::from_utf8(run.stdout).unwrap();
+    let answers = in_node("node", &program);
     let want = [
         "kept https://a.test/app/index.html",
         "kept https://a.test/app/index.html",
@@ -290,5 +286,49 @@ fn a_page_asked_for_by_its_folder_or_with_a_query_is_the_kept_one() {
         "copy of https://a.test/app/moved.html",
     ];
     assert_eq!(answers.lines().collect::<Vec<_>>(), want);
+}
+
+/// What this program prints in Node.
+fn in_node(name: &str, program: &str) -> String {
+    let dir = folder(name);
+    fs::write(dir.join("worker.js"), program).unwrap();
+    let run = std::process::Command::new("node").arg(dir.join("worker.js")).output().expect("node runs (the stack tests need Node.js)");
     fs::remove_dir_all(&dir).unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    String::from_utf8(run.stdout).unwrap()
+}
+
+#[test]
+fn the_worker_shows_each_push_message_and_opens_only_its_own_pages() {
+    let sw = worker("0123456789abcdef", &["index.html".into()], "index.html");
+    assert!(sw.contains(r#"showNotification(text("title") || self.location.host, options)"#), "{sw}");
+    assert!(sw.contains("if (asked.origin === page.origin) page = asked;"), "{sw}");
+
+    let program = format!(
+        "{PAGE}{sw}\n(async () => {{\n\
+         self.location.host = \"a.test\";\n\
+         self.registration.showNotification = async (title, options) => console.log(JSON.stringify([title, options]));\n\
+         self.clients = {{ matchAll: async () => [], openWindow: async (url) => console.log(url) }};\n\
+         const tell = (type, event) => new Promise((done) => heard[type]({{ ...event, waitUntil: (it) => it.then(done) }}));\n\
+         await tell(\"push\", {{ data: {{ json: () => ({{ title: \"Hi\", body: \"B\", tag: 1, url: \"/app/orders\" }}) }} }});\n\
+         await tell(\"push\", {{ data: {{ json: () => JSON.parse(\"Hi\") }} }});\n\
+         await tell(\"push\", {{ data: {{ json: () => null }} }});\n\
+         await tell(\"push\", {{ data: null }});\n\
+         for (const data of [\"/app/orders\", \"https://b.test/app/\", \"http://[\", undefined])\n\
+           await tell(\"notificationclick\", {{ notification: {{ data, close() {{}} }} }});\n\
+         }})();\n"
+    );
+    let want = [
+        r#"["Hi",{"body":"B","data":"/app/orders"}]"#,
+        // No JSON, not an object, and nothing at all: the person is told all the same.
+        r#"["a.test",{}]"#,
+        r#"["a.test",{}]"#,
+        r#"["a.test",{}]"#,
+        "https://a.test/app/orders",
+        // Another site's address, and one that is none, open the app.
+        "https://a.test/app/",
+        "https://a.test/app/",
+        "https://a.test/app/",
+    ];
+    assert_eq!(in_node("push", &program).lines().collect::<Vec<_>>(), want);
 }

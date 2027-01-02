@@ -1,0 +1,573 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use kafka::messages::{
+    EARLIEST, ErrorCode, FetchPartition, FetchPartitionResponse, FetchRequest, LATEST,
+    ListOffsetsPartition, ListOffsetsPartitionResponse, ListOffsetsRequest, MetadataRequest,
+    MetadataResponse, ProducePartition, ProducePartitionResponse, ProduceRequest, Request, Topic,
+};
+use kafka::records::Record;
+
+use crate::{BrokerAddress, Cause, Connection, Error, Options};
+
+/// How many brokers that only Metadata named are tried for the next Metadata.
+pub(super) const LEARNED_BROKERS: usize = 16;
+
+/// An operation's topic and partition index.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TopicPartition {
+    /// Topic name.
+    pub topic: String,
+    /// Broker-assigned partition index.
+    pub partition: i32,
+}
+
+impl TopicPartition {
+    /// Pairs a topic name with one partition.
+    pub fn new(topic: impl Into<String>, partition: i32) -> Self {
+        Self { topic: topic.into(), partition }
+    }
+}
+
+/// Which replicas acknowledge a Produce request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acks {
+    /// The broker sends no acknowledgment.
+    None,
+    /// The leader acknowledges the append.
+    Leader,
+    /// All in-sync replicas must acknowledge.
+    All,
+}
+
+impl Acks {
+    /// Kafka's signed acknowledgment field.
+    fn wire(self) -> i16 {
+        match self {
+            Self::None => 0,
+            Self::Leader => 1,
+            Self::All => -1,
+        }
+    }
+}
+
+/// The response to publishing one partition's batches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProduceOutcome {
+    /// The broker appended the batches and says at which offset.
+    Appended(ProducePartitionResponse),
+    /// The request was written with acknowledgments disabled.
+    Unacknowledged,
+}
+
+/// Bounds for each broker's full Fetch request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchOptions {
+    /// How long the broker may wait for the minimum bytes.
+    pub max_wait_ms: i32,
+    /// Minimum available bytes the broker waits for.
+    pub min_bytes: i32,
+    /// Requested byte ceiling across this broker's partitions.
+    pub max_bytes: i32,
+    /// Requested byte ceiling per partition.
+    pub partition_max_bytes: i32,
+}
+
+impl Default for FetchOptions {
+    /// Supplies the default broker-side Fetch bounds.
+    fn default() -> Self {
+        Self { max_wait_ms: 500, min_bytes: 1, max_bytes: 4 * 1024 * 1024, partition_max_bytes: 1024 * 1024 }
+    }
+}
+
+/// One data record with its absolute offset and timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedRecord {
+    /// Absolute log offset.
+    pub offset: i64,
+    /// Absolute timestamp in milliseconds.
+    pub timestamp: i64,
+    /// Key, value, headers and original batch-relative positions.
+    pub record: Record,
+}
+
+/// The records and positions from a successful partition Fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetched {
+    /// Data records at or after the requested offset.
+    pub records: Vec<FetchedRecord>,
+    /// Next position to request, including progress through empty batches or control batches.
+    pub next_offset: i64,
+    /// Broker high watermark.
+    pub high_watermark: i64,
+    /// Broker last stable position.
+    pub last_stable_offset: i64,
+    /// First retained offset reported by the broker.
+    pub log_start_offset: i64,
+}
+
+/// Which position to look up through ListOffsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offset {
+    /// The first retained position.
+    Earliest,
+    /// The end of the log.
+    Latest,
+    /// The first offset at or after the given Unix time in milliseconds.
+    Timestamp(i64),
+}
+
+impl Offset {
+    /// Maps a lookup to ListOffsets' timestamp field.
+    fn wire(self) -> i64 {
+        match self {
+            Self::Earliest => EARLIEST,
+            Self::Latest => LATEST,
+            Self::Timestamp(ms) => ms,
+        }
+    }
+}
+
+/// The metadata needed to make a request to a partition leader.
+struct Leader {
+    /// Advertised broker id.
+    node_id: i32,
+    /// Leader epoch.
+    epoch: i32,
+}
+
+/// One selected partition in a leader request.
+pub(super) struct Selected<'a, I> {
+    /// Its topic and index.
+    key: &'a TopicPartition,
+    /// Operation-specific input.
+    input: &'a I,
+    /// Epoch reported by Metadata.
+    epoch: i32,
+}
+
+/// A blocking Kafka client with cached metadata and connections.
+pub struct Client {
+    /// Connection and retry settings shared across all brokers.
+    options: Options,
+    /// Bootstrap addresses in the caller's order.
+    seeds: Vec<BrokerAddress>,
+    /// Last broker that answered Metadata.
+    metadata_broker: Option<BrokerAddress>,
+    /// Broker addresses from the last Metadata response.
+    brokers: BTreeMap<i32, BrokerAddress>,
+    /// Cached broker connections keyed by advertised address.
+    connections: BTreeMap<BrokerAddress, Connection>,
+    /// Topics requested in the last successful refresh.
+    cached_topics: BTreeSet<String>,
+    /// Topic errors in the last response.
+    topic_errors: BTreeMap<String, ErrorCode>,
+    /// Partition leaders and partition errors of the requested topics in the last response.
+    leaders: BTreeMap<String, BTreeMap<i32, Result<Leader, ErrorCode>>>,
+}
+
+impl Client {
+    /// Tries the supplied brokers in order and discovers the cluster's broker addresses.
+    pub fn connect(seeds: &[BrokerAddress], options: &Options) -> Result<Self, Error> {
+        let mut client = Self {
+            options: options.clone(), seeds: seeds.to_vec(), metadata_broker: None,
+            brokers: BTreeMap::new(), connections: BTreeMap::new(), cached_topics: BTreeSet::new(),
+            topic_errors: BTreeMap::new(), leaders: BTreeMap::new(),
+        };
+        client.refresh(&BTreeSet::new())?;
+        Ok(client)
+    }
+
+    /// Appends encoded record batches, one result per input partition.
+    pub fn produce(
+        &mut self, batches: &BTreeMap<TopicPartition, Vec<u8>>, acks: Acks, timeout_ms: i32,
+    ) -> BTreeMap<TopicPartition, Result<ProduceOutcome, Error>> {
+        self.grouped(batches, std::thread::sleep, |connection: &mut Connection, group: &[Selected<'_, Vec<u8>>]| {
+            produce_to(connection, group, acks, timeout_ms)
+        })
+    }
+
+    /// Fetches data at or after each requested offset.
+    pub fn fetch(
+        &mut self, offsets: &BTreeMap<TopicPartition, i64>, options: &FetchOptions,
+    ) -> BTreeMap<TopicPartition, Result<Fetched, Error>> {
+        self.grouped(offsets, std::thread::sleep, |connection: &mut Connection, group: &[Selected<'_, i64>]| {
+            fetch_from(connection, group, options)
+        })
+    }
+
+    /// Looks up a position for each selected partition.
+    pub fn list_offsets(
+        &mut self, positions: &BTreeMap<TopicPartition, Offset>,
+    ) -> BTreeMap<TopicPartition, Result<ListOffsetsPartitionResponse, Error>> {
+        self.grouped(positions, std::thread::sleep, list_at)
+    }
+
+    /// Routes a request per leader and refreshes only for definitive routing errors.
+    pub(super) fn grouped<I, T>(
+        &mut self,
+        inputs: &BTreeMap<TopicPartition, I>,
+        mut wait: impl FnMut(Duration),
+        send: impl Fn(&mut Connection, &[Selected<'_, I>]) -> Result<Vec<Result<T, Error>>, Error>,
+    ) -> BTreeMap<TopicPartition, Result<T, Error>> {
+        let mut results = BTreeMap::new();
+        let mut pending: Vec<(&TopicPartition, &I)> = inputs.iter().collect();
+        let mut refreshes = self.options.metadata_retries;
+        let mut retry = false;
+        while !pending.is_empty() {
+            let names: BTreeSet<String> = pending.iter().map(|(key, _): &(&TopicPartition, &I)| key.topic.clone()).collect();
+            if retry {
+                wait(self.options.metadata_retry_wait);
+            }
+            self.forget_ended();
+            // An error is never told from memory: its cause may be gone by now.
+            let in_error = pending.iter().any(|(key, _): &(&TopicPartition, &I)| self.leader(key).is_err());
+            if retry || in_error || !names.is_subset(&self.cached_topics) {
+                // Topics of earlier calls are asked for again, so that calls that take turns keep their leaders.
+                let names = names.union(&self.cached_topics).cloned().collect();
+                if let Err(error) = self.refresh(&names) {
+                    for (key, _) in pending {
+                        results.insert(key.clone(), Err(before_operation(error.clone())));
+                    }
+                    break;
+                }
+            }
+
+            let mut groups: BTreeMap<BrokerAddress, Vec<Selected<'_, I>>> = BTreeMap::new();
+            for (key, input) in &pending {
+                match self.leader(key) {
+                    Ok((address, epoch)) => groups.entry(address.clone()).or_default().push(Selected { key, input, epoch }),
+                    Err(error) => {
+                        // Later lookups for other topics don't ask for this one too.
+                        self.cached_topics.remove(&key.topic);
+                        results.insert((*key).clone(), Err(Error::Broker(error)));
+                    }
+                }
+            }
+            for (address, group) in groups {
+                let answers = match self.link(&address) {
+                    Ok(connection) => send(connection, &group),
+                    Err(error) => Err(before_operation(error)),
+                };
+                match answers {
+                    Ok(answers) => {
+                        for (selected, answer) in group.into_iter().zip(answers) {
+                            if matches!(&answer, Err(Error::Unknown(Cause::Broker(code)) | Error::Broker(code)) if leader_in_doubt(*code)) {
+                                self.cached_topics.remove(&selected.key.topic);
+                            }
+                            results.insert(selected.key.clone(), answer);
+                        }
+                    }
+                    Err(error) => {
+                        for selected in group {
+                            // The leader may have moved because its broker is gone.
+                            self.cached_topics.remove(&selected.key.topic);
+                            results.insert(selected.key.clone(), Err(error.clone()));
+                        }
+                    }
+                }
+            }
+
+            pending.retain(|(key, _): &(&TopicPartition, &I)| {
+                matches!(results.get(*key), Some(Err(Error::Broker(code))) if refresh_metadata(*code))
+            });
+            if refreshes == 0 {
+                break;
+            }
+            refreshes -= 1;
+            retry = true;
+        }
+        results
+    }
+
+    /// Finds the advertised address and epoch, or the metadata error for this partition.
+    pub(super) fn leader(&self, key: &TopicPartition) -> Result<(&BrokerAddress, i32), ErrorCode> {
+        if let Some(error) = self.topic_errors.get(&key.topic) {
+            return Err(*error);
+        }
+        let leader = self.leaders.get(&key.topic).ok_or(ErrorCode::UNKNOWN_TOPIC_OR_PARTITION)?
+            .get(&key.partition).ok_or(ErrorCode::UNKNOWN_TOPIC_OR_PARTITION)?;
+        let leader = leader.as_ref().map_err(|error: &ErrorCode| *error)?;
+        let address = self.brokers.get(&leader.node_id).ok_or(ErrorCode::LEADER_NOT_AVAILABLE)?;
+        Ok((address, leader.epoch))
+    }
+
+    /// Drops ended connections, and the topics that their brokers led. To an append without
+    /// acknowledgment, closing the connection is a broker's only way to say that it isn't the leader.
+    fn forget_ended(&mut self) {
+        let mut ended = Vec::new();
+        self.connections.retain(|address: &BrokerAddress, connection: &mut Connection| {
+            let stale = connection.is_stale();
+            if stale {
+                ended.push(address.clone());
+            }
+            !stale
+        });
+        for address in &ended {
+            self.forget_led_by(address);
+        }
+    }
+
+    /// Makes the next operation look up the topics that this broker led.
+    fn forget_led_by(&mut self, ended: &BrokerAddress) {
+        for (topic, partitions) in &self.leaders {
+            for leader in partitions.values() {
+                let Ok(leader) = leader else { continue };
+                if self.brokers.get(&leader.node_id) == Some(ended) {
+                    self.cached_topics.remove(topic);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Reuses an open connection or makes one on demand.
+    fn link(&mut self, address: &BrokerAddress) -> Result<&mut Connection, Error> {
+        // The broker may have closed it while this operation waited for another one.
+        if self.connections.get_mut(address).is_some_and(Connection::is_stale) {
+            self.connections.remove(address);
+            self.forget_led_by(address);
+        }
+        match self.connections.entry(address.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            std::collections::btree_map::Entry::Vacant(entry) => Ok(entry.insert(Connection::connect(address, &self.options)?)),
+        }
+    }
+
+    /// The last metadata broker, the bootstrap brokers, then some of the learned addresses, each once.
+    pub(super) fn candidates(&self) -> Vec<BrokerAddress> {
+        let mut found: Vec<BrokerAddress> = Vec::new();
+        for address in self.metadata_broker.iter().chain(self.seeds.iter()).chain(self.brokers.values().take(LEARNED_BROKERS)) {
+            if !found.contains(address) {
+                found.push(address.clone());
+            }
+        }
+        found
+    }
+
+    /// Asks the candidates in order until one answers.
+    fn refresh(&mut self, names: &BTreeSet<String>) -> Result<(), Error> {
+        let request = MetadataRequest {
+            topics: Some(names.iter().cloned().collect()),
+            allow_auto_topic_creation: false,
+        };
+        let mut last = Error::NoBroker;
+        for candidate in self.candidates() {
+            let result = match self.link(&candidate) {
+                Ok(connection) => answered(connection, &request),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(metadata) => {
+                    self.metadata_broker = Some(candidate);
+                    self.install(metadata, names);
+                    return Ok(());
+                }
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    /// Replaces the snapshot and drops cached connections to removed brokers.
+    fn install(&mut self, metadata: MetadataResponse, names: &BTreeSet<String>) {
+        self.brokers.clear();
+        for broker in metadata.brokers {
+            if let Ok(port) = u16::try_from(broker.port) {
+                self.brokers.insert(broker.node_id, BrokerAddress::new(broker.host, port));
+            }
+        }
+        let retained: BTreeSet<&BrokerAddress> = self.brokers.values().chain(self.metadata_broker.iter()).collect();
+        self.connections.retain(|address: &BrokerAddress, _: &mut Connection| retained.contains(&address));
+        self.cached_topics = names.clone();
+        self.topic_errors.clear();
+        self.leaders.clear();
+        for topic in metadata.topics {
+            if !names.contains(&topic.name) {
+                continue;
+            }
+            if topic.error != ErrorCode::NONE {
+                self.topic_errors.insert(topic.name, topic.error);
+                continue;
+            }
+            let leaders = self.leaders.entry(topic.name).or_default();
+            for part in topic.partitions {
+                let leader = if part.error != ErrorCode::NONE {
+                    Err(part.error)
+                } else if part.leader_id < 0 {
+                    Err(ErrorCode::LEADER_NOT_AVAILABLE)
+                } else {
+                    Ok(Leader { node_id: part.leader_id, epoch: part.leader_epoch })
+                };
+                leaders.insert(part.partition, leader);
+            }
+        }
+    }
+}
+
+/// A failed metadata lookup or broker handshake precedes the operation's own request.
+fn before_operation(error: Error) -> Error {
+    match error {
+        Error::Unknown(cause) => Error::NotSent(cause),
+        other => other,
+    }
+}
+
+/// Only an explicit routing rejection makes it safe to reschedule an append.
+fn refresh_metadata(code: ErrorCode) -> bool {
+    matches!(code, ErrorCode::NOT_LEADER_OR_FOLLOWER | ErrorCode::UNKNOWN_TOPIC_OR_PARTITION | ErrorCode::LEADER_NOT_AVAILABLE)
+        || matches!(code, ErrorCode::FENCED_LEADER_EPOCH | ErrorCode::UNKNOWN_LEADER_EPOCH)
+}
+
+/// Whether the next operation has to look the leader up again. After a storage error (56)
+/// an append may have happened, so it isn't repeated, but another broker may lead by now.
+fn leader_in_doubt(code: ErrorCode) -> bool {
+    refresh_metadata(code) || code == ErrorCode(56)
+}
+
+/// Makes a request whose response is required by the protocol.
+fn answered<R: Request>(connection: &mut Connection, request: &R) -> Result<R::Response, Error> {
+    connection.request(request)?.ok_or(Error::Unknown(Cause::PartitionResponse))
+}
+
+/// Groups one leader's selections into the protocol's topic arrays.
+fn topics<I, T>(group: &[Selected<'_, I>], make: impl Fn(&Selected<'_, I>) -> T) -> Vec<Topic<T>> {
+    let mut topics: BTreeMap<String, Vec<T>> = BTreeMap::new();
+    for selected in group {
+        topics.entry(selected.key.topic.clone()).or_default().push(make(selected));
+    }
+    topics.into_iter().map(|(name, partitions): (String, Vec<T>)| Topic { name, partitions }).collect()
+}
+
+/// Matches each requested position to exactly one response, independent of wire order.
+/// What wasn't asked for is passed over.
+fn match_partitions<I, T, U>(
+    group: &[Selected<'_, I>], received: Vec<Topic<T>>, index: impl Fn(&T) -> i32,
+    finish: impl Fn(&Selected<'_, I>, T) -> Result<U, Error>,
+) -> Vec<Result<U, Error>> {
+    // For each partition: whether it was answered, and the answer unless it was repeated.
+    let mut answers: BTreeMap<&str, BTreeMap<i32, (bool, Option<T>)>> = BTreeMap::new();
+    for selected in group {
+        answers.entry(selected.key.topic.as_str()).or_default().insert(selected.key.partition, (false, None));
+    }
+    for topic in received {
+        let Some(asked) = answers.get_mut(topic.name.as_str()) else { continue };
+        for partition in topic.partitions {
+            if let Some(slot) = asked.get_mut(&index(&partition)) {
+                *slot = (true, if slot.0 { None } else { Some(partition) });
+            }
+        }
+    }
+    group.iter().map(|selected: &Selected<'_, I>| {
+        let asked = answers.get_mut(selected.key.topic.as_str());
+        match asked.and_then(|asked: &mut BTreeMap<i32, (bool, Option<T>)>| asked.get_mut(&selected.key.partition)?.1.take()) {
+            Some(partition) => finish(selected, partition),
+            None => Err(Error::Unknown(Cause::PartitionResponse)),
+        }
+    }).collect()
+}
+
+/// Produces all partitions for one leader in a single request.
+fn produce_to(
+    connection: &mut Connection, group: &[Selected<'_, Vec<u8>>], acks: Acks, timeout_ms: i32,
+) -> Result<Vec<Result<ProduceOutcome, Error>>, Error> {
+    let request = ProduceRequest {
+        acks: acks.wire(), timeout_ms,
+        topics: topics(group, |selected: &Selected<'_, Vec<u8>>| {
+            ProducePartition { partition: selected.key.partition, records: Some(selected.input.clone()) }
+        }),
+    };
+    match connection.request(&request)? {
+        None => Ok(group.iter().map(|_: &Selected<'_, Vec<u8>>| Ok(ProduceOutcome::Unacknowledged)).collect()),
+        Some(answer) => Ok(match_partitions(
+            group, answer.topics, |part: &ProducePartitionResponse| part.partition,
+            |_: &Selected<'_, Vec<u8>>, part: ProducePartitionResponse| produce_result(part),
+        )),
+    }
+}
+
+/// Tells an append from a refusal and from an error that leaves it uncertain.
+pub(super) fn produce_result(part: ProducePartitionResponse) -> Result<ProduceOutcome, Error> {
+    // A replica acknowledgment can fail after the leader has assigned an offset.
+    if part.error != ErrorCode::NONE && part.base_offset >= 0 {
+        return Err(Error::Unknown(Cause::Broker(part.error)));
+    }
+    if refresh_metadata(part.error) {
+        return Err(Error::Broker(part.error));
+    }
+    if part.error == ErrorCode::NONE {
+        return Ok(ProduceOutcome::Appended(part));
+    }
+    // A broker checks these before it appends: a bad or too large batch, topic name, acknowledgment
+    // setting, permission, request, format, policy or compression, or too few replicas in sync.
+    if matches!(part.error.0, 2 | 10 | 17 | 18 | 19 | 21 | 29 | 31 | 35 | 42 | 43 | 44 | 76 | 87) {
+        return Err(Error::Rejected(part));
+    }
+    // Any other error, also one this client doesn't know, may have come after the append.
+    Err(Error::Unknown(Cause::Broker(part.error)))
+}
+
+/// Fetches the selected offsets from one leader.
+fn fetch_from(
+    connection: &mut Connection, group: &[Selected<'_, i64>], options: &FetchOptions,
+) -> Result<Vec<Result<Fetched, Error>>, Error> {
+    let request = FetchRequest {
+        max_wait_ms: options.max_wait_ms, min_bytes: options.min_bytes, max_bytes: options.max_bytes,
+        rack_id: String::new(),
+        topics: topics(group, |selected: &Selected<'_, i64>| FetchPartition {
+            partition: selected.key.partition, leader_epoch: selected.epoch, offset: *selected.input,
+            max_bytes: options.partition_max_bytes,
+        }),
+    };
+    let answer = answered(connection, &request)?;
+    broker_ok(answer.error)?;
+    Ok(match_partitions(group, answer.topics, |part: &FetchPartitionResponse| part.partition,
+        |selected: &Selected<'_, i64>, part: FetchPartitionResponse| fetched(*selected.input, part)))
+}
+
+/// Retains visible records and advances through all complete batches.
+fn fetched(offset: i64, part: FetchPartitionResponse) -> Result<Fetched, Error> {
+    broker_ok(part.error)?;
+    let mut next_offset = offset;
+    let mut records = Vec::new();
+    for mut batch in part.batches.map_err(Error::Records)?.unwrap_or_default() {
+        next_offset = next_offset.max(batch.next_offset().map_err(Error::Records)?);
+        let entries = std::mem::take(&mut batch.records);
+        for record in entries {
+            let position = batch.offset(&record).map_err(Error::Records)?;
+            if position >= offset {
+                let timestamp = batch.timestamp(&record).map_err(Error::Records)?;
+                records.push(FetchedRecord { offset: position, timestamp, record });
+            }
+        }
+    }
+    Ok(Fetched {
+        records, next_offset, high_watermark: part.high_watermark,
+        last_stable_offset: part.last_stable_offset, log_start_offset: part.log_start_offset,
+    })
+}
+
+/// Looks up offsets on one leader.
+fn list_at(
+    connection: &mut Connection, group: &[Selected<'_, Offset>],
+) -> Result<Vec<Result<ListOffsetsPartitionResponse, Error>>, Error> {
+    let request = ListOffsetsRequest {
+        topics: topics(group, |selected: &Selected<'_, Offset>| ListOffsetsPartition {
+            partition: selected.key.partition, leader_epoch: selected.epoch, timestamp: selected.input.wire(),
+        }),
+    };
+    let answer = answered(connection, &request)?;
+    Ok(match_partitions(group, answer.topics, |part: &ListOffsetsPartitionResponse| part.partition,
+        |_: &Selected<'_, Offset>, part: ListOffsetsPartitionResponse| {
+            broker_ok(part.error)?;
+            Ok(part)
+        }))
+}
+
+/// Converts a broker error code into a partition operation error.
+fn broker_ok(code: ErrorCode) -> Result<(), Error> {
+    if code == ErrorCode::NONE { Ok(()) } else { Err(Error::Broker(code)) }
+}

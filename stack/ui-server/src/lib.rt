@@ -16,7 +16,8 @@
 //! answered before the pages; each page's own title and meta entries are
 //! in its document head (`ui::head`, issue #320); a route that redirects
 //! is answered 302 to where its redirects end, and a loop is 500
-//! (issue #330).
+//! (issue #330); a translated page is in the first of the request's
+//! languages that the app has (issue #882).
 
 use http::response::Response;
 use server::{Call, Handler};
@@ -35,6 +36,15 @@ pub fn pages<R: Route + 'static>() -> Handler {
 
 /// The answer to one request for a page.
 pub fn answer<R: Route>(call: &Call) -> Response {
+    respond::<R>(call, |location| {
+        let (status, page) = location.page();
+        document(status, render_document("en", &page))
+    })
+}
+
+/// The answer to one request, with `page` for a location to show: a
+/// redirect and a method that reads no page are answered here.
+fn respond<R: Route>(call: &Call, page: impl FnOnce(&Location<R>) -> Response) -> Response {
     let request = call.request;
     if request.method != "GET" && request.method != "HEAD" {
         return with_field(Response::text(405, "a page is read with GET"), "allow", "GET, HEAD");
@@ -50,9 +60,13 @@ pub fn answer<R: Route>(call: &Call) -> Response {
             Err(_) => Response::text(500, "this page's redirects never end"),
         };
     }
-    let (status, page) = location.page();
+    page(&location)
+}
+
+/// A page's document, as the answer with `status`.
+fn document(status: u16, html: String) -> Response {
     let mut response = with_field(Response::new(status), "content-type", HTML);
-    response.body = render_document("en", &page).into_bytes();
+    response.body = html.into_bytes();
     response
 }
 
@@ -65,6 +79,9 @@ fn with_field(response: Response, name: &str, value: &str) -> Response {
 }
 
 pub mod site;
+mod translated;
+
+pub use translated::{languages, translated_pages};
 
 #[cfg(test)]
 mod tests;

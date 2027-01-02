@@ -12,7 +12,8 @@
 
 use crate::part::{bool_text, Part};
 use crate::roving::{step, Orientation};
-use crate::{Key, Reply, Target};
+use crate::key::Key;
+use crate::reply::{Reply, Target};
 use ui::element::{BuildError, Element};
 
 /// The words of a carousel, in the user's language.

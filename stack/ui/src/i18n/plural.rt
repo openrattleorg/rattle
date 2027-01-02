@@ -43,6 +43,9 @@ impl Plural {
         }
     }
 
+    /// Every category's name.
+    pub(super) const NAMES: [&'static str; 6] = ["zero", "one", "two", "few", "many", "other"];
+
     /// The last part of a message's key: `one` in `files.one`.
     pub fn name(self) -> &'static str {
         match self {
@@ -89,6 +92,18 @@ impl Catalog {
         let message = self.plural(locale, key, &number).unwrap_or(key);
         interpolate(message, &[values, &[("number", number.as_str())]].concat())
     }
+}
+
+/// The categories that a language's whole numbers below a thousand take.
+pub(crate) fn forms(locale: &str) -> Vec<Plural> {
+    let mut found = Vec::new();
+    for number in 0..1000 {
+        let form = Plural::of(locale, number);
+        if !found.contains(&form) {
+            found.push(form);
+        }
+    }
+    found
 }
 
 /// What the rules ask of a number, without its sign.

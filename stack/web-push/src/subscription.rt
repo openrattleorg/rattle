@@ -1,0 +1,64 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! What a browser gives for its address: where to send, and the two values that encrypt for it (RFC 8291, section 2).
+
+use crate::Error;
+use client::url::Url;
+use crypto::p256::VerifyingKey;
+use json::Value;
+use session::base64url;
+use std::fmt;
+
+/// The longest subscription read, in bytes.
+pub const MAX_SUBSCRIPTION: usize = 4096;
+
+/// One browser that a message can be sent to. Keep it like a password: who has it and the server's key can send.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Subscription {
+    endpoint: String,
+    pub(crate) key: [u8; 65],
+    pub(crate) auth: [u8; 16],
+}
+
+impl Subscription {
+    /// Reads the JSON that the page's `Update::Subscribed` holds. The key is checked to be a point of P-256.
+    pub fn read(text: &str) -> Result<Subscription, Error> {
+        let bad = Error::Subscription;
+        if text.len() > MAX_SUBSCRIPTION {
+            return Err(bad("it is too long"));
+        }
+        let value = json::decode(text).map_err(|_| bad("it is not JSON"))?;
+        let endpoint = value.get("endpoint").and_then(Value::as_str).ok_or(bad("it has no endpoint"))?;
+        Url::parse(endpoint).map_err(|_| bad("its endpoint is not an address"))?;
+        let part = |name| {
+            let text = value.get("keys").and_then(|keys| keys.get(name)).and_then(Value::as_str);
+            text.and_then(|text| base64url::decode(text).ok())
+        };
+        let key = part("p256dh").and_then(|key| <[u8; 65]>::try_from(key).ok()).ok_or(bad("its key does not have 65 bytes"))?;
+        VerifyingKey::from_bytes(&key).map_err(|_| bad("its key is not a point of P-256"))?;
+        let auth = part("auth").and_then(|auth| <[u8; 16]>::try_from(auth).ok()).ok_or(bad("its secret does not have 16 bytes"))?;
+        Ok(Subscription { endpoint: endpoint.to_owned(), key, auth })
+    }
+
+    /// The JSON that `read` takes, to keep it.
+    pub fn to_json(&self) -> String {
+        let text = |text: String| Value::String(text);
+        let keys = vec![("p256dh".to_owned(), text(base64url::encode(&self.key))), ("auth".to_owned(), text(base64url::encode(&self.auth)))];
+        json::encode(&Value::Object(vec![("endpoint".to_owned(), text(self.endpoint.clone())), ("keys".to_owned(), Value::Object(keys.into()))].into()))
+    }
+
+    /// Its address at the push service, which no other subscription has.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+}
+
+impl fmt::Debug for Subscription {
+    /// Without the address and the secret: who has them can bother the person.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Subscription(..)")
+    }
+}

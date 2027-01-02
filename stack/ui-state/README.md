@@ -57,6 +57,7 @@ Signals and the app runtime for the Rattle UI library: the `ui-state` layer of [
 | A child reads its nearest provider, and switching scopes moves the signal subscription | `descendants_read_the_nearest_provider_of_each_type`, `changing_context_moves_the_effect_subscription` |
 | A locale change wakes only the signal readers that subscribed; numeric-reader wake/reread is tested | `i18n::locale_reads_subscribe_and_wake_only_their_readers`, `i18n::locale_is_normalized_at_entry` |
 | A message with values, counted or not, follows the locale and wakes only the readers that subscribed | `i18n::filled_messages_follow_the_locale_and_wake_their_readers` |
+| A change of language keeps the app's other state, and where the view has the same elements in both languages it patches only texts and attributes | `i18n::a_change_of_language_keeps_the_apps_state_and_its_elements` |
 | An app runtime renders translated text after locale messages using untracked reads, not component subscriptions | `i18n::an_app_renders_translations_and_fallbacks_when_locale_changes` |
 | A write wakes every reader of that signal once, in the order they first read it, and no one else | `signals_wake_exactly_their_readers_in_order`, against a plain model over 400 generated runs |
 | A handle to a dropped signal never reads the value that took its slot | `a_dropped_handle_never_reads_the_value_that_reused_its_slot` |
@@ -613,6 +614,11 @@ that the catalog has, and `direction` says which way it is written, for the
 page's `dir`; [ui's README](../ui/README.md#plural-forms-and-the-users-languages)
 has the rules. In a browser, [`ui_web::languages()`](../ui-web/README.md#the-users-languages)
 gives that list.
+
+The locale is state like any other: a change of it redraws the texts and leaves
+the rest of the app's state where it is. The elements stay too, as long as the
+view makes the same ones in both languages
+(`a_change_of_language_keeps_the_apps_state_and_its_elements`).
 
 ## Props, callbacks and pure children
 

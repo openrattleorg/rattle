@@ -1109,12 +1109,18 @@ function the_app_speaks_the_browsers_languages(wasm) {
         }
         speak(["en"]);
         const stop = mount(host, new WebAssembly.Instance(wasm).exports);
-        const paragraph = host.firstElementChild;
+        const paragraph = host.firstElementChild, field = paragraph.querySelector("input");
+        field.focus();
+        field.value = "Ada";
+        field.dispatchEvent(new Event("input", {bubbles: true}));
+        field.setSelectionRange(1, 2);
         speak(["de", "en"]);
-        check(shown() === "en Good morning", "nothing changes before the browser says so: " + shown());
+        check(shown() === "en Good morning, Ada", "nothing changes before the browser says so: " + shown());
         window.dispatchEvent(new Event("languagechange"));
-        check(shown() === "de Guten Morgen", "the app followed the change: " + shown());
-        check(host.firstElementChild === paragraph, "the change kept the element");
+        check(shown() === "de Guten Morgen, Ada", "the app followed the change and kept the name: " + shown());
+        check(host.firstElementChild === paragraph && paragraph.querySelector("input") === field, "the change kept the elements");
+        check(field.ariaLabel === "Ihr Name" && field.value === "Ada", "the field has a new label and the text typed");
+        check(document.activeElement === field && field.selectionStart === 1 && field.selectionEnd === 2, "the field kept the cursor");
         stop();
         window.dispatchEvent(new Event("languagechange"));
         check(host.childNodes.length === 0, "a stopped app hears nothing");

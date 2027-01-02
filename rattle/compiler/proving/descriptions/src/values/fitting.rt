@@ -28,6 +28,8 @@ enum Unfitted<'a> {
     /// This part of its owner, whose impl the arguments are for. The part has a bound of its own.
     Part(Value<'a>, Value<'a>, BoundRef<'a>),
     Impl(ImplRef<'a>, Arguments<'a>),
+    /// An assumed one that takes this many lifetimes, with its trait's arguments at those.
+    Assumed(Value<'a>, usize, Arguments<'a>),
 }
 
 /// An impl or a future's type, whose own witnesses are being fitted.
@@ -163,13 +165,17 @@ impl<'a> Values<'a> {
         bound: BoundRef<'a>,
         outer: &Arguments<'a>,
     ) -> Result<Option<Wanted<'a>>, Error> {
-        let Node::Built(HeadRef::Impl(it), at) = self.node(witness) else {
-            return Ok(None);
-        };
         if bound.binds > 0 && outer.taken.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Wanted::new(bound.ty, outer, Unfitted::Impl(it, at))?))
+        let unfitted = match self.node(witness) {
+            Node::Built(HeadRef::Impl(it), at) => Unfitted::Impl(it, at),
+            _ if let Some(it) = self.by_lifetimes.iter().find(|it| it.0.is(witness)) => {
+                Unfitted::Assumed(it.0.clone(), it.1, it.2.clone())
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Wanted::new(bound.ty, outer, unfitted)?))
     }
 
     /// Evaluates the bound's next argument. After the last one, it matches an impl's header with them.
@@ -206,7 +212,39 @@ impl<'a> Values<'a> {
                     next: 0,
                 })
             }
+            Unfitted::Assumed(general, count, declared) => {
+                let own = Arguments::none().with_arguments(count).regions;
+                let regions = self.match_assumed(&declared, &found, own.clone());
+                Ok(Step::Done(Ok(if regions == own {
+                    general
+                } else {
+                    self.given(&general, regions)
+                })))
+            }
         }
+    }
+
+    /// The lifetimes that an assumed witness is given where its trait's arguments are `wanted`. As in the statement,
+    /// the last place of each one decides.
+    fn match_assumed(
+        &mut self,
+        declared: &Arguments<'a>,
+        wanted: &Arguments<'a>,
+        mut regions: Vec<Region>,
+    ) -> Vec<Region> {
+        let mut pending = pairs_inside(declared, wanted, &mut regions);
+        while let Some((one, other)) = pending.pop() {
+            let other = self.given_inside(other);
+            if let (Some((head, inner)), Some((same, actual))) = (
+                one.as_added().spelled_out(),
+                other.as_added().spelled_out(),
+            )
+                && head == same
+            {
+                pending.append(&mut pairs_inside(inner, actual, &mut regions));
+            }
+        }
+        regions
     }
 
     /// An assumed bound on a generic associated type is given that type's lifetimes.
@@ -374,4 +412,29 @@ fn match_lifetimes<'a>(
         .children()
         .zip(given.values.iter().cloned())
         .collect()
+}
+
+/// Sets each lifetime that an assumed bound takes to the wanted one in its place. It gives the values of both, with
+/// the first ones last.
+fn pairs_inside<'a>(
+    declared: &Arguments<'a>,
+    wanted: &Arguments<'a>,
+    regions: &mut Vec<Region>,
+) -> Vec<(Value<'a>, Value<'a>)> {
+    for (one, other) in declared.regions.iter().zip(wanted.regions.iter()) {
+        if let Region::Argument(index) = one
+            && let Some(own) = regions.get_mut(*index)
+            && *other != Region::Unknown
+        {
+            *own = other.clone();
+        }
+    }
+    let mut pairs: Vec<_> = declared
+        .values
+        .iter()
+        .cloned()
+        .zip(wanted.values.iter().cloned())
+        .collect();
+    pairs.reverse();
+    pairs
 }

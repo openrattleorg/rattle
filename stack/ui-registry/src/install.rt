@@ -1,0 +1,176 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! Puts a component into a project: its files under `components/`, and a
+//! `mod.rt` beside them when there is none.
+
+use crate::publish::code;
+use crate::registry::Registry;
+use crate::{at, Refused};
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+/// The folder in a project that this crate writes to.
+pub const FOLDER: &str = "components";
+
+/// What to do with a file that is there already and is not the registry's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Existing {
+    /// Write nothing at all, and name the files.
+    Stop,
+    /// Put the registry's in its place.
+    Replace,
+    /// Leave it, and write the others.
+    Keep,
+}
+
+/// What happened to one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Done {
+    Written,
+    /// It was there, byte for byte.
+    Same,
+    Replaced,
+    Kept,
+}
+
+/// What an install did, and what is left for the project to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub files: Vec<(PathBuf, Done)>,
+    /// Lines that the project's own `components/mod.rt` does not have yet.
+    pub declare: Vec<String>,
+    /// The crates that the project has to have.
+    pub crates: Vec<String>,
+}
+
+/// Installs the component `name` into `project`, a folder that exists.
+pub fn install(registry: &Registry, name: &str, project: &Path, existing: Existing) -> Result<Installed, Refused> {
+    let component = registry.catalog.component(name);
+    let component = component.ok_or_else(|| Refused(format!("the registry has no component {name:?}")))?;
+    let folder = fs::canonicalize(project).map_err(|error| at(project, error))?;
+    if !folder.is_dir() {
+        return Err(Refused(format!("{} is not a folder", project.display())));
+    }
+    let folder = folder.join(FOLDER);
+
+    // Nothing is written in this part.
+    let mut plan = Vec::new();
+    let mut differ = Vec::new();
+    for path in &component.files {
+        let bytes = registry.file(path)?;
+        let to = folder.join(path);
+        let done = match there(&folder, path)? {
+            None => Done::Written,
+            Some(old) if old == bytes => Done::Same,
+            Some(_) => match existing {
+                Existing::Replace => Done::Replaced,
+                Existing::Keep => Done::Kept,
+                Existing::Stop => {
+                    differ.push(to.display().to_string());
+                    continue;
+                }
+            },
+        };
+        plan.push((to, bytes, done));
+    }
+    let mods = folder.join("mod.rt");
+    let declared = there(&folder, "mod.rt")?;
+    if !differ.is_empty() {
+        let files = differ.join("\n  ");
+        return Err(Refused(format!(
+            "nothing was written; these files are there and are not the registry's (--replace or --keep):\n  {files}"
+        )));
+    }
+
+    for (to, bytes, done) in &plan {
+        match done {
+            Done::Written => create(to, bytes)?,
+            Done::Replaced => replace(to, bytes)?,
+            Done::Same | Done::Kept => {}
+        }
+    }
+    let modules = component.files.iter().filter(|path| !path.contains('/')).filter_map(|path| path.strip_suffix(".rt"));
+    let mut declare: Vec<String> = modules.map(|module| format!("pub mod {module};")).collect();
+    let mut files: Vec<(PathBuf, Done)> = plan.into_iter().map(|(to, _, done)| (to, done)).collect();
+    match declared {
+        None => {
+            // A program uses only a part of what a component offers.
+            let head = "// Components of a registry. A file here is the project's own, to be changed as it needs.\n";
+            create(&mods, format!("{head}#![allow(dead_code, unused_imports)]\n\n{}\n", declare.join("\n")).as_bytes())?;
+            files.push((mods, Done::Written));
+            declare.clear();
+        }
+        Some(text) => {
+            let text = String::from_utf8_lossy(&text).into_owned();
+            let there: Vec<String> = code(&text).lines().map(declaration).collect();
+            // `mod x;` counts, however public the project made it.
+            declare.retain(|line| {
+                let line = line.trim_start_matches("pub ");
+                let public = format!(" {line}");
+                !there.iter().any(|has| has == line || (has.starts_with("pub") && has.ends_with(&public)))
+            });
+        }
+    }
+    Ok(Installed { files, declare, crates: component.crates.clone() })
+}
+
+/// A line with one space wherever it has some.
+fn declaration(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<&str>>().join(" ").replace(" ;", ";")
+}
+
+/// The bytes at `path` under `folder`, or `None` where nothing is. A link on
+/// the way there, or at the end, is refused: it can lead out of the project.
+fn there(folder: &Path, path: &str) -> Result<Option<Vec<u8>>, Refused> {
+    let end = folder.join(path);
+    let mut at_now = folder.to_path_buf();
+    for part in std::iter::once("").chain(path.split('/')) {
+        if !part.is_empty() {
+            at_now.push(part);
+        }
+        let kind = match fs::symlink_metadata(&at_now) {
+            Ok(kind) => kind,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(at(&at_now, error)),
+        };
+        if kind.file_type().is_symlink() {
+            return Err(Refused(format!("{} is a link, and nothing is written through one", at_now.display())));
+        }
+        if at_now == end && !kind.is_file() {
+            return Err(Refused(format!("{} is there and is not a file", at_now.display())));
+        }
+        if at_now != end && !kind.is_dir() {
+            return Err(Refused(format!("{} is there and is not a folder", at_now.display())));
+        }
+    }
+    fs::read(&end).map(Some).map_err(|error| at(&end, error))
+}
+
+/// Writes a new file, or none: a part of one is taken away again.
+fn create(to: &Path, bytes: &[u8]) -> Result<(), Refused> {
+    if let Some(folder) = to.parent() {
+        fs::create_dir_all(folder).map_err(|error| at(folder, error))?;
+    }
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(to).map_err(|error| at(to, error))?;
+    file.write_all(bytes).map_err(|error| {
+        let _ = fs::remove_file(to);
+        at(to, error)
+    })
+}
+
+/// Writes the new text beside the file and moves it there, so the file is the
+/// old one or the new one and never a part.
+fn replace(to: &Path, bytes: &[u8]) -> Result<(), Refused> {
+    let name = |n: u32| to.with_extension(format!("rt.{n}.new"));
+    // One that is there is not ours: it is left, and the next name is taken.
+    let beside = (0..1000).map(name).find(|path| fs::symlink_metadata(path).is_err()).unwrap_or_else(|| name(0));
+    create(&beside, bytes)?;
+    fs::rename(&beside, to).map_err(|error| {
+        let _ = fs::remove_file(&beside);
+        at(to, error)
+    })
+}

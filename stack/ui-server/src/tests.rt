@@ -1,5 +1,7 @@
 //! Pages served with their status: found, not found and failed.
 
+mod translated;
+
 use super::{pages, HTML};
 use client::request::Request;
 use client::Options;
@@ -89,12 +91,17 @@ impl Route for Page {
 }
 
 fn serving(run: impl FnOnce(&str)) {
+    serving_with(pages::<Page>(), run);
+}
+
+/// Serves `site` behind an API of the program's own.
+fn serving_with(site: Handler, run: impl FnOnce(&str)) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = server::Server::new(listener).unwrap();
     let stopper = server.stopper();
     let api: Handler = Box::new(|_: &Call| Response::text(200, "api"));
-    let router = Router::new().route("GET", "/api/status", api).fallback(pages::<Page>());
+    let router = Router::new().route("GET", "/api/status", api).fallback(site);
     let serving = std::thread::spawn(move || server.serve(router));
     run(&format!("http://{address}"));
     stopper.stop(Duration::from_secs(5));
@@ -308,7 +315,12 @@ fn a_refused_header_is_a_500_and_not_a_panic() {
 #[test]
 fn no_page_answer_can_panic_by_construction() {
     // A program built with Rattle aborts on a panic, so the code that answers a page must not have a way to one.
-    for (file, source) in [("lib.rt", include_str!("lib.rt")), ("site.rs", include_str!("site.rs"))] {
+    let sources = [
+        ("lib.rt", include_str!("lib.rt")),
+        ("site.rs", include_str!("site.rs")),
+        ("translated.rt", include_str!("translated.rt")),
+    ];
+    for (file, source) in sources {
         let found = no_panic::sites(source);
         assert!(found.is_empty(), "{file} can panic here: {found:?}");
     }

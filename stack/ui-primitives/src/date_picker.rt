@@ -5,7 +5,8 @@
 
 use crate::calendar::{Calendar, Words};
 use crate::part::{bool_text, open_text, Part};
-use crate::{Key, Reply, Target};
+use crate::key::Key;
+use crate::reply::{Reply, Target};
 use datetime::calendar::Date;
 use ui::element::{BuildError, Element};
 

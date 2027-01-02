@@ -34,7 +34,8 @@ pub struct FetchPartitionResponse {
     pub last_stable_offset: i64,
     pub log_start_offset: i64,
     pub preferred_replica: i32,
-    pub batches: Option<Vec<RecordBatch>>,
+    /// A null or decoded batch set, or an error confined to this partition’s record field.
+    pub batches: Result<Option<Vec<RecordBatch>>, Error>,
 }
 
 /// The broker and partition results of a full fetch.
@@ -105,8 +106,11 @@ fn read_partition(reader: &mut Reader<'_>) -> Result<FetchPartitionResponse, Err
     }
     let preferred_replica = reader.i32()?;
     let batches = match reader.nullable_bytes()? {
-        Some(bytes) => Some(reader.within(bytes, read_batches)?),
-        None => None,
+        Some(bytes) => match reader.within_counted(bytes, read_batches) {
+            Err(Error::ElementLimit) => return Err(Error::ElementLimit),
+            result => result.map(Some),
+        },
+        None => Ok(None),
     };
     reader.skip_tags()?;
     Ok(FetchPartitionResponse {

@@ -1,0 +1,108 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A registry to read from: a folder that `publish` wrote, or the same folder
+//! behind an `https://` address.
+
+use crate::catalog::{checksum, Catalog, FILE, MAX_BYTES};
+use crate::{at, Refused};
+use client::request::Request;
+use client::{Options, Roots};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Where the files are read from.
+#[derive(Clone, Debug)]
+enum Place {
+    Folder(PathBuf),
+    Server { base: String, roots: Arc<Roots> },
+}
+
+/// A registry whose catalog has been read and judged.
+#[derive(Clone, Debug)]
+pub struct Registry {
+    place: Place,
+    pub catalog: Catalog,
+}
+
+impl Registry {
+    /// Reads the catalog at `address`: an `https://` address, for which `roots`
+    /// says whom to trust, or a folder. No other scheme is taken.
+    pub fn open(address: &str, roots: Option<Arc<Roots>>) -> Result<Registry, Refused> {
+        let place = if let Some((scheme, _)) = address.split_once("://") {
+            if !scheme.eq_ignore_ascii_case("https") {
+                return Err(Refused(format!("{address}: a registry on a server is read over https only")));
+            }
+            if address.contains(['?', '#']) {
+                return Err(Refused(format!("{address}: the address of a registry has no `?` and no `#`")));
+            }
+            let roots = roots.ok_or_else(|| {
+                Refused(format!("{address}: name the certificates to trust with --roots FILE (PEM)"))
+            })?;
+            Place::Server { base: address.trim_end_matches('/').to_string(), roots }
+        } else {
+            let folder = Path::new(address);
+            Place::Folder(fs::canonicalize(folder).map_err(|error| at(folder, error))?)
+        };
+        let bytes = place.read(FILE)?;
+        let text = String::from_utf8(bytes).map_err(|_| Refused("the catalog is not UTF-8".to_string()))?;
+        Ok(Registry { catalog: Catalog::decode(&text)?, place })
+    }
+
+    /// A file of the catalog, whose bytes are those that the catalog promises.
+    pub fn file(&self, path: &str) -> Result<Vec<u8>, Refused> {
+        let promised = self.catalog.checksum(path);
+        let promised = promised.ok_or_else(|| Refused(format!("the catalog does not have {path:?}")))?;
+        let bytes = self.place.read(path)?;
+        let sum = checksum(&bytes);
+        if sum != promised {
+            return Err(Refused(format!("{path}: the SHA-256 is {sum}, and the catalog says {promised}")));
+        }
+        Ok(bytes)
+    }
+}
+
+impl Place {
+    /// The bytes of the file at `path`, at most `MAX_BYTES` of them.
+    fn read(&self, path: &str) -> Result<Vec<u8>, Refused> {
+        match self {
+            Place::Folder(folder) => {
+                let from = folder.join(path);
+                let real = fs::canonicalize(&from).map_err(|error| at(&from, error))?;
+                if !real.starts_with(folder) {
+                    return Err(Refused(format!("{} is outside the registry", from.display())));
+                }
+                let mut bytes = Vec::new();
+                let file = fs::File::open(&real).map_err(|error| at(&real, error))?;
+                file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|error| at(&real, error))?;
+                if bytes.len() > MAX_BYTES {
+                    return Err(Refused(format!("{} has more than {MAX_BYTES} bytes", from.display())));
+                }
+                Ok(bytes)
+            }
+            Place::Server { base, roots } => {
+                let url = format!("{base}/{path}");
+                let options = Options { max_body: MAX_BYTES, tls: Some(Arc::clone(roots)), ..Options::default() };
+                let answer = Request::new("GET", &url).and_then(|request| client::send(&request, &options));
+                let answer = answer.map_err(|error| Refused(format!("{url}: {error:?}")))?;
+                if answer.status != 200 {
+                    return Err(Refused(format!("{url}: the server answered {}", answer.status)));
+                }
+                Ok(answer.body)
+            }
+        }
+    }
+}
+
+/// The roots in a PEM file.
+pub fn roots(file: &Path) -> Result<Arc<Roots>, Refused> {
+    let text = fs::read_to_string(file).map_err(|error| at(file, error))?;
+    let refused = |error: &dyn std::fmt::Display| Refused(format!("{}: {error}", file.display()));
+    let certificates = tls::pem::certificates(&text).map_err(|error| refused(&error))?;
+    let roots = Roots::from_der(certificates.iter().map(Vec::as_slice)).map_err(|error| refused(&error))?;
+    Ok(Arc::new(roots))
+}

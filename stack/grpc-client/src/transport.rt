@@ -1,14 +1,12 @@
 // Copyright 2027 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
+use client::transport::{connect_tcp, Transport};
 use client::url::Url;
 use tls::client::{ClientConfig, ServerName};
-use tls::stream::TlsStream;
 use x509::trust::RootVerifier;
 
 use crate::{ConnectError, Options};
@@ -42,159 +40,23 @@ pub(crate) fn secure_config(url: &Url, options: &Options) -> Result<Arc<ClientCo
     Ok(Arc::new(config))
 }
 
-/// The remaining time for an operation on this deadline.
-pub(crate) fn time_left(deadline: Instant) -> io::Result<Duration> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        Err(io::ErrorKind::TimedOut.into())
-    } else {
-        Ok(left)
-    }
-}
-
-/// Whether a blocking socket operation ran out of time.
-pub(crate) fn timed_out(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
-}
-
-/// Resolves the endpoint and tries its addresses within the connection deadline.
-fn connect_to(url: &Url, deadline: Instant) -> io::Result<TcpStream> {
-    if let Ok(ip) = url.host.parse() {
-        return TcpStream::connect_timeout(&SocketAddr::new(ip, url.port), time_left(deadline)?);
-    }
-    // Only name lookup needs a helper. The system resolver has no deadline.
-    let (host, port) = (url.host.clone(), url.port);
-    let (send, receive) = mpsc::channel();
-    std::thread::Builder::new().spawn(move || {
-        let addresses: io::Result<Vec<SocketAddr>> = (host.as_str(), port).to_socket_addrs().map(Iterator::collect);
-        let _ = send.send(addresses);
-    })?;
-    let addresses = match receive.recv_timeout(time_left(deadline)?) {
-        Ok(found) => found?,
-        Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
-        Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::Other.into()),
-    };
-    let mut error = io::ErrorKind::NotFound.into();
-    for address in addresses {
-        match TcpStream::connect_timeout(&address, time_left(deadline)?) {
-            Ok(socket) => return Ok(socket),
-            Err(failed) => error = failed,
-        }
-    }
-    Err(error)
-}
-
-/// One TCP connection, optionally carrying a verified TLS session.
-pub(crate) enum Transport {
-    Plain(TcpStream),
-    Tls(TlsStream<TcpStream>),
-}
-
-impl Transport {
-    /// Connects and verifies ALPN before returning a TLS transport.
-    pub(crate) fn connect(url: &Url, options: &Options, deadline: Instant) -> Result<Transport, ConnectError> {
-        let config = if url.secure { Some(secure_config(url, options)?) } else { None };
-        let socket = connect_to(url, deadline).map_err(ConnectError::io)?;
-        socket.set_nodelay(true).map_err(ConnectError::io)?;
-        if let Some(config) = config {
-            let tls = TlsStream::connect(socket, config, Some(deadline)).map_err(|error: tls::stream::ConnectError| match error {
-                tls::stream::ConnectError::Io(error) => ConnectError::io(error),
-                tls::stream::ConnectError::Tls(error) => ConnectError::Tls(error),
-            })?;
+/// Opens a socket after validating the gRPC endpoint, then negotiates h2 over TLS.
+pub(crate) fn connect(url: &Url, options: &Options, deadline: Instant) -> Result<Transport, ConnectError> {
+    let config = if url.secure { Some(secure_config(url, options)?) } else { None };
+    let socket = connect_tcp(&url.host, url.port, deadline).map_err(ConnectError::io)?;
+    socket.set_nodelay(true).map_err(ConnectError::io)?;
+    if let Some(config) = config {
+        let wire = Transport::tls(socket, config, deadline).map_err(|error: tls::stream::ConnectError| match error {
+            tls::stream::ConnectError::Io(error) => ConnectError::io(error),
+            tls::stream::ConnectError::Tls(error) => ConnectError::Tls(error),
+        })?;
+        if let Transport::Tls(tls) = &wire {
             if tls.alpn().as_deref() != Some(b"h2".as_slice()) {
                 return Err(ConnectError::Alpn);
             }
-            Ok(Transport::Tls(tls))
-        } else {
-            Ok(Transport::Plain(socket))
         }
-    }
-
-    /// The underlying socket for I/O settings and shutdown.
-    pub(crate) fn socket(&self) -> &TcpStream {
-        match self {
-            Transport::Plain(socket) => socket,
-            Transport::Tls(tls) => tls.get_ref(),
-        }
-    }
-
-    /// Stops a connection that may have an incomplete write.
-    pub(crate) fn abort(&self) {
-        let _ = self.socket().shutdown(Shutdown::Both);
-    }
-
-    /// Applies an absolute deadline, or switches the socket to nonblocking I/O.
-    fn prepare(&mut self, deadline: Option<Instant>, writing: bool) -> io::Result<()> {
-        if let Transport::Tls(tls) = self {
-            tls.set_deadline(deadline);
-        }
-        let Some(deadline) = deadline else { return self.socket().set_nonblocking(true) };
-        if let Transport::Plain(socket) = self {
-            let left = time_left(deadline)?;
-            let set = if writing { socket.set_write_timeout(Some(left)) } else { socket.set_read_timeout(Some(left)) };
-            // macOS may refuse the timeout on an ended socket. The I/O says why it ended.
-            if let Err(error) = set {
-                if error.kind() != io::ErrorKind::InvalidInput {
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Reads application bytes, including TLS data already buffered in memory.
-    pub(crate) fn read(&mut self, buf: &mut [u8], deadline: Instant, ready_only: bool) -> io::Result<Option<usize>> {
-        loop {
-            time_left(deadline)?;
-            self.prepare(Some(deadline), false)?;
-            if ready_only {
-                // TLS keeps the deadline: it can read many records that carry no data before it returns.
-                self.socket().set_nonblocking(true)?;
-            }
-            let read = match self {
-                Transport::Plain(socket) => socket.read(buf),
-                Transport::Tls(tls) => tls.read(buf),
-            };
-            if ready_only {
-                self.socket().set_nonblocking(false)?;
-            }
-            match read {
-                Ok(n) => return Ok(Some(n)),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if ready_only && error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    /// None is for best-effort cleanup after a deadline. It must never wait.
-    pub(crate) fn write(&mut self, mut bytes: &[u8], deadline: Option<Instant>) -> io::Result<()> {
-        self.prepare(deadline, true)?;
-        let result = (|| {
-            while !bytes.is_empty() {
-                if deadline.is_some() {
-                    self.prepare(deadline, true)?;
-                }
-                let piece = &bytes[..bytes.len().min(16 * 1024)];
-                let written = match self {
-                    Transport::Plain(socket) => socket.write(piece),
-                    Transport::Tls(tls) => tls.write(piece),
-                };
-                match written {
-                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                    Ok(n) => bytes = &bytes[n..],
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            match self {
-                Transport::Plain(_) => Ok(()),
-                Transport::Tls(tls) => tls.flush(),
-            }
-        })();
-        if deadline.is_none() {
-            self.socket().set_nonblocking(false)?;
-        }
-        result
+        Ok(wire)
+    } else {
+        Ok(Transport::Plain(socket))
     }
 }

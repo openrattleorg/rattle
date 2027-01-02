@@ -805,3 +805,50 @@ fn tls_checks_the_host_of_the_url() {
     assert!(matches!(error, Some(ConnectError::Tls(_))), "{error:?}");
     server.join().unwrap();
 }
+
+#[test]
+fn a_tls_connection_says_goodbye_after_its_last_deadline() {
+    let url = transport::endpoint("https://localhost:443").unwrap();
+    let mut open = Vec::new();
+    for write_last in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let config = server_config(&[b"h2"]);
+        let server = thread::spawn(move || {
+            let mut peer = TlsPeer::accept(listener, config).unwrap();
+            let mut byte = [0; 1];
+            assert_eq!(peer.read(&mut byte).unwrap(), 1);
+            peer.write_all(b"b").unwrap();
+            while peer.read(&mut byte).unwrap() != 0 {}
+            // Not ok if the socket ended without close_notify.
+            assert!(peer.conn.end_of_input().is_ok(), "write last: {write_last}");
+        });
+        let config = transport::secure_config(&url, &trusting()).unwrap();
+        let wire = Transport::tls(socket, config, Instant::now() + Duration::from_secs(30)).unwrap_or_else(|_| panic!("no TLS"));
+        open.push((write_last, wire, server));
+    }
+    let plenty = Instant::now() + Duration::from_secs(30);
+    for (_, wire, _) in &mut open {
+        let mut byte = [0; 1];
+        wire.write(b"a", Some(plenty)).unwrap();
+        assert_eq!(wire.read(&mut byte, plenty, false).unwrap(), Some(1));
+    }
+    // The last operation has a short deadline and nothing to wait for. On a busy machine the deadline can be
+    // over before the operation has set it, so that one is repeated with a new deadline.
+    let mut last = Instant::now();
+    for (write_last, wire, _) in &mut open {
+        loop {
+            last = Instant::now() + Duration::from_millis(300);
+            let done = if *write_last { wire.write(b"", Some(last)) } else { wire.read(&mut [], last, false).map(|_: Option<usize>| ()) };
+            match done {
+                Ok(()) => break,
+                Err(error) => assert!(timed_out(&error), "{error:?}"),
+            }
+        }
+    }
+    thread::sleep(last.saturating_duration_since(Instant::now()) + Duration::from_millis(50));
+    for (_, wire, server) in open {
+        drop(wire);
+        server.join().unwrap();
+    }
+}

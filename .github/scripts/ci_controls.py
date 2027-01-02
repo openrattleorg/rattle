@@ -560,7 +560,15 @@ CONTROLS = [
     # The job that runs them can be red and ci-ok still green.
     (ANTT, "needs: [changes, antt, stack, stack-rattle, repo]", "needs: [changes, antt, stack-rattle, repo]",
      "test_check.SameAsCi", "test_ci_runs_what_check_runs"),
+    # The Rust code is scanned each night: without its line, or without the schedule, nothing scans it.
+    ("workflows/codeql-rust.yml", "language: [rust]", "language: [python]", "test_workflow_limits", "test_the_repository_follows_the_rule"),
+    ("workflows/codeql-rust.yml", "  schedule:\n    - cron: \"23 2 * * *\"\n", "", "test_workflow_limits", "test_the_repository_follows_the_rule"),
+    # A change of AnTT's code starts its other platforms, here and after a merge by the bot.
+    ("workflows/platforms.yml", "    paths: [\"antt/**\", \"!antt/docs/**\", \"!antt/**/*.md\", \"!antt/*.md\", \".github/workflows/platforms.yml\"]",
+     "    paths: [\"antt/docs/**\", \".github/workflows/platforms.yml\"]", "test_automerge_bot.MainGateDispatch", "test_platforms_starts_for_the_files_that_the_bot_starts_it_for"),
     # --before-ci leaves out a step that no job of CI runs.
+    (CHECK, 'script("no_secrets.py", base, "HEAD"))', 'script("no_secrets.py", base, "HEAD"), job="repo")',
+     "test_check.SameAsCi", "test_ci_runs_what_check_runs"),
     (CHECK, '"--all", "--check"], "antt", cargo)', '"--all", "--check"], "antt", cargo, job="antt")',
      "test_check.SameAsCi", "test_ci_runs_what_check_runs"),
     # --before-ci also skips the merge with main, which CI needs before it can start.
@@ -1117,6 +1125,18 @@ CONTROLS = [
     # A path that a change ahead gives an owner is judged as if it had none.
     ("workflows/trusted-base.yml", "for f in .github/CODEOWNERS MAINTAINERS; do", "for f in MAINTAINERS; do",
      "test_merge_queue", "test_the_owners_are_those_of_the_change_ahead"),
+    # A pass after a gate run reads every open pull request again, whatever its checks say.
+    ("scripts/automerge_bot.py", "            if quick and G.checks_reasons(", "            if False and G.checks_reasons(",
+     "test_automerge_bot", "test_only_those_with_green_checks_are_read"),
+    # A landing gate that antt code alone needs keeps every other pull request from being judged.
+    ("scripts/automerge_bot.py", 'G.checks_reasons(head_checks(raw["head"]["sha"]), [])', 'G.checks_reasons(head_checks(raw["head"]["sha"]))',
+     "test_automerge_bot", "test_only_those_with_green_checks_are_read"),
+    # A whole pass that was cancelled while it waited counts as done, so the authors are told nothing for hours.
+    ("scripts/automerge_bot.py", 'run["conclusion"] not in ("cancelled", "skipped")', 'True',
+     "test_automerge_bot", "test_a_whole_pass_is_started_when_an_hour_had_none"),
+    # A merge that GitHub names nobody for, as it does for the bot's own, counts as a person's.
+    ("scripts/automerge_bot.py", '.get("__typename") == "User"}', '.get("__typename") != "Bot"}',
+     "test_automerge_bot", "test_only_the_comments_of_what_no_person_merged_are_read"),
     # What the queue merged starts no gate of main and thanks nobody.
     ("scripts/automerge_bot.py", "                owed.append(item)\n", "                pass\n",
      "test_merge_queue", "test_a_merge_of_the_queue_is_owed_until_it_is_thanked"),

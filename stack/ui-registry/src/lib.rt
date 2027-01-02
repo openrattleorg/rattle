@@ -1,0 +1,58 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! `ui-registry`: ready-made components copied into a project, from a folder
+//! or from a server over HTTPS. Issue #887.
+//!
+//! Owns: the catalog of a crate of components, made from the crate itself
+//! (`publish`); reading a registry (`registry`); and putting the files of one
+//! component into a project (`install`). Never absorbs: the components
+//! (`ui-primitives`), or the plain folder of single files that
+//! `ui component-registry` reads, which needs neither a catalog nor TLS.
+//!
+//! The properties it keeps, tested in `tests.rt`:
+//! - the catalog is made from the source and never kept beside it, so it can
+//!   not be out of date: every public module that builds an element tree is a
+//!   component, with every file and every crate it uses;
+//! - a registry on a server is read over `https://` only, with roots that the
+//!   caller names, and an answer other than 200 is an error: a redirect is not
+//!   followed;
+//! - every file is fetched, and its SHA-256 compared with the catalog, before
+//!   the first one is written;
+//! - a path in a catalog is a plain lower-case `.rt` path, and nothing is
+//!   written through a link, so nothing is written outside `components/` of
+//!   the project;
+//! - a file that is there and differs stops the whole install, unless the
+//!   caller says to replace or to keep it.
+//!
+//! The checksums are in the catalog, which comes from the same place as the
+//! files. They find a file that was cut, mixed up or changed after the catalog
+//! was made. Who wrote the catalog is known from the server's certificate only.
+
+pub mod catalog;
+pub mod command;
+pub mod install;
+pub mod publish;
+pub mod registry;
+
+/// Why something was not done, as a sentence for a person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// An I/O error with the path it is about.
+pub(crate) fn at(path: &std::path::Path, error: std::io::Error) -> Refused {
+    Refused(format!("{}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests;

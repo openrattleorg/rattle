@@ -4,14 +4,19 @@
 use super::{Kind, Parser};
 use crate::schema::{
     DirectiveDefinition, DirectiveLocation, EnumValueDefinition, FieldDefinition, InputDefinition,
-    RootOperation, SchemaDefinition, TypeDefinition, TypeKind,
+    RootOperation, SchemaDefinition, SchemaDefinitionOrExtension, TypeDefinition, TypeExtension, TypeKind,
 };
-use crate::Error;
+use crate::{Directive, Error};
 
 impl<'a> Parser<'a> {
     /// Reads one definition, rejecting extensions and executable definitions.
     pub(super) fn schema_definition(&mut self) -> Result<SchemaDefinition<'a>, Error> {
         let description = self.description()?;
+        self.described_definition(description)
+    }
+
+    /// Reads the definition after any description, keeping that description in the AST.
+    fn described_definition(&mut self, description: Option<String>) -> Result<SchemaDefinition<'a>, Error> {
         match self.token.kind {
             Kind::Name("schema") => {
                 self.take()?;
@@ -27,27 +32,74 @@ impl<'a> Parser<'a> {
             Kind::Name(kind @ ("scalar" | "type" | "interface" | "union" | "enum" | "input")) => {
                 self.take()?;
                 let name = self.name()?;
-                let interfaces = if matches!(kind, "type" | "interface") && self.eat_word("implements")? {
-                    self.name_list(b'&')?
-                } else {
-                    Vec::new()
-                };
-                let directives = self.directives(0, false)?;
-                let kind = match kind {
-                    "scalar" => TypeKind::Scalar,
-                    "type" => TypeKind::Object { interfaces, fields: self.schema_body(Self::field_definition)? },
-                    "interface" => TypeKind::Interface { interfaces, fields: self.schema_body(Self::field_definition)? },
-                    "union" if self.eat(b'=')? => TypeKind::Union(self.name_list(b'|')?),
-                    "union" => TypeKind::Union(Vec::new()),
-                    "enum" => TypeKind::Enum(self.schema_body(Self::enum_value_definition)?),
-                    "input" => TypeKind::InputObject(self.schema_body(Self::input_definition)?),
-                    _ => return Err(self.expected("a type definition")),
-                };
+                let (directives, kind) = self.type_body(kind)?;
                 Ok(SchemaDefinition::Type(TypeDefinition { description, name, directives, kind }))
             }
             Kind::Name("extend") => Err(self.expected("a type-system definition (extensions are not supported)")),
             _ => Err(self.expected("a type-system definition")),
         }
+    }
+
+    /// Reads one definition or extension; only definitions can take a description.
+    pub(super) fn schema_definition_or_extension(&mut self) -> Result<SchemaDefinitionOrExtension<'a>, Error> {
+        let description = self.description()?;
+        if !self.word("extend") {
+            return Ok(SchemaDefinitionOrExtension::Definition(self.described_definition(description)?));
+        }
+        if description.is_some() {
+            return Err(self.expected("a type-system definition after a description"));
+        }
+        self.take()?;
+        match self.token.kind {
+            Kind::Name("schema") => {
+                self.take()?;
+                let directives = self.directives(0, false)?;
+                let operations = self.schema_body(Self::root_operation)?;
+                if directives.is_empty() && operations.is_empty() {
+                    return Err(self.expected("a directive or root operation block"));
+                }
+                Ok(SchemaDefinitionOrExtension::SchemaExtension { directives, operations })
+            }
+            Kind::Name(kind @ ("scalar" | "type" | "interface" | "union" | "enum" | "input")) => {
+                self.take()?;
+                let name = self.name()?;
+                let (directives, kind) = self.type_body(kind)?;
+                let has_members = match &kind {
+                    TypeKind::Scalar => false,
+                    TypeKind::Object { interfaces, fields } | TypeKind::Interface { interfaces, fields } =>
+                        !interfaces.is_empty() || !fields.is_empty(),
+                    TypeKind::Union(members) => !members.is_empty(),
+                    TypeKind::Enum(values) => !values.is_empty(),
+                    TypeKind::InputObject(fields) => !fields.is_empty(),
+                };
+                if directives.is_empty() && !has_members {
+                    return Err(self.expected("an extension addition"));
+                }
+                Ok(SchemaDefinitionOrExtension::TypeExtension(TypeExtension { name, directives, kind }))
+            }
+            _ => Err(self.expected("schema or a type kind after extend")),
+        }
+    }
+
+    /// Reads the interfaces, directives and kind-specific body after a type name.
+    fn type_body(&mut self, kind: &str) -> Result<(Vec<Directive<'a>>, TypeKind<'a>), Error> {
+        let interfaces = if matches!(kind, "type" | "interface") && self.eat_word("implements")? {
+            self.name_list(b'&')?
+        } else {
+            Vec::new()
+        };
+        let directives = self.directives(0, false)?;
+        let kind = match kind {
+            "scalar" => TypeKind::Scalar,
+            "type" => TypeKind::Object { interfaces, fields: self.schema_body(Self::field_definition)? },
+            "interface" => TypeKind::Interface { interfaces, fields: self.schema_body(Self::field_definition)? },
+            "union" if self.eat(b'=')? => TypeKind::Union(self.name_list(b'|')?),
+            "union" => TypeKind::Union(Vec::new()),
+            "enum" => TypeKind::Enum(self.schema_body(Self::enum_value_definition)?),
+            "input" => TypeKind::InputObject(self.schema_body(Self::input_definition)?),
+            _ => return Err(self.expected("a type definition")),
+        };
+        Ok((directives, kind))
     }
 
     /// Consumes a contextual word without treating it as globally reserved.

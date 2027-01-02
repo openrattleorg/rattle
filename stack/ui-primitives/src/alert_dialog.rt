@@ -11,7 +11,7 @@
 //! [`dialog`](crate::dialog).
 
 use crate::part::{open_text, Part};
-use crate::Key;
+use crate::key::Key;
 use ui::a11y::next_focus;
 use ui::diff::Path;
 use ui::element::{BuildError, Element};

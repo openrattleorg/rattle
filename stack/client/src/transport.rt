@@ -1,0 +1,150 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Blocking TCP and TLS I/O shared by protocol clients.
+
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tls::client::ClientConfig;
+use tls::stream::TlsStream;
+
+/// The remaining time for an operation on this deadline.
+pub fn time_left(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        Ok(left)
+    }
+}
+
+/// Whether a blocking socket operation ran out of time.
+pub fn timed_out(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
+
+/// Resolves the endpoint and tries its addresses within the connection deadline.
+pub fn connect_tcp(host: &str, port: u16, deadline: Instant) -> io::Result<TcpStream> {
+    crate::connect_to(host, port, deadline).map_err(|error: crate::Error| match error {
+        crate::Error::Timeout => io::ErrorKind::TimedOut.into(),
+        crate::Error::Connect(kind) => kind.into(),
+        _ => io::ErrorKind::Other.into(),
+    })
+}
+
+/// One TCP connection, optionally carrying a verified TLS session.
+pub enum Transport {
+    /// A plain TCP socket.
+    Plain(TcpStream),
+    /// A socket carrying a TLS session.
+    Tls(TlsStream<TcpStream>),
+}
+
+impl Transport {
+    /// Opens a TLS session on a connected socket with the caller's configuration.
+    pub fn tls(
+        socket: TcpStream, config: Arc<ClientConfig>, deadline: Instant,
+    ) -> Result<Self, tls::stream::ConnectError> {
+        Ok(Self::Tls(TlsStream::connect(socket, config, Some(deadline))?))
+    }
+
+    /// The underlying socket for I/O settings and shutdown.
+    pub fn socket(&self) -> &TcpStream {
+        match self {
+            Transport::Plain(socket) => socket,
+            Transport::Tls(tls) => tls.get_ref(),
+        }
+    }
+
+    /// Stops a connection that may have an incomplete write.
+    pub fn abort(&self) {
+        let _ = self.socket().shutdown(Shutdown::Both);
+    }
+
+    /// Applies an absolute deadline, or switches the socket to nonblocking I/O.
+    fn prepare(&mut self, deadline: Option<Instant>, writing: bool) -> io::Result<()> {
+        if let Transport::Tls(tls) = self {
+            tls.set_deadline(deadline);
+        }
+        let Some(deadline) = deadline else { return self.socket().set_nonblocking(true) };
+        if let Transport::Plain(socket) = self {
+            let left = time_left(deadline)?;
+            let set = if writing { socket.set_write_timeout(Some(left)) } else { socket.set_read_timeout(Some(left)) };
+            // macOS may refuse the timeout on an ended socket. The I/O says why it ended.
+            if let Err(error) = set {
+                if error.kind() != io::ErrorKind::InvalidInput {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the deadline with its operation. A TLS stream dropped after it would end without close_notify.
+    fn forget_deadline(&mut self) {
+        if let Transport::Tls(tls) = self {
+            tls.set_deadline(None);
+        }
+    }
+
+    /// Reads application bytes, including TLS data already buffered in memory.
+    pub fn read(&mut self, buf: &mut [u8], deadline: Instant, ready_only: bool) -> io::Result<Option<usize>> {
+        loop {
+            time_left(deadline)?;
+            self.prepare(Some(deadline), false)?;
+            if ready_only {
+                // TLS keeps the deadline: it can read many records that carry no data before it returns.
+                self.socket().set_nonblocking(true)?;
+            }
+            let read = match self {
+                Transport::Plain(socket) => socket.read(buf),
+                Transport::Tls(tls) => tls.read(buf),
+            };
+            self.forget_deadline();
+            if ready_only {
+                self.socket().set_nonblocking(false)?;
+            }
+            match read {
+                Ok(n) => return Ok(Some(n)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if ready_only && error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Writes and flushes all bytes. A missing deadline requests nonblocking cleanup.
+    pub fn write(&mut self, mut bytes: &[u8], deadline: Option<Instant>) -> io::Result<()> {
+        self.prepare(deadline, true)?;
+        let result = (|| -> io::Result<()> {
+            while !bytes.is_empty() {
+                if deadline.is_some() {
+                    self.prepare(deadline, true)?;
+                }
+                let piece = &bytes[..bytes.len().min(16 * 1024)];
+                let written = match self {
+                    Transport::Plain(socket) => socket.write(piece),
+                    Transport::Tls(tls) => tls.write(piece),
+                };
+                match written {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            match self {
+                Transport::Plain(_) => Ok(()),
+                Transport::Tls(tls) => tls.flush(),
+            }
+        })();
+        self.forget_deadline();
+        if deadline.is_none() {
+            self.socket().set_nonblocking(false)?;
+        }
+        result
+    }
+}

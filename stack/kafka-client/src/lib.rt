@@ -1,0 +1,152 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+//! Blocking Kafka connections and partition routing.
+
+/// A single broker connection.
+mod connection;
+/// Metadata and partition operations.
+mod cluster;
+/// Loopback broker and stream tests.
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use cluster::{Acks, Client, FetchOptions, Fetched, FetchedRecord, Offset, ProduceOutcome, TopicPartition};
+pub use connection::Connection;
+pub use kafka::Limits;
+pub use x509::trust::Roots;
+
+/// The host and TCP port of a bootstrap or advertised Kafka listener.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BrokerAddress {
+    /// DNS name or IP address. IPv6 addresses are written without brackets.
+    pub host: String,
+    /// TCP port.
+    pub port: u16,
+}
+
+impl BrokerAddress {
+    /// Stores the host exactly as it will be used for connection and verification.
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self { host: host.into(), port }
+    }
+}
+
+/// Connection deadlines, limits and metadata refresh policy.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// One deadline for resolution, connection, TLS and ApiVersions.
+    pub connect_timeout: Duration,
+    /// One deadline for writing and reading each subsequent request.
+    pub request_timeout: Duration,
+    /// Frame limits in both directions and entry limit on incoming responses.
+    pub limits: Limits,
+    /// Optional client id sent in each request.
+    pub client_id: Option<String>,
+    /// When set, all broker connections use TLS with these trust roots.
+    pub tls: Option<Arc<Roots>>,
+    /// Additional metadata refreshes allowed for a single partition operation.
+    pub metadata_retries: usize,
+    /// Delay before each of those refreshes.
+    pub metadata_retry_wait: Duration,
+}
+
+impl Default for Options {
+    /// Supplies the default limits and deadlines.
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(30),
+            limits: Limits::default(),
+            client_id: None,
+            tls: None,
+            metadata_retries: 3,
+            metadata_retry_wait: Duration::from_millis(100),
+        }
+    }
+}
+
+/// The cause of a failed connection or request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// A socket or deadline error.
+    Io(io::ErrorKind),
+    /// A TLS handshake error.
+    Tls(tls::stream::Error),
+    /// A framing or protocol error.
+    Wire(kafka::Error),
+    /// A broker host or port could not be used.
+    BadAddress,
+    /// The timeout cannot be represented as a deadline.
+    BadTimeout,
+    /// The connection has already ended.
+    Closed,
+    /// The connection has used all of its correlation numbers.
+    CorrelationsExhausted,
+    /// The broker omitted or repeated a partition result.
+    PartitionResponse,
+    /// The broker returned an error that leaves an append uncertain.
+    Broker(kafka::messages::ErrorCode),
+}
+
+/// A failed operation and, for a connection failure, whether it may have taken effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The operation was refused before its request was written.
+    NotSent(Cause),
+    /// The request may have reached the broker and its result is unknown.
+    Unknown(Cause),
+    /// The broker reported an error for this operation.
+    Broker(kafka::messages::ErrorCode),
+    /// The broker refused this partition's batches and appended nothing. Its diagnostics are in here.
+    Rejected(kafka::messages::ProducePartitionResponse),
+    /// The broker's advertised range cannot accept the request version.
+    UnsupportedVersion {
+        /// API name, for display.
+        api: &'static str,
+        /// Numeric Kafka API key.
+        api_key: i16,
+        /// Inclusive range implemented by the client.
+        requested: (i16, i16),
+        /// Inclusive range advertised by the broker, if it listed the API.
+        available: Option<(i16, i16)>,
+    },
+    /// There were no bootstrap or learned addresses to try.
+    NoBroker,
+    /// The record data for this partition could not be read.
+    Records(kafka::Error),
+}
+
+impl fmt::Display for Error {
+    /// Describes the failure, including both ranges for version negotiation.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotSent(cause) => write!(f, "Kafka request was not sent ({cause:?})"),
+            Self::Unknown(cause) => write!(f, "Kafka request outcome is unknown ({cause:?})"),
+            Self::Broker(code) => write!(f, "Kafka broker error {}", code.0),
+            Self::Rejected(part) => {
+                write!(f, "Kafka broker refused the append with error {}", part.error.0)?;
+                part.error_message.iter().try_for_each(|text: &String| write!(f, ": {text}"))
+            }
+            Self::UnsupportedVersion { api, api_key, requested, available } => match available {
+                Some((min, max)) => write!(
+                    f, "Kafka {api} ({api_key}) needs {}..={}, broker offers {min}..={max}", requested.0, requested.1,
+                ),
+                None => write!(
+                    f, "Kafka {api} ({api_key}) needs {}..={}, broker lists no versions", requested.0, requested.1,
+                ),
+            },
+            Self::NoBroker => f.write_str("no Kafka broker addresses"),
+            Self::Records(error) => write!(f, "Kafka partition records: {error}"),
+        }
+    }
+}
+
+/// Makes the client error usable with standard error reporting.
+impl std::error::Error for Error {}

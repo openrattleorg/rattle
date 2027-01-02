@@ -1,26 +1,34 @@
 //! Which of a catalog's locales a user gets, from the ones they ask for.
 
-use super::{Catalog, language, normalize_locale};
+use super::{Catalog, normalize_locale};
 
 impl Catalog {
     /// The catalog's locale for a user who reads `wanted`, the best first, as
     /// a browser's `navigator.languages` or an operating system lists them.
     ///
     /// Each wanted locale is tried whole and then with its last part taken off
-    /// (`zh-Hant-TW`, `zh-Hant`, `zh`) before the next one is. A language
-    /// alone, such as `pt`, also gets a regional one, such as `pt-BR`. When
+    /// (`zh-Hant-TW`, `zh-Hant`, `zh`) before the next one is. One that leaves
+    /// something open also gets a closer one: `pt` gets `pt-BR`, and `zh-Hant`
+    /// gets `zh-Hant-TW`. When
     /// the catalog has none of them, the answer is its fallback locale.
     pub fn choose<'w>(&self, wanted: impl IntoIterator<Item = &'w str>) -> &str {
+        self.choose_among(wanted, |_| true)
+    }
+
+    /// As `choose`, among the locales that `may` says yes to, such as those that a request does not refuse. The
+    /// fallback locale is the answer when there is no other, whatever `may` says of it.
+    pub fn choose_among<'w>(&self, wanted: impl IntoIterator<Item = &'w str>, may: impl Fn(&str) -> bool) -> &str {
         for locale in wanted {
             let locale = normalize_locale(locale);
             let mut part = Some(locale.as_str());
             while let Some(name) = part {
-                if let Some((found, _)) = self.messages.get_key_value(name) {
+                if let Some((found, _)) = self.messages.get_key_value(name).filter(|(found, _)| may(found)) {
                     return found;
                 }
                 part = name.rsplit_once('-').map(|(shorter, _)| shorter);
             }
-            if let Some(found) = self.messages.keys().find(|name| language(name) == Some(locale.as_str())) {
+            let closer = |name: &str| name.strip_prefix(locale.as_str()).is_some_and(|rest| rest.starts_with('-'));
+            if let Some(found) = self.messages.keys().find(|name| closer(name) && may(name)) {
                 return found;
             }
         }

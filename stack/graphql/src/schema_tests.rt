@@ -1,8 +1,13 @@
 // Copyright 2027 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::schema::{DirectiveLocation, RootOperation, SchemaDefinition, TypeDefinition, TypeKind};
-use crate::{parse, parse_schema, Argument, Error, ErrorKind, OperationKind, Type, Value};
+use crate::schema::{
+    DirectiveLocation, RootOperation, SchemaDefinition, SchemaDefinitionOrExtension, TypeDefinition, TypeExtension, TypeKind,
+};
+use crate::{
+    parse, parse_schema, parse_schema_extensions, Argument, Error, ErrorKind, OperationKind, Type, Value,
+    MAX_BYTES, MAX_DEPTH, MAX_TOKENS,
+};
 
 /// Returns the type definition expected by a schema fixture.
 fn type_definition<'a, 'b>(definition: &'b SchemaDefinition<'a>) -> &'b TypeDefinition<'a> {
@@ -200,4 +205,261 @@ fn schema_never_panics_on_character_prefixes_of_a_complete_definition() {
         assert!(err.at <= end, "prefix ends at {end}");
     }
     assert!(parse_schema(source).is_ok());
+}
+
+/// Returns the named extension expected by a schema fixture.
+fn type_extension<'a, 'b>(definition: &'b SchemaDefinitionOrExtension<'a>) -> &'b TypeExtension<'a> {
+    let SchemaDefinitionOrExtension::TypeExtension(ty) = definition else { panic!("expected a type extension"); };
+    ty
+}
+
+#[test]
+fn schema_extensions_keep_definitions_and_root_additions_in_order() {
+    use SchemaDefinitionOrExtension::{Definition, SchemaExtension};
+    let doc = parse_schema_extensions(r#"
+        extend schema @first(level: 3) @second { mutation: Write query: Read }
+        "The original" schema { query: Original }
+        extend schema { subscription: Watch }
+        directive @other on SCHEMA
+        extend schema @other
+    "#).unwrap();
+    assert_eq!(doc.definitions.len(), 5);
+    let SchemaExtension { directives, operations } = &doc.definitions[0] else { panic!("schema extension"); };
+    assert_eq!(directives.len(), 2);
+    assert_eq!(directives[0].name, "first");
+    assert_eq!(directives[0].arguments[0], Argument { name: "level", value: Value::Int("3") });
+    assert_eq!(directives[1].name, "second");
+    assert_eq!(*operations, vec![
+        RootOperation { kind: OperationKind::Mutation, name: "Write" },
+        RootOperation { kind: OperationKind::Query, name: "Read" },
+    ]);
+    let Definition(SchemaDefinition::Schema { description, operations, .. }) = &doc.definitions[1] else {
+        panic!("schema definition");
+    };
+    assert_eq!(description.as_deref(), Some("The original"));
+    assert_eq!(operations[0].name, "Original");
+    let SchemaExtension { directives, operations } = &doc.definitions[2] else { panic!("schema extension"); };
+    assert!(directives.is_empty());
+    assert_eq!(*operations, vec![RootOperation { kind: OperationKind::Subscription, name: "Watch" }]);
+    let Definition(SchemaDefinition::Directive(declaration)) = &doc.definitions[3] else {
+        panic!("directive definition");
+    };
+    assert_eq!(declaration.name, "other");
+    let SchemaExtension { directives, operations } = &doc.definitions[4] else { panic!("schema extension"); };
+    assert_eq!(directives[0].name, "other");
+    assert!(operations.is_empty());
+}
+
+#[test]
+fn object_and_interface_extensions_keep_fields_interfaces_and_directives() {
+    let doc = parse_schema_extensions(r#"
+        extend type Catalog implements & Z & A @first @second {
+            "Search" find("Count" n: Int = 3): [A!]! @tag
+            name: String
+        }
+        extend interface Unknown { field: X }
+        extend type Unknown implements X
+        extend interface Unknown implements X @first
+        extend type Unknown @first
+        extend interface Unknown implements X
+        extend type Unknown { field: X }
+        extend interface Unknown @first
+    "#).unwrap();
+    assert_eq!(doc.definitions.len(), 8);
+    let catalog = type_extension(&doc.definitions[0]);
+    assert_eq!(catalog.name, "Catalog");
+    assert_eq!(catalog.directives.len(), 2);
+    assert_eq!(catalog.directives[0].name, "first");
+    assert_eq!(catalog.directives[1].name, "second");
+    let TypeKind::Object { interfaces, fields } = &catalog.kind else { panic!("object extension"); };
+    assert_eq!(interfaces, &["Z", "A"]);
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].name, "find");
+    assert_eq!(fields[0].description.as_deref(), Some("Search"));
+    assert_eq!(fields[0].arguments[0].description.as_deref(), Some("Count"));
+    assert_eq!(fields[0].arguments[0].default, Some(Value::Int("3")));
+    assert_eq!(fields[0].ty, Type::List {
+        item: Box::new(Type::Named { name: "A", non_null: true }),
+        non_null: true,
+    });
+    assert_eq!(fields[0].directives[0].name, "tag");
+    assert_eq!(fields[1].name, "name");
+    let TypeKind::Interface { interfaces, fields } = &type_extension(&doc.definitions[1]).kind else {
+        panic!("interface extension");
+    };
+    assert!(interfaces.is_empty());
+    assert_eq!(fields[0].name, "field");
+    assert_eq!(type_extension(&doc.definitions[2]).kind, TypeKind::Object { interfaces: vec!["X"], fields: vec![] });
+    assert_eq!(type_extension(&doc.definitions[3]).kind, TypeKind::Interface { interfaces: vec!["X"], fields: vec![] });
+    assert_eq!(type_extension(&doc.definitions[3]).directives[0].name, "first");
+    assert_eq!(type_extension(&doc.definitions[4]).kind, TypeKind::Object { interfaces: vec![], fields: vec![] });
+    assert_eq!(type_extension(&doc.definitions[4]).directives[0].name, "first");
+    assert_eq!(type_extension(&doc.definitions[5]).kind, TypeKind::Interface { interfaces: vec!["X"], fields: vec![] });
+    let TypeKind::Object { interfaces, fields } = &type_extension(&doc.definitions[6]).kind else {
+        panic!("object extension");
+    };
+    assert!(interfaces.is_empty());
+    assert_eq!(fields[0].name, "field");
+    assert_eq!(type_extension(&doc.definitions[7]).kind, TypeKind::Interface { interfaces: vec![], fields: vec![] });
+    assert_eq!(type_extension(&doc.definitions[7]).directives[0].name, "first");
+}
+
+#[test]
+fn scalar_union_enum_and_input_extensions_keep_their_own_additions() {
+    let doc = parse_schema_extensions(r#"
+        extend scalar Scale @unit(n: [1, {label: "µm"}])
+        extend union Result @tag = | B | A
+        extend enum Order { "Recent first" NEWEST @tag OLDEST }
+        extend input Filter @tag { "Default order" order: Order = NEWEST limit: Int! = 10 }
+        extend union Result @tag
+        extend enum Order @tag
+        extend input Filter @tag
+    "#).unwrap();
+    assert_eq!(doc.definitions.len(), 7);
+    let scalar = type_extension(&doc.definitions[0]);
+    assert_eq!(scalar.name, "Scale");
+    assert_eq!(scalar.kind, TypeKind::Scalar);
+    assert_eq!(scalar.directives[0].arguments[0].value, Value::List(vec![
+        Value::Int("1"), Value::Object(vec![Argument { name: "label", value: Value::String("µm".to_owned()) }]),
+    ]));
+    let union = type_extension(&doc.definitions[1]);
+    assert_eq!(union.kind, TypeKind::Union(vec!["B", "A"]));
+    assert_eq!(union.directives[0].name, "tag");
+    let TypeKind::Enum(values) = &type_extension(&doc.definitions[2]).kind else { panic!("enum extension"); };
+    assert_eq!(values.len(), 2);
+    assert_eq!(values[0].name, "NEWEST");
+    assert_eq!(values[0].description.as_deref(), Some("Recent first"));
+    assert_eq!(values[0].directives[0].name, "tag");
+    assert_eq!(values[1].name, "OLDEST");
+    let input = type_extension(&doc.definitions[3]);
+    let TypeKind::InputObject(fields) = &input.kind else { panic!("input extension"); };
+    assert_eq!(input.directives[0].name, "tag");
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].description.as_deref(), Some("Default order"));
+    assert_eq!(fields[0].default, Some(Value::Enum("NEWEST")));
+    assert_eq!(fields[1].ty, Type::Named { name: "Int", non_null: true });
+    assert_eq!(fields[1].default, Some(Value::Int("10")));
+    assert_eq!(type_extension(&doc.definitions[4]).kind, TypeKind::Union(vec![]));
+    assert_eq!(type_extension(&doc.definitions[5]).kind, TypeKind::Enum(vec![]));
+    assert_eq!(type_extension(&doc.definitions[6]).kind, TypeKind::InputObject(vec![]));
+    for extension in &doc.definitions[4..] {
+        assert_eq!(type_extension(extension).directives[0].name, "tag");
+    }
+}
+
+#[test]
+fn extension_grammar_preserves_strict_entry_points_and_defers_validation() {
+    let source = "extend type Unknown { same: Missing same: Missing } scalar extend extend union Unknown = Y | Y";
+    let doc = parse_schema_extensions(source).unwrap();
+    assert_eq!(doc.definitions.len(), 3);
+    let TypeKind::Object { fields, .. } = &type_extension(&doc.definitions[0]).kind else { panic!("object"); };
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0], fields[1]);
+    let SchemaDefinitionOrExtension::Definition(declaration) = &doc.definitions[1] else { panic!("definition"); };
+    assert_eq!(type_definition(declaration).name, "extend");
+    assert_eq!(type_extension(&doc.definitions[2]).kind, TypeKind::Union(vec!["Y", "Y"]));
+    for extension in [
+        "extend schema @d", "extend scalar S @d", "extend type O { f: S }", "extend interface I implements J",
+        "extend union U = S", "extend enum E { V }", "extend input I { f: S }",
+    ] {
+        assert!(parse_schema_extensions(extension).is_ok(), "{extension}");
+        assert!(parse_schema(extension).is_err(), "{extension}");
+        assert!(parse(extension).is_err(), "{extension}");
+    }
+    let definitions = "type T scalar S";
+    let doc = parse_schema_extensions(definitions).unwrap();
+    let strict = parse_schema(definitions).unwrap();
+    assert_eq!(doc.definitions.len(), strict.definitions.len());
+    for (actual, expected) in doc.definitions.iter().zip(strict.definitions.iter()) {
+        let SchemaDefinitionOrExtension::Definition(actual) = actual else { panic!("definition"); };
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn extensions_refuse_empty_additions_and_other_malformed_syntax() {
+    for source in ["extend schema", "extend scalar S", "extend type O", "extend interface I",
+        "extend union U", "extend enum E", "extend input I"]
+    {
+        let expected = if source == "extend schema" { "a directive or root operation block" } else { "an extension addition" };
+        assert_eq!(parse_schema_extensions(source).unwrap_err(), Error {
+            at: source.len(), kind: ErrorKind::Expected(expected),
+        }, "{source}");
+    }
+    for source in [
+        "", "# comment", "extend", "extend scalar @d", "extend nonsense T @d", "extend directive @d on SCHEMA",
+        "extend schema {}", "extend schema @d {}", "extend schema { node: T }", "extend schema { query T }",
+        "extend scalar S @d { other: String }", "extend type O {}", "extend interface I @d {}",
+        "extend type O implements &", "extend interface I implements J &", "extend type O @d implements I",
+        "extend union U =", "extend union U = | A |", "extend enum E {}", "extend enum E { true }",
+        "extend input I {}", "extend input I @d { f: }", "extend type O { f(): S }",
+        "query Q { x }", "{ x }", "extend schema @d fragment F on A { x }", "extend scalar S @d { x }",
+    ] {
+        assert!(parse_schema_extensions(source).unwrap_err().at <= source.len(), "{source}");
+    }
+    let source = "\"Café\" extend type O { field: String }";
+    assert_eq!(parse_schema_extensions(source).unwrap_err(), Error {
+        at: source.find("extend").unwrap(), kind: ErrorKind::Expected("a type-system definition after a description"),
+    });
+}
+
+#[test]
+fn extension_arguments_and_defaults_require_constants_at_every_depth() {
+    for source in [
+        "extend schema @tag(arg: {item: [$v]})",
+        "extend scalar S @tag(arg: [$v])",
+        "extend type T { f(a: Int = {item: [$v]}): Int }",
+        "extend interface I { f: Int @tag(b: [$v]) }",
+        "extend input X { f: Int = {item: [$v]} }",
+    ] {
+        assert_eq!(parse_schema_extensions(source).unwrap_err(), Error {
+            at: source.find('$').unwrap(), kind: ErrorKind::Expected("a constant value"),
+        }, "{source}");
+    }
+}
+
+#[test]
+fn extension_documents_share_exact_byte_token_and_depth_limits() {
+    let suffix = "extend schema @tag";
+    let exact = format!("{}{}", " ".repeat(MAX_BYTES - suffix.len()), suffix);
+    assert!(parse_schema_extensions(&exact).is_ok());
+    let over = format!("{exact} ");
+    assert_eq!(parse_schema_extensions(&over).unwrap_err(), Error { at: MAX_BYTES, kind: ErrorKind::ByteLimit });
+
+    // One enum extension and its braces use five significant tokens.
+    let entries = " A,".repeat(MAX_TOKENS - 5);
+    let at_limit = format!("extend enum E {{{entries}}}");
+    assert!(parse_schema_extensions(&at_limit).is_ok());
+    let over_limit = format!("extend enum E {{{entries}A}}");
+    assert_eq!(parse_schema_extensions(&over_limit).unwrap_err(), Error {
+        at: over_limit.len() - 1, kind: ErrorKind::TokenLimit,
+    });
+
+    for depth in [MAX_DEPTH, MAX_DEPTH + 1] {
+        let left = "[".repeat(depth);
+        let right = "]".repeat(depth);
+        for source in [
+            format!("extend input X {{ f: {left}I{right} }}"),
+            format!("extend input X {{ f: I = {left}1{right} }}"),
+            format!("extend schema @tag(v: {left}1{right})"),
+        ] {
+            if depth == MAX_DEPTH {
+                assert!(parse_schema_extensions(&source).is_ok(), "{source}");
+            } else {
+                assert_eq!(parse_schema_extensions(&source).unwrap_err(), Error {
+                    at: source.find('[').unwrap() + MAX_DEPTH, kind: ErrorKind::DepthLimit,
+                }, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn extension_character_prefixes_fail_at_a_byte_offset_without_panicking() {
+    let source = "extend type Catalog { \"Méthode\" find: [Article!]! }";
+    for (end, _) in source.char_indices() {
+        let err = parse_schema_extensions(&source[..end]).unwrap_err();
+        assert!(err.at <= end, "prefix ends at {end}");
+    }
+    assert!(parse_schema_extensions(source).is_ok());
 }

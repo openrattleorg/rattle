@@ -1,0 +1,75 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The program `ui_registry`, but for its exit code:
+//!
+//!     ui_registry publish NAME SOURCE OUT         make a registry of a crate of components
+//!     ui_registry list REGISTRY [--roots FILE]    the components that a registry has
+//!     ui_registry add REGISTRY COMPONENT PROJECT [--roots FILE] [--replace | --keep]
+//!
+//! REGISTRY is an `https://` address or a folder that `publish` wrote. There is
+//! no default. SOURCE is the folder of the crate's `lib.rt`.
+
+use std::path::Path;
+use crate::install::{install, Done, Existing};
+use crate::publish::publish;
+use crate::registry::{roots, Registry};
+use crate::Refused;
+
+pub const USAGE: &str = "usage: ui_registry publish NAME SOURCE OUT
+       ui_registry list REGISTRY [--roots FILE]
+       ui_registry add REGISTRY COMPONENT PROJECT [--roots FILE] [--replace | --keep]
+REGISTRY is an https:// address or a folder; --roots names the certificates to trust, as PEM";
+
+/// What the command prints, or `None` when the words are not a command.
+pub fn run(args: &[String]) -> Result<Option<String>, Refused> {
+    let mut words = Vec::new();
+    let mut trusted = None;
+    let mut existing = Existing::Stop;
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        match arg {
+            "--roots" if trusted.is_none() => match rest.next() {
+                Some(file) => trusted = Some(roots(Path::new(file))?),
+                None => return Ok(None),
+            },
+            "--replace" if existing == Existing::Stop => existing = Existing::Replace,
+            "--keep" if existing == Existing::Stop => existing = Existing::Keep,
+            _ if arg.starts_with("--") => return Ok(None),
+            _ => words.push(arg),
+        }
+    }
+    let mut out = String::new();
+    match words.as_slice() {
+        ["publish", name, source, to] if trusted.is_none() && existing == Existing::Stop => {
+            let catalog = publish(name, Path::new(source), Path::new(to))?;
+            out += &format!("{} components, {} files\n", catalog.components.len(), catalog.files.len());
+        }
+        ["list", address] if existing == Existing::Stop => {
+            for component in Registry::open(address, trusted)?.catalog.components {
+                out += &format!("{:<20} {}\n", component.name, component.about);
+            }
+        }
+        ["add", address, name, project] => {
+            let registry = Registry::open(address, trusted)?;
+            let installed = install(&registry, name, Path::new(project), existing)?;
+            for (path, done) in &installed.files {
+                let done = match done {
+                    Done::Written => "written",
+                    Done::Same => "same",
+                    Done::Replaced => "replaced",
+                    Done::Kept => "kept",
+                };
+                out += &format!("{done:<9} {}\n", path.display());
+            }
+            if !installed.declare.is_empty() {
+                out += &format!("add to components/mod.rt:\n{}\n", installed.declare.join("\n"));
+            }
+            out += &format!("needs the crates: {}\n", installed.crates.join(", "));
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(out))
+}

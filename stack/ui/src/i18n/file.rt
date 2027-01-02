@@ -1,0 +1,77 @@
+#![dialect(Rust)]
+
+//! Messages from a file: one file for each language.
+
+use super::{Catalog, normalize_locale};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// A line of a message file that cannot be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BadLine {
+    /// Counted from 1.
+    pub line: usize,
+    pub reason: &'static str,
+}
+
+impl fmt::Display for BadLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.line, self.reason)
+    }
+}
+
+impl std::error::Error for BadLine {}
+
+impl Catalog {
+    /// Add the messages of one language from the text of its file, which
+    /// `include_str!` puts in the program. Each line is `key = message`;
+    /// empty lines and lines that start with `#` are left out. The first `=`
+    /// ends the key, and spaces around the key and the message do not count.
+    /// In a message, `\n` is a new line and `\\` a backslash.
+    ///
+    /// A line without `=` or key, another escape, and a key that the file has
+    /// twice are errors, and then none of the file is added. A message that
+    /// the catalog had before is replaced, as `insert` does.
+    pub fn load(&mut self, locale: &str, file: &str) -> Result<(), BadLine> {
+        let mut read = BTreeMap::new();
+        for (at, line) in file.trim_start_matches('\u{feff}').lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let bad = |reason| BadLine { line: at + 1, reason };
+            let (key, message) = line.split_once('=').ok_or(bad("no `=` after the key"))?;
+            let key = key.trim_end();
+            if key.is_empty() {
+                return Err(bad("no key before the `=`"));
+            }
+            let message = unescape(message.trim_start()).ok_or(bad("a `\\` that is not `\\n` or `\\\\`"))?;
+            if read.insert(key, message).is_some() {
+                return Err(bad("this key is in the file twice"));
+            }
+        }
+        // A file with no message yet is a language all the same, and `missing` tells what it lacks.
+        self.messages.entry(normalize_locale(locale)).or_default();
+        for (key, message) in read {
+            let _ = self.insert(locale, key, &message);
+        }
+        Ok(())
+    }
+}
+
+/// `text` with its escapes read, or `None` at one that is not `\n` or `\\`.
+fn unescape(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut letters = text.chars();
+    while let Some(letter) = letters.next() {
+        out.push(match letter {
+            '\\' => match letters.next()? {
+                'n' => '\n',
+                '\\' => '\\',
+                _ => return None,
+            },
+            other => other,
+        });
+    }
+    Some(out)
+}

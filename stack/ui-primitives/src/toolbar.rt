@@ -9,7 +9,8 @@
 use crate::part::Part;
 use crate::roving::{first, step, Orientation};
 use crate::toggle_group::ToggleGroup;
-use crate::{Key, Reply, Target};
+use crate::key::Key;
+use crate::reply::{Reply, Target};
 use ui::element::{BuildError, Element};
 
 /// One thing on a toolbar.

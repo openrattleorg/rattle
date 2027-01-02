@@ -79,23 +79,34 @@ def triggers(text):
     return found
 
 
+# The workflows of code scanning, and the languages that each one scans. Rust has its own, since its scan takes
+# the longest and most pushes change none of it.
+CODEQL = {"codeql.yml": {"actions", "javascript-typescript", "python"}, "codeql-rust.yml": {"rust"}}
+
+
 def codeql_problems(root):
     """Code scanning lives in the repo, never in GitHub's default setup.
 
     Default setup scanned every pull request ref in eight languages and
-    queued runs no API could cancel. codeql.yml must exist, run on main
-    and a schedule, and never on a pull request.
+    queued runs no API could cancel. Each file of CODEQL must exist, run on
+    main and a schedule, never on a pull request, and scan its languages.
     """
-    path = root / ".github" / "workflows" / "codeql.yml"
-    if not path.exists():
-        return ["codeql.yml: missing; code scanning must be a workflow in the repo"]
-    events = triggers(path.read_text())
     out = []
-    for event in ("pull_request", "pull_request_target"):
-        if event in events:
-            out.append(f"codeql.yml: runs on {event}; scan main and a schedule only")
-    if not {"push", "schedule"} <= events:
-        out.append("codeql.yml: must run on push to main and on a schedule")
+    for name, languages in CODEQL.items():
+        path = root / ".github" / "workflows" / name
+        if not path.exists():
+            out.append(f"{name}: missing; code scanning must be a workflow in the repo")
+            continue
+        text = path.read_text()
+        events = triggers(text)
+        for event in ("pull_request", "pull_request_target"):
+            if event in events:
+                out.append(f"{name}: runs on {event}; scan main and a schedule only")
+        if not {"push", "schedule"} <= events:
+            out.append(f"{name}: must run on push to main and on a schedule")
+        scanned = re.search(r"^ +language: \[(.*)\]$", text, re.M)
+        if not scanned or set(scanned[1].split(", ")) != languages:
+            out.append(f"{name}: must scan {', '.join(sorted(languages))}, in its line language: [...]")
     return out
 
 

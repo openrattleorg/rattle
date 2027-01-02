@@ -28,6 +28,7 @@ pub mod opened;
 pub mod passkey;
 pub mod print;
 pub mod safe_area;
+pub mod push;
 pub mod script;
 pub mod share;
 #[cfg(not(target_arch = "wasm32"))]

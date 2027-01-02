@@ -138,11 +138,11 @@ finally:
 
 
 class Code(unittest.TestCase):
-    def watched(self, code):
-        """What the checks whose scripts load anything outside code say."""
+    def watched(self, code, only=""):
+        """What the checks whose scripts load anything outside code say, of those with the word only in their name."""
         checks = [c._replace(cmd=(*T.PY, "-c", WATCH, str(T.ROOT), " ".join(code), str(T.ROOT / c.cmd[2]), *c.cmd[3:]), warns=False)
-                  for c in T.CHECKS if any(w.startswith(f"{T.SCRIPTS}/") for w in c.cmd) and "{upstream}" not in c.cmd]
-        self.assertGreater(len(checks), 15)
+                  for c in T.CHECKS if only in c.name and any(w.startswith(f"{T.SCRIPTS}/") for w in c.cmd) and "{upstream}" not in c.cmd]
+        self.assertGreater(len(checks), 0 if only else 15)
         said = []
         T.run(checks, T.ROOT, say=said.append)
         return [s for s in said if "\nloads [" in s]
@@ -151,7 +151,8 @@ class Code(unittest.TestCase):
         """The merge bot takes T.CODE from main; code that is not named there would run as a pull request wrote it."""
         self.assertEqual(self.watched(T.CODE), [])
         # The watch sees what it looks for. (How many scripts it sees depends on the files there are: a planted bug's copy has few.)
-        self.assertTrue(self.watched(T.CODE[:1]))
+        # One check that loads the YAML reader shows it: all of them again took half the time of this module.
+        self.assertTrue(self.watched(T.CODE[:1], only="YAML"))
 
 
 class Merged(unittest.TestCase):

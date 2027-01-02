@@ -207,11 +207,19 @@ def patched():
     return [path for one in lists for path in re.findall(r'^  - \{"path": "([^"]+)"', one.read_text(), re.M)]
 
 
-PATCHED = patched()
+def plain_and_patterns(paths):
+    """(the plain paths, the ones with a wildcard). Nearly all are plain, and 26,000 vendored files ask about 2,700 of
+    them: with a pattern match for each, that was most of the time of this script and of its tests."""
+    wild = [path for path in paths if any(c in path for c in "*?[")]
+    return set(paths).difference(wild), wild
+
+
+PATCHED = plain_and_patterns(patched())
 
 
 def is_patched(path):
-    return any(fnmatch.fnmatchcase(path, pattern) for pattern in PATCHED)
+    plain, wild = PATCHED
+    return path in plain or any(fnmatch.fnmatchcase(path, pattern) for pattern in wild)
 
 
 def classify(path):

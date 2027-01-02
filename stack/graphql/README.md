@@ -49,6 +49,31 @@ a schema or an operation. In particular, names are not resolved, duplicates
 are retained, and optional definition bodies can be absent even when a
 validator would require them.
 
+## Type-system extensions
+
+Use `graphql::parse_schema_extensions(&str)` when a document can contain
+[extensions](https://spec.graphql.org/September2025/#sec-Type-System-Extensions)
+as well as ordinary definitions. The returned list distinguishes definitions,
+schema extensions, and the six named type extension kinds, in source order.
+
+```rust
+use graphql::parse_schema_extensions;
+use graphql::schema::{SchemaDefinitionOrExtension, TypeKind};
+
+let doc = parse_schema_extensions("extend type Catalog { subtitle: String }")?;
+let SchemaDefinitionOrExtension::TypeExtension(ext) = &doc.definitions[0] else { unreachable!() };
+assert_eq!(ext.name, "Catalog");
+let TypeKind::Object { fields, .. } = &ext.kind else { unreachable!() };
+assert_eq!(fields[0].name, "subtitle");
+```
+
+Each extension must add something: directives, root operation mappings,
+interfaces, or members, depending on the kind. An extension cannot have its
+own description, but its added fields, arguments and enum values can. A body
+that is present cannot be empty. This parser does not resolve a target, check
+for duplicates, or merge additions into a schema. Use the original
+`parse_schema` entry point to require definitions only.
+
 ## Limits and scope
 
 One document may contain at most 256 KiB and 16,384 significant tokens.

@@ -10,7 +10,8 @@
 
 use crate::part::{bool_text, Part};
 use crate::week::first_day;
-use crate::{Key, Reply, Target};
+use crate::key::Key;
+use crate::reply::{Reply, Target};
 use datetime::calendar::{days_in_month, Date, Weekday};
 use ui::element::{BuildError, Element};
 

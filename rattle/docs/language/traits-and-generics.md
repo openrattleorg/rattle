@@ -1,6 +1,6 @@
 # Traits and generics
 
-A trait names what a type can do, and a generic function or type works for every type that does it. Traits, bounds, `impl Trait`, `dyn Trait` and associated types work as in Rust. The page lists them with their refusals, and then says what a trait's contract means. [One program](../../tests/language/reference/traits/main.rt) shows the features running, [a proved crate](../../tests/language/reference/traits/proved) the contracts, and [a folder of refusals](../../tests/errors/reference) the errors.
+A trait names what a type can do, and a generic function or type works for every type that does it. Traits, bounds, `impl Trait` and associated types work much as in Rust. The Rust dialect accepts [some uses of `dyn Trait`](../../tests/language/reference/traits/differs/main.rt) that rustc refuses. The page lists them with their refusals, and then says what a trait's contract means. [One program](../../tests/language/reference/traits/main.rt) shows the features running, [a proved crate](../../tests/language/reference/traits/proved) the contracts, and [a folder of refusals](../../tests/errors/reference) the errors.
 
 ## Traits
 
@@ -30,6 +30,15 @@ An operator is a trait of `std::ops`. `impl Add for V2` defines `+` on `V2`, wit
 
 r[trait.dyn]
 `Box<dyn Trait>` holds a value of any type that has the trait, and a call picks the method at run time.
+
+r[trait.dyn-generic] differs
+In the Rust dialect a method with a type parameter can be [called through `&dyn Trait`](../../tests/language/reference/traits/differs/generic.rt). The proof generator cannot yet handle that call. Rust refuses the trait object (E0038) unless the generic method is excluded from it, for example by `where Self: Sized`. For a call that works in both languages, take `&T` with `T: Trait` instead.
+
+r[trait.dyn-by-value] differs
+The Rust dialect lets a `Box<dyn Trait>` call a method that takes `self` by value. Rust permits the trait object but refuses that call (E0161): it cannot move out a value of unknown size.
+
+r[trait.dyn-sized] differs
+The Rust dialect accepts `&dyn Trait` even for `trait Trait: Sized`. Rust refuses the trait object (E0038). Put `Self: Sized` only on the methods that need it if the others must work through `dyn` in Rust.
 
 ## Generics
 

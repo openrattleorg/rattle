@@ -4,12 +4,15 @@
 #![dialect(Rust)]
 
 //! `ui-pwa`: an installable web app, with its manifest and a service worker
-//! that keeps it working offline. Issue #352.
+//! that keeps it working offline (issue #352) and shows its push messages
+//! (issue #1461).
 //!
 //! Owns: the web app manifest, the service worker's text, the version that
 //! names its cache, and writing both into a site's folder. Never absorbs:
 //! the pages themselves (`ui-server`), registering the worker in the page
-//! and offering updates (`pwa.js` beside this crate), or serving files.
+//! and offering updates (`pwa.js` beside this crate), serving files,
+//! subscribing to push messages (`ui_web::push`) or sending them
+//! (`web_push`).
 //!
 //! The properties it keeps, tested in `tests.rt`:
 //! - the version is a digest of every listed file's name and bytes, so a
@@ -20,6 +23,11 @@
 //!   with a query, falls back to the shell page for a navigation it cannot
 //!   fetch, and on activation deletes only the caches of its own older
 //!   versions;
+//! - it shows every push message as a notification, whatever is in it, since a
+//!   browser ends the subscription of a site that stays silent, and a click
+//!   opens the address in the message only if it is on the app's own origin,
+//!   and else the app's first page (where a page leads from there, such as by
+//!   a redirect, is not looked at);
 //! - a listed path that could reach outside the site's folder, or that would
 //!   need escaping in a URL, is refused, and nothing is written;
 //! - each file is written beside its place and then moved there, so a host
@@ -247,6 +255,25 @@ self.addEventListener(\"activate\", (event) => {{\n\
 }});\n\
 self.addEventListener(\"message\", (event) => {{\n\
   if (event.data === \"ui-pwa:apply\") self.skipWaiting();\n\
+}});\n\
+self.addEventListener(\"push\", (event) => {{\n\
+  let told = null;\n\
+  try {{ told = event.data.json(); }} catch (error) {{ /* The person is told all the same. */ }}\n\
+  const text = (name) => typeof told?.[name] === \"string\" ? told[name] : undefined;\n\
+  const options = {{ body: text(\"body\"), tag: text(\"tag\"), icon: text(\"icon\"), data: text(\"url\") }};\n\
+  event.waitUntil(self.registration.showNotification(text(\"title\") || self.location.host, options));\n\
+}});\n\
+self.addEventListener(\"notificationclick\", (event) => {{\n\
+  event.notification.close();\n\
+  let page = new URL(self.registration.scope);\n\
+  try {{\n\
+    const asked = new URL(event.notification.data ?? \"\", page);\n\
+    if (asked.origin === page.origin) page = asked;\n\
+  }} catch (error) {{ /* Not an address: the first page. */ }}\n\
+  event.waitUntil(self.clients.matchAll({{ type: \"window\", includeUncontrolled: true }}).then((open) => {{\n\
+    const there = open.find((client) => client.url === page.href);\n\
+    return there ? there.focus() : self.clients.openWindow(page.href);\n\
+  }}));\n\
 }});\n\
 self.addEventListener(\"fetch\", (event) => {{\n\
   const request = event.request;\n\

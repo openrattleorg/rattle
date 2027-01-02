@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+use crate::push::{Update, current, current_snippet, subscribe, subscribe_snippet, unsubscribe, unsubscribe_snippet};
+use crate::script::{ScriptError, in_page_event, take};
+
+#[test]
+fn no_server_key_can_add_code() {
+    let hostile = "\"; alert(1); (\"\n</script>\u{2028}`${x}`\\";
+    let code = subscribe_snippet(hostile);
+    let line = code.lines().next().unwrap().strip_prefix("const text = ").unwrap().strip_suffix(';').unwrap();
+    assert_eq!(json::decode(line), Ok(json::Value::String(hostile.into())), "{line}");
+}
+
+#[test]
+fn each_answer_reads_as_one_update() {
+    for (detail, update) in [
+        (r#"{"result":{"subscribed":"{}"}}"#, Update::Subscribed("{}".into())),
+        (r#"{"result":{"unsubscribed":"https://a.example"}}"#, Update::Unsubscribed(Some("https://a.example".into()))),
+        (r#"{"result":"none"}"#, Update::Unsubscribed(None)),
+        (r#"{"result":"denied"}"#, Update::Denied),
+        (r#"{"result":"dismissed"}"#, Update::Dismissed),
+        (r#"{"result":"no worker"}"#, Update::NoWorker),
+        (r#"{"result":"unsupported"}"#, Update::Unsupported),
+        (r#"{"error":"why"}"#, Update::Failed("why".into())),
+    ] {
+        assert_eq!(Update::read(detail), Some(update), "{detail}");
+    }
+    for other in [
+        "",
+        r#"{"message":"denied"}"#,
+        r#"{"result":"granted"}"#,
+        r#"{"result":{"subscribed":1}}"#,
+        r#"{"result":{"unsubscribed":null}}"#,
+        r#"{"result":null}"#,
+    ] {
+        assert_eq!(Update::read(other), None, "{other:?}");
+    }
+}
+
+#[test]
+fn only_subscribe_asks_the_person() {
+    let sent = |ask: &dyn Fn() -> Result<(), ScriptError>| {
+        assert_eq!(in_page_event(ask), Ok(()));
+        take().concat()
+    };
+    let asks = |code: &str| (code.contains("requestPermission"), code.contains(".subscribe("), code.contains(".unsubscribe()"));
+    assert_eq!(asks(&sent(&|| subscribe("push", "BA"))), (true, true, true));
+    assert_eq!(asks(&sent(&|| unsubscribe("push"))), (false, false, true));
+    assert_eq!(asks(&sent(&|| current("push"))), (false, false, false));
+}
+
+/// A page in Node whose person answers, and whose browser subscribes, only when the test says so.
+const PAGE: &str = r#"
+let held = null, allow, give;
+const asking = new Promise(next => { allow = () => next("granted"); });
+const giving = new Promise(next => { give = next; });
+globalThis.Notification = {permission: "default", requestPermission: () => asking};
+globalThis.PushManager = class {};
+const pushManager = {
+    getSubscription: async () => held,
+    subscribe: async options => {
+        await giving;
+        return held = {endpoint: "https://push.example/1", options, unsubscribe: async () => { held = null; }};
+    },
+};
+const found = {active: {}, pushManager};
+Object.defineProperty(globalThis, "navigator", {value: {serviceWorker: {getRegistration: async () => found}}, configurable: true});
+const Code = (async () => {}).constructor;
+const heard = [];
+const start = (name, code) => new Code(code)().then(it => heard.push(name + " " + (it.subscribed ? "subscribed" : it.unsubscribed ?? it)));
+const turn = () => new Promise(next => setTimeout(next, 5));
+"#;
+
+/// What the program prints that starts with the page.
+fn in_node(program: &str) -> String {
+    let program = format!("{PAGE}{program}");
+    let run = std::process::Command::new("node").args(["--input-type=module", "-e", &program]).output().expect("node runs (the stack tests need Node.js)");
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    String::from_utf8(run.stdout).unwrap()
+}
+
+fn quoted(code: String) -> String {
+    json::encode(&json::Value::String(code))
+}
+
+#[test]
+fn what_holds_is_told_after_the_subscribe_before_it() {
+    let (on, now) = (quoted(subscribe_snippet("BA")), quoted(current_snippet()));
+    let told = in_node(&format!(
+        "start(\"on\", {on}); await turn(); start(\"now\", {now}); await turn();\n\
+         console.log(heard.length); allow(); await turn(); give(); await turn();\n\
+         console.log(heard.join(\", \"));"
+    ));
+    assert_eq!(told, "0\non subscribed, now subscribed\n");
+}
+
+#[test]
+fn an_unsubscribe_waits_for_the_subscribe_before_it() {
+    let (on, off) = (quoted(subscribe_snippet("BA")), quoted(unsubscribe_snippet()));
+    // The second call comes while the person is asked, and then while the browser makes the subscription.
+    for first in ["await turn();", "allow(); await turn();"] {
+        let program = format!(
+            "start(\"on\", {on}); {first} start(\"off\", {off}); await turn();\n\
+             console.log(heard.length); allow(); await turn(); give(); await turn();\n\
+             console.log(heard.join(\", \"), held);\n\
+             start(\"again\", {off}); await turn(); console.log(heard[2]);"
+        );
+        let want = "0\non subscribed, off https://push.example/1 null\nagain none\n";
+        assert_eq!(in_node(&program), want, "{first}");
+    }
+}
+
+#[test]
+fn only_a_browser_has_push_messages() {
+    assert_eq!(subscribe("push", "BA"), Err(ScriptError::NoPage));
+    assert_eq!(unsubscribe("push"), Err(ScriptError::NoPage));
+    assert_eq!(current("push"), Err(ScriptError::NoPage));
+}

@@ -15,7 +15,7 @@
 
 use crate::part::Part;
 use crate::roving::Orientation;
-use crate::Key;
+use crate::key::Key;
 use ui::element::{BuildError, Element};
 
 /// The smallest thumb in pixels, still easy to take.

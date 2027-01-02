@@ -14,7 +14,8 @@
 
 use crate::menu::Menu;
 use crate::part::Part;
-use crate::{Key, Reply};
+use crate::key::Key;
+use crate::reply::Reply;
 use ui::element::{BuildError, Element};
 
 /// A place in the window, in pixels from its left and top edge.

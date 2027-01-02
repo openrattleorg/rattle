@@ -1,0 +1,188 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! The catalog of a registry: which components it has, which files each one is
+//! made of, and the SHA-256 of every file.
+
+use crate::Refused;
+use json::Value;
+
+/// The catalog's name in the folder or under the address of a registry.
+pub const FILE: &str = "catalog.json";
+/// The one format there is. Another number is refused.
+pub const FORMAT: f64 = 1.0;
+/// The largest catalog, and the largest file of a component, in bytes.
+pub const MAX_BYTES: usize = 1024 * 1024;
+/// The most files that a catalog names.
+pub const MAX_FILES: usize = 4096;
+
+/// One component, with everything a project needs to have it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Component {
+    /// Its module, which is also what a person asks for.
+    pub name: String,
+    /// One sentence on what it is.
+    pub about: String,
+    /// Everything it needs, itself included, as paths under `components/`.
+    pub files: Vec<String>,
+    /// The crates that the project has to have.
+    pub crates: Vec<String>,
+}
+
+/// What a registry has: its components, and a checksum for each of their files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Catalog {
+    pub name: String,
+    pub components: Vec<Component>,
+    /// Each file's path and its SHA-256 in hex.
+    pub files: Vec<(String, String)>,
+}
+
+impl Catalog {
+    /// The component with this name.
+    pub fn component(&self, name: &str) -> Option<&Component> {
+        self.components.iter().find(|component| component.name == name)
+    }
+
+    /// The SHA-256 that the catalog gives for the file at `path`.
+    pub fn checksum(&self, path: &str) -> Option<&str> {
+        self.files.iter().find(|(file, _)| file == path).map(|(_, sum)| sum.as_str())
+    }
+
+    /// The catalog as JSON, which `decode` reads.
+    pub fn encode(&self) -> String {
+        let text = |text: &String| Value::String(text.clone());
+        let texts = |texts: &[String]| Value::Array(texts.iter().map(text).collect());
+        let component = |one: &Component| {
+            Value::Object(vec![
+                ("name".into(), text(&one.name)),
+                ("about".into(), text(&one.about)),
+                ("files".into(), texts(&one.files)),
+                ("crates".into(), texts(&one.crates)),
+            ].into())
+        };
+        json::encode(&Value::Object(vec![
+            ("format".into(), Value::Number(FORMAT)),
+            ("name".into(), text(&self.name)),
+            ("components".into(), Value::Array(self.components.iter().map(component).collect())),
+            ("files".into(), Value::Object(self.files.iter().map(|(path, sum)| (path.clone(), text(sum))).collect::<Vec<_>>().into())),
+        ].into()))
+    }
+
+    /// Reads a catalog and judges all of it, so that what comes after can take
+    /// each path and each name as it is.
+    pub fn decode(source: &str) -> Result<Catalog, Refused> {
+        let value = json::decode(source).map_err(|error| Refused(format!("the catalog is not JSON: {error:?}")))?;
+        if value.get("format").and_then(Value::as_f64) != Some(FORMAT) {
+            return Err(Refused(format!("the catalog is not of format {FORMAT}")));
+        }
+        let Some(Value::Object(listed)) = value.get("files") else {
+            return Err(wrong("files"));
+        };
+        if listed.len() > MAX_FILES {
+            return Err(Refused(format!("the catalog names more than {MAX_FILES} files")));
+        }
+        let mut files = Vec::new();
+        for (path, sum) in listed {
+            check_path(path)?;
+            let sum = sum.as_str().filter(|sum| is_checksum(sum));
+            let sum = sum.ok_or_else(|| Refused(format!("the catalog has no SHA-256 for {path}")))?;
+            files.push((path.clone(), sum.to_string()));
+        }
+        let mut catalog = Catalog { name: text(&value, "name")?, components: Vec::new(), files };
+        for one in array(&value, "components")? {
+            let component = Component {
+                name: text(one, "name")?,
+                about: text(one, "about")?,
+                files: texts(one, "files")?,
+                crates: texts(one, "crates")?,
+            };
+            if !is_module(&component.name) || component.crates.iter().any(|name| !is_word(name)) {
+                return Err(Refused(format!("the catalog has a name that is not one: {:?}", component.name)));
+            }
+            if let Some(path) = component.files.iter().find(|path| catalog.checksum(path).is_none()) {
+                return Err(Refused(format!("{} needs {path:?}, which the catalog does not have", component.name)));
+            }
+            if (1..component.files.len()).any(|n| component.files[..n].contains(&component.files[n])) {
+                return Err(Refused(format!("{} has a file twice", component.name)));
+            }
+            if !component.files.contains(&format!("{}.rt", component.name)) {
+                return Err(Refused(format!("{} does not have its own file", component.name)));
+            }
+            if catalog.component(&component.name).is_some() {
+                return Err(Refused(format!("the catalog has {} twice", component.name)));
+            }
+            catalog.components.push(component);
+        }
+        Ok(catalog)
+    }
+}
+
+/// The refusal of a catalog whose `key` is missing or of another kind.
+fn wrong(key: &str) -> Refused {
+    Refused(format!("the catalog's {key:?} is missing or not what it should be"))
+}
+
+/// A text that is shown to a person: no control character, which could move
+/// the cursor of a terminal or hide what is there.
+fn text(value: &Value, key: &str) -> Result<String, Refused> {
+    let text = value.get(key).and_then(Value::as_str).filter(|text| !text.chars().any(char::is_control));
+    text.map(str::to_string).ok_or_else(|| wrong(key))
+}
+
+/// The array under `key`.
+fn array<'a>(value: &'a Value, key: &str) -> Result<&'a [Value], Refused> {
+    match value.get(key) {
+        Some(Value::Array(items)) => Ok(items),
+        _ => Err(wrong(key)),
+    }
+}
+
+/// The array of strings under `key`.
+fn texts(value: &Value, key: &str) -> Result<Vec<String>, Refused> {
+    array(value, key)?.iter().map(|item| item.as_str().map(str::to_string).ok_or_else(|| wrong(key))).collect()
+}
+
+/// Whether `sum` is 64 digits of lower-case hex.
+fn is_checksum(sum: &str) -> bool {
+    sum.len() == 64 && sum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A lower-case Rust name.
+fn is_word(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_lowercase())
+        && word.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
+/// A word that can name a file on every system and a module, and that is not
+/// the file of a folder's own module.
+pub(crate) fn is_module(word: &str) -> bool {
+    let device = matches!(word, "con" | "prn" | "aux" | "nul")
+        || (word.len() == 4 && (word.starts_with("com") || word.starts_with("lpt")) && word.ends_with(|c: char| c.is_ascii_digit()));
+    is_word(word) && !device && !matches!(word, "lib" | "main") && !KEYWORDS.contains(&word)
+}
+
+/// The words that the language keeps for itself, or may one day. An installed file is declared as `pub mod NAME;`.
+const KEYWORDS: [&str; 54] = [
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate", "do", "dyn", "else",
+    "ensures", "enum", "extern", "false", "final", "fn", "for", "gen", "ghost", "if", "impl", "in", "let", "loop", "macro", "match",
+    "mod", "move", "mut", "override", "priv", "pub", "ref", "requires", "return", "self", "static", "struct", "super", "trait",
+    "true", "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where", "while",
+    "yield",
+];
+
+/// Refuses a path that is not modules joined by `/` and ended by `.rt`. Two
+/// such paths that differ are two files, also where case does not count.
+pub fn check_path(path: &str) -> Result<(), Refused> {
+    match path.strip_suffix(".rt") {
+        Some(stem) if path.len() <= 200 && stem.split('/').all(is_module) => Ok(()),
+        _ => Err(Refused(format!("the catalog has a path that is refused: {path:?}"))),
+    }
+}
+
+/// The SHA-256 of `bytes` in hex.
+pub fn checksum(bytes: &[u8]) -> String {
+    crypto::sha2::sha256(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}

@@ -1,0 +1,1358 @@
+// Copyright 2027 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use client::transport::Transport;
+
+use kafka::messages::*;
+use kafka::records::{Record, RecordBatch, TimestampType, crc32c, encode_batch};
+use kafka::wire::Writer;
+
+use crate::cluster::Selected;
+use crate::connection::Input;
+use crate::*;
+
+/// Fixed version ranges advertised by the mock brokers.
+const VERSIONS: &[(i16, i16, i16)] = &[(18, 0, 3), (3, 0, 9), (0, 0, 9), (1, 0, 12), (2, 0, 6)];
+
+/// Binds synchronously before running the script in a separate thread.
+fn broker(script: impl FnOnce(TcpStream) + Send + 'static) -> (BrokerAddress, JoinHandle<()>) {
+    let (listener, address) = listen();
+    let handle = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        script(socket);
+    });
+    (address, handle)
+}
+
+/// Provides a listener for a broker script and its address.
+fn listen() -> (TcpListener, BrokerAddress) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = BrokerAddress::new("127.0.0.1", listener.local_addr().unwrap().port());
+    (listener, address)
+}
+
+/// Builds a response with the specified correlation and header version. A zero byte says that no tags follow.
+fn response(id: i32, flexible: bool, body: impl FnOnce(&mut Writer)) -> Vec<u8> {
+    let mut payload = Writer::new();
+    payload.i32(id);
+    if flexible {
+        payload.u8(0);
+    }
+    body(&mut payload);
+    let payload = payload.into_bytes();
+    let mut frame = Writer::new();
+    frame.i32(payload.len() as i32);
+    frame.raw(&payload);
+    frame.into_bytes()
+}
+
+/// Reads a full request and compares its wire representation with the expected one.
+fn expect<R: Request>(socket: &mut TcpStream, id: i32, request: &R) {
+    let expected = encode_request(request, id, None).unwrap();
+    let mut prefix = [0; 4];
+    socket.read_exact(&mut prefix).unwrap();
+    assert_eq!(prefix.as_slice(), &expected[..4]);
+    let mut bytes = vec![0; expected.len() - 4];
+    socket.read_exact(&mut bytes).unwrap();
+    assert_eq!(bytes.as_slice(), &expected[4..]);
+}
+
+/// Verifies that the next request cannot follow the script's last reply.
+fn eof(socket: &mut TcpStream) {
+    let mut byte = [0; 1];
+    assert_eq!(socket.read(&mut byte).unwrap(), 0);
+}
+
+/// Expects the first exchange on a fresh connection.
+fn hello(socket: &mut TcpStream) {
+    expect(socket, 0, &ApiVersionsRequest {
+        software_name: "rattle-kafka".to_owned(), software_version: "0.1.0".to_owned(),
+    });
+}
+
+/// Writes the advertised API ranges, including the legacy layout for error 35.
+fn versions(ranges: &[(i16, i16, i16)], legacy: bool) -> Vec<u8> {
+    response(0, false, |out: &mut Writer| {
+        out.i16(if legacy { 35 } else { 0 });
+        if legacy {
+            out.i32(ranges.len() as i32);
+        } else {
+            out.uvarint(ranges.len() as u32 + 1);
+        }
+        for (key, min, max) in ranges {
+            out.i16(*key);
+            out.i16(*min);
+            out.i16(*max);
+            if !legacy {
+                out.u8(0);
+            }
+        }
+        if !legacy {
+            out.i32(0);
+            out.u8(0);
+        }
+    })
+}
+
+/// Completes version negotiation on the mock connection.
+fn negotiate(socket: &mut TcpStream) {
+    hello(socket);
+    socket.write_all(&versions(VERSIONS, false)).unwrap();
+}
+
+/// Makes a Metadata request that disables topic autocreation.
+fn metadata(names: &[&str]) -> MetadataRequest {
+    MetadataRequest {
+        topics: Some(names.iter().map(|name: &&str| (*name).to_owned()).collect()),
+        allow_auto_topic_creation: false,
+    }
+}
+
+/// Encodes Metadata for a broker list and optionally for topic t.
+fn metadata_reply(
+    id: i32, brokers: &[(i32, &BrokerAddress)], partitions: &[(i32, i16, i32, i32)],
+) -> Vec<u8> {
+    let topics = [("t", 0, partitions)];
+    topics_reply(id, brokers, if partitions.is_empty() { &[] } else { &topics[..] })
+}
+
+/// Writes a Metadata response from topics with their own error and partitions.
+fn topics_reply(
+    id: i32, brokers: &[(i32, &BrokerAddress)], topics: &[(&str, i16, &[(i32, i16, i32, i32)])],
+) -> Vec<u8> {
+    response(id, true, |out: &mut Writer| {
+        out.i32(0);
+        out.uvarint(brokers.len() as u32 + 1);
+        for (id, address) in brokers {
+            out.i32(*id);
+            out.string(&address.host).unwrap();
+            out.i32(i32::from(address.port));
+            out.nullable_string(None).unwrap();
+            out.u8(0);
+        }
+        out.nullable_string(None).unwrap();
+        out.i32(-1);
+        out.uvarint(topics.len() as u32 + 1);
+        for (name, error, partitions) in topics {
+            out.i16(*error);
+            out.string(name).unwrap();
+            out.boolean(false);
+            out.uvarint(partitions.len() as u32 + 1);
+            for (index, error, leader, epoch) in *partitions {
+                out.i16(*error);
+                out.i32(*index);
+                out.i32(*leader);
+                out.i32(*epoch);
+                out.uvarint(1);
+                out.uvarint(1);
+                out.uvarint(1);
+                out.u8(0);
+            }
+            out.i32(0);
+            out.u8(0);
+        }
+        out.i32(0);
+        out.u8(0);
+    })
+}
+
+/// Builds one topic's produce request from partition numbers and batch bytes.
+fn append(acks: i16, partitions: &[(i32, &[u8])]) -> ProduceRequest {
+    ProduceRequest {
+        acks, timeout_ms: 40, topics: vec![Topic {
+            name: "t".to_owned(),
+            partitions: partitions.iter().map(|(id, bytes): &(i32, &[u8])| {
+                ProducePartition { partition: *id, records: Some(bytes.to_vec()) }
+            }).collect(),
+        }],
+    }
+}
+
+/// Encodes the results of one leader's Produce request.
+fn appended(id: i32, results: &[(i32, i16, i64)]) -> Vec<u8> {
+    response(id, true, |out: &mut Writer| {
+        out.uvarint(2);
+        out.string("t").unwrap();
+        out.uvarint(results.len() as u32 + 1);
+        for (index, error, offset) in results {
+            out.i32(*index);
+            out.i16(*error);
+            out.i64(*offset);
+            out.i64(-1);
+            out.i64(0);
+            out.uvarint(1);
+            out.nullable_string(None).unwrap();
+            out.u8(0);
+        }
+        out.u8(0);
+        out.i32(0);
+        out.u8(0);
+    })
+}
+
+/// A batch with two records and an offset range longer than those records.
+fn batch(base_offset: i64) -> RecordBatch {
+    let first = Record { key: None, value: Some(vec![17]), headers: vec![], timestamp_delta: -1, offset_delta: 0 };
+    let second = Record { offset_delta: 2, timestamp_delta: 1, ..first.clone() };
+    RecordBatch {
+        base_offset, partition_leader_epoch: 7, base_timestamp: 120, max_timestamp: 121,
+        timestamp_type: TimestampType::CreateTime, has_delete_horizon: false, control: false,
+        last_offset_delta: 3, records: vec![first, second],
+    }
+}
+
+/// Gives a mock control batch valid record bytes and a matching checksum.
+fn marker(base_offset: i64) -> Vec<u8> {
+    let mut bytes = encode_batch(&batch(base_offset)).unwrap();
+    bytes[22] |= 0x20;
+    let checksum = crc32c(&bytes[21..]).to_be_bytes();
+    bytes[17..21].copy_from_slice(&checksum);
+    bytes
+}
+
+/// Creates a map of values keyed by partition of topic t.
+fn partitions<T: Clone>(entries: &[(i32, T)]) -> BTreeMap<TopicPartition, T> {
+    entries.iter().map(|(id, value): &(i32, T)| (TopicPartition::new("t", *id), value.clone())).collect()
+}
+
+/// Extracts the successful append offset from a partition result.
+fn appended_at(result: &Result<ProduceOutcome, Error>) -> i64 {
+    let Ok(ProduceOutcome::Appended(answer)) = result else { panic!("expected acknowledgment, got {result:?}") };
+    assert_eq!(answer.error, ErrorCode::NONE);
+    answer.base_offset
+}
+
+/// Missing APIs and incompatible inclusive ranges identify the specific API.
+#[test]
+fn version_ranges_gate_all_requests() {
+    for (index, (key, _, wanted)) in VERSIONS.iter().copied().enumerate() {
+        for replacement in [Some((key, 0, wanted - 1)), Some((key, wanted + 1, wanted + 2)), None] {
+            let mut ranges = VERSIONS.to_vec();
+            ranges.remove(index);
+            if let Some(entry) = replacement {
+                ranges.push(entry);
+            }
+            let legacy = key == 18 && replacement == Some((key, 0, wanted - 1));
+            let (address, server) = broker(move |mut socket: TcpStream| {
+                hello(&mut socket);
+                socket.write_all(&versions(&ranges, legacy)).unwrap();
+                eof(&mut socket);
+            });
+            let Err(Error::UnsupportedVersion { api, api_key, requested, available }) =
+                Connection::connect(&address, &Options::default()) else { panic!("expected version error") };
+            assert_eq!(api, ["ApiVersions", "Metadata", "Produce", "Fetch", "ListOffsets"][index]);
+            assert_eq!(api_key, key);
+            assert_eq!(requested, (wanted, wanted));
+            assert_eq!(available, replacement.map(|(_, min, max): (i16, i16, i16)| (min, max)));
+            server.join().unwrap();
+        }
+    }
+}
+
+/// The decoder stops at one frame even when a single read supplies two.
+#[test]
+fn response_input_keeps_surplus_and_accepts_one_byte_reads() {
+    let first = metadata_reply(1, &[], &[]);
+    let second = metadata_reply(2, &[], &[]);
+    let mut joined = first.clone();
+    joined.extend_from_slice(&second);
+    let mut input = Input::new();
+    assert_eq!(input.response(1024, |buf: &mut [u8]| {
+        buf[..joined.len()].copy_from_slice(&joined);
+        Ok(joined.len())
+    }).unwrap(), first[4..]);
+    assert_eq!(input.response(1024, |_: &mut [u8]| panic!("second frame was already read")).unwrap(), second[4..]);
+    let mut at = 0;
+    assert_eq!(input.response(1024, |buf: &mut [u8]| {
+        buf[0] = first[at];
+        at += 1;
+        Ok(1)
+    }).unwrap(), first[4..]);
+}
+
+/// Fragmented answers work on successive requests over the real connection.
+#[test]
+fn socket_fragments_keep_correlation() {
+    let (address, server) = broker(|mut socket: TcpStream| {
+        hello(&mut socket);
+        for byte in versions(VERSIONS, false) {
+            socket.write_all(&[byte]).unwrap();
+        }
+        for id in [1, 2] {
+            expect(&mut socket, id, &metadata(&[]));
+            for byte in metadata_reply(id, &[], &[]) {
+                socket.write_all(&[byte]).unwrap();
+            }
+        }
+        eof(&mut socket);
+    });
+    let mut connection = Connection::connect(&address, &Options::default()).unwrap();
+    for _ in 0..2 {
+        assert!(connection.request(&metadata(&[])).unwrap().unwrap().topics.is_empty());
+    }
+    drop(connection);
+    server.join().unwrap();
+}
+
+/// A socket read containing two replies leaves the second for the next request.
+#[test]
+fn joined_socket_answers_are_consumed_one_at_a_time() {
+    let mut replies = metadata_reply(1, &[], &[]);
+    replies.extend_from_slice(&metadata_reply(2, &[], &[]));
+    let joined_len = replies.len();
+    let (address, server) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&replies).unwrap();
+        socket.shutdown(Shutdown::Write).unwrap();
+        expect(&mut socket, 2, &metadata(&[]));
+        eof(&mut socket);
+    });
+    let mut connection = Connection::connect(&address, &Options::default()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let first = connection.exchange(&metadata(&[]), deadline, |wire: &mut Transport, bytes: &mut [u8], until: Instant| {
+        let mut filled = 0;
+        while filled < joined_len {
+            let n = wire.read(&mut bytes[filled..joined_len], until, false)?.unwrap();
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            filled += n;
+        }
+        Ok(filled)
+    }).unwrap();
+    assert!(first.unwrap().topics.is_empty());
+    assert!(connection.request(&metadata(&[])).unwrap().unwrap().topics.is_empty());
+    drop(connection);
+    server.join().unwrap();
+}
+
+/// A reply belonging to a different request ends the socket.
+#[test]
+fn wrong_correlation_ends_the_connection() {
+    let (address, server) = broker(|mut socket: TcpStream| {
+        negotiate(&mut socket);
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(9, &[], &[])).unwrap();
+        eof(&mut socket);
+    });
+    let mut connection = Connection::connect(&address, &Options::default()).unwrap();
+    assert_eq!(connection.request(&metadata(&[])), Err(Error::Unknown(Cause::Wire(
+        kafka::Error::Correlation { expected: 1, actual: 9 },
+    ))));
+    assert!(connection.is_closed());
+    assert_eq!(connection.request(&metadata(&[])), Err(Error::NotSent(Cause::Closed)));
+    server.join().unwrap();
+}
+
+/// A broker may end the stream before the handshake or inside either response field.
+#[test]
+fn every_incomplete_answer_ends_the_socket() {
+    let (address, server) = broker(|socket: TcpStream| { drop(socket); });
+    assert!(Connection::connect(&address, &Options::default()).is_err());
+    server.join().unwrap();
+
+    let negotiation = versions(VERSIONS, false);
+    for end in 0..negotiation.len() {
+        let piece = negotiation[..end].to_vec();
+        let (address, server) = broker(move |mut socket: TcpStream| {
+            hello(&mut socket);
+            socket.write_all(&piece).unwrap();
+        });
+        assert!(matches!(Connection::connect(&address, &Options::default()),
+            Err(Error::Unknown(Cause::Io(io::ErrorKind::UnexpectedEof)))));
+        server.join().unwrap();
+    }
+
+    let answer = metadata_reply(1, &[], &[]);
+    for end in 0..answer.len() {
+        let piece = answer[..end].to_vec();
+        let (address, server) = broker(move |mut socket: TcpStream| {
+            negotiate(&mut socket);
+            expect(&mut socket, 1, &metadata(&[]));
+            socket.write_all(&piece).unwrap();
+        });
+        let mut connection = Connection::connect(&address, &Options::default()).unwrap();
+        assert_eq!(connection.request(&metadata(&[])), Err(Error::Unknown(Cause::Io(io::ErrorKind::UnexpectedEof))));
+        assert_eq!(connection.request(&metadata(&[])), Err(Error::NotSent(Cause::Closed)));
+        server.join().unwrap();
+    }
+}
+
+/// The decoder reports a timeout after consuming part of a frame without recovering it.
+#[test]
+fn input_propagates_a_deadline_inside_a_frame() {
+    let mut input = Input::new();
+    let mut reads = 0;
+    assert_eq!(input.response(100, |buf: &mut [u8]| {
+        reads += 1;
+        if reads == 1 {
+            buf[..5].copy_from_slice(&[0, 0, 0, 6, 0]);
+            Ok(5)
+        } else {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }), Err(Cause::Io(io::ErrorKind::TimedOut)));
+    assert_eq!(reads, 2);
+}
+
+/// There is no possible successful response while the broker holds the frame open.
+#[test]
+fn a_timed_out_reply_retires_the_connection() {
+    let (address, server) = broker(|mut socket: TcpStream| {
+        negotiate(&mut socket);
+        expect(&mut socket, 1, &metadata(&[]));
+        let reply = metadata_reply(1, &[], &[]);
+        socket.write_all(&reply[..5]).unwrap();
+        eof(&mut socket);
+    });
+    let mut connection = Connection::connect(&address, &Options::default()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut remaining = 5;
+    let result = connection.exchange(&metadata(&[]), deadline, |wire: &mut Transport, bytes: &mut [u8], until: Instant| {
+        if remaining == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let taken = wire.read(&mut bytes[..remaining], until, false)?.unwrap();
+        remaining -= taken;
+        Ok(taken)
+    });
+    assert_eq!(remaining, 0);
+    assert_eq!(result, Err(Error::Unknown(Cause::Io(io::ErrorKind::TimedOut))));
+    assert!(connection.is_closed());
+    assert_eq!(connection.request(&metadata(&[])), Err(Error::NotSent(Cause::Closed)));
+    drop(connection);
+    server.join().unwrap();
+}
+
+/// Byte and element limits hold independently, and local refusal leaves the next correlation intact.
+#[test]
+fn request_and_response_limits_keep_their_error_scope() {
+    for (frame_bytes, elements, wire_error) in [
+        (64, 100, kafka::Error::FrameLimit), (1024, 5, kafka::Error::ElementLimit),
+    ] {
+        let (address, server) = broker(move |mut socket: TcpStream| {
+            negotiate(&mut socket);
+            expect(&mut socket, 1, &metadata(&[]));
+            let broker = BrokerAddress::new("127.0.0.1", 9092);
+            let brokers = [(0, &broker), (1, &broker), (2, &broker), (3, &broker), (4, &broker), (5, &broker)];
+            let reply = metadata_reply(1, &brokers, &[]);
+            if wire_error == kafka::Error::FrameLimit {
+                socket.write_all(&reply[..4]).unwrap();
+                socket.shutdown(Shutdown::Write).unwrap();
+            } else {
+                socket.write_all(&reply).unwrap();
+            }
+            eof(&mut socket);
+        });
+        let options = Options { limits: Limits { frame_bytes, elements }, ..Options::default() };
+        let mut connection = Connection::connect(&address, &options).unwrap();
+        assert_eq!(connection.request(&metadata(&[&"x".repeat(2048)])),
+            Err(Error::NotSent(Cause::Wire(kafka::Error::FrameLimit))));
+        assert_eq!(connection.request(&metadata(&[])), Err(Error::Unknown(Cause::Wire(wire_error))));
+        server.join().unwrap();
+    }
+}
+
+/// The default byte, element and retry limits are explicit.
+#[test]
+fn default_options_are_bounded() {
+    let options = Options::default();
+    assert_eq!(options.limits, Limits { frame_bytes: 32 * 1024 * 1024, elements: 1_000_000 });
+    assert_eq!(options.connect_timeout, Duration::from_secs(30));
+    assert_eq!(options.request_timeout, Duration::from_secs(30));
+    assert_eq!(options.metadata_retries, 3);
+    assert_eq!(options.metadata_retry_wait, Duration::from_millis(100));
+    assert_eq!(FetchOptions::default(), FetchOptions {
+        max_wait_ms: 500, min_bytes: 1, max_bytes: 4 * 1024 * 1024, partition_max_bytes: 1024 * 1024,
+    });
+}
+
+/// Zero request time expires before the next request writes a byte.
+#[test]
+fn an_expired_request_writes_no_bytes() {
+    let (address, server) = broker(|mut socket: TcpStream| {
+        negotiate(&mut socket);
+        eof(&mut socket);
+    });
+    let options = Options { request_timeout: Duration::ZERO, ..Options::default() };
+    let mut connection = Connection::connect(&address, &options).unwrap();
+    assert_eq!(connection.request(&metadata(&[])), Err(Error::NotSent(Cause::Io(io::ErrorKind::TimedOut))));
+    assert!(!connection.is_closed());
+    drop(connection);
+    server.join().unwrap();
+}
+
+/// A TLS listener receives a TLS handshake for the selected host, even with no trusted root.
+#[test]
+fn tls_uses_the_broker_host_and_does_not_fall_back() {
+    let (mut address, server) = broker(|mut socket: TcpStream| {
+        let mut header = [0; 5];
+        socket.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 22);
+        let mut hello = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+        socket.read_exact(&mut hello).unwrap();
+        assert!(hello.windows(b"localhost".len()).any(|part: &[u8]| part == b"localhost"));
+        socket.shutdown(Shutdown::Both).unwrap();
+    });
+    address.host = "localhost".to_owned();
+    let options = Options { tls: Some(Arc::new(Roots::new())), ..Options::default() };
+    assert!(matches!(Connection::connect(&address, &options), Err(Error::NotSent(_))));
+    server.join().unwrap();
+}
+
+/// Retries another seed after a handshake refusal and keeps one socket per leader.
+#[test]
+fn produces_by_leader_and_reuses_connections_for_all_acks() {
+    let bytes = encode_batch(&batch(0)).unwrap();
+    let second_bytes = bytes.clone();
+    let (second, other) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        for (id, acks) in [(1, -1), (2, 0), (3, 1)] {
+            expect(&mut socket, id, &append(acks, &[(2, &second_bytes)]));
+            if acks != 0 {
+                socket.write_all(&appended(id, &[(2, 0, 90)])).unwrap();
+            }
+        }
+        eof(&mut socket);
+    });
+    let second_for_metadata = BrokerAddress::new("localhost", second.port);
+    let rejected_first = Arc::new(AtomicBool::new(false));
+    let first_was_rejected = rejected_first.clone();
+    let first_bytes = bytes.clone();
+    let (first, leader) = broker(move |mut socket: TcpStream| {
+        assert!(first_was_rejected.load(Ordering::SeqCst));
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine), (2, &second_for_metadata)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        expect(&mut socket, 2, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(2, &brokers, &[(0, 0, 1, 7), (1, 0, 1, 7), (2, 0, 2, 7)])).unwrap();
+        for (id, acks) in [(3, -1), (4, 0), (5, 1)] {
+            expect(&mut socket, id, &append(acks, &[(0, &first_bytes), (1, &first_bytes)]));
+            if acks != 0 {
+                socket.write_all(&appended(id, &[(1, 0, 80), (0, 0, 70)])).unwrap();
+            }
+        }
+        eof(&mut socket);
+    });
+    let (bad, rejected) = broker(move |mut socket: TcpStream| {
+        hello(&mut socket);
+        rejected_first.store(true, Ordering::SeqCst);
+        socket.write_all(&versions(&[(18, 0, 2)], true)).unwrap();
+        eof(&mut socket);
+    });
+    let options = Options { metadata_retry_wait: Duration::ZERO, ..Options::default() };
+    let mut client = Client::connect(&[bad, first], &options).unwrap();
+    let requests = partitions(&[(0, bytes.clone()), (1, bytes.clone()), (2, bytes)]);
+    for acks in [Acks::All, Acks::None, Acks::Leader] {
+        let results = client.produce(&requests, acks, 40);
+        assert_eq!(results.len(), 3);
+        assert_eq!(client.leader(&TopicPartition::new("t", 2)).unwrap().0.host, "localhost");
+        for (id, offset) in [(0, 70), (1, 80), (2, 90)] {
+            let part = &results[&TopicPartition::new("t", id)];
+            if acks == Acks::None {
+                assert_eq!(part, &Ok(ProduceOutcome::Unacknowledged));
+            } else {
+                assert_eq!(appended_at(part), offset);
+            }
+        }
+    }
+    drop(client);
+    rejected.join().unwrap();
+    leader.join().unwrap();
+    other.join().unwrap();
+}
+
+/// All three routing errors cause discovery, and only rejected partitions move.
+#[test]
+fn routing_rejections_refresh_only_affected_partitions() {
+    let bytes = encode_batch(&batch(0)).unwrap();
+    let moved = bytes.clone();
+    let (new, next) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        expect(&mut socket, 1, &append(1, &[(1, &moved), (2, &moved), (3, &moved)]));
+        socket.write_all(&appended(1, &[(1, 0, 31), (2, 0, 32), (3, 0, 33)])).unwrap();
+        eof(&mut socket);
+    });
+    let original = bytes.clone();
+    let (old, seed) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine), (2, &new)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        expect(&mut socket, 2, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(2, &brokers, &[(0, 0, 1, 7), (1, 0, 1, 7), (2, 0, 1, 7), (3, 0, 1, 7)])).unwrap();
+        expect(&mut socket, 3, &append(1, &[(0, &original), (1, &original), (2, &original), (3, &original)]));
+        socket.write_all(&appended(3, &[(0, 0, 11), (1, 3, -1), (2, 5, -1), (3, 6, -1)])).unwrap();
+        expect(&mut socket, 4, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(4, &brokers, &[(0, 0, 2, 8), (1, 0, 2, 8), (2, 0, 2, 8), (3, 0, 2, 8)])).unwrap();
+        eof(&mut socket);
+    });
+    let options = Options { metadata_retry_wait: Duration::ZERO, ..Options::default() };
+    let mut client = Client::connect(&[old], &options).unwrap();
+    let results = client.produce(&partitions(&[(0, bytes.clone()), (1, bytes.clone()), (2, bytes.clone()), (3, bytes)]),
+        Acks::Leader, 40);
+    assert_eq!(results.len(), 4);
+    for (id, offset) in [(0, 11), (1, 31), (2, 32), (3, 33)] {
+        assert_eq!(appended_at(&results[&TopicPartition::new("t", id)]), offset);
+    }
+    drop(client);
+    seed.join().unwrap();
+    next.join().unwrap();
+}
+
+/// Metadata errors consume the same retry budget and pass the caller's delay to the wait.
+#[test]
+fn metadata_retries_are_bounded_and_use_the_caller_wait() {
+    let (address, server) = broker(|mut socket: TcpStream| {
+        negotiate(&mut socket);
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &[], &[])).unwrap();
+        for id in 2..=4 {
+            expect(&mut socket, id, &metadata(&["t"]));
+            socket.write_all(&metadata_reply(id, &[], &[(0, 0, -1, -1)])).unwrap();
+        }
+        eof(&mut socket);
+    });
+    let delay = Duration::from_millis(74);
+    let options = Options { metadata_retries: 2, metadata_retry_wait: delay, ..Options::default() };
+    let mut client = Client::connect(&[address], &options).unwrap();
+    let mut waited = Vec::new();
+    let results: BTreeMap<TopicPartition, Result<(), Error>> = client.grouped(
+        &partitions(&[(0, ())]), |duration: Duration| waited.push(duration),
+        |_: &mut Connection, _: &[Selected<'_, ()>]| panic!("metadata supplied no leader"),
+    );
+    assert_eq!(results[&TopicPartition::new("t", 0)], Err(Error::Broker(ErrorCode::LEADER_NOT_AVAILABLE)));
+    assert_eq!(waited, vec![delay, delay]);
+    drop(client);
+    server.join().unwrap();
+}
+
+/// A lost append reply gives every affected partition an unknown outcome without reopening the broker.
+#[test]
+fn produce_does_not_repeat_after_losing_the_reply() {
+    let bytes = encode_batch(&batch(0)).unwrap();
+    let expected = bytes.clone();
+    let (address, server) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        expect(&mut socket, 2, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(2, &brokers, &[(0, 0, 1, 7), (1, 0, 1, 7)])).unwrap();
+        expect(&mut socket, 3, &append(1, &[(0, &expected), (1, &expected)]));
+        socket.write_all(&appended(3, &[(0, 0, 10), (1, 0, 11)])[..8]).unwrap();
+    });
+    let options = Options { metadata_retry_wait: Duration::ZERO, ..Options::default() };
+    let mut client = Client::connect(&[address], &options).unwrap();
+    let result = client.produce(&partitions(&[(0, bytes.clone()), (1, bytes)]), Acks::Leader, 40);
+    assert_eq!(result.len(), 2);
+    for id in [0, 1] {
+        assert_eq!(result[&TopicPartition::new("t", id)], Err(Error::Unknown(Cause::Io(io::ErrorKind::UnexpectedEof))));
+    }
+    server.join().unwrap();
+}
+
+/// The broker can reject a request before reading the body, leaving the client uncertain.
+#[test]
+fn closing_after_only_the_request_header_is_unknown() {
+    let (address, server) = broker(|mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mut prefix = [0; 4];
+        socket.read_exact(&mut prefix).unwrap();
+        assert!(i32::from_be_bytes(prefix) > 10);
+        socket.shutdown(Shutdown::Both).unwrap();
+    });
+    let mut connection = Connection::connect(&address, &Options::default()).unwrap();
+    let bytes = vec![0; 500_000];
+    let request = append(1, &[(0, &bytes)]);
+    assert!(matches!(connection.request(&request), Err(Error::Unknown(Cause::Io(_)))));
+    assert!(connection.is_closed());
+    server.join().unwrap();
+}
+
+/// An error after append and a missing or duplicate response are uncertain, separately from success.
+#[test]
+fn produce_keeps_uncertain_and_acknowledged_partitions_separate() {
+    let bytes = encode_batch(&batch(0)).unwrap();
+    let expected = bytes.clone();
+    let (address, server) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        expect(&mut socket, 2, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(2, &brokers, &[(0, 0, 1, 7), (1, 0, 1, 7), (2, 0, 1, 7), (3, 0, 1, 7), (4, 0, 1, 7)])).unwrap();
+        expect(&mut socket, 3, &append(1, &[(0, &expected), (1, &expected), (2, &expected), (3, &expected), (4, &expected)]));
+        socket.write_all(&appended(3, &[(0, 20, -1), (1, 0, 11), (3, 0, 13), (3, 0, 14), (4, 10, -1)])).unwrap();
+        eof(&mut socket);
+    });
+    let options = Options { metadata_retry_wait: Duration::ZERO, ..Options::default() };
+    let mut client = Client::connect(&[address], &options).unwrap();
+    let results = client.produce(&partitions(&[(0, bytes.clone()), (1, bytes.clone()), (2, bytes.clone()), (3, bytes.clone()), (4, bytes)]),
+        Acks::Leader, 40);
+    assert!(matches!(&results[&TopicPartition::new("t", 4)], Err(Error::Rejected(part)) if part.error == ErrorCode(10)));
+    assert_eq!(results[&TopicPartition::new("t", 0)], Err(Error::Unknown(Cause::Broker(ErrorCode(20)))));
+    assert_eq!(appended_at(&results[&TopicPartition::new("t", 1)]), 11);
+    for id in [2, 3] {
+        assert_eq!(results[&TopicPartition::new("t", id)], Err(Error::Unknown(Cause::PartitionResponse)));
+    }
+    drop(client);
+    server.join().unwrap();
+}
+
+/// Creates a Fetch request for the selected partitions and offsets.
+fn fetch_request(parts: &[(i32, i64)], limits: &FetchOptions) -> FetchRequest {
+    FetchRequest {
+        max_wait_ms: limits.max_wait_ms, min_bytes: limits.min_bytes, max_bytes: limits.max_bytes,
+        rack_id: String::new(),
+        topics: vec![Topic {
+            name: "t".to_owned(),
+            partitions: parts.iter().map(|(partition, offset): &(i32, i64)| FetchPartition {
+                partition: *partition, leader_epoch: 7, offset: *offset, max_bytes: limits.partition_max_bytes,
+            }).collect(),
+        }],
+    }
+}
+
+/// Encodes Fetch replies with independently bounded nullable record fields.
+fn fetch_reply(id: i32, rows: &[(i32, i16, Option<&[u8]>)]) -> Vec<u8> {
+    response(id, true, |out: &mut Writer| {
+        out.i32(0);
+        out.i16(0);
+        out.i32(0);
+        out.uvarint(2);
+        out.string("t").unwrap();
+        out.uvarint(rows.len() as u32 + 1);
+        for (partition, code, batches) in rows {
+            out.i32(*partition);
+            out.i16(*code);
+            out.i64(120);
+            out.i64(100);
+            out.i64(2);
+            out.uvarint(0);
+            out.i32(-1);
+            out.nullable_bytes(*batches).unwrap();
+            out.u8(0);
+        }
+        out.u8(0);
+        out.u8(0);
+    })
+}
+
+/// Encodes the positions and timestamps in ListOffsets replies.
+fn offset_reply(id: i32, rows: &[(i32, i64, i64)]) -> Vec<u8> {
+    response(id, true, |out: &mut Writer| {
+        out.i32(0);
+        out.uvarint(2);
+        out.string("t").unwrap();
+        out.uvarint(rows.len() as u32 + 1);
+        for (partition, timestamp, offset) in rows {
+            out.i32(*partition);
+            out.i16(0);
+            out.i64(*timestamp);
+            out.i64(*offset);
+            out.i32(7);
+            out.u8(0);
+        }
+        out.u8(0);
+        out.u8(0);
+    })
+}
+
+/// Fetch skips old records, keeps the requested position on empty replies, and advances past control data.
+#[test]
+fn fetch_reports_positions_and_errors_per_partition() {
+    let limits = FetchOptions { max_wait_ms: 4, min_bytes: 2, max_bytes: 4096, partition_max_bytes: 1024 };
+    let broker_limits = limits.clone();
+    let (address, server) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        expect(&mut socket, 2, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(2, &brokers, &[
+            (0, 0, 1, 7), (1, 0, 1, 7), (2, 0, 1, 7), (3, 0, 1, 7), (4, 0, 1, 7),
+        ])).unwrap();
+        expect(&mut socket, 3, &fetch_request(&[(0, 11), (1, 70), (2, -1), (3, 10), (4, 19)], &broker_limits));
+        let mut bytes = encode_batch(&batch(10)).unwrap();
+        bytes.extend_from_slice(&marker(14));
+        let mut bad = encode_batch(&batch(10)).unwrap();
+        bad[16] = 1;
+        let mut empty = encode_batch(&batch(20)).unwrap();
+        empty.truncate(61);
+        empty[8..12].copy_from_slice(&49i32.to_be_bytes());
+        empty[57..61].copy_from_slice(&0i32.to_be_bytes());
+        let checksum = crc32c(&empty[21..]).to_be_bytes();
+        empty[17..21].copy_from_slice(&checksum);
+        socket.write_all(&fetch_reply(3, &[
+            (2, 1, None), (1, 0, None), (0, 0, Some(&bytes)), (4, 0, Some(&empty)), (3, 0, Some(&bad)),
+        ])).unwrap();
+        eof(&mut socket);
+    });
+    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    let results = client.fetch(&partitions(&[(0, 11), (1, 70), (2, -1), (3, 10), (4, 19)]), &limits);
+    let visible = results[&TopicPartition::new("t", 0)].as_ref().unwrap();
+    assert_eq!(visible.records.len(), 1);
+    assert_eq!((visible.records[0].offset, visible.records[0].timestamp, visible.next_offset), (12, 121, 18));
+    assert_eq!((visible.high_watermark, visible.last_stable_offset, visible.log_start_offset), (120, 100, 2));
+    let null = results[&TopicPartition::new("t", 1)].as_ref().unwrap();
+    assert!(null.records.is_empty());
+    assert_eq!(null.next_offset, 70);
+    assert_eq!(results[&TopicPartition::new("t", 2)], Err(Error::Broker(ErrorCode::OFFSET_OUT_OF_RANGE)));
+    assert_eq!(results[&TopicPartition::new("t", 3)], Err(Error::Records(kafka::Error::RecordMagic(1))));
+    let empty = results[&TopicPartition::new("t", 4)].as_ref().unwrap();
+    assert!(empty.records.is_empty());
+    assert_eq!(empty.next_offset, 24);
+    drop(client);
+    server.join().unwrap();
+}
+
+/// ListOffsets sends the correct sentinels, timestamp and epoch and retains per-partition results.
+#[test]
+fn lists_earliest_latest_and_timestamp_offsets() {
+    let (address, server) = broker(|mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        expect(&mut socket, 2, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(2, &brokers, &[(0, 0, 1, 7), (1, 0, 1, 7), (2, 0, 1, 7)])).unwrap();
+        expect(&mut socket, 3, &ListOffsetsRequest { topics: vec![Topic {
+            name: "t".to_owned(), partitions: vec![
+                ListOffsetsPartition { partition: 0, leader_epoch: 7, timestamp: -2 },
+                ListOffsetsPartition { partition: 1, leader_epoch: 7, timestamp: -1 },
+                ListOffsetsPartition { partition: 2, leader_epoch: 7, timestamp: 4000 },
+            ],
+        }] });
+        socket.write_all(&offset_reply(3, &[(2, 4001, 52), (0, -1, 10), (1, -1, 90)])).unwrap();
+        eof(&mut socket);
+    });
+    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    let selected = partitions(&[(0, Offset::Earliest), (1, Offset::Latest), (2, Offset::Timestamp(4000))]);
+    let results = client.list_offsets(&selected);
+    for (id, offset) in [(0, 10), (1, 90), (2, 52)] {
+        let part = results[&TopicPartition::new("t", id)].as_ref().unwrap();
+        assert_eq!((part.offset, part.leader_epoch), (offset, 7));
+    }
+    assert_eq!(results[&TopicPartition::new("t", 2)].as_ref().unwrap().timestamp, 4001);
+    drop(client);
+    server.join().unwrap();
+}
+
+/// A leader error after offset assignment allows discovery for a later call, but no resend.
+#[test]
+fn a_routing_error_with_an_assigned_offset_does_not_retry_produce() {
+    let bytes = encode_batch(&batch(0)).unwrap();
+    let expected = bytes.clone();
+    let (address, server) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        expect(&mut socket, 2, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(2, &brokers, &[(0, 0, 1, 7)])).unwrap();
+        expect(&mut socket, 3, &append(-1, &[(0, &expected)]));
+        socket.write_all(&appended(3, &[(0, 6, 0)])).unwrap();
+        expect(&mut socket, 4, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(4, &brokers, &[(0, 0, 1, 8)])).unwrap();
+        expect(&mut socket, 5, &ListOffsetsRequest { topics: vec![Topic {
+            name: "t".to_owned(),
+            partitions: vec![ListOffsetsPartition { partition: 0, leader_epoch: 8, timestamp: -1 }],
+        }] });
+        socket.write_all(&offset_reply(5, &[(0, -1, 1)])).unwrap();
+        eof(&mut socket);
+    });
+    let options = Options { metadata_retry_wait: Duration::ZERO, ..Options::default() };
+    let mut client = Client::connect(&[address], &options).unwrap();
+    let part = TopicPartition::new("t", 0);
+    let results = client.produce(&partitions(&[(0, bytes)]), Acks::All, 40);
+    assert_eq!(results[&part], Err(Error::Unknown(Cause::Broker(ErrorCode::NOT_LEADER_OR_FOLLOWER))));
+    let offsets = client.list_offsets(&partitions(&[(0, Offset::Latest)]));
+    assert_eq!(offsets[&part].as_ref().unwrap().offset, 1);
+    drop(client);
+    server.join().unwrap();
+}
+
+/// Answers one connection of a broker that leads partition 0 of topic t: the two lookups if the client
+/// `discovers` the cluster there, and one append, whose offset is the request's number.
+fn leads(socket: &mut TcpStream, bytes: &[u8], discovers: bool) {
+    negotiate(socket);
+    let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+    let brokers = [(1, &mine)];
+    let mut id = 1;
+    if discovers {
+        expect(socket, id, &metadata(&[]));
+        socket.write_all(&metadata_reply(id, &brokers, &[])).unwrap();
+        id += 1;
+    }
+    expect(socket, id, &metadata(&["t"]));
+    socket.write_all(&metadata_reply(id, &brokers, &[(0, 0, 1, 7)])).unwrap();
+    id += 1;
+    expect(socket, id, &append(1, &[(0, bytes)]));
+    socket.write_all(&appended(id, &[(0, 0, i64::from(id))])).unwrap();
+}
+
+/// A broker may close an idle connection. The next append goes out on a new one and isn't reported as uncertain.
+#[test]
+fn a_connection_closed_while_idle_is_replaced() {
+    let bytes = encode_batch(&batch(0)).unwrap();
+    let expected = bytes.clone();
+    let (listener, address) = listen();
+    let (closed, wait) = std::sync::mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        leads(&mut socket, &expected, true);
+        drop(socket);
+        closed.send(()).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        leads(&mut socket, &expected, false);
+        eof(&mut socket);
+    });
+    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    let request = partitions(&[(0, bytes)]);
+    let key = TopicPartition::new("t", 0);
+    assert_eq!(appended_at(&client.produce(&request, Acks::Leader, 40)[&key]), 3);
+    wait.recv().unwrap();
+    assert_eq!(appended_at(&client.produce(&request, Acks::Leader, 40)[&key]), 2);
+    drop(client);
+    server.join().unwrap();
+}
+
+/// After a leader's connection fails, the next operation asks where the leader is now.
+#[test]
+fn a_failed_leader_is_looked_up_again() {
+    let bytes = encode_batch(&batch(0)).unwrap();
+    let (lost, old) = broker(|mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mut byte = [0; 1];
+        socket.read_exact(&mut byte).unwrap();
+    });
+    let expected = bytes.clone();
+    let (address, seed) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine), (2, &lost)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        for (id, leader) in [(2, 2), (3, 1)] {
+            expect(&mut socket, id, &metadata(&["t"]));
+            socket.write_all(&metadata_reply(id, &brokers, &[(0, 0, leader, 7)])).unwrap();
+        }
+        expect(&mut socket, 4, &append(1, &[(0, &expected)]));
+        socket.write_all(&appended(4, &[(0, 0, 50)])).unwrap();
+        eof(&mut socket);
+    });
+    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    let request = partitions(&[(0, bytes)]);
+    let key = TopicPartition::new("t", 0);
+    assert!(matches!(client.produce(&request, Acks::Leader, 40)[&key], Err(Error::Unknown(Cause::Io(_)))));
+    assert_eq!(appended_at(&client.produce(&request, Acks::Leader, 40)[&key]), 50);
+    drop(client);
+    seed.join().unwrap();
+    old.join().unwrap();
+}
+
+/// Calls that take turns between topics keep what is known of both.
+#[test]
+fn a_new_topic_keeps_the_leaders_of_the_others() {
+    let (address, seed) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let latest = ListOffsetsRequest { topics: vec![Topic {
+            name: "t".to_owned(),
+            partitions: vec![ListOffsetsPartition { partition: 0, leader_epoch: 7, timestamp: -1 }],
+        }] };
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &[(1, &mine)], &[])).unwrap();
+        for (id, names) in [(2, &["t"][..]), (4, &["other", "t"][..])] {
+            expect(&mut socket, id, &metadata(names));
+            socket.write_all(&metadata_reply(id, &[(1, &mine)], &[(0, 0, 1, 7)])).unwrap();
+            expect(&mut socket, id + 1, &latest);
+            socket.write_all(&offset_reply(id + 1, &[(0, -1, 5)])).unwrap();
+        }
+        // The cluster may have got the unknown topic since.
+        expect(&mut socket, 6, &metadata(&["other", "t"]));
+        socket.write_all(&metadata_reply(6, &[(1, &mine)], &[(0, 0, 1, 7)])).unwrap();
+        eof(&mut socket);
+    });
+    let options = Options { metadata_retries: 0, ..Options::default() };
+    let mut client = Client::connect(&[address], &options).unwrap();
+    for topic in ["t", "other", "t", "other"] {
+        let key = TopicPartition::new(topic, 0);
+        let found = client.list_offsets(&BTreeMap::from([(key.clone(), Offset::Latest)]));
+        match &found[&key] {
+            Ok(part) => assert_eq!((topic, part.offset), ("t", 5)),
+            Err(error) => assert_eq!((topic, error), ("other", &Error::Broker(ErrorCode::UNKNOWN_TOPIC_OR_PARTITION))),
+        }
+    }
+    drop(client);
+    seed.join().unwrap();
+}
+
+#[test]
+fn a_changed_leader_epoch_is_looked_up_again() {
+    for (code, retries) in [(74, 1), (75, 1), (74, 0)] {
+        let limits = FetchOptions::default();
+        let (address, server) = broker(move |mut socket: TcpStream| {
+            negotiate(&mut socket);
+            let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+            expect(&mut socket, 1, &metadata(&[]));
+            socket.write_all(&metadata_reply(1, &[(1, &mine)], &[])).unwrap();
+            for (id, epoch, answer) in [(2, 7, code), (4, 8, 0)] {
+                expect(&mut socket, id, &metadata(&["t"]));
+                socket.write_all(&metadata_reply(id, &[(1, &mine)], &[(0, 0, 1, epoch)])).unwrap();
+                let mut request = fetch_request(&[(0, 9)], &limits);
+                request.topics[0].partitions[0].leader_epoch = epoch;
+                expect(&mut socket, id + 1, &request);
+                socket.write_all(&fetch_reply(id + 1, &[(0, answer, None)])).unwrap();
+            }
+            eof(&mut socket);
+        });
+        let options = Options { metadata_retries: retries, metadata_retry_wait: Duration::ZERO, ..Options::default() };
+        let mut client = Client::connect(&[address], &options).unwrap();
+        let (key, request) = (TopicPartition::new("t", 0), partitions(&[(0, 9)]));
+        if retries == 0 {
+            assert_eq!(client.fetch(&request, &FetchOptions::default())[&key], Err(Error::Broker(ErrorCode(code))));
+        }
+        assert_eq!(client.fetch(&request, &FetchOptions::default())[&key].as_ref().unwrap().next_offset, 9);
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
+/// Without acknowledgments, a closed connection is all that tells of a moved leader.
+#[test]
+fn a_leader_that_ended_its_connection_is_looked_up_again() {
+    let bytes = encode_batch(&batch(0)).unwrap();
+    let expected = bytes.clone();
+    let (former, old) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        expect(&mut socket, 1, &append(0, &[(0, &expected)]));
+    });
+    let expected = bytes.clone();
+    let (address, seed) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine), (2, &former)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        for (id, leader) in [(2, 2), (3, 1)] {
+            expect(&mut socket, id, &metadata(&["t"]));
+            socket.write_all(&metadata_reply(id, &brokers, &[(0, 0, leader, 7)])).unwrap();
+        }
+        expect(&mut socket, 4, &append(0, &[(0, &expected)]));
+        eof(&mut socket);
+    });
+    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    let request = partitions(&[(0, bytes)]);
+    let key = TopicPartition::new("t", 0);
+    assert_eq!(client.produce(&request, Acks::None, 40)[&key], Ok(ProduceOutcome::Unacknowledged));
+    old.join().unwrap();
+    assert_eq!(client.produce(&request, Acks::None, 40)[&key], Ok(ProduceOutcome::Unacknowledged));
+    drop(client);
+    seed.join().unwrap();
+}
+
+/// An append after which the broker's disk failed isn't repeated, but the leader is asked for again.
+#[test]
+fn a_storage_error_leaves_the_append_unknown_and_forgets_the_leader() {
+    let bytes = encode_batch(&batch(0)).unwrap();
+    let expected = bytes.clone();
+    let (address, server) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &[(1, &mine)], &[])).unwrap();
+        for (id, error, offset) in [(2, 56, -1), (4, 0, 30)] {
+            expect(&mut socket, id, &metadata(&["t"]));
+            socket.write_all(&metadata_reply(id, &[(1, &mine)], &[(0, 0, 1, 7)])).unwrap();
+            expect(&mut socket, id + 1, &append(1, &[(0, &expected)]));
+            socket.write_all(&appended(id + 1, &[(0, error, offset)])).unwrap();
+        }
+        eof(&mut socket);
+    });
+    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    let request = partitions(&[(0, bytes)]);
+    let key = TopicPartition::new("t", 0);
+    assert_eq!(client.produce(&request, Acks::Leader, 40)[&key], Err(Error::Unknown(Cause::Broker(ErrorCode(56)))));
+    assert_eq!(appended_at(&client.produce(&request, Acks::Leader, 40)[&key]), 30);
+    drop(client);
+    server.join().unwrap();
+}
+
+/// Only errors that precede the append count as a refusal.
+#[test]
+fn an_unknown_append_error_is_no_refusal() {
+    let answer = |code: i16| crate::cluster::produce_result(ProducePartitionResponse {
+        partition: 0, error: ErrorCode(code), base_offset: -1, log_append_time_ms: -1, log_start_offset: -1,
+        record_errors: Vec::new(), error_message: None,
+    });
+    for code in [-1, 7, 13, 20, 46, 56, 9999] {
+        assert_eq!(answer(code), Err(Error::Unknown(Cause::Broker(ErrorCode(code)))));
+    }
+    for code in [2, 10, 17, 18, 19, 21, 29, 31, 35, 42, 43, 44, 76, 87] {
+        assert!(matches!(answer(code), Err(Error::Rejected(part)) if part.error == ErrorCode(code)));
+    }
+}
+
+/// Access that is granted later is noticed, for a topic and for a partition.
+#[test]
+fn a_metadata_error_is_not_kept() {
+    let (address, server) = broker(|mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        expect(&mut socket, 2, &metadata(&["t"]));
+        socket.write_all(&topics_reply(2, &brokers, &[("t", 29, &[])])).unwrap();
+        for (id, error) in [(3, 29), (4, 0)] {
+            expect(&mut socket, id, &metadata(&["t"]));
+            socket.write_all(&metadata_reply(id, &brokers, &[(0, error, 1, 7)])).unwrap();
+        }
+        expect(&mut socket, 5, &ListOffsetsRequest { topics: vec![Topic {
+            name: "t".to_owned(),
+            partitions: vec![ListOffsetsPartition { partition: 0, leader_epoch: 7, timestamp: -1 }],
+        }] });
+        socket.write_all(&offset_reply(5, &[(0, -1, 5)])).unwrap();
+        eof(&mut socket);
+    });
+    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    let (key, asked) = (TopicPartition::new("t", 0), partitions(&[(0, Offset::Latest)]));
+    for _ in 0..2 {
+        assert_eq!(client.list_offsets(&asked)[&key], Err(Error::Broker(ErrorCode(29))));
+    }
+    assert_eq!(client.list_offsets(&asked)[&key].as_ref().unwrap().offset, 5);
+    drop(client);
+    server.join().unwrap();
+}
+
+/// Topics, partitions and brokers beyond the question don't add to what the client keeps or tries.
+#[test]
+fn an_answer_has_a_limit_on_what_it_may_hold() {
+    let other = "x".repeat(64 * 1024);
+    let name = other.clone();
+    let (address, server) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let many: Vec<BrokerAddress> = (1..=40).map(|port: u16| BrokerAddress::new("127.0.0.1", port)).collect();
+        let mut brokers: Vec<(i32, &BrokerAddress)> = many.iter().map(|one: &BrokerAddress| (100 + i32::from(one.port), one)).collect();
+        // An id above the others, so that all 16 are new addresses.
+        brokers.push((200, &mine));
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&topics_reply(1, &brokers, &[(&name, 0, &[(0, 0, 200, 7)])])).unwrap();
+        expect(&mut socket, 2, &metadata(&["t"]));
+        let rows = [(0, 0, 200, 7), (1, 0, 200, 7)];
+        socket.write_all(&topics_reply(2, &brokers, &[(&name, 0, &rows), ("t", 0, &rows)])).unwrap();
+        expect(&mut socket, 3, &ListOffsetsRequest { topics: vec![Topic {
+            name: "t".to_owned(),
+            partitions: vec![ListOffsetsPartition { partition: 0, leader_epoch: 7, timestamp: -1 }],
+        }] });
+        socket.write_all(&offset_reply(3, &[(1, -1, 8), (0, -1, 5), (9, -1, 9)])).unwrap();
+        eof(&mut socket);
+    });
+    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    let foreign = TopicPartition::new(other, 0);
+    assert_eq!(client.leader(&foreign).err(), Some(ErrorCode::UNKNOWN_TOPIC_OR_PARTITION));
+    assert_eq!(client.candidates().len(), 1 + crate::cluster::LEARNED_BROKERS);
+    let found = client.list_offsets(&partitions(&[(0, Offset::Latest)]));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[&TopicPartition::new("t", 0)].as_ref().unwrap().offset, 5);
+    assert!(client.leader(&TopicPartition::new("t", 1)).is_ok());
+    assert_eq!(client.leader(&foreign).err(), Some(ErrorCode::UNKNOWN_TOPIC_OR_PARTITION));
+    drop(client);
+    server.join().unwrap();
+}
+
+/// A broker's first answer has tighter limits than the later ones.
+#[test]
+fn the_first_answer_has_its_own_limits() {
+    use crate::connection::{HELLO_BYTES, HELLO_ENTRIES};
+    let listed = |count: usize| {
+        let mut ranges = VERSIONS.to_vec();
+        ranges.resize(count, (900, 0, 0));
+        versions(&ranges, false)
+    };
+    // One unknown tagged field fills the answer up.
+    let padded = |padding: usize| response(0, false, |out: &mut Writer| {
+        out.i16(0);
+        out.uvarint(VERSIONS.len() as u32 + 1);
+        for (key, min, max) in VERSIONS {
+            out.i16(*key);
+            out.i16(*min);
+            out.i16(*max);
+            out.u8(0);
+        }
+        out.i32(0);
+        out.uvarint(1);
+        out.uvarint(99);
+        out.uvarint(padding as u32);
+        out.raw(&vec![0; padding]);
+    });
+    let fill = 20_000 + HELLO_BYTES + 4 - padded(20_000).len();
+    for (reply, expected) in [
+        (listed(HELLO_ENTRIES), None),
+        (listed(HELLO_ENTRIES + 1), Some(kafka::Error::ElementLimit)),
+        (padded(fill), None),
+        (padded(fill + 1)[..4].to_vec(), Some(kafka::Error::FrameLimit)),
+    ] {
+        let (address, server) = broker(move |mut socket: TcpStream| {
+            hello(&mut socket);
+            socket.write_all(&reply).unwrap();
+            eof(&mut socket);
+        });
+        let result = Connection::connect(&address, &Options::default());
+        assert_eq!(result.as_ref().err(), expected.map(|error: kafka::Error| Error::Unknown(Cause::Wire(error))).as_ref());
+        drop(result);
+        server.join().unwrap();
+    }
+}
+
+/// A leader that no connection reaches may have been replaced.
+#[test]
+fn a_leader_out_of_reach_is_looked_up_again() {
+    let bytes = encode_batch(&batch(0)).unwrap();
+    let expected = bytes.clone();
+    let (address, seed) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        // No connection can be made to port 0.
+        let gone = BrokerAddress::new("127.0.0.1", 0);
+        let brokers = [(1, &mine), (2, &gone)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        for (id, leader) in [(2, 2), (3, 1)] {
+            expect(&mut socket, id, &metadata(&["t"]));
+            socket.write_all(&metadata_reply(id, &brokers, &[(0, 0, leader, 7)])).unwrap();
+        }
+        expect(&mut socket, 4, &append(1, &[(0, &expected)]));
+        socket.write_all(&appended(4, &[(0, 0, 50)])).unwrap();
+        eof(&mut socket);
+    });
+    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    let request = partitions(&[(0, bytes)]);
+    let key = TopicPartition::new("t", 0);
+    assert_eq!(client.produce(&request, Acks::Leader, 40)[&key], Err(Error::NotSent(Cause::BadAddress)));
+    assert_eq!(appended_at(&client.produce(&request, Acks::Leader, 40)[&key]), 50);
+    drop(client);
+    seed.join().unwrap();
+}
+
+/// A lookup for another topic can bring an error for one that worked. It isn't told from memory either.
+#[test]
+fn an_error_that_came_with_another_topic_is_asked_about_again() {
+    let (address, server) = broker(|mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine)];
+        let good = [(0, 0, 1, 7)];
+        let latest = |name: &str| ListOffsetsRequest { topics: vec![Topic {
+            name: name.to_owned(),
+            partitions: vec![ListOffsetsPartition { partition: 0, leader_epoch: 7, timestamp: -1 }],
+        }] };
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        expect(&mut socket, 2, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(2, &brokers, &good)).unwrap();
+        expect(&mut socket, 3, &latest("t"));
+        socket.write_all(&offset_reply(3, &[(0, -1, 5)])).unwrap();
+        expect(&mut socket, 4, &metadata(&["t", "u"]));
+        socket.write_all(&topics_reply(4, &brokers, &[("t", 29, &[]), ("u", 29, &[])])).unwrap();
+        // The topic whose error was told isn't looked up with the others.
+        expect(&mut socket, 5, &metadata(&["t"]));
+        socket.write_all(&topics_reply(5, &brokers, &[("t", 0, &good)])).unwrap();
+        expect(&mut socket, 6, &latest("t"));
+        socket.write_all(&offset_reply(6, &[(0, -1, 6)])).unwrap();
+        eof(&mut socket);
+    });
+    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    for (topic, expected) in [("t", Ok(5)), ("u", Err(Error::Broker(ErrorCode(29)))), ("t", Ok(6))] {
+        let key = TopicPartition::new(topic, 0);
+        let found = client.list_offsets(&BTreeMap::from([(key.clone(), Offset::Latest)])).remove(&key).unwrap();
+        assert_eq!(found.map(|part: ListOffsetsPartitionResponse| part.offset), expected);
+    }
+    drop(client);
+    server.join().unwrap();
+}
+
+/// The second leader closes its connection while the first one is being asked.
+#[test]
+fn a_connection_that_ends_during_an_operation_is_replaced() {
+    let bytes = encode_batch(&batch(0)).unwrap();
+    let (close, wanted) = std::sync::mpsc::channel::<()>();
+    let (closed, done) = std::sync::mpsc::channel::<()>();
+    let (listener, other) = listen();
+    let other = BrokerAddress::new("localhost", other.port);
+    let expected = bytes.clone();
+    let second = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        negotiate(&mut socket);
+        expect(&mut socket, 1, &append(1, &[(1, &expected)]));
+        socket.write_all(&appended(1, &[(1, 0, 90)])).unwrap();
+        wanted.recv().unwrap();
+        drop(socket);
+        closed.send(()).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        negotiate(&mut socket);
+        for id in [1, 2] {
+            expect(&mut socket, id, &append(1, &[(1, &expected)]));
+            socket.write_all(&appended(id, &[(1, 0, 90 + i64::from(id))])).unwrap();
+        }
+        eof(&mut socket);
+    });
+    let expected = bytes.clone();
+    let (address, first) = broker(move |mut socket: TcpStream| {
+        negotiate(&mut socket);
+        let mine = BrokerAddress::new("127.0.0.1", socket.local_addr().unwrap().port());
+        let brokers = [(1, &mine), (2, &other)];
+        let rows = [(0, 0, 1, 7), (1, 0, 2, 7)];
+        expect(&mut socket, 1, &metadata(&[]));
+        socket.write_all(&metadata_reply(1, &brokers, &[])).unwrap();
+        expect(&mut socket, 2, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(2, &brokers, &rows)).unwrap();
+        for id in [3, 4] {
+            expect(&mut socket, id, &append(1, &[(0, &expected)]));
+            if id == 4 {
+                close.send(()).unwrap();
+                done.recv().unwrap();
+            }
+            socket.write_all(&appended(id, &[(0, 0, i64::from(id))])).unwrap();
+        }
+        // The leader of a closed connection may have moved.
+        expect(&mut socket, 5, &metadata(&["t"]));
+        socket.write_all(&metadata_reply(5, &brokers, &rows)).unwrap();
+        expect(&mut socket, 6, &append(1, &[(0, &expected)]));
+        socket.write_all(&appended(6, &[(0, 0, 6)])).unwrap();
+        eof(&mut socket);
+    });
+    let mut client = Client::connect(&[address], &Options::default()).unwrap();
+    let request = partitions(&[(0, bytes.clone()), (1, bytes)]);
+    for offsets in [[3, 90], [4, 91], [6, 92]] {
+        let results = client.produce(&request, Acks::Leader, 40);
+        // Brokers are asked in the order of their addresses, so 127.0.0.1 comes before this one.
+        assert_eq!(client.leader(&TopicPartition::new("t", 1)).unwrap().0.host, "localhost");
+        for (id, offset) in [(0, offsets[0]), (1, offsets[1])] {
+            assert_eq!(appended_at(&results[&TopicPartition::new("t", id)]), offset);
+        }
+    }
+    drop(client);
+    first.join().unwrap();
+    second.join().unwrap();
+}

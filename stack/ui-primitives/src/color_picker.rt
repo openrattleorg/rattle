@@ -6,7 +6,7 @@
 
 use crate::part::Part;
 use crate::slider::Slider;
-use crate::Key;
+use crate::key::Key;
 use ui::element::{BuildError, Element};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

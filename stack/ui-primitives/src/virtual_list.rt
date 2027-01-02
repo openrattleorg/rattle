@@ -14,7 +14,8 @@
 //! is (`scroll`, `set_view`) and after each change puts it at `top`.
 
 use crate::part::{bool_text, Part};
-use crate::{Key, Reply, Target};
+use crate::key::Key;
+use crate::reply::{Reply, Target};
 use std::ops::Range;
 use ui::element::{BuildError, Element};
 

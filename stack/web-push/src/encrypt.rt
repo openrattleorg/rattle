@@ -1,0 +1,51 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! A message encrypted for its receiver: RFC 8291 over the `aes128gcm` coding of RFC 8188, in one record.
+
+use crate::{Error, Subscription};
+use crypto::ecdh_p256::SecretKey;
+use crypto::gcm::Aes128Gcm;
+use crypto::{hkdf, random};
+
+/// The longest message, in bytes. A push service has to take a body of 4096 (RFC 8030, section 7.2), and 103 of them
+/// are the head, the mark of the last record and the tag.
+pub const MAX_MESSAGE: usize = 3993;
+/// The record size that the head names. A message is one record, so this only has to be more than its length.
+const RECORD: u32 = 4096;
+
+/// The body of the request: `message`, which only the browser of `subscription` can read. The key pair and the salt
+/// are new each time.
+pub fn encrypt(subscription: &Subscription, message: &[u8]) -> Result<Vec<u8>, Error> {
+    let once = SecretKey::generate().map_err(|_| Error::Random)?;
+    let salt = random::array().map_err(|_| Error::Random)?;
+    encrypt_with(subscription, message, &once, &salt)
+}
+
+/// `encrypt` with the key pair and the salt given. Never use either twice.
+pub(crate) fn encrypt_with(subscription: &Subscription, message: &[u8], once: &SecretKey, salt: &[u8; 16]) -> Result<Vec<u8>, Error> {
+    if message.len() > MAX_MESSAGE {
+        return Err(Error::TooLong);
+    }
+    let sender = once.public_key();
+    let shared = once.shared_secret(&subscription.key).map_err(|_| Error::Subscription("its key is not a point of P-256"))?;
+    // RFC 8291, section 3.4: the browser's secret and both public keys go into the key.
+    let info = [b"WebPush: info\0".as_slice(), &subscription.key, &sender].concat();
+    let input: [u8; 32] = expand(&hkdf::extract(&subscription.auth, &shared), &info)?;
+    // RFC 8188, sections 2.2 and 2.3.
+    let secret = hkdf::extract(salt, &input);
+    let key: [u8; 16] = expand(&secret, b"Content-Encoding: aes128gcm\0")?;
+    let nonce: [u8; 12] = expand(&secret, b"Content-Encoding: nonce\0")?;
+    // The 2 marks the last record.
+    let sealed = Aes128Gcm::new(&key).seal(&nonce, b"", &[message, &[2]].concat()).map_err(|_| Error::TooLong)?;
+    Ok([salt.as_slice(), &RECORD.to_be_bytes(), &[65], &sender, &sealed].concat())
+}
+
+/// The first N bytes that HKDF with SHA-256 makes of the secret for this use.
+fn expand<const N: usize>(secret: &[u8], info: &[u8]) -> Result<[u8; N], Error> {
+    let mut out = [0; N];
+    hkdf::expand(secret, info, &mut out).map_err(|_| Error::TooLong)?;
+    Ok(out)
+}

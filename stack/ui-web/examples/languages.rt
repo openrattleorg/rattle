@@ -1,5 +1,6 @@
 // Greets in the first of the browser's languages that the app has, and
-// follows when the user changes them. The browser test (stack/ui-web/tests.js)
+// follows when the user changes them, keeping the name typed so far. Each
+// language has a file in languages/. The browser test (stack/ui-web/tests.js)
 // runs it with lists of its own.
 
 #![dialect(Rust)]
@@ -13,26 +14,40 @@ use ui_web::languages;
 
 struct Greeting;
 
+/// The app's state: its texts, and the name that was typed.
+struct Greeted {
+    messages: Translations,
+    name: String,
+}
+
 fn choose(messages: &mut Translations) {
     messages.choose_locale(languages().iter().map(String::as_str));
 }
 
 impl App for Greeting {
-    type State = Translations;
+    type State = Greeted;
     type Msg = ();
 
-    fn update(_: &mut Translations, _: (), _: &mut Outbox<()>) {}
+    fn update(_: &mut Greeted, _: (), _: &mut Outbox<()>) {}
 
-    fn on_event(messages: &mut Translations, name: &str, _: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
-        if name == "languages" {
-            choose(messages);
+    fn on_event(state: &mut Greeted, name: &str, event: Event<'_>, _: &mut Control, _: &mut Outbox<()>) {
+        match (name, event) {
+            ("languages", _) => choose(&mut state.messages),
+            ("name", Event::Input { value }) => state.name = value.to_owned(),
+            _ => {}
         }
     }
 
-    fn view(messages: &Translations) -> Element {
+    fn view(Greeted { messages, name }: &Greeted) -> Element {
+        let hello = match name.as_str() {
+            "" => messages.text("hello").to_owned(),
+            name => messages.format("hello.name", &[("name", name)]),
+        };
+        let field = Node::new("input").unwrap().attr("data-on-input", "name").unwrap();
+        let field = field.attr("aria-label", messages.text("name")).unwrap();
         let root = Node::new("p").unwrap().attr("lang", messages.locale()).unwrap();
         let root = root.attr("data-on-languagechange", "languages").unwrap();
-        Element::node(root.child(Element::text(messages.text("hello"))).unwrap())
+        Element::node(root.with_children([Element::text(&hello), Element::node(field)]).unwrap())
     }
 
     fn message(_: &str) -> Option<()> {
@@ -42,11 +57,15 @@ impl App for Greeting {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ui_start() -> usize {
-    let catalog = Catalog::new("en")
-        .with("en", "hello", "Good morning")
-        .with("de", "hello", "Guten Morgen")
-        .with("pl", "hello", "Dzień dobry");
+    let mut catalog = Catalog::new("en");
+    for (locale, file) in [
+        ("en", include_str!("languages/en.txt")),
+        ("de", include_str!("languages/de.txt")),
+        ("pl", include_str!("languages/pl.txt")),
+    ] {
+        catalog.load(locale, file).unwrap();
+    }
     let mut messages = Translations::new(catalog, "en");
     choose(&mut messages);
-    ui_web::start::<Greeting>(messages)
+    ui_web::start::<Greeting>(Greeted { messages, name: String::new() })
 }

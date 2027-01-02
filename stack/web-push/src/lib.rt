@@ -1,0 +1,73 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+//! `web_push`: sends a message to a browser that subscribed, also when the site is not open. See issue #1461.
+//!
+//! Owns: a browser's subscription (`subscription`), a message encrypted for its receiver (RFC 8291, in the coding
+//! of RFC 8188; `encrypt`), the server's key and the signed header that names it (VAPID, RFC 8292; `vapid`),
+//! the push services that may be called (`service`) and the request itself (RFC 8030).
+//! Never absorbs: asking the person, which is `ui_web::push`; showing the message, which the service worker of
+//! `ui-pwa` does; where the subscriptions are kept; trying again later; and the clock: `now`, in seconds since
+//! 1970, is an argument.
+//!
+//! ```text
+//!   let key = Key::from_secret(&kept)?;                       // made once with Key::generate
+//!   let sender = Sender::new(key, "mailto:admin@example.com", &["https://push.example.net"], options)?;
+//!   let subscription = Subscription::read(&body)?;            // what the page sent
+//!   sender.allows(&subscription)?;                            // before it is kept
+//!   match sender.send(&subscription, &message, now)? {
+//!       Outcome::Gone => forget(&subscription),               // the person took it back
+//!       ...
+//!   }
+//! ```
+//!
+//! The properties it keeps, tested in `tests.rt` with the RFCs' own examples:
+//!
+//! - The push service carries the message and cannot read it: only the browser has the private key. Each message has
+//!   a new key pair and a new salt from the OS.
+//! - A subscription comes from a browser, so its address is not believed: only the services that the app lists are
+//!   called, over `https`, and a redirect is not followed. The one exception is `http` to this machine, for tests.
+//! - The signed header is for one push service and ends after `TOKEN_LIFETIME`, so one service cannot use it at
+//!   another.
+//! - Neither the server's private key nor a browser's secret is in any `Debug` text.
+
+mod encrypt;
+mod notice;
+mod sender;
+mod service;
+mod subscription;
+mod vapid;
+
+pub use encrypt::{encrypt, MAX_MESSAGE};
+pub use notice::Notice;
+pub use sender::{Message, Outcome, Sender, Urgency};
+pub use subscription::{Subscription, MAX_SUBSCRIPTION};
+pub use vapid::{Key, TOKEN_LIFETIME};
+
+/// Why something was not done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Not a subscription that a browser makes.
+    Subscription(&'static str),
+    /// Not a server key: 32 bytes in base64url, in the range of P-256.
+    Key,
+    /// The contact is not a `mailto:` or `https:` address.
+    Contact,
+    /// Not the address of a push service: this one of the list.
+    Service(String),
+    /// The subscription is at a push service that the app did not list.
+    NotListed,
+    /// The message is longer than `MAX_MESSAGE` bytes.
+    TooLong,
+    /// A topic has 1 to 32 letters, digits, `-` and `_`.
+    Topic,
+    /// The operating system gave no random bytes.
+    Random,
+    /// The push service could not be asked.
+    Client(client::Error),
+}
+
+#[cfg(test)]
+mod tests;

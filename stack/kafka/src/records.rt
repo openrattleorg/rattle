@@ -78,8 +78,15 @@ impl RecordBatch {
     }
 }
 
-/// Encode one batch with no compression and no producer identity.
+/// Encode one nonempty batch with no compression and no producer identity.
 pub fn encode_batch(batch: &RecordBatch) -> Result<Vec<u8>, Error> {
+    if batch.last_offset_delta < 0 {
+        return Err(Error::RecordOffset);
+    }
+    if batch.records.is_empty() {
+        return Err(Error::InvalidLength);
+    }
+    batch.next_offset()?;
     let mut payload = Writer::new();
     let mut attributes = 0i16;
     if batch.timestamp_type == TimestampType::LogAppendTime {
@@ -173,7 +180,7 @@ pub(crate) fn read_batches(reader: &mut Reader<'_>) -> Result<Vec<RecordBatch>, 
         }
         reader.count(1, BATCH_HEADER)?;
         let bytes = reader.take(length)?;
-        batches.push(reader.within(bytes, |batch_reader: &mut Reader<'_>| {
+        batches.push(reader.within_counted(bytes, |batch_reader: &mut Reader<'_>| {
             read_batch(batch_reader, base_offset)
         })?);
     }
@@ -193,7 +200,7 @@ fn read_batch(reader: &mut Reader<'_>, base_offset: i64) -> Result<RecordBatch, 
     if crc32c(payload) != expected_crc {
         return Err(Error::RecordCrc);
     }
-    reader.within(payload, |body: &mut Reader<'_>| {
+    reader.within_counted(payload, |body: &mut Reader<'_>| {
         read_batch_payload(body, base_offset, partition_leader_epoch)
     })
 }
@@ -238,7 +245,7 @@ fn read_batch_payload(
     for _ in 0..count {
         let length = nonnegative(reader.varint()?)?;
         let bytes = reader.take(length)?;
-        let record = reader.within(bytes, read_record)?;
+        let record = reader.within_counted(bytes, read_record)?;
         batch.offset(&record)?;
         batch.timestamp(&record)?;
         batch.records.push(record);
