@@ -1527,3 +1527,74 @@ fn a_connection_that_waits_for_window_holds_no_more_for_what_the_client_goes_on_
     println!("sent {sent} bytes, held at most {most}");
     assert!(most < 8 << 20, "{sent} bytes sent made the server hold {most}");
 }
+
+#[test]
+fn request_of_parses_headers_and_rejects_malformed_inputs() {
+    let raw = |pairs: &[(&str, &str)]| -> Vec<(Vec<u8>, Vec<u8>)> {
+        pairs.iter().map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())).collect()
+    };
+
+    // Ordinary GET using Host with no query or content-length.
+    let (req, declared) = crate::request_of(raw(&[
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/health"),
+        ("host", "example.com"),
+        ("x-id", "42"),
+    ]))
+    .ok()
+    .expect("valid GET headers should parse");
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.path, "/health");
+    assert_eq!(req.query, None);
+    assert_eq!(req.version, (1, 1));
+    assert_eq!(req.header("host"), Some("example.com"));
+    assert_eq!(req.header("x-id"), Some("42"));
+    assert_eq!(declared, None);
+
+    // Ordinary POST with content-length and a cookie.
+    let (req, declared) = crate::request_of(raw(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/items"),
+        ("host", "example.com:8443"),
+        ("content-length", "5"),
+        ("cookie", "a=1"),
+    ]))
+    .ok()
+    .expect("valid POST headers should parse");
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.path, "/items");
+    assert_eq!(req.header("host"), Some("example.com:8443"));
+    assert_eq!(req.header("cookie"), Some("a=1"));
+    assert_eq!(declared, Some(5));
+
+    // Edge case: content-length larger than usize saturates to usize::MAX.
+    let (_, declared) = crate::request_of(raw(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/upload"),
+        ("host", "example.com"),
+        ("content-length", "999999999999999999999999999999"),
+    ]))
+    .ok()
+    .expect("huge numeric content-length should saturate");
+    assert_eq!(declared, Some(usize::MAX));
+
+    // Edge cases: non-UTF-8 bytes, empty header name, and missing required :path or :method.
+    assert!(matches!(
+        crate::request_of(vec![(b":method".to_vec(), vec![0xff])]),
+        Err(crate::Bad::Malformed)
+    ));
+    assert!(matches!(
+        crate::request_of(vec![(vec![0xff], b"GET".to_vec())]),
+        Err(crate::Bad::Malformed)
+    ));
+    for malformed in [
+        &[(":method", "GET"), (":scheme", "http"), (":path", "/"), ("host", "example.com"), ("", "1")][..],
+        &[(":method", "GET"), (":scheme", "http"), ("host", "example.com")][..],
+        &[(":scheme", "http"), (":path", "/"), ("host", "example.com")][..],
+    ] {
+        assert!(matches!(crate::request_of(raw(malformed)), Err(crate::Bad::Malformed)), "expected Malformed for {malformed:?}");
+    }
+}
